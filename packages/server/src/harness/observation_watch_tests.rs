@@ -67,6 +67,8 @@ mod drive {
         owned_pages: std::sync::atomic::AtomicUsize,
         /// Effects (agent policy, queued input) run for a client.
         effects: std::sync::atomic::AtomicUsize,
+        /// Idle native transports released, by session and generation.
+        released: Mutex<Vec<(SessionId, u64)>>,
     }
 
     impl ManagedSessionBackend for ScriptedBackend {
@@ -117,6 +119,18 @@ mod drive {
         }
         fn native_session_busy(&self, _session_id: SessionId) -> bool {
             self.busy.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn release_idle_transport(
+            &self,
+            session_id: SessionId,
+            generation: u64,
+        ) -> ManagedSessionTask<'_, bool> {
+            assert!(
+                !self.busy.load(std::sync::atomic::Ordering::SeqCst),
+                "live native work is never released"
+            );
+            self.released.lock().unwrap().push((session_id, generation));
+            Box::pin(async { Ok(true) })
         }
         fn apply_agent_policy<'a>(
             &'a self,
@@ -251,14 +265,19 @@ mod drive {
         let watches = ObservationWatches::default();
         let requester = ClientId::new();
         let attached = ClientId::new();
+        let query_session = query.session_id;
         connect(&state, attached, Some(query.session_id)).await;
         // The request's connection closes as soon as it is answered.
         watches.start(Arc::downgrade(&state), requester, query);
         until(|| backend.waits.lock().unwrap().len() >= 4).await;
         assert_eq!(live(&watches), 1);
-        // Once no interactive client remains attached, ingestion stops.
+        // An attached client keeps the native process: it is never released under it.
+        assert!(backend.released.lock().unwrap().is_empty());
+        // Once no interactive client remains attached, ingestion stops and the idle native
+        // process is released, exactly once, for the watched generation.
         disconnect(&state, attached).await;
         until(|| live(&watches) == 0).await;
+        assert_eq!(*backend.released.lock().unwrap(), vec![(query_session, 1)]);
     }
 
     #[tokio::test]
@@ -291,10 +310,14 @@ mod drive {
             backend.effects.load(std::sync::atomic::Ordering::SeqCst),
             effects
         );
-        // The work ends: nothing is left to observe, and the watch stops.
+        // Running work is never released, even with nobody attached.
+        assert!(backend.released.lock().unwrap().is_empty());
+        // The work ends: nothing is left to observe, the watch stops and the now idle native
+        // process is released.
         backend
             .busy
             .store(false, std::sync::atomic::Ordering::SeqCst);
         until(|| live(&watches) == 0).await;
+        assert_eq!(backend.released.lock().unwrap().len(), 1);
     }
 }

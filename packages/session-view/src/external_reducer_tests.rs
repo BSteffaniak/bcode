@@ -1909,7 +1909,13 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
         },
     );
     let release_sequence = released.sequence;
+    assert_eq!(pair.ordinary.snapshot().native_connection_ended, None);
     pair.durable(&released);
+    // The release ends that generation's native connection: a client attaching now resumes it.
+    assert_eq!(
+        pair.ordinary.snapshot().native_connection_ended,
+        Some(GENERATION)
+    );
 
     // Reopen: explicit recovery resumes the exact native conversation under a new generation.
     let resumed_binding = fixture.binding(RECOVERED);
@@ -1968,6 +1974,8 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
     let page = page_of(&mut fixture, RECOVERED, &native_turn_content(3, true));
     let page = operation_daemon(page, "daemon-2");
     pair.durable(&page);
+    // The resumed generation is connected again.
+    assert_eq!(pair.ordinary.snapshot().native_connection_ended, None);
 
     // Every item is a native transcript kind; the only notices are the documented compact
     // preparation, attention, release and recovery notices.

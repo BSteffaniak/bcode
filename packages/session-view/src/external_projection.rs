@@ -484,8 +484,19 @@ fn project_operation(
             builder.projection.capabilities = Some((**capabilities).clone());
         }
         // Process lifecycle is plumbing: a released process resumes transparently when the
-        // conversation is reopened, so neither event belongs in the transcript.
-        Record::TransportReleased { .. } | Record::RecoveryPrepared { .. } => {}
+        // conversation is reopened, so neither event belongs in the transcript. A release
+        // still ends that generation's native connection, which is what makes a client
+        // resume it.
+        Record::TransportReleased { .. } => {
+            builder
+                .projection
+                .effects
+                .push(ExternalEffect::NativeConnection {
+                    generation: operation.owner.generation,
+                    ended: true,
+                });
+        }
+        Record::RecoveryPrepared { .. } => {}
         Record::DeliveryClaimed { request } => {
             builder.observe_instance(&request.instance);
             match &request.kind {

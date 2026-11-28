@@ -261,6 +261,9 @@ struct ManagedExecutionPolicy {
     input_ready: bool,
     auth_requested: bool,
     exit_request: Option<ManagedExitRequest>,
+    /// Resuming the native agent failed in this attachment: the conversation is shown
+    /// read-only and is not resumed again until it is reopened.
+    resume_unavailable: bool,
 }
 
 /// Native settings acknowledged in this managed conversation (display only).
@@ -4102,6 +4105,7 @@ impl BmuxApp {
             input_ready: true,
             auth_requested: false,
             exit_request: None,
+            resume_unavailable: false,
         };
         self.managed_composer.placement = Some(bcode_harness_models::HarnessPlacement::NextTurn);
         self.refresh_managed_indicator();
@@ -4142,6 +4146,12 @@ impl BmuxApp {
     /// Ask the managed root to stop so the outer journey can reattach, recover or navigate.
     /// The first request wins; input is fenced until the outer journey continues.
     pub const fn request_managed_exit(&mut self, request: ManagedExitRequest) {
+        // A conversation shown read-only after a failed resume is not resumed again here.
+        if matches!(request, ManagedExitRequest::Recover)
+            && self.managed_composer.execution.resume_unavailable
+        {
+            return;
+        }
         if self.managed_composer.execution.session_id.is_some()
             && self.managed_composer.execution.exit_request.is_none()
         {
@@ -4240,6 +4250,25 @@ impl BmuxApp {
         if self.managed_composer.execution.session_id.is_some() {
             self.managed_composer.execution.input_ready = false;
         }
+    }
+
+    /// Show the managed conversation read-only because its native agent could not be
+    /// resumed: input is held and no further resume is attempted in this attachment. The
+    /// reason stays in the transcript, where a status update cannot hide it.
+    pub fn mark_managed_resume_unavailable(&mut self, reason: String) {
+        if self.managed_composer.execution.session_id.is_none() {
+            return;
+        }
+        self.managed_composer.execution.input_ready = false;
+        self.managed_composer.execution.resume_unavailable = true;
+        self.set_status(reason.clone());
+        self.push_ephemeral_system_plain(reason);
+    }
+
+    /// Whether resuming the native agent already failed in this attachment.
+    #[must_use]
+    pub const fn managed_resume_unavailable(&self) -> bool {
+        self.managed_composer.execution.resume_unavailable
     }
 
     #[must_use]

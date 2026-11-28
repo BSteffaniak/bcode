@@ -631,7 +631,7 @@ impl super::TerminalShell {
         let mut retained_instance = None;
         let mut generation = generation;
         let mut budget = ManagedReentryBudget::default();
-        let mut status = None;
+        let mut notes = ManagedEntryNotes::default();
         loop {
             if bcode_config::encode_effective_config(&bcode_config::load_config()?)? != config {
                 return Err(std::io::Error::other(
@@ -671,7 +671,7 @@ impl super::TerminalShell {
                 plugins,
                 options,
                 Some(&binding),
-                status.take(),
+                notes.for_entry(),
             ))
             .await?;
             let target = ManagedJourneyTarget {
@@ -685,15 +685,17 @@ impl super::TerminalShell {
                     status: next_status,
                 } => {
                     generation = next;
-                    status = Some(next_status);
+                    notes.status = Some(next_status);
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::ExecutionPicker(request)) => {
                     return Box::pin(self.run_execution_selection(request, plugins, options)).await;
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Closed) => return Ok(()),
                 ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
-                    self.show_error_without_retry(&message).await?;
-                    return Ok(());
+                    if let Some(message) = notes.keep_readable(message) {
+                        self.show_error_without_retry(&message).await?;
+                        return Ok(());
+                    }
                 }
                 ManagedJourneyStep::End(ManagedJourneyEnd::Navigate(target)) => {
                     return Box::pin(self.run_chat(target, plugins, options)).await;
@@ -814,6 +816,51 @@ impl ManagedReentryBudget {
     }
 }
 
+/// Why resuming a released or ended native process failed, in plain terms where the cause is
+/// known. History stays readable either way.
+fn resume_failure(error: &bcode_client::ClientError) -> String {
+    match error {
+        bcode_client::ClientError::Server { code, .. } if code == "managed_session_conflict" => {
+            "The native agent could not be resumed: the Bcode daemon that last ran it has not \
+             released it and may still be running (for example one from an earlier build). It \
+             resumes here once that daemon stops."
+                .to_owned()
+        }
+        error => format!("The managed conversation could not be resumed ({error})."),
+    }
+}
+
+/// What a managed conversation shows as it is (re)entered.
+#[derive(Debug, Default, Clone)]
+struct ManagedEntryNotes {
+    /// A status line for this entry, shown once.
+    status: Option<String>,
+    /// Why resuming the native agent failed: the conversation opens read-only with this
+    /// reason, and is not resumed again in this journey.
+    resume_unavailable: Option<String>,
+}
+
+impl ManagedEntryNotes {
+    /// The notes for the next entry: the status is shown once, the read-only reason stays.
+    fn for_entry(&mut self) -> Self {
+        Self {
+            status: self.status.take(),
+            resume_unavailable: self.resume_unavailable.clone(),
+        }
+    }
+
+    /// After a failed journey, keep the conversation readable: reopen it read-only with
+    /// `message` as the reason. Returns the message back when it already was read-only, and
+    /// the journey ends instead.
+    fn keep_readable(&mut self, message: String) -> Option<String> {
+        if self.resume_unavailable.is_some() {
+            return Some(message);
+        }
+        self.resume_unavailable = Some(message);
+        None
+    }
+}
+
 fn reopen_hint(target: &ManagedJourneyTarget<'_>) -> String {
     format!(
         "Reopen it from Sessions or run `bcode tui {} --managed-instance {} --managed-generation {}`. No prior input was replayed.",
@@ -877,7 +924,8 @@ pub async fn next_managed_step(
                     ),
                 },
                 Err(error) => ManagedJourneyStep::End(ManagedJourneyEnd::Failed(format!(
-                    "The managed conversation could not be resumed ({error}). {}",
+                    "{} {}",
+                    resume_failure(&error),
                     reopen_hint(target)
                 ))),
             }
@@ -897,7 +945,7 @@ async fn run_managed_reopen<W: Write + Send>(
 ) -> Result<ManagedJourneyEnd, TuiError> {
     let mut generation = request.generation;
     let mut budget = ManagedReentryBudget::default();
-    let mut status = None;
+    let mut notes = ManagedEntryNotes::default();
     loop {
         let window = history_flow::initial_transcript_window_request(terminal.area());
         let (connection, mut attached, binding) = match prepare_managed_reattachment(
@@ -931,7 +979,7 @@ async fn run_managed_reopen<W: Write + Send>(
             plugins,
             options,
             Some(&binding),
-            status.take(),
+            notes.for_entry(),
         ))
         .await?;
         let target = ManagedJourneyTarget {
@@ -945,14 +993,19 @@ async fn run_managed_reopen<W: Write + Send>(
                 status: next_status,
             } => {
                 generation = next;
-                status = Some(next_status);
+                notes.status = Some(next_status);
             }
             ManagedJourneyStep::End(ManagedJourneyEnd::Auth(commands)) => {
                 commands.detach_commands().await;
-                status = Some(format!(
+                notes.status = Some(format!(
                     "Native login needs the terminal; exit and run `bcode tui {} --managed-instance {} --managed-generation {generation}`, then /auth login",
                     request.session_id, request.instance_id
                 ));
+            }
+            ManagedJourneyStep::End(ManagedJourneyEnd::Failed(message)) => {
+                if let Some(message) = notes.keep_readable(message) {
+                    return Ok(ManagedJourneyEnd::Failed(message));
+                }
             }
             ManagedJourneyStep::End(end) => return Ok(end),
         }
@@ -1030,7 +1083,10 @@ pub async fn run_managed_chat<W: Write + Send>(
         static_plugins,
         launch_options,
         None,
-        status,
+        ManagedEntryNotes {
+            status,
+            resume_unavailable: None,
+        },
     ))
     .await
 }
@@ -1043,8 +1099,12 @@ async fn run_managed_chat_bound<W: Write + Send>(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
     expected_binding: Option<&bcode_ipc::ManagedSessionTargetSnapshot>,
-    status: Option<String>,
+    notes: ManagedEntryNotes,
 ) -> Result<ManagedChatExit, TuiError> {
+    let ManagedEntryNotes {
+        status,
+        resume_unavailable,
+    } = notes;
     let session_id = connection.session_id();
     if attached.session.id != session_id {
         return Err(TuiError::Client(bcode_client::ClientError::Protocol(
@@ -1139,6 +1199,9 @@ async fn run_managed_chat_bound<W: Write + Send>(
     }
         if let Some(status) = status {
             chat.app.set_status(status);
+        }
+        if let Some(reason) = resume_unavailable {
+            chat.app.mark_managed_resume_unavailable(reason);
         }
         let mut loop_state = chat_loop::ChatLoopState::new_managed(commands.clone(), generation);
         loop_state.declarative_streaming_policy = declarative;
@@ -1307,7 +1370,8 @@ async fn run_root<W: Write + Send>(
             ManagedJourneyEnd::Failed(message) => {
                 initialized =
                     initialize_tui(terminal.area(), None, &static_plugins, launch_options);
-                initialized.chat.app.set_status(message);
+                initialized.chat.app.set_status(message.clone());
+                initialized.chat.app.push_ephemeral_system_plain(message);
                 continue;
             }
         };
@@ -1374,6 +1438,24 @@ fn run_root_runtime<W: Write>(
 #[cfg(test)]
 mod managed_reattach_tests {
     use super::*;
+
+    #[test]
+    fn a_resume_blocked_by_another_daemon_says_so_plainly() {
+        let blocked = resume_failure(&bcode_client::ClientError::Server {
+            code: "managed_session_conflict".into(),
+            message: "conflicting managed harness mutation".into(),
+        });
+        assert!(blocked.contains("has not released it"), "{blocked}");
+        assert!(!blocked.contains("managed_session_conflict"), "{blocked}");
+        let other = resume_failure(&bcode_client::ClientError::Server {
+            code: "managed_session_storage_unavailable".into(),
+            message: "storage".into(),
+        });
+        assert!(
+            other.contains("managed_session_storage_unavailable"),
+            "{other}"
+        );
+    }
 
     #[tokio::test]
     async fn managed_exit_and_error_await_attachment_teardown() {

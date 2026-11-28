@@ -10,7 +10,9 @@
 //! remains or the owner generation changes, except that a session whose native work is still
 //! running when its last client leaves is observed by the daemon itself, with no client and no
 //! credentials, until that work ends (see `docs/daemon-dormancy.md`). Otherwise nothing would
-//! record that it ended, and the session would look busy forever.
+//! record that it ended, and the session would look busy forever. When the watch ends with no
+//! client and no live native work, the daemon releases the session's native transport, so an
+//! idle native process never outlives its last client; reopening the session resumes it.
 #[cfg(test)]
 #[path = "observation_watch_tests.rs"]
 mod tests;
@@ -208,7 +210,19 @@ async fn drive(
             .await;
         drop(live);
         if admitted.is_none() && !backend.native_session_busy(query.session_id) {
-            return "no_attached_client";
+            // Nothing needs the native process any more: release it so it does not hold this
+            // daemon (or the conversation) until the daemon stops. Reopening resumes it.
+            return match backend
+                .release_idle_transport(query.session_id, query.generation)
+                .await
+            {
+                Ok(true) => "released_idle",
+                Ok(false) => "no_attached_client",
+                Err(error) => {
+                    tracing::warn!(target: "bcode_server::harness", category = %error, "idle native transport was not released");
+                    "no_attached_client"
+                }
+            };
         }
         tracing::trace!(target: "bcode_server::harness", requester = %client, admitted = ?admitted, "managed observation watch page");
         let caller = admitted.map(crate::harness_dispatch::ManagedCaller::Client);

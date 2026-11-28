@@ -182,6 +182,15 @@ pub trait ManagedSessionBackend: Send + Sync {
         let _ = session_id;
         Box::pin(async { Err(ManagedHarnessError::Unsupported) })
     }
+    /// Close and durably release this daemon's transport for `session_id` at `generation`
+    /// when nothing needs it: no client is attached and its native work is not live (see
+    /// `docs/daemon-dormancy.md`). The conversation stays resumable by any daemon. Returns
+    /// whether it was released; a conversation its native agent never confirmed is kept,
+    /// because it could not be resumed.
+    fn release_idle_transport(&self, session_id: SessionId, generation: u64) -> Task<'_, bool> {
+        let _ = (session_id, generation);
+        Box::pin(async { Ok(false) })
+    }
     /// Deliver an already-CAS-published exact resume under renewed caller admission.
     fn resume_recovery<'a>(
         &'a self,
@@ -498,6 +507,10 @@ struct CanonicalBackend<S, A> {
     empty_queues: std::sync::Mutex<std::collections::BTreeSet<SessionId>>,
     /// Orders the choice between releasing and withdrawing one held input.
     queue_decisions: tokio::sync::Mutex<()>,
+    /// Generations whose native transport this daemon released while it kept running. They
+    /// are refused as stale, as a restarted daemon refuses them, so a client resumes the
+    /// conversation instead of polling a closed transport.
+    released: std::sync::Mutex<std::collections::BTreeMap<SessionId, u64>>,
 }
 impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     for CanonicalBackend<S, A>
@@ -673,21 +686,37 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .state
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
-            let mutation_id = format!("release:{}", uuid::Uuid::new_v4());
-            let response = self
-                .runtime
-                .close(&owner, mutation_id.clone())
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(target: "bcode_server::harness", stage = "release_close", category = %error, "ended native transport release failed");
-                })?;
-            record_shutdown_transport_release(&state, &owner, mutation_id, &response)
-                .await
-                .inspect_err(|error| {
-                    tracing::warn!(target: "bcode_server::harness", stage = "release_record", category = %error, "ended native transport release failed");
-                })?;
-            self.owners.lock().await.remove(&session_id);
-            Ok(())
+            self.close_and_release(&state, &owner).await
+        })
+    }
+
+    fn release_idle_transport(&self, session_id: SessionId, generation: u64) -> Task<'_, bool> {
+        Box::pin(async move {
+            if !crate::harness::recovery_published() {
+                return Ok(false);
+            }
+            let Some(owner) = self.owners.lock().await.get(&session_id).cloned() else {
+                return Ok(false);
+            };
+            if owner.generation != generation || self.runtime.native_session_busy(session_id) {
+                return Ok(false);
+            }
+            let state = self
+                .state
+                .upgrade()
+                .ok_or(ManagedHarnessError::Unavailable)?;
+            let selected = crate::harness::CanonicalHarnessStore::new(&state)
+                .selected(&owner)
+                .await?;
+            if !matches!(
+                selected.target,
+                Some(bcode_harness_models::HarnessSessionTarget::Confirmed(_))
+            ) {
+                return Ok(false);
+            }
+            self.close_and_release(&state, &owner).await?;
+            tracing::info!(target: "bcode_server::harness", session_id = %session_id, generation, "released idle native transport with no attached client");
+            Ok(true)
         })
     }
 
@@ -758,6 +787,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
             query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
+            self.refuse_released(query.session_id, query.generation)?;
             let snapshot = state
                 .sessions
                 .session_external_harness_state(query.session_id)
@@ -1080,6 +1110,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
             query.validate().map_err(|_| ManagedHarnessError::Invalid)?;
+            self.refuse_released(query.session_id, query.generation)?;
             let snapshot = state
                 .sessions
                 .session_external_harness_state(query.session_id)
@@ -1168,6 +1199,52 @@ const AGENT_POLICY_RESPONSE_PREFIX: &str =
 const MAX_QUEUED_INPUT_ATTEMPTS: usize = 3;
 
 impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> {
+    /// Close `owner`'s native transport and record its release, as daemon shutdown does, so
+    /// the conversation can be resumed later; this daemon then no longer owns the transport.
+    async fn close_and_release(
+        &self,
+        state: &Arc<crate::ServerState>,
+        owner: &HarnessOwner,
+    ) -> Result<(), ManagedHarnessError> {
+        let mutation_id = format!("release:{}", uuid::Uuid::new_v4());
+        let response = self
+            .runtime
+            .close(owner, mutation_id.clone())
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(target: "bcode_server::harness", stage = "release_close", category = %error, "native transport release failed");
+            })?;
+        record_shutdown_transport_release(state, owner, mutation_id, &response)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(target: "bcode_server::harness", stage = "release_record", category = %error, "native transport release failed");
+            })?;
+        self.owners.lock().await.remove(&owner.session_id);
+        if let Ok(mut released) = self.released.lock() {
+            released.insert(owner.session_id, owner.generation);
+        }
+        Ok(())
+    }
+
+    /// Refuse a generation whose transport this daemon released: it is stale, and the
+    /// conversation continues only through recovery under a new generation.
+    fn refuse_released(
+        &self,
+        session_id: SessionId,
+        generation: u64,
+    ) -> Result<(), ManagedHarnessError> {
+        let stale = self
+            .released
+            .lock()
+            .map_err(|_| ManagedHarnessError::Unavailable)?
+            .get(&session_id)
+            .is_some_and(|released| generation <= *released);
+        if stale {
+            return Err(ManagedHarnessError::StaleOwner);
+        }
+        Ok(())
+    }
+
     /// Hold next-turn input while the native agent is mid-turn, or while earlier input still
     /// waits, so input is taken in order instead of being refused as a conflict. A held
     /// submission claims nothing yet: its later delivery claims exactly these identities.
@@ -1760,6 +1837,7 @@ impl crate::ServerState {
             releasing: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             empty_queues: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             queue_decisions: tokio::sync::Mutex::new(()),
+            released: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         };
         self.managed_sessions
             .set(Arc::new(backend))

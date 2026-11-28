@@ -156,6 +156,30 @@ the daemon keeps observing on its own until the work ends:
   a client. A session waiting on an approval stays busy, which is right: it waits on a person.
 * A client attaching again takes the watch back. Once the work ends, the watch stops.
 
+### Idle native processes are released
+
+A native process with no attached client and no live work has nothing to do, yet it would
+otherwise keep its daemon owning the conversation until that daemon stops, and a later build's
+daemon could not resume it. So when the watch ends with no client attached and the tracker shows
+no live work (immediately when the last client leaves an idle session, or when work observed by
+the daemon on its own ends), the daemon closes the native process and records its release, as a
+clean daemon stop does. While a client is attached the process stays, so replies stay immediate.
+
+* The release is recorded canonically, so any daemon, of any build, can resume the conversation
+  with the native agent's own resume, under a new generation and without replaying input.
+* The released generation is refused as stale by the daemon that released it, exactly as a
+  restarted daemon refuses it. A client that reopens the conversation therefore resumes it
+  instead of polling a closed process; the release also marks that generation's native
+  connection ended in the session view, which is what starts the resume.
+* A conversation its native agent never confirmed is not released, because it could not be
+  resumed.
+* Only an attached interactive client starts the watch, so scripted use (`bcode harness send`
+  and friends) keeps its process between commands.
+
+If resuming fails (for example because a daemon of another build still holds the conversation
+and has not released it), the conversation opens read-only: its history is shown, input is held,
+and the reason stays in the transcript. It is not resumed again until it is reopened.
+
 ## Diagnosability
 
 The idle watcher's log names what blocks it, and since clients no longer block idleness, every

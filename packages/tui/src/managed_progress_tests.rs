@@ -351,3 +351,144 @@ fn managed_header_names_the_native_model_and_never_the_bcode_selection() {
         "{header}"
     );
 }
+
+impl Session {
+    fn released(&mut self) -> SessionEvent {
+        let binding = HarnessSessionBinding {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            session_id: self.id.to_string(),
+            instance_id: "work".into(),
+            native_session_id: "native".into(),
+            native_version: "1.0".into(),
+            generation: GENERATION,
+        };
+        self.event(ExternalHarnessOperationRecord::TransportReleased {
+            release: bcode_session_models::external_harness::ExternalHarnessTransportRelease {
+                close_request_id: "release-1".into(),
+                instance: instance(),
+                binding,
+                lifetime: bcode_session_models::external_harness::ExternalHarnessLifetime {
+                    daemon_instance_id: "daemon".into(),
+                    artifact_id: "artifact".into(),
+                    state_location_id: "location".into(),
+                },
+                reap_id: "reap-1".into(),
+            },
+        })
+    }
+}
+
+fn managed_chat(session: &mut Session) -> crate::session_flow::ActiveChat {
+    let (event_sender, event_receiver) = crate::history_flow::session_stream_channel();
+    let mut app = BmuxApp::new_with_history(Some(session.id), &[], &[]);
+    app.set_managed_execution(session.id);
+    app.set_managed_label("Claude Code".into());
+    let configured = session.event(ExternalHarnessOperationRecord::Configured {
+        instance: instance(),
+        capabilities: Box::new(capabilities()),
+        open_request: None,
+    });
+    app.absorb_session_event(&configured);
+    crate::session_flow::ActiveChat {
+        app,
+        agents: crate::session_flow::AgentCatalog::default(),
+        attachment: crate::session_flow::ChatSessionAttachment::Attached {
+            session_id: session.id,
+        },
+        event_sender,
+        event_receiver,
+        event_task: None,
+        opening_session_progress: None,
+        pending_effects: crate::effects::TuiEffectQueue::default(),
+    }
+}
+
+#[test]
+fn a_released_native_process_is_resumed_when_the_conversation_is_reopened() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new_access(None, None, None, false);
+    loop_state.set_managed_generation_for_test(GENERATION);
+    let released = session.released();
+    chat.app.absorb_session_event(&released);
+    assert!(crate::managed_flow::reconcile_interactions(
+        &mut chat,
+        &mut loop_state
+    ));
+    assert_eq!(
+        chat.app.managed_exit_request(),
+        Some(crate::app::ManagedExitRequest::Recover)
+    );
+    drop(chat);
+}
+
+#[test]
+fn a_conversation_that_cannot_be_resumed_stays_readable_with_the_reason() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new_access(None, None, None, false);
+    loop_state.set_managed_generation_for_test(GENERATION);
+    let claimed = session.claimed("submission-1", "what model are you?");
+    chat.app.absorb_session_event(&claimed);
+    let reply = session.page(vec![HarnessObservationKind::Result {
+        text: "I'm Claude Opus 5.5.".into(),
+    }]);
+    chat.app.absorb_session_event(&reply);
+    chat.app.mark_managed_resume_unavailable(
+        "Claude Code could not be resumed: still open in another Bcode build.".into(),
+    );
+    let released = session.released();
+    chat.app.absorb_session_event(&released);
+    // No resume loop: the failed resume is not attempted again in this attachment.
+    let _ = crate::managed_flow::reconcile_interactions(&mut chat, &mut loop_state);
+    assert_eq!(chat.app.managed_exit_request(), None);
+    chat.app
+        .request_managed_exit(crate::app::ManagedExitRequest::Recover);
+    assert_eq!(chat.app.managed_exit_request(), None);
+    assert!(!chat.app.managed_input_ready());
+    // The history stays readable, and the reason stays in the transcript, whatever the status
+    // line shows later.
+    chat.app.set_status("ready".into());
+    let texts = chat
+        .app
+        .session_view_snapshot()
+        .transcript
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            TranscriptViewItemKind::UserMessage { message } => {
+                Some(format!("user: {}", message.text))
+            }
+            TranscriptViewItemKind::AssistantMessage { message } => {
+                Some(format!("assistant: {}", message.text))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        [
+            "user: what model are you?",
+            "assistant: I'm Claude Opus 5.5."
+        ]
+    );
+    assert!(
+        chat.app
+            .ephemeral_notices()
+            .any(|notice| notice.text().contains("could not be resumed"))
+    );
+    // Leaving for another session still works.
+    chat.app
+        .request_managed_exit(crate::app::ManagedExitRequest::Navigate(None));
+    assert_eq!(
+        chat.app.managed_exit_request(),
+        Some(crate::app::ManagedExitRequest::Navigate(None))
+    );
+    drop(chat);
+}

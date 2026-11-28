@@ -148,7 +148,10 @@ pub fn reconcile_interactions(chat: &mut ActiveChat, loop_state: &mut ChatLoopSt
 /// under a new generation without replaying any input. Returns whether recovery started.
 fn resume_ended_native(chat: &mut ActiveChat, loop_state: &ChatLoopState) -> bool {
     let ended = chat.app.session_view_snapshot().native_connection_ended;
-    if ended.is_none() || ended != loop_state.managed_generation() {
+    if ended.is_none()
+        || ended != loop_state.managed_generation()
+        || chat.app.managed_resume_unavailable()
+    {
         return false;
     }
     let label = chat
