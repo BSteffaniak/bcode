@@ -296,6 +296,31 @@ impl Cli {
         }
     }
 
+    /// Like `new`, but the native installation is registered in Bcode's local registration
+    /// state, as first-run setup does, instead of being written into a configuration file.
+    #[cfg(feature = "static-bundled-harness-plugin")]
+    fn registered(scenario: &str) -> Self {
+        let cli = Self::new(scenario);
+        std::fs::write(
+            &cli.config,
+            "[plugins]\ndefault = \"none\"\nenabled = [\"bcode.claude-code\", \"bcode.harness\"]\n\n[metrics]\nstartup_reports = true\n",
+        )
+        .unwrap();
+        let registrations = cli.root.path().join("state/plugins/bcode.harness");
+        std::fs::create_dir_all(&registrations).unwrap();
+        let registration = json!({"version":1,"registrations":{"offline-claude":{
+            "instance":cli.instance,
+            "adapter_settings":{"executable":cli.instance["executable"],
+                "config_directory":cli.native,"exact_version":"2.1.308 (Claude Code)",
+                "verified_session_state":false,"verified_native_auth":true,"setting_sources":[]}}}});
+        std::fs::write(
+            registrations.join("native-registrations.json"),
+            serde_json::to_vec(&registration).unwrap(),
+        )
+        .unwrap();
+        cli
+    }
+
     fn run(&self, config: &Path, args: &[&str]) -> Reply {
         self.run_program(config, args, None)
     }
@@ -1264,6 +1289,55 @@ fn clean_daemon_restart_recovers_released_session_and_admits_next_turn() {
         stale.value
     );
     assert!(!cli.native.join("turn-3.effect").exists());
+    cli.stop();
+}
+
+/// A registered installation (rather than one written into a configuration file) is closed
+/// and released on a clean stop and resumed after restart: every native call outside a
+/// client's own operation still sees the registration.
+#[cfg(feature = "static-bundled-harness-plugin")]
+#[test]
+fn registered_installation_is_released_on_stop_and_resumed_after_restart() {
+    let cli = Cli::registered("multi_turn");
+    let (confirmed, _) = cli.confirmed_first_turn();
+    cli.graceful_stop();
+    let restarted = cli.run(&cli.config, &["server", "start"]);
+    assert!(restarted.ok, "daemon restart failed: {}", restarted.output);
+    let recovered = cli.run(
+        &cli.config,
+        &[
+            "harness",
+            "recover",
+            SESSION,
+            "--instance",
+            "offline-claude",
+            "--generation",
+            "1",
+            "--recovery-id",
+            "recover-registered",
+        ],
+    );
+    assert!(
+        recovered.ok,
+        "a registered installation must be resumable; value={} output={}",
+        recovered.value, recovered.output
+    );
+    let binding = recovered.value["kind"]["response"].clone();
+    assert_eq!(binding["generation"], 2);
+    assert_eq!(
+        binding["native_session_id"],
+        confirmed["session"]["native_session_id"]
+    );
+    let resumed = json!({"state":"confirmed","session":binding});
+    let reply = cli.send_turn(
+        &resumed,
+        "turn-2",
+        "submit-2",
+        "55555555-5555-4555-8555-000000000002",
+    );
+    assert_eq!(reply.value["kind"]["kind"], "receipt", "{}", reply.value);
+    let _ = cli.await_terminal(&resumed, None, "submit-2");
+    assert!(cli.native.join("turn-2.effect").exists());
     cli.stop();
 }
 

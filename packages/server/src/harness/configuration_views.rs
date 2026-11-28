@@ -519,7 +519,9 @@ pub(super) async fn for_owner(
             }
             drop(current);
             drop(store);
-            baseline(state)?
+            // Registered native installations are daemon-local state, not client
+            // configuration: without them a registered instance would look absent.
+            super::registrations::effective(baseline(state)?).await?
         }
         Err(error) => return Err(error),
     };

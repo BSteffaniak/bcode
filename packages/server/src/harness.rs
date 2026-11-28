@@ -22,6 +22,27 @@ mod observation_watch;
 pub(crate) const fn recovery_published() -> bool {
     bcode_session_models::external_harness::recovery_storage_available()
 }
+/// The configuration an existing conversation's native agent runs under (with registered
+/// native installations), for plugin calls made outside an owner-scoped operation.
+/// # Errors
+/// Rejects stale owners and unavailable configuration.
+pub(crate) async fn owner_configuration_view(
+    state: &std::sync::Arc<crate::ServerState>,
+    owner: &HarnessOwner,
+) -> Result<bcode_plugin::PluginServiceConfigView, ManagedHarnessError> {
+    configuration_views::for_owner(state, owner).await
+}
+
+/// The configuration a caller's managed operation runs under, with registered native
+/// installations, as session creation uses.
+/// # Errors
+/// Rejects absent callers and unavailable or unverified configuration.
+pub(crate) async fn caller_configuration_view(
+    state: &std::sync::Arc<crate::ServerState>,
+    caller: &crate::harness_dispatch::ManagedCaller,
+) -> Result<bcode_plugin::PluginServiceConfigView, ManagedHarnessError> {
+    configuration_views::for_caller(state, caller).await
+}
 mod registrations;
 pub(crate) use registrations::{
     commit as commit_registration, resolution as registration_resolution,

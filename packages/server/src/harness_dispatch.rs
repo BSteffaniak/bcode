@@ -350,8 +350,12 @@ fn validate_native_recovery_result(
     Ok(response.kind)
 }
 
+/// Ask the selected plugin for exact recovery evidence. `view` is the configuration the
+/// conversation runs under: it carries registered native installations, which the daemon's
+/// startup configuration alone does not.
 async fn native_recovery_service(
     state: &Arc<crate::ServerState>,
+    view: &bcode_plugin::PluginServiceConfigView,
     request: &NativeRecoveryRequest,
 ) -> Result<NativeRecoveryResult, ManagedHarnessError> {
     validate_native_recovery_request(request)?;
@@ -380,7 +384,7 @@ async fn native_recovery_service(
     }
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        state.plugins.invoke_service_with_bridge_scoped(
+        view.invoke_service_with_bridge_scoped(
             &request.instance.plugin_id,
             NATIVE_RECOVERY_INTERFACE,
             operation,
@@ -438,7 +442,12 @@ async fn record_shutdown_transport_release(
             },
         },
     };
-    let native = native_recovery_service(state, &request).await?;
+    let native = native_recovery_service(
+        state,
+        &crate::harness::owner_configuration_view(state, owner).await?,
+        &request,
+    )
+    .await?;
     let NativeRecoveryResult::TransportReleased {
         target: released,
         mutation_id: completed,
@@ -960,7 +969,13 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
             let owners = std::mem::take(&mut *self.owners.lock().await);
             let closes = owners.into_values().map(|owner| async move {
                 let mutation_id = format!("shutdown:{}", uuid::Uuid::new_v4());
-                let response = self.runtime.close(&owner, mutation_id.clone()).await?;
+                // Under the conversation's own configuration, which carries registered
+                // native installations; shutdown has no client to scope it.
+                let response = crate::harness::with_owner_configuration(
+                    owner.clone(),
+                    self.runtime.close(&owner, mutation_id.clone()),
+                )
+                .await?;
                 // Release evidence makes the session recoverable after restart. Its absence
                 // (unsupported plugin, prepared-only target, unproven reap) never turns an
                 // acknowledged Close into a shutdown failure.
@@ -1207,11 +1222,14 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         owner: &HarnessOwner,
     ) -> Result<(), ManagedHarnessError> {
         let mutation_id = format!("release:{}", uuid::Uuid::new_v4());
-        let response = self
-            .runtime
-            .close(owner, mutation_id.clone())
-            .await
-            .inspect_err(|error| {
+        // No client operation scopes this close: run it under the conversation's own
+        // configuration, which carries registered native installations.
+        let response = crate::harness::with_owner_configuration(
+            owner.clone(),
+            self.runtime.close(owner, mutation_id.clone()),
+        )
+        .await
+        .inspect_err(|error| {
                 tracing::warn!(target: "bcode_server::harness", stage = "release_close", category = %error, "native transport release failed");
             })?;
         record_shutdown_transport_release(state, owner, mutation_id, &response)
@@ -2136,6 +2154,7 @@ fn recovery_intent(
 
 async fn preflight_recovery_resume(
     state: &Arc<crate::ServerState>,
+    view: &bcode_plugin::PluginServiceConfigView,
     request: bcode_harness_models::HarnessRequest,
 ) -> Result<(), ManagedHarnessError> {
     let HarnessRequestKind::Open(open) = request.kind else {
@@ -2147,7 +2166,7 @@ async fn preflight_recovery_resume(
         instance: request.instance,
         kind: NativeRecoveryKind::PrepareResume { request: open },
     };
-    match native_recovery_service(state, &native).await? {
+    match native_recovery_service(state, view, &native).await? {
         NativeRecoveryResult::ResumeValidated { .. } => Ok(()),
         NativeRecoveryResult::TransportReleased { .. } => Err(ManagedHarnessError::Invalid),
     }
@@ -2226,9 +2245,14 @@ async fn dispatch_recovery(
     )
     .map_err(failure)?;
     let plugin_state = Arc::clone(state);
+    // Resume runs under the caller's configuration, as creation does, so an installation
+    // the user registered (rather than wrote into a configuration file) is found.
+    let view = crate::harness::caller_configuration_view(state, caller)
+        .await
+        .map_err(failure)?;
     let owner = admission
         .prepare_recovery(caller, recovery, move |request| async move {
-            preflight_recovery_resume(&plugin_state, request).await
+            preflight_recovery_resume(&plugin_state, &view, request).await
         })
         .await
         .map_err(failure)?;
