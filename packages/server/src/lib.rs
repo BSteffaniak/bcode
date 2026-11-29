@@ -553,6 +553,10 @@ pub struct ServerState {
     progress_observations: StdMutex<workflow_representation::activity::SessionProgressRegistry>,
     activity_observations: Mutex<session_activity::ActivityObservations>,
     activity_changes: ActivityChanges,
+    /// Bumped when a client connects or disconnects. Only runtime quiescence (which counts
+    /// clients) depends on it; session activity never does, so connection churn cannot
+    /// recompute activity watches.
+    client_presence: tokio::sync::watch::Sender<u64>,
     activity_watches: activity_watch::ActivityWatchRegistry,
     turn_admission_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     workflow_prompt_admissions: StdMutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
@@ -2808,6 +2812,7 @@ impl ServerState {
             activity_observations: Mutex::new(activity_observations),
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
             activity_changes: activity_changes.clone(),
+            client_presence: tokio::sync::watch::channel(0).0,
             turn_admission_locks: Mutex::default(),
             workflow_prompt_admissions: StdMutex::default(),
             workflow_store: StdMutex::new(workflow_store).into(),
@@ -2942,7 +2947,12 @@ impl ServerState {
                 last_request_at: now,
             },
         );
-        self.activity_changes.notify();
+        self.client_presence_changed();
+    }
+
+    fn client_presence_changed(&self) {
+        self.client_presence
+            .send_modify(|presence| *presence = presence.wrapping_add(1));
     }
 
     fn client_info_mut(&self) -> std::sync::MutexGuard<'_, BTreeMap<ClientId, ClientInfo>> {
@@ -2985,7 +2995,7 @@ impl ServerState {
     async fn unregister_client(self: &Arc<Self>, client_id: ClientId) {
         let was_connected = self.clients.lock().await.remove(&client_id);
         self.client_info_mut().remove(&client_id);
-        self.activity_changes.notify();
+        self.client_presence_changed();
         self.activity_watches.remove_client(client_id);
         for check in self
             .model_checks
@@ -4096,15 +4106,17 @@ impl ServerState {
                     now
                 });
                 if now.duration_since(*since) >= idle_after {
-                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), "daemon idle timeout reached; shutting down");
                     let Ok(reservation) = state.shutdown_admission.prepare(false) else {
+                        tracing::info!(target: "bcode_server::idle_shutdown", "daemon idle timeout reached, but a request is still being handled; idle shutdown retried later");
                         idle_since = None;
                         continue;
                     };
-                    if state.idle_shutdown_blocker().await.is_some() {
+                    if let Some(blocker) = state.idle_shutdown_blocker().await {
+                        tracing::info!(target: "bcode_server::idle_shutdown", blocker, "daemon idle timeout reached, but work started; idle shutdown deferred");
                         idle_since = None;
                         continue;
                     }
+                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), "daemon idle timeout reached; shutting down");
                     reservation.commit();
                     state.idle_shutdown_committed.store(true, Ordering::SeqCst);
                     state.request_shutdown();
@@ -7873,6 +7885,8 @@ async fn handle_request(
 ) -> Result<(), ServerError> {
     // Lifecycle control does not itself count as admitted product work. All other
     // request dispatch retains admission through registration or settlement.
+    // Long polls only observe and end when the daemon stops, so they hold no admission:
+    // otherwise a client waiting for activity would keep an idle daemon from ever stopping.
     let _admission = if matches!(
         &request,
         Request::RuntimeQuiescence { .. }
@@ -7882,6 +7896,8 @@ async fn handle_request(
             | Request::RuntimeStatus
             | Request::Ping
             | Request::Hello { .. }
+            | Request::PullSessionActivityWatch { .. }
+            | Request::WaitSessionOpenProgress { .. }
     ) {
         None
     } else {
@@ -55471,6 +55487,89 @@ library = "libbcode_test_workflow_block.dylib"
             .stop_idle_shutdown_watcher()
             .await
             .expect("watcher joined");
+        drop(state);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_activity_watch_never_keeps_an_idle_daemon() {
+        use bcode_session_models::SessionApplication as _;
+        let sessions = SessionManager::default();
+        let session = sessions
+            .create_session(Some("watched".to_owned()), test_working_directory())
+            .await
+            .expect("session");
+        let state = Arc::new(test_server_state(sessions));
+        let socket_dir = test_socket_dir().expect("IPC socket directory");
+        let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.path().join("activity.sock"));
+        let listener = LocalIpcListener::bind(&endpoint).expect("IPC listener");
+        let server_state = Arc::clone(&state);
+        let server = tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let state = Arc::clone(&server_state);
+                tokio::spawn(async move {
+                    let _ = handle_client(stream, state).await;
+                });
+            }
+        });
+        let client = bcode_client::BcodeClient::new(endpoint);
+        let handle = client
+            .open_activity_watch(bcode_session_models::SessionActivityWatchScope {
+                activity: vec![bcode_session_models::SessionActivityTarget {
+                    session_id: session.id,
+                    query: bcode_session_models::SessionActivityQuery {
+                        scope: bcode_session_models::SessionActivityScope::Own,
+                        after: None,
+                        limit: 1,
+                    },
+                }],
+                children: Vec::new(),
+            })
+            .await
+            .expect("watch opened");
+        client
+            .pull_activity_watch(handle)
+            .await
+            .expect("initial activity");
+        // The next pull waits for a change that never comes.
+        let waiting = tokio::spawn({
+            let client = client.clone();
+            async move { client.pull_activity_watch(handle).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the pull is a long poll");
+        let mut shutdown = state.subscribe_shutdown();
+        state
+            .start_idle_shutdown_watcher(Duration::from_millis(10))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), shutdown.recv())
+            .await
+            .expect("an idle daemon stops while a client waits for activity")
+            .expect("shutdown channel");
+        waiting.abort();
+        server.abort();
+        state
+            .stop_idle_shutdown_watcher()
+            .await
+            .expect("watcher joined");
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn client_presence_wakes_quiescence_waiters_without_activity_changes() {
+        let state = Arc::new(test_server_state(SessionManager::default()));
+        let mut presence = state.client_presence.subscribe();
+        let mut activity = state.activity_changes.subscribe();
+        let client = ClientId::new();
+        state.register_client(client).await;
+        assert!(presence.has_changed().expect("presence channel"));
+        presence.mark_unchanged();
+        state.unregister_client(client).await;
+        assert!(presence.has_changed().expect("presence channel"));
+        assert!(matches!(
+            activity.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
         drop(state);
     }
 

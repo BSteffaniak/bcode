@@ -1153,6 +1153,27 @@ impl MetricsRegistry {
         });
     }
 
+    /// Record a histogram sample in the aggregate only, without a timeline event.
+    ///
+    /// For very high-frequency measurements (one per database operation, for example) whose
+    /// count, sum and distribution are the useful signal: a timeline event per sample would
+    /// make telemetry volume grow with the work it measures.
+    pub fn record_histogram_aggregate(&self, key: impl Into<String>, value: u64) {
+        let MetricsRegistryInner::Enabled(inner) = &self.inner else {
+            return;
+        };
+        let key = key.into();
+        let Ok(mut state) = inner.lock() else {
+            return;
+        };
+        state
+            .histograms
+            .entry(key.clone())
+            .or_default()
+            .record(value);
+        state.observe_descriptor(&key, MetricKind::Histogram, &MetricLabels::new());
+    }
+
     /// Record a labeled timeline event.
     pub fn record_event(&self, key: impl Into<String>, value: i64, labels: MetricLabels) {
         let MetricsRegistryInner::Enabled(inner) = &self.inner else {
@@ -2493,6 +2514,22 @@ mod tests {
                 .and_then(|descriptor| descriptor.unit.as_deref()),
             Some("count")
         );
+    }
+
+    #[test]
+    fn aggregate_histograms_count_samples_without_timeline_events() {
+        let metrics = MetricsRegistry::default();
+        for value in [1, 4, 7] {
+            metrics
+                .record_histogram_aggregate("database.physical.select.events.duration_ms", value);
+        }
+        let report = metrics.report();
+        let histogram = &report.snapshot.histograms["database.physical.select.events.duration_ms"];
+        assert_eq!(
+            (histogram.count, histogram.sum, histogram.max),
+            (3, 12, Some(7))
+        );
+        assert!(report.events.is_empty(), "no event per sample");
     }
 
     #[test]

@@ -737,6 +737,8 @@ pub struct SessionManager {
     catalog_status_rx: watch::Receiver<CatalogLoadStatus>,
     mutation_tx: broadcast::Sender<SessionMutationCommitted>,
     activity_tx: broadcast::Sender<SessionId>,
+    /// Summaries of non-resident sessions, reused while their database files are unchanged.
+    summary_cache: Arc<child::SummaryCache>,
     pending_child_counts: Arc<Mutex<BTreeMap<SessionId, usize>>>,
     child_receipts: Arc<Mutex<BTreeMap<(SessionId, SessionId), bool>>>,
     shared_execution_locks: Arc<Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>>,
@@ -804,6 +806,7 @@ impl Default for SessionManager {
             catalog_status_rx,
             mutation_tx: broadcast::channel(1024).0,
             activity_tx: broadcast::channel(1024).0,
+            summary_cache: Arc::default(),
             pending_child_counts: Arc::new(Mutex::new(BTreeMap::new())),
             child_receipts: Arc::new(Mutex::new(BTreeMap::new())),
             shared_execution_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -920,6 +923,7 @@ impl SessionManager {
             catalog_status_rx,
             mutation_tx,
             activity_tx,
+            summary_cache: Arc::default(),
             pending_child_counts: Arc::new(Mutex::new(BTreeMap::new())),
             child_receipts: Arc::new(Mutex::new(BTreeMap::new())),
             shared_execution_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -8091,6 +8095,61 @@ mod tests {
             "health on a loaded session must reuse the actor's handle"
         );
         drop(guard);
+        manager.shutdown_catalog_updates().await;
+        std::fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_nonresident_summary_is_read_without_reopening_its_database() {
+        // Watching a parent's children reads every child's summary on each change. An idle
+        // child must not cost a database open each time, and a changed one must never be stale.
+        let root = unique_temp_dir();
+        let metrics = MetricsRegistry::in_memory();
+        let manager = SessionManager::persistent_with_metrics_and_lease_owner(
+            &root,
+            metrics.clone(),
+            SessionLeaseOwnerContext::default(),
+        )
+        .expect("manager should initialize");
+        let session = manager
+            .create_session(Some("first".to_string()), test_working_directory())
+            .await
+            .expect("session should create");
+        let evict = || async {
+            manager
+                .release_idle_session_resources(session.id)
+                .await
+                .expect("release");
+            manager.inner.lock().await.sessions.remove(&session.id);
+        };
+        evict().await;
+        let opens = || count_session_db_opens(&metrics);
+        let first = manager
+            .session_summary_non_owning(session.id)
+            .await
+            .expect("summary");
+        assert_eq!(first.name.as_deref(), Some("first"));
+        let after_first = opens();
+        for _ in 0..5 {
+            let again = manager
+                .session_summary_non_owning(session.id)
+                .await
+                .expect("summary");
+            assert_eq!(again, first);
+        }
+        assert_eq!(opens(), after_first, "unchanged files are not reopened");
+
+        // A write changes the files: the next read sees it.
+        manager
+            .rename_session(session.id, Some("second".to_string()))
+            .await
+            .expect("rename");
+        evict().await;
+        let renamed = manager
+            .session_summary_non_owning(session.id)
+            .await
+            .expect("summary");
+        assert_eq!(renamed.name.as_deref(), Some("second"));
         manager.shutdown_catalog_updates().await;
         std::fs::remove_dir_all(root).expect("temp dir should clean up");
     }

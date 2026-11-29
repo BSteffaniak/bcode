@@ -287,6 +287,7 @@ pub async fn wait_quiescence(
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(u64::from(wait_ms.min(30_000)));
     let mut changes = state.activity_changes.subscribe();
+    let mut presence = state.client_presence.subscribe();
     let mut admission_changes = state.shutdown_admission.subscribe();
     loop {
         let snapshot = quiescence(state).await?;
@@ -298,6 +299,7 @@ pub async fn wait_quiescence(
         }
         tokio::select! {
             _ = changes.recv() => {},
+            _ = presence.changed() => {},
             _ = admission_changes.changed() => {},
             () = tokio::time::sleep_until(deadline) => return quiescence(state).await,
         }

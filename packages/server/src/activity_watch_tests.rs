@@ -574,6 +574,31 @@ async fn unrelated_session_mutations_do_not_recompute_an_idle_scope() {
 }
 
 #[tokio::test]
+async fn client_connections_never_recompute_activity() {
+    let (state, id, owner) = fixture().await;
+    let handle = state
+        .activity_watches
+        .open(&state, owner, scope(id))
+        .unwrap();
+    pull(&state, owner, handle).await;
+    let count = state.activity_watches.computations.load(Ordering::Relaxed);
+    // Clients connecting and leaving (short-lived request sockets) change no session's
+    // activity, so no watch recomputes for them.
+    for _ in 0..20 {
+        let client = bcode_session_models::ClientId::new();
+        state.register_client(client).await;
+        state.unregister_client(client).await;
+    }
+    for _ in 0..30 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        state.activity_watches.computations.load(Ordering::Relaxed),
+        count
+    );
+}
+
+#[tokio::test]
 async fn evidence_release_wakes_existing_watch_and_preserves_unknown() {
     let (state, id, owner) = fixture().await;
     state

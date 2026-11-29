@@ -168,6 +168,14 @@ impl SessionManager {
             verify_summary_prefix(&summary, &prefix, session_id)?;
             return Ok(summary);
         }
+        // An unchanged database has the same summary: reuse it instead of reopening the file.
+        let fingerprint = SummaryCache::fingerprint(&root, session_id);
+        if let Some(summary) = fingerprint
+            .as_ref()
+            .and_then(|fingerprint| self.summary_cache.get(session_id, fingerprint))
+        {
+            return Ok(summary);
+        }
         let database = db::SessionDb::open_existing_turso_in_root(session_id, &root).await?;
         let result: Result<SessionSummary, SessionError> = async {
             database.validate_read_readiness().await?;
@@ -183,6 +191,13 @@ impl SessionManager {
         let close = database.close().await;
         let summary = result?;
         close?;
+        // Cache only when the files did not change while they were read.
+        if let Some(fingerprint) = fingerprint
+            && SummaryCache::fingerprint(&root, session_id).as_ref() == Some(&fingerprint)
+        {
+            self.summary_cache
+                .insert(session_id, fingerprint, summary.clone());
+        }
         Ok(summary)
     }
 
@@ -1205,6 +1220,69 @@ fn verify_composed_request(
         ));
     }
     Ok(())
+}
+
+/// Session summaries read from non-resident session databases, keyed by the database files'
+/// identity (length and modification time of the database and its write-ahead log). A write
+/// changes the identity, so a cached summary is only reused for unchanged files. Bounded:
+/// when full, the cache starts over.
+#[derive(Debug, Default)]
+pub struct SummaryCache {
+    entries: std::sync::Mutex<
+        std::collections::BTreeMap<SessionId, (SummaryFingerprint, SessionSummary)>,
+    >,
+}
+
+/// The identity of one session's database files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryFingerprint([Option<(u64, std::time::SystemTime)>; 2]);
+
+/// Summaries kept at most; far above any realistic number of sessions read together.
+const MAX_CACHED_SUMMARIES: usize = 4096;
+
+impl SummaryCache {
+    fn fingerprint(root: &std::path::Path, session_id: SessionId) -> Option<SummaryFingerprint> {
+        let database = db::session_db_path(root, session_id);
+        let file = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)))
+        };
+        let mut wal = database.clone().into_os_string();
+        wal.push("-wal");
+        // The database file itself must exist; a missing log is part of the identity.
+        Some(SummaryFingerprint([
+            Some(file(&database)?),
+            file(std::path::Path::new(&wal)),
+        ]))
+    }
+
+    fn get(
+        &self,
+        session_id: SessionId,
+        fingerprint: &SummaryFingerprint,
+    ) -> Option<SessionSummary> {
+        let entries = self.entries.lock().ok()?;
+        entries
+            .get(&session_id)
+            .filter(|(cached, _)| cached == fingerprint)
+            .map(|(_, summary)| summary.clone())
+    }
+
+    fn insert(
+        &self,
+        session_id: SessionId,
+        fingerprint: SummaryFingerprint,
+        summary: SessionSummary,
+    ) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if entries.len() >= MAX_CACHED_SUMMARIES && !entries.contains_key(&session_id) {
+            entries.clear();
+        }
+        entries.insert(session_id, (fingerprint, summary));
+    }
 }
 
 #[cfg(test)]

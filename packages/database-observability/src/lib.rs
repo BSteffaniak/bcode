@@ -52,10 +52,10 @@ fn record_timing(
         None => "none",
         Some(_) => "other",
     };
-    timings.record_histogram_with_exact_labels(
+    // One sample per physical operation: aggregate only, never one timeline event each.
+    timings.record_histogram_aggregate(
         format!("database.physical.{operation}.{table}.duration_ms"),
         elapsed_ms(started),
-        bcode_metrics::MetricLabels::new(),
     );
 }
 
@@ -83,10 +83,9 @@ fn record_select_timing(
         (false, Some(_)) => "bounded",
         (false, None) => "unbounded",
     };
-    timings.record_histogram_with_exact_labels(
+    timings.record_histogram_aggregate(
         format!("database.physical.select_shape.{table}.{shape}.duration_ms"),
         elapsed_ms(started),
-        bcode_metrics::MetricLabels::new(),
     );
 }
 
