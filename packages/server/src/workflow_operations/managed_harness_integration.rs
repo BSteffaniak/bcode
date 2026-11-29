@@ -220,6 +220,7 @@ fn policy(context: &NativeServiceContext) -> ServiceResponse {
             decision: bcode_agent_profile::AgentDecision::Allow,
             reason: None,
             shell: None,
+            uncertain: false,
         })
     }
 }

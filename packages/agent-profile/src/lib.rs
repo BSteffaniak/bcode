@@ -571,6 +571,25 @@ pub struct EvaluateToolCallResponse {
     /// Structured shell diagnostic when shell policy determined the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<ShellPolicyDiagnostic>,
+    /// A denial that holds only because the policy cannot tell exactly what the command does:
+    /// a deny rule that possibly matches (its words depend on runtime values) or a command it
+    /// cannot analyze, with no definite denial involved. Callers ask the person instead, and
+    /// permission bypass allows it. Never set for a read-only agent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uncertain: bool,
+}
+
+impl EvaluateToolCallResponse {
+    /// The decision interactive authorization enforces: a denial that holds only through
+    /// uncertainty asks the person instead (and permission bypass allows what would be asked).
+    /// Definite denials stand. Unattended callers (workflows) keep [`Self::decision`].
+    #[must_use]
+    pub const fn interactive_decision(&self) -> AgentDecision {
+        match (self.decision, self.uncertain) {
+            (AgentDecision::Deny, true) => AgentDecision::Ask,
+            (decision, _) => decision,
+        }
+    }
 }
 
 /// Current normalized non-secret agent policy profile identity version.
@@ -647,6 +666,23 @@ pub struct PolicyStatusResponse {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_definite_denials_deny_interactively() {
+        use super::AgentDecision::{Allow, Ask, Deny};
+        let response = |decision, uncertain| super::EvaluateToolCallResponse {
+            decision,
+            reason: None,
+            shell: None,
+            uncertain,
+        };
+        assert_eq!(response(Deny, false).interactive_decision(), Deny);
+        assert_eq!(response(Deny, true).interactive_decision(), Ask);
+        assert_eq!(response(Allow, false).interactive_decision(), Allow);
+        assert_eq!(response(Ask, false).interactive_decision(), Ask);
+        // Unattended callers still see the denial.
+        assert_eq!(response(Deny, true).decision, Deny);
+    }
+
     use super::*;
 
     #[test]

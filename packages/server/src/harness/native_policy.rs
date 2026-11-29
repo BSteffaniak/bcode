@@ -267,7 +267,9 @@ async fn agent_decision(
         )
         .await
         .ok()?;
-    let approved = match response.decision {
+    // A denial that holds only because the policy cannot tell exactly what the command does is
+    // the person's call, so permission bypass allows it.
+    let approved = match response.interactive_decision() {
         AgentDecision::Allow => true,
         AgentDecision::Deny => false,
         AgentDecision::Ask => return None,

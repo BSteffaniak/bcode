@@ -36179,7 +36179,7 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         } else {
             return ToolAuthorizationDecision::Deny("process admission scope unavailable".into());
         }
-        let agent_decision = evaluate_agent_tool_policy_with_metadata(
+        let mut agent_decision = evaluate_agent_tool_policy_with_metadata(
             self.state,
             self.session_id,
             self.agent_id,
@@ -36224,6 +36224,9 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         if let SkillToolPolicyOutcome::Deny { reason } = skill_decision {
             return ToolAuthorizationDecision::Deny(reason);
         }
+        // A denial that holds only because the policy cannot tell exactly what the command does
+        // is the person's call: ask (permission bypass then allows it). Definite denials stand.
+        agent_decision.decision = agent_decision.interactive_decision();
         if agent_decision.decision == AgentDecision::Deny {
             return ToolAuthorizationDecision::Deny(
                 agent_decision
@@ -39946,6 +39949,7 @@ async fn evaluate_agent_tool_policy_with_metadata(
                 call.name, profile.id
             )),
             shell: None,
+            uncertain: false,
         };
     }
     let request = EvaluateToolCallRequest {
@@ -39979,6 +39983,7 @@ async fn evaluate_agent_tool_policy_with_metadata(
             },
             reason: None,
             shell: None,
+            uncertain: false,
         })
 }
 
@@ -89765,6 +89770,7 @@ library = "libbcode_shell_plugin.dylib"
             decision,
             reason: reason.map(ToString::to_string),
             shell: None,
+            uncertain: false,
         };
         assert!(workflow_policy_decision(&response(AgentDecision::Allow, None), false).is_ok());
         assert!(workflow_policy_decision(&response(AgentDecision::Ask, None), true).is_ok());

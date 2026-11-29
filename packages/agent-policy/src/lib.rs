@@ -879,23 +879,23 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         return shell_fact_denied(request, "shell command is missing");
     };
     if analysis_error.is_some() {
-        return shell_fact_denied(request, "shell analysis failed");
+        return shell_fact_unverifiable(request, "shell analysis failed");
     }
     let Some(analysis) = analysis.as_ref() else {
-        return shell_fact_denied(request, "structured shell analysis is missing");
+        return shell_fact_unverifiable(request, "structured shell analysis is missing");
     };
     if analysis.schema_version != bcode_shell_command_analysis_models::SHELL_ANALYSIS_SCHEMA_VERSION
         || analysis.source != command
         || analysis.dialect != bcode_shell_command_analysis_models::ShellDialect::Posix
         || !analysis.completeness.is_complete()
     {
-        return shell_fact_denied(
+        return shell_fact_unverifiable(
             request,
             "structured shell analysis is invalid or incomplete",
         );
     }
     if analysis.commands.is_empty() {
-        return shell_fact_denied(request, "shell analysis contains no executable command");
+        return shell_fact_unverifiable(request, "shell analysis contains no executable command");
     }
 
     let compiled = match compiled_commands::cached(config) {
@@ -906,20 +906,21 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
     };
     let mut results = Vec::new();
     let mut matches = Vec::new();
+    let mut definite_deny = false;
     for (subject_index, original) in analysis.commands.iter().enumerate() {
         let subject = match environment::effective_command(original) {
             Ok(subject) => subject,
-            Err(reason) => return shell_fact_denied(request, reason),
+            Err(reason) => return shell_fact_unverifiable(request, reason),
         };
         let subject = &subject;
         if !matches!(
             *subject.executable,
             bcode_shell_command_analysis_models::ShellWord::Static { .. }
         ) {
-            return shell_fact_denied(request, "effective executable identity is unresolved");
+            return shell_fact_unverifiable(request, "effective executable identity is unresolved");
         }
         if subject.candidates.is_empty() {
-            return shell_fact_denied(request, "shell command has no policy match candidate");
+            return shell_fact_unverifiable(request, "shell command has no policy match candidate");
         }
         let (mut result, mut subject_matches) =
             evaluate_subject(&compiled, subject, false, subject_index);
@@ -942,7 +943,16 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
                 }
             }
         }) {
-            return shell_fact_denied(request, &error);
+            return shell_fact_unverifiable(request, &error);
+        }
+        // A deny that holds only through a possible match (words that depend on runtime
+        // values) is uncertain; any definite denial in the program keeps the whole one certain.
+        if result.action == Action::Deny
+            && !subject_matches
+                .iter()
+                .any(|matched| matched.winning && matched.uncertain)
+        {
+            definite_deny = true;
         }
         matches.extend(subject_matches);
         results.push(result);
@@ -956,7 +966,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
                     | bcode_shell_command_analysis_models::ShellRedirectionKind::Duplicate
                     | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
             ) {
-                return shell_fact_denied(request, "shell redirection target is dynamic");
+                return shell_fact_unverifiable(request, "shell redirection target is dynamic");
             }
             continue;
         };
@@ -973,12 +983,14 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
             | bcode_shell_command_analysis_models::ShellRedirectionKind::Close
             | bcode_shell_command_analysis_models::ShellRedirectionKind::HereDocument => continue,
             bcode_shell_command_analysis_models::ShellRedirectionKind::HereString => {
-                return shell_fact_denied(request, "unsupported shell redirection");
+                return shell_fact_unverifiable(request, "unsupported shell redirection");
             }
             _ => return shell_fact_denied(request, "unknown shell redirection kind"),
         };
         let compiled = compile_path_rules(rules);
         let action = matching_path_rule(&compiled, path).map_or(fallback, |rule| rule.action);
+        // A static redirection target is exact: its denial is definite.
+        definite_deny |= action == Action::Deny;
         results.push(ShellSubjectDecision {
             action,
             rule: Rule {
@@ -1050,6 +1062,7 @@ fn evaluate_shell(config: &AgentConfig, request: &EvaluateToolCallRequest) -> Po
         Some(winner.subject),
         diagnostic,
     );
+    result.response.uncertain = decision == AgentDecision::Deny && !definite_deny;
     result.matches = matches;
     result
 }
@@ -1092,6 +1105,23 @@ const fn action_precedence(action: Action) -> u8 {
     }
 }
 
+/// The command cannot be checked against the agent's rules (the analyzer cannot tell exactly
+/// what it runs). It stays denied, marked uncertain: callers may ask instead, and permission
+/// bypass may allow it.
+fn shell_fact_unverifiable(request: &EvaluateToolCallRequest, reason: &str) -> PolicyEvaluation {
+    let mut result = evaluation(
+        AgentDecision::Deny,
+        format!(
+            "{} agent cannot check this shell command against its rules: {reason}",
+            request.agent_id
+        ),
+        None,
+        None,
+    );
+    result.response.uncertain = true;
+    result
+}
+
 fn shell_fact_denied(request: &EvaluateToolCallRequest, reason: &str) -> PolicyEvaluation {
     evaluation(
         AgentDecision::Deny,
@@ -1113,6 +1143,7 @@ const fn shell_evaluation(
             decision,
             reason: Some(reason),
             shell: Some(shell),
+            uncertain: false,
         },
         matched_rule,
         command_part,
@@ -1131,6 +1162,7 @@ fn evaluation(
             decision,
             reason: (!reason.is_empty()).then_some(reason),
             shell: None,
+            uncertain: false,
         },
         matched_rule,
         command_part,
@@ -2637,6 +2669,50 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn denials_that_hold_only_through_uncertainty_are_marked() {
+        let config = AgentConfig {
+            accent: None,
+            tools: BTreeMap::new(),
+            permission: PermissionConfig {
+                command: BTreeMap::from([("*".to_owned(), Action::Allow)]),
+                command_patterns: BTreeMap::from([("git stash ...".to_owned(), Action::Deny)]),
+                write: BTreeMap::from([("/etc/**".to_owned(), Action::Deny)]),
+                ..PermissionConfig::default()
+            },
+        };
+        let evaluate = |source: &str| {
+            evaluate_tool_call(
+                &config,
+                &request(BUILD_AGENT, source),
+                Path::new("/tmp/project"),
+            )
+            .response
+        };
+        // Words that depend on runtime values only possibly match the deny rule.
+        let possible = evaluate("git \"$operation\"");
+        assert_eq!(possible.decision, AgentDecision::Deny);
+        assert!(possible.uncertain);
+        // `git stash ...` matches whatever the options are: a definite denial.
+        let definite = evaluate("git stash \"$options\"");
+        assert_eq!(definite.decision, AgentDecision::Deny);
+        assert!(!definite.uncertain);
+        // Any definite denial keeps the whole program's denial certain.
+        let mixed = evaluate("git \"$operation\"; git stash pop");
+        assert_eq!(mixed.decision, AgentDecision::Deny);
+        assert!(!mixed.uncertain);
+        // An exact denied redirection target is definite too.
+        let redirect = evaluate("git \"$operation\" > /etc/passwd");
+        assert_eq!(redirect.decision, AgentDecision::Deny);
+        assert!(!redirect.uncertain);
+        // Allowed commands are never marked.
+        assert!(!evaluate("git diff").uncertain);
+        // A command the analyzer cannot check is denied, and marked uncertain.
+        let unanalyzed = evaluate("git \"unterminated");
+        assert_eq!(unanalyzed.decision, AgentDecision::Deny);
+        assert!(unanalyzed.uncertain);
     }
 
     #[test]
