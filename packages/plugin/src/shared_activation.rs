@@ -756,7 +756,10 @@ impl ProductHostSession {
             .job_ids
             .lock()
             .map_err(|_| host_session_error("job identity index poisoned"))?
-            .insert(job.inner.scope.id().as_uuid(), request_id);
+            .insert(
+                uuid::Uuid::from_bytes(job.inner.scope.id().as_uuid().into_bytes()),
+                request_id,
+            );
         requests.insert(request_id, job.clone());
         drop(requests);
         Ok(job)
@@ -812,7 +815,10 @@ impl ProductHostSession {
             .job_ids
             .lock()
             .map_err(|_| host_session_error("job identity index poisoned"))?
-            .insert(job.inner.scope.id().as_uuid(), request_id);
+            .insert(
+                uuid::Uuid::from_bytes(job.inner.scope.id().as_uuid().into_bytes()),
+                request_id,
+            );
         requests.insert(request_id, job.clone());
         drop(requests);
         Ok(job)

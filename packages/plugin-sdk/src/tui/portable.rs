@@ -1085,7 +1085,8 @@ impl AuthorFrontend {
             bmux_plugin::surface::PluginSurfaceId::new(
                 FRONTEND_SURFACE_OWNER,
                 resource.to_string(),
-                resource,
+                // bmux identifies surfaces by its own UUID type; hand it the bytes.
+                *resource.as_bytes(),
             ),
             revision,
             &prepared,

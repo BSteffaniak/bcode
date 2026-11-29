@@ -65,7 +65,7 @@ impl ProductHostSession {
                     self.begin_reserved_job_once(*request_id.as_bytes(), Arc::new(()), reservation)
                 {
                     Ok(R::JobBegun {
-                        job: job.inner.scope.id().as_uuid(),
+                        job: uuid::Uuid::from_bytes(job.inner.scope.id().as_uuid().into_bytes()),
                     })
                 } else {
                     let known = self
