@@ -530,6 +530,10 @@ impl SessionView {
         if let Some((model_id, source)) = projection.model.take() {
             self.observe_managed_model(journal, event.sequence, model_id, source);
         }
+        if projection.submitted || !projection.denials.is_empty() {
+            let denials = std::mem::take(&mut projection.denials);
+            self.observe_native_denials(journal, event.sequence, projection.submitted, denials);
+        }
         let mut remaining = projection
             .effects
             .iter()
@@ -1073,6 +1077,62 @@ impl SessionView {
             journal.runtime = Some(Box::new(retain_original(&mut self.snapshot.runtime)));
         }
         self.snapshot.runtime.managed_model = Some(next);
+    }
+
+    /// Track native requests denied since the last message: a message tells the native agent
+    /// about earlier denials; older history never brings back a denial a newer message told.
+    fn observe_native_denials(
+        &mut self,
+        journal: &mut ExternalJournal,
+        sequence: u64,
+        submitted: bool,
+        denials: Vec<crate::external_projection::ProjectedDenial>,
+    ) {
+        let current = &self.snapshot.runtime.pending_native_denials;
+        let mut next = current.clone();
+        if submitted && sequence > next.after_sequence {
+            next.after_sequence = sequence;
+            next.denials.retain(|denial| denial.sequence > sequence);
+        }
+        for denial in denials {
+            if sequence <= next.after_sequence {
+                continue;
+            }
+            let tool = denial.tool.or_else(|| {
+                self.snapshot
+                    .pending_external_interactions
+                    .iter()
+                    .find(|pending| pending.request_id == denial.request_id)
+                    .and_then(|pending| pending.tool_name.clone())
+            });
+            let text = tool.map_or_else(
+                || format!("A request: {}", denial.reason),
+                |tool| format!("{tool}: {}", denial.reason),
+            );
+            // Replaying the same event (a window rebuild) adds nothing.
+            if next
+                .denials
+                .iter()
+                .any(|told| told.sequence == sequence && told.text == text)
+            {
+                continue;
+            }
+            next.denials
+                .push(bcode_session_view_models::external::NativeDenialView { sequence, text });
+        }
+        next.denials.sort_by_key(|denial| denial.sequence);
+        let excess = next
+            .denials
+            .len()
+            .saturating_sub(bcode_session_view_models::external::MAX_PENDING_NATIVE_DENIALS);
+        next.denials.drain(..excess);
+        if next == *current {
+            return;
+        }
+        if journal.runtime.is_none() {
+            journal.runtime = Some(Box::new(retain_original(&mut self.snapshot.runtime)));
+        }
+        self.snapshot.runtime.pending_native_denials = next;
     }
 
     /// Label a live assistant item of a managed external session with the harness name.

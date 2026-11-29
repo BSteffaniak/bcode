@@ -151,6 +151,7 @@ impl Session {
                 },
                 live: Vec::new(),
             },
+            host_decisions: Vec::new(),
         })
     }
 }
@@ -490,5 +491,66 @@ fn a_conversation_that_cannot_be_resumed_stays_readable_with_the_reason() {
         chat.app.managed_exit_request(),
         Some(crate::app::ManagedExitRequest::Navigate(None))
     );
+    drop(chat);
+}
+
+#[test]
+fn the_next_message_carries_denials_the_native_agent_was_not_told() {
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let mut page = session.page(vec![HarnessObservationKind::Interaction {
+        interaction: bcode_harness_models::HarnessInteraction {
+            request_id: "denied-1".into(),
+            session_id: session.id.to_string(),
+            generation: GENERATION,
+            kind: bcode_harness_models::HarnessInteractionKind::Approval,
+            prompt: "Allow?".into(),
+            scope: String::new(),
+            choices: Vec::new(),
+            tool_name: Some("Bash".into()),
+            input_preview: None,
+        },
+    }]);
+    if let SessionEventKind::ExternalHarnessOperation { operation } = &mut page.kind
+        && let ExternalHarnessOperationRecord::ObservationPage { host_decisions, .. } =
+            &mut operation.record
+    {
+        host_decisions.push(HostApprovalDecision {
+            request_id: "denied-1".into(),
+            approved: false,
+            decided_by: HostApprovalAuthority::AgentPolicy,
+            reason: Some("network access is not allowed".into()),
+        });
+    }
+    chat.app.absorb_session_event(&page);
+    // Decided by the host: no dialog was ever offered.
+    assert_eq!(chat.app.pending_external_interactions(), []);
+    chat.app.replace_composer_with("try another way");
+    chat.app.stage_submission();
+    assert!(crate::composer_flow::stage_session_message(
+        std::path::Path::new("."),
+        crate::TuiLaunchOptions::default(),
+        &mut chat,
+        bcode_ipc::PromptPlacement::FollowUp
+    ));
+    let request = chat
+        .pending_effects
+        .drain_runtime()
+        .0
+        .into_iter()
+        .find_map(|scheduled| match scheduled.effect {
+            crate::effects::TuiEffect::SubmitMessage { request } => Some(request),
+            _ => None,
+        })
+        .expect("message sent");
+    assert_eq!(
+        request.native_denials,
+        ["Bash: network access is not allowed"]
+    );
+    assert_eq!(request.message, "try another way");
     drop(chat);
 }

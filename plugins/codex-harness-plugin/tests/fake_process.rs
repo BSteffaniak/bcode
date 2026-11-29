@@ -260,7 +260,10 @@ fn approvals_questions_and_assistance_are_generation_fenced_one_shot_callbacks()
     for (text, value) in [
         (
             "approval",
-            HarnessResponseValue::Approval { approved: false },
+            HarnessResponseValue::Approval {
+                approved: false,
+                reason: None,
+            },
         ),
         (
             "question",
@@ -763,7 +766,10 @@ fn interrupt_requires_exact_retained_turn_and_observed_terminal_evidence() {
             request_id: interaction.request_id,
             session_id: "bcode-session".into(),
             generation: 7,
-            value: HarnessResponseValue::Approval { approved: true },
+            value: HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            },
         }),
         Err(CodexError::Stale)
     );

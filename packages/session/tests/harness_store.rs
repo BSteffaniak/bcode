@@ -230,7 +230,7 @@ async fn check_typed_submission_acceptance(
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &accepted)
+            .commit_external_harness_page(&owner, None, &accepted, Vec::new())
             .await
             .is_err()
     );
@@ -278,7 +278,7 @@ async fn check_typed_submission_acceptance(
     }
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &wrong)
+            .commit_external_harness_page(&owner, None, &wrong, Vec::new())
             .await
             .is_err()
     );
@@ -314,7 +314,7 @@ async fn check_typed_submission_acceptance(
         }
         assert!(
             sessions
-                .commit_external_harness_page(&owner, None, &wrong)
+                .commit_external_harness_page(&owner, None, &wrong, Vec::new())
                 .await
                 .is_err()
         );
@@ -323,7 +323,7 @@ async fn check_typed_submission_acceptance(
     foreign_generation.observations[0].generation += 1;
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &foreign_generation)
+            .commit_external_harness_page(&owner, None, &foreign_generation, Vec::new())
             .await
             .is_err()
     );
@@ -332,16 +332,16 @@ async fn check_typed_submission_acceptance(
     duplicate.observations[1].observation_id = "renamed-duplicate".into();
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &duplicate)
+            .commit_external_harness_page(&owner, None, &duplicate, Vec::new())
             .await
             .is_err()
     );
     sessions
-        .commit_external_harness_page(&owner, None, &frames)
+        .commit_external_harness_page(&owner, None, &frames, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, None, &frames)
+        .commit_external_harness_page(&owner, None, &frames, Vec::new())
         .await
         .unwrap();
     for index in 0..2 {
@@ -351,7 +351,7 @@ async fn check_typed_submission_acceptance(
         duplicate.observations[0].observation_id = format!("renamed-frame-{index}");
         assert!(
             sessions
-                .commit_external_harness_page(&owner, Some("native-frames"), &duplicate)
+                .commit_external_harness_page(&owner, Some("native-frames"), &duplicate, Vec::new())
                 .await
                 .is_err()
         );
@@ -371,7 +371,12 @@ async fn check_typed_submission_acceptance(
     }
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("native-frames"), &conflicting_frame)
+            .commit_external_harness_page(
+                &owner,
+                Some("native-frames"),
+                &conflicting_frame,
+                Vec::new()
+            )
             .await
             .is_err()
     );
@@ -386,7 +391,7 @@ async fn check_typed_submission_acceptance(
         *native_frame_id = "consumed-frame".into();
     }
     sessions
-        .commit_external_harness_page(&owner, Some("native-frames"), &cross_kind)
+        .commit_external_harness_page(&owner, Some("native-frames"), &cross_kind, Vec::new())
         .await
         .unwrap();
     // The prepared target permits only its first submit. Further native sends must use
@@ -408,7 +413,7 @@ async fn check_typed_submission_acceptance(
         binding: binding.clone(),
     };
     sessions
-        .commit_external_harness_page(&owner, Some("cross-kind-frame"), &confirmation)
+        .commit_external_harness_page(&owner, Some("cross-kind-frame"), &confirmation, Vec::new())
         .await
         .unwrap();
     // A merged native frame may attribute a second exact retained attempt, even in
@@ -479,11 +484,21 @@ async fn check_typed_submission_acceptance(
     }
     merged.observations.extend(another_attribution);
     sessions
-        .commit_external_harness_page(&owner, Some("merged-binding-confirmed"), &merged)
+        .commit_external_harness_page(
+            &owner,
+            Some("merged-binding-confirmed"),
+            &merged,
+            Vec::new(),
+        )
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, Some("merged-binding-confirmed"), &merged)
+        .commit_external_harness_page(
+            &owner,
+            Some("merged-binding-confirmed"),
+            &merged,
+            Vec::new(),
+        )
         .await
         .unwrap();
     let mut merged_duplicate = merged.clone();
@@ -491,7 +506,12 @@ async fn check_typed_submission_acceptance(
     merged_duplicate.observations[0].observation_id = "renamed-merged".into();
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("merged-native-frame"), &merged_duplicate)
+            .commit_external_harness_page(
+                &owner,
+                Some("merged-native-frame"),
+                &merged_duplicate,
+                Vec::new()
+            )
             .await
             .is_err()
     );
@@ -535,17 +555,17 @@ async fn check_typed_submission_acceptance(
             prefix.completeness = HarnessCompleteness::Gap;
         }
         sessions
-            .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &prefix)
+            .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &prefix, Vec::new())
             .await
             .unwrap();
         prefix_cursor = prefix.next_after;
     }
     sessions
-        .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &accepted)
+        .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &accepted, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &accepted)
+        .commit_external_harness_page(&owner, prefix_cursor.as_deref(), &accepted, Vec::new())
         .await
         .unwrap();
     assert_eq!(
@@ -580,7 +600,7 @@ async fn check_typed_submission_acceptance(
     }
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("native-cursor"), &conflict)
+            .commit_external_harness_page(&owner, Some("native-cursor"), &conflict, Vec::new())
             .await
             .is_err()
     );
@@ -615,7 +635,7 @@ async fn check_typed_submission_acceptance(
     result_page.next_after = Some("result-only".into());
     result_page.observations.truncate(1);
     sessions
-        .commit_external_harness_page(&owner, Some("native-cursor"), &result_page)
+        .commit_external_harness_page(&owner, Some("native-cursor"), &result_page, Vec::new())
         .await
         .unwrap();
     let mut conflicting = result_page.clone();
@@ -626,7 +646,7 @@ async fn check_typed_submission_acceptance(
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("result-only"), &conflicting)
+            .commit_external_harness_page(&owner, Some("result-only"), &conflicting, Vec::new())
             .await
             .is_err()
     );
@@ -646,16 +666,26 @@ async fn check_typed_submission_acceptance(
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("result-only"), &wrong_terminal)
+            .commit_external_harness_page(&owner, Some("result-only"), &wrong_terminal, Vec::new())
             .await
             .is_err()
     );
     sessions
-        .commit_external_harness_page(&owner, Some("result-only"), &native_terminal_page)
+        .commit_external_harness_page(
+            &owner,
+            Some("result-only"),
+            &native_terminal_page,
+            Vec::new(),
+        )
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, Some("result-only"), &native_terminal_page)
+        .commit_external_harness_page(
+            &owner,
+            Some("result-only"),
+            &native_terminal_page,
+            Vec::new(),
+        )
         .await
         .unwrap();
     for disposition in [
@@ -672,7 +702,12 @@ async fn check_typed_submission_acceptance(
         };
         assert!(
             sessions
-                .commit_external_harness_page(&owner, Some("native-terminal"), &conflicting)
+                .commit_external_harness_page(
+                    &owner,
+                    Some("native-terminal"),
+                    &conflicting,
+                    Vec::new()
+                )
                 .await
                 .is_err()
         );
@@ -695,7 +730,12 @@ async fn check_typed_submission_acceptance(
     let mut settlement_page = terminal.clone();
     settlement_page.observations.drain(..2);
     sessions
-        .commit_external_harness_page(&owner, Some("native-terminal"), &settlement_page)
+        .commit_external_harness_page(
+            &owner,
+            Some("native-terminal"),
+            &settlement_page,
+            Vec::new(),
+        )
         .await
         .unwrap();
     let complete = sessions
@@ -722,7 +762,7 @@ async fn check_typed_submission_acceptance(
     gap.status.completeness = HarnessCompleteness::Gap;
     if with_gap {
         sessions
-            .commit_external_harness_page(&owner, Some("terminal"), &gap)
+            .commit_external_harness_page(&owner, Some("terminal"), &gap, Vec::new())
             .await
             .unwrap();
     }
@@ -1093,16 +1133,16 @@ async fn page_cursor_and_observations_commit_atomically_and_survive_without_plug
     let native = page(&owner);
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("skipped"), &native)
+            .commit_external_harness_page(&owner, Some("skipped"), &native, Vec::new())
             .await
             .is_err()
     );
     sessions
-        .commit_external_harness_page(&owner, None, &native)
+        .commit_external_harness_page(&owner, None, &native, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, None, &native)
+        .commit_external_harness_page(&owner, None, &native, Vec::new())
         .await
         .unwrap();
     let history = sessions
@@ -1122,7 +1162,7 @@ async fn page_cursor_and_observations_commit_atomically_and_survive_without_plug
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &conflict)
+            .commit_external_harness_page(&owner, None, &conflict, Vec::new())
             .await
             .is_err()
     );
@@ -1130,7 +1170,7 @@ async fn page_cursor_and_observations_commit_atomically_and_survive_without_plug
     repeated.next_after = Some("native-cursor-2".into());
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("native-cursor"), &repeated)
+            .commit_external_harness_page(&owner, Some("native-cursor"), &repeated, Vec::new())
             .await
             .is_err()
     );
@@ -1150,7 +1190,7 @@ async fn page_cursor_and_observations_commit_atomically_and_survive_without_plug
         binding: binding.clone(),
     };
     sessions
-        .commit_external_harness_page(&owner, Some("native-cursor"), &confirmation)
+        .commit_external_harness_page(&owner, Some("native-cursor"), &confirmation, Vec::new())
         .await
         .unwrap();
     assert_eq!(
@@ -1281,7 +1321,7 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &confirmation)
+            .commit_external_harness_page(&owner, None, &confirmation, Vec::new())
             .await
             .is_err()
     );
@@ -1298,7 +1338,7 @@ async fn prepared_first_submit_is_fenced_until_matching_native_confirmation() {
         binding: binding.clone(),
     };
     sessions
-        .commit_external_harness_page(&owner, None, &confirmation)
+        .commit_external_harness_page(&owner, None, &confirmation, Vec::new())
         .await
         .unwrap();
     assert_eq!(
@@ -1524,7 +1564,7 @@ async fn offline_snapshot_preserves_prepared_and_confirmed_without_owner_acquisi
         binding: binding.clone(),
     };
     sessions
-        .commit_external_harness_page(&owner, None, &confirmation)
+        .commit_external_harness_page(&owner, None, &confirmation, Vec::new())
         .await
         .unwrap();
     let active = sessions
@@ -1778,7 +1818,7 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
     let mut previous_revision = 0;
     for (after, page) in [(None, &first), (Some("cursor-a"), &empty), (None, &third)] {
         sessions
-            .commit_external_harness_page(&owner, after, page)
+            .commit_external_harness_page(&owner, after, page, Vec::new())
             .await
             .unwrap();
         let context = sessions
@@ -1795,7 +1835,7 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
         assert!(ack.canonical_revision > previous_revision);
         previous_revision = ack.canonical_revision;
         sessions
-            .commit_external_harness_page(&owner, after, page)
+            .commit_external_harness_page(&owner, after, page, Vec::new())
             .await
             .unwrap();
         assert_eq!(
@@ -1813,7 +1853,7 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
             .observations_digest = "0".repeat(64);
         assert!(
             sessions
-                .commit_external_harness_page(&owner, after, &changed_digest)
+                .commit_external_harness_page(&owner, after, &changed_digest, Vec::new())
                 .await
                 .is_err()
         );
@@ -1837,18 +1877,18 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
         changed_record.status.attention = bcode_harness_models::HarnessAttention::Assistance;
         assert!(
             sessions
-                .commit_external_harness_page(&owner, after, &changed_record)
+                .commit_external_harness_page(&owner, after, &changed_record, Vec::new())
                 .await
                 .is_err()
         );
     }
     // Historical exact retries stay idempotent after their cursor has been reused.
     sessions
-        .commit_external_harness_page(&owner, None, &first)
+        .commit_external_harness_page(&owner, None, &first, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, Some("cursor-a"), &empty)
+        .commit_external_harness_page(&owner, Some("cursor-a"), &empty, Vec::new())
         .await
         .unwrap();
     let current = sessions
@@ -1870,7 +1910,7 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
     stale.retention.as_mut().unwrap().page_id = "fresh-but-stale-input".into();
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &stale)
+            .commit_external_harness_page(&owner, None, &stale, Vec::new())
             .await
             .is_err()
     );
@@ -1886,7 +1926,7 @@ async fn retained_pages_allow_null_cursor_reuse_without_losing_exact_retry_fence
             .unwrap();
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &changed_observations)
+            .commit_external_harness_page(&owner, None, &changed_observations, Vec::new())
             .await
             .is_err()
     );
@@ -1909,7 +1949,7 @@ async fn unretained_empty_pages_extend_a_recurring_null_cursor_without_losing_re
             .unwrap(),
     });
     sessions
-        .commit_external_harness_page(&owner, None, &first)
+        .commit_external_harness_page(&owner, None, &first, Vec::new())
         .await
         .unwrap();
     // An idle wait transfers nothing: no retention and no successor cursor.
@@ -1918,7 +1958,7 @@ async fn unretained_empty_pages_extend_a_recurring_null_cursor_without_losing_re
     empty.next_after = None;
     empty.retention = None;
     sessions
-        .commit_external_harness_page(&owner, Some("cursor-a"), &empty)
+        .commit_external_harness_page(&owner, Some("cursor-a"), &empty, Vec::new())
         .await
         .unwrap();
     // The next idle or live-only window reuses the null input cursor of the first page; it
@@ -1926,11 +1966,11 @@ async fn unretained_empty_pages_extend_a_recurring_null_cursor_without_losing_re
     let mut idle = empty.clone();
     idle.status.activity = bcode_harness_models::HarnessActivity::Unknown;
     sessions
-        .commit_external_harness_page(&owner, None, &idle)
+        .commit_external_harness_page(&owner, None, &idle, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, None, &idle)
+        .commit_external_harness_page(&owner, None, &idle, Vec::new())
         .await
         .unwrap();
     // Evidence still follows the current predecessor; a stale predecessor stays refused.
@@ -1942,12 +1982,12 @@ async fn unretained_empty_pages_extend_a_recurring_null_cursor_without_losing_re
     later.observations[0].observation_id = "cursor-b".into();
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("cursor-a"), &later)
+            .commit_external_harness_page(&owner, Some("cursor-a"), &later, Vec::new())
             .await
             .is_err()
     );
     sessions
-        .commit_external_harness_page(&owner, None, &later)
+        .commit_external_harness_page(&owner, None, &later, Vec::new())
         .await
         .unwrap();
     let state = sessions
@@ -2005,7 +2045,7 @@ async fn retention_context_reads_exact_previous_page_and_committed_requests() {
             .unwrap(),
     });
     sessions
-        .commit_external_harness_page(&owner, None, &page)
+        .commit_external_harness_page(&owner, None, &page, Vec::new())
         .await
         .unwrap();
     let first = sessions
@@ -2080,7 +2120,7 @@ async fn retention_context_reads_exact_previous_page_and_committed_requests() {
         execution_work(None, HarnessWorkState::Completed),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("context-work"), &without_metadata)
+        .commit_external_harness_page(&owner, Some("context-work"), &without_metadata, Vec::new())
         .await
         .unwrap();
     assert!(
@@ -2127,7 +2167,7 @@ async fn retention_hydration_damage_is_unavailable_not_indexed_absence() {
             .unwrap(),
     });
     sessions
-        .commit_external_harness_page(&owner, None, &page)
+        .commit_external_harness_page(&owner, None, &page, Vec::new())
         .await
         .unwrap();
     let before = sessions
@@ -2216,7 +2256,7 @@ async fn native_hydration_uses_exact_canonical_reference_and_ack_digest() {
     };
     work.retention = Some(retention.clone());
     sessions
-        .commit_external_harness_page(&owner, None, &work)
+        .commit_external_harness_page(&owner, None, &work, Vec::new())
         .await
         .unwrap();
     let ack = sessions
@@ -2239,7 +2279,7 @@ async fn native_hydration_uses_exact_canonical_reference_and_ack_digest() {
         execution_work(Some(execution_attempt()), HarnessWorkState::Completed),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("hydrate-running"), &completed)
+        .commit_external_harness_page(&owner, Some("hydrate-running"), &completed, Vec::new())
         .await
         .unwrap();
     let request = HarnessHydrationRequest {
@@ -2276,7 +2316,7 @@ async fn native_hydration_uses_exact_canonical_reference_and_ack_digest() {
         native_turn_id: "hydrated-turn".into(),
     };
     sessions
-        .commit_external_harness_page(&owner, Some("hydrate-completed"), &acceptance)
+        .commit_external_harness_page(&owner, Some("hydrate-completed"), &acceptance, Vec::new())
         .await
         .unwrap();
     let turn_request = HarnessHydrationRequest {
@@ -2340,7 +2380,7 @@ async fn inventory_item_reads_bind_identity_scope_kind_and_retained_revision() {
         execution_work(Some(execution_attempt()), HarnessWorkState::Running),
     );
     sessions
-        .commit_external_harness_page(&owner, None, &running)
+        .commit_external_harness_page(&owner, None, &running, Vec::new())
         .await
         .unwrap();
     let page = sessions
@@ -2353,7 +2393,7 @@ async fn inventory_item_reads_bind_identity_scope_kind_and_retained_revision() {
         execution_work(Some(execution_attempt()), HarnessWorkState::Completed),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("item-running"), &completed)
+        .commit_external_harness_page(&owner, Some("item-running"), &completed, Vec::new())
         .await
         .unwrap();
     let retained = sessions
@@ -2441,7 +2481,7 @@ async fn inventory_pages_retain_more_than_32_uncorrelated_obligations_without_li
         }
         let page = execution_page(&owner, &format!("unknown-page-{index}"), work);
         sessions
-            .commit_external_harness_page(&owner, after.as_deref(), &page)
+            .commit_external_harness_page(&owner, after.as_deref(), &page, Vec::new())
             .await
             .unwrap();
         after = page.next_after;
@@ -2487,6 +2527,7 @@ async fn inventory_observed_notification_requires_verified_terminal_continuation
             &owner,
             None,
             &execution_page(&owner, "observed-source", work),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2511,7 +2552,7 @@ async fn inventory_observed_notification_requires_verified_terminal_continuation
     };
     let linked = execution_page(&owner, "verified-follow-up", continuation);
     sessions
-        .commit_external_harness_page(&owner, Some("observed-source"), &linked)
+        .commit_external_harness_page(&owner, Some("observed-source"), &linked, Vec::new())
         .await
         .unwrap();
     let after = sessions
@@ -2546,6 +2587,7 @@ async fn inventory_notification_discharge_requires_exact_origin_and_complete_cov
             &owner,
             None,
             &execution_page(&owner, "exact-source", work.clone()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2562,6 +2604,7 @@ async fn inventory_notification_discharge_requires_exact_origin_and_complete_cov
             &owner,
             Some("exact-source"),
             &execution_page(&owner, "no-coverage", continuation.clone()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2580,6 +2623,7 @@ async fn inventory_notification_discharge_requires_exact_origin_and_complete_cov
             &owner,
             Some("no-coverage"),
             &execution_page(&owner, "coverage-only", coverage),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2593,6 +2637,7 @@ async fn inventory_notification_discharge_requires_exact_origin_and_complete_cov
             &owner,
             Some("coverage-only"),
             &execution_page(&owner, "verified-chain", continuation),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2616,6 +2661,7 @@ async fn inventory_notification_discharge_requires_exact_origin_and_complete_cov
             &owner,
             Some("verified-chain"),
             &execution_page(&owner, "duplicate-source", work),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -2651,6 +2697,7 @@ async fn inventory_notification_discharge_is_independent_of_evidence_order() {
                 &owner,
                 None,
                 &execution_page(&owner, "pending-source", work.clone()),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -2691,6 +2738,7 @@ async fn inventory_notification_discharge_is_independent_of_evidence_order() {
                     &owner,
                     Some(after),
                     &execution_page(&owner, id, event.clone()),
+                    Vec::new(),
                 )
                 .await
                 .unwrap();
@@ -2722,6 +2770,7 @@ async fn inventory_notification_discharge_is_independent_of_evidence_order() {
                 &owner,
                 Some(after),
                 &execution_page(&owner, "repeated-continuation", continuation),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -2940,7 +2989,7 @@ async fn inventory_notification_gate_requires_complete_pages_and_observations() 
                     }
                 }
                 sessions
-                    .commit_external_harness_page(&owner, after, &page)
+                    .commit_external_harness_page(&owner, after, &page, Vec::new())
                     .await
                     .unwrap();
                 after = Some(ids[index]);
@@ -2964,6 +3013,7 @@ async fn inventory_notification_gate_requires_complete_pages_and_observations() 
                         "complete-replacement",
                         events[damaged_event].clone(),
                     ),
+                    Vec::new(),
                 )
                 .await
                 .unwrap();
@@ -2994,7 +3044,12 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
         continuations: HarnessTrackingCoverage::Complete,
     };
     sessions
-        .commit_external_harness_page(&owner, None, &execution_page(&owner, "dedup-source", work))
+        .commit_external_harness_page(
+            &owner,
+            None,
+            &execution_page(&owner, "dedup-source", work),
+            Vec::new(),
+        )
         .await
         .unwrap();
     sessions
@@ -3002,6 +3057,7 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
             &owner,
             Some("dedup-source"),
             &execution_page(&owner, "dedup-coverage", coverage.clone()),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3020,6 +3076,7 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
                 &owner,
                 Some(after),
                 &execution_page(&owner, id, continuation),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3039,7 +3096,7 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
     let mut partial = execution_page(&owner, "coverage-revoked", coverage.clone());
     partial.observations[0].completeness = HarnessCompleteness::Partial;
     sessions
-        .commit_external_harness_page(&owner, Some(after), &partial)
+        .commit_external_harness_page(&owner, Some(after), &partial, Vec::new())
         .await
         .unwrap();
     let current = sessions
@@ -3077,6 +3134,7 @@ async fn inventory_notification_gate_deduplicates_sources_and_pins_coverage() {
             &owner,
             Some("coverage-revoked"),
             &execution_page(&owner, "coverage-restored", coverage),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -3115,7 +3173,7 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
         let observation_id = format!("paged-observation-{index}");
         let page = execution_page(&owner, &observation_id, work);
         sessions
-            .commit_external_harness_page(&owner, after.as_deref(), &page)
+            .commit_external_harness_page(&owner, after.as_deref(), &page, Vec::new())
             .await
             .unwrap();
         after = page.next_after;
@@ -3153,7 +3211,7 @@ async fn inventory_pages_pin_more_than_1024_same_attempt_identities_across_resta
     }
     let page = execution_page(&owner, "paged-concurrent-update", update);
     sessions
-        .commit_external_harness_page(&owner, after.as_deref(), &page)
+        .commit_external_harness_page(&owner, after.as_deref(), &page, Vec::new())
         .await
         .unwrap();
     sessions
@@ -3291,14 +3349,14 @@ async fn execution_evidence_survives_long_prefix_empty_snapshot_and_process_loss
             })
             .collect();
         sessions
-            .commit_external_harness_page(&owner, cursor.as_deref(), &prefix)
+            .commit_external_harness_page(&owner, cursor.as_deref(), &prefix, Vec::new())
             .await
             .unwrap();
         cursor = prefix.next_after;
     }
     let terminal = execution_page(&owner, "foreground", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, cursor.as_deref(), &terminal)
+        .commit_external_harness_page(&owner, cursor.as_deref(), &terminal, Vec::new())
         .await
         .unwrap();
     let work = execution_page(
@@ -3307,7 +3365,7 @@ async fn execution_evidence_survives_long_prefix_empty_snapshot_and_process_loss
         execution_work(None, HarnessWorkState::Running),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("foreground"), &work)
+        .commit_external_harness_page(&owner, Some("foreground"), &work, Vec::new())
         .await
         .unwrap();
     let coverage = execution_page(
@@ -3320,14 +3378,14 @@ async fn execution_evidence_survives_long_prefix_empty_snapshot_and_process_loss
         },
     );
     sessions
-        .commit_external_harness_page(&owner, Some("work-running"), &coverage)
+        .commit_external_harness_page(&owner, Some("work-running"), &coverage, Vec::new())
         .await
         .unwrap();
     let mut empty = page(&owner);
     empty.observations.clear();
     empty.next_after = Some("empty".into());
     sessions
-        .commit_external_harness_page(&owner, Some("coverage"), &empty)
+        .commit_external_harness_page(&owner, Some("coverage"), &empty, Vec::new())
         .await
         .unwrap();
     let unknown = execution_page(
@@ -3336,7 +3394,7 @@ async fn execution_evidence_survives_long_prefix_empty_snapshot_and_process_loss
         execution_work(None, HarnessWorkState::Unknown),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("empty"), &unknown)
+        .commit_external_harness_page(&owner, Some("empty"), &unknown, Vec::new())
         .await
         .unwrap();
     let foreign = manager(root.path());
@@ -3395,24 +3453,24 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, None, &invalid)
+            .commit_external_harness_page(&owner, None, &invalid, Vec::new())
             .await
             .is_err()
     );
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     // Exact retained poll retry remains idempotent; a late conflicting outcome does not.
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     let duplicate = execution_page(&owner, "duplicate-terminal", execution_terminal());
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("terminal"), &duplicate)
+            .commit_external_harness_page(&owner, Some("terminal"), &duplicate, Vec::new())
             .await
             .is_err()
     );
@@ -3423,7 +3481,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     let invalid = execution_page(&owner, "late-terminal", changed);
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("terminal"), &invalid)
+            .commit_external_harness_page(&owner, Some("terminal"), &invalid, Vec::new())
             .await
             .is_err()
     );
@@ -3433,7 +3491,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
         execution_work(Some(execution_attempt()), HarnessWorkState::Completed),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("terminal"), &completed)
+        .commit_external_harness_page(&owner, Some("terminal"), &completed, Vec::new())
         .await
         .unwrap();
     let mut reused = execution_work(Some(execution_attempt()), HarnessWorkState::Running);
@@ -3443,7 +3501,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     let reused = execution_page(&owner, "native-task-reused", reused);
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("work-completed"), &reused)
+            .commit_external_harness_page(&owner, Some("work-completed"), &reused, Vec::new())
             .await
             .is_err()
     );
@@ -3454,7 +3512,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("work-completed"), &reopened)
+            .commit_external_harness_page(&owner, Some("work-completed"), &reopened, Vec::new())
             .await
             .is_err()
     );
@@ -3465,7 +3523,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("work-completed"), &uncorrelated)
+            .commit_external_harness_page(&owner, Some("work-completed"), &uncorrelated, Vec::new())
             .await
             .is_err()
     );
@@ -3483,7 +3541,7 @@ async fn execution_rejects_forged_origins_terminal_overwrite_and_reused_work() {
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("work-completed"), &invalid)
+            .commit_external_harness_page(&owner, Some("work-completed"), &invalid, Vec::new())
             .await
             .is_err()
     );
@@ -3499,7 +3557,7 @@ async fn execution_monotonic_enrichment_preserves_identity_and_rejects_reassignm
     }
     let roster = execution_page(&owner, "roster", roster);
     sessions
-        .commit_external_harness_page(&owner, None, &roster)
+        .commit_external_harness_page(&owner, None, &roster, Vec::new())
         .await
         .unwrap();
     let enriched = execution_page(
@@ -3508,7 +3566,7 @@ async fn execution_monotonic_enrichment_preserves_identity_and_rejects_reassignm
         execution_work(Some(execution_attempt()), HarnessWorkState::Running),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("roster"), &enriched)
+        .commit_external_harness_page(&owner, Some("roster"), &enriched, Vec::new())
         .await
         .unwrap();
     let evidence = sessions
@@ -3530,7 +3588,7 @@ async fn execution_monotonic_enrichment_preserves_identity_and_rejects_reassignm
     let downgraded = execution_page(&owner, "downgraded", downgraded);
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("enriched"), &downgraded)
+            .commit_external_harness_page(&owner, Some("enriched"), &downgraded, Vec::new())
             .await
             .is_err()
     );
@@ -3541,7 +3599,7 @@ async fn execution_monotonic_enrichment_preserves_identity_and_rejects_reassignm
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("enriched"), &reassigned)
+            .commit_external_harness_page(&owner, Some("enriched"), &reassigned, Vec::new())
             .await
             .is_err()
     );
@@ -3590,7 +3648,7 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
         binding: binding.clone(),
     };
     sessions
-        .commit_external_harness_page(&owner, None, &confirmation)
+        .commit_external_harness_page(&owner, None, &confirmation, Vec::new())
         .await
         .unwrap();
     let mut cursor = "confirmed".to_owned();
@@ -3639,6 +3697,7 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
                 &owner,
                 Some(&cursor),
                 &execution_page(&owner, &next, running.clone()),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3662,6 +3721,7 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
                 &owner,
                 Some(&cursor),
                 &execution_page(&owner, &next, running),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3681,6 +3741,7 @@ async fn execution_many_completed_origins_remain_exactly_readable_without_global
                 &owner,
                 Some(&cursor),
                 &execution_page(&owner, &next, terminal),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3760,7 +3821,7 @@ async fn execution_uncorrelated_retirement_requires_terminal_and_no_notification
     let (sessions, owner) = execution_fixture(root.path()).await;
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     let mut cursor = "terminal".to_owned();
@@ -3783,6 +3844,7 @@ async fn execution_uncorrelated_retirement_requires_terminal_and_no_notification
                 &owner,
                 Some(&cursor),
                 &execution_page(&owner, &next, event),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3794,7 +3856,7 @@ async fn execution_uncorrelated_retirement_requires_terminal_and_no_notification
         execution_work(None, HarnessWorkState::Completed),
     );
     sessions
-        .commit_external_harness_page(&owner, Some(&cursor), &pending)
+        .commit_external_harness_page(&owner, Some(&cursor), &pending, Vec::new())
         .await
         .unwrap();
     let mut observed = execution_work(None, HarnessWorkState::Completed);
@@ -3803,7 +3865,7 @@ async fn execution_uncorrelated_retirement_requires_terminal_and_no_notification
     }
     let observed = execution_page(&owner, "observed-notification", observed);
     sessions
-        .commit_external_harness_page(&owner, Some("pending-notification"), &observed)
+        .commit_external_harness_page(&owner, Some("pending-notification"), &observed, Vec::new())
         .await
         .unwrap();
     let evidence = sessions
@@ -3836,7 +3898,7 @@ async fn execution_current_inventory_corruption_fails_without_replay() {
     let (sessions, owner) = execution_fixture(root.path()).await;
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     let pending = execution_page(
@@ -3845,7 +3907,7 @@ async fn execution_current_inventory_corruption_fails_without_replay() {
         execution_work(None, HarnessWorkState::Running),
     );
     sessions
-        .commit_external_harness_page(&owner, Some("terminal"), &pending)
+        .commit_external_harness_page(&owner, Some("terminal"), &pending, Vec::new())
         .await
         .unwrap();
     sessions
@@ -3910,7 +3972,7 @@ async fn execution_batched_transitions_return_final_state_and_resolved_attention
         .observations
         .extend([running, completed, notified.clone()]);
     sessions
-        .commit_external_harness_page(&owner, None, &batch)
+        .commit_external_harness_page(&owner, None, &batch, Vec::new())
         .await
         .unwrap();
     let evidence = sessions
@@ -3938,6 +4000,7 @@ async fn execution_batched_transitions_return_final_state_and_resolved_attention
                 &owner,
                 Some(&cursor),
                 &execution_page(&owner, &next, updated.clone()),
+                Vec::new(),
             )
             .await
             .unwrap();
@@ -3962,7 +4025,7 @@ async fn execution_batched_transitions_return_final_state_and_resolved_attention
     );
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some(&cursor), &reopened)
+            .commit_external_harness_page(&owner, Some(&cursor), &reopened, Vec::new())
             .await
             .is_err()
     );
@@ -3974,7 +4037,7 @@ async fn execution_attention_tracks_pending_and_acknowledged_interaction() {
     let (sessions, owner) = execution_fixture(root.path()).await;
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     let mut question = page(&owner);
@@ -3996,7 +4059,7 @@ async fn execution_attention_tracks_pending_and_acknowledged_interaction() {
     };
     question.status.attention = HarnessAttention::Approval;
     sessions
-        .commit_external_harness_page(&owner, Some("terminal"), &question)
+        .commit_external_harness_page(&owner, Some("terminal"), &question, Vec::new())
         .await
         .unwrap();
     let evidence = sessions
@@ -4021,7 +4084,10 @@ async fn execution_attention_tracks_pending_and_acknowledged_interaction() {
                 request_id: "question".into(),
                 session_id: owner.session_id.to_string(),
                 generation: owner.generation,
-                value: HarnessResponseValue::Approval { approved: true },
+                value: HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
             },
         },
     };
@@ -4077,7 +4143,7 @@ async fn execution_snapshot_rejects_physical_and_cardinality_overflow_without_re
     let (sessions, owner) = execution_fixture(root.path()).await;
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     sessions
@@ -4131,7 +4197,7 @@ async fn execution_missing_projection_fails_without_hidden_replay() {
     let (sessions, owner) = execution_fixture(root.path()).await;
     let terminal = execution_page(&owner, "terminal", execution_terminal());
     sessions
-        .commit_external_harness_page(&owner, None, &terminal)
+        .commit_external_harness_page(&owner, None, &terminal, Vec::new())
         .await
         .unwrap();
     sessions
@@ -4182,7 +4248,7 @@ async fn execution_inventory_is_bounded_and_continuation_is_not_notification() {
     }
     let work = execution_page(&owner, "work", work);
     sessions
-        .commit_external_harness_page(&owner, None, &work)
+        .commit_external_harness_page(&owner, None, &work, Vec::new())
         .await
         .unwrap();
     let continuation = execution_page(
@@ -4198,7 +4264,7 @@ async fn execution_inventory_is_bounded_and_continuation_is_not_notification() {
         },
     );
     sessions
-        .commit_external_harness_page(&owner, Some("work"), &continuation)
+        .commit_external_harness_page(&owner, Some("work"), &continuation, Vec::new())
         .await
         .unwrap();
     let evidence = sessions
@@ -4236,7 +4302,7 @@ async fn execution_inventory_is_bounded_and_continuation_is_not_notification() {
         let next = format!("bounded-{index}");
         let next_page = execution_page(&owner, &next, event);
         sessions
-            .commit_external_harness_page(&owner, Some(&cursor), &next_page)
+            .commit_external_harness_page(&owner, Some(&cursor), &next_page, Vec::new())
             .await
             .unwrap();
         cursor = next;
@@ -4253,7 +4319,7 @@ async fn execution_inventory_is_bounded_and_continuation_is_not_notification() {
     }
     let overflow = execution_page(&owner, "overflow", event);
     sessions
-        .commit_external_harness_page(&owner, Some(&cursor), &overflow)
+        .commit_external_harness_page(&owner, Some(&cursor), &overflow, Vec::new())
         .await
         .unwrap();
     let scope = HarnessInventoryScope::Attempt(execution_attempt());
@@ -4315,7 +4381,7 @@ async fn withdrawn_interaction_is_no_longer_answerable() {
         },
     };
     sessions
-        .commit_external_harness_page(&owner, None, &question)
+        .commit_external_harness_page(&owner, None, &question, Vec::new())
         .await
         .unwrap();
     assert!(
@@ -4333,7 +4399,7 @@ async fn withdrawn_interaction_is_no_longer_answerable() {
         request_id: "question".into(),
     };
     sessions
-        .commit_external_harness_page(&owner, Some("question"), &withdrawn)
+        .commit_external_harness_page(&owner, Some("question"), &withdrawn, Vec::new())
         .await
         .unwrap();
     assert_eq!(
@@ -4355,7 +4421,10 @@ async fn withdrawn_interaction_is_no_longer_answerable() {
                 request_id: "question".into(),
                 session_id: owner.session_id.to_string(),
                 generation: owner.generation,
-                value: HarnessResponseValue::Approval { approved: true },
+                value: HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
             },
         },
     };
@@ -4407,7 +4476,7 @@ async fn native_live_text_without_a_durable_segment_retires_when_the_turn_ends()
         text: "interrupted".into(),
     };
     sessions
-        .commit_external_harness_page(&owner, None, &ended)
+        .commit_external_harness_page(&owner, None, &ended, Vec::new())
         .await
         .unwrap();
     let attached = sessions
@@ -4582,7 +4651,7 @@ async fn native_usage_is_authoritative_session_usage_across_reopen() {
     ]);
     let mut subscription = sessions.subscribe_session_events(session_id).await.unwrap();
     sessions
-        .commit_external_harness_page(&owner, None, &native)
+        .commit_external_harness_page(&owner, None, &native, Vec::new())
         .await
         .unwrap();
     // Attached clients receive the refreshed authoritative totals with the native page.
@@ -4597,7 +4666,7 @@ async fn native_usage_is_authoritative_session_usage_across_reopen() {
     assert_eq!(live_totals.totals_micros.get("USD"), Some(&1_234));
     // An identical redelivery of the committed page is not counted again.
     sessions
-        .commit_external_harness_page(&owner, None, &native)
+        .commit_external_harness_page(&owner, None, &native, Vec::new())
         .await
         .unwrap();
     let native_tokens = 2 * (100 + 1_000 + 10 + 20);
@@ -4680,7 +4749,7 @@ async fn conflicting_native_usage_for_one_observation_is_rejected() {
     let mut first = page(&owner);
     first.observations = vec![native_usage(session_id, "result", Some(5))];
     sessions
-        .commit_external_harness_page(&owner, None, &first)
+        .commit_external_harness_page(&owner, None, &first, Vec::new())
         .await
         .unwrap();
     let mut conflicting = first.clone();
@@ -4696,7 +4765,7 @@ async fn conflicting_native_usage_for_one_observation_is_rejected() {
     };
     assert!(
         sessions
-            .commit_external_harness_page(&owner, Some("native-cursor"), &conflicting)
+            .commit_external_harness_page(&owner, Some("native-cursor"), &conflicting, Vec::new())
             .await
             .is_err()
     );
@@ -4821,7 +4890,12 @@ async fn history_pages_aggregate_events_resume_mid_event_and_skip_empty_events()
     let mut after: Option<&str> = None;
     for (cursor, ids) in events {
         sessions
-            .commit_external_harness_page(&owner, after, &history_page(&owner, cursor, ids))
+            .commit_external_harness_page(
+                &owner,
+                after,
+                &history_page(&owner, cursor, ids),
+                Vec::new(),
+            )
             .await
             .unwrap();
         after = Some(cursor);

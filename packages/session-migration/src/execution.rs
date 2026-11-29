@@ -451,17 +451,17 @@ fn decode_for_migration(
     {
         return envelope.decode_child_session_created();
     }
-    // Schemas 51 through 59 are representation-compatible except for child creation above
+    // Schemas 51 through 60 are representation-compatible except for child creation above
     // (schema 56 is reserved and rejected as unreleased before this point).
     // Schema 53 external observations retain their original evidence class: replay must never
     // promote a result, acceptance or settlement into a newly introduced terminal disposition.
     // Preserve recorded usage and all admission identities rather than applying older policy.
-    if matches!(envelope.schema_version(), 51..=59)
+    if matches!(envelope.schema_version(), 51..=60)
         && crate::is_released_event_kind_schema(source_kind, envelope.schema_version())
         && crate::RELEASED_EVENT_VARIANTS.iter().any(|variant| {
             variant.kind == source_kind
                 && (variant.treatment == crate::ReleasedEventTreatment::CurrentEquivalent
-                    || (matches!(envelope.schema_version(), 53..=59)
+                    || (matches!(envelope.schema_version(), 53..=60)
                         && variant.treatment == crate::ReleasedEventTreatment::ExplicitConversion))
         })
     {
@@ -772,7 +772,7 @@ mod tests {
     fn schema_52_fixture_migrates_losslessly_without_creating_checkpoints() {
         let plan = crate::plan_writer_epoch_migration(16).expect("known lossless upgrade");
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 12);
+        assert_eq!(plan.steps.len(), 13);
         assert_eq!(plan.steps[0].id, "session-writer-epoch-16-to-17");
         assert_eq!(plan.steps[1].id, "session-writer-epoch-17-to-18");
         assert_eq!(plan.steps[2].id, "session-writer-epoch-18-to-19");
@@ -785,6 +785,7 @@ mod tests {
         assert_eq!(plan.steps[9].id, "session-writer-epoch-26-to-27");
         assert_eq!(plan.steps[10].id, "session-writer-epoch-27-to-28");
         assert_eq!(plan.steps[11].id, "session-writer-epoch-28-to-29");
+        assert_eq!(plan.steps[12].id, "session-writer-epoch-29-to-30");
         let fixture = include_str!("../fixtures/stores/epoch-16-schema-52-events.jsonl");
         let mut seen = BTreeSet::new();
         for payload in fixture.lines() {
@@ -1094,8 +1095,8 @@ mod tests {
         let HistoricalDecode::Converted { event, metadata } = decoded else {
             panic!("historical usage should be migration-owned conversion");
         };
-        assert_eq!(crate::CURRENT_EVENT_SCHEMA, 60);
-        assert_eq!(crate::LATEST_HISTORICAL_EVENT_SCHEMA, 59);
+        assert_eq!(crate::CURRENT_EVENT_SCHEMA, 61);
+        assert_eq!(crate::LATEST_HISTORICAL_EVENT_SCHEMA, 60);
         // Classification preserves the source envelope; canonical normalization alone
         // advances its schema after historical semantics have been interpreted.
         assert_eq!(event.schema_version, metadata.source_schema);
@@ -1945,7 +1946,7 @@ mod tests {
         };
         assert_eq!(account_reference.as_deref(), Some("account"));
 
-        let current = decode_for_migration(&model_changed(60, Some("account")), decode_current)
+        let current = decode_for_migration(&model_changed(61, Some("account")), decode_current)
             .expect("current account selection");
         assert!(matches!(current, HistoricalDecode::Current(_)));
     }
@@ -2037,10 +2038,103 @@ mod tests {
             user_message(60, "always_ask"),
             submission_accepted(60, "always_ask"),
         ] {
+            let decoded = decode_for_migration(&payload, decode_current)
+                .expect("released schema-60 always-ask admission migrates");
+            let HistoricalDecode::Converted { metadata, .. } = decoded else {
+                panic!("schema-60 admission is a released historical input");
+            };
+            assert_eq!(metadata.source_schema, 60);
+        }
+        for payload in [
+            user_message(61, "always_ask"),
+            submission_accepted(61, "always_ask"),
+        ] {
             let current = decode_for_migration(&payload, decode_current)
                 .expect("current always-ask admission");
             assert!(matches!(current, HistoricalDecode::Current(_)));
         }
+    }
+
+    #[test]
+    fn host_decisions_and_approval_reasons_require_schema_61_and_schema_60_pages_migrate() {
+        let decode_current = |payload: &str| {
+            serde_json::from_str::<SessionEvent>(payload).map_err(|e| e.to_string())
+        };
+        let page_line = include_str!("../fixtures/stores/epoch-19-schema-54-harness.jsonl")
+            .lines()
+            .find(|line| line.contains(r#""kind":"observation_page""#))
+            .expect("fixture observation page");
+        let observation_page = |schema: u16, host_decisions: Option<serde_json::Value>| {
+            let mut event: serde_json::Value = serde_json::from_str(page_line).unwrap();
+            event["schema_version"] = serde_json::json!(schema);
+            if let Some(host_decisions) = host_decisions {
+                event["kind"]["external_harness_operation"]["operation"]["record"]["host_decisions"] =
+                    host_decisions;
+            }
+            event.to_string()
+        };
+        let decisions = serde_json::json!([{
+            "request_id": "approval",
+            "approved": false,
+            "decided_by": "agent_policy",
+            "reason": "denied by agent policy",
+        }]);
+        let approval_response = |schema: u16| {
+            serde_json::json!({
+                "schema_version": schema,
+                "sequence": 3,
+                "timestamp_ms": 1,
+                "session_id": SESSION_ID,
+                "kind": { "external_harness_operation": { "operation": {
+                    "version": 1,
+                    "record": {
+                        "kind": "delivery_claimed",
+                        "request": { "kind": {
+                            "operation": "respond",
+                            "request": { "response": { "value": {
+                                "kind": "approval",
+                                "approved": false,
+                                "reason": "not in this repository",
+                            }}},
+                        }},
+                    },
+                }}},
+            })
+            .to_string()
+        };
+
+        for schema in [59, 60] {
+            for payload in [
+                observation_page(schema, Some(decisions.clone())),
+                approval_response(schema),
+            ] {
+                assert!(matches!(
+                    decode_for_migration(&payload, decode_current),
+                    Err(HistoricalSessionEventError::InvalidEvent { schema_version, reason, .. })
+                        if schema_version == schema && reason.contains("event schema 61")
+                ));
+            }
+        }
+        assert!(!matches!(
+            decode_for_migration(&approval_response(61), decode_current),
+            Err(HistoricalSessionEventError::InvalidEvent { reason, .. })
+                if reason.contains("event schema 61")
+        ));
+
+        for payload in [
+            observation_page(60, None),
+            observation_page(60, Some(serde_json::json!([]))),
+        ] {
+            let decoded = decode_for_migration(&payload, decode_current)
+                .expect("released schema-60 observation page migrates");
+            let HistoricalDecode::Converted { metadata, .. } = decoded else {
+                panic!("schema-60 page is a released historical input");
+            };
+            assert_eq!(metadata.source_schema, 60);
+        }
+        let current = decode_for_migration(&observation_page(61, Some(decisions)), decode_current)
+            .expect("current host-decided page");
+        assert!(matches!(current, HistoricalDecode::Current(_)));
     }
 
     #[test]
@@ -2217,7 +2311,7 @@ mod tests {
         assert!(normalized.metric_counter.is_none());
         let plan = crate::plan_writer_epoch_migration(17).unwrap();
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 11);
+        assert_eq!(plan.steps.len(), 12);
     }
 
     #[test]
@@ -3297,12 +3391,17 @@ mod tests {
                     id: "session-writer-epoch-28-to-29",
                     source_writer_epoch: 28,
                     target_writer_epoch: 29,
+                },
+                crate::MigrationStepDescriptor {
+                    id: "session-writer-epoch-29-to-30",
+                    source_writer_epoch: 29,
+                    target_writer_epoch: 30,
                 }
             ]
         );
         let plan = crate::plan_writer_epoch_migration(19).unwrap();
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 9);
+        assert_eq!(plan.steps.len(), 10);
         assert_eq!(
             plan.steps[0],
             crate::MigrationStepDescriptor {
@@ -3313,10 +3412,10 @@ mod tests {
         );
         assert_eq!(plan.steps[1..], latest.steps);
         let old = crate::plan_writer_epoch_migration(18).unwrap();
-        assert_eq!(old.steps.len(), 10);
+        assert_eq!(old.steps.len(), 11);
         assert_eq!(old.steps[0].id, "session-writer-epoch-18-to-19");
         assert_eq!(old.steps[1..], plan.steps);
-        assert_eq!(crate::CURRENT_EVENT_SCHEMA, 60);
+        assert_eq!(crate::CURRENT_EVENT_SCHEMA, 61);
         assert!(matches!(
             crate::plan_writer_epoch_migration_with_registry(21, 20, &crate::MIGRATION_STEPS),
             Err(crate::MigrationPlanError::FutureWriter { .. })

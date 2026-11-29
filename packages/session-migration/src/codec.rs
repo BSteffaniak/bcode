@@ -243,6 +243,7 @@ impl HistoricalEnvelope {
             });
         }
         self.validate_delegation_compatibility(event_kind, payload)?;
+        self.validate_host_decision_compatibility(event_kind, payload)?;
         if self.schema_version <= 55
             && event_kind == "external_harness_operation"
             && payload
@@ -282,6 +283,32 @@ impl HistoricalEnvelope {
                 schema_version: self.schema_version,
                 event_kind: event_kind.to_owned(),
                 reason: "always-ask turn permission mode requires event schema 60".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Reject host approval decisions and approval reasons before schema 61.
+    fn validate_host_decision_compatibility(
+        &self,
+        event_kind: &str,
+        payload: &serde_json::Value,
+    ) -> Result<(), HistoricalSessionEventError> {
+        if self.schema_version > 60 || event_kind != "external_harness_operation" {
+            return Ok(());
+        }
+        let host_decisions = payload
+            .pointer("/operation/record/host_decisions")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|decisions| !decisions.is_empty());
+        let approval_reason = payload
+            .pointer("/operation/record/request/kind/request/response/value/reason")
+            .is_some_and(|reason| !reason.is_null());
+        if host_decisions || approval_reason {
+            return Err(HistoricalSessionEventError::InvalidEvent {
+                schema_version: self.schema_version,
+                event_kind: event_kind.to_owned(),
+                reason: "host approval decisions require event schema 61".into(),
             });
         }
         Ok(())

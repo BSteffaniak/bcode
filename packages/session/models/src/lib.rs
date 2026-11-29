@@ -95,7 +95,9 @@ pub trait SessionCompactionRecoveryDiscoveryApplication: Sync {
 /// Epoch 28 (schema 59) fences explicit account references and their required state projection.
 /// Epoch 29 (schema 60) fences native delegation intents in child creation and the
 /// `always_ask` turn permission mode, which older writers would misread or drop.
-pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 = 29;
+/// Epoch 30 (schema 61) fences host approval decisions committed with observation pages and
+/// reasons given with approval answers, which older writers would drop.
+pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 = 30;
 
 /// Identifies retained turn observations in the existing system-message text contract.
 ///
@@ -1552,7 +1554,9 @@ mod checked_tool_projection_tests {
 /// Schema 59 persists the exact account reference accompanying an explicit model selection.
 /// Schema 60 retains native delegation intents in child creation and admits the `always_ask`
 /// turn permission mode.
-pub const CURRENT_SESSION_EVENT_SCHEMA_VERSION: u16 = 60;
+/// Schema 61 retains host approval decisions committed with managed observation pages and the
+/// reason given with an approval answer.
+pub const CURRENT_SESSION_EVENT_SCHEMA_VERSION: u16 = 61;
 
 /// Stable persisted event kinds emitted by the current session schema.
 ///

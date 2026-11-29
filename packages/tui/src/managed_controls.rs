@@ -206,8 +206,14 @@ pub fn parse_native_response(text: &str) -> Result<HarnessResponseValue, String>
     let verb = words.next().ok_or_else(|| USAGE.to_owned())?;
     let rest = words.collect::<Vec<_>>();
     match (verb, rest.as_slice()) {
-        ("approve", []) => Ok(HarnessResponseValue::Approval { approved: true }),
-        ("deny", []) => Ok(HarnessResponseValue::Approval { approved: false }),
+        ("approve", []) => Ok(HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        }),
+        ("deny", []) => Ok(HarnessResponseValue::Approval {
+            approved: false,
+            reason: Some(bcode_session_view::external_projection::USER_DENIAL_REASON.to_owned()),
+        }),
         ("cancel", []) => Ok(HarnessResponseValue::Cancel),
         ("answer", [choice, text @ ..]) => Ok(HarnessResponseValue::Answer {
             choice_id: Some((*choice).to_owned()),
@@ -744,15 +750,25 @@ mod tests {
     fn native_respond_accepts_json_and_verbs() {
         assert_eq!(
             parse_native_response(r#"{"kind":"approval","approved":true}"#),
-            Ok(HarnessResponseValue::Approval { approved: true })
+            Ok(HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            })
         );
         assert_eq!(
             parse_native_response("approve"),
-            Ok(HarnessResponseValue::Approval { approved: true })
+            Ok(HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            })
         );
+        // The native agent learns the user refused it.
         assert_eq!(
             parse_native_response("deny"),
-            Ok(HarnessResponseValue::Approval { approved: false })
+            Ok(HarnessResponseValue::Approval {
+                approved: false,
+                reason: Some(bcode_session_view::external_projection::USER_DENIAL_REASON.into()),
+            })
         );
         assert_eq!(
             parse_native_response("answer b use this one"),

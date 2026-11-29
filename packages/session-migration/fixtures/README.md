@@ -65,6 +65,17 @@ from the schema-58 family matrix by changing only the outer schema. The explicit
 projection. Historical inputs at schema 59 or earlier that carry a delegation intent or an
 `always_ask` admission are rejected rather than guessed.
 
+## Writer-29 host-decision catch-up
+
+Writer 29 emitted event schema 60. Schema 61 / writer 30 adds the host approval decisions committed
+with a managed observation page at `external_harness_operation` `operation.record.host_decisions`,
+and the optional `reason` given with an approval answer in retained `respond` delivery requests.
+Neither adds a projection column. `stores/epoch-29-schema-60-events.jsonl` reconstructs the
+released schema-60 event representation from the schema-59 family matrix by changing only the
+outer schema. The explicit `session-writer-epoch-29-to-30` edge preserves canonical payloads and
+rebuilds every current projection. Historical inputs at schema 60 or earlier that carry host
+approval decisions or an approval reason are rejected rather than guessed.
+
 ## Confirmed schema-28 incident family
 
 Read-only inspection of the retained epoch-2 backup for incident session

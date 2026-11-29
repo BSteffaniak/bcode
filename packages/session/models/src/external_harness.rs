@@ -56,6 +56,35 @@ pub const SELECTED_OPEN_STORAGE_WRITER_EPOCH: u32 = 25;
 pub const NATIVE_PARITY_EVENT_SCHEMA_VERSION: u16 = 58;
 /// First writer epoch that may write native-parity records (old-writer fence).
 pub const NATIVE_PARITY_STORAGE_WRITER_EPOCH: u32 = 26;
+/// First event schema that may carry host approval decisions: approvals the host decided
+/// before they were shown, and reasons given with approval answers.
+pub const HOST_DECISION_EVENT_SCHEMA_VERSION: u16 = 61;
+/// First writer epoch that may write host approval decisions (old-writer fence).
+pub const HOST_DECISION_STORAGE_WRITER_EPOCH: u32 = 30;
+
+/// Who answered a native approval on the user's behalf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostApprovalAuthority {
+    /// The conversation's agent policy allowed or denied it.
+    AgentPolicy,
+    /// The session was in permission bypass.
+    PermissionBypass,
+}
+
+/// The host's answer to one native approval in a page, decided before the page was committed,
+/// so the request is never offered to the user. The host then delivers exactly this answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostApprovalDecision {
+    /// The approval interaction's request identity in the same page.
+    pub request_id: String,
+    pub approved: bool,
+    pub decided_by: HostApprovalAuthority,
+    /// Why, for the user and the native agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
 
 /// Whether one observation uses a representation introduced by the native-parity schema.
 #[must_use]
@@ -822,8 +851,43 @@ pub enum ExternalHarnessOperationRecord {
         instance: HarnessInstance,
         after: Option<String>,
         page: HarnessObservationPage,
+        /// Approvals in this page the host answered for the user, decided before commit.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        host_decisions: Vec<HostApprovalDecision>,
     },
 }
+/// Each decision answers a distinct approval interaction of the same page, with a bounded
+/// reason. Questions and assistance are never answered for the user this way.
+fn validate_host_decisions(
+    page: &HarnessObservationPage,
+    decisions: &[HostApprovalDecision],
+) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for decision in decisions {
+        if !seen.insert(decision.request_id.as_str()) {
+            return Err("duplicate host approval decision".into());
+        }
+        let answers_approval = page.observations.iter().any(|observation| {
+            matches!(
+                &observation.kind,
+                bcode_harness_models::HarnessObservationKind::Interaction { interaction }
+                    if interaction.kind == bcode_harness_models::HarnessInteractionKind::Approval
+                        && interaction.request_id == decision.request_id
+            )
+        });
+        if !answers_approval {
+            return Err("host decision does not answer an approval in its page".into());
+        }
+        if decision.reason.as_deref().is_some_and(|reason| {
+            reason.trim().is_empty()
+                || reason.len() > bcode_harness_models::MAX_HARNESS_REASON_BYTES
+        }) {
+            return Err("invalid host decision reason".into());
+        }
+    }
+    Ok(())
+}
+
 impl ExternalHarnessOperation {
     /// Validate version, shape, correlation and bounded serialization without retaining auth data.
     /// # Errors
@@ -883,9 +947,35 @@ impl ExternalHarnessOperation {
         }
     }
 
+    /// Whether this operation carries host approval decisions or an approval reason.
+    #[must_use]
+    pub const fn uses_host_decisions(&self) -> bool {
+        match &self.record {
+            ExternalHarnessOperationRecord::ObservationPage { host_decisions, .. } => {
+                !host_decisions.is_empty()
+            }
+            ExternalHarnessOperationRecord::DeliveryClaimed { request }
+            | ExternalHarnessOperationRecord::DeliveryCompleted { request, .. } => matches!(
+                &request.kind,
+                ExternalHarnessRequestKind::Respond {
+                    response: bcode_harness_models::HarnessResponse {
+                        value: bcode_harness_models::HarnessResponseValue::Approval {
+                            reason: Some(_),
+                            ..
+                        },
+                        ..
+                    },
+                    ..
+                }
+            ),
+            _ => false,
+        }
+    }
+
     /// Validate the event representation without inferring writer authority.
     /// # Errors
-    /// Rejects selected-open records before schema 57 and native-parity records before 58.
+    /// Rejects selected-open records before schema 57, native-parity records before 58 and
+    /// host approval decisions before 61.
     pub fn validate_event_schema(&self, schema_version: u16) -> Result<(), String> {
         self.validate()?;
         if self.is_selected_open() && schema_version < SELECTED_OPEN_EVENT_SCHEMA_VERSION {
@@ -893,6 +983,9 @@ impl ExternalHarnessOperation {
         }
         if self.requires_native_parity() && schema_version < NATIVE_PARITY_EVENT_SCHEMA_VERSION {
             return Err("native-parity event schema is unavailable".into());
+        }
+        if self.uses_host_decisions() && schema_version < HOST_DECISION_EVENT_SCHEMA_VERSION {
+            return Err("host-decision event schema is unavailable".into());
         }
         Ok(())
     }
@@ -914,6 +1007,12 @@ impl ExternalHarnessOperation {
                 || writer_epoch < NATIVE_PARITY_STORAGE_WRITER_EPOCH)
         {
             return Err("native-parity storage fence is unavailable".into());
+        }
+        if self.uses_host_decisions()
+            && (schema_version < HOST_DECISION_EVENT_SCHEMA_VERSION
+                || writer_epoch < HOST_DECISION_STORAGE_WRITER_EPOCH)
+        {
+            return Err("host-decision storage fence is unavailable".into());
         }
         Ok(())
     }
@@ -976,10 +1075,12 @@ impl ExternalHarnessOperation {
                 instance,
                 after,
                 page,
+                host_decisions,
             } => {
                 instance
                     .validate()
                     .map_err(|_| "invalid page instance".to_owned())?;
+                validate_host_decisions(page, host_decisions)?;
                 if !page.live.is_empty() {
                     return Err("transient live sidecar must be stripped before commit".into());
                 }
@@ -1040,6 +1141,39 @@ impl std::io::Write for Counter {
     }
 }
 
+/// Opening of the host note at the start of a message: `<bcode-host-note>` … then the message.
+///
+/// It tells a native agent which of its requests Bcode denied since its last message and why;
+/// native protocols that cannot carry a reason with a denial learn it this way.
+pub const HOST_NOTE_OPEN: &str = "<bcode-host-note>";
+/// Closing of the host note.
+pub const HOST_NOTE_CLOSE: &str = "</bcode-host-note>";
+
+/// `text` preceded by a host note listing `denials`, or `text` itself when there are none.
+#[must_use]
+pub fn with_host_note(denials: &[String], text: &str) -> String {
+    if denials.is_empty() {
+        return text.to_owned();
+    }
+    let mut note = format!(
+        "{HOST_NOTE_OPEN}\nBcode denied these requests since your last message; adjust your \
+approach instead of retrying them unchanged:"
+    );
+    for denial in denials {
+        note.push_str("\n- ");
+        note.push_str(denial.trim());
+    }
+    format!("{note}\n{HOST_NOTE_CLOSE}\n\n{text}")
+}
+
+/// The message without a leading host note, for display.
+#[must_use]
+pub fn split_host_note(text: &str) -> &str {
+    text.strip_prefix(HOST_NOTE_OPEN)
+        .and_then(|rest| rest.split_once(HOST_NOTE_CLOSE))
+        .map_or(text, |(_, message)| message.trim_start_matches('\n'))
+}
+
 /// Opening of the block announcing the conversation's Bcode agent to a native agent at the
 /// start of a message: `<bcode-agent name="NAME">` … `</bcode-agent>`, then the message.
 pub const AGENT_BLOCK_OPEN: &str = "<bcode-agent name=\"";
@@ -1059,6 +1193,30 @@ pub fn split_agent_block(text: &str) -> (Option<&str>, &str) {
         return (None, text);
     };
     (Some(name), message.trim_start_matches('\n'))
+}
+
+#[cfg(test)]
+mod host_note_tests {
+    use super::*;
+
+    #[test]
+    fn a_host_note_reaches_the_agent_and_is_hidden_from_display() {
+        assert_eq!(with_host_note(&[], "next"), "next");
+        let noted = with_host_note(&["Bash: `sed` is not allowed".to_owned()], "next");
+        assert!(noted.starts_with(HOST_NOTE_OPEN));
+        assert!(noted.contains("- Bash: `sed` is not allowed"));
+        assert_eq!(split_host_note(&noted), "next");
+        // With an agent block after the note, display strips both.
+        let both = with_host_note(
+            &["Write: denied".to_owned()],
+            "<bcode-agent name=\"Plan\">\nx\n</bcode-agent>\n\nhello",
+        );
+        assert_eq!(
+            split_agent_block(split_host_note(&both)),
+            (Some("Plan"), "hello")
+        );
+        assert_eq!(split_host_note("plain"), "plain");
+    }
 }
 
 #[cfg(test)]
@@ -1145,6 +1303,80 @@ mod native_parity_tests {
     }
 
     #[test]
+    fn host_decisions_answer_approvals_of_their_page_behind_their_fence() {
+        let owner = owner();
+        let approval = |request_id: &str, kind: bcode_harness_models::HarnessInteractionKind| {
+            HarnessObservationKind::Interaction {
+                interaction: bcode_harness_models::HarnessInteraction {
+                    request_id: request_id.into(),
+                    session_id: owner.session_id.to_string(),
+                    generation: owner.generation,
+                    kind,
+                    prompt: "Allow?".into(),
+                    scope: String::new(),
+                    choices: Vec::new(),
+                    tool_name: Some("Bash".into()),
+                    input_preview: None,
+                },
+            }
+        };
+        let decision = |request_id: &str, reason: Option<&str>| HostApprovalDecision {
+            request_id: request_id.into(),
+            approved: false,
+            decided_by: HostApprovalAuthority::AgentPolicy,
+            reason: reason.map(str::to_owned),
+        };
+        let page_with = |kind, decisions| {
+            operation(
+                &owner,
+                ExternalHarnessOperationRecord::ObservationPage {
+                    instance: instance(),
+                    after: None,
+                    page: page(&owner, kind),
+                    host_decisions: decisions,
+                },
+            )
+        };
+        let decided = page_with(
+            approval("r1", bcode_harness_models::HarnessInteractionKind::Approval),
+            vec![decision("r1", Some("not allowed"))],
+        );
+        decided.validate().unwrap();
+        assert!(decided.uses_host_decisions());
+        decided.validate_storage(61, 30).unwrap();
+        assert!(decided.validate_storage(60, 29).is_err());
+        assert!(decided.validate_event_schema(60).is_err());
+        // Without decisions the page needs no new fence.
+        let plain = page_with(
+            approval("r1", bcode_harness_models::HarnessInteractionKind::Approval),
+            Vec::new(),
+        );
+        assert!(!plain.uses_host_decisions());
+        plain.validate_storage(60, 29).unwrap();
+        // A decision answers an approval of its own page, once, with a bounded reason.
+        for invalid in [
+            page_with(
+                approval("r1", bcode_harness_models::HarnessInteractionKind::Approval),
+                vec![decision("other", None)],
+            ),
+            page_with(
+                approval("r1", bcode_harness_models::HarnessInteractionKind::Question),
+                vec![decision("r1", None)],
+            ),
+            page_with(
+                approval("r1", bcode_harness_models::HarnessInteractionKind::Approval),
+                vec![decision("r1", None), decision("r1", None)],
+            ),
+            page_with(
+                approval("r1", bcode_harness_models::HarnessInteractionKind::Approval),
+                vec![decision("r1", Some(" "))],
+            ),
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
     fn configure_round_trips_and_requires_the_native_parity_fence() {
         let owner = owner();
         let request = HarnessRequest {
@@ -1197,6 +1429,7 @@ mod native_parity_tests {
                         opaque: false,
                     },
                 ),
+                host_decisions: Vec::new(),
             },
         );
         assert!(reasoning.requires_native_parity());
@@ -1214,6 +1447,7 @@ mod native_parity_tests {
                         segment_id: None,
                     },
                 ),
+                host_decisions: Vec::new(),
             },
         );
         assert!(!legacy_text.requires_native_parity());
@@ -1238,6 +1472,7 @@ mod native_parity_tests {
                     instance: instance(),
                     after: None,
                     page: with_live,
+                    host_decisions: Vec::new(),
                 },
             )
             .validate()

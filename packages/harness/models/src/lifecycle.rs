@@ -524,6 +524,11 @@ impl HarnessInteraction {
 pub enum HarnessResponseValue {
     Approval {
         approved: bool,
+        /// Why, for the native agent: chiefly why a request was denied, so the agent can
+        /// adapt instead of guessing. Delivered through the native protocol where it has a
+        /// place for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Answer {
         choice_id: Option<String>,
@@ -560,8 +565,10 @@ impl HarnessResponse {
             return Err(HarnessContractError::StaleGeneration);
         }
         match (&self.value, interaction.kind) {
-            (HarnessResponseValue::Cancel, _)
-            | (HarnessResponseValue::Approval { .. }, HarnessInteractionKind::Approval) => Ok(()),
+            (HarnessResponseValue::Cancel, _) => Ok(()),
+            (HarnessResponseValue::Approval { reason, .. }, HarnessInteractionKind::Approval) => {
+                reason.as_deref().map_or(Ok(()), crate::reason)
+            }
             (
                 HarnessResponseValue::Assistance { text: value },
                 HarnessInteractionKind::Assistance,

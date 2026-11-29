@@ -58,6 +58,8 @@ pub const MAX_HARNESS_WIRE_BYTES: usize = 1024 * 1024;
 pub const MAX_HARNESS_ID_BYTES: usize = 256;
 /// Maximum UTF-8 bytes in semantic text.
 pub const MAX_HARNESS_TEXT_BYTES: usize = 64 * 1024;
+/// Maximum bytes of the reason given to a native agent with an approval answer.
+pub const MAX_HARNESS_REASON_BYTES: usize = 4 * 1024;
 /// Maximum observations in one page.
 pub const MAX_HARNESS_OBSERVATIONS: usize = 128;
 /// Maximum choices, capability constraints, or native correlations.
@@ -97,6 +99,13 @@ pub(crate) fn id(value: &str) -> Result<(), HarnessContractError> {
         || value.trim() != value
     {
         return Err(HarnessContractError::InvalidIdentity);
+    }
+    Ok(())
+}
+/// A reason given with an approval answer: bounded, and present only when it says something.
+pub(crate) fn reason(value: &str) -> Result<(), HarnessContractError> {
+    if value.trim().is_empty() || value.len() > MAX_HARNESS_REASON_BYTES {
+        return Err(HarnessContractError::BoundsExceeded);
     }
     Ok(())
 }

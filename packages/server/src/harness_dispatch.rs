@@ -1206,10 +1206,6 @@ fn log_admitted_failure(
                     revoke_submit_scope, "managed admitted operation failed");
 }
 
-/// Response identities of answers the agent's policy gave, so the transcript can say so.
-const AGENT_POLICY_RESPONSE_PREFIX: &str =
-    bcode_session_view::external_projection::AGENT_POLICY_RESPONSE_PREFIX;
-
 /// Times one queued input may be refused as busy before it is given up.
 const MAX_QUEUED_INPUT_ATTEMPTS: usize = 3;
 
@@ -1439,27 +1435,14 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             return Ok(false);
         };
         let mut answered = false;
-        for approval in approvals {
-            let Some(decision) = crate::harness::native_policy::decide(
-                &state,
-                session_id,
-                &canonical.instance.plugin_id,
-                &approval,
-            )
-            .await
-            else {
-                continue;
-            };
-            let prefix = match decision {
-                crate::harness::native_policy::NativeDecision::Agent(_) => {
-                    AGENT_POLICY_RESPONSE_PREFIX
-                }
-                crate::harness::native_policy::NativeDecision::Bypass => {
-                    bcode_session_view::external_projection::PERMISSION_BYPASS_RESPONSE_PREFIX
-                }
-            };
-            let approved = decision.approved();
-            let response_id = format!("{prefix}{}", uuid::Uuid::new_v4());
+        // Each decision was made, and committed, with the page that raised the approval: deliver
+        // exactly that answer and its reason.
+        for (approval, decision) in approvals {
+            let response_id = format!(
+                "{}{}",
+                bcode_session_view::external_projection::HOST_DECISION_RESPONSE_PREFIX,
+                uuid::Uuid::new_v4()
+            );
             let call = ManagedSessionCall {
                 session_id: Some(session_id),
                 parent_session_id: None,
@@ -1476,7 +1459,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                             session_id: session_id.to_string(),
                             generation: approval.generation,
                             value: bcode_harness_models::HarnessResponseValue::Approval {
-                                approved,
+                                approved: decision.approved,
+                                reason: decision.reason.clone(),
                             },
                         },
                     },

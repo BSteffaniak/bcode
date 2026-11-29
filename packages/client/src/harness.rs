@@ -94,8 +94,14 @@ impl std::io::Write for Budget {
 
 fn command_response_value(kind: &str, rest: &[&str]) -> Result<HarnessResponseValue, ClientError> {
     Ok(match kind {
-        "approve" if rest.is_empty() => HarnessResponseValue::Approval { approved: true },
-        "deny" if rest.is_empty() => HarnessResponseValue::Approval { approved: false },
+        "approve" if rest.is_empty() => HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
+        "deny" if rest.is_empty() => HarnessResponseValue::Approval {
+            approved: false,
+            reason: None,
+        },
         "answer" => HarnessResponseValue::Answer {
             choice_id: None,
             text: rest.join(" "),

@@ -79,7 +79,7 @@ async fn approve_and_observe(
     let page = approval_page(owner);
     state
         .sessions
-        .commit_external_harness_page(owner, None, &page)
+        .commit_external_harness_page(owner, None, &page, Vec::new())
         .await
         .unwrap();
     let mut response =
@@ -93,7 +93,10 @@ async fn approve_and_observe(
             request_id: "native-approval".into(),
             session_id: session.to_string(),
             generation: owner.generation,
-            value: HarnessResponseValue::Approval { approved: true },
+            value: HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            },
         },
     };
     // Use ordinary authenticated dispatch: the fixture acknowledges native delivery only.
@@ -125,7 +128,7 @@ async fn approve_and_observe(
     observed.next_after = Some("fixture-tool-observed".into());
     state
         .sessions
-        .commit_external_harness_page(owner, page.next_after.as_deref(), &observed)
+        .commit_external_harness_page(owner, page.next_after.as_deref(), &observed, Vec::new())
         .await
         .unwrap();
 }

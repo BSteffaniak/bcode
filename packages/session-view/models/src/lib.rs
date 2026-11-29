@@ -1831,6 +1831,9 @@ pub struct SessionRuntimeViewState {
     /// a managed conversation reads this instead.
     #[serde(default)]
     pub managed_model: Option<external::ManagedModelView>,
+    /// Native requests denied since a managed conversation's last message.
+    #[serde(default)]
+    pub pending_native_denials: external::PendingNativeDenials,
     /// Selected agent, when known.
     pub agent_id: Option<String>,
     /// Selected reasoning effort, when configured.

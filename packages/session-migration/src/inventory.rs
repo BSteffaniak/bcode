@@ -1472,7 +1472,7 @@ pub fn is_released_event_kind_schema(kind: &str, schema: u16) -> bool {
 ///
 /// Event kinds that the current build still persists remain historically decodable through this
 /// schema; the current schema itself is classified by [`classify_event_kind_schema`].
-pub const LATEST_HISTORICAL_EVENT_SCHEMA: u16 = 59;
+pub const LATEST_HISTORICAL_EVENT_SCHEMA: u16 = 60;
 
 fn released_event_schema_range(kind: &str) -> (u16, u16) {
     let live = LATEST_HISTORICAL_EVENT_SCHEMA;
@@ -2286,7 +2286,12 @@ pub struct MigrationStepDescriptor {
     pub target_writer_epoch: u32,
 }
 
-pub const MIGRATION_STEPS: [MigrationStepDescriptor; 27] = [
+pub const MIGRATION_STEPS: [MigrationStepDescriptor; 28] = [
+    MigrationStepDescriptor {
+        id: "session-writer-epoch-29-to-30",
+        source_writer_epoch: 29,
+        target_writer_epoch: 30,
+    },
     MigrationStepDescriptor {
         id: "session-writer-epoch-28-to-29",
         source_writer_epoch: 28,
@@ -2551,15 +2556,19 @@ pub const RELEASED_WRITER_SCHEMA_COMBINATIONS: &[ReleasedWriterSchemaDescriptor]
         writer_epoch: 28,
         event_schema: 59,
     },
+    ReleasedWriterSchemaDescriptor {
+        writer_epoch: 29,
+        event_schema: 60,
+    },
 ];
 
 /// Released historical writer epochs that must migrate to [`CURRENT_WRITER_EPOCH`].
 ///
 /// Writer 24 is reserved and was never released. Writers 26 and 27 both emitted event schema 58.
-/// Writer 28 emitted event schema 59.
+/// Writer 28 emitted event schema 59. Writer 29 emitted event schema 60.
 pub const RELEASED_HISTORICAL_WRITER_EPOCHS: &[u32] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27,
-    28,
+    28, 29,
 ];
 
 /// Released historical event schemas currently evidenced by Git history.
@@ -2570,11 +2579,12 @@ pub const RELEASED_HISTORICAL_WRITER_EPOCHS: &[u32] = &[
 /// remains supported for released writers 20 through 23; reserved schema 56 is never input.
 /// Schema 57 is the selected-model representation emitted by writer 25. Schema 58 is the
 /// native-parity representation emitted by writers 26 and 27. Schema 59 is the account-reference
-/// representation emitted by writer 28.
+/// representation emitted by writer 28. Schema 60 is the native-delegation representation emitted
+/// by writer 29.
 pub const RELEASED_HISTORICAL_EVENT_SCHEMAS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53,
-    54, 55, 57, 58, 59,
+    54, 55, 57, 58, 59, 60,
 ];
 
 /// Event schemas between the first released schema and the current schema that no writer emitted.
@@ -3162,7 +3172,8 @@ mod tests {
                 (25, 57),
                 (26, 58),
                 (27, 58),
-                (28, 59)
+                (28, 59),
+                (29, 60)
             ]
         );
     }

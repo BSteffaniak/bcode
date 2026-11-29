@@ -69,7 +69,11 @@ fn capabilities(i: &mut Inspector, v: &HarnessCapabilities) -> Result {
 }
 fn response_value(i: &mut Inspector, v: &HarnessResponseValue) -> Result {
     match v {
-        HarnessResponseValue::Approval { .. } | HarnessResponseValue::Cancel => i.nodes(1, 6)?,
+        HarnessResponseValue::Approval { reason, .. } => {
+            i.nodes(1, 6)?;
+            i.optional_text(reason.as_ref(), 6)?;
+        }
+        HarnessResponseValue::Cancel => i.nodes(1, 6)?,
         HarnessResponseValue::Answer { choice_id, text } => {
             i.optional_text(choice_id.as_ref(), 6)?;
             i.text(text, 6)?;
@@ -264,6 +268,57 @@ pub(super) fn inspect(i: &mut Inspector, op: &ExternalHarnessOperation) -> Resul
     record(i, &op.record)
 }
 
+fn observation_page(
+    i: &mut Inspector,
+    v: &bcode_harness_models::HarnessInstance,
+    after: Option<&String>,
+    page: &bcode_harness_models::HarnessObservationPage,
+    host_decisions: &Vec<crate::external_harness::HostApprovalDecision>,
+) -> Result {
+    instance(i, v)?;
+    decisions(i, host_decisions.capacity(), host_decisions)?;
+    i.optional_text(after, 4)?;
+    i.optional_text(page.next_after.as_ref(), 5)?;
+    if let Some(retention) = &page.retention {
+        i.nodes(3, 5)?;
+        i.text(&retention.connection_id, 6)?;
+        i.text(&retention.page_id, 6)?;
+        i.text(&retention.observations_digest, 6)?;
+    }
+    i.collection(page.hydration_requests.capacity(), 5)?;
+    for request in &page.hydration_requests {
+        i.nodes(4, 6)?;
+        i.text(&request.request_id, 7)?;
+        i.text(&request.reference.native_id, 7)?;
+        i.optional_text(request.reference.native_turn_id.as_ref(), 7)?;
+    }
+    if let Some(inventory) = &page.inventory_page {
+        i.nodes(4, 5)?;
+        i.text(&inventory.scan_id, 6)?;
+        i.optional_text(inventory.next_cursor.as_ref(), 6)?;
+    }
+    i.nodes(7, 4)?;
+    i.collection(page.observations.capacity(), 5)?;
+    for observation in &page.observations {
+        super::external::observation(i, observation)?;
+    }
+    Ok(())
+}
+
+fn decisions(
+    i: &mut Inspector,
+    capacity: usize,
+    decisions: &[crate::external_harness::HostApprovalDecision],
+) -> Result {
+    i.collection(capacity, 4)?;
+    for decision in decisions {
+        i.nodes(3, 5)?;
+        i.text(&decision.request_id, 5)?;
+        i.optional_text(decision.reason.as_ref(), 5)?;
+    }
+    Ok(())
+}
+
 fn record(i: &mut Inspector, record: &ExternalHarnessOperationRecord) -> Result {
     match record {
         ExternalHarnessOperationRecord::TransportReleased { release } => {
@@ -335,34 +390,8 @@ fn record(i: &mut Inspector, record: &ExternalHarnessOperationRecord) -> Result 
             instance: v,
             after,
             page,
-        } => {
-            instance(i, v)?;
-            i.optional_text(after.as_ref(), 4)?;
-            i.optional_text(page.next_after.as_ref(), 5)?;
-            if let Some(retention) = &page.retention {
-                i.nodes(3, 5)?;
-                i.text(&retention.connection_id, 6)?;
-                i.text(&retention.page_id, 6)?;
-                i.text(&retention.observations_digest, 6)?;
-            }
-            i.collection(page.hydration_requests.capacity(), 5)?;
-            for request in &page.hydration_requests {
-                i.nodes(4, 6)?;
-                i.text(&request.request_id, 7)?;
-                i.text(&request.reference.native_id, 7)?;
-                i.optional_text(request.reference.native_turn_id.as_ref(), 7)?;
-            }
-            if let Some(inventory) = &page.inventory_page {
-                i.nodes(4, 5)?;
-                i.text(&inventory.scan_id, 6)?;
-                i.optional_text(inventory.next_cursor.as_ref(), 6)?;
-            }
-            i.nodes(7, 4)?;
-            i.collection(page.observations.capacity(), 5)?;
-            for observation in &page.observations {
-                super::external::observation(i, observation)?;
-            }
-        }
+            host_decisions,
+        } => observation_page(i, v, after.as_ref(), page, host_decisions)?,
     }
     Ok(())
 }

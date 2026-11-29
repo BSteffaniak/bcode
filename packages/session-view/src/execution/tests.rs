@@ -86,6 +86,11 @@ fn empty_page_gap_or_status_loss_invalidates_prior_complete_tracking() {
             )
         ));
         assert!(!view.summary().contains("coverage unknown"));
+        let (page_completeness, status_completeness) = if status_loss {
+            (HarnessCompleteness::Complete, HarnessCompleteness::Unknown)
+        } else {
+            (HarnessCompleteness::Gap, HarnessCompleteness::Complete)
+        };
         let mut gap = event(3, terminal());
         gap.kind = bcode_session_models::SessionEventKind::ExternalHarnessOperation {
             operation: Box::new(ExternalHarnessOperation {
@@ -118,23 +123,16 @@ fn empty_page_gap_or_status_loss_invalidates_prior_complete_tracking() {
                         inventory_page: None,
                         observations: vec![],
                         next_after: None,
-                        completeness: if status_loss {
-                            HarnessCompleteness::Complete
-                        } else {
-                            HarnessCompleteness::Gap
-                        },
+                        completeness: page_completeness,
                         status: HarnessExecutionStatus {
                             connectivity: HarnessConnectivity::Disconnected,
                             activity: HarnessActivity::Unknown,
                             attention: HarnessAttention::Unknown,
                             continuation: HarnessContinuation::Unknown,
-                            completeness: if status_loss {
-                                HarnessCompleteness::Unknown
-                            } else {
-                                HarnessCompleteness::Complete
-                            },
+                            completeness: status_completeness,
                         },
                     },
+                    host_decisions: Vec::new(),
                 },
             }),
         };

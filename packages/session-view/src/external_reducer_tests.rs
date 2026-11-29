@@ -189,6 +189,7 @@ impl Fixture {
                     status: idle(),
                     live: Vec::new(),
                 },
+                host_decisions: Vec::new(),
             },
         )
     }
@@ -232,7 +233,10 @@ impl Fixture {
                     request_id: request_id.into(),
                     session_id: self.session_id.to_string(),
                     generation: GENERATION,
-                    value: HarnessResponseValue::Approval { approved: true },
+                    value: HarnessResponseValue::Approval {
+                        approved: true,
+                        reason: None,
+                    },
                 },
             },
             "response-1",
@@ -1135,7 +1139,10 @@ fn direct_interaction_records_are_resolved_by_response_records() {
             request_id: "question-1".into(),
             session_id: fixture.session_id.to_string(),
             generation: GENERATION,
-            value: HarnessResponseValue::Approval { approved: false },
+            value: HarnessResponseValue::Approval {
+                approved: false,
+                reason: None,
+            },
         },
         interaction,
     });
@@ -1802,7 +1809,10 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
                 request_id: "native-permission-turn-1".into(),
                 session_id: session.clone(),
                 generation: GENERATION,
-                value: HarnessResponseValue::Approval { approved: true },
+                value: HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
             },
         },
         "approve-submit-1",
@@ -2451,7 +2461,10 @@ fn native_approvals_answered_for_the_user_say_who_answered() {
         let mut answer = fixture.respond_request("approval-1");
         if let ExternalHarnessRequestKind::Respond { response, .. } = &mut answer.kind {
             response.response_id = response_id.into();
-            response.value = HarnessResponseValue::Approval { approved };
+            response.value = HarnessResponseValue::Approval {
+                approved,
+                reason: None,
+            };
         }
         let claimed = fixture.operation(
             GENERATION,
@@ -2473,4 +2486,191 @@ fn native_approvals_answered_for_the_user_say_who_answered() {
             "Allowed by permission bypass",
         ]
     );
+}
+
+fn with_host_decisions(
+    mut event: SessionEvent,
+    decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
+) -> SessionEvent {
+    if let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } =
+        &mut event.kind
+        && let ExternalHarnessOperationRecord::ObservationPage { host_decisions, .. } =
+            &mut operation.record
+    {
+        *host_decisions = decisions;
+    }
+    event
+}
+
+fn pending_denials(pair: &Pair) -> Vec<String> {
+    pair.ordinary
+        .snapshot()
+        .runtime
+        .pending_native_denials
+        .denials
+        .iter()
+        .map(|denial| denial.text.clone())
+        .collect()
+}
+
+#[test]
+fn host_decided_approvals_are_settled_lines_never_prompts() {
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let denied = fixture.interaction(GENERATION, "denied-1");
+    let allowed = fixture.interaction(GENERATION, "allowed-1");
+    let page = with_host_decisions(
+        fixture.page(vec![
+            (
+                "denied",
+                HarnessObservationKind::Interaction {
+                    interaction: denied,
+                },
+            ),
+            (
+                "allowed",
+                HarnessObservationKind::Interaction {
+                    interaction: allowed,
+                },
+            ),
+        ]),
+        vec![
+            HostApprovalDecision {
+                request_id: "denied-1".into(),
+                approved: false,
+                decided_by: HostApprovalAuthority::AgentPolicy,
+                reason: Some("`sed` is not allowed by the agent rule `sed *`".into()),
+            },
+            HostApprovalDecision {
+                request_id: "allowed-1".into(),
+                approved: true,
+                decided_by: HostApprovalAuthority::PermissionBypass,
+                reason: None,
+            },
+        ],
+    );
+    // Nothing waits on the user, so nothing signals attention.
+    assert_ne!(
+        crate::external_projection::external_activity(&page),
+        Some(crate::external_projection::ExternalActivity::Attention)
+    );
+    pair.durable(&page);
+    assert_eq!(pair.pending_count(), 0);
+    assert_eq!(pair.ordinary.snapshot().pending_external_interactions, []);
+    let notices = pair
+        .items()
+        .iter()
+        .filter_map(system_text)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        notices,
+        [
+            "Claude Code may not run Bash: `sed` is not allowed by the agent rule `sed *`",
+            "Claude Code may run Bash: allowed by permission bypass",
+        ]
+    );
+    // The denial (with its reason) waits for the next message to the native agent.
+    assert_eq!(
+        pending_denials(&pair),
+        ["Bash: `sed` is not allowed by the agent rule `sed *`"]
+    );
+    // Delivering the decision adds nothing: it is already shown where it was made.
+    let mut delivery = fixture.respond_request("denied-1");
+    if let ExternalHarnessRequestKind::Respond { response, .. } = &mut delivery.kind {
+        response.response_id = format!(
+            "{}1",
+            crate::external_projection::HOST_DECISION_RESPONSE_PREFIX
+        );
+        response.value = HarnessResponseValue::Approval {
+            approved: false,
+            reason: Some("`sed` is not allowed by the agent rule `sed *`".into()),
+        };
+    }
+    let delivered = fixture.operation(
+        GENERATION,
+        ExternalHarnessOperationRecord::DeliveryClaimed { request: delivery },
+    );
+    pair.durable(&delivered);
+    assert_eq!(pair.items().iter().filter_map(system_text).count(), 2);
+    assert_eq!(pending_denials(&pair).len(), 1);
+
+    pair.check();
+}
+
+#[test]
+fn denials_reach_the_native_agent_with_the_next_message() {
+    use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    let denied = fixture.interaction(GENERATION, "denied-1");
+    let page = with_host_decisions(
+        fixture.page(vec![(
+            "denied",
+            HarnessObservationKind::Interaction {
+                interaction: denied,
+            },
+        )]),
+        vec![HostApprovalDecision {
+            request_id: "denied-1".into(),
+            approved: false,
+            decided_by: HostApprovalAuthority::AgentPolicy,
+            reason: Some("`sed` is not allowed by the agent rule `sed *`".into()),
+        }],
+    );
+    pair.durable(&page);
+    // The user's own denial of a prompt they were shown is told too, with the tool's name.
+    let asked = fixture.interaction(GENERATION, "asked-1");
+    let page = fixture.page(vec![(
+        "asked",
+        HarnessObservationKind::Interaction { interaction: asked },
+    )]);
+    pair.durable(&page);
+    assert_eq!(
+        pair.ordinary.snapshot().pending_external_interactions.len(),
+        1
+    );
+    let mut refusal = fixture.respond_request("asked-1");
+    if let ExternalHarnessRequestKind::Respond { response, .. } = &mut refusal.kind {
+        response.value = HarnessResponseValue::Approval {
+            approved: false,
+            reason: Some(crate::external_projection::USER_DENIAL_REASON.into()),
+        };
+    }
+    let refused = fixture.operation(
+        GENERATION,
+        ExternalHarnessOperationRecord::DeliveryClaimed { request: refusal },
+    );
+    pair.durable(&refused);
+    assert_eq!(
+        pending_denials(&pair),
+        [
+            "Bash: `sed` is not allowed by the agent rule `sed *`",
+            "Bash: the user denied this request",
+        ]
+    );
+
+    // The next message tells them; its display hides the note.
+    let text = crate::external_projection::with_host_note(&pending_denials(&pair), "try again");
+    let sent = fixture.operation(
+        GENERATION,
+        ExternalHarnessOperationRecord::DeliveryClaimed {
+            request: fixture.submit_request(&text),
+        },
+    );
+    pair.durable(&sent);
+    assert_eq!(pending_denials(&pair), Vec::<String>::new());
+    let user = pair
+        .items()
+        .iter()
+        .find_map(|item| match &item.kind {
+            TranscriptViewItemKind::UserMessage { message } => Some(message.text.clone()),
+            _ => None,
+        })
+        .expect("user message");
+    assert_eq!(user, "try again");
+    pair.check();
 }

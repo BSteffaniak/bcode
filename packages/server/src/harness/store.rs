@@ -200,14 +200,23 @@ pub trait ManagedHarnessStore: Send + Sync {
     /// provenance with the page lets canonical storage reject skipped/reordered poll responses.
     /// Existing implementations may delegate to `observations` when their storage derives the
     /// predecessor from immutable page identity; production adapters should override this method.
+    ///
+    /// Returns the approvals in the page the host answers for the user, decided before the
+    /// page was committed and committed with it.
     fn observation_page(
         &self,
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
-    ) -> impl Future<Output = Result<(), ManagedHarnessError>> + Send {
+    ) -> impl Future<
+        Output = Result<
+            Vec<bcode_session_models::external_harness::HostApprovalDecision>,
+            ManagedHarnessError,
+        >,
+    > + Send {
         let _ = after;
-        self.observations(owner, page)
+        let committed = self.observations(owner, page);
+        async move { committed.await.map(|()| Vec::new()) }
     }
 
     /// Publish a committed page's transient live sidecar as session live events.

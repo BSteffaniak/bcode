@@ -204,6 +204,28 @@ pub enum ManagedModelSource {
 ///
 /// This is display state only. It is independent of the Bcode model selection, which a managed
 /// conversation never executes with.
+/// Native requests Bcode denied since the conversation's last message, which the next message
+/// tells the native agent about (some native protocols carry no reason with a denial).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingNativeDenials {
+    /// Canonical sequence of the last message sent; earlier denials were already told.
+    pub after_sequence: u64,
+    /// Denials after it, oldest first, at most [`MAX_PENDING_NATIVE_DENIALS`].
+    pub denials: Vec<NativeDenialView>,
+}
+
+/// Denials kept for the next message; older ones are dropped first.
+pub const MAX_PENDING_NATIVE_DENIALS: usize = 8;
+
+/// One denied native request, as told to the native agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeDenialView {
+    /// Canonical sequence of the denial.
+    pub sequence: u64,
+    /// What was denied and why.
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedModelView {
     /// Native model identity as the harness reported or acknowledged it.

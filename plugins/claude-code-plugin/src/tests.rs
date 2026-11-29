@@ -523,7 +523,10 @@ fn eof_after_confirmation_and_interaction_keeps_retained_evidence_readable() {
         request_id: "callback".into(),
         session_id: "session".into(),
         generation: 7,
-        value: HarnessResponseValue::Approval { approved: true },
+        value: HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
     };
     assert!(stream.normalizer.response(&response).is_err());
     // The same canonical confirmed target also reads the retained page after EOF.
@@ -692,12 +695,46 @@ fn stale_generation_never_gets_a_callback_response() {
         request_id: "callback".into(),
         session_id: "session".into(),
         generation: 6,
-        value: HarnessResponseValue::Approval { approved: true },
+        value: HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
     };
     assert!(matches!(
         normalizer.response(&response),
         Err(HarnessContractError::StaleGeneration)
     ));
+}
+#[test]
+fn a_denial_tells_the_native_agent_why() {
+    for (reason, expected) in [
+        (
+            Some("`sed` is not allowed by the agent rule `sed *`"),
+            "`sed` is not allowed by the agent rule `sed *`",
+        ),
+        // An answer without a reason still denies.
+        (None, "Request denied"),
+    ] {
+        let mut normalizer = normalizer();
+        normalizer.event(callback("Bash", json!({"command":"sed -n 1p f"})));
+        let response = HarnessResponse {
+            response_id: "response".into(),
+            request_id: "callback".into(),
+            session_id: "session".into(),
+            generation: 7,
+            value: HarnessResponseValue::Approval {
+                approved: false,
+                reason: reason.map(str::to_owned),
+            },
+        };
+        let bcode_claude_code::CallbackResponse::Deny { message, interrupt } =
+            normalizer.response(&response).unwrap()
+        else {
+            panic!("expected a native denial")
+        };
+        assert_eq!(message, expected);
+        assert!(!interrupt);
+    }
 }
 #[test]
 fn cancellation_invalidates_pending_callback() {
@@ -711,7 +748,10 @@ fn cancellation_invalidates_pending_callback() {
         request_id: "callback".into(),
         session_id: "session".into(),
         generation: 7,
-        value: HarnessResponseValue::Approval { approved: true },
+        value: HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
     };
     assert!(normalizer.response(&response).is_err());
 }

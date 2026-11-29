@@ -6,7 +6,11 @@
 //! tools: an allow or deny is answered for the user, anything else is left for the user to
 //! answer. Undeclared tools and unreadable inputs are left to the user, except while the
 //! session is in permission bypass: then everything the agent would leave to the user is
-//! approved, and only the agent's denials stand (see [`with_bypass`]).
+//! approved, and only the agent's denials stand (see [`host_decision`]).
+//!
+//! Decisions are made before the page that raised the approval is committed and are committed
+//! with it, so an approval the host answers is never offered to the user, and the answer (with
+//! its reason) is exactly what the record says.
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyOperation};
 use bcode_harness_models::{
@@ -14,14 +18,19 @@ use bcode_harness_models::{
 };
 use bcode_plugin::{NativeToolOperation, NativeToolPolicyDeclaration};
 use bcode_session_models::SessionId;
+use bcode_session_models::external_harness::{HostApprovalAuthority, HostApprovalDecision};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-/// Native approvals per session, process-local, awaiting the agent's decision.
+/// Native approvals the host decided, per session, process-local, awaiting delivery of that
+/// decision.
 #[derive(Debug, Default)]
 pub struct NativeApprovals {
-    pending: Mutex<BTreeMap<SessionId, BTreeMap<String, HarnessInteraction>>>,
+    pending: Mutex<BTreeMap<SessionId, BTreeMap<String, DecidedApproval>>>,
 }
+
+/// A committed native approval and the host's committed decision for it.
+pub type DecidedApproval = (HarnessInteraction, HostApprovalDecision);
 
 impl NativeApprovals {
     /// No approvals awaiting a decision.
@@ -32,8 +41,13 @@ impl NativeApprovals {
         }
     }
 
-    /// Track approvals raised, and drop approvals withdrawn, in one committed page.
-    pub fn observed(&self, session: SessionId, observations: &[HarnessObservation]) {
+    /// Track approvals the host decided in one committed page, and drop approvals withdrawn.
+    pub fn observed(
+        &self,
+        session: SessionId,
+        observations: &[HarnessObservation],
+        decisions: &[HostApprovalDecision],
+    ) {
         let Ok(mut pending) = self.pending.lock() else {
             return;
         };
@@ -42,10 +56,15 @@ impl NativeApprovals {
                 HarnessObservationKind::Interaction { interaction }
                     if interaction.kind == HarnessInteractionKind::Approval =>
                 {
-                    pending
-                        .entry(session)
-                        .or_default()
-                        .insert(interaction.request_id.clone(), interaction.clone());
+                    if let Some(decision) = decisions
+                        .iter()
+                        .find(|decision| decision.request_id == interaction.request_id)
+                    {
+                        pending.entry(session).or_default().insert(
+                            interaction.request_id.clone(),
+                            (interaction.clone(), decision.clone()),
+                        );
+                    }
                 }
                 HarnessObservationKind::InteractionWithdrawn { request_id } => {
                     if let Some(session) = pending.get_mut(&session) {
@@ -58,8 +77,9 @@ impl NativeApprovals {
         pending.retain(|_, approvals| !approvals.is_empty());
     }
 
-    /// Take every approval awaiting a decision for `session`. Each is decided at most once.
-    pub fn take(&self, session: SessionId) -> Vec<HarnessInteraction> {
+    /// Take every decided approval awaiting delivery for `session`. Each is delivered at
+    /// most once.
+    pub fn take(&self, session: SessionId) -> Vec<DecidedApproval> {
         self.pending
             .lock()
             .ok()
@@ -112,53 +132,84 @@ pub fn policy_operation(
     })
 }
 
-/// The agent's decision for one native approval: `Some(true)` allow, `Some(false)` deny,
-/// `None` when the user decides (the policy asks, or the tool or input is not understood).
-pub async fn decide(
+/// The host's decisions for the approvals in one page, made before the page is committed.
+/// Approvals the host leaves to the user have no decision.
+pub async fn decide_page(
     state: &std::sync::Arc<crate::ServerState>,
     session_id: SessionId,
     plugin_id: &str,
-    approval: &HarnessInteraction,
-) -> Option<NativeDecision> {
-    let decided = agent_decision(state, session_id, plugin_id, approval).await;
-    with_bypass(
-        decided,
-        crate::permission_mode::current(state, session_id)
-            == bcode_session_models::TurnPermissionMode::Bypass,
-    )
-}
-
-/// How a native approval is answered for the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NativeDecision {
-    /// The conversation's agent policy allows (`true`) or denies (`false`) it.
-    Agent(bool),
-    /// The session is in permission bypass and the agent did not deny it.
-    Bypass,
-}
-
-impl NativeDecision {
-    /// Whether the approval is granted.
-    #[must_use]
-    pub const fn approved(self) -> bool {
-        match self {
-            Self::Agent(approved) => approved,
-            Self::Bypass => true,
+    observations: &[HarnessObservation],
+) -> Vec<HostApprovalDecision> {
+    let bypass = crate::permission_mode::current(state, session_id)
+        == bcode_session_models::TurnPermissionMode::Bypass;
+    let mut decisions = Vec::new();
+    for observation in observations {
+        let HarnessObservationKind::Interaction { interaction } = &observation.kind else {
+            continue;
+        };
+        if interaction.kind != HarnessInteractionKind::Approval {
+            continue;
         }
+        let decided = agent_decision(state, session_id, plugin_id, interaction).await;
+        decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
+    decisions
 }
 
-/// The answer to a native approval given the agent's decision (`None`: leave it to the user)
-/// and whether the session is in permission bypass. Bypass answers for the user what the
-/// agent would ask them about, including tools it cannot evaluate; the agent's denials
-/// (such as a read-only agent's) still stand, as they do for Bcode's own tools.
+/// The agent policy's answer to one native approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentAnswer {
+    pub approved: bool,
+    /// Why, as the policy put it.
+    pub reason: Option<String>,
+}
+
+/// Said to the user and the native agent when the policy denies without saying why.
+const DEFAULT_DENIAL: &str = "the conversation's agent permission rules do not allow it";
+
+/// The host's decision for one native approval given the agent's answer (`None`: leave it to
+/// the user) and whether the session is in permission bypass. Bypass answers for the user what
+/// the agent would ask them about, including tools it cannot evaluate; the agent's denials
+/// (such as a read-only agent's) still stand, as they do for Bcode's own tools. A denial
+/// always carries a reason, so the native agent can adapt instead of guessing.
 #[must_use]
-pub const fn with_bypass(decided: Option<bool>, bypass: bool) -> Option<NativeDecision> {
-    match (decided, bypass) {
-        (Some(decided), _) => Some(NativeDecision::Agent(decided)),
-        (None, true) => Some(NativeDecision::Bypass),
-        (None, false) => None,
+pub fn host_decision(
+    request_id: &str,
+    decided: Option<AgentAnswer>,
+    bypass: bool,
+) -> Option<HostApprovalDecision> {
+    let (approved, decided_by, reason) = match (decided, bypass) {
+        (Some(AgentAnswer { approved, reason }), _) => (
+            approved,
+            HostApprovalAuthority::AgentPolicy,
+            if approved {
+                None
+            } else {
+                Some(bounded_reason(reason.as_deref().unwrap_or(DEFAULT_DENIAL)))
+            },
+        ),
+        (None, true) => (true, HostApprovalAuthority::PermissionBypass, None),
+        (None, false) => return None,
+    };
+    Some(HostApprovalDecision {
+        request_id: request_id.to_owned(),
+        approved,
+        decided_by,
+        reason,
+    })
+}
+
+/// A reason within the contract's bound, cut at a character boundary.
+fn bounded_reason(reason: &str) -> String {
+    let reason = reason.trim();
+    if reason.len() <= bcode_harness_models::MAX_HARNESS_REASON_BYTES {
+        return reason.to_owned();
     }
+    let mut end = bcode_harness_models::MAX_HARNESS_REASON_BYTES - 3;
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &reason[..end])
 }
 
 async fn agent_decision(
@@ -166,7 +217,7 @@ async fn agent_decision(
     session_id: SessionId,
     plugin_id: &str,
     approval: &HarnessInteraction,
-) -> Option<bool> {
+) -> Option<AgentAnswer> {
     let tool_name = approval.tool_name.as_deref()?;
     let declaration = state
         .plugins
@@ -216,11 +267,20 @@ async fn agent_decision(
         )
         .await
         .ok()?;
-    match response.decision {
-        AgentDecision::Allow => Some(true),
-        AgentDecision::Deny => Some(false),
-        AgentDecision::Ask => None,
-    }
+    let approved = match response.decision {
+        AgentDecision::Allow => true,
+        AgentDecision::Deny => false,
+        AgentDecision::Ask => return None,
+    };
+    let reason = response.reason.or_else(|| {
+        response.shell.map(|shell| {
+            format!(
+                "`{}` is not allowed by the agent rule `{}`",
+                shell.subject, shell.matched_rule
+            )
+        })
+    });
+    Some(AgentAnswer { approved, reason })
 }
 
 #[cfg(test)]
@@ -229,16 +289,65 @@ mod tests {
 
     #[test]
     fn bypass_answers_what_would_be_asked_but_keeps_denials() {
-        use NativeDecision::{Agent, Bypass};
+        let allow = || {
+            Some(AgentAnswer {
+                approved: true,
+                reason: None,
+            })
+        };
+        let deny = |reason: Option<&str>| {
+            Some(AgentAnswer {
+                approved: false,
+                reason: reason.map(str::to_owned),
+            })
+        };
+        let answer = |decision: Option<HostApprovalDecision>| {
+            decision.map(|decision| (decision.approved, decision.decided_by, decision.reason))
+        };
         // Enforcing: the agent's answer, or the user's.
-        assert_eq!(with_bypass(Some(true), false), Some(Agent(true)));
-        assert_eq!(with_bypass(Some(false), false), Some(Agent(false)));
-        assert_eq!(with_bypass(None, false), None);
+        assert_eq!(
+            answer(host_decision("r", allow(), false)),
+            Some((true, HostApprovalAuthority::AgentPolicy, None))
+        );
+        assert_eq!(answer(host_decision("r", None, false)), None);
+        // A denial always says why: the policy's reason, or a plain default.
+        assert_eq!(
+            answer(host_decision("r", deny(Some("no network")), false)),
+            Some((
+                false,
+                HostApprovalAuthority::AgentPolicy,
+                Some("no network".to_owned())
+            ))
+        );
+        assert_eq!(
+            answer(host_decision("r", deny(None), false)),
+            Some((
+                false,
+                HostApprovalAuthority::AgentPolicy,
+                Some(DEFAULT_DENIAL.to_owned())
+            ))
+        );
         // Bypass: nothing is left to the user, but a denial is still a denial.
-        assert_eq!(with_bypass(None, true), Some(Bypass));
-        assert!(Bypass.approved());
-        assert_eq!(with_bypass(Some(true), true), Some(Agent(true)));
-        assert_eq!(with_bypass(Some(false), true), Some(Agent(false)));
+        assert_eq!(
+            answer(host_decision("r", None, true)),
+            Some((true, HostApprovalAuthority::PermissionBypass, None))
+        );
+        assert_eq!(
+            answer(host_decision("r", deny(Some("read-only agent")), true)),
+            Some((
+                false,
+                HostApprovalAuthority::AgentPolicy,
+                Some("read-only agent".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn long_reasons_are_bounded_at_a_character_boundary() {
+        let long = "é".repeat(bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+        let bounded = bounded_reason(&long);
+        assert!(bounded.len() <= bcode_harness_models::MAX_HARNESS_REASON_BYTES);
+        assert!(bounded.ends_with("..."));
     }
 
     fn declaration(operation: NativeToolOperation, fields: &[&str]) -> NativeToolPolicyDeclaration {
@@ -297,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn approvals_are_decided_once_and_withdrawn_ones_are_dropped() {
+    fn decided_approvals_are_delivered_once_and_withdrawn_ones_are_dropped() {
         let approvals = NativeApprovals::default();
         let session = SessionId::new();
         let interaction = |request_id: &str| HarnessObservation {
@@ -320,7 +429,22 @@ mod tests {
                 },
             },
         };
-        approvals.observed(session, &[interaction("kept"), interaction("withdrawn")]);
+        let decided = |request_id: &str| HostApprovalDecision {
+            request_id: request_id.into(),
+            approved: false,
+            decided_by: HostApprovalAuthority::AgentPolicy,
+            reason: Some("no".into()),
+        };
+        // Only approvals the host decided are delivered by the host; the rest are the user's.
+        approvals.observed(
+            session,
+            &[
+                interaction("kept"),
+                interaction("withdrawn"),
+                interaction("users"),
+            ],
+            &[decided("kept"), decided("withdrawn")],
+        );
         approvals.observed(
             session,
             &[HarnessObservation {
@@ -329,12 +453,16 @@ mod tests {
                 },
                 ..interaction("withdrawal")
             }],
+            &[],
         );
         let taken = approvals.take(session);
         assert_eq!(
             taken
                 .iter()
-                .map(|approval| approval.request_id.as_str())
+                .map(|(approval, decision)| {
+                    assert_eq!(approval.request_id, decision.request_id);
+                    approval.request_id.as_str()
+                })
                 .collect::<Vec<_>>(),
             ["kept"]
         );

@@ -440,11 +440,11 @@ async fn check_prepared_observation_cursor() {
     };
     let first = confirmation_question_page(&owner, &prepared, &binding);
     sessions
-        .commit_external_harness_page(&owner, None, &first)
+        .commit_external_harness_page(&owner, None, &first, Vec::new())
         .await
         .unwrap();
     sessions
-        .commit_external_harness_page(&owner, None, &first)
+        .commit_external_harness_page(&owner, None, &first, Vec::new())
         .await
         .unwrap();
     let current = sessions.external_harness_state(&owner).await.unwrap();
@@ -603,7 +603,7 @@ async fn assert_settlement_cursor(
     repeated_prefix.next_after = Some("settled".into());
     assert!(
         sessions
-            .commit_external_harness_page(owner, None, &repeated_prefix)
+            .commit_external_harness_page(owner, None, &repeated_prefix, Vec::new())
             .await
             .is_err()
     );
@@ -623,7 +623,7 @@ async fn assert_settlement_cursor(
         status: first.status.clone(),
     };
     sessions
-        .commit_external_harness_page(owner, first.next_after.as_deref(), &next)
+        .commit_external_harness_page(owner, first.next_after.as_deref(), &next, Vec::new())
         .await
         .unwrap();
 }

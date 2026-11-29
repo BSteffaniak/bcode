@@ -29,6 +29,8 @@ pub enum HarnessAction {
     Page {
         after: Option<String>,
         page: Box<HarnessObservationPage>,
+        /// Approvals in the page the host answers for the user, decided before commit.
+        host_decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
     },
     Receipt {
         submission_id: String,
@@ -132,12 +134,18 @@ impl SessionActor {
         let state = db
             .harness_state(operation_state_owner(&owner, &action))
             .await?;
-        let action = if let HarnessAction::Page { after, page } = action {
+        let action = if let HarnessAction::Page {
+            after,
+            page,
+            host_decisions,
+        } = action
+        {
             let instance = state.as_ref().ok_or_else(failure)?.instance.clone();
             HarnessAction::Write(Box::new(ExternalHarnessOperationRecord::ObservationPage {
                 instance,
                 after,
                 page: *page,
+                host_decisions,
             }))
         } else {
             action

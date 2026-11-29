@@ -1035,6 +1035,12 @@ fn the_conversations_agent_decides_native_approvals_without_asking() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!cli.native.join("approval-allow.effect").exists());
+    // The native agent is told why, not just that it was denied.
+    let message = std::fs::read_to_string(cli.native.join("approval-deny.message")).unwrap();
+    assert!(
+        !message.trim().is_empty() && message != "Request denied",
+        "denial reason reached the native agent: {message}"
+    );
 }
 
 #[test]

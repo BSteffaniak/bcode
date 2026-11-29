@@ -199,8 +199,23 @@ pub struct ExternalProjection {
     /// Native model identity the event establishes for the conversation; the latest evidence
     /// within the event wins.
     pub model: Option<(String, ManagedModelSource)>,
+    /// Native requests this event denies, which the next message tells the native agent.
+    pub denials: Vec<ProjectedDenial>,
+    /// Whether this event sends a message to the native agent (which tells it earlier denials).
+    pub submitted: bool,
     /// Ordered effects.
     pub effects: Vec<ExternalEffect>,
+}
+
+/// One native request denied by an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectedDenial {
+    /// The approval's request identity.
+    pub request_id: String,
+    /// The native tool, when the event names it.
+    pub tool: Option<String>,
+    /// Why it was denied.
+    pub reason: String,
 }
 
 /// View state that informs, but never authorizes, a projection.
@@ -218,6 +233,8 @@ struct Builder<'a> {
     context: ExternalProjectionContext<'a>,
     sequence: u64,
     projection: ExternalProjection,
+    /// Approvals in the page being projected that the host answered for the user.
+    host_decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
 }
 
 impl Builder<'_> {
@@ -267,10 +284,11 @@ impl Builder<'_> {
 
     fn submission(&mut self, submission: &bcode_harness_models::HarnessSubmission) {
         self.observe_generation(submission.generation);
+        self.projection.submitted = true;
         if submission.text.trim().is_empty() {
             return;
         }
-        let (agent, text) = split_agent_block(&submission.text);
+        let (agent, text) = split_agent_block(split_host_note(&submission.text));
         self.projection.effects.push(ExternalEffect::User {
             id: format!(
                 "external-submission:{}:{}",
@@ -354,7 +372,11 @@ pub fn external_activity(event: &SessionEvent) -> Option<ExternalActivity> {
                 .then_some(ExternalActivity::Idle)
         }
         Record::TransportReleased { .. } => Some(ExternalActivity::Idle),
-        Record::ObservationPage { page, .. } => {
+        Record::ObservationPage {
+            page,
+            host_decisions,
+            ..
+        } => {
             use bcode_harness_models::{HarnessActivity, HarnessConnectivity};
             let status = &page.status;
             if status.connectivity == HarnessConnectivity::Disconnected
@@ -365,7 +387,17 @@ pub fn external_activity(event: &SessionEvent) -> Option<ExternalActivity> {
             page.observations
                 .iter()
                 .rev()
-                .find_map(|observation| observation_activity(&observation.kind))
+                .find_map(|observation| match &observation.kind {
+                    // The host answers it: nothing waits on the user.
+                    HarnessObservationKind::Interaction { interaction }
+                        if host_decisions
+                            .iter()
+                            .any(|decision| decision.request_id == interaction.request_id) =>
+                    {
+                        Some(ExternalActivity::Working)
+                    }
+                    kind => observation_activity(kind),
+                })
                 .or_else(|| {
                     (status.activity == HarnessActivity::Running)
                         .then_some(ExternalActivity::Working)
@@ -439,6 +471,7 @@ pub fn project_external_event(
         context,
         sequence: event.sequence,
         projection: ExternalProjection::default(),
+        host_decisions: Vec::new(),
     };
     if let SessionEventKind::ExternalHarnessOperation { operation } = &event.kind {
         project_operation(&mut builder, operation)?;
@@ -503,41 +536,9 @@ fn project_operation(
                 ExternalHarnessRequestKind::Submit { submission, .. } => {
                     builder.submission(submission);
                 }
-                ExternalHarnessRequestKind::Respond { response, .. } => match &response.value {
-                    bcode_harness_models::HarnessResponseValue::Answer { text, .. } => {
-                        builder
-                            .projection
-                            .effects
-                            .push(ExternalEffect::QuestionAnswered {
-                                id: question_card_id(response.generation, &response.request_id),
-                                answer: text.clone(),
-                            });
-                    }
-                    // Answered by the conversation's agent policy rather than the user.
-                    bcode_harness_models::HarnessResponseValue::Approval { approved }
-                        if response
-                            .response_id
-                            .starts_with(AGENT_POLICY_RESPONSE_PREFIX) =>
-                    {
-                        builder.notice(
-                            if *approved {
-                                "Allowed by the agent's permission rules"
-                            } else {
-                                "Denied by the agent's permission rules"
-                            }
-                            .to_owned(),
-                        );
-                    }
-                    // Answered because the session is in permission bypass.
-                    bcode_harness_models::HarnessResponseValue::Approval { approved: true }
-                        if response
-                            .response_id
-                            .starts_with(PERMISSION_BYPASS_RESPONSE_PREFIX) =>
-                    {
-                        builder.notice("Allowed by permission bypass".to_owned());
-                    }
-                    _ => {}
-                },
+                ExternalHarnessRequestKind::Respond { response, .. } => {
+                    project_response(builder, response);
+                }
                 _ => {}
             }
         }
@@ -545,8 +546,14 @@ fn project_operation(
             builder.observe_instance(&request.instance);
             project_completion(builder, request, &response.kind);
         }
-        Record::ObservationPage { instance, page, .. } => {
+        Record::ObservationPage {
+            instance,
+            page,
+            host_decisions,
+            ..
+        } => {
             builder.observe_instance(instance);
+            builder.host_decisions.clone_from(host_decisions);
             for observation in &page.observations {
                 project_observation(builder, observation, Some(instance))?;
             }
@@ -561,6 +568,62 @@ fn project_operation(
         }
     }
     Ok(())
+}
+
+/// A claimed answer to a native interaction: the question card's answer, who answered an
+/// approval on the user's behalf, or the user's own denial to tell the native agent.
+fn project_response(builder: &mut Builder<'_>, response: &bcode_harness_models::HarnessResponse) {
+    match &response.value {
+        bcode_harness_models::HarnessResponseValue::Answer { text, .. } => {
+            builder
+                .projection
+                .effects
+                .push(ExternalEffect::QuestionAnswered {
+                    id: question_card_id(response.generation, &response.request_id),
+                    answer: text.clone(),
+                });
+        }
+        // Answered by the conversation's agent policy rather than the user.
+        bcode_harness_models::HarnessResponseValue::Approval { approved, .. }
+            if response
+                .response_id
+                .starts_with(AGENT_POLICY_RESPONSE_PREFIX) =>
+        {
+            builder.notice(
+                if *approved {
+                    "Allowed by the agent's permission rules"
+                } else {
+                    "Denied by the agent's permission rules"
+                }
+                .to_owned(),
+            );
+        }
+        // Answered because the session is in permission bypass.
+        bcode_harness_models::HarnessResponseValue::Approval { approved: true, .. }
+            if response
+                .response_id
+                .starts_with(PERMISSION_BYPASS_RESPONSE_PREFIX) =>
+        {
+            builder.notice("Allowed by permission bypass".to_owned());
+        }
+        // The user denied it (a host decision's denial is told where it was made).
+        bcode_harness_models::HarnessResponseValue::Approval {
+            approved: false,
+            reason,
+        } if !response
+            .response_id
+            .starts_with(HOST_DECISION_RESPONSE_PREFIX) =>
+        {
+            builder.projection.denials.push(ProjectedDenial {
+                request_id: response.request_id.clone(),
+                tool: None,
+                reason: reason
+                    .clone()
+                    .unwrap_or_else(|| USER_DENIAL_REASON.to_owned()),
+            });
+        }
+        _ => {}
+    }
 }
 
 fn project_completion(
@@ -667,28 +730,10 @@ fn project_observation(
             }
         }
         HarnessObservationKind::Interaction { interaction } => {
-            let text = interaction_notice(builder.label(), interaction);
-            if interaction.kind == HarnessInteractionKind::Question {
-                // One card per question, updated in place once it is answered.
-                builder
-                    .projection
-                    .effects
-                    .push(ExternalEffect::QuestionAsked {
-                        id: question_card_id(generation, &interaction.request_id),
-                        interaction_id: native_interaction_surface_id(
-                            generation,
-                            &interaction.request_id,
-                        ),
-                        text,
-                    });
-            } else {
-                builder.notice(text);
+            match project_interaction(builder, interaction, instance)? {
+                Some(effect) => effect,
+                None => return Ok(()),
             }
-            ExternalEffect::InteractionRequested(Box::new(pending_interaction(
-                builder,
-                interaction,
-                instance,
-            )?))
         }
         // A withdrawn prompt can no longer be answered; it ends without a notice, like a
         // native permission prompt cancelled with its turn.
@@ -848,8 +893,12 @@ fn excerpt(text: &str) -> String {
 }
 
 pub use bcode_session_models::external_harness::{
-    AGENT_BLOCK_CLOSE, AGENT_BLOCK_OPEN, split_agent_block,
+    AGENT_BLOCK_CLOSE, AGENT_BLOCK_OPEN, HOST_NOTE_CLOSE, HOST_NOTE_OPEN, split_agent_block,
+    split_host_note, with_host_note,
 };
+
+/// Reason given to a native agent when the user denies its request.
+pub const USER_DENIAL_REASON: &str = "the user denied this request";
 
 /// A message announcing `agent` and its `instructions` before `text`.
 #[must_use]
@@ -875,6 +924,10 @@ pub const AGENT_POLICY_RESPONSE_PREFIX: &str = "agent-policy-";
 /// Response identities of native approvals answered because the session is in permission
 /// bypass.
 pub const PERMISSION_BYPASS_RESPONSE_PREFIX: &str = "permission-bypass-";
+
+/// Response identities delivering a host decision committed with the approval's page. The
+/// decision itself is shown where the approval was raised, so its delivery shows nothing.
+pub const HOST_DECISION_RESPONSE_PREFIX: &str = "host-decision-";
 
 /// Identity of the interaction surface that answers native request `request_id`.
 #[must_use]
@@ -906,6 +959,89 @@ pub fn question_without_hint(card: &str) -> &str {
 #[must_use]
 pub fn answered_question_status(answer: &str) -> String {
     format!("You answered: {}", excerpt(answer))
+}
+
+/// A native interaction: a settled line when the host decided it before it was committed (never
+/// a prompt), otherwise its notice or question card and the pending request it raises.
+fn project_interaction(
+    builder: &mut Builder<'_>,
+    interaction: &HarnessInteraction,
+    instance: Option<&HarnessInstance>,
+) -> Result<Option<ExternalEffect>, String> {
+    if project_host_decided(builder, interaction) {
+        return Ok(None);
+    }
+    let generation = interaction.generation;
+    let text = interaction_notice(builder.label(), interaction);
+    if interaction.kind == HarnessInteractionKind::Question {
+        // One card per question, updated in place once it is answered.
+        builder
+            .projection
+            .effects
+            .push(ExternalEffect::QuestionAsked {
+                id: question_card_id(generation, &interaction.request_id),
+                interaction_id: native_interaction_surface_id(generation, &interaction.request_id),
+                text,
+            });
+    } else {
+        builder.notice(text);
+    }
+    Ok(Some(ExternalEffect::InteractionRequested(Box::new(
+        pending_interaction(builder, interaction, instance)?,
+    ))))
+}
+
+/// Project an approval the host decided as one settled line (queuing a denial for the native
+/// agent's next message). Returns whether the host decided it.
+fn project_host_decided(builder: &mut Builder<'_>, interaction: &HarnessInteraction) -> bool {
+    let Some(decision) = builder
+        .host_decisions
+        .iter()
+        .find(|decision| decision.request_id == interaction.request_id)
+        .cloned()
+    else {
+        return false;
+    };
+    if !decision.approved {
+        builder.projection.denials.push(ProjectedDenial {
+            request_id: interaction.request_id.clone(),
+            tool: interaction.tool_name.clone(),
+            reason: decision
+                .reason
+                .clone()
+                .unwrap_or_else(|| "the agent's permission rules do not allow it".into()),
+        });
+    }
+    let text = host_decision_notice(builder.label(), interaction, &decision);
+    builder.notice(text);
+    true
+}
+
+/// One settled line for an approval the host answered for the user, with the reason a denial
+/// gave the native agent.
+fn host_decision_notice(
+    label: &str,
+    interaction: &HarnessInteraction,
+    decision: &bcode_session_models::external_harness::HostApprovalDecision,
+) -> String {
+    use bcode_session_models::external_harness::HostApprovalAuthority;
+    let request = interaction
+        .tool_name
+        .as_deref()
+        .map_or_else(|| "its request".to_owned(), |tool| format!("run {tool}"));
+    if decision.approved {
+        let by = match decision.decided_by {
+            HostApprovalAuthority::AgentPolicy => "the agent's permission rules",
+            HostApprovalAuthority::PermissionBypass => "permission bypass",
+        };
+        format!("{label} may {request}: allowed by {by}")
+    } else {
+        let reason = decision
+            .reason
+            .as_deref()
+            .unwrap_or("the agent's permission rules do not allow it");
+        format!("{label} may not {request}: {}", reason.trim())
+    }
 }
 
 fn interaction_notice(label: &str, interaction: &HarnessInteraction) -> String {

@@ -3292,6 +3292,7 @@ async fn validate_operation(db: &dyn Database, event: &SessionEvent) -> SessionD
             after,
             page,
             instance,
+            ..
         } => {
             validate_page(db, op, &current, after.as_deref(), page, instance).await?;
         }

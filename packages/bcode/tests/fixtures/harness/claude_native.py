@@ -390,6 +390,10 @@ def main():
             if behavior not in {"allow", "deny"}:
                 raise ValueError()
             effect(root, "approval-" + behavior)
+            if behavior == "deny":
+                # What the agent was told about the denial.
+                (root / "approval-deny.message").write_text(
+                    str(frame["response"]["response"].get("message", "")), encoding="utf-8")
             emit({"type":"result", "subtype":"success", "session_id":session,
                   "is_error":False, "result":"approval " + behavior,
                   "uuid":str(uuid.uuid4()),

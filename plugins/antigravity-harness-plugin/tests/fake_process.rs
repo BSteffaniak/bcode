@@ -206,7 +206,10 @@ fn open_streaming_configure_permission_cancel_and_resume_lifecycle() {
             request_id,
             session_id: "bcode-sess-1".into(),
             generation: 1,
-            value: HarnessResponseValue::Approval { approved: true },
+            value: HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            },
         })
         .expect("approve permission");
 

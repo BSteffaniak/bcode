@@ -132,11 +132,22 @@ A native conversation uses the same Bcode agents as any conversation:
 * A read-only agent runs as the native agent's plan permission mode; any other agent runs in its
   default mode.
 * Harness plugins declare how their native tools map onto Bcode's tool policy
-  (`[[native_tools]]`: a shell command, reads or writes of paths, a web fetch). For each
-  committed native approval the daemon evaluates that operation under the conversation's
-  agent. An allow or deny is answered on the user's behalf, recorded with an
-  `agent-policy-` response identity and noted in the transcript; anything else, and any tool
-  or input the declarations do not cover, is left for the user.
+  (`[[native_tools]]`: a shell command, reads or writes of paths, a web fetch). For each native
+  approval the daemon evaluates that operation under the conversation's agent **before** the
+  page that raised it is committed, and commits its decision with the page
+  (`host_decisions`, event schema 61 / writer 30). An allowed or denied approval is therefore
+  never offered to the user: clients show one settled line ("Claude Code may not run Bash:
+  …"), and the daemon then delivers exactly the committed answer (a `host-decision-` response
+  identity). Anything the agent would ask about, and any tool or input the declarations do not
+  cover, is left for the user, except in permission bypass, which allows it (the agent's
+  denials still stand).
+* A denial always says why. The decision carries the policy's reason (or a plain default),
+  and approval answers carry an optional `reason` that plugins deliver through the native
+  protocol where it has a place for one (Claude Code's deny `message`); the user's own denial
+  says the user refused it. Because some protocols (Codex, Antigravity) carry no reason, the
+  next message to the native agent starts with a marked host note listing the requests denied
+  since the previous message and why. Like the agent block, the note is part of the canonical
+  submission and is hidden from presentation.
 * The agent's instructions reach the native agent in a marked block at the start of the next
   message after the agent changes, and again after the native agent reports (through a
   `bcode.harness.context` vendor observation) that it summarized earlier turns. The block

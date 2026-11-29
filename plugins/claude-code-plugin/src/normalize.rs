@@ -611,18 +611,29 @@ impl Normalizer {
         }
         match (&response.value, request) {
             (
-                HarnessResponseValue::Approval { approved: true },
+                HarnessResponseValue::Approval { approved: true, .. },
                 CallbackRequest::CanUseTool { input, .. },
             ) => Ok(CallbackResponse::Allow {
                 updated_input: input.clone(),
             }),
+            // The native protocol carries a message with a denial: give the host's reason, so
+            // the agent can adapt instead of guessing why.
             (
-                HarnessResponseValue::Approval { approved: false } | HarnessResponseValue::Cancel,
+                HarnessResponseValue::Approval {
+                    approved: false,
+                    reason,
+                },
                 CallbackRequest::CanUseTool { .. },
             ) => Ok(CallbackResponse::Deny {
-                message: "Request denied".into(),
+                message: reason.clone().unwrap_or_else(|| "Request denied".into()),
                 interrupt: false,
             }),
+            (HarnessResponseValue::Cancel, CallbackRequest::CanUseTool { .. }) => {
+                Ok(CallbackResponse::Deny {
+                    message: "Request denied".into(),
+                    interrupt: false,
+                })
+            }
             (
                 HarnessResponseValue::Answer { choice_id, text },
                 CallbackRequest::CanUseTool { input, .. },

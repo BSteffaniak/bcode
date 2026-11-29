@@ -685,6 +685,7 @@ impl SessionManager {
         owner: &ExternalHarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
+        host_decisions: Vec<bcode_session_models::external_harness::HostApprovalDecision>,
     ) -> Result<(), SessionError> {
         match self
             .session_handle(owner.session_id)
@@ -694,6 +695,7 @@ impl SessionManager {
                 A::Page {
                     after: after.map(str::to_owned),
                     page: Box::new(page.clone()),
+                    host_decisions,
                 },
                 self.next_activity_timestamp_ms(),
             )

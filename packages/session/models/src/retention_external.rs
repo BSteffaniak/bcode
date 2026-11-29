@@ -95,7 +95,11 @@ pub(super) fn inspect(i: &mut Inspector, kind: &SessionEventKind) -> Result {
                 i.text(text, 5)?;
             }
             match &response.value {
-                HarnessResponseValue::Approval { .. } | HarnessResponseValue::Cancel => {
+                HarnessResponseValue::Approval { reason, .. } => {
+                    i.nodes(1, 6)?;
+                    i.optional_text(reason.as_ref(), 6)?;
+                }
+                HarnessResponseValue::Cancel => {
                     i.nodes(1, 6)?;
                 }
                 HarnessResponseValue::Answer { choice_id, text } => {

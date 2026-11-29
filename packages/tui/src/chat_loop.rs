@@ -5609,6 +5609,7 @@ fn resend_retained_native(
             reasoning_effort_generation: None,
             execution: bcode_session_models::TurnExecutionOptions::default(),
             event_sender: chat.event_sender.clone(),
+            native_denials: Vec::new(),
         }),
     });
     true
@@ -7695,6 +7696,7 @@ mod scheduler_tests {
             reasoning_effort_generation: None,
             execution: bcode_session_models::TurnExecutionOptions::default(),
             event_sender: chat.event_sender.clone(),
+            native_denials: Vec::new(),
         }
     }
 

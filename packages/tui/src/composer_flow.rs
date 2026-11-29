@@ -198,6 +198,7 @@ pub fn stage_session_message(
             agent_id,
             native_agent,
             native_agent_change,
+            native_denials: pending_native_denials(chat),
             reasoning_effort: chat.app.reasoning_effort().map(ToOwned::to_owned),
             reasoning_summary: chat.app.reasoning_summary().map(ToOwned::to_owned),
             reasoning_effort_generation: chat.app.pending_reasoning_effort_generation(),
@@ -207,6 +208,22 @@ pub fn stage_session_message(
     });
     chat.app.set_status("sending message…".to_owned());
     true
+}
+
+/// Native requests denied since a managed conversation's last message, told to its native
+/// agent with the next one.
+fn pending_native_denials(chat: &ActiveChat) -> Vec<String> {
+    if chat.app.managed_execution_session().is_none() {
+        return Vec::new();
+    }
+    chat.app
+        .session_view_snapshot()
+        .runtime
+        .pending_native_denials
+        .denials
+        .iter()
+        .map(|denial| denial.text.clone())
+        .collect()
 }
 
 /// The agent staged for a native conversation, when it differs from the session's agent. A

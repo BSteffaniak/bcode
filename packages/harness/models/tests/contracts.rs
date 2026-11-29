@@ -220,7 +220,10 @@ fn interaction_kind_choice_and_generation_are_checked() {
         request_id: "question".into(),
         session_id: "session".into(),
         generation: 7,
-        value: HarnessResponseValue::Approval { approved: true },
+        value: HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
     };
     assert_eq!(
         response.validate_for(&interaction),

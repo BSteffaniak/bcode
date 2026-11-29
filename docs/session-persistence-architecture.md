@@ -634,6 +634,14 @@ or misread the mode. No projection column is added: delegation checks read only 
 canonical event. Historical inputs at schema 59 or earlier carrying either are rejected rather
 than guessed. See [native delegation](native-delegation.md).
 
+## Host approval decisions
+
+Event schema 61 adds `host_decisions` to managed observation-page records (native approvals the
+host answered for the user, decided before the page was committed) and an optional `reason` on
+approval answers; writer epoch 30 fences older writers that would drop them. No projection column
+is added. Historical inputs at schema 60 or earlier carrying either are rejected rather than
+guessed. See [managed external sessions](managed-external-sessions.md).
+
 ## Catalog discovery
 
 Catalog discovery is best-effort, bounded, and non-mutating:

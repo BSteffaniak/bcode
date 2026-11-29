@@ -403,7 +403,7 @@ impl AcpSession {
             .map_err(|_| AcpError::Protocol)?;
 
         let outcome = match &response.value {
-            HarnessResponseValue::Approval { approved: true } => {
+            HarnessResponseValue::Approval { approved: true, .. } => {
                 let option_id = pending
                     .allow_option_id
                     .as_deref()
@@ -415,7 +415,9 @@ impl AcpSession {
                     }
                 })
             }
-            HarnessResponseValue::Approval { approved: false } => {
+            HarnessResponseValue::Approval {
+                approved: false, ..
+            } => {
                 // ACP can only express a denial through a reject option; without one the
                 // closest native answer is the `cancelled` outcome.
                 pending.deny_option_id.as_deref().map_or_else(

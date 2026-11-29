@@ -74,11 +74,11 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity.busy(session)
     }
 
-    /// Native approvals committed for `session` and not yet put to its agent's policy.
+    /// Native approvals the host decided for `session` whose decision is not yet delivered.
     pub fn take_native_approvals(
         &self,
         session: SessionId,
-    ) -> Vec<bcode_harness_models::HarnessInteraction> {
+    ) -> Vec<super::native_policy::DecidedApproval> {
         self.approvals.take(session)
     }
 
@@ -500,6 +500,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         // the retention digest, so strip it before canonical commit. It is reattached only to
         // the in-memory result, where daemon ingestion publishes it as session live events.
         let live = std::mem::take(&mut page.live);
+        let mut host_decisions = Vec::new();
         if self.unchanged_idle_page(
             owner.session_id,
             previous_after.as_deref(),
@@ -510,7 +511,8 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
             // caller's.
             page.next_after.clone_from(&previous_after);
         } else {
-            self.store
+            host_decisions = self
+                .store
                 .observation_page(owner, previous_after.as_deref(), &page)
                 .await?;
             if let Ok(mut committed) = self.committed_status.lock() {
@@ -521,7 +523,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.activity
             .observed(owner.session_id, &session.capabilities, &page.observations);
         self.approvals
-            .observed(owner.session_id, &page.observations);
+            .observed(owner.session_id, &page.observations, &host_decisions);
         if !page.live.is_empty() {
             self.store.publish_live(owner, &page).await;
         }

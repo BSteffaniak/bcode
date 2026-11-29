@@ -915,13 +915,42 @@ impl ManagedHarnessStore for CanonicalHarnessStore {
         owner: &HarnessOwner,
         after: Option<&str>,
         page: &HarnessObservationPage,
-    ) -> Result<(), ManagedHarnessError> {
+    ) -> Result<
+        Vec<bcode_session_models::external_harness::HostApprovalDecision>,
+        ManagedHarnessError,
+    > {
         let state = self.state()?;
         Self::local_owner(&state, owner)?;
+        let raises_approval = page.observations.iter().any(|observation| {
+            matches!(
+                &observation.kind,
+                bcode_harness_models::HarnessObservationKind::Interaction { interaction }
+                    if interaction.kind == bcode_harness_models::HarnessInteractionKind::Approval
+            )
+        });
+        // Decided before commit, so an approval the host answers is never offered to the user.
+        let host_decisions = if raises_approval {
+            let plugin_id = self.selected(owner).await?.instance.plugin_id;
+            super::native_policy::decide_page(
+                &state,
+                owner.session_id,
+                &plugin_id,
+                &page.observations,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
         state
             .sessions
-            .commit_external_harness_page(&self.durable(owner)?, after, page)
+            .commit_external_harness_page(
+                &self.durable(owner)?,
+                after,
+                page,
+                host_decisions.clone(),
+            )
             .await
+            .map(|()| host_decisions)
             .map_err(|error| {
                 let confirmations = page.observations.iter().filter(|item| matches!(item.kind, bcode_harness_models::HarnessObservationKind::BindingConfirmed { .. })).count();
                 let interactions = page.observations.iter().filter(|item| matches!(item.kind, bcode_harness_models::HarnessObservationKind::Interaction { .. })).count();

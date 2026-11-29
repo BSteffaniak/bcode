@@ -157,6 +157,7 @@ pub fn inspect_runtime(
         display_name,
         effective_model_id,
         managed_model,
+        pending_native_denials,
         agent_id,
         reasoning_effort,
         reasoning_summary,
@@ -197,6 +198,9 @@ pub fn inspect_runtime(
     }) = managed_model
     {
         walker.text(model_id, 3)?;
+    }
+    for denial in &pending_native_denials.denials {
+        walker.text(&denial.text, 3)?;
     }
     walker.usage.try_add(
         ObservationRetentionUsage {

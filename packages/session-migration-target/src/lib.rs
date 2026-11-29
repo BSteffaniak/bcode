@@ -408,8 +408,8 @@ mod tests {
 
     #[test]
     fn epoch_20_requires_migration_even_with_complete_schema_55_ledger() {
-        assert_eq!(CURRENT_EVENT_SCHEMA, 60);
-        assert_eq!(CURRENT_WRITER_EPOCH, 29);
+        assert_eq!(CURRENT_EVENT_SCHEMA, 61);
+        assert_eq!(CURRENT_WRITER_EPOCH, 30);
         let mut facts = StorageCompatibilityFacts {
             current_migration_ids: vec!["current-schema".into()],
             migration_rows: vec![MigrationLedgerRow {
@@ -457,6 +457,11 @@ mod tests {
             StorageCompatibility::MigrationRequired { .. }
         ));
         facts.writer_epoch = Some(29);
+        assert!(matches!(
+            classify_storage_facts(&facts).unwrap(),
+            StorageCompatibility::MigrationRequired { .. }
+        ));
+        facts.writer_epoch = Some(30);
         assert!(matches!(
             classify_storage_facts(&facts).unwrap(),
             StorageCompatibility::Current { .. }

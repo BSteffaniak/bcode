@@ -511,6 +511,11 @@ async fn managed_submit_message(
                 }
                 None => request.message.clone(),
             };
+            // Denials since the last message, for natives whose protocol gave no reason.
+            let text = bcode_session_view::external_projection::with_host_note(
+                &std::mem::take(&mut request.native_denials),
+                &text,
+            );
             let retained = commands.prepare_managed_composer_submission(
                 (request.submission_id.0.clone(), request.attempt_id.clone()),
                 text, request.placement == PromptPlacement::Steering,
@@ -756,7 +761,10 @@ mod managed_model_filter_tests {
                 generation: 1,
                 request_id: "r".into(),
                 response_id: "id".into(),
-                value: bcode_harness_models::HarnessResponseValue::Approval { approved: true },
+                value: bcode_harness_models::HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
             },
         ];
         assert!(!denied.iter().any(TuiEffect::is_managed_host_operation));
@@ -801,6 +809,8 @@ pub struct SubmitMessageRequest {
     pub native_agent: Option<(String, String)>,
     /// Bcode agent staged for a native conversation, applied before this message is sent.
     pub native_agent_change: Option<NativeAgentChange>,
+    /// Native requests denied since the last message, told to the native agent with this one.
+    pub native_denials: Vec<String>,
     /// Reasoning effort to apply before sending.
     pub reasoning_effort: Option<String>,
     /// Reasoning summary to apply before sending.

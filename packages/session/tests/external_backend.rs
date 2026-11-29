@@ -361,7 +361,10 @@ async fn only_observed_outstanding_interactions_can_be_answered_once() {
             choices: vec![],
         };
         let value = match kind {
-            HarnessInteractionKind::Approval => HarnessResponseValue::Approval { approved: true },
+            HarnessInteractionKind::Approval => HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            },
             HarnessInteractionKind::Question => HarnessResponseValue::Answer {
                 choice_id: None,
                 text: "answer".into(),
@@ -611,7 +614,10 @@ fn typed_external_variants_round_trip_canonical_codec_without_trace() {
         request_id: "request".into(),
         session_id: session.to_string(),
         generation: 1,
-        value: HarnessResponseValue::Approval { approved: true },
+        value: HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
     };
     for record in [
         binding(session, 1),

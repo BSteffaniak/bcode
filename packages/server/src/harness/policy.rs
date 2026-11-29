@@ -410,7 +410,10 @@ mod tests {
         for (kind, value) in [
             (
                 HarnessInteractionKind::Approval,
-                HarnessResponseValue::Approval { approved: true },
+                HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
             ),
             (
                 HarnessInteractionKind::Question,

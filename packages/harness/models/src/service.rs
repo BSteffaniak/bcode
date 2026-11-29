@@ -328,7 +328,12 @@ impl HarnessRequest {
                         text(value)?;
                     }
                     HarnessResponseValue::Assistance { text: value } => text(value)?,
-                    HarnessResponseValue::Approval { .. } | HarnessResponseValue::Cancel => {}
+                    HarnessResponseValue::Approval { reason, .. } => {
+                        if let Some(reason) = reason {
+                            crate::reason(reason)?;
+                        }
+                    }
+                    HarnessResponseValue::Cancel => {}
                 }
                 // Plugin must also validate_for the exact outstanding interaction.
             }

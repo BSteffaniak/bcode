@@ -863,6 +863,7 @@ fn respond(
     let value = match (&input.approve, &input.answer) {
         (Some(approved), _) => HarnessResponseValue::Approval {
             approved: *approved,
+            reason: None,
         },
         (None, Some(text)) => HarnessResponseValue::Answer {
             choice_id: input.choice_id.clone(),

@@ -973,8 +973,14 @@ pub fn external_fallback_blocks(
 
 fn native_response_usage(generation: u64, request_id: &str) -> String {
     let examples = [
-        HarnessResponseValue::Approval { approved: true },
-        HarnessResponseValue::Approval { approved: false },
+        HarnessResponseValue::Approval {
+            approved: true,
+            reason: None,
+        },
+        HarnessResponseValue::Approval {
+            approved: false,
+            reason: None,
+        },
         HarnessResponseValue::Answer {
             choice_id: None,
             text: "your answer".into(),
@@ -1014,8 +1020,14 @@ mod native_response_usage_tests {
         assert_eq!(
             values,
             vec![
-                bcode_harness_models::HarnessResponseValue::Approval { approved: true },
-                bcode_harness_models::HarnessResponseValue::Approval { approved: false },
+                bcode_harness_models::HarnessResponseValue::Approval {
+                    approved: true,
+                    reason: None,
+                },
+                bcode_harness_models::HarnessResponseValue::Approval {
+                    approved: false,
+                    reason: None,
+                },
                 bcode_harness_models::HarnessResponseValue::Answer {
                     choice_id: None,
                     text: "your answer".into()

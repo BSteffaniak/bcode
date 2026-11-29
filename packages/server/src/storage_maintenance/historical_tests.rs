@@ -528,6 +528,7 @@ async fn assert_historical_harness_receipt(
     steps.push("session-writer-epoch-26-to-27");
     steps.push("session-writer-epoch-27-to-28");
     steps.push("session-writer-epoch-28-to-29");
+    steps.push("session-writer-epoch-29-to-30");
     assert_eq!(receipt["migration_step_ids"], serde_json::json!(steps));
     for field in ["source_event_count", "target_event_count"] {
         assert_eq!(receipt[field], serde_json::json!(expected.len()));

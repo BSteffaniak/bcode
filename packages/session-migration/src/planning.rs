@@ -416,7 +416,10 @@ mod tests {
             source_writer_epoch: 28,
             target_writer_epoch: 29,
         };
-        for source in RELEASED_HISTORICAL_WRITER_EPOCHS {
+        for source in RELEASED_HISTORICAL_WRITER_EPOCHS
+            .iter()
+            .filter(|source| **source < 29)
+        {
             let plan = plan_writer_epoch_migration_with_registry(*source, 29, &MIGRATION_STEPS)
                 .expect("supported source reaches delegation writer");
             assert_eq!(plan.steps.last(), Some(&delegation));
@@ -429,6 +432,30 @@ mod tests {
         );
         assert!(matches!(
             plan_writer_epoch_migration_with_registry(29, 28, &MIGRATION_STEPS),
+            Err(MigrationPlanError::FutureWriter { .. })
+        ));
+    }
+
+    #[test]
+    fn host_decision_edge_extends_every_released_source() {
+        let host_decision = MigrationStepDescriptor {
+            id: "session-writer-epoch-29-to-30",
+            source_writer_epoch: 29,
+            target_writer_epoch: 30,
+        };
+        for source in RELEASED_HISTORICAL_WRITER_EPOCHS {
+            let plan = plan_writer_epoch_migration_with_registry(*source, 30, &MIGRATION_STEPS)
+                .expect("supported source reaches host-decision writer");
+            assert_eq!(plan.steps.last(), Some(&host_decision));
+        }
+        assert_eq!(
+            plan_writer_epoch_migration_with_registry(29, 30, &MIGRATION_STEPS)
+                .unwrap()
+                .steps,
+            [host_decision]
+        );
+        assert!(matches!(
+            plan_writer_epoch_migration_with_registry(30, 29, &MIGRATION_STEPS),
             Err(MigrationPlanError::FutureWriter { .. })
         ));
     }
@@ -578,7 +605,7 @@ mod tests {
         let plan = plan_writer_epoch_migration(4).expect("epoch 4 corrective plan");
         let expected_edges = (4..23)
             .map(|source| (source, source + 1))
-            .chain([(23, 25), (25, 26), (26, 27), (27, 28), (28, 29)])
+            .chain([(23, 25), (25, 26), (26, 27), (27, 28), (28, 29), (29, 30)])
             .collect::<Vec<_>>();
         assert_eq!(
             plan.steps
@@ -659,6 +686,11 @@ mod tests {
                     id: "session-writer-epoch-28-to-29",
                     source_writer_epoch: 28,
                     target_writer_epoch: 29,
+                },
+                MigrationStepDescriptor {
+                    id: "session-writer-epoch-29-to-30",
+                    source_writer_epoch: 29,
+                    target_writer_epoch: 30,
                 }
             ]
         );
@@ -733,6 +765,11 @@ mod tests {
                     id: "session-writer-epoch-28-to-29",
                     source_writer_epoch: 28,
                     target_writer_epoch: 29,
+                },
+                MigrationStepDescriptor {
+                    id: "session-writer-epoch-29-to-30",
+                    source_writer_epoch: 29,
+                    target_writer_epoch: 30,
                 },
             ]
         );

@@ -1982,7 +1982,7 @@ impl CodexSession {
             return Err(CodexError::Stale);
         }
         let result = match &response.value {
-            HarnessResponseValue::Approval { approved } => {
+            HarnessResponseValue::Approval { approved, .. } => {
                 json!({"decision":if *approved {"accept"} else {"decline"}})
             }
             HarnessResponseValue::Cancel if callback.method == "item/tool/call" => {

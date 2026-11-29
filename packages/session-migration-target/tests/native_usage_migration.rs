@@ -173,7 +173,7 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
         },
     };
     sessions
-        .commit_external_harness_page(&owner, None, &page)
+        .commit_external_harness_page(&owner, None, &page, Vec::new())
         .await
         .unwrap();
     assert!(

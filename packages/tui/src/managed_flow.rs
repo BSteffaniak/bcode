@@ -218,6 +218,10 @@ pub fn dispatch_permission_resolution(
                 &key,
                 bcode_harness_models::HarnessResponseValue::Approval {
                     approved: resolution.approved,
+                    // The native agent learns that the user, not a rule, refused it.
+                    reason: (!resolution.approved).then(|| {
+                        bcode_session_view::external_projection::USER_DENIAL_REASON.to_owned()
+                    }),
                 },
             );
         }
@@ -706,7 +710,10 @@ mod tests {
         assert_eq!((*generation, request_id.as_str()), (1, "req-1"));
         assert_eq!(
             value,
-            &bcode_harness_models::HarnessResponseValue::Approval { approved: true }
+            &bcode_harness_models::HarnessResponseValue::Approval {
+                approved: true,
+                reason: None,
+            }
         );
         // An uncertain outcome is not retried and the same identity is reused on review.
         apply_response_result(

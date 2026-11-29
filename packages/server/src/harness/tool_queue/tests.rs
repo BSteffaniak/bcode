@@ -546,6 +546,7 @@ async fn confirmed_grant_journey(
             &selected.owner,
             selected.observation_after.as_deref(),
             &page,
+            Vec::new(),
         )
         .await
         .unwrap();

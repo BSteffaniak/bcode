@@ -380,7 +380,7 @@ async fn recovery_transfers_a_released_generation_exactly_once_to_a_new_daemon()
             .unwrap();
         // The released generation leaves a retained current page behind.
         sessions
-            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")))
+            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")), Vec::new())
             .await
             .unwrap();
         let close = request("close", HarnessRequestKind::Close(control(&owner, "close")));
@@ -501,7 +501,7 @@ async fn recovery_transfers_a_released_generation_exactly_once_to_a_new_daemon()
             .is_err()
     );
     sessions
-        .commit_external_harness_page(&next, None, &empty_page(None))
+        .commit_external_harness_page(&next, None, &empty_page(None), Vec::new())
         .await
         .unwrap();
     assert_eq!(
@@ -601,7 +601,7 @@ async fn consecutive_recoveries_without_an_intervening_page_keep_the_session_usa
             .unwrap();
         // Generation 1 owns the current page locator.
         sessions
-            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")))
+            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")), Vec::new())
             .await
             .unwrap();
         close_and_release(&sessions, &owner, "close-1").await;
@@ -665,7 +665,7 @@ async fn consecutive_recoveries_without_an_intervening_page_keep_the_session_usa
         None
     );
     sessions
-        .commit_external_harness_page(&third, None, &empty_page(None))
+        .commit_external_harness_page(&third, None, &empty_page(None), Vec::new())
         .await
         .unwrap();
     assert!(sessions.external_harness_state(&third).await.is_ok());
@@ -705,7 +705,7 @@ async fn a_daemon_that_died_without_releasing_is_recovered_from_its_exact_tail()
             .await
             .unwrap();
         sessions
-            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")))
+            .commit_external_harness_page(&owner, None, &empty_page(Some("gen-1-page")), Vec::new())
             .await
             .unwrap();
         drop(guard);
@@ -765,7 +765,7 @@ async fn a_daemon_that_died_without_releasing_is_recovered_from_its_exact_tail()
     let state = sessions.external_harness_state(&next).await.unwrap();
     assert_eq!(state.target, Some(HarnessSessionTarget::Confirmed(resumed)));
     sessions
-        .commit_external_harness_page(&next, None, &empty_page(None))
+        .commit_external_harness_page(&next, None, &empty_page(None), Vec::new())
         .await
         .unwrap();
 }
