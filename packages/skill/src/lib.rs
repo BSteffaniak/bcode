@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 
+const USER_CONFIG_SOURCE: &str = "user-config:skills";
 const DEFAULT_MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 const SKILL_FILE_NAMES: &[&str] = &["SKILL.md", "skill.md", "README.md"];
 
@@ -37,6 +38,8 @@ pub enum SkillPromptCatalogMode {
 /// Options for rendering model-visible skill catalog metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillPromptCatalogOptions {
+    /// Model advertisement policies by discovery source.
+    pub sources: bcode_config::SkillPromptSourcesConfig,
     /// Catalog rendering mode.
     pub mode: SkillPromptCatalogMode,
     /// Optional maximum bytes returned.
@@ -52,6 +55,7 @@ pub struct SkillPromptCatalogOptions {
 impl Default for SkillPromptCatalogOptions {
     fn default() -> Self {
         Self {
+            sources: bcode_config::SkillPromptSourcesConfig::default(),
             mode: SkillPromptCatalogMode::Summary,
             max_bytes: None,
             max_description_chars: None,
@@ -156,7 +160,7 @@ pub fn skill_source_roots_from_config(config: &bcode_config::BcodeConfig) -> Vec
         roots.push(SkillSourceRoot::new(
             bcode_config::default_config_dir().join("skills"),
             SkillSourceKind::User,
-            "user-config:skills",
+            USER_CONFIG_SOURCE,
             30,
         ));
         roots.push(SkillSourceRoot::new(
@@ -201,6 +205,18 @@ impl Default for SkillRegistryOptions {
     }
 }
 
+impl SkillPromptCatalogOptions {
+    /// Whether a registry winner is eligible for ranking and prompt inclusion.
+    #[must_use]
+    pub fn advertises(&self, skill: &SkillSummary) -> bool {
+        !skill.disable_model_invocation
+            && (skill.source.kind != SkillSourceKind::User
+                || skill.source.label != USER_CONFIG_SOURCE
+                || self.sources.user_config.advertise == bcode_config::SkillAdvertiseMode::All
+                || self.sources.user_config.ids.contains(skill.id.as_str()))
+    }
+}
+
 /// Format a compact XML-style skill catalog for model prompt injection.
 #[must_use]
 pub fn format_skill_catalog_for_prompt(
@@ -213,7 +229,7 @@ pub fn format_skill_catalog_for_prompt(
     let visible_skills = list
         .skills
         .iter()
-        .filter(|skill| !skill.disable_model_invocation)
+        .filter(|skill| options.advertises(skill))
         .collect::<Vec<_>>();
     if visible_skills.is_empty() {
         return String::new();
@@ -1470,6 +1486,56 @@ mod tests {
 
         assert!(output.len() <= 255);
         assert!(std::str::from_utf8(output.as_bytes()).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn user_allowlist_filters_registry_winners_but_not_manual_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let user = dir.path().join("skills");
+        let repo = dir.path().join("repo");
+        fs::create_dir(&store).unwrap();
+        fs::create_dir(&repo).unwrap();
+        std::os::unix::fs::symlink(&store, &user).unwrap();
+        for (root, id, hidden) in [
+            (&store, "manual", false),
+            (&store, "hidden", true),
+            (&store, "duplicate", false),
+            (&repo, "duplicate", false),
+        ] {
+            fs::write(root.join(format!("{id}.md")), format!("---\nid: {id}\nname: {id}\ndisable-model-invocation: {hidden}\n---\nManual instructions.")).unwrap();
+        }
+        let registry = SkillRegistry::discover(
+            &[
+                SkillSourceRoot::new(user, SkillSourceKind::User, USER_CONFIG_SOURCE, 30),
+                SkillSourceRoot::new(repo, SkillSourceKind::Repository, "repo:skills", 10),
+            ],
+            SkillRegistryOptions::default(),
+        )
+        .unwrap();
+        let list = registry.list();
+        let mut options = SkillPromptCatalogOptions::default();
+        assert!(format_skill_catalog_for_prompt(&list, &options).contains("<id>manual</id>"));
+        options.sources =
+            toml::from_str("[user_config]\nadvertise = 'allowlist'\nids = []").unwrap();
+        let output = format_skill_catalog_for_prompt(&list, &options);
+        assert!(!output.contains("manual"));
+        assert!(output.contains("<id>duplicate</id>"));
+        assert!(
+            registry
+                .context(&SkillId::new("manual"), None)
+                .unwrap()
+                .contains("Manual instructions.")
+        );
+        options
+            .sources
+            .user_config
+            .ids
+            .extend(["manual".into(), "hidden".into()]);
+        let output = format_skill_catalog_for_prompt(&list, &options);
+        assert!(output.contains("<id>manual</id>"));
+        assert!(!output.contains("hidden"));
     }
 
     #[test]

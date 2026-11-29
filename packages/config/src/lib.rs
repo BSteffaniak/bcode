@@ -1740,10 +1740,47 @@ const fn default_preferred_unresolved_model_behavior() -> SkillUnresolvedModelBe
     SkillUnresolvedModelBehavior::Warn
 }
 
+/// Source-specific advertisement mode; does not affect manual invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillAdvertiseMode {
+    /// Advertise every eligible skill.
+    #[default]
+    All,
+    /// Advertise only listed IDs.
+    Allowlist,
+}
+
+/// Advertisement policy for the user configuration source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "user_config")]
+pub struct SkillAdvertisementConfig {
+    /// Advertise all eligible skills or use an exact-ID allowlist.
+    #[serde(default)]
+    pub advertise: SkillAdvertiseMode,
+    /// Exact skill IDs eligible in allowlist mode.
+    #[serde(default)]
+    pub ids: BTreeSet<String>,
+}
+
+/// Prompt policies by skill discovery source.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "sources")]
+pub struct SkillPromptSourcesConfig {
+    /// Skills discovered under the user configuration directory.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub user_config: SkillAdvertisementConfig,
+}
+
 /// Skill prompt catalog configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "prompt")]
 pub struct SkillPromptConfig {
+    /// Source-specific model advertisement policies.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub sources: SkillPromptSourcesConfig,
     /// Catalog rendering mode.
     #[serde(default)]
     pub catalog: SkillPromptCatalogMode,
@@ -1766,6 +1803,7 @@ pub struct SkillPromptConfig {
 impl Default for SkillPromptConfig {
     fn default() -> Self {
         Self {
+            sources: SkillPromptSourcesConfig::default(),
             catalog: SkillPromptCatalogMode::Summary,
             max_bytes: None,
             max_description_chars: None,

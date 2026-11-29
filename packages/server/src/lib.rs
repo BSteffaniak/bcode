@@ -30931,11 +30931,12 @@ async fn prepare_static_model_turn_context_inner(
         .await
         .get(&(session_id, trigger_event_sequence))
         .map(|invocation| invocation.skill_id.clone());
-    let shortlist: Vec<_> = skill_summaries.iter().enumerate().filter(|(_, skill)| !skill.disable_model_invocation).take(32).map(|(index, skill)| {
+    let skill_prompt_options = skill_prompt_options_from_config(&config.skills.prompt);
+    skill_summaries.retain(|skill| skill_prompt_options.advertises(skill));
+    let shortlist: Vec<_> = skill_summaries.iter().enumerate().take(32).map(|(index, skill)| {
         let description = skill.description.as_deref().unwrap_or(&skill.name);
         serde_json::json!({ "id": index.to_string(), "description": &description[..description.floor_char_boundary(description.len().min(1024))], "protected": execution.skill_contexts.iter().any(|context| context.skill_id == skill.id) || protected_skill.as_ref() == Some(&skill.id) })
     }).collect();
-    let skill_prompt_options = skill_prompt_options_from_config(&config.skills.prompt);
     let skill_catalog_eligible = config.system_prompt.sections.skill_catalog
         && skill_prompt_options.mode != SkillPromptCatalogMode::Off
         && skill_prompt_options.max_bytes != Some(0);
@@ -48318,6 +48319,7 @@ fn skill_prompt_options_from_config(
     config: &bcode_config::SkillPromptConfig,
 ) -> SkillPromptCatalogOptions {
     SkillPromptCatalogOptions {
+        sources: config.sources.clone(),
         mode: match config.catalog {
             bcode_config::SkillPromptCatalogMode::Off => SkillPromptCatalogMode::Off,
             bcode_config::SkillPromptCatalogMode::NamesOnly => SkillPromptCatalogMode::NamesOnly,

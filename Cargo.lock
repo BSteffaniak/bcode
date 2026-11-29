@@ -3877,6 +3877,7 @@ dependencies = [
  "bcode_tool",
  "proptest",
  "serde",
+ "tempfile",
  "thiserror 2.0.21",
  "toml 1.2.2+spec-1.1.0",
 ]

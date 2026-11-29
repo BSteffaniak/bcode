@@ -110,6 +110,16 @@ paths = []
 ids = ["experimental-skill"]
 ```
 
+An optional user-config allowlist hides personal skills from automatic catalog ranking and prompt rendering, not from listings or `/skill <id>`:
+
+```toml
+[skills.prompt.sources.user_config]
+advertise = "allowlist"
+ids = [] # Or exact IDs, e.g. ["code-review"]
+```
+
+The default (`advertise = "all"`) preserves existing visibility. This applies to the winning discovery source, including symlinked user-config roots, not to user-state, repository, or explicitly configured roots. Listing an ID never overrides `disable-model-invocation` or enables a disabled skill.
+
 ### Skill catalog prompt configuration
 
 Bcode injects a compact skill catalog into dynamic system context by default. This catalog contains metadata only; full skill bodies are loaded only when a skill is invoked or explicitly read.
