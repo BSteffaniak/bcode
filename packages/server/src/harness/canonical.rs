@@ -78,10 +78,19 @@ mod recovery_lifetime_tests {
                 state_location_id: record.state_location_id.clone().unwrap(),
             },
         };
+        // A live old daemon's proven reap (an idle release) is trusted: it holds no lease on
+        // the session, so it cannot act on the released generation again.
+        verify_recorded_release_lifetime(&state, &release).unwrap();
+        // Reconstructed evidence of an abandoned transport proves no reap: its daemon must end.
+        let reaped = std::mem::replace(
+            &mut release.reap_id,
+            bcode_session_models::external_harness::ABANDONED_TRANSPORT_EVIDENCE.into(),
+        );
         assert!(
             verify_recorded_release_lifetime(&state, &release).is_err(),
-            "live old owner must block"
+            "live old owner must block unproven release"
         );
+        release.reap_id = reaped;
         drop(lifetime);
         verify_recorded_release_lifetime(&state, &release).unwrap();
         let exact = release.lifetime.artifact_id.clone();
@@ -153,14 +162,23 @@ fn verify_recorded_release_lifetime(
         .then_some(())
         .ok_or(ManagedHarnessError::StaleOwner);
     }
-    if bcode_daemon_lifecycle::execution_lifetime_status(
+    // A previous daemon's release is trusted when that daemon has ended, or, for a release
+    // its plugin proved by reaping the native process (an idle release by a daemon that kept
+    // running), when it no longer holds the session (checked below): it then cannot act on the
+    // released generation again. A reconstructed release of an abandoned transport proves no
+    // reap, so its daemon must have ended.
+    // Either way the recorded lifetime must exist with exactly this identity.
+    let proven_reap =
+        release.reap_id != bcode_session_models::external_harness::ABANDONED_TRANSPORT_EVIDENCE;
+    match bcode_daemon_lifecycle::execution_lifetime_status(
         &state.state_root,
         &provenance.daemon_instance_id,
         &provenance.artifact_id,
         &provenance.state_location_id,
-    ) != bcode_daemon_lifecycle::ExecutionLifetimeStatus::Released
-    {
-        return Err(ManagedHarnessError::StaleOwner);
+    ) {
+        bcode_daemon_lifecycle::ExecutionLifetimeStatus::Released => {}
+        bcode_daemon_lifecycle::ExecutionLifetimeStatus::Live if proven_reap => {}
+        _ => return Err(ManagedHarnessError::StaleOwner),
     }
     let root = state
         .sessions
@@ -221,12 +239,14 @@ impl CanonicalHarnessStore {
         Ok(provenance)
     }
 
-    /// Verify the exact recorded old daemon has released its execution lifetime.
-    /// A retained physical-reap record is required independently; this never converts
-    /// Close acknowledgement, PID absence or a fingerprint into native release evidence.
+    /// Verify a recorded release from another daemon can be trusted: that daemon holds no live
+    /// or unverifiable lease on the session, and either its plugin proved the native reap (an
+    /// idle release by a daemon that kept running) or its execution lifetime has ended.
+    /// This never converts Close acknowledgement, PID absence or a fingerprint into native
+    /// release evidence.
     /// # Errors
-    /// Rejects foreign locations, the current daemon, missing/unverifiable/live lifetime
-    /// evidence and any live or unverifiable prior session lease.
+    /// Rejects foreign locations, unproven releases of a live or unverifiable lifetime, and any
+    /// live or unverifiable prior session lease.
     pub fn verify_recovery_lifetime(
         &self,
         release: &bcode_session_models::external_harness::ExternalHarnessTransportRelease,
