@@ -246,7 +246,7 @@ async fn agent_decision(
         .map(|summary| summary.working_directory.to_string_lossy().into_owned());
     let request = bcode_agent_profile::EvaluateToolCallRequest {
         session_id,
-        agent_id,
+        agent_id: agent_id.clone(),
         tool_name: tool_name.to_owned(),
         requires_permission: !matches!(operation, ToolPolicyOperation::ReadOnly),
         operation,
@@ -269,7 +269,9 @@ async fn agent_decision(
         .ok()?;
     // A denial that holds only because the policy cannot tell exactly what the command does is
     // the person's call, so permission bypass allows it.
-    let approved = match response.interactive_decision() {
+    let read_only = response.uncertain
+        && crate::agent_declares_read_only(state, Some(&config), &agent_id).await;
+    let approved = match response.interactive_decision(read_only) {
         AgentDecision::Allow => true,
         AgentDecision::Deny => false,
         AgentDecision::Ask => return None,

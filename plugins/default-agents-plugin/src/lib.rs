@@ -156,7 +156,7 @@ fn agent_list_with_config(effective_config_toml: Option<&str>) -> AgentList {
                 accent: plan.accent,
                 aliases: vec!["plan".to_string()],
                 is_default: false,
-                read_only: is_read_only_agent(PLAN_AGENT),
+                read_only: true,
             },
             AgentInfo {
                 id: BUILD_AGENT.to_string(),
@@ -370,18 +370,7 @@ fn evaluate_tool_request(
             });
         }
     }
-    let mut response = evaluate_profile_tool_call(&agent, request, &cwd);
-    // A read-only agent never runs what it cannot check: its denials stay definite, so neither
-    // a prompt nor permission bypass can let an unanalyzable command through.
-    if is_read_only_agent(&request.agent_id) {
-        response.uncertain = false;
-    }
-    Ok(response)
-}
-
-/// Whether `agent_id` names a read-only agent (it only reads and plans).
-fn is_read_only_agent(agent_id: &str) -> bool {
-    agent_id == PLAN_AGENT
+    Ok(evaluate_profile_tool_call(&agent, request, &cwd))
 }
 
 fn preview_command(request: &ServiceRequest) -> ServiceResponse {
@@ -1062,36 +1051,6 @@ read = { "**" = "deny" }
         let result = evaluate_profile_tool_call(&agent, &request, Path::new("/tmp/project"));
 
         assert_eq!(result.decision, AgentDecision::Deny);
-    }
-
-    #[test]
-    fn a_read_only_agent_never_leaves_a_denial_uncertain() {
-        // Without structured analysis the command cannot be checked against the rules.
-        let request = |agent_id: &str| EvaluateToolCallRequest {
-            claimed: false,
-            session_id: SessionId::new(),
-            agent_id: agent_id.to_string(),
-            tool_name: "shell.run".to_string(),
-            operation: bcode_agent_profile::ToolPolicyOperation::Command {
-                command: Some("git status".to_string()),
-                analysis: None,
-                analysis_error: None,
-            },
-            aliases: vec!["command".to_string()],
-            requires_permission: true,
-            policy_profile: None,
-            cwd: Some("/tmp/project".to_string()),
-            effective_config_toml: None,
-        };
-        let build = evaluate_tool_request(&request(BUILD_AGENT)).unwrap();
-        assert_eq!(build.decision, AgentDecision::Deny);
-        assert!(build.uncertain, "the person (or bypass) may allow it");
-        let plan = evaluate_tool_request(&request(PLAN_AGENT)).unwrap();
-        assert_eq!(plan.decision, AgentDecision::Deny);
-        assert!(
-            !plan.uncertain,
-            "a read-only agent's denial is never relaxed"
-        );
     }
 
     #[test]

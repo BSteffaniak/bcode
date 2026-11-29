@@ -29492,6 +29492,31 @@ async fn list_profiles(
     profiles
 }
 
+/// Whether the agent `agent_id` (an id or alias) declares itself read-only in the effective
+/// agent catalog. An agent the catalog does not list counts as read-only, so an unverifiable
+/// agent is never granted what its policy could not check.
+pub(crate) async fn agent_declares_read_only(
+    state: &ServerState,
+    config: Option<&bcode_config::BcodeConfig>,
+    agent_id: &str,
+) -> bool {
+    list_profiles(state, config)
+        .await
+        .into_iter()
+        .find(|agent| agent.id == agent_id || agent.aliases.iter().any(|alias| alias == agent_id))
+        .is_none_or(|agent| agent.read_only)
+}
+
+/// [`agent_declares_read_only`] under the session's effective configuration.
+async fn session_agent_declares_read_only(
+    state: &ServerState,
+    session_id: SessionId,
+    agent_id: &str,
+) -> bool {
+    let config = state.session_config(session_id).await;
+    agent_declares_read_only(state, Some(&config), agent_id).await
+}
+
 /// Ids and aliases of the agents plugins provide.
 async fn plugin_agent_ids(state: &ServerState) -> BTreeSet<String> {
     plugin_profiles(state, None)
@@ -36226,7 +36251,15 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         }
         // A denial that holds only because the policy cannot tell exactly what the command does
         // is the person's call: ask (permission bypass then allows it). Definite denials stand.
-        agent_decision.decision = agent_decision.interactive_decision();
+        if agent_decision.uncertain {
+            let read_only = Box::pin(session_agent_declares_read_only(
+                self.state,
+                self.session_id,
+                self.agent_id,
+            ))
+            .await;
+            agent_decision.decision = agent_decision.interactive_decision(read_only);
+        }
         if agent_decision.decision == AgentDecision::Deny {
             return ToolAuthorizationDecision::Deny(
                 agent_decision
@@ -108703,6 +108736,15 @@ library = "libbcode_test_workflow_block.dylib"
                 .any(|event| matches!(event.kind, SessionEventKind::ToolExchangeRequested { .. }))
         );
         drop(state);
+    }
+
+    #[tokio::test]
+    async fn read_only_comes_from_the_agent_catalog_not_the_agent_name() {
+        let state = test_server_state(SessionManager::default());
+        // The catalog's declaration decides, by id or alias.
+        assert!(!agent_declares_read_only(&state, None, "build").await);
+        // An agent the catalog cannot vouch for is never relaxed, whatever it is called.
+        assert!(agent_declares_read_only(&state, None, "anything").await);
     }
 
     #[tokio::test]

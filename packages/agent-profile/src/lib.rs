@@ -573,21 +573,23 @@ pub struct EvaluateToolCallResponse {
     pub shell: Option<ShellPolicyDiagnostic>,
     /// A denial that holds only because the policy cannot tell exactly what the command does:
     /// a deny rule that possibly matches (its words depend on runtime values) or a command it
-    /// cannot analyze, with no definite denial involved. Callers ask the person instead, and
-    /// permission bypass allows it. Never set for a read-only agent.
+    /// cannot analyze, with no definite denial involved. Interactive callers ask the person
+    /// instead (and permission bypass allows it), unless the agent declares itself read-only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncertain: bool,
 }
 
 impl EvaluateToolCallResponse {
-    /// The decision interactive authorization enforces: a denial that holds only through
-    /// uncertainty asks the person instead (and permission bypass allows what would be asked).
-    /// Definite denials stand. Unattended callers (workflows) keep [`Self::decision`].
+    /// The decision interactive authorization enforces for an agent that declares itself
+    /// read-only (`read_only`) or not: a denial that holds only through uncertainty asks the
+    /// person instead (and permission bypass allows what would be asked), except for a
+    /// read-only agent, which never runs what its policy cannot check. Definite denials stand.
+    /// Unattended callers (workflows) keep [`Self::decision`].
     #[must_use]
-    pub const fn interactive_decision(&self) -> AgentDecision {
-        match (self.decision, self.uncertain) {
-            (AgentDecision::Deny, true) => AgentDecision::Ask,
-            (decision, _) => decision,
+    pub const fn interactive_decision(&self, read_only: bool) -> AgentDecision {
+        match (self.decision, self.uncertain, read_only) {
+            (AgentDecision::Deny, true, false) => AgentDecision::Ask,
+            (decision, _, _) => decision,
         }
     }
 }
@@ -675,10 +677,12 @@ mod tests {
             shell: None,
             uncertain,
         };
-        assert_eq!(response(Deny, false).interactive_decision(), Deny);
-        assert_eq!(response(Deny, true).interactive_decision(), Ask);
-        assert_eq!(response(Allow, false).interactive_decision(), Allow);
-        assert_eq!(response(Ask, false).interactive_decision(), Ask);
+        assert_eq!(response(Deny, false).interactive_decision(false), Deny);
+        assert_eq!(response(Deny, true).interactive_decision(false), Ask);
+        assert_eq!(response(Allow, false).interactive_decision(false), Allow);
+        assert_eq!(response(Ask, false).interactive_decision(false), Ask);
+        // An agent that declares itself read-only, whatever it is called, is never relaxed.
+        assert_eq!(response(Deny, true).interactive_decision(true), Deny);
         // Unattended callers still see the denial.
         assert_eq!(response(Deny, true).decision, Deny);
     }
