@@ -1,5 +1,6 @@
 ---
 name: verify-prompt-cache
+disable-model-invocation: true
 description: Verify that a model provider's prompt caching works as Bcode's catalog claims, using the offline and live prompt-cache harnesses. Interactive — runs `bcode model verify-cache` and the prompt-cache eval suite, interprets every scenario and measurement, and traces failures to the catalog, planner, adapter, or provider before proposing fixes.
 allowed-tools: Read(*), Glob(*), Grep(*), Shell(*), Question(*), Edit(*), Write(*)
 ---
