@@ -2630,7 +2630,13 @@ pub(crate) async fn dispatch(
     let operation = request.operation;
     let result = Box::pin(dispatch_request(state, caller, request)).await;
     if let Err(error) = &result {
-        tracing::debug!(target: "bcode_server::harness", operation = operation.as_str(), code = %error.code, "managed session request refused");
+        if operation == ManagedSessionOperation::Binding {
+            // A refused binding lookup makes a client open a managed session as an ordinary
+            // one, so it is worth a trace in an ordinary log.
+            tracing::info!(target: "bcode_server::harness", operation = operation.as_str(), code = %error.code, "managed session binding lookup refused");
+        } else {
+            tracing::debug!(target: "bcode_server::harness", operation = operation.as_str(), code = %error.code, "managed session request refused");
+        }
     }
     result
 }

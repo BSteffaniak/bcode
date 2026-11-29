@@ -19,6 +19,25 @@ use bcode_ipc::harness::{
     ManagedSessionOperation, ManagedSessionRequest,
 };
 
+/// Whether managed input steers a running native turn. Steering targets one exact native turn;
+/// without one, never guess which turn to steer: the input waits for the next turn instead (the
+/// daemon holds it while the native agent is busy), so it is neither lost nor refused.
+fn steers(requested: bool, expected_native_turn_id: Option<&str>) -> bool {
+    requested && expected_native_turn_id.is_some_and(|turn| !turn.trim().is_empty())
+}
+
+#[cfg(test)]
+mod steering_tests {
+    #[test]
+    fn steering_needs_a_selected_native_turn_and_otherwise_waits_for_the_next() {
+        assert!(super::steers(true, Some("turn-7")));
+        // Untargeted steering is next-turn input, never a refusal or a guessed turn.
+        assert!(!super::steers(true, None));
+        assert!(!super::steers(true, Some(" ")));
+        assert!(!super::steers(false, Some("turn-7")));
+    }
+}
+
 fn decode_target_snapshot(
     json: &str,
     session_id: SessionId,
@@ -523,11 +542,7 @@ impl BcodeClient {
         let Some(snapshot) = self.managed_session_binding(session_id).await? else {
             return Ok(None);
         };
-        if steering && expected_native_turn_id.is_none() {
-            // A plain Send is explicit next-turn input only when the harness is known managed.
-            // Do not guess an active native turn or silently steer a later turn.
-            return Err(ClientError::Protocol("Native steering requires /native composer steer <native-turn>; choose Queue as follow-up or /native composer next for ordinary input".into()));
-        }
+        let steering = steers(steering, expected_native_turn_id.as_deref());
         let placement = if steering {
             let expected_native_turn_id = expected_native_turn_id
                 .filter(|value| !value.is_empty())

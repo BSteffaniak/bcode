@@ -3225,11 +3225,35 @@ impl TuiEffect {
                 allow_daemon_start: _,
             } => {
                 // A managed session must reattach through the sealed managed route, never as
-                // an ordinary model attachment. Binding lookup failures keep the ordinary path.
-                if let Ok(Some(binding)) = client.managed_session_binding(session_id).await
-                    && binding.validate().is_ok()
-                    && binding.session_id == session_id
+                // an ordinary model attachment.
+                let lookup = managed_binding(&client, session_id).await;
+                if let Ok(Some(binding)) = lookup {
+                    return TuiEffectResult::ManagedSessionDetected {
+                        session_id,
+                        binding: Box::new(binding),
+                    };
+                }
+                let result = history_flow::attach_session_event_stream_with_window_request(
+                    &client,
+                    session_id,
+                    event_sender,
+                    initial_window_request,
+                    |snapshot| {
+                        let _result =
+                            streaming_sender.try_send(TuiEffectResult::SessionOpenProgress {
+                                snapshot: snapshot.clone(),
+                            });
+                    },
+                )
+                .await;
+                // The lookup can fail while the session is not yet readable (for example while
+                // an upgrade migrates it). Once it opened, look again, so a managed session
+                // never stays in an ordinary view that cannot talk to its native agent.
+                if lookup.is_err()
+                    && let Ok((_, task)) = &result
+                    && let Ok(Some(binding)) = managed_binding(&client, session_id).await
                 {
+                    task.abort();
                     return TuiEffectResult::ManagedSessionDetected {
                         session_id,
                         binding: Box::new(binding),
@@ -3237,22 +3261,7 @@ impl TuiEffect {
                 }
                 TuiEffectResult::SessionOpened {
                     session_id,
-                    result: Box::new(
-                        history_flow::attach_session_event_stream_with_window_request(
-                            &client,
-                            session_id,
-                            event_sender,
-                            initial_window_request,
-                            |snapshot| {
-                                let _result = streaming_sender.try_send(
-                                    TuiEffectResult::SessionOpenProgress {
-                                        snapshot: snapshot.clone(),
-                                    },
-                                );
-                            },
-                        )
-                        .await,
-                    ),
+                    result: Box::new(result),
                 }
             }
             local @ (Self::LoadConfig
@@ -4176,6 +4185,18 @@ fn submission_attach_error(error: TuiError) -> ClientError {
             message: other.to_string(),
         },
     }
+}
+
+/// The session's managed binding, `Ok(None)` for an ordinary session. An error means the
+/// lookup itself failed, so the session may still be managed.
+async fn managed_binding(
+    client: &BcodeClient,
+    session_id: bcode_session_models::SessionId,
+) -> Result<Option<bcode_ipc::ManagedSessionTargetSnapshot>, ClientError> {
+    Ok(client
+        .managed_session_binding(session_id)
+        .await?
+        .filter(|binding| binding.validate().is_ok() && binding.session_id == session_id))
 }
 
 async fn require_model_submission_target(
