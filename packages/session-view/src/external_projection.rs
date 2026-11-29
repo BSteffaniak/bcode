@@ -528,6 +528,14 @@ fn project_operation(
                             .to_owned(),
                         );
                     }
+                    // Answered because the session is in permission bypass.
+                    bcode_harness_models::HarnessResponseValue::Approval { approved: true }
+                        if response
+                            .response_id
+                            .starts_with(PERMISSION_BYPASS_RESPONSE_PREFIX) =>
+                    {
+                        builder.notice("Allowed by permission bypass".to_owned());
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -863,6 +871,10 @@ These instructions replace any earlier Bcode agent instructions."
 
 /// Response identities of native approvals the conversation's agent policy answered.
 pub const AGENT_POLICY_RESPONSE_PREFIX: &str = "agent-policy-";
+
+/// Response identities of native approvals answered because the session is in permission
+/// bypass.
+pub const PERMISSION_BYPASS_RESPONSE_PREFIX: &str = "permission-bypass-";
 
 /// Identity of the interaction surface that answers native request `request_id`.
 #[must_use]

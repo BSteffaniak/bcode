@@ -4,7 +4,9 @@
 //! command, a read or write of paths, a web fetch). For each committed native approval, the
 //! host evaluates that operation under the conversation's agent exactly as for Bcode's own
 //! tools: an allow or deny is answered for the user, anything else is left for the user to
-//! answer. Undeclared tools and unreadable inputs are always left to the user.
+//! answer. Undeclared tools and unreadable inputs are left to the user, except while the
+//! session is in permission bypass: then everything the agent would leave to the user is
+//! approved, and only the agent's denials stand (see [`with_bypass`]).
 
 use bcode_agent_profile::{AgentDecision, ToolPolicyOperation};
 use bcode_harness_models::{
@@ -117,6 +119,53 @@ pub async fn decide(
     session_id: SessionId,
     plugin_id: &str,
     approval: &HarnessInteraction,
+) -> Option<NativeDecision> {
+    let decided = agent_decision(state, session_id, plugin_id, approval).await;
+    with_bypass(
+        decided,
+        crate::permission_mode::current(state, session_id)
+            == bcode_session_models::TurnPermissionMode::Bypass,
+    )
+}
+
+/// How a native approval is answered for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeDecision {
+    /// The conversation's agent policy allows (`true`) or denies (`false`) it.
+    Agent(bool),
+    /// The session is in permission bypass and the agent did not deny it.
+    Bypass,
+}
+
+impl NativeDecision {
+    /// Whether the approval is granted.
+    #[must_use]
+    pub const fn approved(self) -> bool {
+        match self {
+            Self::Agent(approved) => approved,
+            Self::Bypass => true,
+        }
+    }
+}
+
+/// The answer to a native approval given the agent's decision (`None`: leave it to the user)
+/// and whether the session is in permission bypass. Bypass answers for the user what the
+/// agent would ask them about, including tools it cannot evaluate; the agent's denials
+/// (such as a read-only agent's) still stand, as they do for Bcode's own tools.
+#[must_use]
+pub const fn with_bypass(decided: Option<bool>, bypass: bool) -> Option<NativeDecision> {
+    match (decided, bypass) {
+        (Some(decided), _) => Some(NativeDecision::Agent(decided)),
+        (None, true) => Some(NativeDecision::Bypass),
+        (None, false) => None,
+    }
+}
+
+async fn agent_decision(
+    state: &std::sync::Arc<crate::ServerState>,
+    session_id: SessionId,
+    plugin_id: &str,
+    approval: &HarnessInteraction,
 ) -> Option<bool> {
     let tool_name = approval.tool_name.as_deref()?;
     let declaration = state
@@ -177,6 +226,20 @@ pub async fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bypass_answers_what_would_be_asked_but_keeps_denials() {
+        use NativeDecision::{Agent, Bypass};
+        // Enforcing: the agent's answer, or the user's.
+        assert_eq!(with_bypass(Some(true), false), Some(Agent(true)));
+        assert_eq!(with_bypass(Some(false), false), Some(Agent(false)));
+        assert_eq!(with_bypass(None, false), None);
+        // Bypass: nothing is left to the user, but a denial is still a denial.
+        assert_eq!(with_bypass(None, true), Some(Bypass));
+        assert!(Bypass.approved());
+        assert_eq!(with_bypass(Some(true), true), Some(Agent(true)));
+        assert_eq!(with_bypass(Some(false), true), Some(Agent(false)));
+    }
 
     fn declaration(operation: NativeToolOperation, fields: &[&str]) -> NativeToolPolicyDeclaration {
         NativeToolPolicyDeclaration {

@@ -44,6 +44,12 @@ fn managed_dialog_key(dialog: &PermissionDialogState) -> Option<ManagedInteracti
     }
 }
 
+const APPROVAL_STATUS: &str = "Native approval requested; approve or deny";
+const QUESTION_STATUS: &str = "Native question awaiting your answer";
+const ASSISTANCE_STATUS: &str = "Native assistance requested; reply below";
+/// Statuses that describe a presented native prompt waiting on the user.
+const PROMPT_STATUSES: [&str; 3] = [APPROVAL_STATUS, QUESTION_STATUS, ASSISTANCE_STATUS];
+
 /// Present the next pending managed interaction through the native dialog or question
 /// surface, and withdraw presentations whose interaction is no longer pending.
 ///
@@ -80,6 +86,11 @@ pub fn reconcile_interactions(chat: &mut ActiveChat, loop_state: &mut ChatLoopSt
         loop_state.interactive_surface = None;
     }
     let mut changed = presented_withdrawn || dialog_withdrawn || surface_withdrawn;
+    // A prompt answered elsewhere (by the agent's policy, permission bypass or another client)
+    // takes its "awaiting you" status with it; a next prompt below sets its own.
+    if changed && PROMPT_STATUSES.contains(&chat.app.status()) {
+        chat.app.set_status(String::new());
+    }
     for key in loop_state.managed_interactions.stale_surface_keys(&live) {
         changed |= loop_state
             .interactive_surface_queue
@@ -121,8 +132,7 @@ pub fn reconcile_interactions(chat: &mut ActiveChat, loop_state: &mut ChatLoopSt
                 key.0,
                 key.1.clone(),
             ));
-            chat.app
-                .set_status("Native approval requested; approve or deny".to_owned());
+            chat.app.set_status(APPROVAL_STATUS.to_owned());
         }
         ExternalInteractionKind::Question | ExternalInteractionKind::Assistance => {
             let Some(request) = managed_controls::question_surface_request(&view) else {
@@ -132,9 +142,9 @@ pub fn reconcile_interactions(chat: &mut ActiveChat, loop_state: &mut ChatLoopSt
             loop_state.managed_interactions.note_surface(key.clone());
             chat.app.set_status(
                 if view.interaction_kind == ExternalInteractionKind::Question {
-                    "Native question awaiting your answer"
+                    QUESTION_STATUS
                 } else {
-                    "Native assistance requested; reply below"
+                    ASSISTANCE_STATUS
                 }
                 .to_owned(),
             );
@@ -628,6 +638,30 @@ mod tests {
             .into_iter()
             .map(|crate::effects::ScheduledEffect { effect, .. }| effect)
             .collect()
+    }
+
+    #[test]
+    fn a_prompt_answered_elsewhere_takes_its_waiting_status_with_it() {
+        let owner = bcode_session_models::SessionId::new();
+        let mut chat = chat(owner);
+        let mut loop_state = ChatLoopState::new_access(None, None, None, false);
+        loop_state.set_managed_generation_for_test(1);
+        chat.app
+            .set_pending_external_interactions_for_test(vec![interaction(
+                ExternalInteractionKind::Approval,
+                "req-1",
+            )]);
+        assert!(reconcile_interactions(&mut chat, &mut loop_state));
+        assert_eq!(chat.app.status(), APPROVAL_STATUS);
+        // Permission bypass (or the agent's policy) answered it: nothing waits on the user.
+        chat.app
+            .set_pending_external_interactions_for_test(Vec::new());
+        assert!(reconcile_interactions(&mut chat, &mut loop_state));
+        assert_eq!(chat.app.status(), "");
+        // Other statuses are left alone.
+        chat.app.set_status("Sent".into());
+        let _ = reconcile_interactions(&mut chat, &mut loop_state);
+        assert_eq!(chat.app.status(), "Sent");
     }
 
     #[test]

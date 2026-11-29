@@ -2435,3 +2435,42 @@ fn older_history_never_replaces_a_newer_managed_model() {
     view.rebuild_history_window(std::slice::from_ref(&text));
     assert_eq!(model(&view).as_deref(), Some("claude-sonnet-5-5"));
 }
+
+#[test]
+fn native_approvals_answered_for_the_user_say_who_answered() {
+    let mut fixture = Fixture::new();
+    let mut pair = Pair::new();
+    pair.durable(&fixture.configured());
+    for (response_id, approved) in [
+        ("agent-policy-1", true),
+        ("agent-policy-2", false),
+        ("permission-bypass-1", true),
+        // The user's own answer adds no notice.
+        ("response-1", true),
+    ] {
+        let mut answer = fixture.respond_request("approval-1");
+        if let ExternalHarnessRequestKind::Respond { response, .. } = &mut answer.kind {
+            response.response_id = response_id.into();
+            response.value = HarnessResponseValue::Approval { approved };
+        }
+        let claimed = fixture.operation(
+            GENERATION,
+            ExternalHarnessOperationRecord::DeliveryClaimed { request: answer },
+        );
+        pair.durable(&claimed);
+    }
+    let notices = pair
+        .items()
+        .iter()
+        .filter_map(system_text)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        notices,
+        [
+            "Allowed by the agent's permission rules",
+            "Denied by the agent's permission rules",
+            "Allowed by permission bypass",
+        ]
+    );
+}

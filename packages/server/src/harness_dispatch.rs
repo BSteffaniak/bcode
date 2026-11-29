@@ -1440,7 +1440,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         };
         let mut answered = false;
         for approval in approvals {
-            let Some(approved) = crate::harness::native_policy::decide(
+            let Some(decision) = crate::harness::native_policy::decide(
                 &state,
                 session_id,
                 &canonical.instance.plugin_id,
@@ -1450,7 +1450,16 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             else {
                 continue;
             };
-            let response_id = format!("{AGENT_POLICY_RESPONSE_PREFIX}{}", uuid::Uuid::new_v4());
+            let prefix = match decision {
+                crate::harness::native_policy::NativeDecision::Agent(_) => {
+                    AGENT_POLICY_RESPONSE_PREFIX
+                }
+                crate::harness::native_policy::NativeDecision::Bypass => {
+                    bcode_session_view::external_projection::PERMISSION_BYPASS_RESPONSE_PREFIX
+                }
+            };
+            let approved = decision.approved();
+            let response_id = format!("{prefix}{}", uuid::Uuid::new_v4());
             let call = ManagedSessionCall {
                 session_id: Some(session_id),
                 parent_session_id: None,

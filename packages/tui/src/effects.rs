@@ -2856,6 +2856,9 @@ impl TuiEffect {
                 | Self::LoadMilestones { .. }
                 | Self::OpenXray { .. }
                 | Self::LoadAgentCatalog
+                // The session's permission bypass is daemon-held; for a managed session the
+                // daemon applies it by answering native approvals.
+                | Self::PermissionMode { .. }
         )
     }
 
