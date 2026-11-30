@@ -1057,6 +1057,7 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `shift+m` | Mark the review pass complete |
 | `enter` | Actions of the thread or AI answer (reveals a gap) |
 | `z` | Fold or open the thread or AI answer |
+| `space` | Show or hide the line's cards behind its comment gutter marker (without the gutter: roll its folded cards out or up) |
 | `shift+z` | Collapse every thread (expand all when all are collapsed); on a file's header, fold every file (open all when all are folded) |
 | `shift+h` | Show / hide resolved threads |
 | `h` | Show / hide viewed files in the file panel |
@@ -1303,8 +1304,11 @@ bcode's own (`--print-config-paths` lists them in order):
   `"none"`); `fold_resolved` (default true); `outdated_on_file` (default true: threads whose code
   could not be followed show on their file). Its `threads` table: `fold_viewed` (default true),
   `resolve_marks_viewed` (default true), `new_comments` (`"reopen"`, the default, or
-  `"keep_folded"`), `card` (`"compact"`, the default, or `"roomy"`) and `width` (default 110;
-  0 for the whole width). Its `signals` table: `provider` (default true: use
+  `"keep_folded"`), `card` (`"compact"`, the default, or `"roomy"`), `width` (default 110;
+  0 for the whole width), `placement` (`"gutter"`, the default: cards anchored at a line stand
+  behind its comment gutter marker, see [review thread cards](review-thread-cards.md#the-comment-gutter);
+  or `"inline"`), `inline_unviewed` (default false) and `roll_up` (default true: without the
+  gutter, consecutive folded cards on a line roll up into one row). Its `signals` table: `provider` (default true: use
   the provider's watch), `min_gap_ms` (default 2000: reads closer together are merged),
   `pause_unfocused` (default true), and `providers.<id>`, passed to that provider's watch as is
   (GitHub reads `interval_ms`, default 30000, at least 10000). Invalid values are reported and

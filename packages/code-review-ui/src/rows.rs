@@ -29,7 +29,7 @@ use bmux_tui::geometry::Rect;
 use bmux_tui::hit::HitRegion;
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::selection::SelectionTextRun;
-use bmux_tui::style::Style;
+use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span, TrailingAlign, TrailingPlacement};
 use bmux_tui::text_width::display_width;
 use bmux_tui_components::diff_viewer::{
@@ -281,6 +281,19 @@ pub struct Folds {
     pub feed_open: std::collections::BTreeSet<String>,
     /// Threads whose long comments show in full; not saved with the workspace.
     pub expanded: std::collections::BTreeSet<String>,
+    /// Cards shown under their line while threads sit behind the comment gutter (keys as in
+    /// `collapsed`); saved with the workspace.
+    pub shown: std::collections::BTreeSet<String>,
+    /// Comments from others each card had at the last refresh, for every card seen so far:
+    /// a new card or a new comment from someone else shows its card. `None` before the first
+    /// refresh, which shows nothing by itself.
+    pub known: Option<std::collections::BTreeMap<String, usize>>,
+    /// Folded cards whose line no longer rolls them up into one row (keys as in `collapsed`);
+    /// not saved with the workspace.
+    pub unrolled: std::collections::BTreeSet<String>,
+    /// The body width at which the diff had no room for the comment gutter: cards show inline
+    /// until the body is wider again.
+    pub gutter_blocked_at: Option<u16>,
     /// Changes whenever the folds change.
     pub revision: u64,
 }
@@ -315,6 +328,9 @@ pub enum ItemAction {
     Compare(compare::CompareAction),
     /// A guide citation's badge, by its number.
     Guide(u16),
+    /// A line's comment gutter marker, or the row folded cards are rolled up into: shows or
+    /// hides the line's cards.
+    Gutter,
 }
 
 /// Clickable cells on one row of an item.
@@ -471,6 +487,8 @@ struct CacheKey {
     content: ContentStamp,
     /// The guide's marks on a diff row (see [`RowContext::guide_stamp`]).
     guide: u64,
+    /// The comment gutter of a diff row (see [`RowContext::gutter_stamp`]).
+    gutter: u64,
 }
 
 /// Load state of one line's text, for [`ContentStamp`].
@@ -641,9 +659,17 @@ pub struct RowCache {
     current: BTreeMap<CacheKey, Arc<ItemRows>>,
     previous: BTreeMap<CacheKey, Arc<ItemRows>>,
     built: usize,
+    /// A diff row was laid out in gutter mode without room for the comment gutter.
+    lane_missing: bool,
 }
 
 impl RowCache {
+    /// Whether a diff row was laid out in gutter mode without room for the comment gutter
+    /// since the last call (its cards would have no marker).
+    pub const fn take_lane_missing(&mut self) -> bool {
+        std::mem::replace(&mut self.lane_missing, false)
+    }
+
     /// Rows built (cache misses) so far.
     #[must_use]
     pub const fn built(&self) -> usize {
@@ -724,12 +750,26 @@ impl RowContext<'_> {
             annotation_revision: self.annotation_stamp(item),
             content: ContentStamp::of(item),
             guide: self.guide_stamp(index, item),
+            gutter: self.gutter_stamp(index, item),
         };
-        self.cache.borrow_mut().get_or_build(key, || {
+        let rows = self.cache.borrow_mut().get_or_build(key, || {
             let mut rows = self.build(index, item, width);
             rows.selection = selection_runs(item, &rows, self.params.layout_revision);
             rows
-        })
+        });
+        // A diff side without its lane in gutter mode had no room for it: its cards would have
+        // no marker.
+        if self.doc.gutter_mode()
+            && rows.diff.as_ref().is_some_and(|layout| {
+                layout
+                    .columns()
+                    .iter()
+                    .any(|column| column.present && column.lane.is_none())
+            })
+        {
+            self.cache.borrow_mut().lane_missing = true;
+        }
+        rows
     }
 
     /// Revision of an annotation item's content: the annotations, plus the live state of an AI
@@ -819,6 +859,93 @@ impl RowContext<'_> {
         old.stamp().rotate_left(32) ^ new.stamp()
     }
 
+    /// Stamp of a diff row's comment gutter: whether the document is in gutter mode (rows
+    /// reserve the lane then), and the line's cards with their states.
+    #[must_use]
+    pub fn gutter_stamp(&self, index: usize, item: &ReviewItem) -> u64 {
+        if matches!(item, ReviewItem::Thread(_) | ReviewItem::AgentThread(_)) {
+            // A card shown first on its line sums up the folded cards rolled up behind it.
+            return self.doc.gutter_revision();
+        }
+        if !is_diff_row(item) || !self.doc.gutter_mode() {
+            return 0;
+        }
+        if self.doc.gutter_entries(index).is_empty() {
+            return 1;
+        }
+        // A line's cards change with the document's gutter, their states with the annotations
+        // and folds.
+        (self.doc.gutter_revision().rotate_left(29) ^ self.params.annotation_revision) | 2
+    }
+
+    /// What a line side's lane shows in gutter mode: the comment marker of the cards anchored
+    /// there (`side`, or every side of a unified line), else `citation` (a guide badge).
+    fn lane(
+        &self,
+        index: usize,
+        side: Option<ReviewLineSide>,
+        citation: Option<Vec<Span>>,
+    ) -> Option<Lane> {
+        if !self.doc.gutter_mode() {
+            return None;
+        }
+        let entries: Vec<&bcode_code_review::document::GutterEntry> = self
+            .doc
+            .gutter_entries(index)
+            .iter()
+            .filter(|entry| side.is_none_or(|side| entry.side == side))
+            .collect();
+        if entries.is_empty() {
+            return citation.map(Lane::Citation);
+        }
+        let theme = &self.params.theme;
+        let urgency = entries
+            .iter()
+            .map(|entry| self.urgency(entry))
+            .max()
+            .unwrap_or(Urgency::Viewed);
+        let mut style = match urgency {
+            Urgency::Resolved => theme.badge_resolved,
+            Urgency::Viewed => theme.muted,
+            Urgency::Unviewed => theme.accent,
+            Urgency::New => theme.accent.add_modifier(Modifier::BOLD),
+            Urgency::Waiting => theme.notice.add_modifier(Modifier::BOLD),
+        };
+        if entries.iter().any(|entry| entry.shown) {
+            style = style.add_modifier(Modifier::UNDERLINE);
+        }
+        let count = if entries.len() > 9 {
+            "9+".to_owned()
+        } else {
+            entries.len().to_string()
+        };
+        Some(Lane::Comments(vec![Span::styled(
+            format!("{}{count}", theme.icons.thread),
+            style,
+        )]))
+    }
+
+    /// How much a gutter entry asks for the reader.
+    fn urgency(&self, entry: &bcode_code_review::document::GutterEntry) -> Urgency {
+        use bcode_code_review::document::GutterEntryKind;
+        let (id, resolved) = match (&entry.key, entry.kind) {
+            (ItemKey::Thread { thread_id }, GutterEntryKind::Thread { resolved }) => {
+                (thread_id.clone(), resolved)
+            }
+            (ItemKey::AgentThread { id }, _) => (thread_card::ai_key(id), false),
+            _ => return Urgency::Viewed,
+        };
+        if self.notes.remote(&id).is_some_and(|remote| remote.waiting) {
+            return Urgency::Waiting;
+        }
+        match self.folds.threads.get(&id).map(|look| look.viewed) {
+            Some(bcode_code_review::threads::ThreadViewed::Stale { .. }) => Urgency::New,
+            Some(bcode_code_review::threads::ThreadViewed::Viewed) if resolved => Urgency::Resolved,
+            Some(bcode_code_review::threads::ThreadViewed::Viewed) => Urgency::Viewed,
+            _ => Urgency::Unviewed,
+        }
+    }
+
     /// Badge spans of `marks`, when it has a badge.
     fn badge(&self, marks: crate::guide::RowMarks) -> Option<Vec<Span>> {
         marks.badge.map(|badge| {
@@ -855,7 +982,8 @@ impl RowContext<'_> {
         let item = self.doc.item(index)?;
         let height = match item {
             ReviewItem::Line(line) => {
-                let badge = self.badge(Self::unified_badge(self.guide_marks(index, item)));
+                let badge = self
+                    .trailing_badge(self.badge(Self::unified_badge(self.guide_marks(index, item))));
                 diff_row_height(
                     DiffRowItem::Unified {
                         kind: diff_kind(line.kind),
@@ -872,7 +1000,10 @@ impl RowContext<'_> {
             }
             ReviewItem::LinePair(pair) => {
                 let [old_marks, new_marks] = self.guide_marks(index, item);
-                let (old_badge, new_badge) = (self.badge(old_marks), self.badge(new_marks));
+                let (old_badge, new_badge) = (
+                    self.trailing_badge(self.badge(old_marks)),
+                    self.trailing_badge(self.badge(new_marks)),
+                );
                 diff_row_height(
                     DiffRowItem::SideBySide {
                         old: pair
@@ -936,6 +1067,9 @@ impl RowContext<'_> {
     fn build(&self, index: usize, item: &ReviewItem, width: u16) -> ItemRows {
         let styles = &self.params.theme;
         let cells = usize::from(width);
+        if let Some(rows) = self.rolled_up(item, cells) {
+            return rows;
+        }
         match item {
             ReviewItem::SourceHeader(item) => match &item.layer {
                 Some(layer) if !layer.whole_stack => {
@@ -1035,6 +1169,73 @@ impl RowContext<'_> {
         }
     }
 
+    /// The one row of a folded card with the folded cards after it on its line rolled up behind
+    /// it (outside gutter mode): how many there are and what they are. A click rolls them out.
+    fn rolled_up(&self, item: &ReviewItem, cells: usize) -> Option<ItemRows> {
+        if self.doc.gutter_mode() || !self.doc.hides_cards() {
+            return None;
+        }
+        let key = match item {
+            ReviewItem::Thread(_) | ReviewItem::AgentThread(_) => item.key(),
+            _ => return None,
+        };
+        let (line, _) = self.doc.gutter_line_of(&key)?;
+        let entries = self.doc.gutter_entries(line);
+        let at = entries.iter().position(|entry| entry.key == key)?;
+        let rolled = entries[at + 1..]
+            .iter()
+            .take_while(|entry| !entry.shown)
+            .count();
+        if rolled == 0 {
+            return None;
+        }
+        let run = &entries[at..=at + rolled];
+        let count = |wanted: fn(bcode_code_review::document::GutterEntryKind) -> bool| {
+            run.iter().filter(|entry| wanted(entry.kind)).count()
+        };
+        let resolved = count(|kind| {
+            kind == bcode_code_review::document::GutterEntryKind::Thread { resolved: true }
+        });
+        let answers = count(|kind| kind == bcode_code_review::document::GutterEntryKind::Agent);
+        let open = run.len() - resolved - answers;
+        let mut parts = Vec::new();
+        for (count, one, many) in [
+            (open, "thread", "threads"),
+            (resolved, "resolved", "resolved"),
+            (answers, "AI answer", "AI answers"),
+        ] {
+            match count {
+                0 => {}
+                1 => parts.push(format!("1 {one}")),
+                count => parts.push(format!("{count} {many}")),
+            }
+        }
+        let theme = &self.params.theme;
+        let indent = self.gutter_indent(u16::try_from(cells).unwrap_or(u16::MAX));
+        let label = format!(
+            "{} {} {} folded: {}",
+            theme.icons.collapsed,
+            theme.icons.thread,
+            run.len(),
+            parts.join(" · ")
+        );
+        let line = Line::from_spans(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(label, theme.muted),
+        ])
+        .truncate(cells);
+        let end = u16::try_from(line.width().min(cells)).unwrap_or(u16::MAX);
+        let start = u16::try_from(indent.min(cells)).unwrap_or(u16::MAX);
+        Some(ItemRows::lines(
+            vec![line],
+            vec![ActionCells {
+                row: 0,
+                cells: start..end.max(start),
+                action: ItemAction::Gutter,
+            }],
+        ))
+    }
+
     /// Cells before diff content, so annotation and gap rows align with it (bounded to a third
     /// of the row on narrow widths).
     fn gutter_indent(&self, width: u16) -> usize {
@@ -1049,6 +1250,50 @@ impl RowContext<'_> {
         DiffRowOptions::new(self.params.gutter)
             .with_overflow(self.params.overflow)
             .with_tab_width(self.params.tab_width)
+            .with_lane(if self.doc.gutter_mode() {
+                GUTTER_LANE
+            } else {
+                0
+            })
+    }
+
+    /// A guide badge where it shows as a trailing badge: not in gutter mode, where it shows in
+    /// the lane.
+    fn trailing_badge(&self, badge: Option<Vec<Span>>) -> Option<Vec<Span>> {
+        badge.filter(|_| !self.doc.gutter_mode())
+    }
+
+    /// Make each lane the layout painted clickable (a comment marker shows or hides the line's
+    /// cards, a citation goes to its guide section).
+    fn paint_lanes(
+        rows: &mut ItemRows,
+        lanes: impl Fn(DiffSourceSide) -> Option<(bool, Option<u16>)>,
+    ) {
+        let Some(layout) = rows.diff.as_ref() else {
+            return;
+        };
+        for painted in layout.lanes() {
+            let (Some((comments, citation)), Ok(row), Ok(start), Ok(end)) = (
+                lanes(painted.side),
+                u16::try_from(painted.row),
+                u16::try_from(painted.cells.start),
+                u16::try_from(painted.cells.end),
+            ) else {
+                continue;
+            };
+            let action = if comments {
+                ItemAction::Gutter
+            } else if let Some(number) = citation {
+                ItemAction::Guide(number)
+            } else {
+                continue;
+            };
+            rows.actions.push(ActionCells {
+                row,
+                cells: start..end,
+                action,
+            });
+        }
     }
 
     fn unified_rows(&self, index: usize, line: &LineItem, width: u16) -> ItemRows {
@@ -1085,17 +1330,21 @@ impl RowContext<'_> {
             |item| self.guide_marks(index, item),
         );
         let shown = Self::unified_badge(guide);
-        let badge = self.badge(shown);
+        let marker = self.lane(index, None, self.badge(shown));
+        let badge = self.trailing_badge(self.badge(shown));
         let layout = layout_diff_row(
             DiffRowItem::Unified {
                 kind,
                 old_line: line.old_line,
                 new_line: line.new_line,
-                text: with_badge(
-                    DiffRowText::plain(text)
-                        .with_changed_ranges(&changed)
-                        .with_syntax(&syntax),
-                    badge.as_deref(),
+                text: with_lane(
+                    with_badge(
+                        DiffRowText::plain(text)
+                            .with_changed_ranges(&changed)
+                            .with_syntax(&syntax),
+                        badge.as_deref(),
+                    ),
+                    marker.as_ref(),
                 ),
             },
             width,
@@ -1112,11 +1361,10 @@ impl RowContext<'_> {
             self.dim_seen(&mut rows.lines);
         }
         let focus = guide[0].focus || guide[1].focus;
-        self.paint_guide(
-            &mut rows,
-            |_| focus,
-            |_| shown.badge.map(|badge| badge.number),
-        );
+        let number = shown.badge.map(|badge| badge.number);
+        self.paint_guide(&mut rows, |_| focus, |_| number);
+        let comments = matches!(marker, Some(Lane::Comments(_)));
+        Self::paint_lanes(&mut rows, |_| marker.as_ref().map(|_| (comments, number)));
         rows
     }
 
@@ -1175,7 +1423,12 @@ impl RowContext<'_> {
             || [crate::guide::RowMarks::default(); 2],
             |item| self.guide_marks(index, item),
         );
-        let (old_badge, new_badge) = (self.badge(guide[0]), self.badge(guide[1]));
+        let old_lane = self.lane(index, Some(ReviewLineSide::Old), self.badge(guide[0]));
+        let new_lane = self.lane(index, Some(ReviewLineSide::New), self.badge(guide[1]));
+        let (old_badge, new_badge) = (
+            self.trailing_badge(self.badge(guide[0])),
+            self.trailing_badge(self.badge(guide[1])),
+        );
         let emphasis = if pair.emphasize {
             match (
                 pair.old.as_ref().and_then(|side| side.content.text()),
@@ -1207,12 +1460,12 @@ impl RowContext<'_> {
         let (old_since, new_since) = (marked(pair.old.as_ref()), marked(pair.new.as_ref()));
         let layout = layout_diff_row(
             DiffRowItem::SideBySide {
-                old: old
-                    .as_ref()
-                    .map(|side| pair_cell(side, &emphasis.old, old_badge.as_deref())),
-                new: new
-                    .as_ref()
-                    .map(|side| pair_cell(side, &emphasis.new, new_badge.as_deref())),
+                old: old.as_ref().map(|side| {
+                    pair_cell(side, &emphasis.old, old_badge.as_deref(), old_lane.as_ref())
+                }),
+                new: new.as_ref().map(|side| {
+                    pair_cell(side, &emphasis.new, new_badge.as_deref(), new_lane.as_ref())
+                }),
             },
             width,
             self.options(),
@@ -1245,6 +1498,16 @@ impl RowContext<'_> {
             |at| side(at).focus,
             |at| side(at).badge.map(|badge| badge.number),
         );
+        Self::paint_lanes(&mut rows, |at| {
+            let lane = match at {
+                DiffSourceSide::Old => old_lane.as_ref(),
+                DiffSourceSide::New => new_lane.as_ref(),
+            }?;
+            Some((
+                matches!(lane, Lane::Comments(_)),
+                side(at).badge.map(|badge| badge.number),
+            ))
+        });
         rows
     }
 
@@ -1409,17 +1672,55 @@ fn pair_cell<'a>(
     side: &'a PairCell<'_>,
     changed: &'a [ChangedRange],
     badge: Option<&'a [Span]>,
+    lane: Option<&'a Lane>,
 ) -> DiffRowCell<'a> {
     DiffRowCell::new(
         diff_kind(side.0),
         Some(side.1),
-        with_badge(
-            DiffRowText::plain(side.2)
-                .with_changed_ranges(changed)
-                .with_syntax(&side.3),
-            badge,
+        with_lane(
+            with_badge(
+                DiffRowText::plain(side.2)
+                    .with_changed_ranges(changed)
+                    .with_syntax(&side.3),
+                badge,
+            ),
+            lane,
         ),
     )
+}
+
+/// Cells of the comment gutter's lane at the end of each diff side, in gutter mode.
+pub const GUTTER_LANE: usize = 4;
+
+/// What a diff side's lane shows.
+enum Lane {
+    /// The comment marker of the cards anchored there.
+    Comments(Vec<Span>),
+    /// A guide citation's badge.
+    Citation(Vec<Span>),
+}
+
+impl Lane {
+    fn spans(&self) -> &[Span] {
+        match self {
+            Self::Comments(spans) | Self::Citation(spans) => spans,
+        }
+    }
+}
+
+/// How much a gutter marker's cards ask for the reader, least first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Urgency {
+    Resolved,
+    Viewed,
+    Unviewed,
+    New,
+    Waiting,
+}
+
+/// `text` with `lane` as its lane content.
+fn with_lane<'a>(text: DiffRowText<'a>, lane: Option<&'a Lane>) -> DiffRowText<'a> {
+    lane.map_or(text, |lane| text.with_lane(lane.spans()))
 }
 
 const fn is_diff_row(item: &ReviewItem) -> bool {

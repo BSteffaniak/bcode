@@ -1097,7 +1097,7 @@ fn a_review_with_path_only_viewed_marks_opens_with_its_viewed_files_and_drafts()
     use bcode_code_review::document::{AnchorPlacement, LineKind, ReviewItem};
     use bcode_code_review_models::{SaveDraftRequest, SaveDraftResponse};
     let fixture = fixture();
-    let backend = Arc::new(TestBackend::default());
+    let backend = Arc::new(TestBackend::default().with_conversation_config(super::inline_cards()));
     let workspace = create(
         &backend,
         &fixture,

@@ -211,6 +211,10 @@ impl ReviewSurface {
                 None
             }
             ItemAction::Thread(action) => self.thread_action(action),
+            ItemAction::Gutter => {
+                self.toggle_line_cards();
+                None
+            }
             ItemAction::Agent(action) => self.agent_action(action),
             ItemAction::Composer(button) => {
                 self.composer_button(button);

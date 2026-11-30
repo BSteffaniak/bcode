@@ -518,6 +518,10 @@ pub struct ReviewPresentationState {
     /// Threads folded or opened by hand.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub thread_folds: BTreeMap<String, ThreadFoldMark>,
+    /// Cards (thread ids, and AI answers as `ai:` and the exchange id) shown under their line
+    /// while threads sit behind the comment gutter; the others stand behind their line's marker.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shown_threads: BTreeSet<String>,
     /// Resolved threads are hidden from the document.
     #[serde(default, skip_serializing_if = "is_false")]
     pub hide_resolved_threads: bool,
@@ -600,6 +604,7 @@ impl Default for ReviewPresentationState {
             series_views: BTreeMap::new(),
             collapsed_threads: BTreeSet::new(),
             thread_folds: BTreeMap::new(),
+            shown_threads: BTreeSet::new(),
             hide_resolved_threads: false,
             hide_viewed_files: false,
             flat_files: None,

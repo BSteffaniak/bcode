@@ -431,6 +431,35 @@ pub struct LinePairItem {
     pub seen: bool,
 }
 
+/// A comment card anchored at a line, as the line's gutter lists it.
+///
+/// A line lists every thread and AI answer anchored at it. The cards not shown inline (see
+/// [`super::ReviewDocument::set_gutter`] and [`super::ReviewDocument::set_rolled`]) are left out
+/// of the document and stand behind the line's marker or a card shown on the line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GutterEntry {
+    /// The card's key ([`super::ItemKey::Thread`] or [`super::ItemKey::AgentThread`]).
+    pub key: super::ItemKey,
+    /// Side of the line it is anchored to.
+    pub side: ReviewLineSide,
+    /// What it is.
+    pub kind: GutterEntryKind,
+    /// Whether its card is shown under the line.
+    pub shown: bool,
+}
+
+/// What a [`GutterEntry`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GutterEntryKind {
+    /// A comment thread.
+    Thread {
+        /// Whether it is resolved.
+        resolved: bool,
+    },
+    /// An AI answer.
+    Agent,
+}
+
 /// State of a gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GapState {

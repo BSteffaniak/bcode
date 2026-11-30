@@ -7,7 +7,7 @@
 //! folded file is reported at its header with `opens`, so the client opens the file and
 //! repeats the motion.
 
-use super::items::ReviewItem;
+use super::items::{GutterEntryKind, ReviewItem};
 use super::keys::{FileKey, FileRef, ItemKey};
 use super::review::{BlockKind, ReviewDocument};
 use bcode_code_review_models::{ReviewLineKind, ReviewLineSide};
@@ -183,9 +183,20 @@ impl ReviewDocument {
                 matches!(item, ReviewItem::FileHeader(header) if !header.viewed)
             }
             NavKind::Hunk => matches!(item, ReviewItem::HunkHeader(_)),
-            NavKind::Thread => matches!(item, ReviewItem::Thread(_) | ReviewItem::AgentThread(_)),
-            NavKind::OpenThread => matches!(item, ReviewItem::Thread(thread) if !thread.resolved),
-            NavKind::AiAnswer => matches!(item, ReviewItem::AgentThread(_)),
+            NavKind::Thread => {
+                matches!(item, ReviewItem::Thread(_) | ReviewItem::AgentThread(_))
+                    || self.hidden_cards(block, local, |_| true)
+            }
+            NavKind::OpenThread => {
+                matches!(item, ReviewItem::Thread(thread) if !thread.resolved)
+                    || self.hidden_cards(block, local, |kind| {
+                        matches!(kind, GutterEntryKind::Thread { resolved: false })
+                    })
+            }
+            NavKind::AiAnswer => {
+                matches!(item, ReviewItem::AgentThread(_))
+                    || self.hidden_cards(block, local, |kind| kind == GutterEntryKind::Agent)
+            }
             NavKind::NewSince => {
                 item.is_since()
                     && !items[..local]
@@ -210,6 +221,26 @@ impl ReviewDocument {
                         })
             }
         }
+    }
+
+    /// Whether the line item at `local` of `block` has cards of a kind `wanted` accepts behind
+    /// its gutter marker (in gutter mode): the line stands in for them.
+    fn hidden_cards(
+        &self,
+        block: usize,
+        local: usize,
+        wanted: impl Fn(GutterEntryKind) -> bool,
+    ) -> bool {
+        // Behind a card shown on the line, hidden cards are reached through that card.
+        self.gutter_lane
+            && u32::try_from(local)
+                .ok()
+                .and_then(|local| self.blocks[block].gutter.get(&local))
+                .is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| !entry.shown && wanted(entry.kind))
+                })
     }
 
     /// The header of the folded file of `block` when its hidden content holds a target of

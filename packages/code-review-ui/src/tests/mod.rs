@@ -12,6 +12,7 @@ mod assistant_models;
 mod assistant_threads;
 mod benchmark;
 mod chrome;
+mod comment_gutter;
 mod compare;
 mod conversation;
 mod feed;
@@ -57,6 +58,14 @@ fn surface(fixture: &GitFixture, target: ReviewTarget, config: ReviewViewConfig)
 }
 
 /// Render and settle until the surface issues no more work and the screen stops changing.
+/// Thread settings that keep every card under its line, for tests about the cards themselves
+/// rather than the comment gutter.
+fn inline_cards() -> crate::config::conversation::ConversationConfig {
+    let mut config = crate::config::conversation::ConversationConfig::default();
+    config.threads.placement = crate::config::conversation::ThreadPlacement::Inline;
+    config
+}
+
 fn stable(scenario: &mut Scenario<ReviewSurface>) -> Screen {
     let mut previous = scenario.frame();
     for _ in 0..64 {

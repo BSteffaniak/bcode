@@ -6,11 +6,17 @@
 //! * Folds by hand live in the presentation state (`thread_folds`).
 //! * What shows folded is computed from both, the thread's resolution, and the configuration,
 //!   whenever any of them changes ([`ReviewSurface::refresh_threads`]).
+//! * With the comment gutter (`conversation.threads.placement = "gutter"`, the default), cards
+//!   anchored at a line stand behind the line's marker unless shown (`shown_threads`, saved
+//!   with the presentation state): the marker or `space` shows or hides a line's cards, a jump
+//!   or motion to a card shows it, and a new card or a new comment from someone else shows its
+//!   card by itself ([`ReviewSurface::sync_gutter`]).
 
 use super::ReviewSurface;
 use super::annotate::now_ms;
 use crate::rows::ThreadLook;
 use crate::rows::thread_card::{AI_PREFIX, ai_key};
+use bcode_code_review::document::{GutterEntry, GutterEntryKind, ItemKey, NavKind};
 use bcode_code_review::threads::{self, CommentRef, ThreadViewed};
 use bcode_code_review_models::{ThreadFoldMark, ThreadViewMark};
 use bmux_tui_components::status_bar::StatusSeverity;
@@ -57,6 +63,27 @@ impl ReviewSurface {
         }
     }
 
+    /// The document key of card `id` (a thread id, or [`AI_PREFIX`] and an AI answer's id).
+    fn card_item_key(id: &str) -> ItemKey {
+        id.strip_prefix(AI_PREFIX).map_or_else(
+            || ItemKey::Thread {
+                thread_id: id.to_owned(),
+            },
+            |answer| ItemKey::AgentThread {
+                id: answer.to_owned(),
+            },
+        )
+    }
+
+    /// The card id of a thread or AI answer item key.
+    fn item_card_id(key: &ItemKey) -> Option<String> {
+        match key {
+            ItemKey::Thread { thread_id } => Some(thread_id.clone()),
+            ItemKey::AgentThread { id } => Some(ai_key(id)),
+            _ => None,
+        }
+    }
+
     /// The viewed mark of `thread_id`.
     fn thread_mark(&self, thread_id: &str) -> Option<&ThreadViewMark> {
         self.workspace
@@ -72,14 +99,28 @@ impl ReviewSurface {
         let rules = self.services.conversation_config().fold_rules();
         let mut looks = BTreeMap::new();
         let mut collapsed = BTreeSet::new();
+        let mut others = BTreeMap::new();
+        let mut fresh = BTreeSet::new();
+        let mut remote = BTreeSet::new();
         for thread_id in self.card_ids() {
             let refs = self.card_comments(&thread_id);
+            others.insert(
+                thread_id.clone(),
+                refs.iter().filter(|(_, mine)| !mine).count(),
+            );
             let comments: Vec<CommentRef> = refs
                 .iter()
                 .map(|(id, mine)| CommentRef { id, mine: *mine })
                 .collect();
             let mark = self.thread_mark(&thread_id);
             let viewed = threads::viewed(mark, &comments);
+            let forge = self.notes.remote(&thread_id);
+            if matches!(viewed, ThreadViewed::Stale { .. }) || forge.is_some_and(|info| info.new) {
+                fresh.insert(thread_id.clone());
+            }
+            if forge.is_some() {
+                remote.insert(thread_id.clone());
+            }
             let new = comments
                 .iter()
                 .filter(|comment| threads::is_new(mark, **comment))
@@ -93,10 +134,362 @@ impl ReviewSurface {
             }
             looks.insert(thread_id, ThreadLook { viewed, new });
         }
-        if collapsed != self.folds.collapsed || looks != self.folds.threads {
+        let arrived = self.note_arrivals(others, &fresh, &remote);
+        if collapsed != self.folds.collapsed || looks != self.folds.threads || arrived {
             self.folds.collapsed = collapsed;
             self.folds.threads = looks;
             self.folds_changed();
+        }
+        if arrived {
+            self.persist_presentation(true);
+        }
+        self.sync_gutter();
+    }
+
+    /// Show the cards that arrived since the last refresh (`remote`, pull request threads, only
+    /// when `fresh`), and those with a comment from someone else since then; forget cards that
+    /// are gone. The first refresh after the review's comments load shows the `fresh` ones:
+    /// comments new since you viewed them, or a pull request thread new since you last looked.
+    /// Returns whether any card was shown.
+    fn note_arrivals(
+        &mut self,
+        others: BTreeMap<String, usize>,
+        fresh: &BTreeSet<String>,
+        remote: &BTreeSet<String>,
+    ) -> bool {
+        let Some(known) = self.folds.known.as_mut() else {
+            self.folds.known = Some(others);
+            let mut shown = false;
+            for id in fresh {
+                shown |= self.folds.shown.insert(id.clone());
+            }
+            return shown;
+        };
+        let mut shown = false;
+        // Cards seen and gone since (such as a draft saved under its stored id) are no longer
+        // shown; cards not seen yet (still loading) keep their saved state.
+        let gone: Vec<String> = known
+            .keys()
+            .filter(|id| !others.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in gone {
+            known.remove(&id);
+            shown |= self.folds.shown.remove(&id);
+        }
+        for (id, count) in others {
+            let before = known.insert(id.clone(), count);
+            // A pull request thread streams in after the review opens: it shows when the forge
+            // says it is new, or when someone else adds to it, never merely by appearing.
+            let arrived = match before {
+                Some(before) => count > before,
+                None if remote.contains(&id) => fresh.contains(&id),
+                None => true,
+            };
+            if arrived {
+                shown |= self.folds.shown.insert(id);
+            }
+        }
+        shown
+    }
+
+    /// Put the document in gutter mode with the cards to show under their lines, or show every
+    /// card inline (configured so, or while the diff is too narrow for the gutter). Cards a jump
+    /// showed are kept shown.
+    pub(super) fn sync_gutter(&mut self) {
+        let revealed: Vec<ItemKey> = self
+            .review
+            .as_mut()
+            .map(|review| std::mem::take(&mut review.revealed))
+            .unwrap_or_default();
+        let mut persist = false;
+        for key in &revealed {
+            if let Some(id) = Self::item_card_id(key) {
+                persist |= self.folds.shown.insert(id.clone());
+                self.folds.unrolled.insert(id);
+            }
+        }
+        if persist {
+            self.folds_changed();
+            self.persist_presentation(true);
+        }
+        let threads = &self.services.conversation_config().threads;
+        let gutter = (threads.placement == crate::config::conversation::ThreadPlacement::Gutter
+            && !self.gutter_blocked())
+        .then(|| {
+            let mut shown: BTreeSet<ItemKey> = self
+                .folds
+                .shown
+                .iter()
+                .map(|id| Self::card_item_key(id))
+                .collect();
+            if threads.inline_unviewed {
+                shown.extend(
+                    self.folds
+                        .threads
+                        .iter()
+                        .filter(|(_, look)| look.viewed != ThreadViewed::Viewed)
+                        .map(|(id, _)| Self::card_item_key(id)),
+                );
+            }
+            shown
+        });
+        let rolled = if gutter.is_none() && threads.roll_up {
+            self.rolled_cards()
+        } else {
+            BTreeMap::new()
+        };
+        if let Some(review) = self.review.as_mut() {
+            let was = review.doc.gutter_mode();
+            // A card at the cursor rolling up leaves the cursor on the row it rolls up into.
+            let head = review
+                .doc
+                .item(review.cursor_index)
+                .and_then(|item| rolled.get(&item.key()))
+                .cloned();
+            review.doc.set_gutter(gutter, true);
+            review.doc.set_rolled(rolled.into_keys().collect());
+            review.note_splices();
+            if let Some(index) = head.and_then(|key| review.doc.index_of(&key)) {
+                review.set_cursor(
+                    index,
+                    bmux_tui_components::virtual_list::AnchorPolicy::Center,
+                );
+            }
+            if review.doc.gutter_mode() != was {
+                // Every diff row gains or loses the gutter's lane: lay them all out again.
+                self.layout_revision += 1;
+            }
+        }
+    }
+
+    /// Whether the card of `entry` shows folded.
+    fn entry_folded(&self, entry: &GutterEntry) -> bool {
+        Self::item_card_id(&entry.key).is_some_and(|id| self.folds.collapsed.contains(&id))
+    }
+
+    /// The runs of two or more consecutive folded cards among a line's `entries`.
+    fn folded_runs<'e>(&self, entries: &'e [GutterEntry]) -> Vec<&'e [GutterEntry]> {
+        entries
+            .chunk_by(|a, b| self.entry_folded(a) == self.entry_folded(b))
+            .filter(|run| run.len() > 1 && self.entry_folded(&run[0]))
+            .collect()
+    }
+
+    /// Whether a run of folded cards was rolled out (one of them is, by hand or by a jump).
+    fn unrolled(&self, run: &[GutterEntry]) -> bool {
+        run.iter().any(|entry| {
+            Self::item_card_id(&entry.key).is_some_and(|id| self.folds.unrolled.contains(&id))
+        })
+    }
+
+    /// The cards rolled up behind the first of their run of folded cards on a line, each with
+    /// that first card.
+    fn rolled_cards(&self) -> BTreeMap<ItemKey, ItemKey> {
+        let Some(review) = self.review.as_ref() else {
+            return BTreeMap::new();
+        };
+        review
+            .doc
+            .card_lines()
+            .flat_map(|(_, entries)| self.folded_runs(entries))
+            .filter(|run| !self.unrolled(run))
+            .flat_map(|run| {
+                run[1..]
+                    .iter()
+                    .map(|entry| (entry.key.clone(), run[0].key.clone()))
+            })
+            .collect()
+    }
+
+    /// Roll a line's folded cards (its `entries`) out when some are rolled up, else roll them
+    /// up again (see [`Self::sync_gutter`] for the cursor). Returns whether the line
+    /// had a run of folded cards.
+    fn toggle_roll(&mut self, entries: &[GutterEntry]) -> bool {
+        let runs: Vec<Vec<GutterEntry>> = self
+            .folded_runs(entries)
+            .into_iter()
+            .map(<[GutterEntry]>::to_vec)
+            .collect();
+        if runs.is_empty() {
+            return false;
+        }
+        let roll_out = runs.iter().any(|run| !self.unrolled(run));
+        for run in &runs {
+            for id in run
+                .iter()
+                .filter_map(|entry| Self::item_card_id(&entry.key))
+            {
+                if roll_out {
+                    self.folds.unrolled.insert(id);
+                } else {
+                    self.folds.unrolled.remove(&id);
+                }
+            }
+        }
+        self.folds_changed();
+        self.sync_gutter();
+        true
+    }
+
+    /// Show cards inline while the document is too narrow for the comment gutter (a diff row
+    /// was laid out without its lane), and behind the gutter again once it is wider than that.
+    /// Returns whether the document changed.
+    pub(super) fn check_gutter_room(&mut self) -> bool {
+        let Some((width, missing)) = self
+            .review
+            .as_mut()
+            .and_then(|review| review.lane_room.take())
+        else {
+            return false;
+        };
+        let blocked = match self.folds.gutter_blocked_at {
+            Some(at) if width > at => None,
+            None if missing => Some(width),
+            unchanged => unchanged,
+        };
+        if blocked == self.folds.gutter_blocked_at {
+            return false;
+        }
+        self.folds.gutter_blocked_at = blocked;
+        self.sync_gutter();
+        true
+    }
+
+    /// Whether the diff was too narrow for the comment gutter.
+    const fn gutter_blocked(&self) -> bool {
+        self.folds.gutter_blocked_at.is_some()
+    }
+
+    /// `space`: show or hide the cursor line's cards ([`Self::toggle_line_cards`]), or say why
+    /// there is nothing to do.
+    pub(super) fn line_cards_action(&mut self) {
+        if self.toggle_line_cards() {
+            return;
+        }
+        let gutter = self
+            .review
+            .as_ref()
+            .is_some_and(|review| review.doc.gutter_mode());
+        self.set_status(
+            if gutter {
+                "no comments or AI answers on this line"
+            } else {
+                "no folded cards to roll up on this line"
+            },
+            StatusSeverity::Info,
+        );
+    }
+
+    /// Show the cards of the line at the cursor (or of the card's line, at a card) when any
+    /// stands behind its marker, else hide them all; without the gutter, roll its folded cards
+    /// out or up. Returns whether the line had any to show or hide.
+    pub(super) fn toggle_line_cards(&mut self) -> bool {
+        let Some(review) = self.review.as_ref() else {
+            return false;
+        };
+        let at = review.cursor_index;
+        let line = match review
+            .doc
+            .item(at)
+            .map(bcode_code_review::document::ReviewItem::key)
+        {
+            Some(key @ (ItemKey::Thread { .. } | ItemKey::AgentThread { .. })) => {
+                review.doc.gutter_line_of(&key).map(|(index, _)| index)
+            }
+            _ => Some(at),
+        };
+        let Some(line) = line else {
+            return false;
+        };
+        let entries = review.doc.gutter_entries(line).to_vec();
+        if entries.is_empty() {
+            return false;
+        }
+        if !review.doc.gutter_mode() {
+            return self.toggle_roll(&entries);
+        }
+        self.toggle_entries(line, &entries);
+        true
+    }
+
+    /// Show the cards of the line at `line` when any is hidden, else hide them all; the cursor
+    /// stays on the line when its cards hide.
+    pub(super) fn toggle_entries(
+        &mut self,
+        line: usize,
+        entries: &[bcode_code_review::document::GutterEntry],
+    ) {
+        let show = entries.iter().any(|entry| !entry.shown);
+        for entry in entries {
+            if let Some(id) = Self::item_card_id(&entry.key) {
+                if show {
+                    self.folds.shown.insert(id);
+                } else {
+                    self.folds.shown.remove(&id);
+                }
+            }
+        }
+        let line_key = self
+            .review
+            .as_ref()
+            .and_then(|review| review.doc.item(line))
+            .map(bcode_code_review::document::ReviewItem::key);
+        self.folds_changed();
+        self.persist_presentation(true);
+        self.sync_gutter();
+        if !show
+            && let Some(review) = self.review.as_mut()
+            && let Some(index) = line_key.and_then(|key| review.doc.index_of(&key))
+        {
+            review.set_cursor(
+                index,
+                bmux_tui_components::virtual_list::AnchorPolicy::Center,
+            );
+        }
+    }
+
+    /// After a thread motion of `kind` lands on a line standing in for cards behind its marker,
+    /// show those cards and move to the first.
+    pub(super) fn open_cards_at_cursor(&mut self, kind: NavKind) {
+        let Some(review) = self.review.as_ref() else {
+            return;
+        };
+        let wanted = |entry: &bcode_code_review::document::GutterEntry| {
+            !entry.shown
+                && match kind {
+                    NavKind::OpenThread => {
+                        matches!(entry.kind, GutterEntryKind::Thread { resolved: false })
+                    }
+                    NavKind::AiAnswer => entry.kind == GutterEntryKind::Agent,
+                    _ => true,
+                }
+        };
+        let cards: Vec<ItemKey> = review
+            .doc
+            .gutter_entries(review.cursor_index)
+            .iter()
+            .filter(|entry| wanted(entry))
+            .map(|entry| entry.key.clone())
+            .collect();
+        let Some(first) = cards.first().cloned() else {
+            return;
+        };
+        for key in &cards {
+            if let Some(id) = Self::item_card_id(key) {
+                self.folds.shown.insert(id);
+            }
+        }
+        self.folds_changed();
+        self.persist_presentation(true);
+        self.sync_gutter();
+        if let Some(review) = self.review.as_mut()
+            && let Some(index) = review.doc.index_of(&first)
+        {
+            review.set_cursor(
+                index,
+                bmux_tui_components::virtual_list::AnchorPolicy::Center,
+            );
         }
     }
 

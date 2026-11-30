@@ -9,9 +9,10 @@ use super::compare::Marks;
 use super::gaps::{self, Region};
 use super::items::{
     AgentThreadItem, AnchorPlacement, CompareNoteItem, ComposerItem, FileDetailsItem, FileEndItem,
-    FileHeaderItem, FileNoticeItem, GapItem, GapState, HunkHeaderItem, LayoutMode, LineContent,
-    LineItem, LineKind, LinePairItem, OutdatedReason, PairSide, PlaceholderItem, RemovedSinceItem,
-    ReviewItem, SourceHeaderItem, SourceIntroItem, StackLayerLabel, ThreadItem, Uncommitted,
+    FileHeaderItem, FileNoticeItem, GapItem, GapState, GutterEntry, GutterEntryKind,
+    HunkHeaderItem, LayoutMode, LineContent, LineItem, LineKind, LinePairItem, OutdatedReason,
+    PairSide, PlaceholderItem, RemovedSinceItem, ReviewItem, SourceHeaderItem, SourceIntroItem,
+    StackLayerLabel, ThreadItem, Uncommitted,
 };
 use super::keys::{FileNoticeKind, FileRef};
 use super::review::{
@@ -26,9 +27,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Items of one block with their hunk-section parents.
+#[derive(Default)]
 pub struct Built {
     pub items: Vec<ReviewItem>,
     pub hunk_parent: Vec<Option<u32>>,
+    /// Cards anchored at each line item, by block-local index (gutter mode only).
+    pub gutter: BTreeMap<u32, Vec<GutterEntry>>,
 }
 
 /// Estimated rows of a block: placeholders count their estimate, every other item one row.
@@ -100,6 +104,7 @@ impl ReviewDocument {
             return Built {
                 items: Vec::new(),
                 hunk_parent: Vec::new(),
+                ..Built::default()
             };
         }
         match self.blocks[block].kind {
@@ -131,7 +136,11 @@ impl ReviewDocument {
             }));
         }
         let hunk_parent = vec![None; items.len()];
-        Built { items, hunk_parent }
+        Built {
+            items,
+            hunk_parent,
+            ..Built::default()
+        }
     }
 
     fn build_source_header(&self, index: usize) -> Built {
@@ -160,6 +169,7 @@ impl ReviewDocument {
             return Built {
                 hunk_parent: vec![None; items.len()],
                 items,
+                ..Built::default()
             };
         }
         let stack_size = self
@@ -203,6 +213,7 @@ impl ReviewDocument {
         Built {
             hunk_parent: vec![None; items.len()],
             items,
+            ..Built::default()
         }
     }
 
@@ -308,6 +319,23 @@ impl ReviewDocument {
         }
     }
 
+    /// The gutter entry of the annotation at `index` anchored on `side`.
+    fn gutter_entry(&self, index: usize, side: ReviewLineSide) -> GutterEntry {
+        let annotation = &self.annotations[index];
+        let kind = match &annotation.body {
+            AnnotationBody::Thread { resolved, .. } => GutterEntryKind::Thread {
+                resolved: *resolved,
+            },
+            AnnotationBody::Agent { .. } => GutterEntryKind::Agent,
+        };
+        GutterEntry {
+            key: annotation.key.clone(),
+            side,
+            kind,
+            shown: self.card_shown(&annotation.key),
+        }
+    }
+
     fn emit(&self, emit: Emit, items: &mut Vec<ReviewItem>) {
         match emit {
             Emit::Annotation(index, placement) => self.push_annotation(index, placement, items),
@@ -331,6 +359,7 @@ impl ReviewDocument {
             return Built {
                 items,
                 hunk_parent: parents,
+                ..Built::default()
             };
         }
         let regions = state.regions();
@@ -375,6 +404,7 @@ impl ReviewDocument {
                     marks,
                     removals: marks.map_or(&[][..], |marks| &marks.removed_since),
                     hunk_seen: false,
+                    gutter: BTreeMap::new(),
                 };
                 builder.content(&regions);
                 let (mut items, mut parents) = (builder.items, builder.parents);
@@ -382,6 +412,7 @@ impl ReviewDocument {
                 return Built {
                     items,
                     hunk_parent: parents,
+                    gutter: builder.gutter,
                 };
             }
         }
@@ -389,6 +420,7 @@ impl ReviewDocument {
         Built {
             items,
             hunk_parent: parents,
+            ..Built::default()
         }
     }
 
@@ -720,6 +752,8 @@ struct FileBuilder<'a> {
     removals: &'a [RemovedSince],
     /// The hunk being built has nothing new since the baseline (its file is marked).
     hunk_seen: bool,
+    /// Cards anchored at each line item, by local index (gutter mode only).
+    gutter: BTreeMap<u32, Vec<GutterEntry>>,
 }
 
 impl FileBuilder<'_> {
@@ -806,11 +840,29 @@ impl FileBuilder<'_> {
         }
     }
 
-    /// Emit the annotations anchored at `(side, line)`.
-    fn after_line(&mut self, side: ReviewLineSide, line: Option<u32>, parent: Option<u32>) {
+    /// Emit the annotations anchored at `(side, line)`, the line item at local index `at`. In
+    /// gutter mode every card there is listed on the line, and only the shown ones are emitted.
+    fn after_line(
+        &mut self,
+        side: ReviewLineSide,
+        line: Option<u32>,
+        parent: Option<u32>,
+        at: usize,
+    ) {
         let Some(line) = line else { return };
         if let Some(emits) = self.slots.lines.remove(&(side, line)) {
             for emit in emits {
+                if let Emit::Annotation(index, _) = emit {
+                    let entry = self.doc.gutter_entry(index, side);
+                    let shown = entry.shown;
+                    self.gutter
+                        .entry(u32::try_from(at).unwrap_or(u32::MAX))
+                        .or_default()
+                        .push(entry);
+                    if !shown {
+                        continue;
+                    }
+                }
                 let before = self.items.len();
                 self.doc.emit(emit, &mut self.items);
                 self.parents.resize(self.items.len(), parent);
@@ -971,8 +1023,9 @@ impl FileBuilder<'_> {
             }),
             parent,
         );
-        self.after_line(ReviewLineSide::Old, line.old, parent);
-        self.after_line(ReviewLineSide::New, line.new, parent);
+        let at = self.items.len() - 1;
+        self.after_line(ReviewLineSide::Old, line.old, parent, at);
+        self.after_line(ReviewLineSide::New, line.new, parent, at);
     }
 
     fn pair_side(&self, line: &DocLine, side: ReviewLineSide) -> Option<PairSide> {
@@ -1025,8 +1078,9 @@ impl FileBuilder<'_> {
             }),
             parent,
         );
-        self.after_line(ReviewLineSide::Old, old_line, parent);
-        self.after_line(ReviewLineSide::New, new_line, parent);
+        let at = self.items.len() - 1;
+        self.after_line(ReviewLineSide::Old, old_line, parent, at);
+        self.after_line(ReviewLineSide::New, new_line, parent, at);
     }
 
     /// Pair removed and added runs of a hunk positionally; context lines pair with themselves.
@@ -1212,6 +1266,7 @@ impl FileBuilder<'_> {
                 );
             }
         }
-        self.after_line(side, Some(line), None);
+        let at = self.items.len() - 1;
+        self.after_line(side, Some(line), None, at);
     }
 }

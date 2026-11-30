@@ -41,9 +41,9 @@ pub use interval::IntervalSet;
 pub use items::{
     AgentThreadItem, AnchorPlacement, CompareNoteItem, CompareView, ComposerItem, FileDetailsItem,
     FileEndItem, FileHeaderItem, FileLoad, FileNoticeItem, FileVersionsItem, GapItem, GapState,
-    HunkHeaderItem, LayerNumber, LayoutMode, LineContent, LineItem, LineKind, LinePairItem,
-    OutdatedReason, PairSide, PlaceholderItem, RemovedSinceItem, ReviewItem, SourceHeaderItem,
-    SourceIntroItem, StackLayerLabel, ThreadItem, Uncommitted,
+    GutterEntry, GutterEntryKind, HunkHeaderItem, LayerNumber, LayoutMode, LineContent, LineItem,
+    LineKind, LinePairItem, OutdatedReason, PairSide, PlaceholderItem, RemovedSinceItem,
+    ReviewItem, SourceHeaderItem, SourceIntroItem, StackLayerLabel, ThreadItem, Uncommitted,
 };
 pub use keys::{FileKey, FileNoticeKind, FileRef, ItemKey};
 pub use navigation::{

@@ -82,7 +82,16 @@ pub(super) fn setup_with_backend(
 
 /// A durable workspace (stored first) opened at `width` x `height`.
 pub(super) fn setup(fixture: &GitFixture, width: u16, height: u16) -> Setup {
-    let backend = Arc::new(TestBackend::default());
+    setup_on(Arc::new(TestBackend::default()), fixture, width, height)
+}
+
+/// A review of `fixture` opened through `backend`.
+pub(super) fn setup_on(
+    backend: Arc<TestBackend>,
+    fixture: &GitFixture,
+    width: u16,
+    height: u16,
+) -> Setup {
     let workspace = workspace(fixture);
     let _ = backend.call_now(UpdateReviewWorkspaceRequest {
         repo_path: workspace.repo_root.clone(),
@@ -1405,7 +1414,7 @@ fn presentation_persists_on_exit_and_restores_on_reopen() {
 fn anchors_are_outdated_only_when_their_content_changed() {
     use bcode_code_review::document::{AnchorPlacement, OutdatedReason};
     let fixture = fixture();
-    let backend = Arc::new(TestBackend::default());
+    let backend = Arc::new(TestBackend::default().with_conversation_config(super::inline_cards()));
     let workspace = workspace(&fixture);
     let mut scenario = Scenario::new(build(&backend, &workspace, Duration::ZERO), 100, 40);
     stable(&mut scenario);

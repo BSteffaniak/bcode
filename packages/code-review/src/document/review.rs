@@ -507,6 +507,8 @@ pub(super) struct Block {
     pub items: Vec<ReviewItem>,
     /// Block-local index of the hunk header whose section contains each item.
     pub hunk_parent: Vec<Option<u32>>,
+    /// Cards anchored at each line item, by block-local index.
+    pub gutter: BTreeMap<u32, Vec<super::items::GutterEntry>>,
     /// Key lookup for this block's items.
     pub lookup: BlockLookup,
 }
@@ -517,6 +519,7 @@ impl Block {
             kind,
             items: Vec::new(),
             hunk_parent: Vec::new(),
+            gutter: BTreeMap::new(),
             lookup: BlockLookup::empty(),
         }
     }
@@ -638,6 +641,15 @@ pub struct ReviewDocument {
     /// Files by display path, in document order (anchor matching).
     pub(super) paths: BTreeMap<String, Vec<usize>>,
     pub(super) blocks: Vec<Block>,
+    /// Gutter mode: the line-anchored cards shown under their lines; the others stand behind
+    /// their line's marker. `None`: every card shows under its line.
+    pub(super) gutter: Option<BTreeSet<ItemKey>>,
+    /// Hidden cards stand behind a marker in each diff row's lane (the comment gutter), rather
+    /// than behind the first card shown on their line.
+    pub(super) gutter_lane: bool,
+    /// Outside gutter mode, line-anchored cards left out of the document: rolled up behind a
+    /// card shown on their line.
+    pub(super) rolled: BTreeSet<ItemKey>,
     pub(super) lengths: Fenwick,
     pub(super) rows: Fenwick,
     pub(super) annotations: Vec<Annotation>,
@@ -667,6 +679,8 @@ pub struct ReviewDocument {
     /// Files shown as viewed.
     pub(super) viewed_count: usize,
     pub(super) splices: Vec<Splice>,
+    /// Bumped whenever a block's gutter entries change.
+    pub(super) gutter_revision: u64,
     pub(super) revision: u64,
     /// Comparison overlays, by source id.
     pub(super) comparisons: BTreeMap<String, GroupComparison>,
@@ -758,6 +772,10 @@ impl ReviewDocument {
             composer: None,
             composer_after: None,
             annotations_input: None,
+            gutter: None,
+            gutter_lane: false,
+            rolled: BTreeSet::new(),
+            gutter_revision: 0,
             marks: BTreeMap::new(),
             scoped_marks: BTreeMap::new(),
             pending: BTreeMap::new(),
@@ -1964,6 +1982,127 @@ impl ReviewDocument {
         }
     }
 
+    /// Show line-anchored cards under their lines (`None`, the default), or only `shown` ones,
+    /// the rest standing behind their line ([`Self::gutter_entries`]): behind its marker in the
+    /// diff rows' lane when `lane` (the comment gutter), else behind a card shown on the line.
+    pub fn set_gutter(&mut self, shown: Option<BTreeSet<ItemKey>>, lane: bool) {
+        let lane = lane && shown.is_some();
+        if self.gutter_lane != lane {
+            self.gutter_lane = lane;
+            self.gutter_revision += 1;
+        }
+        if self.gutter == shown {
+            return;
+        }
+        self.gutter = shown;
+        self.rebuild_annotated_files();
+    }
+
+    /// Outside gutter mode, leave the `hidden` line-anchored cards out of the document: each
+    /// stands behind a card shown on its line ([`Self::gutter_entries`]).
+    pub fn set_rolled(&mut self, hidden: BTreeSet<ItemKey>) {
+        if self.rolled == hidden {
+            return;
+        }
+        let gutter = self.gutter.is_some();
+        self.rolled = hidden;
+        if !gutter {
+            self.rebuild_annotated_files();
+        }
+    }
+
+    /// Whether a line-anchored card shows under its line.
+    pub(super) fn card_shown(&self, card: &ItemKey) -> bool {
+        self.gutter
+            .as_ref()
+            .map_or_else(|| !self.rolled.contains(card), |shown| shown.contains(card))
+    }
+
+    fn rebuild_annotated_files(&mut self) {
+        let files: Vec<usize> = self
+            .file_annotations
+            .iter()
+            .enumerate()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(file, _)| file)
+            .collect();
+        for file in files {
+            self.rebuild_file(file);
+        }
+    }
+
+    /// Show `card` under its line when it stands behind the line's marker or a card shown on
+    /// the line. Returns whether it was hidden.
+    pub fn reveal(&mut self, card: &ItemKey) -> bool {
+        let hidden = !self.card_shown(card) && self.gutter_line_of(card).is_some();
+        if !hidden {
+            return false;
+        }
+        if let Some(shown) = self.gutter.as_mut() {
+            shown.insert(card.clone());
+        } else {
+            self.rolled.remove(card);
+        }
+        if let Some(&block) = self.annotation_blocks.get(card) {
+            self.rebuild_block(block);
+        }
+        true
+    }
+
+    /// Whether the document is in gutter mode: diff rows carry the lane with the markers of
+    /// their lines' cards.
+    #[must_use]
+    pub const fn gutter_mode(&self) -> bool {
+        self.gutter.is_some() && self.gutter_lane
+    }
+
+    /// Whether some line-anchored cards may stand behind their line (see [`Self::set_gutter`]).
+    #[must_use]
+    pub fn hides_cards(&self) -> bool {
+        self.gutter.is_some() || !self.rolled.is_empty()
+    }
+
+    /// The cards anchored at the line item at `index`, shown or not, in order.
+    #[must_use]
+    pub fn gutter_entries(&self, index: usize) -> &[super::items::GutterEntry] {
+        self.locate_index(index)
+            .and_then(|(block, local)| self.blocks[block].gutter.get(&u32::try_from(local).ok()?))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Every line with cards anchored at it, by index, with its cards in order.
+    pub fn card_lines(&self) -> impl Iterator<Item = (usize, &[super::items::GutterEntry])> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, stored)| !stored.gutter.is_empty())
+            .flat_map(move |(block, stored)| {
+                let start = self.block_start(block);
+                stored.gutter.iter().filter_map(move |(local, entries)| {
+                    Some((start + usize::try_from(*local).ok()?, entries.as_slice()))
+                })
+            })
+    }
+
+    /// Changes whenever a line's cards change, or whether they are shown.
+    #[must_use]
+    pub const fn gutter_revision(&self) -> u64 {
+        self.gutter_revision
+    }
+
+    /// The line a line-anchored card is anchored at: its index and key.
+    #[must_use]
+    pub fn gutter_line_of(&self, card: &ItemKey) -> Option<(usize, ItemKey)> {
+        let block = *self.annotation_blocks.get(card)?;
+        let (local, _) = self.blocks[block]
+            .gutter
+            .iter()
+            .find(|(_, entries)| entries.iter().any(|entry| &entry.key == card))?;
+        let local = usize::try_from(*local).ok()?;
+        let index = self.block_start(block) + local;
+        Some((index, self.blocks[block].items[local].key()))
+    }
+
     /// The group a review-level anchor naming a source belongs to: that source's (first part's)
     /// group.
     fn source_group(&self, anchor: &bcode_code_review_models::DraftAnchor) -> Option<usize> {
@@ -2670,6 +2809,11 @@ impl ReviewDocument {
         }
         self.blocks[block].items = new;
         self.blocks[block].hunk_parent = built.hunk_parent;
+        if self.blocks[block].gutter != built.gutter {
+            self.blocks[block].gutter = built.gutter;
+            // Rows showing a line's marker are rebuilt when its cards change.
+            self.gutter_revision += 1;
+        }
         self.blocks[block].lookup = lookup;
         if self.lengths.len() == self.blocks.len() {
             self.lengths
@@ -2692,7 +2836,8 @@ impl ReviewDocument {
 impl ReviewDocument {
     /// Assert the derived state agrees with a from-scratch derivation:
     ///
-    /// * every stored block equals a fresh build of it (no stale items after any operation);
+    /// * every stored block equals a fresh build of it (no stale items or gutter entries after
+    ///   any operation);
     /// * every item's key is unique and resolves back to its own index;
     /// * resident bytes, the least-recently-used order, and viewed counts match the files.
     ///
@@ -2710,6 +2855,10 @@ impl ReviewDocument {
             assert_eq!(
                 self.blocks[block].hunk_parent, fresh.hunk_parent,
                 "{context}: block {block} sections are stale"
+            );
+            assert_eq!(
+                self.blocks[block].gutter, fresh.gutter,
+                "{context}: block {block} gutter entries are stale"
             );
         }
         let mut seen = BTreeSet::new();

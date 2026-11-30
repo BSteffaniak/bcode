@@ -64,6 +64,18 @@ pub enum NewCommentsMode {
     KeepFolded,
 }
 
+/// Where comment threads and AI answers anchored at a line show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadPlacement {
+    /// Behind a marker in the line's comment gutter (the right end of the diff), shown under
+    /// the line when the marker is clicked or `space` is pressed on the line.
+    #[default]
+    Gutter,
+    /// Always under the line.
+    Inline,
+}
+
 /// How a thread card is laid out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,6 +164,8 @@ pub struct ConversationConfig {
 /// `conversation.threads`: thread cards and their viewed and folded states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+// Independent on/off settings, as configured.
+#[allow(clippy::struct_excessive_bools)]
 pub struct ThreadsConfig {
     /// Viewed threads fold by themselves.
     pub fold_viewed: bool,
@@ -163,6 +177,13 @@ pub struct ThreadsConfig {
     pub card: ThreadCardMode,
     /// Widest a thread card gets, in cells; 0 for the whole width.
     pub width: u16,
+    /// Where cards anchored at a line show.
+    pub placement: ThreadPlacement,
+    /// With the gutter, threads you have not viewed still show under their line.
+    pub inline_unviewed: bool,
+    /// Cards shown under their line (without the gutter): consecutive folded ones on a line
+    /// roll up into one row.
+    pub roll_up: bool,
 }
 
 impl Default for ThreadsConfig {
@@ -173,6 +194,9 @@ impl Default for ThreadsConfig {
             new_comments: NewCommentsMode::default(),
             card: ThreadCardMode::default(),
             width: 110,
+            placement: ThreadPlacement::default(),
+            inline_unviewed: false,
+            roll_up: true,
         }
     }
 }

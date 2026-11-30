@@ -128,7 +128,7 @@ const fn everything() -> ConversationCapabilities {
 }
 
 fn backend(fixture: &GitFixture, capabilities: ConversationCapabilities) -> Arc<TestBackend> {
-    backend_with(fixture, capabilities, &ConversationConfig::default())
+    backend_with(fixture, capabilities, &super::inline_cards())
 }
 
 fn backend_with(
@@ -479,9 +479,9 @@ fn folds_can_be_kept_through_new_comments_with_a_new_chip() {
         &ConversationConfig {
             threads: crate::config::conversation::ThreadsConfig {
                 new_comments: crate::config::conversation::NewCommentsMode::KeepFolded,
-                ..crate::config::conversation::ThreadsConfig::default()
+                ..super::inline_cards().threads
             },
-            ..ConversationConfig::default()
+            ..super::inline_cards()
         },
     );
     let (mut scenario, _) = open_pull(&backend, &fixture);
@@ -509,9 +509,9 @@ fn a_roomy_card_puts_its_header_and_buttons_on_rows_of_their_own() {
         &ConversationConfig {
             threads: crate::config::conversation::ThreadsConfig {
                 card: crate::config::conversation::ThreadCardMode::Roomy,
-                ..crate::config::conversation::ThreadsConfig::default()
+                ..super::inline_cards().threads
             },
-            ..ConversationConfig::default()
+            ..super::inline_cards()
         },
     );
     let (_, screen) = open_pull(&backend, &fixture);
@@ -549,7 +549,7 @@ fn asking_about_a_thread_on_the_pull_request_as_a_whole_opens_the_composer_under
                     min_gap_ms: 0,
                     ..SignalsConfig::default()
                 },
-                ..ConversationConfig::default()
+                ..super::inline_cards()
             }),
     );
     let (mut scenario, screen) = open_pull(&backend, &fixture);
@@ -794,7 +794,11 @@ fn a_long_comment_is_cut_with_show_all_and_shows_in_full_on_it() {
     let body: Vec<String> = (1..=16).map(|n| format!("* Point number {n}.")).collect();
     long.threads[0].comments = vec![comment("c1", "raj", &body.join("\n"))];
     provider.set_activity(long);
-    let backend = Arc::new(TestBackend::default().with_provider(provider));
+    let backend = Arc::new(
+        TestBackend::default()
+            .with_provider(provider)
+            .with_conversation_config(super::inline_cards()),
+    );
     let (mut scenario, _) = open_pull(&backend, &fixture);
     // Fold the pull request's card so the thread comes up.
     let screen = click(&mut scenario, "▾ ✓");
@@ -838,7 +842,11 @@ fn a_description_written_from_a_template_renders_its_html() {
         <details>\n<summary>Notes</summary>\n\nMore **context**.\n\n</details>"
         .to_owned();
     provider.set_activity(templated);
-    let backend = Arc::new(TestBackend::default().with_provider(provider));
+    let backend = Arc::new(
+        TestBackend::default()
+            .with_provider(provider)
+            .with_conversation_config(super::inline_cards()),
+    );
     let (_, screen) = open_pull(&backend, &fixture);
     for shown in [
         "[image: Demo]",

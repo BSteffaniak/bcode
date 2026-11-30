@@ -56,6 +56,43 @@ So "I've read this, get it out of my way" is **Viewed** (`v`, or the checkbox): 
 persists, and comes back by itself when someone replies. "This is settled" is **Resolve**, as
 the forge means it.
 
+## The comment gutter
+
+Cards anchored at a line (threads and AI answers) stand behind the line's **comment gutter** by
+default, so the diff reads straight through:
+
+* **The gutter.** Every diff side ends in a lane of four cells after a one-cell gap (BMUX's diff
+  row lane), the same on every row, so it is a straight column; in side-by-side view each side
+  has its own. A line with cards shows a marker there: the thread icon and how many cards it
+  has (`💬2`, `9+` above nine), colored by the most pressing one: waiting on you (the warning
+  color), a new comment since you viewed it (the accent, bold), unviewed (the accent), viewed
+  (muted), viewed and resolved (the resolved badge's color). The marker is underlined while
+  the line's cards show.
+* **Showing them.** A click on the marker, or `space` on the line (or on one of its cards),
+  shows the line's cards under it, each folded or open by its viewed and resolved state as
+  above; again hides them. What shows is saved with the review (`shown_threads`, by card).
+* **By themselves.** A card shows when you write it (a new thread or an AI answer you asked),
+  when someone else adds a comment to it, and when it is the target of a jump (the threads
+  panel, the assistant, the guide) or of a thread motion (`(`, `)`, and the open-thread and AI
+  answer motions), which stop on a line whose cards are hidden and show the ones they look for.
+  Thread scrollbar marks point at such lines too. When the review opens, cards with comments
+  new since you viewed them, and pull request threads new since you last looked, show; the
+  others stay as they were saved.
+* **Citations.** A guide citation shows in the lane when its line has no cards (a click goes to
+  the guide section); otherwise the comment marker wins, and the citation is reached through
+  the guide.
+* **Too narrow.** When the diff has no room for the lane on a side (it needs one content cell
+  besides), every card shows under its line until the diff is wider than it was then.
+* **Not in the gutter.** Cards on a file, on the review or a source, outdated ones shown on
+  their file, and those in hidden context (after their gap) show as before.
+* **Inline.** `placement = "inline"` keeps every card under its line, and
+  `inline_unviewed = true` keeps cards you have not viewed under their line with the gutter.
+* **Rolled up.** Without the gutter (inline, or too narrow), two or more folded cards in a row on
+  one line roll up into one row: `▸ 💬 3 folded: 2 threads · 1 AI answer`. A click on it, or
+  `space` on it, rolls them out; `space` on one of them rolls them up again. A jump to one of
+  them rolls them out. `roll_up = false` keeps each folded card on its own row. Rolled-out lines
+  are not saved with the review.
+
 ## The card
 
 Every thread is a card, framed with the rounded border the rest of Bcode uses. The frame costs
@@ -203,7 +240,12 @@ These live in `[plugins.config."bcode.code_review".conversation.threads]`:
 * `resolve_marks_viewed` (default true);
 * `new_comments`: `"reopen"` (the default) or `"keep_folded"`;
 * `card`: `"compact"` (the default) or `"roomy"`;
-* `width` (default 110; `0` means the full width).
+* `width` (default 110; `0` means the full width);
+* `placement`: `"gutter"` (the default) or `"inline"` (see [The comment gutter](#the-comment-gutter));
+* `inline_unviewed` (default false): with the gutter, cards you have not viewed show under their
+  line;
+* `roll_up` (default true): without the gutter, consecutive folded cards on a line roll up into
+  one row.
 
 `fold_resolved` stays in `conversation` (default true): resolved threads fold by themselves.
 

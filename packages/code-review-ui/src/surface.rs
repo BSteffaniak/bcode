@@ -371,6 +371,11 @@ struct Review {
     selection: Option<Selection>,
     /// A thread to move to once its file loads.
     pending_jump: Option<ItemKey>,
+    /// Cards a jump showed under their line in gutter mode, for the surface to keep shown.
+    revealed: Vec<ItemKey>,
+    /// The last frame's document width, and whether a diff row had no room for the comment
+    /// gutter there.
+    lane_room: Option<(u16, bool)>,
     /// A restored scroll position (top item and rows into it) to apply once its file loads.
     pending_restore: Option<(ItemKey, u64)>,
     /// Target offset of the running wheel motion.
@@ -461,6 +466,8 @@ impl Review {
             drag: None,
             selection: None,
             pending_jump: None,
+            revealed: Vec::new(),
+            lane_room: None,
             pending_restore: None,
             wheel_target: None,
             notes_applied: None,
@@ -1034,6 +1041,7 @@ impl ReviewSurface {
             }
             self.layer_positions.clone_from(&state.layer_positions);
             self.folds.hand.clone_from(&state.thread_folds);
+            self.folds.shown.clone_from(&state.shown_threads);
             for thread_id in &state.collapsed_threads {
                 self.folds.hand.entry(thread_id.clone()).or_insert(
                     bcode_code_review_models::ThreadFoldMark {
@@ -2347,7 +2355,12 @@ impl ReviewSurface {
             Message::NotesLoaded { generation, result } => {
                 if generation == self.generation {
                     match result {
-                        Ok(loaded) => self.notes.load(loaded),
+                        Ok(loaded) => {
+                            self.notes.load(loaded);
+                            // What was there when the review opened is not new: arrivals count
+                            // from here.
+                            self.folds.known = None;
+                        }
                         Err(error) => self.toasts.push(
                             ToastSeverity::Error,
                             "Could not load comments",
@@ -3204,6 +3217,7 @@ impl ReviewSurface {
             "stack_overlaps" => self.open_stack_overlaps(),
             "fold" => self.fold(),
             "fold_all" => self.fold_all(),
+            "line_cards_toggle" => self.line_cards_action(),
             "resolved_toggle" => self.toggle_resolved(),
             "viewed_files_toggle" => self.toggle_viewed_files(),
             "files_layout_toggle" => self.toggle_file_layout(),
@@ -3268,6 +3282,16 @@ impl ReviewSurface {
             return Action::Redraw;
         }
         let result = self.document_motion(action, count);
+        let thread_kind = match action {
+            "thread_next" | "thread_previous" => Some(NavKind::Thread),
+            "open_thread_next" | "open_thread_previous" => Some(NavKind::OpenThread),
+            "ai_thread_next" | "ai_thread_previous" => Some(NavKind::AiAnswer),
+            _ => None,
+        };
+        if let Some(kind) = thread_kind {
+            // A motion that lands on a line standing in for cards behind its marker shows them.
+            self.open_cards_at_cursor(kind);
+        }
         if let Some(review) = self.review.as_mut()
             && let Some(selection) = review.selection.as_mut()
             && selection.follow
@@ -5085,6 +5109,8 @@ impl ReviewSurface {
                 layout,
                 list_area,
             });
+            let missing = review.rows.borrow_mut().take_lane_missing();
+            review.lane_room = Some((list_area.width, missing));
         }
     }
 
@@ -6091,6 +6117,7 @@ const HINT_ACTIONS: &[&str] = &[
     "exit",
     "activate",
     "fold",
+    "line_cards_toggle",
     "ai_menu",
     "copy_answer",
     "suggest_comment",
@@ -6303,6 +6330,7 @@ impl View for ReviewSurface {
             return Action::Redraw;
         }
         let mut changed = self.drain(host);
+        changed |= self.check_gutter_room();
         changed |= self.flush_clipboard(host);
         changed |= self.flush_conversations(host);
         // The composer's bypass chip follows the session it asks, and appears or goes as

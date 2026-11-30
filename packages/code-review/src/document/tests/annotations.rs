@@ -668,3 +668,93 @@ fn viewed_state_matches_marks_by_identity_and_patch() {
     // Files are in path order: fresh, legacy, rebased, same.
     assert_eq!(header_viewed, vec![false, true, true, true]);
 }
+
+#[test]
+fn in_gutter_mode_line_cards_stand_behind_their_line_until_shown() {
+    use super::super::{Direction, GutterEntryKind, NavKind};
+    let fake = sample();
+    let file = || std::sync::Arc::new(fake.file("a.rs"));
+    let mut doc = fake.document(DocumentConfig::default());
+    doc.set_annotations(&placement_annotations());
+    fake.load_all(&mut doc);
+    let line = |side, line| ItemKey::Line {
+        file: file(),
+        side,
+        line,
+    };
+    let inline = items(&doc);
+    doc.set_gutter(Some(std::collections::BTreeSet::new()), true);
+    doc.assert_consistent("gutter on");
+    assert!(doc.gutter_mode());
+    let all = items(&doc);
+    // Cards anchored at shown lines leave the document; the others stay where they were.
+    for key in ["added", "removed", "range"] {
+        assert!(!all.iter().any(|item| item.key() == thread(key)), "{key}");
+    }
+    for key in ["changed", "missing", "file", "hidden", "gone", "review"] {
+        assert!(all.iter().any(|item| item.key() == thread(key)), "{key}");
+    }
+    assert_eq!(all.len(), inline.len() - 3);
+    // Each line lists its cards with the side they are anchored on.
+    let new_11 = doc.index_of(&line(ReviewLineSide::New, 11)).expect("line");
+    let entries = doc.gutter_entries(new_11);
+    let keys: Vec<_> = entries.iter().map(|entry| entry.key.clone()).collect();
+    assert_eq!(keys, [thread("added"), thread("range")]);
+    assert!(entries.iter().all(|entry| {
+        entry.side == ReviewLineSide::New
+            && !entry.shown
+            && entry.kind == GutterEntryKind::Thread { resolved: false }
+    }));
+    let old_10 = doc.index_of(&line(ReviewLineSide::Old, 10)).expect("line");
+    assert_eq!(doc.gutter_entries(old_10)[0].side, ReviewLineSide::Old);
+    assert_eq!(doc.gutter_entries(0), []);
+    // A hidden card is found through its line; thread motions stop on the line.
+    assert_eq!(
+        doc.gutter_line_of(&thread("added")),
+        Some((new_11, line(ReviewLineSide::New, 11)))
+    );
+    let stops: Vec<ItemKey> = std::iter::successors(
+        doc.navigate(0, NavKind::Thread, Direction::Forward),
+        |target| doc.navigate(target.index, NavKind::Thread, Direction::Forward),
+    )
+    .map(|target| target.key)
+    .collect();
+    assert!(stops.contains(&line(ReviewLineSide::New, 11)), "{stops:?}");
+    assert!(stops.contains(&line(ReviewLineSide::Old, 10)), "{stops:?}");
+    assert!(!stops.iter().any(|key| key == &thread("added")));
+
+    // Shown cards come back under their line, still listed there.
+    let revision = doc.gutter_revision();
+    doc.set_gutter(Some(std::iter::once(thread("added")).collect()), true);
+    doc.assert_consistent("one shown");
+    assert!(doc.gutter_revision() > revision);
+    let all = items(&doc);
+    assert_eq!(
+        placement_of(&all, &thread("added")),
+        (AnchorPlacement::Line, line(ReviewLineSide::New, 11))
+    );
+    assert!(!all.iter().any(|item| item.key() == thread("range")));
+    let new_11 = doc.index_of(&line(ReviewLineSide::New, 11)).expect("line");
+    let shown: Vec<bool> = doc
+        .gutter_entries(new_11)
+        .iter()
+        .map(|entry| entry.shown)
+        .collect();
+    assert_eq!(shown, [true, false]);
+    assert_eq!(
+        doc.gutter_line_of(&thread("added")).map(|(at, _)| at),
+        Some(new_11)
+    );
+
+    // Back to inline: every card shows, and its line still lists it.
+    doc.set_gutter(None, true);
+    doc.assert_consistent("gutter off");
+    assert_eq!(items(&doc), inline);
+    let new_11 = doc.index_of(&line(ReviewLineSide::New, 11)).expect("line");
+    assert!(
+        doc.gutter_entries(new_11).iter().all(|entry| entry.shown),
+        "{:?}",
+        doc.gutter_entries(new_11)
+    );
+    assert_ne!(doc.gutter_entries(new_11), []);
+}

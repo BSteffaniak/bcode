@@ -227,7 +227,7 @@ fn pull_with_thread() -> Pull {
                     min_gap_ms: 0,
                     ..SignalsConfig::default()
                 },
-                ..ConversationConfig::default()
+                ..super::inline_cards()
             }),
     );
     let workspace = create(&backend, &fixture, "Threads", vec![layer(PULL)]);
@@ -657,7 +657,12 @@ fn save_exchange(setup: &Setup, exchange: ReviewAiExchange) {
 #[test]
 fn a_card_saved_without_its_thread_recovers_it_from_its_session() {
     let fixture = interaction::fixture();
-    let mut setup = interaction::setup(&fixture, 170, 50);
+    let mut setup = interaction::setup_on(
+        Arc::new(TestBackend::default().with_conversation_config(super::inline_cards())),
+        &fixture,
+        170,
+        50,
+    );
     let (thread_id, asked) = asked_from_local_thread(&mut setup);
     let session = asked.session_id.clone().expect("linked");
     let prompt = setup.backend.messages()[0].1.clone();
@@ -796,7 +801,7 @@ fn app_move_to(scenario: &mut Scenario<ReviewApp>, index: usize) {
 #[test]
 fn saving_a_transient_review_keeps_its_cards_with_their_threads() {
     let fixture = fixture();
-    let backend = Arc::new(TestBackend::default());
+    let backend = Arc::new(TestBackend::default().with_conversation_config(super::inline_cards()));
     let entry = crate::entry::Entry::Sources {
         title: None,
         sources: vec![bcode_code_review_models::ReviewSourceKind::LastCommit],
