@@ -17,7 +17,7 @@ use bmux_tui::{
 /// Capture what a producer prepared, as a frontend projects it.
 fn capture(prepared: &bmux_tui::presentation::PreparedPresentation) -> EmbeddedSurface {
     EmbeddedSurface::from_prepared(
-        bmux_plugin::surface::PluginSurfaceId::new("bcode.frontend", "view", uuid::Uuid::nil()),
+        bmux_plugin::surface::PluginSurfaceId::new("bcode.frontend", "view", uuid::Uuid::nil().into_bytes()),
         1,
         prepared,
     )

@@ -77,8 +77,8 @@ fn author_codec_opens_async_factory_without_caller_tokio_runtime() {
         async_registry,
         PluginCreateContext {
             cli_command: None,
-            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4()),
-            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4()),
+            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
+            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             role: crate::definition::ComponentRole::Frontend,
         },
     );
@@ -505,8 +505,8 @@ async fn admitted_state_has_no_mutex_guard_and_nested_calls_fail_closed() {
     let author = AuthorFrontend {
         context: PluginCreateContext {
             cli_command: None,
-            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4()),
-            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4()),
+            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
+            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             role: crate::definition::ComponentRole::Frontend,
         },
         factory: registry,
@@ -543,8 +543,8 @@ async fn author_updates_use_attached_bounded_stream_without_replaying_overflow()
         registry,
         PluginCreateContext {
             cli_command: None,
-            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4()),
-            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4()),
+            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
+            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             role: crate::definition::ComponentRole::Frontend,
         },
     );
@@ -622,8 +622,8 @@ async fn author_updates_use_attached_bounded_stream_without_replaying_overflow()
 async fn open_rich_scene_probe() -> (Arc<dyn ProductComponentExtension>, uuid::Uuid) {
     let context = PluginCreateContext {
         cli_command: None,
-        runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4()),
-        instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4()),
+        runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
+        instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
         role: crate::definition::ComponentRole::Frontend,
     };
     let adapter = extension(registry, context);
@@ -776,8 +776,8 @@ async fn author_wire_factory_preserves_rich_scene_and_revision_fences() {
         registry,
         PluginCreateContext {
             cli_command: None,
-            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4()),
-            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4()),
+            runtime_scope: RuntimeScopeId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
+            instance: LoadedInstanceId::from_uuid(uuid::Uuid::new_v4().into_bytes().into()),
             role: crate::definition::ComponentRole::Frontend,
         },
     );
