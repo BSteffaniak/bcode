@@ -659,7 +659,7 @@ dependencies = [
  "objc2-foundation",
  "parking_lot 0.12.5",
  "percent-encoding 2.3.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "x11rb 0.13.2",
 ]
 
@@ -4669,17 +4669,17 @@ dependencies = [
 [[package]]
 name = "bmux_attach_image_protocol"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_codec",
  "serde",
- "uuid",
+ "switchy_uuid",
 ]
 
 [[package]]
 name = "bmux_cell_geometry"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_unicode_segmentation",
 ]
@@ -4687,7 +4687,7 @@ dependencies = [
 [[package]]
 name = "bmux_codec"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "lz4_flex 0.14.2",
  "serde",
@@ -4697,15 +4697,16 @@ dependencies = [
 [[package]]
 name = "bmux_color"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
+ "libm",
  "serde",
 ]
 
 [[package]]
 name = "bmux_config_composition"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "libc",
  "serde",
@@ -4715,7 +4716,7 @@ dependencies = [
 [[package]]
 name = "bmux_fonts"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "ab_glyph",
  "fontdb",
@@ -4724,7 +4725,7 @@ dependencies = [
 [[package]]
 name = "bmux_image"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_attach_image_protocol",
  "bmux_ipc",
@@ -4734,29 +4735,29 @@ dependencies = [
  "memchr",
  "png",
  "serde",
- "uuid",
+ "switchy_uuid",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bmux_ipc"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_attach_image_protocol",
  "bmux_codec",
  "libc",
  "serde",
  "serde_json",
+ "switchy_async",
+ "switchy_uuid",
  "thiserror 2.0.21",
- "tokio",
- "uuid",
 ]
 
 [[package]]
 name = "bmux_keyboard"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "serde",
 ]
@@ -4764,7 +4765,7 @@ dependencies = [
 [[package]]
 name = "bmux_markdown"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_mermaid_render",
  "bmux_syntax_render",
@@ -4782,19 +4783,19 @@ dependencies = [
 [[package]]
 name = "bmux_mermaid_render"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_fonts",
  "cranelift-codegen",
  "roxmltree 0.21.2",
- "tokio",
+ "switchy_async",
  "wasmtime",
 ]
 
 [[package]]
 name = "bmux_perf_telemetry"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "serde",
  "serde_json",
@@ -4803,7 +4804,7 @@ dependencies = [
 [[package]]
 name = "bmux_plugin"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_codec",
@@ -4815,38 +4816,38 @@ dependencies = [
  "bmux_presentation_scene",
  "bmux_tui",
  "libc",
- "libloading 0.9.1",
  "regex",
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "tempfile",
+ "switchy_async",
+ "switchy_fs",
+ "switchy_uuid",
  "thiserror 2.0.21",
- "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bmux_plugin_runtime"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "serde",
  "serde_json",
+ "switchy_async",
+ "switchy_uuid",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
- "uuid",
 ]
 
 [[package]]
 name = "bmux_plugin_schema"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
+ "bmux_codec",
  "serde",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -4856,7 +4857,7 @@ dependencies = [
 [[package]]
 name = "bmux_plugin_sdk"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_codec",
  "bmux_ipc",
@@ -4865,18 +4866,18 @@ dependencies = [
  "bmux_plugin_schema",
  "serde",
  "serde_json",
- "switchy",
+ "switchy_async",
+ "switchy_random",
+ "switchy_uuid",
  "thiserror 2.0.21",
- "tokio",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
- "uuid",
 ]
 
 [[package]]
 name = "bmux_presentation_scene"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "serde",
@@ -4885,20 +4886,20 @@ dependencies = [
 [[package]]
 name = "bmux_pty"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "switchy_pty",
  "switchy_thread",
  "switchy_time",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bmux_raster"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "gif",
+ "libm",
  "png",
  "zune-core",
  "zune-jpeg",
@@ -4907,7 +4908,7 @@ dependencies = [
 [[package]]
 name = "bmux_syntax_render"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_tui",
  "syntect",
@@ -4917,24 +4918,23 @@ dependencies = [
 [[package]]
 name = "bmux_terminal"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_keyboard",
- "futures-core",
  "libc",
+ "switchy_async",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bmux_terminal_grid"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_codec",
  "bmux_terminal_protocol",
  "bmux_unicode_segmentation",
- "foldhash",
  "memchr",
  "serde",
  "thiserror 2.0.21",
@@ -4943,7 +4943,7 @@ dependencies = [
 [[package]]
 name = "bmux_terminal_protocol"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "serde",
  "switchy_time",
@@ -4952,7 +4952,7 @@ dependencies = [
 [[package]]
 name = "bmux_text_edit"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_keyboard",
@@ -4965,7 +4965,7 @@ dependencies = [
 [[package]]
 name = "bmux_tui"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_color",
@@ -4975,10 +4975,10 @@ dependencies = [
  "bmux_terminal_protocol",
  "bmux_text_edit",
  "bmux_unicode_segmentation",
- "futures-util",
  "libc",
  "serde",
  "serde_json",
+ "switchy_async",
  "web-time",
  "zeroize",
 ]
@@ -4986,7 +4986,7 @@ dependencies = [
 [[package]]
 name = "bmux_tui_components"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_color",
@@ -5003,26 +5003,25 @@ dependencies = [
 [[package]]
 name = "bmux_tui_runtime"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_image",
  "bmux_keyboard",
  "bmux_terminal_protocol",
  "bmux_tui",
- "futures-util",
- "tokio",
+ "switchy_async",
  "zeroize",
 ]
 
 [[package]]
 name = "bmux_unicode_segmentation"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 
 [[package]]
 name = "bmux_web_renderer"
 version = "0.0.1-alpha.4"
-source = "git+https://github.com/BSteffaniak/bmux?branch=master#201cc6acbe9b09eb54a0a884e52fa091c58fdb1d"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#3b4db99267ba4e23e4ec0ec563c4e923f1b2b78c"
 dependencies = [
  "bmux_cell_geometry",
  "bmux_codec",
@@ -5794,7 +5793,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6971,7 +6970,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -8345,7 +8344,7 @@ dependencies = [
 [[package]]
 name = "hyperchad"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_actions",
  "hyperchad_app",
@@ -8367,7 +8366,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_actions"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_color",
  "hyperchad_transformer_models",
@@ -8382,7 +8381,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_app"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "clap",
@@ -8405,7 +8404,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_color"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "color-hex",
  "log 0.4.35",
@@ -8445,7 +8444,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_js_bundler"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "anyhow",
  "log 0.4.35",
@@ -8465,7 +8464,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_markdown"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_color",
  "hyperchad_transformer",
@@ -8480,7 +8479,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -8497,7 +8496,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_html"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -8525,7 +8524,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_html_actix"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "actix-cors",
  "actix-files",
@@ -8549,7 +8548,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_html_http"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "flume",
  "http 1.5.0",
@@ -8571,7 +8570,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_html_lambda"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -8588,7 +8587,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_html_web_server"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -8605,7 +8604,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_vanilla_js"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "const_format",
@@ -8624,7 +8623,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_renderer_vanilla_js_hash"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "const-hex",
  "const_format",
@@ -8634,7 +8633,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_router"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "base64 0.23.1",
  "bytes 1.12.2",
@@ -8660,7 +8659,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_simulator"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "moosicbox_assert",
@@ -8674,7 +8673,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_template"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_actions",
  "hyperchad_color",
@@ -8690,7 +8689,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_template_actions_dsl"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_actions",
  "log 0.4.35",
@@ -8703,7 +8702,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_template_macros"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "hyperchad_color",
  "hyperchad_template_actions_dsl",
@@ -8720,7 +8719,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_transformer"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "html-escape",
  "hyperchad_actions",
@@ -8742,7 +8741,7 @@ dependencies = [
 [[package]]
 name = "hyperchad_transformer_models"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "moosicbox_assert",
@@ -10322,7 +10321,7 @@ dependencies = [
 [[package]]
 name = "moosicbox_arb"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "moosicbox_assert",
@@ -10333,7 +10332,7 @@ dependencies = [
 [[package]]
 name = "moosicbox_assert"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "colored",
  "moosicbox_env_utils",
@@ -10342,12 +10341,12 @@ dependencies = [
 [[package]]
 name = "moosicbox_env_utils"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 
 [[package]]
 name = "moosicbox_json_utils"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -10359,11 +10358,11 @@ dependencies = [
 [[package]]
 name = "moosicbox_log_runtime"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy_fs",
  "thiserror 2.0.21",
- "tracing-appender",
+ "time 0.3.55",
  "tracing-log",
  "tracing-subscriber",
 ]
@@ -10371,7 +10370,7 @@ dependencies = [
 [[package]]
 name = "moosicbox_logging"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "thiserror 2.0.21",
@@ -10380,7 +10379,7 @@ dependencies = [
 [[package]]
 name = "moosicbox_middleware"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "actix-web",
  "futures 0.3.34",
@@ -10394,7 +10393,7 @@ dependencies = [
 [[package]]
 name = "moosicbox_profiles"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy_async",
 ]
@@ -12044,7 +12043,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash 2.1.3",
  "rustls 0.23.46",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -12082,9 +12081,9 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.6.5",
+ "socket2 0.5.10",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13131,7 +13130,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13144,7 +13143,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -13780,7 +13779,7 @@ dependencies = [
 [[package]]
 name = "simvar"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "simvar_harness",
 ]
@@ -13788,11 +13787,12 @@ dependencies = [
 [[package]]
 name = "simvar_harness"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "btparse",
  "color-backtrace",
  "ctrlc",
+ "libc",
  "log 0.4.35",
  "scoped-tls",
  "shell-words",
@@ -13805,12 +13805,12 @@ dependencies = [
 [[package]]
 name = "simvar_observer"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 
 [[package]]
 name = "simvar_utils"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy",
 ]
@@ -14861,7 +14861,7 @@ dependencies = [
 [[package]]
 name = "switchy"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy_async",
  "switchy_async_macros",
@@ -14899,13 +14899,12 @@ dependencies = [
 [[package]]
 name = "switchy_async"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "flume",
  "futures 0.3.34",
+ "libc",
  "log 0.4.35",
- "pin-project-lite",
- "scoped-tls",
  "switchy_async_macros",
  "switchy_random",
  "switchy_simulation",
@@ -14913,12 +14912,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "switchy_async_macros"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -14929,7 +14929,7 @@ dependencies = [
 [[package]]
 name = "switchy_database"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -14948,7 +14948,7 @@ dependencies = [
 [[package]]
 name = "switchy_database_connection"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "rusqlite",
@@ -14961,7 +14961,7 @@ dependencies = [
 [[package]]
 name = "switchy_env"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "switchy_simulation",
@@ -14971,15 +14971,15 @@ dependencies = [
 [[package]]
 name = "switchy_fs"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "libc",
  "log 0.4.35",
  "rustix 1.1.6",
  "switchy_async",
+ "switchy_random",
  "switchy_simulation",
  "switchy_time",
- "tempfile",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -14987,7 +14987,7 @@ dependencies = [
 [[package]]
 name = "switchy_http"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -15002,7 +15002,7 @@ dependencies = [
 [[package]]
 name = "switchy_http_models"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "actix-web",
  "strum 0.28.0",
@@ -15012,7 +15012,7 @@ dependencies = [
 [[package]]
 name = "switchy_mdns"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "hostname",
@@ -15024,7 +15024,7 @@ dependencies = [
 [[package]]
 name = "switchy_network"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "switchy_simulation",
@@ -15035,7 +15035,7 @@ dependencies = [
 [[package]]
 name = "switchy_pty"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -15044,18 +15044,17 @@ dependencies = [
 [[package]]
 name = "switchy_random"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
- "getrandom 0.4.3",
+ "libm",
  "log 0.4.35",
- "rand 0.8.8",
  "switchy_simulation",
 ]
 
 [[package]]
 name = "switchy_schema"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -15072,12 +15071,12 @@ dependencies = [
 [[package]]
 name = "switchy_simulation"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 
 [[package]]
 name = "switchy_tcp"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-trait",
  "bytes 1.12.2",
@@ -15088,13 +15087,12 @@ dependencies = [
  "switchy_async",
  "switchy_network",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
 name = "switchy_telemetry"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "log 0.4.35",
  "moosicbox_log_runtime",
@@ -15110,7 +15108,7 @@ dependencies = [
 [[package]]
 name = "switchy_thread"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy_simulation",
  "switchy_time",
@@ -15119,7 +15117,7 @@ dependencies = [
 [[package]]
 name = "switchy_time"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "chrono",
  "switchy_random",
@@ -15129,7 +15127,7 @@ dependencies = [
 [[package]]
 name = "switchy_upnp"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "async-recursion",
  "async-trait",
@@ -15150,8 +15148,10 @@ dependencies = [
 [[package]]
 name = "switchy_uuid"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
+ "serde",
+ "switchy_random",
  "switchy_simulation",
  "uuid",
 ]
@@ -15159,7 +15159,7 @@ dependencies = [
 [[package]]
 name = "switchy_web_server"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "actix-cors",
  "actix-http",
@@ -15184,12 +15184,12 @@ dependencies = [
 [[package]]
 name = "switchy_web_server_core"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 
 [[package]]
 name = "switchy_web_server_cors"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "switchy_http_models",
 ]
@@ -15197,7 +15197,7 @@ dependencies = [
 [[package]]
 name = "switchy_web_server_simulator"
 version = "0.5.0"
-source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#57cf1627f42d520901a257c734c77412122c0b37"
+source = "git+https://github.com/MoosicBox/MoosicBox?branch=master#365d4a464a9b8314f7b2fab723497bb9703be58c"
 dependencies = [
  "bytes 1.12.2",
  "log 0.4.35",
@@ -15469,7 +15469,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -17291,7 +17291,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
