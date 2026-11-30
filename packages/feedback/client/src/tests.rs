@@ -15,6 +15,9 @@ fn item(facets: Vec<Facet>) -> FeedbackItem {
         links: Vec::new(),
         attachments: Vec::new(),
         triage_dispatch: None,
+        overrides: bcode_feedback_models::TriageOverrides::default(),
+        answers: Vec::new(),
+        history: Vec::new(),
     }
 }
 
@@ -112,4 +115,106 @@ fn the_reply_is_the_last_output_position_of_this_turn_only() {
         Some("Recorded fb-2, related to fb-1.")
     );
     assert_eq!(crate::final_reply(&events, &TurnId("t3".into())), None);
+}
+
+fn event(
+    by: bcode_feedback_models::Actor,
+    change: bcode_feedback_models::FeedbackChange,
+) -> bcode_feedback_models::FeedbackEvent {
+    bcode_feedback_models::FeedbackEvent {
+        at_ms: 0,
+        by,
+        change,
+    }
+}
+
+#[test]
+fn a_first_triage_turn_is_the_feedback_itself() {
+    assert_eq!(crate::turn_text(&item(Vec::new())), "copy failed");
+}
+
+#[test]
+fn a_retriage_turn_lists_what_changed_since_triage_and_the_persons_fields() {
+    use bcode_feedback_models::{Actor, FeedbackChange, TriageOverrides};
+    let mut changed = item(Vec::new());
+    changed.text = "copy fails on large tables".into();
+    changed.overrides = TriageOverrides {
+        title: Some("Large copies fail".into()),
+        ..TriageOverrides::default()
+    };
+    changed.history = vec![
+        event(
+            Actor::User,
+            FeedbackChange::Note {
+                text: "before triage".into(),
+            },
+        ),
+        event(
+            Actor::Agent,
+            FeedbackChange::Triaged {
+                title: "Copy fails".into(),
+            },
+        ),
+        event(
+            Actor::User,
+            FeedbackChange::Edited {
+                previous: "copy failed".into(),
+                text: "copy fails on large tables".into(),
+            },
+        ),
+        event(
+            Actor::User,
+            FeedbackChange::Answered {
+                question: "Which dialect?".into(),
+                answer: "postgres".into(),
+            },
+        ),
+        event(
+            Actor::User,
+            FeedbackChange::FacetSet {
+                facet: Facet {
+                    key: "bdata.connection".into(),
+                    value: "hunter2".into(),
+                    sensitive: true,
+                },
+            },
+        ),
+    ];
+    let text = crate::turn_text(&changed.redacted());
+    assert!(
+        text.starts_with("fb-7 changed since you triaged it."),
+        "{text}"
+    );
+    assert!(text.contains("The person edited the text. Previous wording: \"copy failed\""));
+    assert!(text.contains("The person answered \"Which dialect?\": \"postgres\""));
+    assert!(text.contains("Fields the person set, which keep their values: title"));
+    assert!(text.ends_with("Current feedback:\ncopy fails on large tables"));
+    // Changes before the last triage were already seen; sensitive values never reach the model.
+    assert!(!text.contains("before triage"));
+    assert!(!text.contains("hunter2"));
+}
+
+#[test]
+fn a_retriage_turn_keeps_the_newest_changes_within_its_bound() {
+    use bcode_feedback_models::{Actor, FeedbackChange};
+    let mut changed = item(Vec::new());
+    changed.history.push(event(
+        Actor::Agent,
+        FeedbackChange::Triaged {
+            title: "Copy fails".into(),
+        },
+    ));
+    for n in 0..100 {
+        changed.history.push(event(
+            Actor::User,
+            FeedbackChange::Note {
+                text: format!("note {n:03} {}", "x".repeat(4000)),
+            },
+        ));
+    }
+    let text = crate::turn_text(&changed);
+    assert!(text.contains("earlier changes left out"));
+    assert!(text.contains("note 099"));
+    assert!(!text.contains("note 000"));
+    assert!(text.len() < 32 * 1024);
 }

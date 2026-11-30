@@ -70,6 +70,11 @@ fn config() -> bcode_config::BcodeConfig {
     // The fake provider rejects prompt-cache hints.
     config.model.prompt_cache.mode =
         serde_json::from_value(serde_json::json!("off")).expect("prompt cache mode");
+    // Messages may carry `tool-call` lines among other text, as a re-triage turn does.
+    config
+        .model
+        .settings
+        .insert("fake_prompt_tool_directives".into(), "true".into());
     config
 }
 

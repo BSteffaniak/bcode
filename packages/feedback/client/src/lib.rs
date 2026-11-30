@@ -19,9 +19,11 @@ pub mod worker;
 
 use bcode_client::BcodeClient;
 use bcode_feedback_models::{
-    AttachFeedbackRequest, FEEDBACK_PLUGIN_ID, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackItem,
-    FeedbackPage, FeedbackQuery, GetFeedbackRequest, LinkFeedbackRequest, OP_ATTACH, OP_GET,
-    OP_LINK, OP_LIST, OP_RECORD, OP_SET_STATUS, RecordFeedbackRequest, SetFeedbackStatusRequest,
+    AnswerFeedbackRequest, AttachFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest,
+    FEEDBACK_PLUGIN_ID, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackItem, FeedbackPage, FeedbackQuery,
+    GetFeedbackRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_ANSWER, OP_ATTACH, OP_DETACH,
+    OP_EDIT, OP_GET, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD, OP_SET_STATUS, OP_UPDATE,
+    RecordFeedbackRequest, SetFeedbackStatusRequest, UpdateFeedbackRequest,
 };
 
 pub use bcode_feedback_models::MAX_APP_INSTRUCTIONS_BYTES;
@@ -31,7 +33,7 @@ pub use dispatch::{
 };
 pub use intake::{
     IntakeReceipt, SubmitFailure, ensure_intake_session, final_reply, intake_context,
-    submit_generation, submit_to_intake, wait_for_reply,
+    submit_generation, submit_to_intake, turn_text, wait_for_reply,
 };
 
 /// Failure of a feedback call.
@@ -141,6 +143,74 @@ pub async fn attach(
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
     call(client, OP_ATTACH, request).await
+}
+
+/// Replace an item's text as the person, keeping the previous wording in its history.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for empty or oversized text, or [`call`]'s errors.
+pub async fn edit(
+    client: &BcodeClient,
+    request: &EditFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_EDIT, request).await
+}
+
+/// Add a note as the person.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for an empty or oversized note, or [`call`]'s errors.
+pub async fn note(
+    client: &BcodeClient,
+    request: &NoteFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_NOTE, request).await
+}
+
+/// Answer a triage question as the person.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for an empty or oversized answer, or [`call`]'s errors,
+/// including `forbidden` when there is no such unanswered question.
+pub async fn answer(
+    client: &BcodeClient,
+    request: &AnswerFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_ANSWER, request).await
+}
+
+/// Set fields and facets as the person.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for out-of-bounds values, or [`call`]'s errors.
+pub async fn update(
+    client: &BcodeClient,
+    request: &UpdateFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_UPDATE, request).await
+}
+
+/// Remove an attachment as the person, deleting its stored copy.
+///
+/// # Errors
+/// [`call`]'s errors, including `forbidden` for an unknown attachment.
+pub async fn detach(
+    client: &BcodeClient,
+    request: &DetachFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    call(client, OP_DETACH, request).await
 }
 
 /// Call one `bcode.feedback/v1` operation.

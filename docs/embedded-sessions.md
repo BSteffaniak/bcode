@@ -133,7 +133,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.
   Requests run concurrently; responses are matched by id.
-* Versions: `BRIDGE_PROTOCOL_VERSION` is 2 and the window is the current version and up to two
+* Versions: `BRIDGE_PROTOCOL_VERSION` is 3 and the window is the current version and up to two
   earlier ones (`VersionRange::supported()`). `hello` must come first (`hello_required`
   otherwise); it returns the highest shared version, the bridge's window and the Bcode version,
   or `version_mismatch` with a message naming both ranges and whether to update the application
@@ -151,6 +151,11 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   the feedback intake session, optionally claiming that session for the application's tools and
   carrying the application's own triage instructions), `feedback_get`, `feedback_list` and
   `feedback_attach`; a connection that negotiated protocol 1 gets `unsupported_request`.
+  Protocol 3 adds the changes a person makes after recording: `feedback_edit` (replace the text,
+  keeping the previous wording in the item's history), `feedback_note`, `feedback_answer` (answer
+  a triage question), `feedback_update` (set title, category, severity, tags or facets; set fields
+  win over later triage), `feedback_detach` and `feedback_triage` (triage again). Notes and
+  removals through the bridge always act for the person.
   Events: `observation`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
   `tools_lost`.
 * Every operation is an adapter over an existing daemon application operation through an

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use switchy_database::query::FilterableQuery as _;
-use switchy_database::schema::{Column, DataType, create_index, create_table};
+use switchy_database::schema::{Column, DataType, alter_table, create_index, create_table};
 use switchy_database::{Database, DatabaseValue, TransactionMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
 
@@ -78,6 +78,29 @@ pub async fn initialize(database: &dyn Database) -> Result<(), FeedbackStoreErro
         // Additive: stores created before triage requests gain the table on open.
         create_triage_schema(&*tx).await?;
     }
+    let history = tx
+        .select("sqlite_master")
+        .columns(&["name"])
+        .where_eq("type", "table")
+        .where_eq("name", crate::EVENTS)
+        .execute(&*tx)
+        .await?;
+    if history.is_empty() {
+        // Additive: stores created before item history gain its tables on open.
+        create_history_schema(&*tx).await?;
+    }
+    if !tx
+        .column_exists(crate::dispatch::TABLE, "round_start")
+        .await?
+    {
+        // Additive: the generation that started the current triage round; absent means 1.
+        // Triaging again starts a new round, so the limit on turns that end without triage
+        // counts per round.
+        alter_table(crate::dispatch::TABLE)
+            .add_column("round_start".into(), DataType::BigInt, true, None)
+            .execute(&*tx)
+            .await?;
+    }
     tx.commit().await?;
     Ok(())
 }
@@ -107,6 +130,45 @@ async fn create_triage_schema(db: &dyn Database) -> Result<(), FeedbackStoreErro
     create_index("feedback_triage_requests_state")
         .table(crate::dispatch::TABLE)
         .columns(vec!["state", "item_id"])
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+async fn create_history_schema(db: &dyn Database) -> Result<(), FeedbackStoreError> {
+    create_table(crate::EVENTS)
+        .columns(vec![
+            Column {
+                auto_increment: true,
+                ..column("id", DataType::BigInt, false)
+            },
+            column("item_id", DataType::BigInt, false),
+            column("at_ms", DataType::BigInt, false),
+            column("actor", DataType::Text, false),
+            column("kind", DataType::Text, false),
+            column("change_json", DataType::Text, false),
+        ])
+        .primary_key("id")
+        .foreign_key_column("item_id", "feedback_items", "id")
+        .execute(db)
+        .await?;
+    create_index("feedback_events_item")
+        .table(crate::EVENTS)
+        .columns(vec!["item_id", "id"])
+        .execute(db)
+        .await?;
+    create_index("feedback_events_kind")
+        .table(crate::EVENTS)
+        .columns(vec!["kind", "item_id"])
+        .execute(db)
+        .await?;
+    create_table(crate::OVERRIDES)
+        .columns(vec![
+            column("item_id", DataType::BigInt, false),
+            column("overrides_json", DataType::Text, false),
+        ])
+        .primary_key("item_id")
+        .foreign_key_column("item_id", "feedback_items", "id")
         .execute(db)
         .await?;
     Ok(())

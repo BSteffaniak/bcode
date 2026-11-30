@@ -2372,6 +2372,7 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_feedback_models",
  "futures 0.3.34",
+ "serde",
  "serde_json",
  "switchy_database",
  "switchy_database_connection",

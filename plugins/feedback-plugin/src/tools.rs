@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use bcode_feedback_models::{
-    Actor, Facet, FeedbackId, FeedbackItem, FeedbackQuery, FeedbackStatus, LinkFeedbackRequest,
-    LinkKind, MAX_PAGE_LIMIT, RecordFeedbackRequest, SetFeedbackStatusRequest, Severity, Triage,
-    TriageFeedbackRequest, TriageState,
+    Actor, AttachFeedbackRequest, Facet, FeedbackId, FeedbackItem, FeedbackQuery, FeedbackStatus,
+    LinkFeedbackRequest, LinkKind, MAX_PAGE_LIMIT, NoteFeedbackRequest, RecordFeedbackRequest,
+    SetFeedbackStatusRequest, Severity, Triage, TriageFeedbackRequest, TriageState,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation, prepare_tool_service_response};
@@ -23,6 +23,8 @@ const RECORD: &str = "feedback.record";
 const TRIAGE: &str = "feedback.triage";
 const SET_STATUS: &str = "feedback.set_status";
 const LINK: &str = "feedback.link";
+const NOTE: &str = "feedback.note";
+const ATTACH: &str = "feedback.attach";
 
 /// Tools that only read the store.
 const READ_ONLY: [&str; 2] = [SEARCH, GET];
@@ -154,19 +156,60 @@ fn run(
         }
         LINK => {
             let args: LinkArgs = parse(arguments)?;
-            store.link(
+            store.link_as(
                 &LinkFeedbackRequest {
                     from: parse_id(&args.from)?,
                     to: parse_id(&args.to)?,
                     kind: args.kind,
                 },
+                Actor::Agent,
                 now,
             )
         }
+        NOTE | ATTACH => curate(store, request.name.as_str(), arguments, now)?,
         other => return Err(format!("unknown feedback tool {other}")),
     }
     .map_err(|error| error.to_string())?;
     to_json(&item.redacted())
+}
+
+/// The tools that add to an item's record: notes and attachments, as the agent.
+fn curate(
+    store: &bcode_feedback::FeedbackStore,
+    name: &str,
+    arguments: Value,
+    now: u64,
+) -> Result<Result<FeedbackItem, bcode_feedback::FeedbackStoreError>, String> {
+    Ok(match name {
+        NOTE => {
+            let args: NoteArgs = parse(arguments)?;
+            store.note(
+                &NoteFeedbackRequest {
+                    id: parse_id(&args.id)?,
+                    actor: Actor::Agent,
+                    text: args.text,
+                    retriage: false,
+                },
+                now,
+            )
+        }
+        ATTACH => {
+            let args: AttachArgs = parse(arguments)?;
+            store.attach_as(
+                &AttachFeedbackRequest {
+                    id: parse_id(&args.id)?,
+                    source: args.path,
+                    name: args.name,
+                    media_type: args.media_type,
+                    description: args.description,
+                    sensitive: false,
+                },
+                Actor::Agent,
+                now,
+            )
+        }
+        other => return Err(format!("unknown feedback tool {other}")),
+    })
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(arguments: Value) -> Result<T, String> {
@@ -272,6 +315,23 @@ struct StatusArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NoteArgs {
+    id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachArgs {
+    id: String,
+    path: String,
+    name: String,
+    media_type: String,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LinkArgs {
     from: String,
     to: String,
@@ -318,7 +378,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             GET,
-            "Read one feedback item.",
+            "Read one feedback item with its history: edits of its text (each keeping the \
+             previous wording), notes, answers to triage questions, fields the person set, \
+             attachments and status changes.",
             &json!({ "id": id }),
             &["id"],
         ),
@@ -336,7 +398,9 @@ pub fn definitions() -> Vec<ToolDefinition> {
         tool(
             TRIAGE,
             "Set or replace a feedback item's triage: a one-line title, a summary of the problem \
-             and expectation, category, severity, tags, and questions only the person can answer.",
+             and expectation, category, severity, tags, and questions only the person can answer. \
+             Fields listed in the item's `overrides` were set by the person and keep their \
+             values; do not ask again what `answers` already answer.",
             &json!({
                 "id": id,
                 "title": {"type": "string", "maxLength": 200},
@@ -361,6 +425,15 @@ pub fn definitions() -> Vec<ToolDefinition> {
             }),
             &["id", "status"],
         ),
+    ]
+    .into_iter()
+    .chain(curation_definitions(&id))
+    .collect()
+}
+
+/// Definitions of the tools that link items and add notes and attachments.
+fn curation_definitions(id: &Value) -> [ToolDefinition; 3] {
+    [
         tool(
             LINK,
             "Link one feedback item to another: duplicate (same problem), related (shared area \
@@ -371,6 +444,29 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "kind": {"enum": ["duplicate", "related", "caused_by"]}
             }),
             &["from", "to", "kind"],
+        ),
+        tool(
+            NOTE,
+            "Add a note to a feedback item's history, such as what you found while \
+             investigating it. Notes do not change its triage or status.",
+            &json!({
+                "id": id,
+                "text": {"type": "string", "maxLength": 4096}
+            }),
+            &["id", "text"],
+        ),
+        tool(
+            ATTACH,
+            "Copy a file or directory into a feedback item, such as a log or screenshot that \
+             shows the problem. The copy is kept with the item; symbolic links are refused.",
+            &json!({
+                "id": id,
+                "path": {"type": "string", "description": "Absolute path of the file or directory"},
+                "name": {"type": "string", "pattern": "^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$", "description": "Plain name for the copy, such as server.log"},
+                "media_type": {"type": "string", "description": "Such as text/plain or image/png"},
+                "description": {"type": "string", "description": "What it shows and why it is attached"}
+            }),
+            &["id", "path", "name", "media_type"],
         ),
     ]
 }

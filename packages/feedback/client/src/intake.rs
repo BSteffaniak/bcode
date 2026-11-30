@@ -3,9 +3,12 @@
 use std::time::Duration;
 
 use bcode_client::{BcodeClient, ClientError};
+use std::fmt::Write as _;
+
 use bcode_feedback_models::{
-    ClaimIntakeSessionRequest, FEEDBACK_INTAKE_APP_ID, FeedbackItem, IntakeSession,
-    OP_CLAIM_INTAKE_SESSION, OP_INTAKE_SESSION, triage_idempotency_key, validate_instructions,
+    Actor, ClaimIntakeSessionRequest, FEEDBACK_INTAKE_APP_ID, FeedbackChange, FeedbackItem,
+    IntakeSession, OP_CLAIM_INTAKE_SESSION, OP_INTAKE_SESSION, triage_idempotency_key,
+    validate_instructions,
 };
 use bcode_session_models::{
     SessionEvent, SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId,
@@ -18,14 +21,21 @@ use crate::{FeedbackClientError, call};
 /// Standing instructions carried with every item. Durable so later turns, and summaries made
 /// by compaction, still see what each turn was.
 const INSTRUCTIONS: &str = "\
-A person just gave the feedback in this message. Triage it:
+A person just gave the feedback in this message, or changed feedback you triaged before (the \
+message then lists what changed). Triage it:
 1. Search earlier feedback (feedback.search) for duplicates or related items and link them \
 (feedback.link).
 2. Record triage with feedback.triage: a one-line title, a summary of the problem and what they \
-expected, category, severity and tags. Put questions only the person can answer in \
-open_questions instead of guessing.
+expected, category, severity and tags. Keep the fields the person set themselves. Put questions \
+only the person can answer in open_questions instead of guessing, and do not ask again what \
+they already answered.
 3. Reply in a few sentences: what you recorded, what it relates to, and any question.
 Use what you have learned about this person from earlier feedback in this conversation.";
+
+/// Most bytes of the changes a re-triage turn lists; older changes are left out beyond it.
+const MAX_CHANGES_BYTES: usize = 16 * 1024;
+/// Most bytes of one quoted text in a listed change.
+const MAX_QUOTE_BYTES: usize = 2 * 1024;
 
 /// A submitted intake turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +170,7 @@ pub async fn submit_generation(
         ..TurnAdmissionMetadata::default()
     };
     let receipt = match client
-        .submit_turn(session_id, item.text.clone(), admission)
+        .submit_turn(session_id, turn_text(&item.redacted()), admission)
         .await
         .map_err(|error| {
             SubmitFailure::Transient(format!("submitting to the intake session: {error}"))
@@ -256,6 +266,127 @@ pub fn final_reply(events: &[SessionEvent], turn: &TurnId) -> Option<String> {
     segments.sort_by_key(|(_, order, _)| *order);
     let reply: String = segments.iter().map(|(.., text)| *text).collect();
     (!reply.trim().is_empty()).then_some(reply)
+}
+
+/// The message of an item's intake turn: its text, or, when it changed since it was last
+/// triaged, what changed and the fields the person set, then its text. `item` must already be
+/// redacted.
+#[must_use]
+pub fn turn_text(item: &FeedbackItem) -> String {
+    let last_triage = item
+        .history
+        .iter()
+        .rposition(|event| matches!(event.change, FeedbackChange::Triaged { .. }));
+    let Some(last_triage) = last_triage else {
+        return item.text.clone();
+    };
+    let mut changes: Vec<String> = item.history[last_triage + 1..]
+        .iter()
+        .filter_map(|event| describe(&event.change, event.by))
+        .collect();
+    if changes.is_empty() {
+        return item.text.clone();
+    }
+    // Keep the newest changes within the bound.
+    let mut bytes = 0;
+    let keep = changes
+        .iter()
+        .rev()
+        .take_while(|change| {
+            bytes += change.len() + 3;
+            bytes <= MAX_CHANGES_BYTES
+        })
+        .count();
+    let omitted = changes.len() - keep;
+    changes.drain(..omitted);
+    let mut text = format!(
+        "{} changed since you triaged it.\n\nChanges since then:\n",
+        item.id
+    );
+    if omitted > 0 {
+        let _ = writeln!(text, "- ({omitted} earlier changes left out)");
+    }
+    for change in &changes {
+        let _ = writeln!(text, "- {change}");
+    }
+    let fields = item.overrides.fields();
+    if !fields.is_empty() {
+        let names: Vec<String> = fields
+            .iter()
+            .map(|field| format!("{field:?}").to_lowercase())
+            .collect();
+        let _ = writeln!(
+            text,
+            "\nFields the person set, which keep their values: {}",
+            names.join(", ")
+        );
+    }
+    let _ = write!(text, "\nCurrent feedback:\n{}", item.text);
+    text
+}
+
+/// One change as a line for the agent, or `None` for changes it does not need.
+fn describe(change: &FeedbackChange, by: Actor) -> Option<String> {
+    let who = match by {
+        Actor::User => "The person",
+        Actor::Agent => "An agent",
+    };
+    Some(match change {
+        FeedbackChange::Edited { previous, .. } => format!(
+            "{who} edited the text. Previous wording: {}",
+            quote(previous)
+        ),
+        FeedbackChange::Note { text } => format!("{who} added a note: {}", quote(text)),
+        FeedbackChange::Answered { question, answer } => {
+            format!("{who} answered {}: {}", quote(question), quote(answer))
+        }
+        FeedbackChange::FieldsSet { fields } => {
+            format!(
+                "{who} set {}",
+                serde_json::to_string(fields).unwrap_or_default()
+            )
+        }
+        FeedbackChange::FieldsCleared { fields } => {
+            let names: Vec<String> = fields
+                .iter()
+                .map(|field| format!("{field:?}").to_lowercase())
+                .collect();
+            format!("{who} handed {} back to triage", names.join(", "))
+        }
+        FeedbackChange::FacetSet { facet } => {
+            format!("{who} set context {}={}", facet.key, facet.model_value())
+        }
+        FeedbackChange::FacetRemoved { key } => format!("{who} removed context {key}"),
+        FeedbackChange::Attached { ordinal, name } => {
+            format!("{who} attached {name} (attachment {ordinal})")
+        }
+        FeedbackChange::Detached { name, .. } => format!("{who} removed the attachment {name}"),
+        FeedbackChange::StatusChanged { to, note, .. } => {
+            let note = note.as_deref().map(quote).unwrap_or_default();
+            format!(
+                "{who} set the status to {to:?}{}{note}",
+                if note.is_empty() { "" } else { ": " }
+            )
+        }
+        FeedbackChange::Linked { kind, target } => {
+            format!("{who} linked it ({kind:?}) to {target}")
+        }
+        FeedbackChange::RetriageRequested { reason } => format!("Triage again because {reason}"),
+        FeedbackChange::Triaged { .. } => return None,
+    })
+}
+
+/// `text` quoted on one line, cut at [`MAX_QUOTE_BYTES`].
+fn quote(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.len() <= MAX_QUOTE_BYTES {
+        return format!("\"{flat}\"");
+    }
+    let mut end = MAX_QUOTE_BYTES;
+    while !flat.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("\"{}…\"", &flat[..end])
 }
 
 /// Durable context blocks describing the item; sensitive facet values are withheld.

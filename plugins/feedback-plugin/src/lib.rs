@@ -24,14 +24,16 @@ use std::path::PathBuf;
 
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::{
-    Actor, AttachFeedbackRequest, ClaimIntakeSessionRequest, FEEDBACK_SERVICE_INTERFACE_ID,
-    FeedbackQuery, GetFeedbackRequest, LeaseDueTriageRequest, LeaseTriageRequest,
-    LinkFeedbackRequest, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_GET, OP_INTAKE_SESSION,
-    OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_RECORD, OP_RECORD_FOR_TRIAGE,
-    OP_REQUEST_TRIAGE, OP_SET_STATUS, OP_STARTED_TRIAGES, OP_TRIAGE, OP_TRIAGE_FAILED,
-    OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, RecordFeedbackRequest, RecordForTriageRequest,
-    RequestTriageRequest, SetFeedbackStatusRequest, StartedTriageQuery, TriageFailedRequest,
-    TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
+    Actor, AnswerFeedbackRequest, AttachFeedbackRequest, ClaimIntakeSessionRequest,
+    DetachFeedbackRequest, EditFeedbackRequest, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery,
+    GetFeedbackRequest, LeaseDueTriageRequest, LeaseTriageRequest, LinkFeedbackRequest,
+    NoteFeedbackRequest, OP_ANSWER, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET,
+    OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
+    OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_SET_STATUS, OP_STARTED_TRIAGES, OP_TRIAGE,
+    OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE, RecordFeedbackRequest,
+    RecordForTriageRequest, RequestTriageRequest, SetFeedbackStatusRequest, StartedTriageQuery,
+    TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
+    UpdateFeedbackRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 
@@ -97,6 +99,26 @@ impl FeedbackPlugin {
                 .and_then(|payload| encode(store.link(&payload, now))),
             OP_ATTACH => decode::<AttachFeedbackRequest>(request)
                 .and_then(|payload| encode(store.attach(&payload, now))),
+            OP_EDIT => decode::<EditFeedbackRequest>(request)
+                .and_then(|payload| encode(store.edit(&payload, now))),
+            OP_NOTE => decode::<NoteFeedbackRequest>(request).and_then(|payload| {
+                let payload = NoteFeedbackRequest {
+                    actor: Actor::User,
+                    ..payload
+                };
+                encode(store.note(&payload, now))
+            }),
+            OP_ANSWER => decode::<AnswerFeedbackRequest>(request)
+                .and_then(|payload| encode(store.answer(&payload, now))),
+            OP_UPDATE => decode::<UpdateFeedbackRequest>(request)
+                .and_then(|payload| encode(store.update(&payload, now))),
+            OP_DETACH => decode::<DetachFeedbackRequest>(request).and_then(|payload| {
+                let payload = DetachFeedbackRequest {
+                    actor: Actor::User,
+                    ..payload
+                };
+                encode(store.detach(&payload, now))
+            }),
             OP_INTAKE_SESSION => encode(store.intake_session()),
             OP_CLAIM_INTAKE_SESSION => decode::<ClaimIntakeSessionRequest>(request)
                 .and_then(|payload| encode(store.claim_intake_session(&payload))),

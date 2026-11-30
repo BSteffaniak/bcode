@@ -731,10 +731,14 @@ fn repeated_starts_of_one_generation_are_idempotent_and_triage_completes_the_req
         .triage_turn_ended(&ended(id, 1, "t1", IntakeTurnEnding::Untriaged), 3_000)
         .unwrap();
     assert_eq!(dispatch(&store, id).state, TriageDispatchState::Completed);
-    assert!(matches!(
-        store.request_triage(id, 3_000),
-        Err(FeedbackStoreError::Forbidden(_))
-    ));
+    // Asking again for a triaged item triages it anew as a new turn.
+    let again = store.request_triage(id, 3_000).unwrap();
+    assert_eq!(again.triage_state, TriageState::Pending);
+    let request = again.triage_dispatch.unwrap();
+    assert_eq!(
+        (request.state, request.generation),
+        (TriageDispatchState::Queued, 2)
+    );
 }
 
 #[test]
@@ -829,3 +833,5 @@ fn stores_written_before_triage_requests_gain_them_on_open() {
         Some(TriageDispatchState::Queued)
     );
 }
+
+mod editing;

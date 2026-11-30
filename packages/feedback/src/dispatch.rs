@@ -7,10 +7,11 @@
 //! the intake session deduplicates repeated deliveries of one generation by idempotency key.
 
 use bcode_feedback_models::{
-    FeedbackId, FeedbackItem, IntakeTurnEnding, LeaseDueTriageRequest, LeaseTriageRequest,
-    MAX_TRIAGE_GENERATIONS, RecordForTriageRequest, StartedTriage, StartedTriageQuery,
-    TriageDispatch, TriageDispatchState, TriageFailedRequest, TriageIntent, TriageLease,
-    TriageStartedRequest, TriageState, TriageTurnEndedRequest, bounded_note, validate_batch,
+    Actor, FeedbackChange, FeedbackId, FeedbackItem, IntakeTurnEnding, LeaseDueTriageRequest,
+    LeaseTriageRequest, MAX_TRIAGE_GENERATIONS, RecordForTriageRequest, StartedTriage,
+    StartedTriageQuery, TriageDispatch, TriageDispatchState, TriageFailedRequest, TriageIntent,
+    TriageLease, TriageStartedRequest, TriageState, TriageTurnEndedRequest, bounded_note,
+    validate_batch,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -45,6 +46,8 @@ struct Request {
     lease_holder: Option<String>,
     lease_until_ms: Option<u64>,
     instructions: Option<String>,
+    /// The generation that started the current triage round.
+    round_start: u32,
 }
 
 impl Request {
@@ -103,69 +106,39 @@ impl FeedbackStore {
         self.get(id)
     }
 
-    /// Queue an untriaged item for triage, again or for the first time.
+    /// Queue an item for triage: for the first time, again after it was blocked or skipped, or
+    /// again after it was triaged, when it is triaged anew with its history.
     ///
     /// A request that was skipped, blocked or had a turn admitted is queued at once; one whose
-    /// turn was admitted, or that was blocked, gets a new generation so a new turn is delivered.
+    /// turn was admitted, or that was blocked or completed, gets a new generation so a new turn
+    /// is delivered.
     ///
     /// # Errors
-    /// * [`FeedbackStoreError::NotFound`] for an unknown id.
-    /// * [`FeedbackStoreError::Forbidden`] when the item is already triaged.
-    /// * A database error.
+    /// [`FeedbackStoreError::NotFound`] for an unknown id, or a database error.
     pub fn request_triage(
         &self,
         id: FeedbackId,
         now_ms: u64,
     ) -> Result<FeedbackItem, FeedbackStoreError> {
         let item = self.get(id)?;
-        if item.triage_state == TriageState::Triaged {
-            return Err(FeedbackStoreError::Forbidden(
-                "this item is already triaged",
-            ));
-        }
         block_on(async {
             let tx = self
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            match read(&*tx, id).await? {
-                None => {
-                    tx.insert(TABLE)
-                        .value("item_id", int(id.0)?)
-                        .value("state", state_name(TriageDispatchState::Queued))
-                        .value("generation", 1)
-                        .value("attempts", 0)
-                        .value("requested_at_ms", int(now_ms)?)
-                        .value("updated_at_ms", int(now_ms)?)
-                        .value("next_attempt_at_ms", int(now_ms)?)
-                        .execute(&*tx)
-                        .await?;
-                }
-                Some(request) => {
-                    let generation = match request.dispatch.state {
-                        TriageDispatchState::Queued | TriageDispatchState::Skipped => {
-                            request.dispatch.generation
-                        }
-                        TriageDispatchState::Started
-                        | TriageDispatchState::Blocked
-                        | TriageDispatchState::Completed => {
-                            request.dispatch.generation.saturating_add(1)
-                        }
-                    };
-                    tx.update(TABLE)
-                        .where_eq("item_id", int(id.0)?)
-                        .value("state", state_name(TriageDispatchState::Queued))
-                        .value("generation", i64::from(generation))
-                        .value("attempts", 0)
-                        .value("updated_at_ms", int(now_ms)?)
-                        .value("next_attempt_at_ms", int(now_ms)?)
-                        .value("blocked_reason", DatabaseValue::Null)
-                        .value("lease_holder", DatabaseValue::Null)
-                        .value("lease_until_ms", DatabaseValue::Null)
-                        .execute(&*tx)
-                        .await?;
-                }
+            if item.triage_state == TriageState::Triaged {
+                crate::log(
+                    &*tx,
+                    id,
+                    Actor::User,
+                    &FeedbackChange::RetriageRequested {
+                        reason: "asked to triage again".into(),
+                    },
+                    now_ms,
+                )
+                .await?;
             }
+            queue(&*tx, id, now_ms).await?;
             tx.commit().await?;
             Ok::<(), FeedbackStoreError>(())
         })?;
@@ -421,6 +394,9 @@ impl FeedbackStore {
                 }
                 let attempts = stored.dispatch.attempts.saturating_add(1);
                 let generation = stored.dispatch.generation;
+                let turns = generation
+                    .saturating_sub(stored.round_start)
+                    .saturating_add(1);
                 let retry = |reason: String| Change {
                     state: TriageDispatchState::Queued,
                     generation: generation.saturating_add(1),
@@ -444,9 +420,9 @@ impl FeedbackStore {
                         "intake turn failed: {}",
                         request.detail
                     ))),
-                    IntakeTurnEnding::Untriaged if generation >= MAX_TRIAGE_GENERATIONS => {
+                    IntakeTurnEnding::Untriaged if turns >= MAX_TRIAGE_GENERATIONS => {
                         block(bounded_note(&format!(
-                            "{generation} intake turns finished without triaging it (last: {})",
+                            "{turns} intake turns finished without triaging it (last: {})",
                             request.detail
                         )))
                     }
@@ -537,6 +513,68 @@ struct Change {
     session: Option<(String, String)>,
 }
 
+/// Queue `id` for delivery inside `database`'s transaction and mark it untriaged, so the
+/// dispatcher delivers it whether or not it was triaged before.
+pub(crate) async fn queue(
+    database: &dyn Database,
+    id: FeedbackId,
+    now_ms: u64,
+) -> Result<(), FeedbackStoreError> {
+    database
+        .update("feedback_items")
+        .where_eq("id", int(id.0)?)
+        .value("triage_state", "pending")
+        .value("updated_at_ms", int(now_ms)?)
+        .execute(database)
+        .await?;
+    match read(database, id).await? {
+        None => {
+            database
+                .insert(TABLE)
+                .value("item_id", int(id.0)?)
+                .value("state", state_name(TriageDispatchState::Queued))
+                .value("generation", 1)
+                .value("attempts", 0)
+                .value("requested_at_ms", int(now_ms)?)
+                .value("updated_at_ms", int(now_ms)?)
+                .value("next_attempt_at_ms", int(now_ms)?)
+                .execute(database)
+                .await?;
+        }
+        Some(request) => {
+            let generation = match request.dispatch.state {
+                TriageDispatchState::Queued | TriageDispatchState::Skipped => {
+                    request.dispatch.generation
+                }
+                TriageDispatchState::Started
+                | TriageDispatchState::Blocked
+                | TriageDispatchState::Completed => request.dispatch.generation.saturating_add(1),
+            };
+            // Triaging a triaged item again starts a new round; retries continue the round.
+            let round_start = if request.dispatch.state == TriageDispatchState::Completed {
+                generation
+            } else {
+                request.round_start
+            };
+            database
+                .update(TABLE)
+                .where_eq("item_id", int(id.0)?)
+                .value("state", state_name(TriageDispatchState::Queued))
+                .value("generation", i64::from(generation))
+                .value("round_start", i64::from(round_start))
+                .value("attempts", 0)
+                .value("updated_at_ms", int(now_ms)?)
+                .value("next_attempt_at_ms", int(now_ms)?)
+                .value("blocked_reason", DatabaseValue::Null)
+                .value("lease_holder", DatabaseValue::Null)
+                .value("lease_until_ms", DatabaseValue::Null)
+                .execute(database)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 /// Mark the triage request of a newly triaged item completed, inside the triage transaction.
 pub(crate) async fn complete(
     database: &dyn Database,
@@ -613,6 +651,9 @@ fn from_row(row: &Row) -> Result<Request, FeedbackStoreError> {
         lease_holder: optional_text(row, "lease_holder")?,
         lease_until_ms: optional_unsigned(row, "lease_until_ms")?,
         instructions: optional_text(row, "instructions")?,
+        round_start: optional_unsigned(row, "round_start")?
+            .and_then(|start| u32::try_from(start).ok())
+            .unwrap_or(1),
     })
 }
 

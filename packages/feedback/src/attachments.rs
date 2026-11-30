@@ -8,8 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use bcode_feedback_models::{
-    AttachFeedbackRequest, AttachmentKind, FeedbackAttachment, FeedbackItem, MAX_ATTACHMENT_BYTES,
-    MAX_ATTACHMENT_FILES, MAX_ATTACHMENTS,
+    Actor, AttachFeedbackRequest, AttachmentKind, FeedbackAttachment, FeedbackChange, FeedbackItem,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_FILES, MAX_ATTACHMENTS,
 };
 use switchy_database::query::FilterableQuery as _;
 use switchy_database::{DatabaseValue, Row, TransactionMode};
@@ -20,7 +20,19 @@ use crate::{FeedbackStore, FeedbackStoreError, database, int, optional_text, tex
 const MAX_DEPTH: usize = 8;
 
 impl FeedbackStore {
-    /// Copy a file or directory into an item.
+    /// Copy a file or directory into an item, as the person.
+    ///
+    /// # Errors
+    /// See [`Self::attach_as`].
+    pub fn attach(
+        &self,
+        request: &AttachFeedbackRequest,
+        now_ms: u64,
+    ) -> Result<FeedbackItem, FeedbackStoreError> {
+        self.attach_as(request, Actor::User, now_ms)
+    }
+
+    /// Copy a file or directory into an item, recording `actor` in its history.
     ///
     /// # Errors
     /// * [`FeedbackStoreError::Invalid`] for a malformed request.
@@ -28,9 +40,10 @@ impl FeedbackStore {
     /// * [`FeedbackStoreError::AttachmentRejected`] when the source is missing, a symbolic
     ///   link, contains one, is too large, or the item already has [`MAX_ATTACHMENTS`].
     /// * [`FeedbackStoreError::Path`] when the copy cannot be written, or a database error.
-    pub fn attach(
+    pub fn attach_as(
         &self,
         request: &AttachFeedbackRequest,
+        actor: Actor,
         now_ms: u64,
     ) -> Result<FeedbackItem, FeedbackStoreError> {
         request.validate()?;
@@ -94,6 +107,17 @@ impl FeedbackStore {
                 .value("updated_at_ms", int(now_ms)?)
                 .execute(&*tx)
                 .await?;
+            crate::log(
+                &*tx,
+                item.id,
+                actor,
+                &FeedbackChange::Attached {
+                    ordinal,
+                    name: request.name.clone(),
+                },
+                now_ms,
+            )
+            .await?;
             tx.commit().await?;
             Ok::<(), FeedbackStoreError>(())
         });
@@ -223,6 +247,6 @@ fn copy_tree(source: &Path, destination: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn remove(path: &Path) {
+pub fn remove(path: &Path) {
     let _ = std::fs::remove_dir_all(path).or_else(|_| std::fs::remove_file(path));
 }

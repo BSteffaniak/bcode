@@ -11,9 +11,14 @@
 //! be delivered now stays queued and the daemon delivers it later; `show` and `inbox` say
 //! where each item's triage stands, and `triage` asks again for a blocked one.
 //!
+//! After recording, `edit`, `note`, `answer`, `set`, `attach` and `detach` change an item; each
+//! change is kept in its history (`history`), so an edited text keeps its previous wording.
+//! Fields set with `set` stay the person's whatever later triage says.
+//!
 //! Applications that do not link Bcode shell out to `bcode-feedback submit`, passing a
 //! [`RecordFeedbackRequest`] as JSON on stdin with `--request-json`.
 
+mod editing;
 mod render;
 
 use std::collections::BTreeSet;
@@ -75,8 +80,36 @@ pub enum FeedbackCommand {
         #[arg(long, value_enum, default_value = "related")]
         kind: LinkKindArg,
     },
-    /// Send untriaged items to the intake agent: again when triage is blocked, or for the first
-    /// time when they were recorded without it.
+    /// Replace an item's text, keeping the previous wording in its history.
+    Edit(editing::EditArgs),
+    /// Copy files or directories into an item.
+    Attach(editing::AttachArgs),
+    /// Remove an attachment, by number or name, and delete its stored copy.
+    Detach {
+        /// Item id, such as fb-12.
+        id: FeedbackId,
+        /// Attachment number, as `show` lists it, or its name.
+        attachment: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a note to an item's history.
+    Note(editing::NoteArgs),
+    /// Answer one of the questions triage asked.
+    Answer(editing::AnswerArgs),
+    /// Set the title, category, severity, tags or context yourself.
+    Set(editing::SetArgs),
+    /// Show everything that happened to an item.
+    History {
+        /// Item id, such as fb-12.
+        id: FeedbackId,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Send items to the intake agent: for the first time when they were recorded without
+    /// triage, again when triage is blocked, or anew for items already triaged.
     Triage {
         /// Item ids, such as fb-12.
         #[arg(required = true)]
@@ -104,6 +137,9 @@ pub struct SubmitArgs {
     /// Read the whole request as JSON from stdin: {"app", "text", "facets": [{"key", "value", "sensitive"}]}.
     #[arg(long, conflicts_with_all = ["app", "facets", "sensitive_facets", "text"])]
     pub request_json: bool,
+    /// Copy a file or directory into the item before triage (repeatable).
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attach: Vec<std::path::PathBuf>,
     /// Record only; do not send the item to the intake agent.
     #[arg(long, conflicts_with = "wait")]
     pub no_triage: bool,
@@ -260,6 +296,17 @@ pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<(), String> {
             .map_err(text)?;
             render::item(&item, false)
         }
+        FeedbackCommand::Edit(args) => editing::edit(client, args).await,
+        FeedbackCommand::Attach(args) => editing::attach(client, args).await,
+        FeedbackCommand::Detach {
+            id,
+            attachment,
+            json,
+        } => editing::detach(client, id, &attachment, json).await,
+        FeedbackCommand::Note(args) => editing::note(client, args).await,
+        FeedbackCommand::Answer(args) => editing::answer(client, args).await,
+        FeedbackCommand::Set(args) => editing::set(client, args).await,
+        FeedbackCommand::History { id, json } => editing::history(client, id, json).await,
         FeedbackCommand::Triage { ids, json } => retriage(client, &ids, json).await,
         FeedbackCommand::Session => {
             let session = feedback::ensure_intake_session(client)
@@ -309,7 +356,20 @@ async fn submit(client: &BcodeClient, args: SubmitArgs) -> Result<(), String> {
     } else {
         TriageIntent::Requested { instructions: None }
     };
-    let item = feedback::record_for_triage(
+    // Check attachments before recording, so a bad path does not leave an item behind.
+    let attachments = args
+        .attach
+        .iter()
+        .map(|path| {
+            let source = std::path::absolute(path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            if !source.exists() {
+                return Err(format!("{}: no such file or directory", path.display()));
+            }
+            Ok(source)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut item = feedback::record_for_triage(
         client,
         &RecordForTriageRequest {
             item: request,
@@ -318,6 +378,25 @@ async fn submit(client: &BcodeClient, args: SubmitArgs) -> Result<(), String> {
     )
     .await
     .map_err(text)?;
+    for source in attachments {
+        // The item is saved; an attachment that fails is reported and the rest continue.
+        match feedback::attach(
+            client,
+            &bcode_feedback_models::AttachFeedbackRequest {
+                id: item.id,
+                name: editing::attachment_name(&source),
+                media_type: editing::media_type(&source).to_owned(),
+                source: source.to_string_lossy().into_owned(),
+                description: None,
+                sensitive: false,
+            },
+        )
+        .await
+        {
+            Ok(attached) => item = attached,
+            Err(error) => eprintln!("{}: {}: {error}", item.id, source.display()),
+        }
+    }
     if args.no_triage {
         return render::submitted(&item, None, args.json);
     }
@@ -422,11 +501,7 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
     let questions: Vec<FeedbackItem> = open
         .items
         .into_iter()
-        .filter(|item| {
-            item.triage
-                .as_ref()
-                .is_some_and(|triage| !triage.open_questions.is_empty())
-        })
+        .filter(|item| !item.unanswered_questions().is_empty())
         .collect();
     let untriaged = feedback::list(
         client,

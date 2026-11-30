@@ -348,3 +348,92 @@ fn recording_for_triage_saves_the_request_and_dispatch_operations_are_served() {
     );
     assert_eq!(invalid.unwrap_err(), "invalid_request");
 }
+
+#[test]
+fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_through_tools() {
+    use bcode_feedback_models::{
+        DetachFeedbackRequest, EditFeedbackRequest, FeedbackChange, NoteFeedbackRequest, OP_DETACH,
+        OP_EDIT, OP_NOTE, OP_UPDATE, UpdateFeedbackRequest,
+    };
+    let (dir, mut plugin) = plugin();
+    let item = record_sensitive(&mut plugin);
+    let edited: FeedbackItem = service(
+        &mut plugin,
+        OP_EDIT,
+        &EditFeedbackRequest {
+            id: item.id,
+            text: "clearer wording".into(),
+            retriage: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(edited.text, "clearer wording");
+    // Service callers act for the person, whatever the payload says.
+    let noted: FeedbackItem = service(
+        &mut plugin,
+        OP_NOTE,
+        &NoteFeedbackRequest {
+            id: item.id,
+            actor: Actor::Agent,
+            text: "from the person".into(),
+            retriage: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(noted.history.last().unwrap().by, Actor::User);
+    let mut update = UpdateFeedbackRequest::new(item.id);
+    update.set.title = Some("Person's title".into());
+    let updated: FeedbackItem = service(&mut plugin, OP_UPDATE, &update).unwrap();
+    assert_eq!(updated.headline(), "Person's title");
+
+    let log = dir.path().join("server.log");
+    std::fs::write(&log, "panic at line 3").unwrap();
+    let attached = tool(
+        &mut plugin,
+        "feedback.attach",
+        json!({
+            "id": item.id.to_string(),
+            "path": log.to_string_lossy(),
+            "name": "server.log",
+            "media_type": "text/plain",
+            "description": "the panic"
+        }),
+    );
+    assert!(!attached.is_error, "{}", attached.output);
+    let noted = tool(
+        &mut plugin,
+        "feedback.note",
+        json!({ "id": item.id.to_string(), "text": "the panic comes from the parser" }),
+    );
+    assert!(!noted.is_error, "{}", noted.output);
+    let read = tool(
+        &mut plugin,
+        "feedback.get",
+        json!({ "id": item.id.to_string() }),
+    );
+    let seen: FeedbackItem = serde_json::from_str(&read.output).unwrap();
+    let agent_changes: Vec<&str> = seen
+        .history
+        .iter()
+        .filter(|event| event.by == Actor::Agent)
+        .map(|event| event.change.kind())
+        .collect();
+    assert_eq!(agent_changes, vec!["attached", "note"]);
+    assert_eq!(seen.overrides.title.as_deref(), Some("Person's title"));
+    assert!(seen.history.iter().any(|event| matches!(
+        &event.change,
+        FeedbackChange::Edited { previous, .. } if previous == &item.text
+    )));
+
+    let detached: FeedbackItem = service(
+        &mut plugin,
+        OP_DETACH,
+        &DetachFeedbackRequest {
+            id: item.id,
+            ordinal: 1,
+            actor: Actor::Agent,
+        },
+    )
+    .unwrap();
+    assert_eq!(detached.attachments.len(), 0);
+}

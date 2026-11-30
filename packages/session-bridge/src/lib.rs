@@ -785,6 +785,85 @@ impl BridgeClient {
             .await
     }
 
+    /// Replace a feedback item's text as the person, keeping the previous wording (protocol 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_edit(
+        &self,
+        edit: models::bcode_feedback_models::EditFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackEdit { edit })
+            .await
+    }
+
+    /// Add a note to a feedback item as the person (protocol 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_note(
+        &self,
+        note: models::bcode_feedback_models::NoteFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackNote { note })
+            .await
+    }
+
+    /// Answer one of a feedback item's triage questions (protocol 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_answer(
+        &self,
+        answer: models::bcode_feedback_models::AnswerFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackAnswer { answer })
+            .await
+    }
+
+    /// Set fields and facets of a feedback item as the person (protocol 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_update(
+        &self,
+        update: models::bcode_feedback_models::UpdateFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackUpdate { update })
+            .await
+    }
+
+    /// Remove an attachment from a feedback item as the person (protocol 3).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_detach(
+        &self,
+        detach: models::bcode_feedback_models::DetachFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackDetach { detach })
+            .await
+    }
+
+    /// Triage a feedback item again, or for the first time (protocol 3); the daemon delivers it
+    /// to the intake session.
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_triage(
+        &self,
+        id: models::bcode_feedback_models::FeedbackId,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackTriage { id })
+            .await
+    }
+
     async fn feedback_item(
         &self,
         request: BridgeRequest,

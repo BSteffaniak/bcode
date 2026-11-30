@@ -18,6 +18,14 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+mod history;
+
+pub use history::{
+    AnswerFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest, FeedbackAnswer,
+    FeedbackChange, FeedbackEvent, MAX_EVENTS, NoteFeedbackRequest, TriageField, TriageOverrides,
+    UpdateFeedbackRequest, unanswered,
+};
+
 /// Plugin service interface owning the feedback store.
 pub const FEEDBACK_SERVICE_INTERFACE_ID: &str = "bcode.feedback/v1";
 /// Plugin that owns the feedback store.
@@ -43,6 +51,16 @@ pub const OP_INTAKE_SESSION: &str = "intake_session";
 pub const OP_CLAIM_INTAKE_SESSION: &str = "claim_intake_session";
 /// Copy a file or directory into an item: [`AttachFeedbackRequest`] → [`FeedbackItem`].
 pub const OP_ATTACH: &str = "attach";
+/// Replace an item's text, keeping the previous wording: [`EditFeedbackRequest`].
+pub const OP_EDIT: &str = "edit";
+/// Add a note: [`NoteFeedbackRequest`].
+pub const OP_NOTE: &str = "note";
+/// Answer a triage question: [`AnswerFeedbackRequest`].
+pub const OP_ANSWER: &str = "answer";
+/// Set fields and facets as the person: [`UpdateFeedbackRequest`].
+pub const OP_UPDATE: &str = "update";
+/// Remove an attachment: [`DetachFeedbackRequest`].
+pub const OP_DETACH: &str = "detach";
 /// Record an item and its triage decision in one write: [`RecordForTriageRequest`] →
 /// [`FeedbackItem`].
 pub const OP_RECORD_FOR_TRIAGE: &str = "record_for_triage";
@@ -187,6 +205,9 @@ pub enum FeedbackValidationError {
         "lease holders are 1-{MAX_HOLDER_BYTES} bytes without whitespace, and leases last 1-{MAX_LEASE_MS} ms"
     )]
     InvalidLease,
+    /// The item already has [`MAX_EVENTS`] changes in its history.
+    #[error("this item's history is full ({MAX_EVENTS} changes)")]
+    HistoryFull,
 }
 
 /// Stable, human-friendly identity of a feedback item, written `fb-<n>`.
@@ -400,16 +421,34 @@ pub struct FeedbackItem {
     /// was recorded without a decision, such as by an agent or an older client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub triage_dispatch: Option<TriageDispatch>,
+    /// Triage fields the person set. [`Self::triage`] already shows them; these say which
+    /// fields are the person's, which triage cannot change.
+    #[serde(default, skip_serializing_if = "TriageOverrides::is_empty")]
+    pub overrides: TriageOverrides,
+    /// Answers to triage questions, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<FeedbackAnswer>,
+    /// Every change since it was recorded, oldest first. Filled when one item is read, empty
+    /// in lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<FeedbackEvent>,
 }
 
 impl FeedbackItem {
-    /// Return a copy safe for model context: sensitive facet values and the locations of
-    /// sensitive attachments are redacted.
+    /// Return a copy safe for model context: sensitive facet values, in the item and in its
+    /// history, and the locations of sensitive attachments are redacted.
     #[must_use]
     pub fn redacted(&self) -> Self {
         let mut item = self.clone();
         for facet in &mut item.facets {
             if facet.sensitive {
+                REDACTED_VALUE.clone_into(&mut facet.value);
+            }
+        }
+        for event in &mut item.history {
+            if let FeedbackChange::FacetSet { facet } = &mut event.change
+                && facet.sensitive
+            {
                 REDACTED_VALUE.clone_into(&mut facet.value);
             }
         }
@@ -419,6 +458,12 @@ impl FeedbackItem {
             }
         }
         item
+    }
+
+    /// Triage questions not answered yet.
+    #[must_use]
+    pub fn unanswered_questions(&self) -> Vec<&str> {
+        unanswered(self.triage.as_ref(), &self.answers)
     }
 
     /// Return the triage title, or the first line of the text.
@@ -548,9 +593,7 @@ impl RecordFeedbackRequest {
     /// * A facet error for too many, duplicate, or malformed facets.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         validate_app_id(&self.app)?;
-        if self.text.trim().is_empty() || self.text.len() > MAX_TEXT_BYTES {
-            return Err(FeedbackValidationError::InvalidText);
-        }
+        history::validate_text(&self.text)?;
         validate_facets(&self.facets)
     }
 }
@@ -649,12 +692,7 @@ impl TriageFeedbackRequest {
     /// A title, summary, label, tag-count or open-question error for out-of-bounds values.
     pub fn validate(&self) -> Result<(), FeedbackValidationError> {
         let triage = &self.triage;
-        if triage.title.trim().is_empty()
-            || triage.title.len() > MAX_TITLE_BYTES
-            || triage.title.contains(['\n', '\r'])
-        {
-            return Err(FeedbackValidationError::InvalidTitle);
-        }
+        history::validate_title(&triage.title)?;
         if let Some(summary) = &triage.summary {
             validate_note(summary)?;
         }
@@ -1285,6 +1323,9 @@ mod tests {
             status_change: None,
             links: Vec::new(),
             triage_dispatch: None,
+            overrides: TriageOverrides::default(),
+            answers: Vec::new(),
+            history: Vec::new(),
             attachments: vec![FeedbackAttachment {
                 ordinal: 1,
                 name: "clip".into(),

@@ -238,6 +238,15 @@ fn error(code: &str, message: &str) -> BridgeError {
 }
 
 /// A daemon failure keeps its stable code; transport failures become `bcode_unavailable`.
+/// A feedback call's item as a bridge response.
+fn feedback_item(
+    result: Result<bcode_feedback_models::FeedbackItem, bcode_feedback_client::FeedbackClientError>,
+) -> Result<BridgeResponse, BridgeError> {
+    result
+        .map(|item| BridgeResponse::Feedback { item })
+        .map_err(|failure| feedback::error(&failure))
+}
+
 fn client_error(failure: ClientError) -> BridgeError {
     match failure {
         ClientError::Server { code, message } => BridgeError { code, message },
@@ -577,10 +586,25 @@ impl Bridge {
                 .map(BridgeResponse::FeedbackPage)
                 .map_err(|failure| feedback::error(&failure)),
             BridgeRequest::FeedbackAttach { attachment } => {
-                bcode_feedback_client::attach(client, &attachment)
-                    .await
-                    .map(|item| BridgeResponse::Feedback { item })
-                    .map_err(|failure| feedback::error(&failure))
+                feedback_item(bcode_feedback_client::attach(client, &attachment).await)
+            }
+            BridgeRequest::FeedbackEdit { edit } => {
+                feedback_item(bcode_feedback_client::edit(client, &edit).await)
+            }
+            BridgeRequest::FeedbackNote { note } => {
+                feedback_item(bcode_feedback_client::note(client, &note).await)
+            }
+            BridgeRequest::FeedbackAnswer { answer } => {
+                feedback_item(bcode_feedback_client::answer(client, &answer).await)
+            }
+            BridgeRequest::FeedbackUpdate { update } => {
+                feedback_item(bcode_feedback_client::update(client, &update).await)
+            }
+            BridgeRequest::FeedbackDetach { detach } => {
+                feedback_item(bcode_feedback_client::detach(client, &detach).await)
+            }
+            BridgeRequest::FeedbackTriage { id } => {
+                feedback_item(bcode_feedback_client::request_triage(client, id).await)
             }
             BridgeRequest::OpenCommand { session_id: id } => {
                 session_id(&id)?;

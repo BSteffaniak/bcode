@@ -17,6 +17,13 @@
 //! is created on open when missing; builds that predate it ignore it, and items they record
 //! have no triage request.
 //!
+//! Compatibility: item history (`feedback_events`), the fields a person set
+//! (`feedback_overrides`) and the triage round of a request (`round_start`) were added the same
+//! way; older builds ignore them, and changes they make are absent from history.
+//!
+//! History: every change after recording is an event, so an edited text keeps its previous
+//! wording. Fields a person set win over triage until the person clears them.
+//!
 //! Status rules: an [`Actor::Agent`] may only move an item between
 //! [`FeedbackStatus::Open`] and [`FeedbackStatus::AgentResolved`], and never touches an item
 //! a person has verified or dismissed. Only an [`Actor::User`] verifies or dismisses.
@@ -24,15 +31,17 @@
 mod attachments;
 mod database;
 pub mod dispatch;
+mod editing;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use bcode_feedback_models::{
-    Actor, ClaimIntakeSessionRequest, Facet, FeedbackId, FeedbackItem, FeedbackLink, FeedbackPage,
-    FeedbackQuery, FeedbackStatus, FeedbackValidationError, IntakeSession, LinkFeedbackRequest,
-    LinkKind, RecordFeedbackRequest, SetFeedbackStatusRequest, StatusChange, Triage,
-    TriageFeedbackRequest, TriageState,
+    Actor, ClaimIntakeSessionRequest, Facet, FeedbackAnswer, FeedbackChange, FeedbackEvent,
+    FeedbackId, FeedbackItem, FeedbackLink, FeedbackPage, FeedbackQuery, FeedbackStatus,
+    FeedbackValidationError, IntakeSession, LinkFeedbackRequest, LinkKind, RecordFeedbackRequest,
+    SetFeedbackStatusRequest, StatusChange, Triage, TriageFeedbackRequest, TriageOverrides,
+    TriageState,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -41,6 +50,10 @@ use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
 pub const SCHEMA_VERSION: i64 = 1;
 /// Database file name inside the feedback directory.
 pub const DATABASE_FILE: &str = "feedback.db";
+/// Table of item history, one row per change.
+pub(crate) const EVENTS: &str = "feedback_events";
+/// Table of the triage fields a person set, one row per item that has any.
+pub(crate) const OVERRIDES: &str = "feedback_overrides";
 /// Rows read per scan step while listing.
 const SCAN_CHUNK: usize = 200;
 /// Rows a single list call may scan before returning a partial page.
@@ -188,7 +201,9 @@ impl FeedbackStore {
                 .await?;
             let row = rows.first().ok_or(FeedbackStoreError::NotFound(id))?;
             let mut items = self.hydrate(std::slice::from_ref(row)).await?;
-            items.pop().ok_or(FeedbackStoreError::NotFound(id))
+            let mut item = items.pop().ok_or(FeedbackStoreError::NotFound(id))?;
+            item.history = history(&*self.database, id).await?;
+            Ok(item)
         })
     }
 
@@ -283,6 +298,16 @@ impl FeedbackStore {
                 tx.rollback().await?;
                 return Err(FeedbackStoreError::NotFound(request.id));
             }
+            log(
+                &*tx,
+                request.id,
+                Actor::Agent,
+                &FeedbackChange::Triaged {
+                    title: request.triage.title.clone(),
+                },
+                now_ms,
+            )
+            .await?;
             dispatch::complete(&*tx, request.id, now_ms).await?;
             tx.commit().await?;
             Ok(())
@@ -314,30 +339,63 @@ impl FeedbackStore {
         };
         let change = serde_json::to_string(&change)
             .map_err(|error| FeedbackStoreError::Corrupt(error.to_string()))?;
-        let changed = database::block_on(
-            self.database
+        database::block_on(async {
+            let tx = self
+                .database
+                .begin_transaction_with_mode(TransactionMode::Immediate)
+                .await?;
+            let changed = tx
                 .update("feedback_items")
                 .where_eq("id", int(request.id.0)?)
                 .where_eq("status", status_name(current.status))
                 .value("status", status_name(request.status))
                 .value("status_change_json", change)
                 .value("updated_at_ms", int(now_ms)?)
-                .execute(&*self.database),
-        )?;
-        if changed.is_empty() {
-            return Err(FeedbackStoreError::Conflict(request.id));
-        }
+                .execute(&*tx)
+                .await?;
+            if changed.is_empty() {
+                tx.rollback().await?;
+                return Err(FeedbackStoreError::Conflict(request.id));
+            }
+            log(
+                &*tx,
+                request.id,
+                request.actor,
+                &FeedbackChange::StatusChanged {
+                    from: current.status,
+                    to: request.status,
+                    note: request.note.clone(),
+                },
+                now_ms,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })?;
         self.get(request.id)
     }
 
-    /// Link one item to another. Linking twice with the same kind is a no-op.
+    /// Link one item to another, as the person. Linking twice with the same kind is a no-op.
+    ///
+    /// # Errors
+    /// See [`Self::link_as`].
+    pub fn link(
+        &self,
+        request: &LinkFeedbackRequest,
+        now_ms: u64,
+    ) -> Result<FeedbackItem, FeedbackStoreError> {
+        self.link_as(request, Actor::User, now_ms)
+    }
+
+    /// Link one item to another, recording `actor` in its history.
     ///
     /// # Errors
     /// [`FeedbackStoreError::Invalid`] for a self-link, [`FeedbackStoreError::NotFound`] when
     /// either item is missing, or a database error.
-    pub fn link(
+    pub fn link_as(
         &self,
         request: &LinkFeedbackRequest,
+        actor: Actor,
         now_ms: u64,
     ) -> Result<FeedbackItem, FeedbackStoreError> {
         if request.from == request.to {
@@ -350,13 +408,27 @@ impl FeedbackStore {
                 .database
                 .begin_transaction_with_mode(TransactionMode::Immediate)
                 .await?;
-            tx.insert("feedback_links")
+            let inserted = tx
+                .insert("feedback_links")
                 .value("from_id", int(request.from.0)?)
                 .value("to_id", int(request.to.0)?)
                 .value("kind", link_kind_name(request.kind))
                 .or_ignore()
                 .execute_count(&*tx)
                 .await?;
+            if inserted > 0 {
+                log(
+                    &*tx,
+                    request.from,
+                    actor,
+                    &FeedbackChange::Linked {
+                        kind: request.kind,
+                        target: request.to,
+                    },
+                    now_ms,
+                )
+                .await?;
+            }
             tx.update("feedback_items")
                 .where_eq("id", int(request.from.0)?)
                 .value("updated_at_ms", int(now_ms)?)
@@ -426,6 +498,52 @@ impl FeedbackStore {
         })
     }
 
+    /// Add what the person did to `items`: the fields they set, which win over triage, and
+    /// their answers to triage questions.
+    async fn apply_person(
+        &self,
+        items: &mut [FeedbackItem],
+        ids: Vec<DatabaseValue>,
+    ) -> Result<(), FeedbackStoreError> {
+        let overrides = self
+            .database
+            .select(OVERRIDES)
+            .filter(Box::new(where_in("item_id", ids.clone())))
+            .execute(&*self.database)
+            .await?;
+        let answers = self
+            .database
+            .select(EVENTS)
+            .where_eq("kind", "answered")
+            .filter(Box::new(where_in("item_id", ids.clone())))
+            .sort("id", SortDirection::Asc)
+            .execute(&*self.database)
+            .await?;
+        for item in items {
+            let id = item.id.0;
+            for row in &overrides {
+                if unsigned(row, "item_id")? == id {
+                    item.overrides = decode(&text(row, "overrides_json")?)?;
+                }
+            }
+            for row in &answers {
+                if unsigned(row, "item_id")? == id
+                    && let FeedbackChange::Answered { question, answer } =
+                        decode(&text(row, "change_json")?)?
+                {
+                    item.answers.push(FeedbackAnswer {
+                        question,
+                        answer,
+                        at_ms: unsigned(row, "at_ms")?,
+                    });
+                }
+            }
+            // The person's fields win over triage.
+            item.triage = item.overrides.apply(item.triage.as_ref());
+        }
+        Ok(())
+    }
+
     async fn hydrate(&self, rows: &[Row]) -> Result<Vec<FeedbackItem>, FeedbackStoreError> {
         let mut items = rows
             .iter()
@@ -459,6 +577,7 @@ impl FeedbackStore {
             .sort("ordinal", SortDirection::Asc)
             .execute(&*self.database)
             .await?;
+        let ids_for_person = ids.clone();
         let dispatches = dispatch::dispatches(
             &self
                 .database
@@ -496,6 +615,7 @@ impl FeedbackStore {
                 .find(|(item_id, _)| *item_id == id)
                 .map(|(_, dispatch)| dispatch.clone());
         }
+        self.apply_person(&mut items, ids_for_person).await?;
         Ok(items)
     }
 }
@@ -550,6 +670,69 @@ fn matches(item: &FeedbackItem, query: &FeedbackQuery, needle: Option<&str>) -> 
     })
 }
 
+/// Record one change to `id` inside `database`'s transaction.
+pub(crate) async fn log(
+    database: &dyn Database,
+    id: FeedbackId,
+    by: Actor,
+    change: &FeedbackChange,
+    now_ms: u64,
+) -> Result<(), FeedbackStoreError> {
+    let json = serde_json::to_string(change)
+        .map_err(|error| FeedbackStoreError::Corrupt(error.to_string()))?;
+    database
+        .insert(EVENTS)
+        .value("item_id", int(id.0)?)
+        .value("at_ms", int(now_ms)?)
+        .value("actor", actor_name(by))
+        .value("kind", change.kind())
+        .value("change_json", json)
+        .execute(database)
+        .await?;
+    Ok(())
+}
+
+/// Every change to `id`, oldest first.
+async fn history(
+    database: &dyn Database,
+    id: FeedbackId,
+) -> Result<Vec<FeedbackEvent>, FeedbackStoreError> {
+    database
+        .select(EVENTS)
+        .where_eq("item_id", int(id.0)?)
+        .sort("id", SortDirection::Asc)
+        .execute(database)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(FeedbackEvent {
+                at_ms: unsigned(row, "at_ms")?,
+                by: parse_actor(&text(row, "actor")?)?,
+                change: decode(&text(row, "change_json")?)?,
+            })
+        })
+        .collect()
+}
+
+fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, FeedbackStoreError> {
+    serde_json::from_str(json).map_err(|error| FeedbackStoreError::Corrupt(error.to_string()))
+}
+
+const fn actor_name(actor: Actor) -> &'static str {
+    match actor {
+        Actor::User => "user",
+        Actor::Agent => "agent",
+    }
+}
+
+fn parse_actor(value: &str) -> Result<Actor, FeedbackStoreError> {
+    match value {
+        "user" => Ok(Actor::User),
+        "agent" => Ok(Actor::Agent),
+        other => Err(FeedbackStoreError::Corrupt(format!("actor {other:?}"))),
+    }
+}
+
 fn item_from_row(row: &Row) -> Result<FeedbackItem, FeedbackStoreError> {
     let triage = optional_text(row, "triage_json")?
         .map(|json| serde_json::from_str::<Triage>(&json))
@@ -573,6 +756,9 @@ fn item_from_row(row: &Row) -> Result<FeedbackItem, FeedbackStoreError> {
         links: Vec::new(),
         attachments: Vec::new(),
         triage_dispatch: None,
+        overrides: TriageOverrides::default(),
+        answers: Vec::new(),
+        history: Vec::new(),
     })
 }
 

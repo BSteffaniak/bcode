@@ -24,10 +24,13 @@ pub use bcode_feedback_models;
 use serde::{Deserialize, Serialize};
 
 /// Bridge protocol version this build speaks natively.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 2;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 3;
 
 /// First protocol version with the `feedback_*` requests.
 pub const FEEDBACK_PROTOCOL_VERSION: u32 = 2;
+
+/// First protocol version with the requests that change feedback after it was recorded.
+pub const FEEDBACK_EDITING_PROTOCOL_VERSION: u32 = 3;
 
 /// How many earlier protocol versions a bridge keeps accepting.
 pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 2;
@@ -353,6 +356,37 @@ pub enum BridgeRequest {
         /// What to attach.
         attachment: bcode_feedback_models::AttachFeedbackRequest,
     },
+    /// Replace a feedback item's text as the person, keeping the previous wording (protocol 3).
+    FeedbackEdit {
+        /// The edit.
+        edit: bcode_feedback_models::EditFeedbackRequest,
+    },
+    /// Add a note to a feedback item as the person (protocol 3).
+    FeedbackNote {
+        /// The note; its author is always the person.
+        note: bcode_feedback_models::NoteFeedbackRequest,
+    },
+    /// Answer one of a feedback item's triage questions (protocol 3).
+    FeedbackAnswer {
+        /// The answer.
+        answer: bcode_feedback_models::AnswerFeedbackRequest,
+    },
+    /// Set fields and facets of a feedback item as the person (protocol 3).
+    FeedbackUpdate {
+        /// The changes.
+        update: bcode_feedback_models::UpdateFeedbackRequest,
+    },
+    /// Remove an attachment from a feedback item as the person (protocol 3).
+    FeedbackDetach {
+        /// The attachment; its remover is always the person.
+        detach: bcode_feedback_models::DetachFeedbackRequest,
+    },
+    /// Triage a feedback item again, or for the first time (protocol 3). The daemon delivers it
+    /// to the intake session.
+    FeedbackTriage {
+        /// The item.
+        id: bcode_feedback_models::FeedbackId,
+    },
 }
 
 impl BridgeRequest {
@@ -364,6 +398,12 @@ impl BridgeRequest {
             | Self::FeedbackGet { .. }
             | Self::FeedbackList { .. }
             | Self::FeedbackAttach { .. } => FEEDBACK_PROTOCOL_VERSION,
+            Self::FeedbackEdit { .. }
+            | Self::FeedbackNote { .. }
+            | Self::FeedbackAnswer { .. }
+            | Self::FeedbackUpdate { .. }
+            | Self::FeedbackDetach { .. }
+            | Self::FeedbackTriage { .. } => FEEDBACK_EDITING_PROTOCOL_VERSION,
             _ => 1,
         }
     }

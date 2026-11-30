@@ -435,3 +435,137 @@ async fn a_delivery_whose_acknowledgement_was_lost_does_not_start_a_second_turn(
     );
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_edits_answers_and_curates_triaged_feedback_through_the_bridge() {
+    use bcode_feedback_models::{
+        AnswerFeedbackRequest, AttachFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest,
+        FeedbackChange, NoteFeedbackRequest, Severity, TriageField, UpdateFeedbackRequest,
+    };
+    let _serial = SERIAL.lock().await;
+    let root = root();
+    let daemon = root.daemon(true).await;
+    let (app, _events) = bridge(&daemon.client).await;
+    // Triage asks one question the person must answer.
+    let submitted = app
+        .feedback_submit(
+            RecordFeedbackRequest {
+                app: "test-app".into(),
+                text: r#"tool-call feedback.triage {"id":"fb-1","title":"Readout stuck","open_questions":["Which pane?"]}"#
+                    .into(),
+                facets: Vec::new(),
+            },
+            None,
+            false,
+        )
+        .await
+        .expect("submit");
+    let id = submitted.item.id;
+    let triaged = wait_until_triaged(&daemon.client, &[id]).await.remove(0);
+    assert_eq!(triaged.unanswered_questions(), vec!["Which pane?"]);
+
+    // Answering triages it again; the agent's new turn sees the answer and keeps no question.
+    let answered = app
+        .feedback_answer(AnswerFeedbackRequest {
+            id,
+            question: None,
+            answer: "the left one".into(),
+            retriage: None,
+        })
+        .await
+        .expect("answer");
+    assert_eq!(answered.triage_state, TriageState::Pending);
+    let retriaged = wait_until_triaged(&daemon.client, &[id]).await.remove(0);
+    assert!(retriaged.unanswered_questions().is_empty() || retriaged.answers.len() == 1);
+    let turns = history(&daemon.client).await;
+    assert!(
+        turns
+            .iter()
+            .any(|kind| format!("{kind:?}").contains("changed since you triaged it")),
+        "the re-triage turn lists what changed"
+    );
+
+    // The person's own fields survive later triage; edits keep the earlier wording.
+    let mut update = UpdateFeedbackRequest::new(id);
+    update.set.title = Some("Performance readout freezes".into());
+    update.set.severity = Some(Severity::High);
+    let updated = app.feedback_update(update).await.expect("update");
+    assert_eq!(updated.headline(), "Performance readout freezes");
+    app.feedback_edit(EditFeedbackRequest {
+        id,
+        text: r#"tool-call feedback.triage {"id":"fb-1","title":"Agent title"}"#.into(),
+        retriage: None,
+    })
+    .await
+    .expect("edit");
+    let edited = wait_until_triaged(&daemon.client, &[id]).await.remove(0);
+    assert_eq!(edited.headline(), "Performance readout freezes");
+    assert_eq!(
+        edited.triage.as_ref().unwrap().severity,
+        Some(Severity::High)
+    );
+    assert_eq!(
+        edited.overrides.fields(),
+        std::collections::BTreeSet::from([TriageField::Title, TriageField::Severity])
+    );
+
+    // Notes and attachments as the person; removing one deletes its copy.
+    let source = root.path().join("readout.txt");
+    std::fs::write(&source, "CPU 0% MEM 58M").unwrap();
+    app.feedback_note(NoteFeedbackRequest {
+        id,
+        actor: bcode_feedback_models::Actor::Agent,
+        text: "seen again after resume".into(),
+        retriage: false,
+    })
+    .await
+    .expect("note");
+    let attached = app
+        .feedback_attach(AttachFeedbackRequest {
+            id,
+            source: source.to_string_lossy().into_owned(),
+            name: "readout.txt".into(),
+            media_type: "text/plain".into(),
+            description: None,
+            sensitive: false,
+        })
+        .await
+        .expect("attach");
+    let stored = std::path::PathBuf::from(&attached.attachments[0].path);
+    let detached = app
+        .feedback_detach(DetachFeedbackRequest {
+            id,
+            ordinal: 1,
+            actor: bcode_feedback_models::Actor::Agent,
+        })
+        .await
+        .expect("detach");
+    assert_eq!(detached.attachments.len(), 0);
+    assert!(!stored.exists());
+    let history = item(&daemon.client, id).await.history;
+    let mine: Vec<&str> = history
+        .iter()
+        .filter(|event| event.by == bcode_feedback_models::Actor::User)
+        .map(|event| event.change.kind())
+        .collect();
+    for kind in [
+        "answered",
+        "fields_set",
+        "edited",
+        "note",
+        "attached",
+        "detached",
+    ] {
+        assert!(mine.contains(&kind), "{kind} by the person: {mine:?}");
+    }
+    assert!(history.iter().any(|event| matches!(
+        &event.change,
+        FeedbackChange::Edited { previous, .. } if previous.contains("Readout stuck")
+    )));
+
+    // Asking for triage again on a triaged item starts a new turn.
+    let again = app.feedback_triage(id).await.expect("triage");
+    assert_eq!(again.triage_state, TriageState::Pending);
+    wait_until_triaged(&daemon.client, &[id]).await;
+    daemon.stop().await;
+}

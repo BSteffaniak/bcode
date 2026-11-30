@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use bcode_feedback_models::{
-    FeedbackItem, FeedbackPage, FeedbackStatus, TriageDispatch, TriageDispatchState, TriageState,
+    Actor, FeedbackChange, FeedbackItem, FeedbackPage, FeedbackStatus, TriageDispatch,
+    TriageDispatchState, TriageField, TriageState,
 };
 use serde_json::json;
 
@@ -155,11 +156,11 @@ pub fn inbox(
         if !resolved.is_empty() {
             println!();
         }
-        println!("Questions from triage:");
+        println!("Questions from triage; answer with `feedback answer <id> [-q N] <answer>`:");
         for item in questions {
             println!("  {}", line(item));
-            for question in item.triage.iter().flat_map(|triage| &triage.open_questions) {
-                println!("      ? {question}");
+            for (number, question) in item.unanswered_questions().iter().enumerate() {
+                println!("      {}. {question}", number + 1);
             }
         }
     }
@@ -189,14 +190,36 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
         if !labels.is_empty() {
             let _ = writeln!(out, "{}", labels.join("  "));
         }
+        let yours: Vec<String> = item
+            .overrides
+            .fields()
+            .iter()
+            .map(|field| field_name(*field).to_owned())
+            .collect();
+        if !yours.is_empty() {
+            let _ = writeln!(out, "(set by you: {})", yours.join(", "));
+        }
         if let Some(summary) = &triage.summary {
             let _ = writeln!(out, "\n{summary}");
         }
-        for question in &triage.open_questions {
-            let _ = writeln!(out, "? {question}");
+        for (number, question) in item.unanswered_questions().iter().enumerate() {
+            let _ = writeln!(out, "? {}. {question}", number + 1);
         }
     }
-    let _ = writeln!(out, "\nFeedback:\n{}", item.text);
+    for answer in &item.answers {
+        let _ = writeln!(out, "  {} → {}", answer.question, answer.answer);
+    }
+    let edits = item
+        .history
+        .iter()
+        .filter(|event| matches!(event.change, FeedbackChange::Edited { .. }))
+        .count();
+    let edited = match edits {
+        0 => String::new(),
+        1 => " (edited once; `feedback history` shows earlier wording)".to_owned(),
+        n => format!(" (edited {n} times; `feedback history` shows earlier wording)"),
+    };
+    let _ = writeln!(out, "\nFeedback{edited}:\n{}", item.text);
     if !item.facets.is_empty() {
         let _ = writeln!(out, "\nContext:");
         for facet in &item.facets {
@@ -207,6 +230,7 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
     for link in &item.links {
         let _ = writeln!(out, "{:?} → {}", link.kind, link.target);
     }
+    attachments_and_notes(&mut out, item);
     if let Some(change) = &item.status_change {
         let _ = write!(out, "\nLast status change by {:?}", change.by);
         if let Some(note) = &change.note {
@@ -222,9 +246,186 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The item's attachments, with where each is stored, and how many notes it has.
+fn attachments_and_notes(out: &mut String, item: &FeedbackItem) {
+    if !item.attachments.is_empty() {
+        let _ = writeln!(out, "\nAttachments:");
+        for attachment in &item.attachments {
+            let _ = write!(
+                out,
+                "  {}. {} ({}, {})",
+                attachment.ordinal,
+                attachment.name,
+                attachment.media_type,
+                size(attachment.bytes)
+            );
+            if let Some(description) = &attachment.description {
+                let _ = write!(out, " — {description}");
+            }
+            let _ = writeln!(out, "\n     {}", attachment.path);
+        }
+    }
+    let notes = item
+        .history
+        .iter()
+        .filter(|event| matches!(event.change, FeedbackChange::Note { .. }))
+        .count();
+    if notes > 0 {
+        let _ = writeln!(
+            out,
+            "\n{notes} note{} (`feedback history` shows them)",
+            if notes == 1 { "" } else { "s" }
+        );
+    }
+}
+
+/// After a change: the item, or JSON.
+pub fn changed(item: &FeedbackItem, json: bool) -> Result<(), String> {
+    self::item(item, json)
+}
+
+/// Everything that happened to an item, oldest first.
+pub fn history(item: &FeedbackItem, json: bool) -> Result<(), String> {
+    if json {
+        return print_json(&item.history);
+    }
+    println!("{} {}", item.id, item.headline());
+    println!("{}  recorded ({})", timestamp(item.created_at_ms), item.app);
+    for event in &item.history {
+        let who = match event.by {
+            Actor::User => "you",
+            Actor::Agent => "agent",
+        };
+        println!(
+            "{}  {who:<5}  {}",
+            timestamp(event.at_ms),
+            describe(&event.change)
+        );
+    }
+    Ok(())
+}
+
+fn describe(change: &FeedbackChange) -> String {
+    match change {
+        FeedbackChange::Edited { previous, .. } => {
+            format!("edited the text; before:\n{}", indent(previous))
+        }
+        FeedbackChange::Note { text } => format!("note:\n{}", indent(text)),
+        FeedbackChange::Answered { question, answer } => {
+            format!("answered \"{question}\": {answer}")
+        }
+        FeedbackChange::FieldsSet { fields } => {
+            let mut set = Vec::new();
+            if let Some(title) = &fields.title {
+                set.push(format!("title \"{title}\""));
+            }
+            if let Some(category) = &fields.category {
+                set.push(format!("category {category}"));
+            }
+            if let Some(severity) = fields.severity {
+                set.push(format!(
+                    "severity {}",
+                    format!("{severity:?}").to_lowercase()
+                ));
+            }
+            if let Some(tags) = &fields.tags {
+                let tags: Vec<String> = tags.iter().map(|tag| format!("#{tag}")).collect();
+                set.push(format!("tags {}", tags.join(" ")));
+            }
+            format!("set {}", set.join(", "))
+        }
+        FeedbackChange::FieldsCleared { fields } => {
+            let names: Vec<&str> = fields.iter().map(|field| field_name(*field)).collect();
+            format!("handed {} back to triage", names.join(", "))
+        }
+        FeedbackChange::FacetSet { facet } => {
+            let marker = if facet.sensitive { " (sensitive)" } else { "" };
+            format!("set {}={}{marker}", facet.key, facet.value)
+        }
+        FeedbackChange::FacetRemoved { key } => format!("removed {key}"),
+        FeedbackChange::Attached { ordinal, name } => format!("attached {ordinal}. {name}"),
+        FeedbackChange::Detached { ordinal, name } => {
+            format!("removed attachment {ordinal}. {name}")
+        }
+        FeedbackChange::StatusChanged { from, to, note } => {
+            let mut text = format!("{} → {}", status(*from), status(*to));
+            if let Some(note) = note {
+                let _ = write!(text, ": {note}");
+            }
+            text
+        }
+        FeedbackChange::Linked { kind, target } => format!("linked {kind:?} → {target}"),
+        FeedbackChange::Triaged { title } => format!("triaged: {title}"),
+        FeedbackChange::RetriageRequested { reason } => format!("triage again: {reason}"),
+    }
+}
+
+fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| format!("                           {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const fn field_name(field: TriageField) -> &'static str {
+    match field {
+        TriageField::Title => "title",
+        TriageField::Category => "category",
+        TriageField::Severity => "severity",
+        TriageField::Tags => "tags",
+    }
+}
+
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes;
+    let mut unit = 0;
+    while value >= 10 * 1024 && unit < UNITS.len() - 1 {
+        value /= 1024;
+        unit += 1;
+    }
+    format!("{value} {}", UNITS[unit])
+}
+
+/// `at_ms` as UTC `YYYY-MM-DD HH:MM`.
+pub fn timestamp(at_ms: u64) -> String {
+    let seconds = at_ms / 1000;
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let (hour, minute) = ((seconds % 86_400) / 3600, (seconds % 3600) / 60);
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}Z")
+}
+
 fn line(item: &FeedbackItem) -> String {
     let pending = match (item.triage_state, item.triage_dispatch.as_ref()) {
         (TriageState::Triaged, _) => "",
+        (TriageState::Pending, Some(dispatch))
+            if item
+                .history
+                .iter()
+                .any(|event| matches!(event.change, FeedbackChange::Triaged { .. }))
+                || item.triage.is_some() && dispatch.generation > 1 =>
+        {
+            match dispatch.state {
+                TriageDispatchState::Blocked => " (re-triage blocked)",
+                TriageDispatchState::Started => " (re-triaging)",
+                _ => " (re-triage queued)",
+            }
+        }
         (TriageState::Pending, Some(dispatch)) => match dispatch.state {
             TriageDispatchState::Blocked => " (triage blocked)",
             TriageDispatchState::Queued if dispatch.attempts > 0 => " (triage retrying)",
