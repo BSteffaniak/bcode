@@ -233,7 +233,7 @@ keymap_actions = [
     { id = "bcode.code_review.fold", scope = "code-review", description = "Collapse or expand the thread, AI answer, or file (on its header)", defaults = [
         "z",
     ] },
-    { id = "bcode.code_review.line_cards_toggle", scope = "code-review", description = "Show or hide the comments and AI answers of the line (its comment gutter marker)", defaults = [
+    { id = "bcode.code_review.line_cards_toggle", scope = "code-review", description = "Show or hide the comments and AI answers of the line (its comment gutter marker), or of the file on its header", defaults = [
         "space",
     ] },
     { id = "bcode.code_review.fold_all", scope = "code-review", description = "Collapse every thread (expand all when all are collapsed); on a file's header, fold every file (open all when all are folded)", defaults = [

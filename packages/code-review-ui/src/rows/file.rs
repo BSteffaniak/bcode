@@ -384,8 +384,56 @@ fn path_spans(item: &FileHeaderItem, theme: &ReviewTheme, with_dir: bool) -> Vec
 }
 
 /// Rows of a file header at `density`, with the viewed mark as a button.
+///
+/// `marker` is the comment marker of the cards with no line to sit on (whole-file and outdated
+/// ones), which stand behind the header in gutter mode. It shows in a column of `lane` cells at
+/// the end of the header, where diff rows have the comment gutter's lane, while the header is
+/// wide enough; a click on it shows or hides the cards.
 #[must_use]
 pub fn header_rows(
+    item: &FileHeaderItem,
+    marker: Option<&[Span]>,
+    lane: usize,
+    baseline: super::compare::Since,
+    density: Density,
+    theme: &ReviewTheme,
+    width: usize,
+) -> ItemRows {
+    let Some(marker) = marker.filter(|_| lane > 0 && width >= lane * MARKER_ROOM) else {
+        return header_content(item, baseline, density, theme, width);
+    };
+    let room = width - lane;
+    let mut rows = header_content(item, baseline, density, theme, room);
+    let fill = theme.files.header;
+    for (row, line) in rows.lines.iter_mut().enumerate() {
+        let mut spans = std::mem::take(&mut line.spans);
+        let mut used = 0;
+        if row == 0 {
+            for span in marker {
+                let cells = display_width(&span.content);
+                if used + cells > lane {
+                    break;
+                }
+                used += cells;
+                spans.push(span.clone());
+            }
+            rows.actions.push(ActionCells {
+                row: 0,
+                cells: cells(room)..cells(room + used),
+                action: ItemAction::Gutter,
+            });
+        }
+        spans.push(Span::raw(" ".repeat(lane - used)));
+        *line = Line::from_spans(spans).with_fallback_style(fill);
+    }
+    rows
+}
+
+/// A header holds the comment marker's lane only when it is at least this many lanes wide.
+const MARKER_ROOM: usize = 4;
+
+/// The rows of a file header at `width`, without a comment marker.
+fn header_content(
     item: &FileHeaderItem,
     baseline: super::compare::Since,
     density: Density,
@@ -879,9 +927,21 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         for path in ["src/lib.rs", "文档/很长的中文文件名称_🙂.rs"] {
             let item = header(path, Some(versions));
-            for density in [Density::Compact, Density::Spacious] {
+            for (density, marker) in [Density::Compact, Density::Spacious]
+                .into_iter()
+                .flat_map(|density| [(density, None), (density, Some("💬2"))])
+            {
                 for width in 0..=160 {
-                    let rows = header_rows(&item, Since::default(), density, &theme, width);
+                    let marker = marker.map(|text| vec![Span::raw(text)]);
+                    let rows = header_rows(
+                        &item,
+                        marker.as_deref(),
+                        4,
+                        Since::default(),
+                        density,
+                        &theme,
+                        width,
+                    );
                     for line in &rows.lines {
                         assert!(line.width() <= width.max(1), "{path} {density:?} {width}");
                     }
@@ -889,6 +949,8 @@ mod tests {
                         let glyph = match action.action {
                             ItemAction::File(FileAction::VersionPrevious) => theme.icons.step_back,
                             ItemAction::File(FileAction::VersionNext) => theme.icons.step_forward,
+                            // The comment marker's click lands on the marker itself.
+                            ItemAction::Gutter => "💬2",
                             _ => continue,
                         };
                         let line = &rows.lines[usize::from(action.row)];
@@ -905,8 +967,38 @@ mod tests {
         }
         // Wide headers say in how many pushes the file changed; narrower ones only step.
         assert_eq!(seen.len(), 2);
+        // A wide header shows the comment marker, clickable.
+        for density in [Density::Compact, Density::Spacious] {
+            let marker = [Span::raw("💬2")];
+            let rows = header_rows(
+                &header("src/lib.rs", Some(versions)),
+                Some(&marker),
+                4,
+                Since::default(),
+                density,
+                &theme,
+                120,
+            );
+            // In the lane's column at the end of the row, as on diff rows.
+            assert!(
+                rows.lines[0].plain_text().ends_with("💬2 "),
+                "{density:?}: {}",
+                rows.lines[0].plain_text()
+            );
+            for line in &rows.lines {
+                assert_eq!(line.width(), 120, "{density:?}");
+            }
+            assert!(
+                rows.actions
+                    .iter()
+                    .any(|action| action.action == ItemAction::Gutter),
+                "{density:?}"
+            );
+        }
         let wide = header_rows(
             &header("src/lib.rs", Some(versions)),
+            None,
+            4,
             Since::default(),
             Density::Compact,
             &theme,
@@ -916,6 +1008,8 @@ mod tests {
         // Without versions, nothing of them shows.
         let plain = header_rows(
             &header("src/lib.rs", None),
+            None,
+            4,
             Since::default(),
             Density::Compact,
             &theme,

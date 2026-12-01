@@ -1057,7 +1057,7 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | `shift+m` | Mark the review pass complete |
 | `enter` | Actions of the thread or AI answer (reveals a gap) |
 | `z` | Fold or open the thread or AI answer |
-| `space` | Show or hide the line's cards behind its comment gutter marker (without the gutter: roll its folded cards out or up) |
+| `space` | Show or hide the line's cards behind its comment gutter marker; on a file header, the whole-file and outdated cards behind its marker (without the gutter: roll its folded cards out or up) |
 | `shift+z` | Collapse every thread (expand all when all are collapsed); on a file's header, fold every file (open all when all are folded) |
 | `shift+h` | Show / hide resolved threads |
 | `h` | Show / hide viewed files in the file panel |

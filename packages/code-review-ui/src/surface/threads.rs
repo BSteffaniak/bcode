@@ -7,7 +7,8 @@
 //! * What shows folded is computed from both, the thread's resolution, and the configuration,
 //!   whenever any of them changes ([`ReviewSurface::refresh_threads`]).
 //! * With the comment gutter (`conversation.threads.placement = "gutter"`, the default), cards
-//!   anchored at a line stand behind the line's marker unless shown (`shown_threads`, saved
+//!   anchored at a line (or, with no line to sit on, at their file's header) stand behind the
+//!   line's marker unless shown (`shown_threads`, saved
 //!   with the presentation state): the marker or `space` shows or hides a line's cards, a jump
 //!   or motion to a card shows it, and a new card or a new comment from someone else shows its
 //!   card by itself ([`ReviewSurface::sync_gutter`]).

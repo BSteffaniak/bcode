@@ -31,7 +31,8 @@ use std::sync::Arc;
 pub struct Built {
     pub items: Vec<ReviewItem>,
     pub hunk_parent: Vec<Option<u32>>,
-    /// Cards anchored at each line item, by block-local index (gutter mode only).
+    /// Cards anchored at each line item (or at the file's header, for cards with no line), by
+    /// block-local index.
     pub gutter: BTreeMap<u32, Vec<GutterEntry>>,
 }
 
@@ -364,7 +365,18 @@ impl ReviewDocument {
         }
         let regions = state.regions();
         let slots = self.slots(file, &regions);
+        // Cards with no line to sit on (whole-file and outdated ones) are listed on the file's
+        // header, which stands in for their line.
+        let mut gutter = BTreeMap::new();
         for emit in &slots.file_level {
+            if let Emit::Annotation(index, _) = *emit {
+                let entry = self.gutter_entry(index, ReviewLineSide::New);
+                let shown = entry.shown;
+                gutter.entry(0).or_insert_with(Vec::new).push(entry);
+                if !shown {
+                    continue;
+                }
+            }
             self.emit(*emit, &mut items);
         }
         parents.resize(items.len(), None);
@@ -404,7 +416,7 @@ impl ReviewDocument {
                     marks,
                     removals: marks.map_or(&[][..], |marks| &marks.removed_since),
                     hunk_seen: false,
-                    gutter: BTreeMap::new(),
+                    gutter,
                 };
                 builder.content(&regions);
                 let (mut items, mut parents) = (builder.items, builder.parents);
@@ -420,7 +432,7 @@ impl ReviewDocument {
         Built {
             items,
             hunk_parent: parents,
-            ..Built::default()
+            gutter,
         }
     }
 

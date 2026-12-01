@@ -859,15 +859,18 @@ impl RowContext<'_> {
         old.stamp().rotate_left(32) ^ new.stamp()
     }
 
-    /// Stamp of a diff row's comment gutter: whether the document is in gutter mode (rows
-    /// reserve the lane then), and the line's cards with their states.
+    /// Stamp of a diff row's (or file header's) comment gutter: whether the document is in
+    /// gutter mode (rows reserve the lane then), and the line's cards with their states.
     #[must_use]
     pub fn gutter_stamp(&self, index: usize, item: &ReviewItem) -> u64 {
         if matches!(item, ReviewItem::Thread(_) | ReviewItem::AgentThread(_)) {
             // A card shown first on its line sums up the folded cards rolled up behind it.
             return self.doc.gutter_revision();
         }
-        if !is_diff_row(item) || !self.doc.gutter_mode() {
+        // A file's header carries the marker of the cards with no line to sit on.
+        if !(is_diff_row(item) || matches!(item, ReviewItem::FileHeader(_)))
+            || !self.doc.gutter_mode()
+        {
             return 0;
         }
         if self.doc.gutter_entries(index).is_empty() {
@@ -1114,9 +1117,7 @@ impl RowContext<'_> {
                 width,
                 self.gutter_indent(width),
             ),
-            ReviewItem::FileHeader(item) => {
-                file::header_rows(item, self.params.since, self.params.density, styles, cells)
-            }
+            ReviewItem::FileHeader(item) => self.header_rows(index, item, cells),
             ReviewItem::FileDetails(item) => {
                 file::details_rows(item, self.params.density, styles, cells)
             }
@@ -1261,6 +1262,25 @@ impl RowContext<'_> {
     /// the lane.
     fn trailing_badge(&self, badge: Option<Vec<Span>>) -> Option<Vec<Span>> {
         badge.filter(|_| !self.doc.gutter_mode())
+    }
+
+    /// Rows of the file header at `index`, with the comment marker of the cards standing behind
+    /// it in gutter mode.
+    fn header_rows(
+        &self,
+        index: usize,
+        item: &bcode_code_review::document::FileHeaderItem,
+        cells: usize,
+    ) -> ItemRows {
+        file::header_rows(
+            item,
+            self.lane(index, None, None).as_ref().map(Lane::spans),
+            GUTTER_LANE,
+            self.params.since,
+            self.params.density,
+            &self.params.theme,
+            cells,
+        )
     }
 
     /// Make each lane the layout painted clickable (a comment marker shows or hides the line's

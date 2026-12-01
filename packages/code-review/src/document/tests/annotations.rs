@@ -687,14 +687,29 @@ fn in_gutter_mode_line_cards_stand_behind_their_line_until_shown() {
     doc.assert_consistent("gutter on");
     assert!(doc.gutter_mode());
     let all = items(&doc);
-    // Cards anchored at shown lines leave the document; the others stay where they were.
-    for key in ["added", "removed", "range"] {
+    // Cards anchored at shown lines leave the document, and so do those with no line to sit on
+    // (whole-file and outdated ones), which stand behind the file's header; the others stay
+    // where they were.
+    for key in ["added", "removed", "range", "changed", "missing", "file"] {
         assert!(!all.iter().any(|item| item.key() == thread(key)), "{key}");
     }
-    for key in ["changed", "missing", "file", "hidden", "gone", "review"] {
+    for key in ["hidden", "gone", "review"] {
         assert!(all.iter().any(|item| item.key() == thread(key)), "{key}");
     }
-    assert_eq!(all.len(), inline.len() - 3);
+    assert_eq!(all.len(), inline.len() - 6);
+    let header = doc.index_of(&ItemKey::FileHeader(file())).expect("header");
+    let on_header: Vec<_> = doc
+        .gutter_entries(header)
+        .iter()
+        .map(|entry| entry.key.clone())
+        .collect();
+    for key in ["changed", "missing", "file"] {
+        assert!(on_header.contains(&thread(key)), "{key}: {on_header:?}");
+    }
+    assert_eq!(
+        doc.gutter_line_of(&thread("file")),
+        Some((header, ItemKey::FileHeader(file())))
+    );
     // Each line lists its cards with the side they are anchored on.
     let new_11 = doc.index_of(&line(ReviewLineSide::New, 11)).expect("line");
     let entries = doc.gutter_entries(new_11);

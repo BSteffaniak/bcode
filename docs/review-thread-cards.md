@@ -83,8 +83,13 @@ default, so the diff reads straight through:
   the guide.
 * **Too narrow.** When the diff has no room for the lane on a side (it needs one content cell
   besides), every card shows under its line until the diff is wider than it was then.
-* **Not in the gutter.** Cards on a file, on the review or a source, outdated ones shown on
-  their file, and those in hidden context (after their gap) show as before.
+* **On the file header.** Cards with no line to sit on, those on the whole file and outdated
+  ones shown on their file, stand behind a marker on the file's header instead, in the same
+  column at the end of the header row (while it is at least four lanes wide). The marker,
+  `space` on the header, motions and jumps work as on a line; without the gutter, folded ones
+  there roll up the same way.
+* **Not in the gutter.** Cards on the review or a source, and those in hidden context (after
+  their gap), show as before.
 * **Inline.** `placement = "inline"` keeps every card under its line, and
   `inline_unviewed = true` keeps cards you have not viewed under their line with the gutter.
 * **Rolled up.** Without the gutter (inline, or too narrow), two or more folded cards in a row on

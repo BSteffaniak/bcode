@@ -489,7 +489,13 @@ fn thread_path(setup: &Setup, thread_id: &str) -> String {
 #[test]
 fn a_card_asked_from_a_local_thread_stays_with_it_until_the_thread_is_deleted() {
     let fixture = interaction::fixture();
-    let mut setup = interaction::setup(&fixture, 170, 50);
+    // Outdated cards show on their file inline (with the gutter they stand behind its header).
+    let mut setup = interaction::setup_on(
+        Arc::new(TestBackend::default().with_conversation_config(super::inline_cards())),
+        &fixture,
+        170,
+        50,
+    );
     let (thread_id, asked) = asked_from_local_thread(&mut setup);
     assert_eq!(asked.thread_id.as_deref(), Some(thread_id.as_str()));
     {

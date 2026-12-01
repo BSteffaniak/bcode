@@ -1439,6 +1439,17 @@ impl Screen {
     /// count as the cells they cover).
     #[must_use]
     pub fn column_of(&self, y: u16, needle: &str) -> Option<u16> {
+        self.column_where(y, |row| row.find(needle))
+    }
+
+    /// The column where the last occurrence of `needle` starts on row `y`.
+    #[must_use]
+    pub fn last_column_of(&self, y: u16, needle: &str) -> Option<u16> {
+        self.column_where(y, |row| row.rfind(needle))
+    }
+
+    /// The column of the cell holding byte `find(row)` of row `y`'s text.
+    fn column_where(&self, y: u16, find: impl Fn(&str) -> Option<usize>) -> Option<u16> {
         let mut row = String::new();
         let mut starts = Vec::new();
         for x in 0..self.width() {
@@ -1447,7 +1458,7 @@ impl Screen {
                 row.push_str(&cell.symbol);
             }
         }
-        let byte = row.find(needle)?;
+        let byte = find(&row)?;
         starts
             .iter()
             .rev()

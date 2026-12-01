@@ -73,12 +73,12 @@ fn cards(scenario: &Scenario<ReviewSurface>) -> Vec<ItemKey> {
         .collect()
 }
 
-/// Where a line's gutter marker for `count` cards is painted: the rightmost such text on screen
-/// (a file header also counts its threads with the icon, further left).
+/// Where a line's (or file header's) gutter marker for `count` cards is painted: the rightmost
+/// such text on screen (a file header also counts its threads with the icon, further left).
 fn marker(screen: &Screen, count: usize) -> (u16, u16) {
     let text = format!("💬{count}");
     (0..screen.height())
-        .filter_map(|y| screen.column_of(y, &text).map(|x| (x, y)))
+        .filter_map(|y| screen.last_column_of(y, &text).map(|x| (x, y)))
         .max()
         .unwrap_or_else(|| panic!("no {text} marker:\n{}", screen.text()))
 }
@@ -161,6 +161,53 @@ fn a_thread_motion_shows_the_cards_it_lands_on() {
     stable(&mut setup.scenario);
     assert_eq!(threads(&setup.scenario), []);
     assert_eq!(cursor(&setup.scenario), line);
+}
+
+#[test]
+fn a_whole_file_comment_stands_behind_its_file_header_marker() {
+    let (_fixture, mut setup) = setup_with(ConversationConfig::default(), 120, 40);
+    let header = find(&setup.scenario, 0, |item| {
+        matches!(item, ReviewItem::FileHeader(_))
+    });
+    move_to(&mut setup.scenario, header);
+    let header = cursor(&setup.scenario);
+    setup.scenario.key("c");
+    setup.scenario.paste("About the whole file");
+    setup.scenario.key("ctrl+s");
+    let screen = stable(&mut setup.scenario);
+    // Written here, it shows; the header has the marker in the gutter's column.
+    assert_eq!(threads(&setup.scenario).len(), 1);
+    assert!(screen.contains("About the whole file"), "{}", screen.text());
+    let (x, y) = marker(&screen, 1);
+    assert!(x > 100, "{x}\n{}", screen.text());
+    // `space` on the header hides it; the marker stays on the header.
+    let at = index_of(&setup.scenario, &header);
+    move_to(&mut setup.scenario, at);
+    setup.scenario.key("space");
+    let screen = stable(&mut setup.scenario);
+    assert_eq!(threads(&setup.scenario), []);
+    assert!(
+        !screen.contains("About the whole file"),
+        "{}",
+        screen.text()
+    );
+    assert_eq!(marker(&screen, 1), (x, y));
+    assert_eq!(cursor(&setup.scenario), header);
+    // A click on the marker shows it again.
+    setup.scenario.click(x, y);
+    let screen = stable(&mut setup.scenario);
+    assert_eq!(threads(&setup.scenario).len(), 1);
+    assert!(screen.contains("About the whole file"), "{}", screen.text());
+    // From the top, a thread motion lands on the header while the card is hidden and shows it.
+    setup.scenario.key("space");
+    stable(&mut setup.scenario);
+    assert_eq!(threads(&setup.scenario), []);
+    move_to(&mut setup.scenario, 0);
+    setup.scenario.key(")");
+    stable(&mut setup.scenario);
+    let shown = threads(&setup.scenario);
+    assert_eq!(shown.len(), 1);
+    assert_eq!(cursor(&setup.scenario), shown[0]);
 }
 
 #[test]
