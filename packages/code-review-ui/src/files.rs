@@ -972,14 +972,7 @@ fn file_row(doc: &ReviewDocument, file: &FileRef) -> Option<FileRow> {
 fn collect_groups(doc: &ReviewDocument) -> (Vec<GroupRows>, usize) {
     let mut groups: Vec<GroupRows> = Vec::new();
     let mut hideable_shown = 0;
-    let focus = doc.focus();
-    for file in doc.file_keys() {
-        // One layer at a time: only the focused source's files.
-        if focus.is_some_and(|focus| focus != file.source_id)
-            || doc.source_filtered(&file.source_id)
-        {
-            continue;
-        }
+    for file in doc.shown_group_file_keys() {
         let same = groups.last().is_some_and(|group| {
             (group.source.as_str(), group.part) == (file.source_id.as_str(), file.part)
         });
@@ -1497,6 +1490,29 @@ mod tests {
         assert!(groups[2].ends_with("⋯ comparing"), "{groups:?}");
         assert_eq!(tree.hidden_files(), 3);
         assert_eq!(tree.sources(), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn compared_whole_stack_is_not_listed_alongside_its_layers() {
+        use bcode_code_review::document::CompareView;
+        let fake = compared();
+        let mut doc = ReviewDocument::new(
+            std::path::PathBuf::from("/repo"),
+            vec![
+                fake.input("layer-a"),
+                fake.input("layer-b"),
+                fake.input("whole"),
+            ],
+            DocumentConfig::default(),
+        );
+        compare(&mut doc, "whole", changed_delta(), CompareView::Full);
+        doc.set_alternate_sources(["whole".to_owned()].into());
+        let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+        let tree = FileTree::new(&doc, &theme);
+        assert_eq!(tree.sources(), ["layer-a", "layer-b"]);
+
+        doc.set_alternate_sources(["layer-a".to_owned(), "layer-b".to_owned()].into());
+        assert_eq!(FileTree::new(&doc, &theme).sources(), ["whole"]);
     }
 
     #[test]

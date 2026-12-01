@@ -1147,6 +1147,14 @@ impl ReviewDocument {
         self.files.iter().map(|file| &file.key)
     }
 
+    /// Keys of files in the groups shown by the current presentation, in document order.
+    /// Includes comparison-hidden files so callers can count them within each shown group.
+    pub fn shown_group_file_keys(&self) -> impl Iterator<Item = &FileRef> {
+        (0..self.groups.len())
+            .filter(|&index| !self.group_hidden(index))
+            .flat_map(|index| self.group_files(index))
+    }
+
     /// Index entry of a file.
     #[must_use]
     pub fn entry(&self, file: &FileKey) -> Option<&ReviewIndexEntry> {
