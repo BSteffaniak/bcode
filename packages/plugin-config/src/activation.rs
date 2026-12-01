@@ -132,7 +132,8 @@ impl Runtime {
                     data_dir: state.clone(),
                     state_dir: state,
                 },
-                settings: serde_json::from_value::<toml::Value>(settings.clone()).ok(),
+                settings: serde_json::from_value::<bmux_plugin_sdk::toml::Value>(settings.clone())
+                    .ok(),
                 plugin_settings_map: std::collections::BTreeMap::default(),
                 host_kernel_bridge: None,
                 host_service_port: None,
