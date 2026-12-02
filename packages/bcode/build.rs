@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=BCODE_DISTRIBUTION_BUILD");
     println!("cargo:rerun-if-env-changed=BCODE_RELEASE_CHANNEL");
+    println!("cargo:rerun-if-env-changed=BCODE_BUILD_GIT_REVISION");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-env-changed=RUSTC_WRAPPER");
@@ -22,7 +23,10 @@ fn main() {
     let mode =
         build_support::distribution_mode(env::var("BCODE_DISTRIBUTION_BUILD").ok().as_deref())
             .unwrap_or_else(|error| panic!("{error}"));
-    let git = build_support::git_metadata(&workspace);
+    let git =
+        build_support::git_metadata_override(env::var("BCODE_BUILD_GIT_REVISION").ok().as_deref())
+            .unwrap_or_else(|error| panic!("{error}"))
+            .unwrap_or_else(|| build_support::git_metadata(&workspace));
     let source_files = build_support::source_files(&workspace);
     for path in &source_files {
         println!("cargo:rerun-if-changed={}", path.display());

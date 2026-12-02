@@ -29,6 +29,23 @@ pub fn distribution_mode(value: Option<&str>) -> Result<&'static str, String> {
     }
 }
 
+/// Git metadata supplied by a packager that builds from a source tree without
+/// `.git` (for example a Nix store path), as `BCODE_BUILD_GIT_REVISION`.
+pub fn git_metadata_override(value: Option<&str>) -> Result<Option<GitMetadata>, String> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.len() < 8 || value.len() > 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid BCODE_BUILD_GIT_REVISION {value:?}; expected 8 to 64 hexadecimal digits"
+        ));
+    }
+    Ok(Some(GitMetadata {
+        commit: value[..8].to_ascii_lowercase(),
+        dirty: false,
+    }))
+}
+
 pub fn git_metadata(workspace: &Path) -> GitMetadata {
     let commit = git_output(workspace, &["rev-parse", "--short=8", "HEAD"])
         .filter(|value| value.bytes().all(|byte| byte.is_ascii_hexdigit()))

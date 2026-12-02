@@ -85,6 +85,21 @@ fn distribution_override_accepts_only_explicit_boolean_values() {
     assert!(build_support::distribution_mode(Some("true")).is_err());
 }
 
+#[test]
+fn packager_git_revision_override_is_validated_and_clean() {
+    assert_eq!(build_support::git_metadata_override(None), Ok(None));
+    assert_eq!(build_support::git_metadata_override(Some("")), Ok(None));
+    assert_eq!(
+        build_support::git_metadata_override(Some("5DB7849218CA5E70F9D02B143138774350586ADC")),
+        Ok(Some(build_support::GitMetadata {
+            commit: "5db78492".to_owned(),
+            dirty: false,
+        }))
+    );
+    assert!(build_support::git_metadata_override(Some("5db784")).is_err());
+    assert!(build_support::git_metadata_override(Some("not-a-revision")).is_err());
+}
+
 fn run_git(root: &std::path::Path, args: &[&str]) {
     let status = Command::new("git")
         .arg("--no-pager")

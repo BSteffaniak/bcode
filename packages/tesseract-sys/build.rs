@@ -1021,6 +1021,9 @@ mod bundled {
 
     fn download_verified(url: &str, expected_sha256: &str) -> Vec<u8> {
         let cache_path = artifact_cache_path(url, expected_sha256);
+        if let Some(bytes) = read_valid_cached_artifact(&cache_path, expected_sha256) {
+            return bytes;
+        }
         if env::var_os("BCODE_TESSERACT_OFFLINE").is_some() {
             panic!(
                 "artifact {url} is not in cache {} and BCODE_TESSERACT_OFFLINE is set",
