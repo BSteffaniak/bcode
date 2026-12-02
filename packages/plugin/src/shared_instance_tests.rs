@@ -93,7 +93,9 @@ mod tests {
                         data_dir: path.clone(),
                         state_dir: path,
                     },
-                    settings: Some(toml::Value::String("selected-test-setting".to_string())),
+                    settings: Some(bmux_plugin_sdk::toml::Value::String(
+                        "selected-test-setting".to_string(),
+                    )),
                     plugin_settings_map: std::collections::BTreeMap::default(),
                     host_kernel_bridge: None,
                     host_service_port: None,
