@@ -190,3 +190,118 @@ fn history_timestamps_are_utc_calendar_times() {
         "2024-02-29 00:00Z"
     );
 }
+
+#[test]
+fn fix_and_investigate_take_items_a_repository_and_direction() {
+    let cli = FeedbackCli::try_parse_from([
+        "feedback",
+        "fix",
+        "fb-2",
+        "3",
+        "--repo",
+        ".",
+        "-m",
+        "keep it small",
+        "--headless",
+        "--wait",
+    ])
+    .unwrap();
+    assert!(cli.command.admits_turns());
+    let FeedbackCommand::Fix(args) = cli.command else {
+        panic!("fix");
+    };
+    assert_eq!(args.ids, vec![FeedbackId(2), FeedbackId(3)]);
+    assert_eq!(args.repo.as_deref(), Some(std::path::Path::new(".")));
+    assert_eq!(args.instructions.as_deref(), Some("keep it small"));
+    assert!(args.headless);
+    assert_eq!(args.wait, Some(1800));
+
+    let cli =
+        FeedbackCli::try_parse_from(["feedback", "investigate", "fb-2", "--print-prompt"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        FeedbackCommand::Investigate(ref args) if args.print_prompt && !args.headless
+    ));
+    assert!(
+        !FeedbackCli::try_parse_from(["feedback", "show", "fb-2"])
+            .unwrap()
+            .command
+            .admits_turns()
+    );
+
+    for invalid in [
+        &["feedback", "fix"][..],
+        &["feedback", "fix", "fb-2", "--wait"],
+        &["feedback", "fix", "fb-2", "--print-prompt", "--headless"],
+        &[
+            "feedback", "fix", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        ],
+    ] {
+        assert!(
+            FeedbackCli::try_parse_from(invalid).is_err(),
+            "{invalid:?} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn next_steps_follow_the_items_status() {
+    use bcode_feedback_models::{FeedbackStatus, Triage};
+    let mut item = bcode_feedback_models::FeedbackItem {
+        id: FeedbackId(2),
+        app: "bcode".into(),
+        text: "slow".into(),
+        facets: Vec::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        triage_state: bcode_feedback_models::TriageState::Triaged,
+        triage: None,
+        status: FeedbackStatus::Open,
+        status_change: None,
+        links: Vec::new(),
+        attachments: Vec::new(),
+        triage_dispatch: None,
+        overrides: bcode_feedback_models::TriageOverrides::default(),
+        answers: Vec::new(),
+        history: Vec::new(),
+    };
+    let next = |item: &bcode_feedback_models::FeedbackItem| crate::render::next_step(item);
+    assert!(next(&item).unwrap().contains("`feedback fix fb-2`"));
+    item.triage = Some(Triage {
+        title: "Slow".into(),
+        open_questions: vec!["Where?".into()],
+        ..Triage::default()
+    });
+    assert!(next(&item).unwrap().contains("feedback answer fb-2"));
+    item.status = FeedbackStatus::AgentResolved;
+    assert!(next(&item).unwrap().contains("feedback verify fb-2"));
+    item.status = FeedbackStatus::Verified;
+    assert_eq!(next(&item), None);
+}
+
+#[test]
+fn an_unconfigured_repository_explains_both_ways_to_choose_one() {
+    let message = crate::work::unconfigured_message(
+        &[],
+        &["bmux"],
+        bcode_feedback_client::WorkMode::Investigate,
+    );
+    assert!(message.contains("no repository is configured for bmux"));
+    assert!(message.contains("feedback investigate"));
+    assert!(message.contains("--repo <path>"));
+    assert!(message.contains("[plugins.config.\"bcode.feedback\".repos]"));
+    assert!(message.contains("bmux = \"/path/to/bmux\""));
+}
+
+#[test]
+fn configured_repositories_expand_the_home_directory() {
+    let home = std::env::var_os("HOME").expect("HOME");
+    assert_eq!(
+        crate::work::expand_home("~/src/bmux"),
+        std::path::Path::new(&home).join("src/bmux")
+    );
+    assert_eq!(
+        crate::work::expand_home("/src/bmux"),
+        std::path::PathBuf::from("/src/bmux")
+    );
+}

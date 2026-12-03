@@ -25,6 +25,9 @@ pub fn submitted(item: &FeedbackItem, reply: Option<&str>, json: bool) -> Result
     if let Some(reply) = reply {
         println!("\n{reply}");
     }
+    if let Some(next) = next_step(item) {
+        println!("\nNext: {next}");
+    }
     Ok(())
 }
 
@@ -112,20 +115,34 @@ pub fn page(page: &FeedbackPage, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn inbox(
-    resolved: &[FeedbackItem],
-    questions: &[FeedbackItem],
-    stalled: &[FeedbackItem],
-    json: bool,
-) -> Result<(), String> {
+/// What waits on the person, by what they can do about it.
+pub struct Inbox<'a> {
+    /// Resolved by an agent, to verify.
+    pub resolved: &'a [FeedbackItem],
+    /// Open, with triage questions unanswered.
+    pub questions: &'a [FeedbackItem],
+    /// Untriaged and stuck.
+    pub stalled: &'a [FeedbackItem],
+    /// Open, triaged, and nothing left to ask: ready for an agent.
+    pub ready: &'a [FeedbackItem],
+}
+
+pub fn inbox(inbox: &Inbox<'_>, json: bool) -> Result<(), String> {
+    let Inbox {
+        resolved,
+        questions,
+        stalled,
+        ready,
+    } = *inbox;
     if json {
         return print_json(&json!({
             "to_verify": resolved,
             "open_questions": questions,
             "triage_attention": stalled,
+            "ready_for_agent": ready,
         }));
     }
-    if resolved.is_empty() && questions.is_empty() && stalled.is_empty() {
+    if resolved.is_empty() && questions.is_empty() && stalled.is_empty() && ready.is_empty() {
         println!("Nothing waiting on you.");
         return Ok(());
     }
@@ -162,6 +179,18 @@ pub fn inbox(
             for (number, question) in item.unanswered_questions().iter().enumerate() {
                 println!("      {}. {question}", number + 1);
             }
+        }
+    }
+    if !ready.is_empty() {
+        if !resolved.is_empty() || !questions.is_empty() || !stalled.is_empty() {
+            println!();
+        }
+        println!(
+            "Ready for an agent; `feedback fix <id>` starts one (`feedback investigate <id>` only \
+             looks):"
+        );
+        for item in ready {
+            println!("  {}", line(item));
         }
     }
     Ok(())
@@ -233,6 +262,9 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
     attachments_and_notes(&mut out, item);
     if let Some(change) = &item.status_change {
         let _ = write!(out, "\nLast status change by {:?}", change.by);
+        if let Some(session) = &change.session_id {
+            let _ = write!(out, " in session {session}");
+        }
         if let Some(note) = &change.note {
             let _ = write!(out, ": {note}");
         }
@@ -242,8 +274,30 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
         out.push('\n');
     }
     let _ = writeln!(out, "\nTriage: {}", triage_status(item));
+    if let Some(next) = next_step(item) {
+        let _ = writeln!(out, "Next: {next}");
+    }
     print!("{out}");
     Ok(())
+}
+
+/// The person's likely next command for an item, if any.
+pub fn next_step(item: &FeedbackItem) -> Option<String> {
+    let id = item.id;
+    match item.status {
+        FeedbackStatus::Open if !item.unanswered_questions().is_empty() => Some(format!(
+            "answer triage's questions with `feedback answer {id} [-q N] <answer>`, or start an \
+             agent now with `feedback fix {id}`"
+        )),
+        FeedbackStatus::Open => Some(format!(
+            "`feedback fix {id}` starts an agent that fixes it (`feedback investigate {id}` only \
+             looks; add `--repo <path>` to choose where, `-m <text>` to direct it)"
+        )),
+        FeedbackStatus::AgentResolved => Some(format!(
+            "`feedback verify {id}` if it is fixed, or `feedback reopen {id} --note <why>`"
+        )),
+        FeedbackStatus::Verified | FeedbackStatus::Dismissed => None,
+    }
 }
 
 /// The item's attachments, with where each is stored, and how many notes it has.
@@ -265,19 +319,47 @@ fn attachments_and_notes(out: &mut String, item: &FeedbackItem) {
             let _ = writeln!(out, "\n     {}", attachment.path);
         }
     }
-    let notes = item
+    let notes: Vec<_> = item
         .history
         .iter()
-        .filter(|event| matches!(event.change, FeedbackChange::Note { .. }))
-        .count();
-    if notes > 0 {
+        .filter_map(|event| match &event.change {
+            FeedbackChange::Note { text } => Some((event, text)),
+            _ => None,
+        })
+        .collect();
+    if notes.is_empty() {
+        return;
+    }
+    let shown = notes.len().min(SHOWN_NOTES);
+    let earlier = notes.len() - shown;
+    if earlier == 0 {
+        let _ = writeln!(out, "\nNotes:");
+    } else {
         let _ = writeln!(
             out,
-            "\n{notes} note{} (`feedback history` shows them)",
-            if notes == 1 { "" } else { "s" }
+            "\nLatest notes ({earlier} earlier; `feedback history` shows them):"
         );
     }
+    for (event, text) in &notes[earlier..] {
+        let who = match event.by {
+            Actor::User => "you",
+            Actor::Agent => "agent",
+        };
+        let mut lines = text.lines();
+        let _ = writeln!(
+            out,
+            "  {} {who}: {}",
+            timestamp(event.at_ms),
+            lines.next().unwrap_or_default()
+        );
+        for line in lines {
+            let _ = writeln!(out, "    {line}");
+        }
+    }
 }
+
+/// Most notes `show` prints; `history` has the rest.
+const SHOWN_NOTES: usize = 3;
 
 /// After a change: the item, or JSON.
 pub fn changed(item: &FeedbackItem, json: bool) -> Result<(), String> {

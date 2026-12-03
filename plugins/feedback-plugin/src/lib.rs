@@ -24,18 +24,20 @@ use std::path::PathBuf;
 
 use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::{
-    Actor, AnswerFeedbackRequest, AttachFeedbackRequest, ClaimIntakeSessionRequest,
-    DetachFeedbackRequest, EditFeedbackRequest, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery,
-    GetFeedbackRequest, LeaseDueTriageRequest, LeaseTriageRequest, LinkFeedbackRequest,
-    NoteFeedbackRequest, OP_ANSWER, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET,
-    OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
+    Actor, AnswerFeedbackRequest, AppRepository, AppRepositoryRequest, AttachFeedbackRequest,
+    ClaimIntakeSessionRequest, DetachFeedbackRequest, EditFeedbackRequest,
+    FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery, GetFeedbackRequest, LeaseDueTriageRequest,
+    LeaseTriageRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_ANSWER, OP_APP_REPOSITORY,
+    OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET, OP_INTAKE_SESSION,
+    OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
     OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_SET_STATUS, OP_STARTED_TRIAGES, OP_TRIAGE,
-    OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE, RecordFeedbackRequest,
-    RecordForTriageRequest, RequestTriageRequest, SetFeedbackStatusRequest, StartedTriageQuery,
-    TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
-    UpdateFeedbackRequest,
+    OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE, REPOS_CONFIG_KEY,
+    RecordFeedbackRequest, RecordForTriageRequest, RequestTriageRequest, SetFeedbackStatusRequest,
+    StartedTriageQuery, TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest,
+    TriageTurnEndedRequest, UpdateFeedbackRequest,
 };
 use bcode_plugin_sdk::prelude::*;
+use clap::{CommandFactory as _, FromArgMatches as _};
 
 pub use bcode_feedback_models::FEEDBACK_PLUGIN_ID as PLUGIN_ID;
 
@@ -173,11 +175,34 @@ impl RustPlugin for FeedbackPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
+            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_APP_REPOSITORY => {
+                app_repository(&context)
+            }
             FEEDBACK_SERVICE_INTERFACE_ID => self.invoke_store(&context.request),
             bcode_tool::TOOL_SERVICE_INTERFACE_ID => tools::invoke(self, &context),
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }
     }
+}
+
+/// The repository configured for an application in the plugin's `repos` table.
+fn app_repository(context: &NativeServiceContext) -> ServiceResponse {
+    let request = match decode::<AppRepositoryRequest>(&context.request) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let path = context
+        .config
+        .config
+        .get(REPOS_CONFIG_KEY)
+        .and_then(|repos| repos.get(&request.app))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    ServiceResponse::json(&AppRepository { path }).unwrap_or_else(|_| {
+        ServiceResponse::error("encode_failed", "feedback response encoding failed")
+    })
 }
 
 fn decode<T: serde::de::DeserializeOwned>(request: &ServiceRequest) -> Result<T, ServiceResponse> {
@@ -219,23 +244,49 @@ fn now_ms() -> u64 {
 }
 
 /// `bcode feedback`: the shared feedback command line, run against the daemon.
+///
+/// `fix` and `investigate` admit agent turns under the launch's execution mode and open the
+/// session they start in the TUI.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
-    use clap::{CommandFactory as _, FromArgMatches as _};
     bcode_plugin_sdk::StaticCliRegistration {
         requires_daemon: |_| true,
         command: bcode_feedback_cli::FeedbackCli::command,
-        invoke: |matches| {
-            Box::pin(async move {
-                let cli = bcode_feedback_cli::FeedbackCli::from_arg_matches(&matches)
-                    .map_err(|error| error.to_string())?;
-                bcode_feedback_cli::run(cli, &bcode_client::BcodeClient::default_endpoint())
-                    .await?;
-                Ok(bcode_plugin_sdk::StaticCliOutcome::default())
-            })
-        },
-        invoke_with_execution: None,
+        invoke: |matches| invoke_cli(matches, bcode_plugin_sdk::StaticCliExecution::default()),
+        invoke_with_execution: Some(invoke_cli),
     }
+}
+
+fn invoke_cli(
+    matches: clap::ArgMatches,
+    execution: bcode_plugin_sdk::StaticCliExecution,
+) -> bcode_plugin_sdk::StaticCliFuture {
+    Box::pin(async move {
+        let cli = bcode_feedback_cli::FeedbackCli::from_arg_matches(&matches)
+            .map_err(|error| error.to_string())?;
+        if (execution.bypasses_permissions() || execution.disables_tools())
+            && !cli.command.admits_turns()
+        {
+            return Err(
+                "execution-mode flags apply only to `feedback fix` and `feedback investigate`"
+                    .to_owned(),
+            );
+        }
+        let outcome = bcode_feedback_cli::run_with_execution(
+            cli,
+            &bcode_client::BcodeClient::default_endpoint(),
+            bcode_feedback_cli::Execution {
+                permission_mode: execution.permission_mode,
+                tools: execution.tool_policy,
+            },
+        )
+        .await?;
+        Ok(bcode_plugin_sdk::StaticCliOutcome {
+            host_action: outcome.open_session.map(|session_id| {
+                bcode_plugin_sdk::StaticCliHostAction::OpenSessionTui { session_id }
+            }),
+        })
+    })
 }
 
 /// Capabilities registered with the shared plugin definition.

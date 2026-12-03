@@ -33,7 +33,7 @@ they already answered.
 Use what you have learned about this person from earlier feedback in this conversation.";
 
 /// Most bytes of the changes a re-triage turn lists; older changes are left out beyond it.
-const MAX_CHANGES_BYTES: usize = 16 * 1024;
+pub const MAX_CHANGES_BYTES: usize = 16 * 1024;
 /// Most bytes of one quoted text in a listed change.
 const MAX_QUOTE_BYTES: usize = 2 * 1024;
 
@@ -234,7 +234,7 @@ pub async fn wait_for_reply(
             FeedbackClientError::Intake(format!("reading the intake reply: {error}"))
         })?;
     Ok(final_reply(&page.events, &receipt.turn_id)
-        .unwrap_or_else(|| format!("The intake turn ended without a reply ({outcome:?}).")))
+        .unwrap_or_else(|| format!("The turn ended without a reply ({outcome:?}).")))
 }
 
 /// The text of `turn`'s last output position: the reply after its final tool round.
@@ -326,7 +326,7 @@ pub fn turn_text(item: &FeedbackItem) -> String {
 }
 
 /// One change as a line for the agent, or `None` for changes it does not need.
-fn describe(change: &FeedbackChange, by: Actor) -> Option<String> {
+pub fn describe(change: &FeedbackChange, by: Actor) -> Option<String> {
     let who = match by {
         Actor::User => "The person",
         Actor::Agent => "An agent",

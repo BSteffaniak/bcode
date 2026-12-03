@@ -15,11 +15,17 @@
 //! change is kept in its history (`history`), so an edited text keeps its previous wording.
 //! Fields set with `set` stay the person's whatever later triage says.
 //!
+//! `fix` and `investigate` start an agent session on items, in the repository given with
+//! `--repo` or configured for the item's application, with a prompt carrying everything
+//! recorded about them. The session is noted on each item; the agent records what it found
+//! and, when fixing, marks the item agent-resolved, which puts it in `inbox` to verify.
+//!
 //! Applications that do not link Bcode shell out to `bcode-feedback submit`, passing a
 //! [`RecordFeedbackRequest`] as JSON on stdin with `--request-json`.
 
 mod editing;
 mod render;
+mod work;
 
 use std::collections::BTreeSet;
 use std::io::Read as _;
@@ -32,11 +38,20 @@ use bcode_feedback_models::{
     LinkFeedbackRequest, LinkKind, RecordFeedbackRequest, RecordForTriageRequest,
     SetFeedbackStatusRequest, TriageDispatchState, TriageIntent, TriageState,
 };
+use bcode_session_models::{SessionId, TurnPermissionMode, TurnToolPolicy};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Collect, search and resolve feedback about any application.
 #[derive(Debug, Parser)]
-#[command(name = "feedback")]
+#[command(
+    name = "feedback",
+    after_help = "Workflow:\n  \
+        submit             record feedback; the intake agent triages it\n  \
+        inbox              what waits on you: questions, items ready for an agent, fixes to verify\n  \
+        fix <id>           start an agent that fixes the item and marks it resolved\n  \
+        investigate <id>   start an agent that records the cause and a proposed fix, changing nothing\n  \
+        verify <id>        confirm an agent's fix, or `reopen <id>`"
+)]
 pub struct FeedbackCli {
     /// What to do.
     #[command(subcommand)]
@@ -58,12 +73,22 @@ pub enum FeedbackCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Items an agent resolved that await your verification, and items with open questions.
+    /// Items an agent resolved that await your verification, items with open questions, and
+    /// triaged items ready for an agent.
     Inbox {
         /// Print JSON.
         #[arg(long)]
         json: bool,
     },
+    /// Start an agent session that fixes items and marks them resolved for you to verify.
+    ///
+    /// The session works in the repository given with --repo or configured for the item's
+    /// application, gets everything recorded about the items, and is noted on each item.
+    /// It opens in the TUI unless --headless is given.
+    Fix(work::WorkArgs),
+    /// Start an agent session that investigates items and records the cause and a proposed
+    /// fix as notes, changing no files.
+    Investigate(work::WorkArgs),
     /// Confirm an item is fixed.
     Verify(StatusArgs),
     /// Decide not to act on an item.
@@ -120,6 +145,14 @@ pub enum FeedbackCommand {
     },
     /// Print the intake session id, creating the session if needed.
     Session,
+}
+
+impl FeedbackCommand {
+    /// Whether the command admits agent turns, so a launch's execution mode applies to it.
+    #[must_use]
+    pub const fn admits_turns(&self) -> bool {
+        matches!(self, Self::Fix(_) | Self::Investigate(_))
+    }
 }
 
 /// Arguments of `feedback submit`.
@@ -255,16 +288,50 @@ fn parse_facet(value: &str) -> Result<(String, String), String> {
     Ok((key.trim().to_owned(), value.to_owned()))
 }
 
-/// Run one command through `client`.
+/// Permission and tool policy for the agent turns a command admits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Execution {
+    /// Permission authorization for the turns.
+    pub permission_mode: TurnPermissionMode,
+    /// Tool availability for the turns.
+    pub tools: TurnToolPolicy,
+}
+
+/// What the host should do after a command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOutcome {
+    /// A session the command started, for the host to open interactively.
+    pub open_session: Option<SessionId>,
+}
+
+/// Run one command through `client` with the default execution policy.
 ///
 /// `bcode feedback` passes the client of its own daemon; `bcode-feedback` passes the
 /// installed Bcode's ([`BcodeClient::for_installed_bcode`]).
 ///
 /// # Errors
-/// Returns a printable message when the daemon, the feedback service, or the intake session
-/// cannot complete the command.
-pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<(), String> {
-    match cli.command {
+/// Returns a printable message when the daemon, the feedback service, the intake session, or
+/// a started agent session cannot complete the command.
+pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<RunOutcome, String> {
+    run_with_execution(cli, client, Execution::default()).await
+}
+
+/// Run one command through `client`; agent turns it admits use `execution`.
+///
+/// # Errors
+/// See [`run`].
+pub async fn run_with_execution(
+    cli: FeedbackCli,
+    client: &BcodeClient,
+    execution: Execution,
+) -> Result<RunOutcome, String> {
+    let result = match cli.command {
+        FeedbackCommand::Fix(args) => {
+            return work::work(client, args, feedback::WorkMode::Fix, execution).await;
+        }
+        FeedbackCommand::Investigate(args) => {
+            return work::work(client, args, feedback::WorkMode::Investigate, execution).await;
+        }
         FeedbackCommand::Submit(args) => submit(client, args).await,
         FeedbackCommand::List(args) => {
             let json = args.json;
@@ -315,7 +382,8 @@ pub async fn run(cli: FeedbackCli, client: &BcodeClient) -> Result<(), String> {
             println!("{session}");
             Ok(())
         }
-    }
+    };
+    result.map(|()| RunOutcome::default())
 }
 
 async fn submit(client: &BcodeClient, args: SubmitArgs) -> Result<(), String> {
@@ -498,11 +566,10 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
     )
     .await
     .map_err(text)?;
-    let questions: Vec<FeedbackItem> = open
+    let (questions, ready): (Vec<FeedbackItem>, Vec<FeedbackItem>) = open
         .items
         .into_iter()
-        .filter(|item| !item.unanswered_questions().is_empty())
-        .collect();
+        .partition(|item| !item.unanswered_questions().is_empty());
     let untriaged = feedback::list(
         client,
         &FeedbackQuery {
@@ -519,7 +586,15 @@ async fn inbox(client: &BcodeClient, json: bool) -> Result<(), String> {
         .into_iter()
         .filter(needs_attention)
         .collect();
-    render::inbox(&resolved.items, &questions, &stalled, json)
+    render::inbox(
+        &render::Inbox {
+            resolved: &resolved.items,
+            questions: &questions,
+            stalled: &stalled,
+            ready: &ready,
+        },
+        json,
+    )
 }
 
 /// An untriaged item whose triage is blocked, retrying after failures, or was never asked for.

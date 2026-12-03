@@ -218,3 +218,144 @@ fn a_retriage_turn_keeps_the_newest_changes_within_its_bound() {
     assert!(!text.contains("note 000"));
     assert!(text.len() < 32 * 1024);
 }
+
+fn work_item() -> crate::WorkItem {
+    use bcode_feedback_models::{
+        Actor, AttachmentKind, FeedbackAnswer, FeedbackAttachment, FeedbackChange, FeedbackEvent,
+        FeedbackLink, LinkKind, Severity, Triage,
+    };
+    let mut item = item(vec![
+        Facet::new("repo", "/src/bdata"),
+        Facet {
+            key: "bdata.connection".into(),
+            value: "postgres://u:hunter2@db".into(),
+            sensitive: true,
+        },
+    ]);
+    item.triage_state = TriageState::Triaged;
+    item.triage = Some(Triage {
+        title: "Copying a cell fails".into(),
+        summary: Some(
+            "Copy does nothing on wide cells; expected the value on the clipboard.".into(),
+        ),
+        category: Some("bug".into()),
+        severity: Some(Severity::High),
+        tags: ["clipboard".to_owned()].into(),
+        open_questions: vec!["Which terminal?".into(), "Every cell?".into()],
+    });
+    item.answers = vec![FeedbackAnswer {
+        question: "Every cell?".into(),
+        answer: "only wide ones".into(),
+        at_ms: 0,
+    }];
+    let attachment = |ordinal, name: &str, sensitive| FeedbackAttachment {
+        ordinal,
+        name: name.into(),
+        kind: AttachmentKind::File,
+        media_type: "image/png".into(),
+        bytes: 10,
+        description: Some("the failure".into()),
+        sensitive,
+        path: format!("/state/feedback/{name}"),
+        created_at_ms: 0,
+    };
+    item.attachments = vec![
+        attachment(1, "shot.png", false),
+        attachment(2, "secret.png", true),
+    ];
+    item.links = vec![FeedbackLink {
+        kind: LinkKind::Related,
+        target: FeedbackId(3),
+    }];
+    item.history = vec![FeedbackEvent {
+        at_ms: 0,
+        by: Actor::Agent,
+        change: FeedbackChange::Note {
+            text: "tried widening the buffer; no change".into(),
+        },
+    }];
+    let mut related = self::item(Vec::new());
+    related.id = FeedbackId(3);
+    related.text = "paste is slow".into();
+    crate::WorkItem {
+        related: vec![(item.links[0].clone(), Some(related))],
+        item,
+    }
+}
+
+#[test]
+fn fix_prompt_carries_the_whole_item_and_how_to_record_the_outcome() {
+    let session: bcode_session_models::SessionId =
+        "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let prompt = crate::work_prompt(
+        &[work_item()],
+        crate::WorkRequest {
+            mode: crate::WorkMode::Fix,
+            directory: std::path::Path::new("/src/bdata"),
+            instructions: Some("start in the clipboard module"),
+        },
+        Some(session),
+    );
+    for expected in [
+        "Work in the repository at /src/bdata",
+        "fb-7 (bdata): Copying a cell fails",
+        "category bug, severity high, tags #clipboard",
+        "expected the value on the clipboard",
+        "copy failed",
+        "Every cell? → only wide ones",
+        "- Which terminal?",
+        "repo=/src/bdata",
+        "/state/feedback/shot.png",
+        "related to fb-3 (bdata, open): paste is slow",
+        "tried widening the buffer",
+        "start in the clipboard module",
+        "agent_resolved",
+        &format!("session_id \"{session}\""),
+    ] {
+        assert!(
+            prompt.contains(expected),
+            "missing {expected:?} in:\n{prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains("hunter2"),
+        "sensitive facets stay withheld"
+    );
+    assert!(
+        !prompt.contains("/state/feedback/secret.png"),
+        "sensitive attachment locations stay withheld"
+    );
+}
+
+#[test]
+fn investigate_prompt_records_findings_without_resolving() {
+    let prompt = crate::work_prompt(
+        &[work_item(), work_item()],
+        crate::WorkRequest {
+            mode: crate::WorkMode::Investigate,
+            directory: std::path::Path::new("/src/bdata"),
+            instructions: None,
+        },
+        None,
+    );
+    assert!(prompt.contains("Do not change any files"));
+    assert!(prompt.contains("one at a time"));
+    assert!(prompt.contains("feedback.note"));
+    assert!(prompt.contains("Leave its status unchanged"));
+    assert!(!prompt.contains("agent_resolved"));
+    assert!(!prompt.contains("direction"));
+}
+
+#[test]
+fn work_titles_name_the_items() {
+    let one = [work_item()];
+    assert_eq!(
+        crate::work_title(crate::WorkMode::Fix, &one),
+        "Fix fb-7: Copying a cell fails"
+    );
+    let two = [work_item(), work_item()];
+    assert_eq!(
+        crate::work_title(crate::WorkMode::Investigate, &two),
+        "Investigate fb-7, fb-7"
+    );
+}

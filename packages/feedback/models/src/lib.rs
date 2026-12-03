@@ -84,6 +84,15 @@ pub const OP_STARTED_TRIAGES: &str = "started_triages";
 /// Record that an item's intake turn ended without triaging it: [`TriageTurnEndedRequest`] →
 /// [`FeedbackItem`].
 pub const OP_TRIAGE_TURN_ENDED: &str = "triage_turn_ended";
+/// The repository configured for an application, where agents work on its feedback:
+/// [`AppRepositoryRequest`] → [`AppRepository`].
+pub const OP_APP_REPOSITORY: &str = "app_repository";
+
+/// Plugin configuration table mapping application ids to repository directories, such as
+/// `[plugins.config."bcode.feedback".repos] bmux = "~/src/bmux"`.
+pub const REPOS_CONFIG_KEY: &str = "repos";
+/// Most items one agent session works on.
+pub const MAX_WORK_ITEMS: usize = 8;
 
 /// Maximum UTF-8 bytes of feedback text.
 pub const MAX_TEXT_BYTES: usize = 32 * 1024;
@@ -766,6 +775,22 @@ pub struct LinkFeedbackRequest {
     pub to: FeedbackId,
     /// Relationship from source to target.
     pub kind: LinkKind,
+}
+
+/// Ask for the repository configured for an application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRepositoryRequest {
+    /// Application id, such as `bmux`.
+    pub app: String,
+}
+
+/// The repository configured for an application.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppRepository {
+    /// Directory as configured, absent when none is configured for the application. A
+    /// leading `~/` is left for the caller to expand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// The single long-lived session that triages new feedback.

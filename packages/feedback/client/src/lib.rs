@@ -12,9 +12,13 @@
 //! dispatcher ([`worker`]) delivers whatever is still queued, with backoff and across
 //! restarts. [`ensure_intake_session`], [`submit_generation`] and [`wait_for_reply`] are the
 //! parts of one delivery.
+//!
+//! [`create_work_session`] and [`submit_work`] start an agent session that investigates or fixes items and records its
+//! outcome back on them.
 
 pub mod dispatch;
 mod intake;
+mod work;
 pub mod worker;
 
 use bcode_client::BcodeClient;
@@ -34,6 +38,10 @@ pub use dispatch::{
 pub use intake::{
     IntakeReceipt, SubmitFailure, ensure_intake_session, final_reply, intake_context,
     submit_generation, submit_to_intake, turn_text, wait_for_reply,
+};
+pub use work::{
+    WorkItem, WorkMode, WorkRequest, WorkStart, app_repository, create_work_session,
+    load_work_item, started_note, submit_work, work_prompt, work_title,
 };
 
 /// Failure of a feedback call.
@@ -57,6 +65,9 @@ pub enum FeedbackClientError {
     /// The intake session could not be created, reached, or used.
     #[error("{0}")]
     Intake(String),
+    /// A session working on feedback could not be created or started.
+    #[error("{0}")]
+    Work(String),
 }
 
 impl FeedbackClientError {
@@ -68,6 +79,7 @@ impl FeedbackClientError {
             Self::Service { code, .. } => code,
             Self::Invalid(_) => "invalid_request",
             Self::Intake(_) => "feedback_intake_failed",
+            Self::Work(_) => "feedback_work_failed",
         }
     }
 }

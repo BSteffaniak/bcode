@@ -628,27 +628,8 @@ async fn dispatch_selected_cli(
             .unwrap_or_else(|| plugin.invoke(subcommand_matches.clone()))
             .await
             .map_err(CliError::PluginCli)?;
-        match outcome.host_action {
-            Some(bcode_plugin_sdk::StaticCliHostAction::OpenTuiSurface {
-                surface_kind,
-                repo_path,
-                options,
-            }) => {
-                let repo_path = resolve_surface_repo_path(repo_path)?;
-                let surface: std::pin::Pin<
-                    Box<dyn std::future::Future<Output = Result<(), CliError>>>,
-                > = Box::pin(run_plugin_surface_in_shell(
-                    surface_kind,
-                    repo_path,
-                    options,
-                ));
-                surface.await?;
-            }
-            Some(bcode_plugin_sdk::StaticCliHostAction::AttachSession { session_id }) => {
-                ensure_server_running().await?;
-                attach_session(session_id).await?;
-            }
-            None => {}
+        if let Some(action) = outcome.host_action {
+            Box::pin(perform_static_host_action(action, execution)).await?;
         }
         return Ok(());
     }
@@ -661,6 +642,49 @@ async fn dispatch_selected_cli(
         eprintln!("bcode: startup report flush failed; report may be incomplete");
     }
     result
+}
+
+/// Perform the host action a statically linked plugin command asked for.
+#[allow(clippy::future_not_send)] // Interactive screens retain foreground terminal ownership.
+async fn perform_static_host_action(
+    action: bcode_plugin_sdk::StaticCliHostAction,
+    execution: bcode_plugin_sdk::StaticCliExecution,
+) -> Result<(), CliError> {
+    match action {
+        bcode_plugin_sdk::StaticCliHostAction::OpenTuiSurface {
+            surface_kind,
+            repo_path,
+            options,
+        } => {
+            let repo_path = resolve_surface_repo_path(repo_path)?;
+            let surface: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<(), CliError>>>,
+            > = Box::pin(run_plugin_surface_in_shell(
+                surface_kind,
+                repo_path,
+                options,
+            ));
+            surface.await?;
+        }
+        bcode_plugin_sdk::StaticCliHostAction::AttachSession { session_id } => {
+            ensure_server_running().await?;
+            attach_session(session_id).await?;
+        }
+        bcode_plugin_sdk::StaticCliHostAction::OpenSessionTui { session_id } => {
+            ensure_server_running().await?;
+            Box::pin(run_selected_tui(
+                Some(session_id),
+                None,
+                None,
+                execution_mode_launch_options(
+                    execution.bypasses_permissions(),
+                    execution.disables_tools(),
+                ),
+            ))
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 const fn startup_error_summary(error: &CliError) -> &'static str {

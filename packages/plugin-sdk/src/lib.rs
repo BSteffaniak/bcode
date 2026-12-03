@@ -2470,6 +2470,12 @@ pub enum StaticCliHostAction {
         /// Session to attach.
         session_id: bcode_session_models::SessionId,
     },
+    /// Open a session selected by the plugin in the host TUI, under the launch's execution
+    /// mode.
+    OpenSessionTui {
+        /// Session to open.
+        session_id: bcode_session_models::SessionId,
+    },
 }
 
 /// Result of a statically linked plugin CLI invocation.

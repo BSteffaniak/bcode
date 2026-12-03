@@ -32,7 +32,13 @@ async fn main() -> ExitCode {
         }
     };
     match bcode_feedback_cli::run(cli, installed.client()).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(outcome) => {
+            // This executable has no terminal interface; the session keeps running.
+            if let Some(session) = outcome.open_session {
+                println!("  Open it:  bcode tui {session}");
+            }
+            ExitCode::SUCCESS
+        }
         Err(error) => {
             eprintln!("bcode-feedback: {error}");
             ExitCode::FAILURE

@@ -1,6 +1,7 @@
 use bcode_feedback_models::{
-    Actor, FEEDBACK_SERVICE_INTERFACE_ID, Facet, FeedbackItem, FeedbackPage, FeedbackStatus,
-    OP_GET, OP_LIST, OP_RECORD, OP_SET_STATUS, RecordFeedbackRequest, SetFeedbackStatusRequest,
+    Actor, AppRepository, AppRepositoryRequest, FEEDBACK_SERVICE_INTERFACE_ID, Facet, FeedbackItem,
+    FeedbackPage, FeedbackStatus, OP_APP_REPOSITORY, OP_GET, OP_LIST, OP_RECORD, OP_SET_STATUS,
+    RecordFeedbackRequest, SetFeedbackStatusRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{ToolInvocationRequest, ToolInvocationResponse};
@@ -204,6 +205,29 @@ fn configuration_can_withhold_agent_resolution() {
         json!({"agent_resolution": "disabled"}),
     );
     assert!(result.is_error);
+}
+
+#[test]
+fn configuration_maps_applications_to_repositories() {
+    let (_dir, mut plugin) = plugin();
+    let config = json!({"repos": {"bmux": " ~/src/bmux ", "blank": ""}});
+    let mut repository = |app: &str| -> AppRepository {
+        let response = plugin.invoke_service(context_with_config(
+            FEEDBACK_SERVICE_INTERFACE_ID,
+            OP_APP_REPOSITORY,
+            &AppRepositoryRequest { app: app.into() },
+            config.clone(),
+        ));
+        assert!(response.error.is_none(), "{:?}", response.error);
+        serde_json::from_slice(&response.payload).unwrap()
+    };
+    assert_eq!(repository("bmux").path.as_deref(), Some("~/src/bmux"));
+    assert_eq!(
+        repository("blank").path,
+        None,
+        "an empty entry is no mapping"
+    );
+    assert_eq!(repository("bcode").path, None);
 }
 
 #[test]
