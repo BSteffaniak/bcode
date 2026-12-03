@@ -690,6 +690,7 @@ impl WorktreeCommandSurface {
             attach_session_id: self.session_id,
             new_session: self.session_id.is_none(),
             no_setup: false,
+            unique_name: false,
         };
         let config_paths = bcode_config::default_config_paths_from(&self.repo_path);
         let config = match bcode_config::load_config_from_paths(&config_paths) {

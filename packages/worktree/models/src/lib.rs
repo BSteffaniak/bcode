@@ -93,6 +93,10 @@ pub struct WorktreeCreateRequest {
     /// Disable automatic setup for this request.
     #[serde(default)]
     pub no_setup: bool,
+    /// When the path or branch derived from `name` is already taken, use the first free
+    /// `name-2`, `name-3`, and so on. Applies only when neither `path` nor a branch is given.
+    #[serde(default)]
+    pub unique_name: bool,
 }
 
 /// Worktree creation operation phase.

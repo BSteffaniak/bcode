@@ -4172,6 +4172,7 @@ async fn create_blims_task_worktree(
             attach_session_id: None,
             new_session: true,
             no_setup: false,
+            unique_name: false,
         })
         .await
         .map_err(Into::into)

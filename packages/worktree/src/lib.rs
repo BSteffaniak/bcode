@@ -150,7 +150,14 @@ pub fn create_worktree(
         .into_iter()
         .find(|worktree| worktree.is_main)
         .map_or_else(|| current_repo_root.clone(), |worktree| worktree.path);
-    let slug = slugify(&request.name);
+    let mut slug = slugify(&request.name);
+    if request.unique_name
+        && request.path.is_none()
+        && request.branch.is_none()
+        && request.new_branch.is_none()
+    {
+        slug = free_slug(config, &repo, &repo_root, &slug, request.detach)?;
+    }
     let path = request.path.clone().map_or_else(
         || configured_worktree_root(config, &repo_root).join(&slug),
         |path| resolve_path(&repo_root, &path),
@@ -266,6 +273,45 @@ pub fn remove_worktree(
     Ok(WorktreeRemoveResponse {
         path: path.to_path_buf(),
     })
+}
+
+/// Most suffixes tried for a unique name.
+const MAX_NAME_SUFFIX: u32 = 1000;
+
+/// `slug`, or the first `slug-N` whose derived path and branch are both free.
+fn free_slug(
+    config: &BcodeConfig,
+    repo: &worktree_setup_git::Repository,
+    repo_root: &Path,
+    slug: &str,
+    detach: bool,
+) -> Result<String, WorktreeError> {
+    let branches: std::collections::BTreeSet<String> =
+        worktree_setup_git::get_local_branches(repo)?
+            .into_iter()
+            .collect();
+    let registered: Vec<PathBuf> = get_worktrees(repo)?
+        .into_iter()
+        .map(|worktree| worktree.path)
+        .collect();
+    let root = configured_worktree_root(config, repo_root);
+    for suffix in 1..=MAX_NAME_SUFFIX {
+        let candidate = if suffix == 1 {
+            slug.to_owned()
+        } else {
+            format!("{slug}-{suffix}")
+        };
+        let path = root.join(&candidate);
+        let branch = format!("{}{candidate}", config.worktree.branch_prefix);
+        let taken =
+            path.exists() || registered.contains(&path) || (!detach && branches.contains(&branch));
+        if !taken {
+            return Ok(candidate);
+        }
+    }
+    Err(WorktreeError::InvalidRequest(format!(
+        "no free worktree name for {slug}"
+    )))
 }
 
 fn validate_create_request(request: &WorktreeCreateRequest) -> Result<(), WorktreeError> {
@@ -612,6 +658,7 @@ mod tests {
             attach_session_id: None,
             new_session: false,
             no_setup: true,
+            unique_name: false,
         }
     }
 
@@ -978,6 +1025,31 @@ mod tests {
                 .canonicalize()
                 .expect("current worktree canonical"),
             leaf.canonicalize().expect("leaf canonical")
+        );
+    }
+
+    #[test]
+    fn unique_names_skip_taken_paths_and_leftover_branches() {
+        let repo = TempRepo::init();
+        let config = bcode_config::BcodeConfig::default();
+        let mut request = create_request("fb-7");
+        request.unique_name = true;
+
+        let first = create_worktree(&config, &request, &repo.root).expect("first worktree");
+        assert_eq!(first.branch.as_deref(), Some("bcode/fb-7"));
+        let second = create_worktree(&config, &request, &repo.root).expect("second worktree");
+        assert_eq!(second.branch.as_deref(), Some("bcode/fb-7-2"));
+        assert!(second.path.ends_with(".bcode/worktrees/fb-7-2"));
+
+        // Removing a worktree keeps its branch, which still takes the name.
+        remove_worktree(&repo.root, &second.path, true).expect("removed");
+        let third = create_worktree(&config, &request, &repo.root).expect("third worktree");
+        assert_eq!(third.branch.as_deref(), Some("bcode/fb-7-3"));
+
+        request.unique_name = false;
+        assert!(
+            create_worktree(&config, &request, &repo.root).is_err(),
+            "without unique_name a taken name still fails"
         );
     }
 

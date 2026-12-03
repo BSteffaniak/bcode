@@ -160,6 +160,7 @@ async fn create(
             attach_session_id: args.session,
             new_session: args.new_session,
             no_setup: args.no_setup,
+            unique_name: false,
         })
         .await
         .map_err(|error| error.to_string())?;

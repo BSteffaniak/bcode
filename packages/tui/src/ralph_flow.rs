@@ -176,6 +176,7 @@ pub async fn execute_root_start(
             attach_session_id: None,
             new_session: true,
             no_setup: false,
+            unique_name: false,
         })
         .await?;
     let work_area_session_id = work_area

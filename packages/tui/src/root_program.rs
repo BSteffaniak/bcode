@@ -2077,6 +2077,7 @@ impl BcodeRuntimeModel {
                                 new_session: target
                                     == super::wt_create_dialog::WorktreeCreateTarget::NewSession,
                                 no_setup: false,
+                                unique_name: false,
                             },
                         });
                     self.chat.app.set_status("creating worktree…".to_owned());
