@@ -292,6 +292,7 @@ fn fix_prompt_carries_the_whole_item_and_how_to_record_the_outcome() {
         crate::WorkRequest {
             mode: crate::WorkMode::Fix,
             directory: std::path::Path::new("/src/bdata"),
+            worktree: None,
             instructions: Some("start in the clipboard module"),
         },
         Some(session),
@@ -334,6 +335,7 @@ fn investigate_prompt_records_findings_without_resolving() {
         crate::WorkRequest {
             mode: crate::WorkMode::Investigate,
             directory: std::path::Path::new("/src/bdata"),
+            worktree: None,
             instructions: None,
         },
         None,
@@ -344,6 +346,42 @@ fn investigate_prompt_records_findings_without_resolving() {
     assert!(prompt.contains("Leave its status unchanged"));
     assert!(!prompt.contains("agent_resolved"));
     assert!(!prompt.contains("direction"));
+    assert!(
+        prompt.contains("bcode feedback resolve <id> --note"),
+        "a printed prompt tells an outside agent how to resolve"
+    );
+}
+
+#[test]
+fn work_in_a_worktree_is_named_after_the_items_and_says_where() {
+    let worktree = crate::WorkWorktree {
+        repository: "/src/bdata".into(),
+        path: "/src/bdata/.bcode/worktrees/fb-7".into(),
+        branch: Some("bcode/fb-7".into()),
+    };
+    let request = crate::WorkRequest {
+        mode: crate::WorkMode::Fix,
+        directory: &worktree.path,
+        worktree: Some(&worktree),
+        instructions: None,
+    };
+    let session: bcode_session_models::SessionId =
+        "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    let prompt = crate::work_prompt(&[work_item()], request, Some(session));
+    assert!(prompt.contains(
+        "Work in the worktree /src/bdata/.bcode/worktrees/fb-7 (branch bcode/fb-7) of /src/bdata"
+    ));
+    assert!(
+        !prompt.contains("bcode feedback resolve"),
+        "sessions use feedback.* tools"
+    );
+    let note = crate::started_note(request, session);
+    assert!(note.contains("the worktree /src/bdata/.bcode/worktrees/fb-7 (branch bcode/fb-7)"));
+    assert!(note.contains(&format!("bcode tui {session}")));
+    assert_eq!(crate::worktree_name(&[work_item()]), "fb-7");
+    let mut other = work_item();
+    other.item.id = FeedbackId(9);
+    assert_eq!(crate::worktree_name(&[work_item(), other]), "fb-7-fb-9");
 }
 
 #[test]

@@ -25,9 +25,10 @@ use bcode_client::BcodeClient;
 use bcode_feedback_models::{
     AnswerFeedbackRequest, AttachFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest,
     FEEDBACK_PLUGIN_ID, FEEDBACK_SERVICE_INTERFACE_ID, FeedbackItem, FeedbackPage, FeedbackQuery,
-    GetFeedbackRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_ANSWER, OP_ATTACH, OP_DETACH,
-    OP_EDIT, OP_GET, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD, OP_SET_STATUS, OP_UPDATE,
-    RecordFeedbackRequest, SetFeedbackStatusRequest, UpdateFeedbackRequest,
+    GetFeedbackRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_AGENT_NOTE, OP_ANSWER,
+    OP_ATTACH, OP_DETACH, OP_EDIT, OP_GET, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD, OP_RESOLVE,
+    OP_SET_STATUS, OP_UPDATE, RecordFeedbackRequest, ResolveFeedbackRequest,
+    SetFeedbackStatusRequest, UpdateFeedbackRequest,
 };
 
 pub use bcode_feedback_models::MAX_APP_INSTRUCTIONS_BYTES;
@@ -40,8 +41,9 @@ pub use intake::{
     submit_generation, submit_to_intake, turn_text, wait_for_reply,
 };
 pub use work::{
-    WorkItem, WorkMode, WorkRequest, WorkStart, app_repository, create_work_session,
-    load_work_item, started_note, submit_work, work_prompt, work_title,
+    WorkItem, WorkMode, WorkRequest, WorkStart, WorkWorktree, app_repository, create_work_session,
+    create_work_worktree, load_work_item, started_note, submit_work, work_prompt, work_title,
+    worktree_name,
 };
 
 /// Failure of a feedback call.
@@ -183,6 +185,38 @@ pub async fn note(
         .validate()
         .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
     call(client, OP_NOTE, request).await
+}
+
+/// Add a note written by an agent; it is recorded as the agent's whatever `request.actor`
+/// says.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for an empty or oversized note, or [`call`]'s errors.
+pub async fn agent_note(
+    client: &BcodeClient,
+    request: &NoteFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_AGENT_NOTE, request).await
+}
+
+/// Mark an item resolved by an agent, with how it was resolved, the session and commits, so
+/// it waits for the person to verify it.
+///
+/// # Errors
+/// [`FeedbackClientError::Invalid`] for an empty note or malformed references, or [`call`]'s
+/// errors, including `forbidden` when configuration withholds agent resolution or a person
+/// already verified or dismissed the item.
+pub async fn resolve(
+    client: &BcodeClient,
+    request: &ResolveFeedbackRequest,
+) -> Result<FeedbackItem, FeedbackClientError> {
+    request
+        .validate()
+        .map_err(|error| FeedbackClientError::Invalid(error.to_string()))?;
+    call(client, OP_RESOLVE, request).await
 }
 
 /// Answer a triage question as the person.

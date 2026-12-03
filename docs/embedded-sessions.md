@@ -133,7 +133,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.
   Requests run concurrently; responses are matched by id.
-* Versions: `BRIDGE_PROTOCOL_VERSION` is 3 and the window is the current version and up to two
+* Versions: `BRIDGE_PROTOCOL_VERSION` is 4 and the window is the current version and up to two
   earlier ones (`VersionRange::supported()`). `hello` must come first (`hello_required`
   otherwise); it returns the highest shared version, the bridge's window and the Bcode version,
   or `version_mismatch` with a message naming both ranges and whether to update the application
@@ -156,6 +156,10 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   a triage question), `feedback_update` (set title, category, severity, tags or facets; set fields
   win over later triage), `feedback_detach` and `feedback_triage` (triage again). Notes and
   removals through the bridge always act for the person.
+  Protocol 4 adds what an application's agent records about its own work: `feedback_agent_note`
+  (a note attributed to an agent) and `feedback_resolve` (mark an item `agent_resolved` as an
+  agent, with a note, optional session and commits, so it waits for the person to verify).
+  Verifying and dismissing stay the person's.
   Events: `observation`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
   `tools_lost`.
 * Every operation is an adapter over an existing daemon application operation through an

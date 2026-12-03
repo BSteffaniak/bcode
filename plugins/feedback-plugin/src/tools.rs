@@ -32,6 +32,16 @@ const READ_ONLY: [&str; 2] = [SEARCH, GET];
 /// Plugin configuration key that, set to `"disabled"`, stops agents resolving feedback.
 const AGENT_RESOLUTION_KEY: &str = "agent_resolution";
 
+/// Whether configuration stops agents resolving feedback.
+pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
+    context
+        .config
+        .config
+        .get(AGENT_RESOLUTION_KEY)
+        .and_then(Value::as_str)
+        == Some("disabled")
+}
+
 pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> ServiceResponse {
     match context.request.operation.as_str() {
         bcode_tool::OP_LIST_TOOLS => ServiceResponse::json(
@@ -57,12 +67,7 @@ pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> Se
             let Ok(request) = context.request.payload_json::<ToolInvocationRequest>() else {
                 return ServiceResponse::error("invalid_request", "invalid feedback tool call");
             };
-            let agent_resolution_disabled = context
-                .config
-                .config
-                .get(AGENT_RESOLUTION_KEY)
-                .and_then(Value::as_str)
-                == Some("disabled");
+            let agent_resolution_disabled = agent_resolution_disabled(context);
             let result = run(plugin, &request, agent_resolution_disabled);
             ServiceResponse::json(&ToolInvocationResponse {
                 is_error: result.is_err(),

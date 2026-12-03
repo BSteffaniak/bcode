@@ -606,6 +606,12 @@ impl Bridge {
             BridgeRequest::FeedbackTriage { id } => {
                 feedback_item(bcode_feedback_client::request_triage(client, id).await)
             }
+            BridgeRequest::FeedbackAgentNote { note } => {
+                feedback_item(bcode_feedback_client::agent_note(client, &note).await)
+            }
+            BridgeRequest::FeedbackResolve { resolve } => {
+                feedback_item(bcode_feedback_client::resolve(client, &resolve).await)
+            }
             BridgeRequest::OpenCommand { session_id: id } => {
                 session_id(&id)?;
                 Ok(BridgeResponse::Command {

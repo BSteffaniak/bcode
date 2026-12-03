@@ -15,6 +15,7 @@ bcode_client          = { workspace = true }
 bcode_config          = { workspace = true }
 bcode_feedback_models = { workspace = true }
 bcode_session_models  = { workspace = true }
+bcode_worktree_models = { workspace = true }
 serde                 = { workspace = true, features = ["derive", "std"] }
 serde_json            = { workspace = true, features = ["std"] }
 thiserror             = { workspace = true }

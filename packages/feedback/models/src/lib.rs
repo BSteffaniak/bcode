@@ -84,6 +84,14 @@ pub const OP_STARTED_TRIAGES: &str = "started_triages";
 /// Record that an item's intake turn ended without triaging it: [`TriageTurnEndedRequest`] →
 /// [`FeedbackItem`].
 pub const OP_TRIAGE_TURN_ENDED: &str = "triage_turn_ended";
+/// Mark an item resolved by an agent: [`ResolveFeedbackRequest`] → [`FeedbackItem`].
+///
+/// For agents outside a Bcode session, such as another coding agent using the command line.
+/// Recorded as [`Actor::Agent`]; it never verifies or dismisses.
+pub const OP_RESOLVE: &str = "resolve";
+/// Add a note written by an agent: [`NoteFeedbackRequest`] → [`FeedbackItem`], recorded as
+/// [`Actor::Agent`] whatever the request's actor says.
+pub const OP_AGENT_NOTE: &str = "agent_note";
 /// The repository configured for an application, where agents work on its feedback:
 /// [`AppRepositoryRequest`] → [`AppRepository`].
 pub const OP_APP_REPOSITORY: &str = "app_repository";
@@ -763,6 +771,45 @@ impl SetFeedbackStatusRequest {
             .iter()
             .chain(&self.commits)
             .try_for_each(|reference| validate_reference(reference))
+    }
+}
+
+/// Mark an item resolved by an agent, for the person to verify.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveFeedbackRequest {
+    /// The item.
+    pub id: FeedbackId,
+    /// How it was resolved and how to verify it.
+    pub note: String,
+    /// Session that did the work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Commits that fixed it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<String>,
+}
+
+impl ResolveFeedbackRequest {
+    /// The status change this resolution makes: `agent_resolved`, by an agent.
+    #[must_use]
+    pub fn status_request(&self) -> SetFeedbackStatusRequest {
+        SetFeedbackStatusRequest {
+            id: self.id,
+            status: FeedbackStatus::AgentResolved,
+            actor: Actor::Agent,
+            note: Some(self.note.clone()),
+            session_id: self.session_id.clone(),
+            commits: self.commits.clone(),
+        }
+    }
+
+    /// Check every bound.
+    ///
+    /// # Errors
+    /// [`FeedbackValidationError::InvalidNote`] for an empty or oversized note, or
+    /// [`FeedbackValidationError::InvalidReference`] for out-of-bounds references.
+    pub fn validate(&self) -> Result<(), FeedbackValidationError> {
+        self.status_request().validate()
     }
 }
 

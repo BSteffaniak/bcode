@@ -12,6 +12,9 @@ use bcode_session_bridge::models::bcode_feedback_models::{
 use bcode_session_bridge::models::{ToolDescriptor, ToolOutcome, ToolPolicy, VersionRange};
 use support::{bridge, connect, invocation, start_daemon};
 
+/// Tests that point the process-wide state location at their daemon take turns.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn capture_tool() -> ToolDescriptor {
     ToolDescriptor {
         name: "test-app.capture".into(),
@@ -34,6 +37,7 @@ fn feedback_plugin() -> (bcode_plugin::StaticBundledPlugin, &'static str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_records_feedback_offers_its_tools_to_triage_and_attaches_the_result() {
+    let _serial = SERIAL.lock().await;
     let daemon = start_daemon(vec![feedback_plugin()]).await;
     let locations = bcode_config::resolve_state_location_set_with_environment(
         &bcode_config::StateConfig::default(),
@@ -152,10 +156,124 @@ async fn an_app_records_feedback_offers_its_tools_to_triage_and_attaches_the_res
     daemon.stop().await;
 }
 
+/// Point this process's state location at the test daemon's, where the plugin keeps its store.
+fn use_daemon_state(daemon: &support::Daemon) -> bcode_config::StateLocationGuard {
+    let locations = bcode_config::resolve_state_location_set_with_environment(
+        &bcode_config::StateConfig::default(),
+        &bcode_config::StateLocationSelection {
+            root: Some(daemon.directory.path().join("state")),
+            profile: None,
+        },
+        &bcode_config::ConfigEnvironmentSnapshot::new(
+            std::collections::BTreeMap::new(),
+            daemon.directory.path().to_path_buf(),
+        ),
+    )
+    .expect("locations");
+    bcode_config::push_process_state_location(locations.primary())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_apps_agent_notes_and_resolves_feedback_as_an_agent() {
+    use bcode_session_bridge::models::bcode_feedback_models::{
+        Actor, FeedbackChange, FeedbackStatus, NoteFeedbackRequest, ResolveFeedbackRequest,
+    };
+    let _serial = SERIAL.lock().await;
+    let daemon = start_daemon(vec![feedback_plugin()]).await;
+    let _state = use_daemon_state(&daemon);
+    let (app, _events) = bridge(&daemon).await;
+    let id = app
+        .feedback_record(RecordFeedbackRequest {
+            app: "test-app".into(),
+            text: "export drops the last row".into(),
+            facets: Vec::new(),
+        })
+        .await
+        .expect("record")
+        .item
+        .id;
+
+    let noted = app
+        .feedback_agent_note(NoteFeedbackRequest {
+            id,
+            actor: Actor::User,
+            text: "off-by-one in the paging loop".into(),
+            retriage: false,
+        })
+        .await
+        .expect("agent note");
+    let note = noted.history.last().expect("note event");
+    assert_eq!(note.by, Actor::Agent, "an agent note is the agent's");
+    assert!(matches!(&note.change, FeedbackChange::Note { text } if text.contains("off-by-one")));
+
+    let resolved = app
+        .feedback_resolve(ResolveFeedbackRequest {
+            id,
+            note: "fixed the loop bound; export a 3-row table to verify".into(),
+            session_id: Some("claude-code-run-7".into()),
+            commits: vec!["abc1234".into()],
+        })
+        .await
+        .expect("resolve");
+    assert_eq!(resolved.status, FeedbackStatus::AgentResolved);
+    let change = resolved.status_change.expect("status change");
+    assert_eq!(change.by, Actor::Agent);
+    assert_eq!(change.session_id.as_deref(), Some("claude-code-run-7"));
+    assert_eq!(change.commits, vec!["abc1234".to_owned()]);
+    let inbox = app
+        .feedback_list(FeedbackQuery {
+            statuses: [FeedbackStatus::AgentResolved].into(),
+            ..FeedbackQuery::default()
+        })
+        .await
+        .expect("list");
+    assert_eq!(inbox.items.len(), 1, "it waits for the person to verify");
+
+    let empty = app
+        .feedback_resolve(ResolveFeedbackRequest {
+            id,
+            note: " ".into(),
+            session_id: None,
+            commits: Vec::new(),
+        })
+        .await
+        .expect_err("a resolution says how");
+    assert!(empty.to_string().contains("invalid_request"), "{empty}");
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_feedback_requests_need_protocol_four() {
+    use bcode_session_bridge::models::bcode_feedback_models::{FeedbackId, ResolveFeedbackRequest};
+    let daemon = start_daemon(Vec::new()).await;
+    let (app, _events) = connect(&daemon, VersionRange::supported(), VersionRange::exactly(3))
+        .await
+        .expect("protocol 3 connects");
+    let refused = app
+        .feedback_resolve(ResolveFeedbackRequest {
+            id: FeedbackId(1),
+            note: "done".into(),
+            session_id: None,
+            commits: Vec::new(),
+        })
+        .await
+        .expect_err("protocol 3 has no agent resolution");
+    assert!(
+        refused.to_string().contains("unsupported_request"),
+        "{refused}"
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn feedback_requests_need_protocol_two() {
     let daemon = start_daemon(Vec::new()).await;
-    let (app, _events) = connect(&daemon, VersionRange::supported(), VersionRange::exactly(1))
+    // A bridge whose window still reaches protocol 1.
+    let window = VersionRange {
+        min: 1,
+        max: VersionRange::supported().max,
+    };
+    let (app, _events) = connect(&daemon, window, VersionRange::exactly(1))
         .await
         .expect("protocol 1 connects");
     let refused = app

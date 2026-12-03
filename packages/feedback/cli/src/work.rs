@@ -17,6 +17,7 @@ use crate::{Execution, RunOutcome, text};
 
 /// Arguments of `feedback fix` and `feedback investigate`.
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)] // Independent command-line flags.
 pub struct WorkArgs {
     /// Item ids, such as fb-12. Several items share one session, worked on in order.
     #[arg(required = true, num_args = 1..=MAX_WORK_ITEMS)]
@@ -43,6 +44,12 @@ pub struct WorkArgs {
         requires = "headless"
     )]
     pub wait: Option<u64>,
+    /// `fix` only: work directly in the repository instead of a new worktree. By default
+    /// `fix` creates a worktree and branch named after the items (such as `fb-7`, suffixed
+    /// when taken) as Bcode's worktree configuration and the repository's setup say;
+    /// `investigate` changes no files and always works in the repository.
+    #[arg(long)]
+    pub no_worktree: bool,
     /// Print the prompt the agent would get and start nothing, to hand it to another agent.
     #[arg(long, conflicts_with_all = ["headless", "wait"])]
     pub print_prompt: bool,
@@ -58,32 +65,42 @@ pub async fn work(
     mode: WorkMode,
     execution: Execution,
 ) -> Result<RunOutcome, String> {
-    let mut items = Vec::with_capacity(args.ids.len());
-    for id in &args.ids {
-        if items.iter().any(|work: &WorkItem| work.item.id == *id) {
-            continue;
-        }
-        items.push(
-            feedback::load_work_item(client, *id)
-                .await
-                .map_err(|error| format!("{id}: {error}"))?,
-        );
-    }
-    let directory = directory(client, args.repo.as_deref(), &items, mode).await?;
-    let request = WorkRequest {
-        mode,
-        directory: &directory,
-        instructions: args.instructions.as_deref(),
-    };
+    let items = load(client, &args.ids).await?;
+    let repository = directory(client, args.repo.as_deref(), &items, mode).await?;
     if args.print_prompt {
+        let request = WorkRequest {
+            mode,
+            directory: &repository,
+            worktree: None,
+            instructions: args.instructions.as_deref(),
+        };
         let prompt = feedback::work_prompt(&items, request, None);
         if args.json {
-            return print_json(&json!({ "directory": directory, "prompt": prompt }))
+            return print_json(&json!({ "directory": repository, "prompt": prompt }))
                 .map(|()| RunOutcome::default());
         }
         print!("{prompt}");
         return Ok(RunOutcome::default());
     }
+    // Only fixing changes files, so only fixing gets a worktree of its own.
+    let worktree = if mode == WorkMode::Fix && !args.no_worktree {
+        Some(
+            feedback::create_work_worktree(client, &items, &repository)
+                .await
+                .map_err(text)?,
+        )
+    } else {
+        None
+    };
+    let directory = worktree
+        .as_ref()
+        .map_or_else(|| repository.clone(), |worktree| worktree.path.clone());
+    let request = WorkRequest {
+        mode,
+        directory: &directory,
+        worktree: worktree.as_ref(),
+        instructions: args.instructions.as_deref(),
+    };
     // Opening the session needs a terminal; without one it runs in the background.
     let headless = args.headless || args.json || !std::io::stdout().is_terminal();
     let session_id = feedback::create_work_session(client, &items, mode, &directory)
@@ -114,48 +131,101 @@ pub async fn work(
     for (id, error) in &started.unnoted {
         eprintln!("{id}: could not note the session on the item: {error}");
     }
-    let ids: Vec<String> = items.iter().map(|work| work.item.id.to_string()).collect();
     let reply = match (args.wait, watcher.as_mut()) {
         (Some(seconds), Some(watcher)) => {
             wait(client, watcher, &started, Duration::from_secs(seconds)).await
         }
         _ => None,
     };
-    if args.json {
+    report(
+        &items,
+        request,
+        &started,
+        reply.as_deref(),
+        args.json,
+        headless,
+    )
+}
+
+/// The items, each once, in the order given.
+async fn load(client: &BcodeClient, ids: &[FeedbackId]) -> Result<Vec<WorkItem>, String> {
+    let mut items: Vec<WorkItem> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if items.iter().any(|work| work.item.id == *id) {
+            continue;
+        }
+        items.push(
+            feedback::load_work_item(client, *id)
+                .await
+                .map_err(|error| format!("{id}: {error}"))?,
+        );
+    }
+    Ok(items)
+}
+
+/// Say what started, and ask the host to open the session unless it runs in the background.
+fn report(
+    items: &[WorkItem],
+    request: WorkRequest<'_>,
+    started: &feedback::WorkStart,
+    reply: Option<&str>,
+    json: bool,
+    headless: bool,
+) -> Result<RunOutcome, String> {
+    let session_id = started.session_id;
+    let ids: Vec<String> = items.iter().map(|work| work.item.id.to_string()).collect();
+    if json {
         print_json(&json!({
             "session_id": session_id,
             "turn_id": started.turn_id,
-            "mode": mode.verb(),
+            "mode": request.mode.verb(),
             "items": ids,
-            "directory": directory,
+            "directory": request.directory,
+            "worktree": request.worktree.map(|worktree| json!({
+                "path": worktree.path,
+                "branch": worktree.branch,
+                "repository": worktree.repository,
+            })),
             "reply": reply,
         }))?;
         return Ok(RunOutcome::default());
     }
+    if let Some(worktree) = request.worktree {
+        println!(
+            "Created worktree {}{} from {}",
+            worktree.path.display(),
+            worktree
+                .branch
+                .as_deref()
+                .map(|branch| format!(" on branch {branch}"))
+                .unwrap_or_default(),
+            worktree.repository.display()
+        );
+    }
     println!(
         "Started session {session_id} to {} {} in {}",
-        mode.verb(),
+        request.mode.verb(),
         ids.join(", "),
-        directory.display()
+        request.directory.display()
     );
-    if headless {
-        println!("  Follow it:  bcode tui {session_id}");
-        if let Some(reply) = reply {
-            println!("\n{reply}\n");
-        }
-        match mode {
-            WorkMode::Fix => println!(
-                "  When the agent marks an item resolved it appears in `feedback inbox` to verify."
-            ),
-            WorkMode::Investigate => {
-                println!("  Its findings are recorded as notes: `feedback history <id>`.");
-            }
-        }
-        return Ok(RunOutcome::default());
+    if !headless {
+        return Ok(RunOutcome {
+            open_session: Some(session_id),
+        });
     }
-    Ok(RunOutcome {
-        open_session: Some(session_id),
-    })
+    println!("  Follow it:  bcode tui {session_id}");
+    if let Some(reply) = reply {
+        println!("\n{reply}\n");
+    }
+    match request.mode {
+        WorkMode::Fix => println!(
+            "  When the agent marks an item resolved it appears in `feedback inbox` to verify."
+        ),
+        WorkMode::Investigate => {
+            println!("  Its findings are recorded as notes: `feedback history <id>`.");
+        }
+    }
+    Ok(RunOutcome::default())
 }
 
 /// The agent's reply to the session's first turn, waiting up to `timeout`.

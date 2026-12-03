@@ -1,13 +1,16 @@
 //! Agent sessions that investigate or fix feedback items.
 //!
-//! [`create_work_session`] and [`submit_work`] create an ordinary session in the repository the person chose, submits one
-//! turn whose message carries everything recorded about the items, and notes the session on
-//! each item so `feedback show` and `feedback history` lead to it. The agent records its
-//! outcome with the `feedback.*` tools: a note, then `agent_resolved`, which puts the item in
-//! the person's verification inbox.
+//! [`create_work_worktree`] optionally creates a worktree through Bcode's worktree application
+//! operation, honoring its configuration and the repository's setup. [`create_work_session`]
+//! and [`submit_work`] then create an ordinary session there, submit one turn whose message
+//! carries everything recorded about the items, and note the session on each item, as the
+//! agent, so `feedback show` and `feedback history` lead to it. The agent records its outcome
+//! with the `feedback.*` tools, or `bcode feedback note --as-agent` and `bcode feedback
+//! resolve` outside Bcode: a note, then `agent_resolved`, which puts the item in the person's
+//! verification inbox.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bcode_client::BcodeClient;
 use bcode_feedback_models::{
@@ -55,13 +58,26 @@ pub struct WorkItem {
     pub related: Vec<(FeedbackLink, Option<FeedbackItem>)>,
 }
 
+/// A worktree created for one session's work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkWorktree {
+    /// Repository it was created from.
+    pub repository: PathBuf,
+    /// The worktree.
+    pub path: PathBuf,
+    /// Its branch.
+    pub branch: Option<String>,
+}
+
 /// What one session is asked to do.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkRequest<'a> {
     /// Fix or investigate.
     pub mode: WorkMode,
-    /// Repository the session works in.
+    /// Directory the session works in: the repository, or the worktree made from it.
     pub directory: &'a Path,
+    /// The worktree `directory` is, when one was created for this work.
+    pub worktree: Option<&'a WorkWorktree>,
     /// The person's own direction, such as an approach to take.
     pub instructions: Option<&'a str>,
 }
@@ -134,6 +150,58 @@ pub fn work_title(mode: WorkMode, items: &[WorkItem]) -> String {
                 .join(", ")
         ),
     }
+}
+
+/// The worktree name for `items`: their ids, such as `fb-7` or `fb-7-fb-9`.
+#[must_use]
+pub fn worktree_name(items: &[WorkItem]) -> String {
+    items
+        .iter()
+        .map(|work| work.item.id.to_string())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Create a worktree of `repository` for `items` through Bcode's worktree operation.
+///
+/// It is named after the items and suffixed when that name is taken. Bcode's worktree
+/// configuration chooses its location, branch prefix and base, and the repository's setup is
+/// applied.
+///
+/// # Errors
+/// [`FeedbackClientError::Work`] when the worktree cannot be created.
+pub async fn create_work_worktree(
+    client: &BcodeClient,
+    items: &[WorkItem],
+    repository: &Path,
+) -> Result<WorkWorktree, FeedbackClientError> {
+    let created = client
+        .create_worktree(bcode_worktree_models::WorktreeCreateRequest {
+            name: worktree_name(items),
+            cwd: Some(repository.to_owned()),
+            path: None,
+            branch: None,
+            new_branch: None,
+            base_ref: None,
+            detach: false,
+            force: false,
+            attach_session_id: None,
+            new_session: false,
+            no_setup: false,
+            unique_name: true,
+        })
+        .await
+        .map_err(|error| {
+            FeedbackClientError::Work(format!(
+                "creating a worktree of {}: {error}",
+                repository.display()
+            ))
+        })?;
+    Ok(WorkWorktree {
+        repository: repository.to_owned(),
+        path: created.path,
+        branch: created.branch,
+    })
 }
 
 /// Create the session that will work on `items`, in `directory`.
@@ -216,11 +284,11 @@ pub async fn submit_work(
     for work in items {
         let note = NoteFeedbackRequest {
             id: work.item.id,
-            actor: bcode_feedback_models::Actor::User,
-            text: started_note(request.mode, session_id, request.directory),
+            actor: bcode_feedback_models::Actor::Agent,
+            text: started_note(request, session_id),
             retriage: false,
         };
-        if let Err(error) = crate::note(client, &note).await {
+        if let Err(error) = crate::agent_note(client, &note).await {
             unnoted.push((work.item.id, error.to_string()));
         }
     }
@@ -234,11 +302,30 @@ pub async fn submit_work(
 
 /// The note recorded on each item when a session starts on it.
 #[must_use]
-pub fn started_note(mode: WorkMode, session_id: SessionId, directory: &Path) -> String {
+pub fn started_note(request: WorkRequest<'_>, session_id: SessionId) -> String {
     format!(
         "Agent session {session_id} started to {} this in {}. Open it with `bcode tui {session_id}`.",
-        mode.verb(),
-        directory.display()
+        request.mode.verb(),
+        location(request)
+    )
+}
+
+/// Where a session works, for people and agents.
+fn location(request: WorkRequest<'_>) -> String {
+    request.worktree.map_or_else(
+        || request.directory.display().to_string(),
+        |worktree| {
+            format!(
+                "the worktree {}{} of {}",
+                worktree.path.display(),
+                worktree
+                    .branch
+                    .as_deref()
+                    .map(|branch| format!(" (branch {branch})"))
+                    .unwrap_or_default(),
+                worktree.repository.display()
+            )
+        },
     )
 }
 
@@ -273,16 +360,23 @@ pub fn work_prompt(
     } else {
         "each feedback item below, one at a time"
     };
-    let directory = request.directory.display();
+    let place = match request.worktree {
+        Some(_) => format!(
+            "Work in {}, created for this work; keep your changes and commits there and leave \
+             the main checkout alone.",
+            location(request)
+        ),
+        None => format!("Work in the repository at {}.", request.directory.display()),
+    };
     match request.mode {
         WorkMode::Fix => {
-            let _ = writeln!(out, "Fix {subject}. Work in the repository at {directory}.");
+            let _ = writeln!(out, "Fix {subject}. {place}");
         }
         WorkMode::Investigate => {
             let _ = writeln!(
                 out,
-                "Investigate {subject}. Work in the repository at {directory}. Do not change \
-                 any files: find the cause and the likely fix."
+                "Investigate {subject}. {place} Do not change any files: find the cause and the \
+                 likely fix."
             );
         }
     }
@@ -330,8 +424,9 @@ pub fn work_prompt(
     }
     if session_id.is_none() {
         out.push_str(
-            "Without feedback.* tools, record notes with `bcode feedback note <id> <text>` and \
-             tell the person when an item is ready to verify.\n",
+            "Without feedback.* tools, use the command line instead: `bcode feedback note \
+             --as-agent <id> <text>` for notes, and `bcode feedback resolve <id> --note <summary> \
+             [--commit <sha>]... [--session <id>]` to mark an item agent-resolved.\n",
         );
     }
     if let Some(instructions) = request

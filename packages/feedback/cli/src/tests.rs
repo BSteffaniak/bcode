@@ -305,3 +305,37 @@ fn configured_repositories_expand_the_home_directory() {
         std::path::PathBuf::from("/src/bmux")
     );
 }
+
+#[test]
+fn outside_agents_resolve_and_note_through_the_command_line() {
+    let cli = FeedbackCli::try_parse_from([
+        "feedback",
+        "resolve",
+        "fb-8",
+        "--note",
+        "fixed",
+        "--commit",
+        "abc",
+        "--commit",
+        "def",
+        "--session",
+        "run-1",
+    ])
+    .unwrap();
+    let FeedbackCommand::Resolve(args) = cli.command else {
+        panic!("resolve");
+    };
+    assert_eq!(args.id, FeedbackId(8));
+    assert_eq!(args.commits, vec!["abc", "def"]);
+    assert_eq!(args.session.as_deref(), Some("run-1"));
+    assert!(
+        FeedbackCli::try_parse_from(["feedback", "resolve", "fb-8"]).is_err(),
+        "a resolution needs a note"
+    );
+    let cli =
+        FeedbackCli::try_parse_from(["feedback", "note", "--as-agent", "fb-8", "found", "it"])
+            .unwrap();
+    assert!(matches!(cli.command, FeedbackCommand::Note(ref args) if args.as_agent));
+    let cli = FeedbackCli::try_parse_from(["feedback", "fix", "fb-8", "--no-worktree"]).unwrap();
+    assert!(matches!(cli.command, FeedbackCommand::Fix(ref args) if args.no_worktree));
+}

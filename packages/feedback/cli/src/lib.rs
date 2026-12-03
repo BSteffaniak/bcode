@@ -48,9 +48,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     after_help = "Workflow:\n  \
         submit             record feedback; the intake agent triages it\n  \
         inbox              what waits on you: questions, items ready for an agent, fixes to verify\n  \
-        fix <id>           start an agent that fixes the item and marks it resolved\n  \
+        fix <id>           start an agent, in a new worktree, that fixes the item and marks it resolved\n  \
         investigate <id>   start an agent that records the cause and a proposed fix, changing nothing\n  \
-        verify <id>        confirm an agent's fix, or `reopen <id>`"
+        verify <id>        confirm an agent's fix, or `reopen <id>`\n\n\
+        Agents working outside Bcode record their work with `note --as-agent <id> <text>` and\n\
+        `resolve <id> --note <summary> [--commit <sha>]...`."
 )]
 pub struct FeedbackCli {
     /// What to do.
@@ -82,13 +84,17 @@ pub enum FeedbackCommand {
     },
     /// Start an agent session that fixes items and marks them resolved for you to verify.
     ///
-    /// The session works in the repository given with --repo or configured for the item's
-    /// application, gets everything recorded about the items, and is noted on each item.
-    /// It opens in the TUI unless --headless is given.
+    /// The session works in a new worktree, named after the items, of the repository given
+    /// with --repo or configured for the item's application (--no-worktree works in the
+    /// repository itself). It gets everything recorded about the items and is noted on each
+    /// item. It opens in the TUI unless --headless is given.
     Fix(work::WorkArgs),
     /// Start an agent session that investigates items and records the cause and a proposed
-    /// fix as notes, changing no files.
+    /// fix as notes, changing no files. It works in the repository itself, without a worktree.
     Investigate(work::WorkArgs),
+    /// Mark an item resolved by an agent, for agents working through the command line. It
+    /// waits in `inbox` for you to verify; only you can verify or dismiss.
+    Resolve(editing::ResolveArgs),
     /// Confirm an item is fixed.
     Verify(StatusArgs),
     /// Decide not to act on an item.
@@ -371,6 +377,7 @@ pub async fn run_with_execution(
             json,
         } => editing::detach(client, id, &attachment, json).await,
         FeedbackCommand::Note(args) => editing::note(client, args).await,
+        FeedbackCommand::Resolve(args) => editing::resolve(client, args).await,
         FeedbackCommand::Answer(args) => editing::answer(client, args).await,
         FeedbackCommand::Set(args) => editing::set(client, args).await,
         FeedbackCommand::History { id, json } => editing::history(client, id, json).await,

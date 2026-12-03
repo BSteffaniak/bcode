@@ -72,6 +72,9 @@ pub struct NoteArgs {
     /// Triage again with the note.
     #[arg(long)]
     pub retriage: bool,
+    /// Record the note as an agent's, for agents working through the command line.
+    #[arg(long)]
+    pub as_agent: bool,
     /// Print JSON.
     #[arg(long)]
     pub json: bool,
@@ -310,13 +313,53 @@ pub async fn detach(
 
 pub async fn note(client: &BcodeClient, args: NoteArgs) -> Result<(), String> {
     let note = text_or_stdin(&args.text)?;
-    let item = feedback::note(
+    let request = NoteFeedbackRequest {
+        id: args.id,
+        actor: if args.as_agent {
+            Actor::Agent
+        } else {
+            Actor::User
+        },
+        text: note,
+        retriage: args.retriage,
+    };
+    let item = if args.as_agent {
+        feedback::agent_note(client, &request).await
+    } else {
+        feedback::note(client, &request).await
+    }
+    .map_err(text)?;
+    render::changed(&item, args.json)
+}
+
+/// Arguments of `feedback resolve`.
+#[derive(Debug, Args)]
+pub struct ResolveArgs {
+    /// Item id, such as fb-12.
+    pub id: FeedbackId,
+    /// How it was resolved and how to verify it.
+    #[arg(long, value_name = "TEXT")]
+    pub note: String,
+    /// A commit that fixed it (repeatable).
+    #[arg(long = "commit", value_name = "SHA")]
+    pub commits: Vec<String>,
+    /// The session, or other agent run, that did the work.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Print JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `feedback resolve`: mark an item resolved by an agent, for the person to verify.
+pub async fn resolve(client: &BcodeClient, args: ResolveArgs) -> Result<(), String> {
+    let item = feedback::resolve(
         client,
-        &NoteFeedbackRequest {
+        &bcode_feedback_models::ResolveFeedbackRequest {
             id: args.id,
-            actor: Actor::User,
-            text: note,
-            retriage: args.retriage,
+            note: args.note,
+            session_id: args.session,
+            commits: args.commits,
         },
     )
     .await

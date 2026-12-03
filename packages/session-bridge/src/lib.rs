@@ -811,6 +811,33 @@ impl BridgeClient {
             .await
     }
 
+    /// Add a note written by an agent; it is recorded as the agent's (protocol 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection.
+    pub async fn feedback_agent_note(
+        &self,
+        note: models::bcode_feedback_models::NoteFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackAgentNote { note })
+            .await
+    }
+
+    /// Mark a feedback item resolved by an agent, for the person to verify (protocol 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns a transport error, or the feedback service's rejection, including `forbidden`
+    /// when configuration withholds agent resolution or a person verified or dismissed it.
+    pub async fn feedback_resolve(
+        &self,
+        resolve: models::bcode_feedback_models::ResolveFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::FeedbackItem, BridgeClientError> {
+        self.feedback_item(BridgeRequest::FeedbackResolve { resolve })
+            .await
+    }
+
     /// Answer one of a feedback item's triage questions (protocol 3).
     ///
     /// # Errors

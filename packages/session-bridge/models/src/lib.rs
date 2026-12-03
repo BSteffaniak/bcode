@@ -24,13 +24,17 @@ pub use bcode_feedback_models;
 use serde::{Deserialize, Serialize};
 
 /// Bridge protocol version this build speaks natively.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 3;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 4;
 
 /// First protocol version with the `feedback_*` requests.
 pub const FEEDBACK_PROTOCOL_VERSION: u32 = 2;
 
 /// First protocol version with the requests that change feedback after it was recorded.
 pub const FEEDBACK_EDITING_PROTOCOL_VERSION: u32 = 3;
+
+/// First protocol version with the requests an application's agent uses to record its own
+/// work on feedback: agent notes and agent resolution.
+pub const FEEDBACK_AGENT_PROTOCOL_VERSION: u32 = 4;
 
 /// How many earlier protocol versions a bridge keeps accepting.
 pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 2;
@@ -387,6 +391,17 @@ pub enum BridgeRequest {
         /// The item.
         id: bcode_feedback_models::FeedbackId,
     },
+    /// Add a note written by an agent (protocol 4).
+    FeedbackAgentNote {
+        /// The note; its author is always an agent.
+        note: bcode_feedback_models::NoteFeedbackRequest,
+    },
+    /// Mark a feedback item resolved by an agent, with how, the session and commits, for the
+    /// person to verify (protocol 4). Only the person can verify or dismiss.
+    FeedbackResolve {
+        /// The resolution.
+        resolve: bcode_feedback_models::ResolveFeedbackRequest,
+    },
 }
 
 impl BridgeRequest {
@@ -404,6 +419,9 @@ impl BridgeRequest {
             | Self::FeedbackUpdate { .. }
             | Self::FeedbackDetach { .. }
             | Self::FeedbackTriage { .. } => FEEDBACK_EDITING_PROTOCOL_VERSION,
+            Self::FeedbackAgentNote { .. } | Self::FeedbackResolve { .. } => {
+                FEEDBACK_AGENT_PROTOCOL_VERSION
+            }
             _ => 1,
         }
     }

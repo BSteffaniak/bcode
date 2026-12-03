@@ -2404,6 +2404,7 @@ dependencies = [
  "bcode_config",
  "bcode_feedback_models",
  "bcode_session_models",
+ "bcode_worktree_models",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

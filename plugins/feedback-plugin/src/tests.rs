@@ -1,7 +1,8 @@
 use bcode_feedback_models::{
     Actor, AppRepository, AppRepositoryRequest, FEEDBACK_SERVICE_INTERFACE_ID, Facet, FeedbackItem,
-    FeedbackPage, FeedbackStatus, OP_APP_REPOSITORY, OP_GET, OP_LIST, OP_RECORD, OP_SET_STATUS,
-    RecordFeedbackRequest, SetFeedbackStatusRequest,
+    FeedbackPage, FeedbackStatus, NoteFeedbackRequest, OP_AGENT_NOTE, OP_APP_REPOSITORY, OP_GET,
+    OP_LIST, OP_NOTE, OP_RECORD, OP_RESOLVE, OP_SET_STATUS, RecordFeedbackRequest,
+    ResolveFeedbackRequest, SetFeedbackStatusRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{ToolInvocationRequest, ToolInvocationResponse};
@@ -192,6 +193,85 @@ fn service_status_changes_act_for_the_person_whatever_the_payload_says() {
     .unwrap();
     assert_eq!(verified.status, FeedbackStatus::Verified);
     assert_eq!(verified.status_change.unwrap().by, Actor::User);
+}
+
+#[test]
+fn outside_agents_note_and_resolve_as_agents_but_never_verify() {
+    let (_dir, mut plugin) = plugin();
+    let item = record_sensitive(&mut plugin);
+    let noted: FeedbackItem = service(
+        &mut plugin,
+        OP_AGENT_NOTE,
+        &NoteFeedbackRequest {
+            id: item.id,
+            actor: Actor::User,
+            text: "found the cause".into(),
+            retriage: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(noted.history.last().unwrap().by, Actor::Agent);
+    let person: FeedbackItem = service(
+        &mut plugin,
+        OP_NOTE,
+        &NoteFeedbackRequest {
+            id: item.id,
+            actor: Actor::Agent,
+            text: "thanks".into(),
+            retriage: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        person.history.last().unwrap().by,
+        Actor::User,
+        "the person's note operation stays the person's"
+    );
+
+    let resolve = ResolveFeedbackRequest {
+        id: item.id,
+        note: "fixed".into(),
+        session_id: Some("run-1".into()),
+        commits: vec!["abc1234".into()],
+    };
+    let resolved: FeedbackItem = service(&mut plugin, OP_RESOLVE, &resolve).unwrap();
+    assert_eq!(resolved.status, FeedbackStatus::AgentResolved);
+    let change = resolved.status_change.unwrap();
+    assert_eq!(
+        (change.by, change.session_id.as_deref()),
+        (Actor::Agent, Some("run-1"))
+    );
+
+    // Once the person verified it, an agent cannot change it.
+    let _: FeedbackItem = service(
+        &mut plugin,
+        OP_SET_STATUS,
+        &SetFeedbackStatusRequest {
+            id: item.id,
+            status: FeedbackStatus::Verified,
+            actor: Actor::User,
+            note: None,
+            session_id: None,
+            commits: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        service::<FeedbackItem>(&mut plugin, OP_RESOLVE, &resolve).unwrap_err(),
+        "forbidden"
+    );
+
+    let other = record_sensitive(&mut plugin);
+    let response = plugin.invoke_service(context_with_config(
+        FEEDBACK_SERVICE_INTERFACE_ID,
+        OP_RESOLVE,
+        &ResolveFeedbackRequest {
+            id: other.id,
+            ..resolve
+        },
+        json!({"agent_resolution": "disabled"}),
+    ));
+    assert_eq!(response.error.unwrap().code, "forbidden");
 }
 
 #[test]

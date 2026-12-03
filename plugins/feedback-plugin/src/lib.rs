@@ -27,14 +27,14 @@ use bcode_feedback_models::{
     Actor, AnswerFeedbackRequest, AppRepository, AppRepositoryRequest, AttachFeedbackRequest,
     ClaimIntakeSessionRequest, DetachFeedbackRequest, EditFeedbackRequest,
     FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery, GetFeedbackRequest, LeaseDueTriageRequest,
-    LeaseTriageRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_ANSWER, OP_APP_REPOSITORY,
-    OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET, OP_INTAKE_SESSION,
-    OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
-    OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_SET_STATUS, OP_STARTED_TRIAGES, OP_TRIAGE,
-    OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE, REPOS_CONFIG_KEY,
-    RecordFeedbackRequest, RecordForTriageRequest, RequestTriageRequest, SetFeedbackStatusRequest,
-    StartedTriageQuery, TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest,
-    TriageTurnEndedRequest, UpdateFeedbackRequest,
+    LeaseTriageRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_AGENT_NOTE, OP_ANSWER,
+    OP_APP_REPOSITORY, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET,
+    OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
+    OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_RESOLVE, OP_SET_STATUS, OP_STARTED_TRIAGES,
+    OP_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE,
+    REPOS_CONFIG_KEY, RecordFeedbackRequest, RecordForTriageRequest, RequestTriageRequest,
+    ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedTriageQuery, TriageFailedRequest,
+    TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest, UpdateFeedbackRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -110,6 +110,13 @@ impl FeedbackPlugin {
                 };
                 encode(store.note(&payload, now))
             }),
+            OP_AGENT_NOTE => decode::<NoteFeedbackRequest>(request).and_then(|payload| {
+                let payload = NoteFeedbackRequest {
+                    actor: Actor::Agent,
+                    ..payload
+                };
+                encode(store.note(&payload, now))
+            }),
             OP_ANSWER => decode::<AnswerFeedbackRequest>(request)
                 .and_then(|payload| encode(store.answer(&payload, now))),
             OP_UPDATE => decode::<UpdateFeedbackRequest>(request)
@@ -149,6 +156,28 @@ impl FeedbackPlugin {
     }
 }
 
+impl FeedbackPlugin {
+    /// Resolve an item as an agent, unless configuration withholds agent resolution.
+    fn resolve(&mut self, context: &NativeServiceContext) -> ServiceResponse {
+        if tools::agent_resolution_disabled(context) {
+            return ServiceResponse::error(
+                "forbidden",
+                "agent resolution is disabled by configuration; record a note instead",
+            );
+        }
+        let request = match decode::<ResolveFeedbackRequest>(&context.request) {
+            Ok(request) => request,
+            Err(response) => return response,
+        };
+        let now = now_ms();
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(error) => return store_error(&error),
+        };
+        encode(store.set_status(&request.status_request(), now)).unwrap_or_else(|response| response)
+    }
+}
+
 impl RustPlugin for FeedbackPlugin {
     fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
         product_registrations()
@@ -177,6 +206,9 @@ impl RustPlugin for FeedbackPlugin {
         match context.request.interface_id.as_str() {
             FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_APP_REPOSITORY => {
                 app_repository(&context)
+            }
+            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_RESOLVE => {
+                self.resolve(&context)
             }
             FEEDBACK_SERVICE_INTERFACE_ID => self.invoke_store(&context.request),
             bcode_tool::TOOL_SERVICE_INTERFACE_ID => tools::invoke(self, &context),
