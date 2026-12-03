@@ -2760,6 +2760,217 @@ fn automatic_fetches_count_fetches_made_elsewhere() {
 }
 
 #[test]
+fn failing_automatic_fetches_stay_passive_back_off_and_open_command_log_on_click() {
+    let remote = tempfile::tempdir().unwrap();
+    let broken = remote.path().join("missing.git");
+    let mut harness = Harness::with_config(
+        |path| {
+            commit(path, "a", "a", "init");
+            git(
+                path,
+                &["remote", "add", "origin", &broken.to_string_lossy()],
+            );
+        },
+        configured(
+            "[plugins.config.\"bcode.git\".ui.refresh]\nauto_fetch_seconds = 1\n\
+             [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n\
+             [plugins.config.\"bcode.git\".ui.layout.command_log]\nshow = false\n",
+        ),
+    );
+    // Focus Status overview so we can observe the passive overview line too.
+    harness.keys(&["1"]);
+
+    // First failing automatic fetch: completely passive (no modal popup, no error toast).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    let screen = harness.screen(160, 40);
+    assert!(
+        status_bar(&screen).contains("⚠ auto-fetch failed"),
+        "{screen}"
+    );
+    assert!(!status_bar(&screen).contains("✗"), "{screen}");
+    assert!(!screen.contains("─ Error ─"), "{screen}");
+    assert!(screen.contains("Auto-fetch"), "{screen}");
+    assert!(screen.contains("failed:"), "{screen}");
+
+    // Backoff: after one base interval (1s), it waits for the doubled interval (2s).
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness
+        .app
+        .update(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick))
+        .unwrap();
+    let screen = harness.screen(160, 40);
+    assert!(!status_bar(&screen).contains("… Fetching"), "{screen}");
+    harness.drain();
+
+    // After the doubled interval elapses, a second failure updates the count — still no popup.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    let screen = harness.screen(160, 40);
+    assert!(
+        status_bar(&screen).contains("⚠ auto-fetch failed (×2)"),
+        "{screen}"
+    );
+    assert!(!screen.contains("─ Error ─"), "{screen}");
+
+    // Clicking the status-bar warning opens the command log showing the failed git fetch.
+    assert!(!screen.contains("Command log"), "{screen}");
+    harness.click("status-auto-fetch");
+    let screen = harness.screen(160, 40);
+    assert!(screen.contains("Command log"), "{screen}");
+    assert!(screen.contains("git fetch"), "{screen}");
+
+    // Fixing the remote and fetching clears the passive warning and overview line.
+    let working = tempfile::tempdir().unwrap();
+    git(
+        working.path(),
+        &["init", "--quiet", "--bare", "--initial-branch", "main"],
+    );
+    git(
+        harness.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &working.path().to_string_lossy(),
+        ],
+    );
+    harness.keys(&["f"]);
+    let screen = harness.screen(160, 40);
+    assert!(
+        !status_bar(&screen).contains("auto-fetch failed"),
+        "{screen}"
+    );
+    assert!(!screen.contains("Auto-fetch"), "{screen}");
+}
+
+#[test]
+fn external_fetch_clears_automatic_fetch_failure() {
+    let remote = tempfile::tempdir().unwrap();
+    let broken = remote.path().join("missing.git");
+    let mut harness = Harness::with_config(
+        |path| {
+            commit(path, "a", "a", "init");
+            git(
+                path,
+                &["remote", "add", "origin", &broken.to_string_lossy()],
+            );
+        },
+        configured(
+            "[plugins.config.\"bcode.git\".ui.refresh]\nauto_fetch_seconds = 1\n\
+             [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
+        ),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    let screen = harness.screen(160, 40);
+    assert!(
+        status_bar(&screen).contains("⚠ auto-fetch failed"),
+        "{screen}"
+    );
+
+    // Another terminal fixes/fetches the repo; the next tick clears the stale warning.
+    let working = tempfile::tempdir().unwrap();
+    git(
+        working.path(),
+        &["init", "--quiet", "--bare", "--initial-branch", "main"],
+    );
+    git(
+        harness.path(),
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &working.path().to_string_lossy(),
+        ],
+    );
+    git(harness.path(), &["fetch", "--quiet"]);
+    harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick));
+    let screen = harness.screen(160, 40);
+    assert!(
+        !status_bar(&screen).contains("auto-fetch failed"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn failing_automatic_fetch_preserves_user_queued_operations() {
+    let remote = tempfile::tempdir().unwrap();
+    let broken = remote.path().join("missing.git");
+    let mut harness = Harness::with_config(
+        |path| {
+            commit(path, "a", "a", "init");
+            git(
+                path,
+                &["remote", "add", "origin", &broken.to_string_lossy()],
+            );
+            std::fs::write(path.join("a"), "changed\n").unwrap();
+        },
+        configured(
+            "[plugins.config.\"bcode.git\".ui.refresh]\nauto_fetch_seconds = 1\n\
+             [plugins.config.\"bcode.git\".ui.activity]\nanimate = false\n",
+        ),
+    );
+    harness.keys(&["2"]);
+    // Start an automatic fetch (held before finishing), then queue a user stage behind it.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    harness
+        .app
+        .update(RuntimeEvent::Message(bcode_git_ui::app::Msg::Tick))
+        .unwrap();
+    harness
+        .app
+        .update(RuntimeEvent::Terminal(Event::Key(
+            bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Char(' ')),
+        )))
+        .unwrap();
+    harness.drain();
+    let screen = harness.screen(160, 40);
+    assert!(
+        status_bar(&screen).contains("⚠ auto-fetch failed"),
+        "{screen}"
+    );
+    // The user's stage operation still ran after the automatic fetch failed.
+    let status = git(harness.path(), &["status", "--porcelain"]);
+    assert!(
+        status.starts_with("M  a"),
+        "expected staged a, got {status:?}"
+    );
+}
+
+#[test]
+fn manual_multi_line_errors_replace_open_error_popup_instead_of_stacking() {
+    let mut harness = Harness::new(|path| {
+        commit(path, "a", "a", "init");
+    });
+    let send_error = |harness: &mut Harness, text: &str| {
+        harness.send(RuntimeEvent::Message(bcode_git_ui::app::Msg::OpDone(
+            Box::new(bcode_git_ui::app::OpResult {
+                label: "Fetched".into(),
+                result: Err(text.into()),
+                before: None,
+                after: None,
+                show_output: false,
+                network: true,
+                fetch: true,
+                origin: bcode_git_ui::app::OpOrigin::Manual,
+                journal: None,
+            }),
+        )));
+    };
+    send_error(&mut harness, "first line\nsecond line\nthird line");
+    send_error(&mut harness, "latest line\nsecond line\nthird line");
+    let screen = harness.screen(120, 30);
+    assert!(screen.contains("latest line"), "{screen}");
+    assert!(!screen.contains("first line"), "{screen}");
+    // One Esc dismisses the single error popup completely (the 1-line toast stays in the bar).
+    harness.keys(&["esc"]);
+    let screen = harness.screen(120, 30);
+    assert!(!screen.contains("second line"), "{screen}");
+    assert!(!screen.contains("third line"), "{screen}");
+}
+
+#[test]
 fn clicking_running_work_opens_the_command_log() {
     let remote = tempfile::tempdir().unwrap();
     let mut harness = Harness::with_config(

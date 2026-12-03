@@ -1655,10 +1655,11 @@ fn status_bar(app: &App) -> Element<'_> {
     // Running work shows over messages; clicking it opens the command log, which shows its
     // live output.
     let activity = app.activity.status_spans(theme);
+    let mut message = Vec::new();
     if activity.is_none()
         && let Some(toast) = &app.toast
     {
-        right.push(Span::styled(
+        message.push(Span::styled(
             format!(
                 "{} {} ",
                 if toast.error { "✗" } else { "✓" },
@@ -1672,12 +1673,31 @@ fn status_bar(app: &App) -> Element<'_> {
         ));
     }
     let text = |spans| TextBlock::new(Text::from_lines(vec![Line::from_spans(spans)]));
-    let mut row = BoxRow::new()
-        .flex_child(
-            1,
-            TextBlock::new(Text::from_lines(vec![hints(app)])).wrap(TextWrap::None),
-        )
-        .child(text(right).wrap(TextWrap::None));
+    let mut row = BoxRow::new().flex_child(
+        1,
+        TextBlock::new(Text::from_lines(vec![hints(app)])).wrap(TextWrap::None),
+    );
+    if !right.is_empty() {
+        row = row.child(text(right).wrap(TextWrap::None));
+    }
+    if let Some(failure) = &app.auto_fetch_failure {
+        let label = if failure.failures > 1 {
+            format!("⚠ auto-fetch failed (×{}) ", failure.failures)
+        } else {
+            "⚠ auto-fetch failed ".to_owned()
+        };
+        row = row.child(HitArea::new(
+            STATUS_AUTO_FETCH,
+            text(vec![Span::styled(
+                label,
+                theme.warning.add_modifier(Modifier::BOLD),
+            )])
+            .wrap(TextWrap::None),
+        ));
+    }
+    if !message.is_empty() {
+        row = row.child(text(message).wrap(TextWrap::None));
+    }
     if let Some(activity) = activity {
         row = row.child(HitArea::new(
             STATUS_ACTIVITY,
@@ -1689,6 +1709,9 @@ fn status_bar(app: &App) -> Element<'_> {
 
 /// Hit region of the running work in the status bar.
 pub const STATUS_ACTIVITY: &str = "status-activity";
+
+/// Hit region of the automatic-fetch failure badge in the status bar.
+pub const STATUS_AUTO_FETCH: &str = "status-auto-fetch";
 
 /// Build the whole screen.
 #[must_use]

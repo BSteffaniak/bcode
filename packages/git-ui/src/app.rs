@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bcode_git::models::{
     ChangedFile, Commit, CommitMessageSource, DiffLineId, LineStats, RepoOperation, StatusEntry,
@@ -228,6 +228,15 @@ pub enum Msg {
     InputFailed(String),
 }
 
+/// How a queued operation was initiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpOrigin {
+    /// Requested directly by the user.
+    Manual,
+    /// Started automatically in the background (such as auto-fetch).
+    Automatic,
+}
+
 /// Completion of a queued operation.
 #[derive(Debug)]
 pub struct OpResult {
@@ -243,6 +252,10 @@ pub struct OpResult {
     pub show_output: bool,
     /// Whether the operation talked to a remote (so pull requests may have changed).
     pub network: bool,
+    /// Whether the operation fetched remote refs (fetch or pull).
+    pub fetch: bool,
+    /// Whether the user or a background timer started the operation.
+    pub origin: OpOrigin,
     /// Undo-journal movement.
     pub journal: Option<ops::JournalMove>,
 }
@@ -300,6 +313,29 @@ pub struct Toast {
     /// Expiry.
     pub until: Instant,
 }
+
+/// Queued repository operation with its presentation options.
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedOp {
+    op: Op,
+    show_output: bool,
+    origin: OpOrigin,
+}
+
+/// Last automatic-fetch failure, shown passively until a fetch succeeds.
+#[derive(Debug, Clone)]
+pub(crate) struct AutoFetchFailure {
+    /// First non-empty line of the latest error.
+    pub(crate) summary: String,
+    /// Consecutive automatic-fetch failures since the last successful fetch.
+    pub(crate) failures: u32,
+    /// `FETCH_HEAD` modification time when the latest failure completed, used to detect a
+    /// successful fetch made elsewhere.
+    pub(crate) fetch_head_modified: Option<SystemTime>,
+}
+
+/// Maximum backoff interval between failing automatic fetches.
+const MAX_AUTO_FETCH_BACKOFF: Duration = Duration::from_mins(15);
 
 /// An entry of the undo journal.
 #[derive(Debug, Clone)]
@@ -386,7 +422,7 @@ pub struct App {
     pub(crate) pending: Vec<KeyStroke>,
     pub(crate) pending_since: Option<Instant>,
     pub(crate) toast: Option<Toast>,
-    pub(crate) queue: VecDeque<(Op, bool)>,
+    pub(crate) queue: VecDeque<QueuedOp>,
     /// Running, queued and just-finished work, shown where it lands.
     pub(crate) activity: crate::activity::Activity,
     /// Set while something animates, so the runtime sends spinner frames.
@@ -409,6 +445,8 @@ pub struct App {
     pub(crate) diff_base: Option<String>,
     pub(crate) last_poll: Instant,
     pub(crate) last_fetch: Instant,
+    /// Latest automatic-fetch failure, shown passively in the status bar and overview.
+    pub(crate) auto_fetch_failure: Option<AutoFetchFailure>,
     pub(crate) watching: bool,
     /// How the live state's changes are watched.
     pub(crate) watch_health: bcode_git_live::source::WatchHealth,
@@ -458,6 +496,7 @@ impl App {
             show_graph: config.show_graph,
             branches: crate::branches::BranchColors::default(),
             pull_status: None,
+            auto_fetch_status: None,
         };
         let file_tree = config.files.tree;
         let (layout, layout_diagnostics) = Layout::resolve(&config.layout);
@@ -552,6 +591,7 @@ impl App {
             diff_base: None,
             last_poll: Instant::now(),
             last_fetch: Instant::now(),
+            auto_fetch_failure: None,
             watching: false,
             watch_health: bcode_git_live::source::WatchHealth::Native,
             size: Cell::new((80, 24)),
@@ -1236,16 +1276,20 @@ impl App {
     }
 
     pub(crate) fn run_ops_with_output(&mut self, ops: Vec<Op>, show_output: bool) -> Update<Msg> {
-        self.queue_ops(ops, show_output, false)
+        self.queue_ops(ops, show_output, OpOrigin::Manual)
     }
 
-    /// Queue operations; `automatic` ones (auto-fetch) show only in the status bar.
-    fn queue_ops(&mut self, ops: Vec<Op>, show_output: bool, automatic: bool) -> Update<Msg> {
+    /// Queue operations; automatic ones (auto-fetch) stay passive in the status bar.
+    fn queue_ops(&mut self, ops: Vec<Op>, show_output: bool, origin: OpOrigin) -> Update<Msg> {
+        let automatic = origin == OpOrigin::Automatic;
         for op in &ops {
             self.activity.queue(op, &self.snapshot, automatic);
         }
-        self.queue
-            .extend(ops.into_iter().map(|op| (op, show_output)));
+        self.queue.extend(ops.into_iter().map(|op| QueuedOp {
+            op,
+            show_output,
+            origin,
+        }));
         let mut update = Update::redraw();
         if let Some(command) = self.start_next_op() {
             update = update.maybe(command);
@@ -1257,7 +1301,11 @@ impl App {
         if self.activity.running() {
             return None;
         }
-        let (op, show_output) = self.queue.pop_front()?;
+        let QueuedOp {
+            op,
+            show_output,
+            origin,
+        } = self.queue.pop_front()?;
         let label = op.label();
         let records_before = self
             .repo
@@ -1271,6 +1319,7 @@ impl App {
         let record = op.moves_head();
         let journal = op.journal();
         let network = op.is_network();
+        let fetch = matches!(op, Op::Fetch(_) | Op::Pull { .. });
         self.spawn(
             None,
             move || {
@@ -1284,6 +1333,8 @@ impl App {
                     after,
                     show_output,
                     network,
+                    fetch,
+                    origin,
                     journal,
                 }
             },
@@ -2053,8 +2104,11 @@ impl App {
 
     /// Clicks on pane titles and their buttons. A double click on a title maximizes the pane.
     fn chrome_click(&mut self, id: &str, position: Point) -> Option<Update<Msg>> {
-        // Running work in the status bar: show the command log, with its live output.
-        if id == crate::view::STATUS_ACTIVITY {
+        // Running work or failed auto-fetch in the status bar: show the command log.
+        if matches!(
+            id,
+            crate::view::STATUS_ACTIVITY | crate::view::STATUS_AUTO_FETCH
+        ) {
             self.command_log = true;
             self.sync_panels();
             return Some(Update::redraw());
@@ -2397,30 +2451,92 @@ impl App {
                 .maybe(self.refresh_all())
                 .maybe(self.check_commit_prefill());
         }
+        if let Some(failure) = &self.auto_fetch_failure {
+            let current = self.fetch_head_modified();
+            if current.is_some() && current != failure.fetch_head_modified {
+                self.clear_auto_fetch_failure();
+                if let Some(ago) = current.and_then(|modified| modified.elapsed().ok()) {
+                    self.last_fetch = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+                }
+                let refresh_status = (self.main_requested == Some(MainRequest::Status))
+                    .then(|| self.sync_main(true))
+                    .flatten();
+                update = update.merge(Update::redraw()).maybe(refresh_status);
+            }
+        }
         let fetch = self.config.refresh.auto_fetch_seconds;
         if fetch > 0
             && !self.activity.busy()
             && self.queue.is_empty()
-            && self.last_fetch.elapsed() >= Duration::from_secs(fetch)
             && !self.snapshot.remotes.is_empty()
         {
-            // Any fetch of the repository counts (another client's, a terminal's), so its
-            // clients together fetch once per interval.
-            match self.fetched_ago() {
-                Some(ago) if ago < Duration::from_secs(fetch) => {
-                    self.last_fetch = Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
-                }
-                _ => {
-                    self.last_fetch = Instant::now();
-                    update = update.merge(self.queue_ops(vec![Op::Fetch(None)], false, true));
+            let base = Duration::from_secs(fetch);
+            if self.last_fetch.elapsed() >= self.auto_fetch_interval(base) {
+                // Any fetch of the repository counts (another client's, a terminal's), so its
+                // clients together fetch once per interval.
+                match self.fetched_ago() {
+                    Some(ago) if ago < base => {
+                        self.last_fetch =
+                            Instant::now().checked_sub(ago).unwrap_or_else(Instant::now);
+                    }
+                    _ => {
+                        self.last_fetch = Instant::now();
+                        update = update.merge(self.queue_ops(
+                            vec![Op::Fetch(None)],
+                            false,
+                            OpOrigin::Automatic,
+                        ));
+                    }
                 }
             }
         }
         update
     }
 
-    /// How long ago the repository was last fetched (by anything), from `FETCH_HEAD`.
-    fn fetched_ago(&self) -> Option<Duration> {
+    /// Interval before the next automatic fetch, backing off exponentially after failures.
+    fn auto_fetch_interval(&self, base: Duration) -> Duration {
+        let failures = self
+            .auto_fetch_failure
+            .as_ref()
+            .map_or(0, |failure| failure.failures);
+        auto_fetch_backoff(base, failures)
+    }
+
+    /// Record an automatic-fetch failure passively without interrupting the user.
+    fn record_auto_fetch_failure(&mut self, error: &str) {
+        let summary = first_non_empty_line(error).to_owned();
+        let failures = self
+            .auto_fetch_failure
+            .as_ref()
+            .map_or(1, |prev| prev.failures.saturating_add(1));
+        self.auto_fetch_failure = Some(AutoFetchFailure {
+            summary,
+            failures,
+            fetch_head_modified: self.fetch_head_modified(),
+        });
+        self.sync_auto_fetch_status();
+    }
+
+    /// Clear any recorded automatic-fetch failure.
+    fn clear_auto_fetch_failure(&mut self) {
+        if self.auto_fetch_failure.take().is_some() {
+            self.sync_auto_fetch_status();
+        }
+    }
+
+    /// Keep the overview's automatic-fetch line aligned with [`App::auto_fetch_failure`].
+    fn sync_auto_fetch_status(&mut self) {
+        self.cx.auto_fetch_status = self.auto_fetch_failure.as_ref().map(|failure| {
+            if failure.failures > 1 {
+                format!("failed (×{}): {}", failure.failures, failure.summary)
+            } else {
+                format!("failed: {}", failure.summary)
+            }
+        });
+    }
+
+    /// Modification timestamp of `FETCH_HEAD`, if present.
+    fn fetch_head_modified(&self) -> Option<SystemTime> {
         self.repo
             .paths()
             .common_dir
@@ -2428,9 +2544,12 @@ impl App {
             .metadata()
             .ok()?
             .modified()
-            .ok()?
-            .elapsed()
             .ok()
+    }
+
+    /// How long ago the repository was last fetched (by anything), from `FETCH_HEAD`.
+    fn fetched_ago(&self) -> Option<Duration> {
+        self.fetch_head_modified()?.elapsed().ok()
     }
 
     /// Whether line counts are needed beyond showing them on files.
@@ -2584,6 +2703,9 @@ impl App {
         }) {
             self.remote = None;
         }
+        if self.snapshot.remotes.is_empty() {
+            self.clear_auto_fetch_failure();
+        }
         self.restore_cursors();
     }
 
@@ -2680,14 +2802,39 @@ impl App {
         }
     }
 
+    fn show_error_popup(&mut self, error: &str) {
+        let lines = error
+            .lines()
+            .map(|line| bmux_tui::text::Line::raw(line.to_owned()))
+            .collect();
+        let popup = Popup::Text(crate::popup::TextView::new("Error", lines));
+        if matches!(
+            self.popups.last(),
+            Some(Popup::Text(view)) if view.title == "Error"
+        ) {
+            if let Some(last) = self.popups.last_mut() {
+                *last = popup;
+            }
+        } else {
+            self.popups.push(popup);
+        }
+    }
+
     fn finish_op(&mut self, result: &OpResult) -> Update<Msg> {
         self.activity.finish(result.result.is_ok());
+        let automatic = result.origin == OpOrigin::Automatic;
+        if result.fetch {
+            self.last_fetch = Instant::now();
+        }
         // Fetches, pulls and pushes may have changed pull requests.
         let pulls = (result.network && result.result.is_ok())
             .then(|| self.request_pull_requests(true))
             .flatten();
         match &result.result {
             Ok(output) => {
+                if result.fetch {
+                    self.clear_auto_fetch_failure();
+                }
                 if let Some(journal) = result.journal {
                     let (from, to) = match journal {
                         ops::JournalMove::Undo => (&mut self.undo, &mut self.redo),
@@ -2706,53 +2853,82 @@ impl App {
                     });
                     self.redo.clear();
                 }
-                match output {
-                    Some(text) if result.show_output || text.lines().count() > 1 => {
-                        let lines = text
-                            .lines()
-                            .map(|line| bmux_tui::text::Line::raw(line.to_owned()))
-                            .collect();
-                        self.popups.push(Popup::Text(crate::popup::TextView::new(
-                            result.label.clone(),
-                            lines,
-                        )));
+                if !automatic {
+                    match output {
+                        Some(text) if result.show_output || text.lines().count() > 1 => {
+                            let lines = text
+                                .lines()
+                                .map(|line| bmux_tui::text::Line::raw(line.to_owned()))
+                                .collect();
+                            self.popups.push(Popup::Text(crate::popup::TextView::new(
+                                result.label.clone(),
+                                lines,
+                            )));
+                        }
+                        Some(text) if !text.is_empty() => self.toast(text.clone(), false),
+                        _ => self.toast(result.label.clone(), false),
                     }
-                    Some(text) if !text.is_empty() => self.toast(text.clone(), false),
-                    _ => self.toast(result.label.clone(), false),
                 }
             }
             Err(error) => {
-                self.queue.clear();
-                self.activity.clear_queued();
-                let conflict = self.repo.operation() != RepoOperation::None;
-                if conflict {
-                    self.toast(
-                        format!(
-                            "{} stopped: resolve conflicts, then press m to continue",
-                            result.label
-                        ),
-                        true,
-                    );
-                    self.focus_view(View::Files);
+                if automatic {
+                    if result.fetch {
+                        self.record_auto_fetch_failure(error);
+                    }
                 } else {
-                    self.toast(error.clone(), true);
-                }
-                if error.lines().count() > 2 {
-                    let lines = error
-                        .lines()
-                        .map(|line| bmux_tui::text::Line::raw(line.to_owned()))
-                        .collect();
-                    self.popups
-                        .push(Popup::Text(crate::popup::TextView::new("Error", lines)));
+                    self.queue.clear();
+                    self.activity.clear_queued();
+                    let conflict = self.repo.operation() != RepoOperation::None;
+                    if conflict {
+                        self.toast(
+                            format!(
+                                "{} stopped: resolve conflicts, then press m to continue",
+                                result.label
+                            ),
+                            true,
+                        );
+                        self.focus_view(View::Files);
+                    } else {
+                        self.toast(error.clone(), true);
+                    }
+                    if error.lines().count() > 2 {
+                        self.show_error_popup(error);
+                    }
                 }
             }
         }
-        let mut update = Update::redraw().maybe(self.refresh()).maybe(pulls);
+        let refresh = if automatic && result.result.is_err() {
+            (self.main_requested == Some(MainRequest::Status))
+                .then(|| self.sync_main(true))
+                .flatten()
+        } else {
+            self.refresh()
+        };
+        let mut update = Update::redraw().maybe(refresh).maybe(pulls);
         if let Some(command) = self.start_next_op() {
             update = update.maybe(command);
         }
         update
     }
+}
+
+/// First non-empty trimmed line of an error message, for compact summaries.
+fn first_non_empty_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("fetch failed")
+}
+
+/// Exponential backoff interval for repeated automatic-fetch failures, capped at
+/// `max(base, MAX_AUTO_FETCH_BACKOFF)`.
+fn auto_fetch_backoff(base: Duration, failures: u32) -> Duration {
+    if failures == 0 {
+        return base;
+    }
+    let factor = 1_u32.checked_shl(failures.min(16)).unwrap_or(u32::MAX);
+    let cap = base.max(MAX_AUTO_FETCH_BACKOFF);
+    base.saturating_mul(factor).min(cap)
 }
 
 /// Attach optional commands to an update.
@@ -3034,4 +3210,25 @@ fn paste_into_prompt(prompt: &mut Prompt, event: &Event) {
         return;
     }
     prompt_input(prompt, event);
+}
+
+#[cfg(test)]
+mod auto_fetch_tests {
+    use std::time::Duration;
+
+    use super::{MAX_AUTO_FETCH_BACKOFF, auto_fetch_backoff};
+
+    #[test]
+    fn backoff_doubles_until_cap_and_never_shrinks_below_base() {
+        let base = Duration::from_mins(1);
+        assert_eq!(auto_fetch_backoff(base, 0), Duration::from_mins(1));
+        assert_eq!(auto_fetch_backoff(base, 1), Duration::from_mins(2));
+        assert_eq!(auto_fetch_backoff(base, 2), Duration::from_mins(4));
+        assert_eq!(auto_fetch_backoff(base, 3), Duration::from_mins(8));
+        assert_eq!(auto_fetch_backoff(base, 4), MAX_AUTO_FETCH_BACKOFF);
+        assert_eq!(auto_fetch_backoff(base, 100), MAX_AUTO_FETCH_BACKOFF);
+
+        let long_base = Duration::from_mins(30);
+        assert_eq!(auto_fetch_backoff(long_base, 1), long_base);
+    }
 }

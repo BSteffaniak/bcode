@@ -467,6 +467,8 @@ pub struct PresentContext {
     pub branches: crate::branches::BranchColors,
     /// How pull requests are being found, for the overview; `None` when turned off.
     pub pull_status: Option<String>,
+    /// Latest automatic-fetch failure summary, for the overview; `None` when healthy.
+    pub auto_fetch_status: Option<String>,
 }
 
 /// Build the main view for a request.
@@ -1105,6 +1107,12 @@ fn status_summary(status: &bcode_git::models::StatusSnapshot, cx: &PresentContex
         }
         spans.push(Span::styled(format!("  ({pull_status})"), theme.muted));
         rows.push(labeled(spans));
+    }
+    if let Some(auto_fetch_status) = &cx.auto_fetch_status {
+        rows.push(labeled(vec![
+            label("↻", "Auto-fetch"),
+            Span::styled(auto_fetch_status.clone(), theme.warning),
+        ]));
     }
     let staged = status
         .entries
