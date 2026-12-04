@@ -89,6 +89,14 @@ source identities. Explicit `pull_request` sources remain fixed selections, and 
 in the same repository are not combined. Forks remain subject to the provider's path selection
 and sibling warnings; local ancestry or Graphite metadata alone cannot add confirmed layers.
 
+For Graphite's `graphite-base/<child PR>` branches, the GitHub provider checks the remote
+branch tips in both directions. It follows an alias only when a unique non-trunk branch points
+at that commit and the open parent and child PRs still report the matching tips. The child's
+actual base ref is retained for fetching its diff. Incomplete stacks and stacks with indirect
+parents are walked again on confirmation, since branch names alone cannot confirm them.
+When formerly separate fragments reconnect, the review keeps one whole-stack source for the
+confirmed chain, preferring the existing top, alongside the original layer source IDs.
+
 Opening or refreshing a provider-backed review confirms remote state, including when it has
 only one source. A recent saved snapshot can supply the first frame, but does not replace that
 confirmation. Local HEAD/index/worktree change tokens are only sufficient for local reviews;

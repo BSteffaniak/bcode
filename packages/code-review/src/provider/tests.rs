@@ -558,7 +558,7 @@ fn discovery_hints_go_to_the_provider_and_its_warnings_onto_the_stack() {
         [
             format!(
                 "Fake tool records {HEAD_BRANCH} as the parent of #102, but its pull request's \
-                 base is {}",
+                 confirmed parent is {}",
                 STACK_BRANCHES[0]
             ),
             "Fake tool: #103 needs a restack".to_owned(),

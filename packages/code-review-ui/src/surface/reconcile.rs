@@ -101,13 +101,18 @@ pub fn reconcile(
             p == provider && r == repository && (numbers.contains(&n) || gone.contains(&source.id))
         })
     };
-    // The whole-stack source this stack keeps: the first one whose top is in the stack.
+    // A previous partial walk may have saved a whole source for each fragment. Once
+    // the provider connects them, keep the one already showing the confirmed top.
+    let whole_ours =
+        |source: &ReviewSource| whole_of(source).is_some_and(|(p, r, n)| in_stack(p, r, n));
     let whole = sources
         .iter()
-        .find(|source| whole_of(source).is_some_and(|(p, r, n)| in_stack(p, r, n)));
-    let ours = |source: &ReviewSource| {
-        layer_ours(source) || whole.is_some_and(|whole| whole.id == source.id)
-    };
+        .filter(|source| whole_ours(source))
+        .max_by_key(|source| {
+            let n = whole_of(source).map(|(_, _, n)| n);
+            numbers.iter().position(|&number| Some(number) == n)
+        });
+    let ours = |source: &ReviewSource| layer_ours(source) || whole_ours(source);
     // An unrelated stack in the same repository must not replace this review's sources.
     if whole.is_none()
         && !sources
@@ -157,7 +162,9 @@ pub fn reconcile(
         top,
     };
     stack_sources.push(match whole {
-        Some(source) if source.kind == whole_kind => source.clone(),
+        Some(source) if source.kind == whole_kind && source.label == whole_label(stack) => {
+            source.clone()
+        }
         Some(source) => ReviewSource {
             kind: whole_kind,
             label: whole_label(stack),
@@ -417,7 +424,9 @@ mod tests {
 
     #[test]
     fn a_layer_that_failed_but_is_still_in_the_stack_is_not_removed() {
-        let sources = vec![layer_source("source-1", 10), whole_source("source-2", 10)];
+        let mut whole = whole_source("source-2", 10);
+        whole.label = whole_label(&stack(&[10]));
+        let sources = vec![layer_source("source-1", 10), whole];
         let gone = BTreeSet::from(["source-1".to_owned()]);
         assert_eq!(
             reconcile(&sources, &gone, "fake", "o/r", &stack(&[10])),
@@ -442,7 +451,8 @@ mod tests {
             .map(|source| layer_of(source).map(|(_, _, number)| number))
             .collect();
         assert_eq!(layers, [Some(10), Some(11), Some(12), None]);
-        assert_eq!(change.sources[3], sources[0]);
+        assert_eq!(change.sources[3].id, sources[0].id);
+        assert_eq!(change.sources[3].kind, sources[0].kind);
         // Not a change of the stack: nothing to announce.
         assert!(change.layers_filled);
         assert!(change.added.is_empty() && change.removed.is_empty());
@@ -456,6 +466,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn rejoining_fragments_prepends_the_base_and_keeps_the_existing_top() {
+        let sources = vec![
+            layer_source("source-1", 20),
+            whole_source("source-2", 20),
+            layer_source("source-3", 30),
+            whole_source("source-4", 30),
+            whole_source("source-5", 99),
+        ];
+        let current = stack(&[10, 20, 30]);
+        let change = reconcile(&sources, &BTreeSet::new(), "fake", "o/r", &current).unwrap();
+        assert_eq!(change.added, ["#10"]);
+        assert_eq!(
+            change
+                .sources
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["source-6", "source-1", "source-3", "source-4", "source-5"]
+        );
+        assert_eq!(change.sources[3].label, whole_label(&current));
+        assert!(reconcile(&change.sources, &BTreeSet::new(), "fake", "o/r", &current).is_none());
     }
 
     #[test]

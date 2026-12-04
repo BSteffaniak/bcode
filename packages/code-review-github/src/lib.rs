@@ -13,7 +13,10 @@
 //! review-owned reference namespace (`refs/bcode-review/pull/<N>/{head,base}`) so they never
 //! touch the user's branches or remote-tracking references.
 
+mod base_aliases;
 mod conversation;
+
+use base_aliases::{AliasedBranches, BaseAliases};
 
 pub use conversation::{InlineComment, ReviewDraft, review_body, review_draft};
 
@@ -203,10 +206,21 @@ impl ReviewSourceProvider for GitHubReviewSource {
             .map_err(ReviewSourceError::from)?
             .unwrap_or_default();
         let mut response = pulls_get_response(&repository, &request.numbers, &found);
-        response.children = children
-            .into_iter()
-            .map(|(branch, pulls)| (branch, stack_candidates(&repository, &pulls.with_base)))
-            .collect();
+        if children.is_empty() {
+            return Ok(response);
+        }
+        let aliases = BaseAliases::load(
+            &repository,
+            &request.repo_path,
+            default_branch(&repository, None).as_deref(),
+        )?;
+        let mut branches = ForgeBranches::new(&github, &repository, children);
+        for branch in &request.children_of {
+            response.children.insert(
+                branch.clone(),
+                aliases.neighbors(&mut branches, branch)?.with_base,
+            );
+        }
         Ok(response)
     }
 
@@ -811,36 +825,28 @@ fn resolve_stack(
         .ok_or_else(|| closed_or_missing(repository, lookup.pull_request.as_ref(), number))?;
     let default_branch = default_branch(repository, lookup.default_branch.as_deref());
     let default_branch = default_branch.as_deref();
-    let known: BTreeMap<String, BranchNeighbors> = prefetched
-        .into_iter()
-        .map(|(name, pulls)| {
-            (
-                name,
-                BranchNeighbors {
-                    with_head: stack_candidates(repository, &pulls.with_head),
-                    with_base: stack_candidates(repository, &pulls.with_base),
-                },
-            )
-        })
-        .collect();
+    let mut branches = ForgeBranches::new(&github, repository, prefetched);
     let mut seen = BTreeSet::new();
-    let pending = [&start.head_branch, &start.base_branch]
+    branches.pending = [&start.head_branch, &start.base_branch]
         .into_iter()
         .chain(hints)
         .filter(|branch| {
             Some(branch.as_str()) != default_branch
-                && !known.contains_key(branch.as_str())
+                && !branches.known.contains_key(branch.as_str())
                 && seen.insert(*branch)
         })
         .cloned()
         .collect();
-    let mut branches = ForgeBranches {
-        github: &github,
-        repository,
-        known,
-        pending,
-    };
-    walk_stack(&mut branches, &start, default_branch, max_layers)
+    let aliases = BaseAliases::load(repository, repo_path, default_branch)?;
+    walk_stack(
+        &mut AliasedBranches {
+            branches,
+            aliases: &aliases,
+        },
+        &start,
+        default_branch,
+        max_layers,
+    )
 }
 
 /// `repository`'s default branch: `answered` (remembered for later) when GitHub just reported
@@ -901,7 +907,31 @@ struct ForgeBranches<'a> {
     pending: std::collections::VecDeque<String>,
 }
 
-impl ForgeBranches<'_> {
+impl<'a> ForgeBranches<'a> {
+    fn new(
+        github: &'a bcode_forge::GitHub,
+        repository: &'a Repository,
+        prefetched: BTreeMap<String, bcode_forge::models::BranchPullRequests>,
+    ) -> Self {
+        Self {
+            github,
+            repository,
+            known: prefetched
+                .into_iter()
+                .map(|(name, pulls)| {
+                    (
+                        name,
+                        BranchNeighbors {
+                            with_head: stack_candidates(repository, &pulls.with_head),
+                            with_base: stack_candidates(repository, &pulls.with_base),
+                        },
+                    )
+                })
+                .collect(),
+            pending: std::collections::VecDeque::new(),
+        }
+    }
+
     /// Look `branch` up with the next pending hints, and keep every answer.
     fn look_up(&mut self, branch: &str) -> Result<(), ReviewSourceError> {
         // A walk is several round trips; one the caller no longer wants stops here.
@@ -1028,7 +1058,16 @@ impl<B: StackBranches> StackWalk<'_, B> {
 
     /// Open pull requests whose head branch is `pull`'s base branch.
     fn parents(&mut self, pull: &PullRequestSummary) -> Result<Vec<PullRequestSummary>, B::Error> {
-        Ok(self.neighbors(&pull.base_branch)?.with_head.clone())
+        let parents = &self.neighbors(&pull.base_branch)?.with_head;
+        Ok(parents
+            .iter()
+            .filter(|p| {
+                p.head_branch == pull.base_branch
+                    || (base_aliases::child_number(&pull.base_branch) == Some(pull.number)
+                        && pull.base_oid.as_ref() == Some(&p.head_oid))
+            })
+            .cloned()
+            .collect())
     }
 
     /// Open pull requests whose base branch is `pull`'s head branch.

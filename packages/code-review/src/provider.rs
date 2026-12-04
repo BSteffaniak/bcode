@@ -344,7 +344,15 @@ pub fn confirm_stack(
     repository: &str,
     stack: &ReviewStack,
 ) -> Option<ReviewStack> {
-    if !route.manifest.capabilities.batched.pulls_get {
+    // A missing parent may since have opened. Name-only confirmation cannot validate an
+    // indirect base (e.g. a Graphite proxy can move to another parent without being renamed).
+    if !stack.rooted_at_default_branch
+        || stack
+            .layers
+            .windows(2)
+            .any(|pair| pair[0].pull.head_branch != pair[1].pull.base_branch)
+        || !route.manifest.capabilities.batched.pulls_get
+    {
         return None;
     }
     let response = route

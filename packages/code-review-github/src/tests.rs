@@ -128,6 +128,67 @@ fn linear_chains_are_found_from_any_layer() {
 }
 
 #[test]
+#[ignore = "read-only live stack resolution; set BCODE_REVIEW_LIVE_REPO, BCODE_REVIEW_LIVE_LAYER and BCODE_REVIEW_LIVE_BASE"]
+fn live_stack_reaches_expected_base() {
+    let path = PathBuf::from(std::env::var_os("BCODE_REVIEW_LIVE_REPO").unwrap());
+    let number = |name| std::env::var(name).unwrap().parse::<u64>().unwrap();
+    let repo = Repository::resolve(&path, None).unwrap();
+    let stack = resolve_stack(&repo, &path, number("BCODE_REVIEW_LIVE_LAYER"), None, &[]).unwrap();
+    eprintln!(
+        "layers: {:?}; warnings: {:?}",
+        numbers(&stack),
+        stack.warnings
+    );
+    assert_eq!(
+        stack.layers.first().unwrap().pull.number,
+        number("BCODE_REVIEW_LIVE_BASE")
+    );
+    assert!(stack.rooted_at_default_branch);
+}
+
+#[test]
+fn synthetic_bases_connect_in_both_directions_without_rewriting_the_diff_base() {
+    let mut pulls = chain(4);
+    pulls[1].base_branch = "graphite-base/2".into();
+    pulls[1].base_oid = Some(pulls[0].head_oid.clone());
+    pulls[3].base_branch = "graphite-base/4".into();
+    pulls[3].base_oid = Some(pulls[2].head_oid.clone());
+    let refs = format!(
+        "{0}\trefs/heads/l0\n{0}\trefs/heads/graphite-base/2\n{1}\trefs/heads/l2\n{1}\trefs/heads/graphite-base/4\n",
+        pulls[0].head_oid, pulls[2].head_oid
+    );
+    let resolve = |refs: &str, pulls: &[PullRequestSummary], start: usize| {
+        let aliases = BaseAliases::from_refs(refs, Some("main"));
+        let branches = Listed {
+            pulls,
+            asked: Vec::new(),
+        };
+        walk_stack(
+            &mut AliasedBranches {
+                branches,
+                aliases: &aliases,
+            },
+            &pulls[start],
+            Some("main"),
+            None,
+        )
+        .unwrap()
+    };
+    for start in 0..4 {
+        let stack = resolve(&refs, &pulls, start);
+        assert_eq!(numbers(&stack), [1, 2, 3, 4]);
+        assert!(stack.rooted_at_default_branch && stack.warnings.is_empty());
+        assert_eq!(stack.layers[1].pull.base_branch, "graphite-base/2");
+    }
+    // Neither an ambiguous advertised tip nor stale evidence after another push can join PRs.
+    let ambiguous = format!("{refs}{}\trefs/heads/other\n", pulls[0].head_oid);
+    assert_eq!(numbers(&resolve(&ambiguous, &pulls, 1)), [2, 3, 4]);
+    pulls[1].base_oid = Some("moved".into());
+    assert_eq!(numbers(&resolve(&refs, &pulls, 0)), [1]);
+    assert_eq!(numbers(&resolve(&refs, &pulls, 1)), [2, 3, 4]);
+}
+
+#[test]
 fn branching_returns_the_requested_chain_and_reports_siblings() {
     // #1 has two children (#2 and #5); #2 continues with #3.
     let pulls = [

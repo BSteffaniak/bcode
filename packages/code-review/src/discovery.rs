@@ -171,11 +171,15 @@ impl Discovery {
     /// Add the warnings that concern `stack` to it: warning annotations on its layers' branches,
     /// links that disagree with a layer's actual base, and contributors that failed.
     pub fn annotate(&self, stack: &mut ReviewStack) {
-        for layer in &stack.layers {
+        for (index, layer) in stack.layers.iter().enumerate() {
             let (number, head, base) = (
                 layer.pull.number,
                 layer.pull.head_branch.as_str(),
-                layer.pull.base_branch.as_str(),
+                index
+                    .checked_sub(1)
+                    .map_or(layer.pull.base_branch.as_str(), |parent| {
+                        stack.layers[parent].pull.head_branch.as_str()
+                    }),
             );
             for (label, annotation) in &self.annotations {
                 if annotation.branch == head && annotation.severity == AnnotationSeverity::Warning {
@@ -188,7 +192,7 @@ impl Discovery {
                 if link.branch == head && link.parent != base {
                     stack.warnings.push(format!(
                         "{label} records {} as the parent of #{number}, but its pull request's \
-                         base is {base}",
+                         confirmed parent is {base}",
                         link.parent
                     ));
                 }
@@ -636,7 +640,7 @@ mod tests {
             rooted_at_default_branch: true,
             layers: vec![
                 layer(1, "main", "a"),
-                layer(2, "a", "b"),
+                layer(2, "graphite-base/2", "b"),
                 layer(3, "b", "c"),
             ],
             requested: 2,
@@ -648,7 +652,7 @@ mod tests {
             stack.warnings,
             [
                 "Tool: #2 needs a restack",
-                "Tool records a as the parent of #3, but its pull request's base is b",
+                "Tool records a as the parent of #3, but its pull request's confirmed parent is b",
                 "Other could not be asked: timed out",
             ]
         );
