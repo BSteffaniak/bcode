@@ -1,10 +1,21 @@
 //! Graphite sometimes targets `graphite-base/<child PR>` instead of the parent PR's branch.
 //! The remote ref is evidence only when it has the same tip as one unambiguous non-trunk
 //! branch. The walk still requires open PRs in this repository and verifies their current OIDs.
+//!
+//! Aliases are an optional refinement: when the remote's heads cannot be listed, stacks are
+//! walked by branch names alone, as for any repository that does not use Graphite.
 
-use super::{BranchNeighbors, Repository, ReviewSourceError, StackBranches, git, validate_remote};
+use super::{BranchNeighbors, Repository, StackBranches, git, validate_remote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+/// The remote's `refs/heads/*` as `git ls-remote` lists them, or `None` when they cannot be
+/// listed (offline, no access, invalid remote).
+pub fn remote_heads(repo: &Repository, path: &Path) -> Option<String> {
+    let remote = repo.fetch_remote(path);
+    validate_remote(&remote).ok()?;
+    git(path, &["ls-remote", "--heads", "--", &remote]).ok()
+}
 
 pub fn child_number(branch: &str) -> Option<u64> {
     let suffix = branch.strip_prefix("graphite-base/")?;
@@ -21,18 +32,6 @@ pub struct BaseAliases {
 }
 
 impl BaseAliases {
-    pub(super) fn load(
-        repo: &Repository,
-        path: &Path,
-        trunk: Option<&str>,
-    ) -> Result<Self, ReviewSourceError> {
-        let remote = repo.fetch_remote(path);
-        validate_remote(&remote)?;
-        let refs = git(path, &["ls-remote", "--heads", "--", &remote])
-            .map_err(ReviewSourceError::Fetch)?;
-        Ok(Self::from_refs(&refs, trunk))
-    }
-
     pub(super) fn from_refs(refs: &str, trunk: Option<&str>) -> Self {
         let heads = || {
             refs.lines().filter_map(|line| {

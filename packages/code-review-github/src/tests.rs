@@ -128,25 +128,6 @@ fn linear_chains_are_found_from_any_layer() {
 }
 
 #[test]
-#[ignore = "read-only live stack resolution; set BCODE_REVIEW_LIVE_REPO, BCODE_REVIEW_LIVE_LAYER and BCODE_REVIEW_LIVE_BASE"]
-fn live_stack_reaches_expected_base() {
-    let path = PathBuf::from(std::env::var_os("BCODE_REVIEW_LIVE_REPO").unwrap());
-    let number = |name| std::env::var(name).unwrap().parse::<u64>().unwrap();
-    let repo = Repository::resolve(&path, None).unwrap();
-    let stack = resolve_stack(&repo, &path, number("BCODE_REVIEW_LIVE_LAYER"), None, &[]).unwrap();
-    eprintln!(
-        "layers: {:?}; warnings: {:?}",
-        numbers(&stack),
-        stack.warnings
-    );
-    assert_eq!(
-        stack.layers.first().unwrap().pull.number,
-        number("BCODE_REVIEW_LIVE_BASE")
-    );
-    assert!(stack.rooted_at_default_branch);
-}
-
-#[test]
 fn synthetic_bases_connect_in_both_directions_without_rewriting_the_diff_base() {
     let mut pulls = chain(4);
     pulls[1].base_branch = "graphite-base/2".into();
@@ -183,6 +164,8 @@ fn synthetic_bases_connect_in_both_directions_without_rewriting_the_diff_base() 
     // Neither an ambiguous advertised tip nor stale evidence after another push can join PRs.
     let ambiguous = format!("{refs}{}\trefs/heads/other\n", pulls[0].head_oid);
     assert_eq!(numbers(&resolve(&ambiguous, &pulls, 1)), [2, 3, 4]);
+    // Without the remote's heads (they could not be listed), branch names alone are followed.
+    assert_eq!(numbers(&resolve("", &pulls, 1)), [2, 3]);
     pulls[1].base_oid = Some("moved".into());
     assert_eq!(numbers(&resolve(&refs, &pulls, 0)), [1]);
     assert_eq!(numbers(&resolve(&refs, &pulls, 1)), [2, 3, 4]);

@@ -65,6 +65,51 @@ fn whole_label(stack: &bcode_code_review_models::ReviewStack) -> String {
     })
 }
 
+/// Whether `source`'s label is one bcode generated (its kind's label, or a [`whole_label`] of a
+/// stack with the same top), not one the user or assistant chose.
+fn generated_whole_label(source: &ReviewSource) -> bool {
+    source.label == source.kind.label()
+        || whole_of(source).is_some_and(|(_, _, top)| {
+            source.label.starts_with(&format!("Stack #{top} · "))
+                && source.label.ends_with(" layers)")
+        })
+}
+
+/// The whole-stack source a stack review keeps, of its sources whose top is one of the stack's
+/// layers (`numbers`, bottom first). A previous partial walk may have saved one for each
+/// fragment; once the provider connects them, the one already showing the highest layer is kept.
+fn kept_whole<'s>(
+    sources: &'s [ReviewSource],
+    numbers: &[u64],
+    whole_ours: impl Fn(&ReviewSource) -> bool,
+) -> Option<&'s ReviewSource> {
+    sources
+        .iter()
+        .filter(|source| whole_ours(source))
+        .max_by_key(|source| {
+            let top = whole_of(source).map(|(_, _, top)| top);
+            numbers.iter().position(|&number| Some(number) == top)
+        })
+}
+
+/// The kept whole-stack `source` as `kind` (its top moved to `stack`'s top). A generated label
+/// follows the stack (its top, title and layer count); a chosen one stays.
+fn moved_whole(
+    source: &ReviewSource,
+    kind: ReviewSourceKind,
+    stack: &bcode_code_review_models::ReviewStack,
+) -> ReviewSource {
+    ReviewSource {
+        kind,
+        label: if generated_whole_label(source) {
+            whole_label(stack)
+        } else {
+            source.label.clone()
+        },
+        ..source.clone()
+    }
+}
+
 /// What reconciling a review's sources with its stack changed.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StackChange {
@@ -82,7 +127,7 @@ pub struct StackChange {
 /// The review's `sources` matched to `stack` (of `provider`'s `repository`): the layer sources of
 /// that stack in its order, existing ones kept (their ids and labels), new ones added; layers in
 /// `gone` that the stack no longer has removed; then its whole-stack source (kept, with its top
-/// moved to the stack's top, or added). Other sources keep their place: the stack's sources take
+/// moved to the stack's top and a generated label updated to match, or added). Other sources keep their place: the stack's sources take
 /// the place of its first one. `None` when nothing changes.
 #[must_use]
 pub fn reconcile(
@@ -101,17 +146,9 @@ pub fn reconcile(
             p == provider && r == repository && (numbers.contains(&n) || gone.contains(&source.id))
         })
     };
-    // A previous partial walk may have saved a whole source for each fragment. Once
-    // the provider connects them, keep the one already showing the confirmed top.
     let whole_ours =
         |source: &ReviewSource| whole_of(source).is_some_and(|(p, r, n)| in_stack(p, r, n));
-    let whole = sources
-        .iter()
-        .filter(|source| whole_ours(source))
-        .max_by_key(|source| {
-            let n = whole_of(source).map(|(_, _, n)| n);
-            numbers.iter().position(|&number| Some(number) == n)
-        });
+    let whole = kept_whole(sources, &numbers, whole_ours);
     let ours = |source: &ReviewSource| layer_ours(source) || whole_ours(source);
     // An unrelated stack in the same repository must not replace this review's sources.
     if whole.is_none()
@@ -162,14 +199,7 @@ pub fn reconcile(
         top,
     };
     stack_sources.push(match whole {
-        Some(source) if source.kind == whole_kind && source.label == whole_label(stack) => {
-            source.clone()
-        }
-        Some(source) => ReviewSource {
-            kind: whole_kind,
-            label: whole_label(stack),
-            ..source.clone()
-        },
+        Some(source) => moved_whole(source, whole_kind, stack),
         None => ReviewSource {
             id: free_id(&used),
             kind: whole_kind,
@@ -312,14 +342,15 @@ mod tests {
     }
 
     fn whole_source(id: &str, top: u64) -> ReviewSource {
+        let kind = ReviewSourceKind::Stack {
+            provider: "fake".to_owned(),
+            repository: "o/r".to_owned(),
+            top,
+        };
         ReviewSource {
             id: id.to_owned(),
-            kind: ReviewSourceKind::Stack {
-                provider: "fake".to_owned(),
-                repository: "o/r".to_owned(),
-                top,
-            },
-            label: format!("Stack #{top}"),
+            label: kind.label(),
+            kind,
             included: true,
         }
     }
@@ -489,6 +520,19 @@ mod tests {
             ["source-6", "source-1", "source-3", "source-4", "source-5"]
         );
         assert_eq!(change.sources[3].label, whole_label(&current));
+        assert!(reconcile(&change.sources, &BTreeSet::new(), "fake", "o/r", &current).is_none());
+    }
+
+    #[test]
+    fn a_chosen_whole_stack_label_survives_the_stack_changing() {
+        let mut whole = whole_source("source-2", 11);
+        whole.label = "Auth rework".to_owned();
+        let sources = vec![layer_source("source-1", 11), whole];
+        let current = stack(&[10, 11, 12]);
+        let change = reconcile(&sources, &BTreeSet::new(), "fake", "o/r", &current).unwrap();
+        let whole = change.sources.last().expect("the whole stack");
+        assert_eq!(whole_of(whole), Some(("fake", "o/r", 12)));
+        assert_eq!(whole.label, "Auth rework");
         assert!(reconcile(&change.sources, &BTreeSet::new(), "fake", "o/r", &current).is_none());
     }
 

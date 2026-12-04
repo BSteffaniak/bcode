@@ -188,10 +188,17 @@ impl ReviewSourceProvider for GitHubReviewSource {
     ) -> ProviderResult<ReviewSourcePullsGetResponse> {
         let repository = Repository::resolve(&request.repo_path, request.repository.as_deref())?;
         let github = repository.github(&request.repo_path);
-        // The pull requests and the branches' children are asked for at once.
-        let (found, children) = std::thread::scope(|scope| {
-            let children = (!request.children_of.is_empty()).then(|| {
+        // The pull requests, the branches' children, and the remote's heads (for Graphite's
+        // synthetic bases) are asked for at once.
+        let wants_children = !request.children_of.is_empty();
+        // Cancellation is per thread: it is checked here, before the worker starts.
+        let heads = wants_children && !bcode_code_review_provider::cancelled();
+        let (found, children, heads) = std::thread::scope(|scope| {
+            let children = wants_children.then(|| {
                 scope.spawn(|| github.branches_pull_requests(&repository.0, &request.children_of))
+            });
+            let heads = heads.then(|| {
+                scope.spawn(|| base_aliases::remote_heads(&repository, &request.repo_path))
             });
             let found = github.pull_requests_by_number(&repository.0, &request.numbers);
             let children = children.map(|worker| {
@@ -199,7 +206,8 @@ impl ReviewSourceProvider for GitHubReviewSource {
                     Err(ForgeError::Failed("a GitHub request panicked".to_owned()))
                 })
             });
-            (found, children.transpose())
+            let heads = heads.and_then(|worker| worker.join().ok().flatten());
+            (found, children.transpose(), heads)
         });
         let found = found.map_err(ReviewSourceError::from)?;
         let children = children
@@ -209,11 +217,10 @@ impl ReviewSourceProvider for GitHubReviewSource {
         if children.is_empty() {
             return Ok(response);
         }
-        let aliases = BaseAliases::load(
-            &repository,
-            &request.repo_path,
+        let aliases = BaseAliases::from_refs(
+            heads.as_deref().unwrap_or_default(),
             default_branch(&repository, None).as_deref(),
-        )?;
+        );
         let mut branches = ForgeBranches::new(&github, &repository, children);
         for branch in &request.children_of {
             response.children.insert(
@@ -808,16 +815,23 @@ fn resolve_stack(
         .take(LOOKUP_BATCH)
         .cloned()
         .collect();
-    let (lookup, prefetched) = std::thread::scope(|scope| {
+    // The remote's heads (for Graphite's synthetic bases) are listed meanwhile too. Cancellation
+    // is per thread: it is checked here, before the worker starts.
+    let list_heads = !bcode_code_review_provider::cancelled();
+    let (lookup, prefetched, heads) = std::thread::scope(|scope| {
         let prefetching = (!prefetch.is_empty())
             .then(|| scope.spawn(|| github.branches_pull_requests(&repository.0, &prefetch)));
+        let heads =
+            list_heads.then(|| scope.spawn(|| base_aliases::remote_heads(repository, repo_path)));
         let lookup = github.pull_request(&repository.0, number);
         // A failed prefetch only costs the lookups again during the walk.
         let prefetched = prefetching
             .and_then(|worker| worker.join().ok())
             .and_then(Result::ok)
             .unwrap_or_default();
-        (lookup, prefetched)
+        // Without the heads, the walk follows branch names alone.
+        let heads = heads.and_then(|worker| worker.join().ok().flatten());
+        (lookup, prefetched, heads)
     });
     let lookup = lookup?;
     let start = stack_candidates(repository, lookup.pull_request.as_slice())
@@ -837,7 +851,7 @@ fn resolve_stack(
         })
         .cloned()
         .collect();
-    let aliases = BaseAliases::load(repository, repo_path, default_branch)?;
+    let aliases = BaseAliases::from_refs(heads.as_deref().unwrap_or_default(), default_branch);
     walk_stack(
         &mut AliasedBranches {
             branches,
@@ -1056,7 +1070,8 @@ impl<B: StackBranches> StackWalk<'_, B> {
         Ok(&self.neighbors[branch])
     }
 
-    /// Open pull requests whose head branch is `pull`'s base branch.
+    /// Open pull requests whose head branch is `pull`'s base branch, or, when that base is
+    /// Graphite's `graphite-base/<pull's number>`, whose head commit is `pull`'s base commit.
     fn parents(&mut self, pull: &PullRequestSummary) -> Result<Vec<PullRequestSummary>, B::Error> {
         let parents = &self.neighbors(&pull.base_branch)?.with_head;
         Ok(parents
