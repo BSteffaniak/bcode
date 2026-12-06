@@ -16576,6 +16576,15 @@ fn session_db_error_response(error: &bcode_session::db::SessionDbError) -> Error
         bcode_session::db::SessionDbError::WriterIncompatible { .. } => {
             ErrorResponse::new("session_writer_incompatible", error.to_string())
         }
+        bcode_session::db::SessionDbError::RequiresStorageFeatures { .. }
+        | bcode_session::db::SessionDbError::PersistedEvent(
+            bcode_session::persisted::PersistedSessionEventError::UnsupportedStorageFeature {
+                ..
+            },
+        ) => ErrorResponse::new(
+            "session_requires_features",
+            format!("{error}; open the session with a Bcode build that supports them"),
+        ),
         _ if error.is_lock_error() => ErrorResponse::new(
             "session_database_locked",
             format!("{error}; {}", ownership_recovery_guidance()),

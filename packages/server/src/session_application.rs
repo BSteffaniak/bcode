@@ -1651,6 +1651,14 @@ fn database_failure_details(
             "session_writer_incompatible",
             "session writer is incompatible",
         ),
+        SessionDbError::RequiresStorageFeatures { .. }
+        | SessionDbError::PersistedEvent(PersistedSessionEventError::UnsupportedStorageFeature {
+            ..
+        }) => (
+            "session_requires_features",
+            "session uses storage features this Bcode build does not support; open it with a \
+             newer Bcode",
+        ),
         _ if error.is_lock_error() => (
             "session_database_locked",
             "session database is locked; inspect the verified owner before retrying",

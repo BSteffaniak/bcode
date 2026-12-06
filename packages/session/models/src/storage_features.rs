@@ -1,0 +1,256 @@
+//! Session storage features: what a session's content requires of the builds that use it.
+//!
+//! Builds of different versions share one state location. A session records only the storage
+//! features its content uses, and each build decides from that record whether it may write the
+//! session, only read it, or not decode it at all.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+/// What a build that does not know a feature may do with data that uses it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFeatureClass {
+    /// Ignoring the feature's data can never make an older writer's appends or derived state
+    /// wrong: older builds read and write the session and preserve the data.
+    Compat,
+    /// Older builds may read the session but must not write it, because they would drop or
+    /// misread the feature's data.
+    WriteIncompat,
+    /// Older builds cannot decode the feature's data, so the session is unavailable to them.
+    ReadIncompat,
+}
+
+impl StorageFeatureClass {
+    /// Stable stored name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compat => "compat",
+            Self::WriteIncompat => "write_incompat",
+            Self::ReadIncompat => "read_incompat",
+        }
+    }
+
+    /// Parse a stored name; `None` for a class this build does not recognize.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "compat" => Some(Self::Compat),
+            "write_incompat" => Some(Self::WriteIncompat),
+            "read_incompat" => Some(Self::ReadIncompat),
+            _ => None,
+        }
+    }
+}
+
+/// A storage feature this build implements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageFeature {
+    /// Stable identifier, recorded durably.
+    pub id: &'static str,
+    /// Fixed when the feature is defined; never changes.
+    pub class: StorageFeatureClass,
+}
+
+/// Every storage feature this build implements.
+///
+/// Everything up to writer epoch 31 is the base that every feature-era build understands and needs
+/// no entry here. Entries are only ever added; an identifier is never reused.
+pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[];
+
+/// Whether this build implements the feature with this identifier.
+#[must_use]
+pub fn is_known_storage_feature(id: &str) -> bool {
+    KNOWN_STORAGE_FEATURES
+        .iter()
+        .any(|feature| feature.id == id)
+}
+
+/// The storage features an event uses. Base events use none; an event kind or field added after
+/// writer epoch 31 names its feature here, so the stored event and the session record agree.
+#[must_use]
+pub const fn event_storage_features(_kind: &crate::SessionEventKind) -> Vec<StorageFeature> {
+    Vec::new()
+}
+
+/// A feature recorded by a session or listed by one of its events.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct RecordedStorageFeature {
+    /// The feature's identifier.
+    pub id: String,
+    /// The stored class name, kept verbatim so an unrecognized class is still reported.
+    pub class: String,
+    /// The first event that used the feature, when an event introduced it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_event_seq: Option<u64>,
+    /// The build that recorded the feature, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_by: Option<String>,
+}
+
+impl RecordedStorageFeature {
+    /// The recorded class; an unrecognized class counts as [`StorageFeatureClass::ReadIncompat`].
+    #[must_use]
+    pub fn effective_class(&self) -> StorageFeatureClass {
+        StorageFeatureClass::parse(&self.class).unwrap_or(StorageFeatureClass::ReadIncompat)
+    }
+}
+
+/// What this build may do with a session, given the features it records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageFeatureAccess {
+    /// Every recorded feature is known or safe to ignore.
+    Full,
+    /// Unknown features forbid writing; reads are safe.
+    ReadOnly {
+        /// The unknown features that forbid writing.
+        missing: Vec<RecordedStorageFeature>,
+    },
+    /// Unknown features forbid decoding the session.
+    Unavailable {
+        /// The unknown features that forbid reading.
+        missing: Vec<RecordedStorageFeature>,
+    },
+}
+
+impl StorageFeatureAccess {
+    /// Decide access from a session's recorded features against `known` feature identifiers.
+    #[must_use]
+    pub fn decide<'a>(
+        recorded: impl IntoIterator<Item = &'a RecordedStorageFeature>,
+        known: &BTreeSet<&str>,
+    ) -> Self {
+        let mut unreadable = Vec::new();
+        let mut unwritable = Vec::new();
+        for feature in recorded {
+            if known.contains(feature.id.as_str()) {
+                continue;
+            }
+            match feature.effective_class() {
+                StorageFeatureClass::Compat => {}
+                StorageFeatureClass::WriteIncompat => unwritable.push(feature.clone()),
+                StorageFeatureClass::ReadIncompat => unreadable.push(feature.clone()),
+            }
+        }
+        if !unreadable.is_empty() {
+            unreadable.extend(unwritable);
+            unreadable.sort();
+            return Self::Unavailable {
+                missing: unreadable,
+            };
+        }
+        if unwritable.is_empty() {
+            Self::Full
+        } else {
+            unwritable.sort();
+            Self::ReadOnly {
+                missing: unwritable,
+            }
+        }
+    }
+
+    /// Decide access against the features this build implements.
+    #[must_use]
+    pub fn for_this_build<'a>(
+        recorded: impl IntoIterator<Item = &'a RecordedStorageFeature>,
+    ) -> Self {
+        Self::decide(recorded, &known_storage_feature_ids())
+    }
+
+    /// The features this build lacks for the session, if any.
+    #[must_use]
+    pub fn missing(&self) -> &[RecordedStorageFeature] {
+        match self {
+            Self::Full => &[],
+            Self::ReadOnly { missing } | Self::Unavailable { missing } => missing,
+        }
+    }
+}
+
+/// Identifiers of the features this build implements.
+#[must_use]
+pub fn known_storage_feature_ids() -> BTreeSet<&'static str> {
+    KNOWN_STORAGE_FEATURES
+        .iter()
+        .map(|feature| feature.id)
+        .collect()
+}
+
+/// Describe missing features for a person: each identifier with the build that introduced it.
+#[must_use]
+pub fn describe_missing_storage_features(missing: &[RecordedStorageFeature]) -> String {
+    missing
+        .iter()
+        .map(|feature| {
+            feature.introduced_by.as_ref().map_or_else(
+                || feature.id.clone(),
+                |build| format!("{} (added by Bcode {build})", feature.id),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn recorded(id: &str, class: &str) -> RecordedStorageFeature {
+        RecordedStorageFeature {
+            id: id.into(),
+            class: class.into(),
+            first_event_seq: None,
+            introduced_by: None,
+        }
+    }
+
+    #[test]
+    fn unknown_features_decide_access_by_class() {
+        let known = BTreeSet::from(["known.write"]);
+        let compat = recorded("new.compat", "compat");
+        let write = recorded("new.write", "write_incompat");
+        let read = recorded("new.read", "read_incompat");
+        let known_write = recorded("known.write", "write_incompat");
+
+        assert_eq!(
+            StorageFeatureAccess::decide([&compat, &known_write], &known),
+            StorageFeatureAccess::Full
+        );
+        assert_eq!(
+            StorageFeatureAccess::decide([&compat, &write], &known),
+            StorageFeatureAccess::ReadOnly {
+                missing: vec![write.clone()]
+            }
+        );
+        assert_eq!(
+            StorageFeatureAccess::decide([&write, &read], &known),
+            StorageFeatureAccess::Unavailable {
+                missing: vec![read, write]
+            }
+        );
+    }
+
+    #[test]
+    fn an_unrecognized_class_is_treated_as_unreadable() {
+        let strange = recorded("new.strange", "some_future_class");
+        assert_eq!(
+            StorageFeatureAccess::decide([&strange], &BTreeSet::new()),
+            StorageFeatureAccess::Unavailable {
+                missing: vec![strange]
+            }
+        );
+    }
+
+    #[test]
+    fn class_names_round_trip() {
+        for class in [
+            StorageFeatureClass::Compat,
+            StorageFeatureClass::WriteIncompat,
+            StorageFeatureClass::ReadIncompat,
+        ] {
+            assert_eq!(StorageFeatureClass::parse(class.as_str()), Some(class));
+        }
+    }
+}

@@ -99,6 +99,11 @@ pub const OP_APP_REPOSITORY: &str = "app_repository";
 /// Plugin configuration table mapping application ids to repository directories, such as
 /// `[plugins.config."bcode.feedback".repos] bmux = "~/src/bmux"`.
 pub const REPOS_CONFIG_KEY: &str = "repos";
+/// Read what to do when this Bcode cannot write the intake session.
+pub const OP_INTAKE_POLICY: &str = "intake_policy";
+/// Plugin configuration key choosing [`IncompatibleIntake`], such as
+/// `[plugins.config."bcode.feedback"] incompatible_intake = "block"`.
+pub const INCOMPATIBLE_INTAKE_CONFIG_KEY: &str = "incompatible_intake";
 /// Most items one agent session works on.
 pub const MAX_WORK_ITEMS: usize = 8;
 
@@ -829,6 +834,37 @@ pub struct LinkFeedbackRequest {
 pub struct AppRepositoryRequest {
     /// Application id, such as `bmux`.
     pub app: String,
+}
+
+/// What a Bcode does when the intake session uses storage features it cannot write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompatibleIntake {
+    /// Start a fresh intake session this Bcode can write and deliver there.
+    #[default]
+    NewSession,
+    /// Block the item with the reason; a Bcode that can write the session delivers it.
+    Block,
+}
+
+impl IncompatibleIntake {
+    /// Parse a configured value; `None` when unrecognized.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "new_session" => Some(Self::NewSession),
+            "block" => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
+/// The configured intake policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntakePolicy {
+    /// What to do when this Bcode cannot write the intake session.
+    #[serde(default)]
+    pub incompatible_intake: IncompatibleIntake,
 }
 
 /// The repository configured for an application.

@@ -8381,12 +8381,25 @@ mod tests {
         );
     }
 
+    const fn every_session_open_failure_kind() -> [bcode_session_models::SessionOpenFailureKind; 8]
+    {
+        [
+            bcode_session_models::SessionOpenFailureKind::OwnedByOtherDaemon,
+            bcode_session_models::SessionOpenFailureKind::WriterIncompatible,
+            bcode_session_models::SessionOpenFailureKind::ProjectionStale,
+            bcode_session_models::SessionOpenFailureKind::RepairRequired,
+            bcode_session_models::SessionOpenFailureKind::BackupFailed,
+            bcode_session_models::SessionOpenFailureKind::MigrationFailed,
+            bcode_session_models::SessionOpenFailureKind::NotFound,
+            bcode_session_models::SessionOpenFailureKind::RequiresStorageFeatures,
+        ]
+    }
+
     #[tokio::test]
     async fn every_session_open_stage_unit_and_terminal_outcome_round_trips() {
         use bcode_session_models::{
             SessionMigrationProgress, SessionMigrationProgressUnit, SessionMigrationStage,
-            SessionOpenFailureKind, SessionOpenOperationId, SessionOpenOperationSnapshot,
-            SessionOpenTerminalOutcome,
+            SessionOpenOperationId, SessionOpenOperationSnapshot, SessionOpenTerminalOutcome,
         };
 
         let session_id = SessionId::new();
@@ -8412,18 +8425,17 @@ mod tests {
             SessionMigrationProgressUnit::Bytes,
             SessionMigrationProgressUnit::Events,
         ];
-        let failure_kinds = [
-            SessionOpenFailureKind::OwnedByOtherDaemon,
-            SessionOpenFailureKind::WriterIncompatible,
-            SessionOpenFailureKind::ProjectionStale,
-            SessionOpenFailureKind::RepairRequired,
-            SessionOpenFailureKind::BackupFailed,
-            SessionOpenFailureKind::MigrationFailed,
-            SessionOpenFailureKind::NotFound,
-        ];
+        let failure_kinds = every_session_open_failure_kind();
         let mut outcomes = vec![
             SessionOpenTerminalOutcome::Ready,
-            SessionOpenTerminalOutcome::DegradedReadOnly { issue_count: 2 },
+            SessionOpenTerminalOutcome::DegradedReadOnly {
+                issue_count: 2,
+                reason: None,
+            },
+            SessionOpenTerminalOutcome::DegradedReadOnly {
+                issue_count: 1,
+                reason: Some("newer.feature".to_owned()),
+            },
             SessionOpenTerminalOutcome::WriterIncompatible {
                 actual: Some(5),
                 expected: 4,

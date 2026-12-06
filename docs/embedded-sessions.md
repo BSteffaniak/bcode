@@ -151,6 +151,10 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   the feedback intake session, optionally claiming that session for the application's tools and
   carrying the application's own triage instructions), `feedback_get`, `feedback_list` and
   `feedback_attach`; a connection that negotiated protocol 1 gets `unsupported_request`.
+  When the Bcode delivering an item cannot write the intake session (it uses storage features
+  that Bcode lacks), the feedback plugin's `incompatible_intake` setting decides: `new_session`
+  (the default) starts a fresh intake session that Bcode can write and delivers there;
+  `block` blocks the item with the reason, for a Bcode that supports the features to deliver.
   Protocol 3 adds the changes a person makes after recording: `feedback_edit` (replace the text,
   keeping the previous wording in the item's history), `feedback_note`, `feedback_answer` (answer
   a triage question), `feedback_update` (set title, category, severity, tags or facets; set fields

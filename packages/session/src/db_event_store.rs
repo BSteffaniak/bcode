@@ -52,7 +52,14 @@ pub async fn insert_event_payload(
         .value("payload", payload)
         .execute(db)
         .await?;
-    Ok(())
+    // A session records a storage feature in the transaction that first stores data using it.
+    crate::db_storage_features::record_storage_features(
+        db,
+        &bcode_session_models::event_storage_features(&event.kind),
+        Some(event.sequence),
+        event_created_at_ms(event),
+    )
+    .await
 }
 
 pub async fn strict_events(db: &dyn Database) -> SessionDbResult<Vec<SessionEvent>> {

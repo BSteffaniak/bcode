@@ -1,0 +1,5 @@
+{"schema_version":61,"sequence":0,"timestamp_ms":1764600000000,"session_id":"0b4f6c2e-4c39-4f6e-9a55-3f2d8c1e7a10","kind":{"session_renamed":{"name":"base event"}}}
+{"schema_version":61,"sequence":1,"timestamp_ms":1764600000001,"session_id":"0b4f6c2e-4c39-4f6e-9a55-3f2d8c1e7a10","storage_features":[{"id":"newer.rename_hint","class":"compat"}],"kind":{"session_renamed":{"name":"with a newer field","newer_display_hint":"bold"}}}
+{"schema_version":61,"sequence":2,"timestamp_ms":1764600000002,"session_id":"0b4f6c2e-4c39-4f6e-9a55-3f2d8c1e7a10","storage_features":[{"id":"newer.annotations","class":"compat"}],"kind":{"newer_annotation":{"text":"a kind this build does not know"}}}
+{"schema_version":61,"sequence":3,"timestamp_ms":1764600000003,"session_id":"0b4f6c2e-4c39-4f6e-9a55-3f2d8c1e7a10","storage_features":[{"id":"newer.checkpoints","class":"write_incompat"}],"kind":{"newer_checkpoint":{"state":"opaque"}}}
+{"schema_version":61,"sequence":4,"timestamp_ms":1764600000004,"session_id":"0b4f6c2e-4c39-4f6e-9a55-3f2d8c1e7a10","storage_features":[{"id":"newer.encoding","class":"read_incompat"}],"kind":{"newer_encoding":{"blob":"zz"}}}

@@ -2286,7 +2286,12 @@ pub struct MigrationStepDescriptor {
     pub target_writer_epoch: u32,
 }
 
-pub const MIGRATION_STEPS: [MigrationStepDescriptor; 28] = [
+pub const MIGRATION_STEPS: [MigrationStepDescriptor; 29] = [
+    MigrationStepDescriptor {
+        id: "session-writer-epoch-30-to-31",
+        source_writer_epoch: 30,
+        target_writer_epoch: 31,
+    },
     MigrationStepDescriptor {
         id: "session-writer-epoch-29-to-30",
         source_writer_epoch: 29,
@@ -2560,15 +2565,20 @@ pub const RELEASED_WRITER_SCHEMA_COMBINATIONS: &[ReleasedWriterSchemaDescriptor]
         writer_epoch: 29,
         event_schema: 60,
     },
+    ReleasedWriterSchemaDescriptor {
+        writer_epoch: 30,
+        event_schema: 61,
+    },
 ];
 
 /// Released historical writer epochs that must migrate to [`CURRENT_WRITER_EPOCH`].
 ///
 /// Writer 24 is reserved and was never released. Writers 26 and 27 both emitted event schema 58.
-/// Writer 28 emitted event schema 59. Writer 29 emitted event schema 60.
+/// Writer 28 emitted event schema 59. Writer 29 emitted event schema 60. Writer 30 shares current
+/// event schema 61.
 pub const RELEASED_HISTORICAL_WRITER_EPOCHS: &[u32] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27,
-    28, 29,
+    28, 29, 30,
 ];
 
 /// Released historical event schemas currently evidenced by Git history.
@@ -3173,7 +3183,8 @@ mod tests {
                 (26, 58),
                 (27, 58),
                 (28, 59),
-                (29, 60)
+                (29, 60),
+                (30, 61)
             ]
         );
     }

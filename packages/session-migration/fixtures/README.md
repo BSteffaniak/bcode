@@ -76,6 +76,14 @@ outer schema. The explicit `session-writer-epoch-29-to-30` edge preserves canoni
 rebuilds every current projection. Historical inputs at schema 60 or earlier that carry host
 approval decisions or an approval reason are rejected rather than guessed.
 
+## Writer-30 feature-era transition
+
+Writer 30 shares current event schema 61. Writer 31 starts the feature era: it adds the
+`session_storage_features` table and the `__bcode_session_schema_steps` ledger, and is the last writer epoch. The explicit
+`session-writer-epoch-30-to-31` edge preserves canonical payloads and rebuilds every current
+projection. Like writer 26, writer 30 has no separate schema fixture: every lifecycle-matrix fixture
+declares writer 30 as a source.
+
 ## Confirmed schema-28 incident family
 
 Read-only inspection of the retained epoch-2 backup for incident session

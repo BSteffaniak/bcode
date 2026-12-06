@@ -27,6 +27,8 @@ pub enum TuiDaemonIssue {
     SessionMigrationRequired { message: String },
     /// The session storage writer generation is unsupported by this build.
     SessionWriterIncompatible { message: String },
+    /// The session uses storage features this build does not support.
+    SessionRequiresFeatures { message: String },
     /// The requested session is unavailable.
     SessionUnavailable { message: String },
     /// Another Bcode daemon currently owns the session database lock.
@@ -112,6 +114,7 @@ impl TuiDaemonIssue {
                     "This session was written by an unsupported storage generation. Use a compatible Bcode build or run `bcode session diagnose <session-id>`. Automatic migration was not attempted.\n\nDaemon error: {message}"
                 )),
             },
+            Self::SessionRequiresFeatures { message } => requires_features_message(label, message),
             Self::SessionDatabaseLocked { message } => TuiDaemonIssueMessage {
                 status: format!("{label}: session database is owned by another Bcode instance"),
                 detail: Some(format!(
@@ -151,6 +154,16 @@ impl TuiDaemonIssue {
                 detail: Some(message.clone()),
             },
         }
+    }
+}
+
+/// A session that uses storage features this build lacks: name what to open it with.
+fn requires_features_message(label: &str, message: &str) -> TuiDaemonIssueMessage {
+    TuiDaemonIssueMessage {
+        status: format!("{label}: session needs a newer Bcode build"),
+        detail: Some(format!(
+            "This session uses storage features that this Bcode build does not support, so it cannot change the session safely. Open it with a Bcode build that supports them (the message names each feature and the build that added it). Nothing was migrated or repaired.\n\nDaemon error: {message}"
+        )),
     }
 }
 
@@ -211,6 +224,9 @@ fn classify_server_error(code: &str, message: &str) -> TuiDaemonIssue {
             message: message.to_owned(),
         },
         "session_writer_incompatible" => TuiDaemonIssue::SessionWriterIncompatible {
+            message: message.to_owned(),
+        },
+        "session_requires_features" => TuiDaemonIssue::SessionRequiresFeatures {
             message: message.to_owned(),
         },
         "session_database_locked" => TuiDaemonIssue::SessionDatabaseLocked {
@@ -507,6 +523,24 @@ mod tests {
         let detail = issue.message("attach failed").detail.expect("detail");
         assert!(detail.contains("Automatic migration was not attempted"));
         assert!(!detail.contains("Refresh the session catalog"));
+    }
+
+    #[test]
+    fn missing_storage_features_name_what_to_open_the_session_with() {
+        let error = bcode_client::ClientError::Server {
+            code: "session_requires_features".to_owned(),
+            message: "newer.feature (added by Bcode abc)".to_owned(),
+        };
+        let issue = classify_client_error(&error);
+        assert_eq!(
+            issue,
+            TuiDaemonIssue::SessionRequiresFeatures {
+                message: "newer.feature (added by Bcode abc)".to_owned(),
+            }
+        );
+        let detail = issue.message("attach failed").detail.expect("detail");
+        assert!(detail.contains("newer.feature (added by Bcode abc)"));
+        assert!(!detail.contains("repair <"));
     }
 
     #[test]

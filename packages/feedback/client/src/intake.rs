@@ -64,6 +64,12 @@ pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, Fe
         match client.session_summary(id).await {
             Ok(_) => return Ok(id),
             Err(ClientError::Server { code, .. }) if code == "session_not_found" => {}
+            Err(ClientError::Server { code, message }) if is_unwritable_session_code(&code) => {
+                return Err(FeedbackClientError::IntakeIncompatible {
+                    session_id: id.to_string(),
+                    message,
+                });
+            }
             Err(error) => {
                 return Err(FeedbackClientError::Intake(format!(
                     "intake session unavailable: {error}"
@@ -71,6 +77,39 @@ pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, Fe
             }
         }
     }
+    claim_new_intake_session(client, current.session_id).await
+}
+
+/// Replace an intake session this Bcode cannot write with a fresh one.
+///
+/// The replacement is claimed against `stale`, so when several dispatchers replace it at once,
+/// exactly one fresh session wins and the others use it.
+///
+/// # Errors
+/// [`FeedbackClientError::Intake`] when the fresh session cannot be created or claimed.
+pub async fn replace_intake_session(
+    client: &BcodeClient,
+    stale: &str,
+) -> Result<SessionId, FeedbackClientError> {
+    claim_new_intake_session(client, Some(stale.to_owned())).await
+}
+
+/// Whether a daemon error code means this Bcode can read a session at most, never write it.
+#[must_use]
+pub fn is_unwritable_session_code(code: &str) -> bool {
+    matches!(
+        code,
+        "session_requires_features"
+            | "session_writer_incompatible"
+            | "session_degraded_read_only"
+            | "session_format_incompatible"
+    )
+}
+
+async fn claim_new_intake_session(
+    client: &BcodeClient,
+    expected: Option<String>,
+) -> Result<SessionId, FeedbackClientError> {
     let directory = bcode_config::default_state_dir().join("feedback");
     std::fs::create_dir_all(&directory).map_err(|error| {
         FeedbackClientError::Intake(format!("{}: {error}", directory.display()))
@@ -87,7 +126,7 @@ pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, Fe
         client,
         OP_CLAIM_INTAKE_SESSION,
         &ClaimIntakeSessionRequest {
-            expected: current.session_id,
+            expected,
             session_id: created.id.to_string(),
         },
     )
@@ -119,9 +158,9 @@ pub async fn submit_to_intake(
         .await
         .map_err(|failure| match failure {
             SubmitFailure::Invalid(message) => FeedbackClientError::Invalid(message),
-            SubmitFailure::Transient(message) | SubmitFailure::Refused(message) => {
-                FeedbackClientError::Intake(message)
-            }
+            SubmitFailure::Transient(message)
+            | SubmitFailure::Refused(message)
+            | SubmitFailure::Unwritable(message) => FeedbackClientError::Intake(message),
         })
 }
 
@@ -134,6 +173,8 @@ pub enum SubmitFailure {
     Transient(String),
     /// The session refused or cancelled this generation's turn; resending it cannot succeed.
     Refused(String),
+    /// This Bcode cannot write the intake session; it uses storage features this build lacks.
+    Unwritable(String),
 }
 
 /// Submit `generation` of an item's delivery to the intake session as a follow-up turn.
@@ -172,8 +213,11 @@ pub async fn submit_generation(
     let receipt = match client
         .submit_turn(session_id, turn_text(&item.redacted()), admission)
         .await
-        .map_err(|error| {
-            SubmitFailure::Transient(format!("submitting to the intake session: {error}"))
+        .map_err(|error| match error {
+            ClientError::Server { code, message } if is_unwritable_session_code(&code) => {
+                SubmitFailure::Unwritable(message)
+            }
+            error => SubmitFailure::Transient(format!("submitting to the intake session: {error}")),
         })? {
         TurnAdmission::Accepted(receipt)
         | TurnAdmission::Existing(receipt)

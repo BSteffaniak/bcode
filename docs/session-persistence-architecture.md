@@ -916,9 +916,10 @@ older decoder cannot even preserve (for example a changed payload encoding).
   introducing build, recorded time) holds the features a session's content uses. A feature is
   recorded in the same transaction as the first event or row that uses it. Opening, reading,
   upgrading, or appending events that do not use a feature never records it.
-* **Recorded per event.** `events.features` lists the features an event's payload uses; it is
-  empty for base events. The encoder derives it from the event, so the list cannot disagree with
-  the payload.
+* **Recorded per event.** An event's stored payload lists the features it uses
+  (`storage_features`, each with its class); base events list none. The encoder derives the list
+  from the event, so it cannot disagree with the payload, and a build that meets an unknown
+  feature in an event knows its class without consulting the session.
 * **Gates.** A build may write a session only if it knows every recorded `write_incompat` and
   `read_incompat` feature. It may read the session only if it knows every recorded
   `read_incompat` feature. A recorded class this build does not recognize counts as
@@ -926,7 +927,8 @@ older decoder cannot even preserve (for example a changed payload encoding).
 * **Unknown compat events.** An event whose features include an unknown `compat` feature decodes
   as inert history (`InertHistory { event_type, payload }`): preserved, listed in history, ignored
   by model context and projections. An event that fails to decode without such a feature is
-  damage, as before.
+  damage, as before. A `compat` feature therefore adds either a new event kind or fields that
+  older decoders already ignore; a field inside a strictly decoded nested type cannot be `compat`.
 * **Read-only open.** A session with an unknown `write_incompat` feature opens as
   `DegradedReadOnly`: history, observation and catalog work, and every mutation is refused with
   `session_requires_features`, naming each feature and the build that introduced it.

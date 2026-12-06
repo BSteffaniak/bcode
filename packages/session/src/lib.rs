@@ -68,6 +68,7 @@ pub(crate) mod db_projection;
 pub(crate) mod db_projection_row;
 pub(crate) mod db_row;
 pub(crate) mod db_runtime_work;
+pub(crate) mod db_storage_features;
 pub(crate) mod db_validation;
 mod derivation;
 mod turn_continuation;
@@ -99,6 +100,7 @@ pub mod storage_admission;
 pub mod storage_daemon_registration;
 pub mod storage_tiering;
 pub mod storage_tracking_fence;
+pub mod storage_upgrade;
 pub mod storage_usage;
 mod store;
 mod store_executor;
@@ -661,6 +663,7 @@ impl SessionError {
                     "projection_incompatible"
                 }
                 db::SessionDbError::WriterIncompatible { .. } => "writer_incompatible",
+                db::SessionDbError::RequiresStorageFeatures { .. } => "requires_storage_features",
                 db::SessionDbError::MigrationHistoryIncompatible { .. } => {
                     "migration_history_incompatible"
                 }
@@ -783,6 +786,28 @@ async fn classify_known_current_session_open(
                 format!(
                     "Session writer epoch {actual:?} is incompatible with expected epoch {expected}"
                 ),
+            ))
+        }
+        Err(error @ db::SessionDbError::RequiresStorageFeatures { readable: true, .. }) => {
+            Ok(terminal_session_open_snapshot(
+                session_id,
+                SessionOpenTerminalOutcome::DegradedReadOnly {
+                    issue_count: u64::try_from(error.missing_storage_features().len())
+                        .unwrap_or(u64::MAX),
+                    reason: Some(error.to_string()),
+                },
+                "Session is read-only for this Bcode build".to_owned(),
+            ))
+        }
+        Err(error @ db::SessionDbError::RequiresStorageFeatures { .. }) => {
+            Ok(terminal_session_open_snapshot(
+                session_id,
+                SessionOpenTerminalOutcome::Failed {
+                    kind: bcode_session_models::SessionOpenFailureKind::RequiresStorageFeatures,
+                    message: error.to_string(),
+                    backup_path: None,
+                },
+                "Session needs a newer Bcode build".to_owned(),
             ))
         }
         Err(error) => Ok(terminal_session_open_snapshot(
@@ -1341,6 +1366,7 @@ impl SessionManager {
             lease_timer.elapsed_ms(),
         );
         let db_open_timer = self.metrics.timer();
+        db.upgrade_storage_on_load().await?;
         db.validate_write_readiness().await?;
         self.metrics.record_histogram(
             "session.manager.ensure_loaded.db_open_duration_ms",

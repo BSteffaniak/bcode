@@ -311,6 +311,38 @@ fn configuration_maps_applications_to_repositories() {
 }
 
 #[test]
+fn configuration_chooses_what_to_do_with_an_unwritable_intake_session() {
+    use bcode_feedback_models::{IncompatibleIntake, IntakePolicy, OP_INTAKE_POLICY};
+    let (_dir, mut plugin) = plugin();
+    let mut policy = |config: serde_json::Value| -> IncompatibleIntake {
+        let response = plugin.invoke_service(context_with_config(
+            FEEDBACK_SERVICE_INTERFACE_ID,
+            OP_INTAKE_POLICY,
+            &(),
+            config,
+        ));
+        assert!(response.error.is_none(), "{:?}", response.error);
+        serde_json::from_slice::<IntakePolicy>(&response.payload)
+            .unwrap()
+            .incompatible_intake
+    };
+    assert_eq!(policy(json!({})), IncompatibleIntake::NewSession);
+    assert_eq!(
+        policy(json!({"incompatible_intake": "block"})),
+        IncompatibleIntake::Block
+    );
+    assert_eq!(
+        policy(json!({"incompatible_intake": "new_session"})),
+        IncompatibleIntake::NewSession
+    );
+    assert_eq!(
+        policy(json!({"incompatible_intake": "sometimes"})),
+        IncompatibleIntake::NewSession,
+        "an unrecognized value keeps the default"
+    );
+}
+
+#[test]
 fn invalid_tool_arguments_are_reported_to_the_model() {
     let (_dir, mut plugin) = plugin();
     let result = tool(

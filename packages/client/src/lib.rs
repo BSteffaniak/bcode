@@ -11360,10 +11360,16 @@ fn session_open_attach_readiness(
         Some(bcode_session_models::SessionOpenTerminalOutcome::Ready) => Ok(()),
         Some(bcode_session_models::SessionOpenTerminalOutcome::DegradedReadOnly {
             issue_count,
+            reason,
         }) => Err(ClientError::Server {
             code: "session_degraded_read_only".to_owned(),
-            message: format!(
-                "session contains {issue_count} unsupported persisted event(s); bounded history remains inspectable but writable attach is disabled"
+            message: reason.as_ref().map_or_else(
+                || format!(
+                    "session contains {issue_count} unsupported persisted event(s); bounded history remains inspectable but writable attach is disabled"
+                ),
+                |reason| format!(
+                    "{reason}; bounded history remains inspectable but writable attach is disabled"
+                ),
             ),
         }),
         Some(bcode_session_models::SessionOpenTerminalOutcome::WriterIncompatible {
@@ -11459,6 +11465,9 @@ const fn session_open_failure_code(
         }
         bcode_session_models::SessionOpenFailureKind::MigrationFailed => "session_migration_failed",
         bcode_session_models::SessionOpenFailureKind::NotFound => "session_not_found",
+        bcode_session_models::SessionOpenFailureKind::RequiresStorageFeatures => {
+            "session_requires_features"
+        }
     }
 }
 
@@ -13484,7 +13493,10 @@ mod client_timeout_tests {
         );
         for (outcome, expected_code) in [
             (
-                SessionOpenTerminalOutcome::DegradedReadOnly { issue_count: 1 },
+                SessionOpenTerminalOutcome::DegradedReadOnly {
+                    issue_count: 1,
+                    reason: None,
+                },
                 "session_degraded_read_only",
             ),
             (

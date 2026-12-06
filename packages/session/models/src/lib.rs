@@ -97,7 +97,10 @@ pub trait SessionCompactionRecoveryDiscoveryApplication: Sync {
 /// `always_ask` turn permission mode, which older writers would misread or drop.
 /// Epoch 30 (schema 61) fences host approval decisions committed with observation pages and
 /// reasons given with approval answers, which older writers would drop.
-pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 = 30;
+/// Epoch 31 (schema 61) starts the feature era and is the last writer epoch: it adds per-session
+/// storage feature records and additive schema steps. Later storage
+/// changes are storage features, never writer epochs.
+pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 = 31;
 
 /// Identifies retained turn observations in the existing system-message text contract.
 ///
@@ -261,6 +264,8 @@ pub use trace_export::*;
 
 mod storage_compression;
 pub use storage_compression::*;
+pub mod storage_features;
+pub use storage_features::*;
 mod storage;
 pub use storage::{SessionStorageBytes, SessionStorageUsage, StorageMaintenanceStatus};
 
@@ -1918,6 +1923,8 @@ pub enum SessionOpenFailureKind {
     MigrationFailed,
     /// Session storage disappeared before preparation completed.
     NotFound,
+    /// The session uses storage features this build cannot read.
+    RequiresStorageFeatures,
 }
 
 /// Progress within the current session migration stage.
@@ -1944,8 +1951,13 @@ pub struct SessionMigrationProgress {
 pub enum SessionOpenTerminalOutcome {
     /// Session storage is current and writable.
     Ready,
-    /// Session is inspectable but contains unsupported semantic history.
-    DegradedReadOnly { issue_count: u64 },
+    /// Session is inspectable but this build may not write it: it contains unsupported semantic
+    /// history, or uses storage features this build lacks for writing (named in `reason`).
+    DegradedReadOnly {
+        issue_count: u64,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     /// Storage was written by an incompatible writer contract.
     WriterIncompatible { actual: Option<u64>, expected: u64 },
     /// Storage requires explicit repair before normal open.

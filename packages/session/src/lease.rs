@@ -711,12 +711,11 @@ fn find_incompatible_owner(
     Ok(None)
 }
 
+/// Only the same daemon instance may hold another lease on a session it already owns. Builds of
+/// any storage version exclude each other per session alike and take turns as owners release it;
+/// what a build may do with the session is decided by its storage features, not by the lease.
 fn owner_is_compatible(owner: &SessionLeaseOwner, context: &SessionLeaseOwnerContext) -> bool {
-    matches!(
-        (owner.storage_writer_epoch, context.storage_writer_epoch),
-        (Some(owner_epoch), Some(context_epoch)) if owner_epoch == context_epoch
-    ) && owner.daemon_instance_id.is_some()
-        && owner.daemon_instance_id == context.daemon_instance_id
+    owner.daemon_instance_id.is_some() && owner.daemon_instance_id == context.daemon_instance_id
 }
 
 fn remove_file_best_effort(path: &Path) -> Result<(), SessionLeaseError> {

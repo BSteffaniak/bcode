@@ -1792,6 +1792,9 @@ fn client_error_message(error: &ClientError) -> String {
             "session_unavailable" | "session_writer_incompatible" => {
                 "This session is temporarily unavailable.".to_owned()
             }
+            "session_requires_features" => {
+                "This session needs a newer Bcode build to change it.".to_owned()
+            }
             "daemon_busy" => "Bcode is busy. Wait a moment, then try again.".to_owned(),
             _ => "The action could not be completed. Try again.".to_owned(),
         },

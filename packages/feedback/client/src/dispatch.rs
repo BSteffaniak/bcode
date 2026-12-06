@@ -12,14 +12,16 @@ use std::time::Duration;
 
 use bcode_client::BcodeClient;
 use bcode_feedback_models::{
-    FeedbackId, FeedbackItem, GetFeedbackRequest, LeaseTriageRequest, OP_GET, OP_LEASE_TRIAGE,
-    OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED,
-    RecordForTriageRequest, RequestTriageRequest, TriageFailedRequest, TriageLease,
-    TriageStartedRequest, bounded_note,
+    FeedbackId, FeedbackItem, GetFeedbackRequest, IncompatibleIntake, IntakePolicy,
+    LeaseTriageRequest, OP_GET, OP_INTAKE_POLICY, OP_LEASE_TRIAGE, OP_RECORD_FOR_TRIAGE,
+    OP_REQUEST_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, RecordForTriageRequest,
+    RequestTriageRequest, TriageFailedRequest, TriageLease, TriageStartedRequest, bounded_note,
 };
 use bcode_session_models::SessionId;
 
-use crate::intake::{SubmitFailure, ensure_intake_session, submit_generation};
+use crate::intake::{
+    SubmitFailure, ensure_intake_session, replace_intake_session, submit_generation,
+};
 use crate::{FeedbackClientError, IntakeReceipt, call};
 
 /// How long a dispatcher holds an item while delivering it. Long enough to create the intake
@@ -168,17 +170,90 @@ struct AttemptFailure {
     retry: bool,
 }
 
+/// Why one delivery attempt into a known intake session failed.
+enum AttemptError {
+    Failed(AttemptFailure),
+    /// This Bcode cannot write the intake session.
+    Unwritable {
+        session_id: String,
+        reason: String,
+    },
+}
+
+/// Deliver into the intake session, applying the configured policy once when this Bcode
+/// cannot write it: replace it with a fresh session, or block the item with the reason.
 async fn attempt(
     client: &BcodeClient,
     lease: &TriageLease,
     claim: Option<ClaimIntake<'_>>,
 ) -> Result<IntakeReceipt, AttemptFailure> {
-    let session_id = ensure_intake_session(client)
+    let (session_id, reason) = match attempt_once(client, lease, claim, None).await {
+        Ok(receipt) => return Ok(receipt),
+        Err(AttemptError::Failed(failure)) => return Err(failure),
+        Err(AttemptError::Unwritable { session_id, reason }) => (session_id, reason),
+    };
+    let policy: IntakePolicy = call(client, OP_INTAKE_POLICY, &())
         .await
-        .map_err(|error| AttemptFailure {
-            reason: format!("intake session unavailable: {error}"),
-            retry: true,
-        })?;
+        .unwrap_or_default();
+    match policy.incompatible_intake {
+        IncompatibleIntake::Block => Err(AttemptFailure {
+            reason: format!(
+                "the intake session needs a newer Bcode to write it ({reason}); a Bcode that \
+                 supports it delivers this item, or set incompatible_intake = \"new_session\""
+            ),
+            retry: false,
+        }),
+        IncompatibleIntake::NewSession => {
+            let fresh = replace_intake_session(client, &session_id)
+                .await
+                .map_err(|error| AttemptFailure {
+                    reason: format!("replacing the unwritable intake session: {error}"),
+                    retry: true,
+                })?;
+            tracing::info!(
+                stale = %session_id,
+                %fresh,
+                "feedback: this Bcode cannot write the intake session; started a new one"
+            );
+            match attempt_once(client, lease, claim, Some(fresh)).await {
+                Ok(receipt) => Ok(receipt),
+                Err(AttemptError::Failed(failure)) => Err(failure),
+                Err(AttemptError::Unwritable { reason, .. }) => Err(AttemptFailure {
+                    reason: format!("the new intake session cannot be written either: {reason}"),
+                    retry: true,
+                }),
+            }
+        }
+    }
+}
+
+async fn attempt_once(
+    client: &BcodeClient,
+    lease: &TriageLease,
+    claim: Option<ClaimIntake<'_>>,
+    session: Option<SessionId>,
+) -> Result<IntakeReceipt, AttemptError> {
+    let session_id = match session {
+        Some(session_id) => session_id,
+        None => match ensure_intake_session(client).await {
+            Ok(session_id) => session_id,
+            Err(FeedbackClientError::IntakeIncompatible {
+                session_id,
+                message,
+            }) => {
+                return Err(AttemptError::Unwritable {
+                    session_id,
+                    reason: message,
+                });
+            }
+            Err(error) => {
+                return Err(AttemptError::Failed(AttemptFailure {
+                    reason: format!("intake session unavailable: {error}"),
+                    retry: true,
+                }));
+            }
+        },
+    };
     if let Some(claim) = claim
         && let Err(error) = claim(session_id).await
     {
@@ -197,13 +272,19 @@ async fn attempt(
     )
     .await
     .map_err(|failure| match failure {
-        SubmitFailure::Transient(reason) => AttemptFailure {
+        SubmitFailure::Transient(reason) => AttemptError::Failed(AttemptFailure {
             reason,
             retry: true,
-        },
-        SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => AttemptFailure {
+        }),
+        SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => {
+            AttemptError::Failed(AttemptFailure {
+                reason,
+                retry: false,
+            })
+        }
+        SubmitFailure::Unwritable(reason) => AttemptError::Unwritable {
+            session_id: session_id.to_string(),
             reason,
-            retry: false,
         },
     })
 }

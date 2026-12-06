@@ -92,7 +92,7 @@ fn renamed(session: SessionId, sequence: u64) -> SessionEvent {
 
 /// Seed released event representations directly, never relabel current selected evidence.
 async fn released_store(root: &Path, session: SessionId) -> Vec<CanonicalRow> {
-    assert_eq!((CURRENT_WRITER_EPOCH, CURRENT_EVENT_SCHEMA), (30, 61));
+    assert_eq!((CURRENT_WRITER_EPOCH, CURRENT_EVENT_SCHEMA), (31, 61));
     let db = SessionDb::open_turso_in_root(session, root).await.unwrap();
     let kinds = [
         serde_json::json!({"session_created": {
@@ -255,7 +255,8 @@ async fn released_55_migrates_to_current_losslessly_and_remains_writable_after_r
             "session-writer-epoch-26-to-27",
             "session-writer-epoch-27-to-28",
             "session-writer-epoch-28-to-29",
-            "session-writer-epoch-29-to-30"
+            "session-writer-epoch-29-to-30",
+            "session-writer-epoch-30-to-31"
         ]
     );
     assert_eq!(

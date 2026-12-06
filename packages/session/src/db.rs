@@ -218,12 +218,34 @@ pub enum SessionDbError {
     /// A database row did not contain the expected column/type.
     #[error("invalid session database row: missing or invalid column {column}")]
     InvalidRow { column: String },
+    /// The session uses storage features this build lacks, so it may not write the session
+    /// (`readable`) or may not read it at all.
+    #[error(
+        "session uses storage features this build does not support{}: {}",
+        if *readable { " for writing" } else { "" },
+        bcode_session_models::describe_missing_storage_features(features)
+    )]
+    RequiresStorageFeatures {
+        features: Vec<bcode_session_models::RecordedStorageFeature>,
+        readable: bool,
+    },
     /// Session migration history is not a known clean prefix of this build's migrations.
     #[error("unsupported or inconsistent session migration history: {reason}")]
     MigrationHistoryIncompatible { reason: String },
     /// A normal bounded history read requested too many events.
     #[error("session history read limit {requested} exceeds maximum {maximum}")]
     HistoryReadLimitExceeded { requested: usize, maximum: usize },
+}
+
+impl SessionDbError {
+    /// The storage features this build lacks, when that is why the operation was refused.
+    #[must_use]
+    pub fn missing_storage_features(&self) -> &[bcode_session_models::RecordedStorageFeature] {
+        match self {
+            Self::RequiresStorageFeatures { features, .. } => features,
+            _ => &[],
+        }
+    }
 }
 
 /// Read-only compatibility classification for a session database.
@@ -3820,6 +3842,30 @@ impl SessionDb {
         Ok(())
     }
 
+    /// Bring the session up to the schema steps and extension projections this build maintains.
+    ///
+    /// Runs while this build owns the session for writing, before it is used. It never records a
+    /// storage feature, so it does not narrow which builds can use the session.
+    ///
+    /// # Errors
+    /// Features this build lacks for writing, a non-additive schema step, a damaged extension
+    /// checkpoint, or database failures.
+    pub async fn upgrade_storage_on_load(&self) -> SessionDbResult<()> {
+        crate::db_storage_features::validate_storage_feature_access(&**self.db, true).await?;
+        crate::storage_upgrade::apply_schema_steps(
+            &**self.db,
+            crate::storage_upgrade::SCHEMA_STEPS,
+        )
+        .await?;
+        crate::storage_upgrade::catch_up_extension_projections(
+            &**self.db,
+            crate::storage_upgrade::EXTENSION_PROJECTIONS,
+            crate::storage_upgrade::CATCH_UP_PAGE_EVENTS,
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Validate that the next canonical append can begin without mutating the database.
     ///
     /// # Errors
@@ -3827,6 +3873,7 @@ impl SessionDb {
     /// Returns a typed writer/projection error when append preconditions are not satisfied.
     pub async fn validate_write_readiness(&self) -> SessionDbResult<()> {
         validate_storage_writer_contract(&**self.db).await?;
+        crate::db_storage_features::validate_storage_feature_access(&**self.db, true).await?;
         let next_sequence = self
             .last_event_sequence()
             .await?
@@ -3851,6 +3898,8 @@ impl SessionDb {
         let transaction = self.db.begin_transaction().await?;
         let result = async {
             validate_storage_writer_contract(&*transaction).await?;
+            crate::db_storage_features::validate_storage_feature_access(&*transaction, false)
+                .await?;
             let next_sequence = last_sequence(&*transaction)
                 .await?
                 .map_or(0, |sequence| sequence.saturating_add(1));
@@ -7045,6 +7094,12 @@ async fn project_appended_event(db: &dyn Database, event: &SessionEvent) -> Sess
     project_model_context_event(db, event).await?;
     project_context_occupancy_row(db, event).await?;
     upsert_projection_checkpoints(db, MaterializedProjection::all(), event).await?;
+    crate::storage_upgrade::project_extension_projections(
+        db,
+        crate::storage_upgrade::EXTENSION_PROJECTIONS,
+        event,
+    )
+    .await?;
     project_turn_receipt(db, event).await
 }
 

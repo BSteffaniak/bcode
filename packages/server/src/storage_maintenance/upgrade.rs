@@ -69,7 +69,7 @@ const fn terminal_reason(outcome: &SessionOpenTerminalOutcome) -> &'static str {
     match outcome {
         SessionOpenTerminalOutcome::Failed { kind, .. } => match kind {
             Failure::OwnedByOtherDaemon => "ownership_unavailable",
-            Failure::WriterIncompatible => "future_writer",
+            Failure::WriterIncompatible | Failure::RequiresStorageFeatures => "future_writer",
             Failure::ProjectionStale => "projection_stale",
             Failure::RepairRequired => "history_or_corruption",
             Failure::BackupFailed => "backup_failed",

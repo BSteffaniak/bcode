@@ -3642,6 +3642,7 @@ dependencies = [
  "bcode_plugin",
  "bcode_sdk_session_import_plugin",
  "bcode_server",
+ "bcode_session",
  "bcode_session_bridge",
  "bcode_session_bridge_models",
  "bcode_session_models",

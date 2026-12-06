@@ -1062,6 +1062,7 @@ mod tests {
                 "session-writer-epoch-27-to-28",
                 "session-writer-epoch-28-to-29",
                 "session-writer-epoch-29-to-30",
+                "session-writer-epoch-30-to-31",
             ]
         );
         assert_eq!(request.session_id, session_id);

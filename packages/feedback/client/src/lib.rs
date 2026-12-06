@@ -38,7 +38,8 @@ pub use dispatch::{
 };
 pub use intake::{
     IntakeReceipt, SubmitFailure, ensure_intake_session, final_reply, intake_context,
-    submit_generation, submit_to_intake, turn_text, wait_for_reply,
+    is_unwritable_session_code, replace_intake_session, submit_generation, submit_to_intake,
+    turn_text, wait_for_reply,
 };
 pub use work::{
     WorkItem, WorkMode, WorkRequest, WorkStart, WorkWorktree, app_repository, create_work_session,
@@ -67,6 +68,14 @@ pub enum FeedbackClientError {
     /// The intake session could not be created, reached, or used.
     #[error("{0}")]
     Intake(String),
+    /// This Bcode cannot write the intake session: it uses storage features this build lacks.
+    #[error("intake session {session_id} cannot be written by this Bcode: {message}")]
+    IntakeIncompatible {
+        /// The stored intake session.
+        session_id: String,
+        /// The daemon's explanation, naming the missing features.
+        message: String,
+    },
     /// A session working on feedback could not be created or started.
     #[error("{0}")]
     Work(String),
@@ -81,6 +90,7 @@ impl FeedbackClientError {
             Self::Service { code, .. } => code,
             Self::Invalid(_) => "invalid_request",
             Self::Intake(_) => "feedback_intake_failed",
+            Self::IntakeIncompatible { .. } => "feedback_intake_incompatible",
             Self::Work(_) => "feedback_work_failed",
         }
     }

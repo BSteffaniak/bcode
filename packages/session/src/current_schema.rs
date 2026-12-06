@@ -204,6 +204,7 @@ pub fn session_migrations() -> CurrentMigrationSource {
         ),
         alter_table("session_state").drop_column("account_reference".into()),
     );
+    add_storage_feature_migrations(&mut source);
     if crate::durable_interaction::PUBLICATION_ENABLED {
         add_durable_interaction_migrations(&mut source);
     }
@@ -493,6 +494,37 @@ fn add_external_connection_migrations(source: &mut CurrentMigrationSource) {
             None,
         ),
         alter_table("session_state").drop_column("external_auth_binding".into()),
+    );
+}
+
+/// Storage features: what a session's content requires of the builds that use it.
+///
+/// These are the last ledger migrations. Later schema changes are schema steps recorded in
+/// `__bcode_session_schema_steps`, which builds that do not know a step ignore.
+fn add_storage_feature_migrations(source: &mut CurrentMigrationSource) {
+    add_migration(
+        source,
+        "084_session_storage_features",
+        create_table("session_storage_features")
+            .if_not_exists(true)
+            .column(schema_column("feature_id", DataType::Text, false))
+            .primary_key("feature_id")
+            .column(schema_column("class", DataType::Text, false))
+            .column(schema_column("first_event_seq", DataType::Int, true))
+            .column(schema_column("introduced_by", DataType::Text, true))
+            .column(schema_column("recorded_at_ms", DataType::Int, false)),
+        drop_table("session_storage_features").if_exists(true),
+    );
+    add_migration(
+        source,
+        "085_session_schema_steps",
+        create_table("__bcode_session_schema_steps")
+            .if_not_exists(true)
+            .column(schema_column("step_id", DataType::Text, false))
+            .primary_key("step_id")
+            .column(schema_column("feature_id", DataType::Text, false))
+            .column(schema_column("applied_at_ms", DataType::Int, false)),
+        drop_table("__bcode_session_schema_steps").if_exists(true),
     );
 }
 

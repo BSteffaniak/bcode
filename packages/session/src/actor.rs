@@ -276,6 +276,9 @@ const fn append_rejection_metric(error: &SessionDbError) -> &'static str {
         SessionDbError::WriterIncompatible { .. } => {
             "session.actor.append_event.rejected.writer_incompatible_total"
         }
+        SessionDbError::RequiresStorageFeatures { .. } => {
+            "session.actor.append_event.rejected.requires_storage_features_total"
+        }
         SessionDbError::ModelContextProjectionStale { .. }
         | SessionDbError::ProjectionStale { .. } => {
             "session.actor.append_event.rejected.projection_stale_total"

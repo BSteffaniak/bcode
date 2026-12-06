@@ -569,3 +569,56 @@ async fn a_person_edits_answers_and_curates_triaged_feedback_through_the_bridge(
     wait_until_triaged(&daemon.client, &[id]).await;
     daemon.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_intake_session_this_bcode_cannot_write_is_replaced_and_the_item_still_triaged() {
+    let _serial = SERIAL.lock().await;
+    let root = root();
+    let daemon = root.daemon(true).await;
+    let first = bcode_feedback_client::record_for_triage(
+        &daemon.client,
+        &RecordForTriageRequest {
+            item: triaging(1, "First"),
+            triage: TriageIntent::Requested { instructions: None },
+        },
+    )
+    .await
+    .expect("record");
+    wait_until_triaged(&daemon.client, &[first.id]).await;
+    let stale = intake_session(&daemon.client)
+        .await
+        .expect("intake session");
+    daemon.stop().await;
+
+    // A newer Bcode used a storage feature in the intake session that this build cannot write.
+    let sessions = state_location(root.path()).sessions_root().to_path_buf();
+    let db = bcode_session::db::SessionDb::open_existing_turso_in_root(stale, &sessions)
+        .await
+        .expect("intake session database");
+    db.database()
+        .insert("session_storage_features")
+        .value("feature_id", "newer.intake_feature")
+        .value("class", "write_incompat")
+        .value("recorded_at_ms", 0_i64)
+        .execute(db.database())
+        .await
+        .expect("record a newer feature");
+    drop(db);
+
+    let restored = root.daemon(true).await;
+    let second = bcode_feedback_client::record_for_triage(
+        &restored.client,
+        &RecordForTriageRequest {
+            item: triaging(2, "Second"),
+            triage: TriageIntent::Requested { instructions: None },
+        },
+    )
+    .await
+    .expect("record");
+    wait_until_triaged(&restored.client, &[second.id]).await;
+    let fresh = intake_session(&restored.client)
+        .await
+        .expect("intake session");
+    assert_ne!(fresh, stale, "the unwritable intake session was replaced");
+    restored.stop().await;
+}

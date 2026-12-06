@@ -7,9 +7,10 @@
 
 use bcode_session_models::{
     CURRENT_SESSION_EVENT_SCHEMA_VERSION, ClientId, ModelTurnOutcome, ProviderContextSnapshot,
-    RequestContextObservation, RuntimeWorkKind, RuntimeWorkStatus, SessionEvent, SessionEventKind,
-    SessionEventProvenance, SessionId, SessionTokenUsage, SessionTraceEvent, TurnAdmissionMetadata,
-    WorkId, current_unix_timestamp_ms,
+    RecordedStorageFeature, RequestContextObservation, RuntimeWorkKind, RuntimeWorkStatus,
+    SessionEvent, SessionEventKind, SessionEventProvenance, SessionId, SessionTokenUsage,
+    SessionTraceEvent, StorageFeatureAccess, TurnAdmissionMetadata, WorkId,
+    current_unix_timestamp_ms,
 };
 use bcode_skill_models::{SkillActivationMode, SkillId, SkillSource};
 use serde::{Deserialize, Serialize};
@@ -351,9 +352,87 @@ pub fn decode_session_event(payload: &str) -> Result<SessionEvent, PersistedSess
             .validate()
             .map_err(|_| PersistedSessionEventError::InvalidOriginalUsage)?;
     }
+    let features = event_storage_features(&value)?;
+    if let Some(event) = inert_unknown_feature_event(&value, &features)? {
+        return Ok(event);
+    }
     reject_unsupported_future_shape(&value)?;
     let persisted = serde_json::from_value::<PersistedSessionEvent>(value)?;
     persisted.into_domain()
+}
+
+/// Read the storage features an event lists, rejecting the event when this build cannot decode
+/// one of them.
+fn event_storage_features(
+    value: &serde_json::Value,
+) -> Result<Vec<RecordedStorageFeature>, PersistedSessionEventError> {
+    let Some(raw) = value.get("storage_features") else {
+        return Ok(Vec::new());
+    };
+    let features: Vec<RecordedStorageFeature> = serde_json::from_value(raw.clone())?;
+    if let StorageFeatureAccess::Unavailable { missing } =
+        StorageFeatureAccess::for_this_build(&features)
+    {
+        return Err(PersistedSessionEventError::UnsupportedStorageFeature {
+            features: bcode_session_models::describe_missing_storage_features(&missing),
+        });
+    }
+    Ok(features)
+}
+
+/// An event of a kind this build does not know, listing a feature this build does not know but
+/// may read past, is preserved as inert history rather than interpreted.
+fn inert_unknown_feature_event(
+    value: &serde_json::Value,
+    features: &[RecordedStorageFeature],
+) -> Result<Option<SessionEvent>, PersistedSessionEventError> {
+    if features
+        .iter()
+        .all(|feature| bcode_session_models::is_known_storage_feature(&feature.id))
+    {
+        return Ok(None);
+    }
+    let Some(kind) = value.get("kind") else {
+        return Ok(None);
+    };
+    match serde_json::from_value::<PersistedSessionEventKind>(kind.clone()) {
+        Err(error) if is_unknown_variant_error(&error) => {}
+        Ok(_) | Err(_) => return Ok(None),
+    }
+    let Some((event_type, payload)) = kind.as_object().and_then(|object| object.iter().next())
+    else {
+        return Ok(None);
+    };
+    let header = serde_json::from_value::<PersistedEventHeader>(value.clone())?;
+    if header.schema_version != CURRENT_SESSION_EVENT_SCHEMA_VERSION {
+        return Err(PersistedSessionEventError::UnsupportedSchemaVersion {
+            actual: header.schema_version,
+            current: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(Some(SessionEvent {
+        schema_version: header.schema_version,
+        sequence: header.sequence,
+        timestamp_ms: header.timestamp_ms,
+        session_id: header.session_id,
+        provenance: header.provenance,
+        kind: SessionEventKind::InertHistory {
+            event_type: event_type.clone(),
+            payload: payload.clone(),
+        },
+    }))
+}
+
+/// The envelope fields of a persisted event, without its kind.
+#[derive(Deserialize)]
+struct PersistedEventHeader {
+    schema_version: u16,
+    sequence: u64,
+    #[serde(default = "current_unix_timestamp_ms")]
+    timestamp_ms: u64,
+    session_id: SessionId,
+    #[serde(default)]
+    provenance: Option<SessionEventProvenance>,
 }
 
 /// Encode a session event into the durable JSON persistence DTO shape.
@@ -520,6 +599,9 @@ pub enum PersistedSessionEventError {
     /// Persisted event uses an unknown future event kind not supported by this build.
     #[error("unsupported persisted session event kind {kind}")]
     UnsupportedEventKind { kind: String },
+    /// Persisted event uses storage features this build cannot decode.
+    #[error("session event uses storage features this build cannot read: {features}")]
+    UnsupportedStorageFeature { features: String },
 }
 
 /// Persisted session event DTO.
@@ -532,6 +614,9 @@ struct PersistedSessionEvent {
     session_id: SessionId,
     #[serde(default)]
     provenance: Option<SessionEventProvenance>,
+    /// Storage features the event uses; empty for base events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    storage_features: Vec<RecordedStorageFeature>,
     kind: PersistedSessionEventKind,
 }
 
@@ -543,6 +628,15 @@ impl From<&SessionEvent> for PersistedSessionEvent {
             timestamp_ms: value.timestamp_ms,
             session_id: value.session_id,
             provenance: value.provenance.clone(),
+            storage_features: bcode_session_models::event_storage_features(&value.kind)
+                .into_iter()
+                .map(|feature| RecordedStorageFeature {
+                    id: feature.id.to_owned(),
+                    class: feature.class.as_str().to_owned(),
+                    first_event_seq: None,
+                    introduced_by: None,
+                })
+                .collect(),
             kind: PersistedSessionEventKind::from(&value.kind),
         }
     }

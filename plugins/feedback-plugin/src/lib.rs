@@ -26,15 +26,17 @@ use bcode_feedback::{FeedbackStore, FeedbackStoreError};
 use bcode_feedback_models::{
     Actor, AnswerFeedbackRequest, AppRepository, AppRepositoryRequest, AttachFeedbackRequest,
     ClaimIntakeSessionRequest, DetachFeedbackRequest, EditFeedbackRequest,
-    FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery, GetFeedbackRequest, LeaseDueTriageRequest,
+    FEEDBACK_SERVICE_INTERFACE_ID, FeedbackQuery, GetFeedbackRequest,
+    INCOMPATIBLE_INTAKE_CONFIG_KEY, IncompatibleIntake, IntakePolicy, LeaseDueTriageRequest,
     LeaseTriageRequest, LinkFeedbackRequest, NoteFeedbackRequest, OP_AGENT_NOTE, OP_ANSWER,
     OP_APP_REPOSITORY, OP_ATTACH, OP_CLAIM_INTAKE_SESSION, OP_DETACH, OP_EDIT, OP_GET,
-    OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST, OP_NOTE, OP_RECORD,
-    OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_RESOLVE, OP_SET_STATUS, OP_STARTED_TRIAGES,
-    OP_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED, OP_UPDATE,
-    REPOS_CONFIG_KEY, RecordFeedbackRequest, RecordForTriageRequest, RequestTriageRequest,
-    ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedTriageQuery, TriageFailedRequest,
-    TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest, UpdateFeedbackRequest,
+    OP_INTAKE_POLICY, OP_INTAKE_SESSION, OP_LEASE_DUE_TRIAGE, OP_LEASE_TRIAGE, OP_LINK, OP_LIST,
+    OP_NOTE, OP_RECORD, OP_RECORD_FOR_TRIAGE, OP_REQUEST_TRIAGE, OP_RESOLVE, OP_SET_STATUS,
+    OP_STARTED_TRIAGES, OP_TRIAGE, OP_TRIAGE_FAILED, OP_TRIAGE_STARTED, OP_TRIAGE_TURN_ENDED,
+    OP_UPDATE, REPOS_CONFIG_KEY, RecordFeedbackRequest, RecordForTriageRequest,
+    RequestTriageRequest, ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedTriageQuery,
+    TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
+    UpdateFeedbackRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -207,6 +209,9 @@ impl RustPlugin for FeedbackPlugin {
             FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_APP_REPOSITORY => {
                 app_repository(&context)
             }
+            FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_INTAKE_POLICY => {
+                intake_policy(&context)
+            }
             FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_RESOLVE => {
                 self.resolve(&context)
             }
@@ -215,6 +220,24 @@ impl RustPlugin for FeedbackPlugin {
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }
     }
+}
+
+/// What to do when a Bcode cannot write the intake session, from the plugin configuration.
+/// An absent or unrecognized value keeps the default.
+fn intake_policy(context: &NativeServiceContext) -> ServiceResponse {
+    let incompatible_intake = context
+        .config
+        .config
+        .get(INCOMPATIBLE_INTAKE_CONFIG_KEY)
+        .and_then(serde_json::Value::as_str)
+        .and_then(IncompatibleIntake::parse)
+        .unwrap_or_default();
+    ServiceResponse::json(&IntakePolicy {
+        incompatible_intake,
+    })
+    .unwrap_or_else(|_| {
+        ServiceResponse::error("encode_failed", "feedback response encoding failed")
+    })
 }
 
 /// The repository configured for an application in the plugin's `repos` table.

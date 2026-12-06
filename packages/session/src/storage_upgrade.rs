@@ -1,0 +1,337 @@
+//! Bring a session up to the schema and extension projections this build maintains.
+//!
+//! Schema steps only add, and extension projections catch up from their own checkpoints, so
+//! neither records a storage feature: upgrading never narrows which builds can use a session.
+
+use std::collections::BTreeSet;
+
+use bcode_session_models::SessionEvent;
+use switchy::database::schema::{Column, CreateIndexStatement, CreateTableStatement, alter_table};
+use switchy::database::{Database, DatabaseValue, query::FilterableQuery as _};
+
+use crate::db::{SessionDbError, SessionDbResult};
+use crate::db_event_store::{last_sequence, seq_to_value};
+use crate::db_row::required_string;
+
+const SCHEMA_STEP_TABLE: &str = "__bcode_session_schema_steps";
+const CHECKPOINT_TABLE: &str = "projection_checkpoints";
+
+/// Events projected per catch-up transaction.
+pub const CATCH_UP_PAGE_EVENTS: usize = 256;
+
+/// A schema change that only adds, so builds that do not know it keep working.
+pub enum AdditiveSchemaOperation {
+    /// A new table.
+    CreateTable(CreateTableStatement<'static>),
+    /// A new column, which must be nullable or have a default so other builds' inserts succeed.
+    AddColumn {
+        /// The existing table.
+        table: &'static str,
+        /// The new column.
+        column: Column,
+    },
+    /// A new index that no append depends on for correctness.
+    CreateIndex(CreateIndexStatement<'static>),
+}
+
+impl AdditiveSchemaOperation {
+    fn validate(&self, step: &str) -> SessionDbResult<()> {
+        match self {
+            Self::AddColumn { table, column } if !column.nullable && column.default.is_none() => {
+                Err(SessionDbError::MigrationHistoryIncompatible {
+                    reason: format!(
+                        "schema step {step} adds {table}.{} without a default; other builds could \
+                         no longer insert rows",
+                        column.name
+                    ),
+                })
+            }
+            Self::CreateTable(_) | Self::AddColumn { .. } | Self::CreateIndex(_) => Ok(()),
+        }
+    }
+
+    async fn execute(self, db: &dyn Database) -> SessionDbResult<()> {
+        match self {
+            Self::CreateTable(statement) => statement.execute(db).await?,
+            Self::AddColumn { table, column } => {
+                alter_table(table)
+                    .add_column(
+                        column.name,
+                        column.data_type,
+                        column.nullable,
+                        column.default,
+                    )
+                    .execute(db)
+                    .await?;
+            }
+            Self::CreateIndex(statement) => statement.execute(db).await?,
+        }
+        Ok(())
+    }
+}
+
+/// An additive schema change owned by a storage feature.
+pub struct SchemaStep {
+    /// Stable identifier, recorded when applied; never reused.
+    pub id: &'static str,
+    /// The storage feature whose data the step stores.
+    pub feature: &'static str,
+    /// Build the operation.
+    pub operation: fn() -> AdditiveSchemaOperation,
+}
+
+/// Every schema step this build maintains, in application order.
+pub const SCHEMA_STEPS: &[SchemaStep] = &[];
+
+/// A projection added after writer epoch 31, maintained by the builds that know it.
+///
+/// A changed projection is a new identifier, never a new version of an existing one, so builds
+/// that know only the earlier one keep maintaining it.
+pub trait ExtensionProjection: Send + Sync {
+    /// Stable identifier, used as its checkpoint name.
+    fn id(&self) -> &'static str;
+    /// The version of its stored shape.
+    fn version(&self) -> u32;
+    /// Apply one canonical event, in the transaction that stores or catches up to it.
+    ///
+    /// # Errors
+    /// Database failures.
+    fn project<'a>(
+        &'a self,
+        db: &'a dyn Database,
+        event: &'a SessionEvent,
+    ) -> std::pin::Pin<Box<dyn Future<Output = SessionDbResult<()>> + Send + 'a>>;
+}
+
+/// Every extension projection this build maintains.
+pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[];
+
+/// Apply the schema steps the session lacks, in one transaction.
+///
+/// Steps recorded by other builds that this build does not know are left alone.
+///
+/// # Errors
+/// A non-additive step, or database failures; nothing is applied then.
+pub async fn apply_schema_steps(db: &dyn Database, steps: &[SchemaStep]) -> SessionDbResult<usize> {
+    if steps.is_empty() {
+        return Ok(0);
+    }
+    let applied = db
+        .select(SCHEMA_STEP_TABLE)
+        .columns(&["step_id"])
+        .execute(db)
+        .await?
+        .iter()
+        .map(|row| required_string(row, "step_id"))
+        .collect::<SessionDbResult<BTreeSet<_>>>()?;
+    let missing = steps
+        .iter()
+        .filter(|step| !applied.contains(step.id))
+        .collect::<Vec<_>>();
+    if missing.is_empty() {
+        return Ok(0);
+    }
+    let tx = db.begin_transaction().await?;
+    let result = async {
+        for step in &missing {
+            let operation = (step.operation)();
+            operation.validate(step.id)?;
+            operation.execute(&*tx).await?;
+            tx.insert(SCHEMA_STEP_TABLE)
+                .value("step_id", step.id)
+                .value("feature_id", step.feature)
+                .value(
+                    "applied_at_ms",
+                    seq_to_value(bcode_session_models::current_unix_timestamp_ms()),
+                )
+                .execute(&*tx)
+                .await?;
+        }
+        Ok::<_, SessionDbError>(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(missing.len())
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+/// A projection's checkpoint: the last event it reflects, `None` before the first event.
+struct Checkpoint {
+    last_event_seq: Option<u64>,
+    version: u32,
+}
+
+async fn checkpoint(db: &dyn Database, id: &str) -> SessionDbResult<Option<Checkpoint>> {
+    let Some(row) = db
+        .select(CHECKPOINT_TABLE)
+        .columns(&["last_event_seq", "projection_version"])
+        .where_eq("projection_name", id)
+        .execute_first(db)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let integer = |column: &str| {
+        row.get(column)
+            .and_then(|value| value.as_i64())
+            .ok_or_else(|| SessionDbError::InvalidRow {
+                column: column.to_owned(),
+            })
+    };
+    let last = integer("last_event_seq")?;
+    Ok(Some(Checkpoint {
+        last_event_seq: u64::try_from(last).ok(),
+        version: u32::try_from(integer("projection_version")?).map_err(|_| {
+            SessionDbError::InvalidRow {
+                column: "projection_version".to_owned(),
+            }
+        })?,
+    }))
+}
+
+async fn set_checkpoint(
+    db: &dyn Database,
+    projection: &dyn ExtensionProjection,
+    last_event_seq: Option<u64>,
+) -> SessionDbResult<()> {
+    db.upsert(CHECKPOINT_TABLE)
+        .unique(&["projection_name"])
+        .value("projection_name", projection.id())
+        .value(
+            "last_event_seq",
+            last_event_seq.map_or(DatabaseValue::Int64(-1), seq_to_value),
+        )
+        .value(
+            "projection_version",
+            DatabaseValue::Int64(i64::from(projection.version())),
+        )
+        .value(
+            "updated_at_ms",
+            seq_to_value(bcode_session_models::current_unix_timestamp_ms()),
+        )
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+fn stale(
+    projection: &dyn ExtensionProjection,
+    checkpoint: Option<u64>,
+    expected: Option<u64>,
+) -> SessionDbError {
+    SessionDbError::ProjectionStale {
+        projection: projection.id(),
+        checkpoint,
+        expected: expected.unwrap_or(0),
+    }
+}
+
+/// Where a projection's catch-up starts: the first event it has not reflected.
+async fn catch_up_start(
+    db: &dyn Database,
+    projection: &dyn ExtensionProjection,
+    tail: Option<u64>,
+) -> SessionDbResult<u64> {
+    let Some(checkpoint) = checkpoint(db, projection.id()).await? else {
+        // A projection this session never had is backfilled from the first event.
+        return Ok(0);
+    };
+    if checkpoint.version != projection.version() {
+        return Err(SessionDbError::ProjectionIncompatible {
+            projection: projection.id(),
+            actual: u64::from(checkpoint.version),
+            expected: u64::from(projection.version()),
+        });
+    }
+    if checkpoint.last_event_seq > tail {
+        return Err(stale(projection, checkpoint.last_event_seq, tail));
+    }
+    Ok(checkpoint.last_event_seq.map_or(0, |last| last + 1))
+}
+
+/// Catch every extension projection up to the canonical tail in bounded transactions.
+///
+/// A checkpoint behind the tail means a build that does not maintain the projection appended
+/// events; the canonical events are authoritative, so the projection is caught up from them. Each
+/// page advances the checkpoint with its projected rows, so an interrupted catch-up resumes.
+///
+/// # Errors
+/// A checkpoint ahead of the tail or of another version, undecodable events, database failures.
+pub async fn catch_up_extension_projections(
+    db: &dyn Database,
+    projections: &[&dyn ExtensionProjection],
+    page_events: usize,
+) -> SessionDbResult<u64> {
+    let tail = last_sequence(db).await?;
+    let mut projected = 0;
+    for projection in projections {
+        let mut next = catch_up_start(db, *projection, tail).await?;
+        let Some(tail) = tail else {
+            set_checkpoint(db, *projection, None).await?;
+            continue;
+        };
+        while next <= tail {
+            let rows = crate::db::read_canonical_payload_page(db, next, page_events.max(1)).await?;
+            let Some(last) = rows.last().map(|row| row.sequence) else {
+                return Err(stale(*projection, next.checked_sub(1), Some(tail)));
+            };
+            let tx = db.begin_transaction().await?;
+            let result = async {
+                for row in &rows {
+                    let event = crate::persisted::decode_session_event(&row.payload)?;
+                    projection.project(&*tx, &event).await?;
+                }
+                set_checkpoint(&*tx, *projection, Some(last)).await
+            }
+            .await;
+            match result {
+                Ok(()) => tx.commit().await?,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error);
+                }
+            }
+            projected += rows.len() as u64;
+            next = last + 1;
+        }
+    }
+    Ok(projected)
+}
+
+/// Apply an appended event to every extension projection, in the append transaction.
+///
+/// # Errors
+/// A projection whose checkpoint is not at the previous event (catch-up did not run), or
+/// database failures; the append then rolls back.
+pub async fn project_extension_projections(
+    db: &dyn Database,
+    projections: &[&dyn ExtensionProjection],
+    event: &SessionEvent,
+) -> SessionDbResult<()> {
+    let previous = event.sequence.checked_sub(1);
+    for projection in projections {
+        let current = checkpoint(db, projection.id()).await?;
+        match current {
+            Some(current)
+                if current.version == projection.version()
+                    && current.last_event_seq == previous => {}
+            other => {
+                return Err(stale(
+                    *projection,
+                    other.and_then(|checkpoint| checkpoint.last_event_seq),
+                    previous,
+                ));
+            }
+        }
+        projection.project(db, event).await?;
+        set_checkpoint(db, *projection, Some(event.sequence)).await?;
+    }
+    Ok(())
+}

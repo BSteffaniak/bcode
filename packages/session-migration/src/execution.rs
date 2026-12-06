@@ -772,7 +772,7 @@ mod tests {
     fn schema_52_fixture_migrates_losslessly_without_creating_checkpoints() {
         let plan = crate::plan_writer_epoch_migration(16).expect("known lossless upgrade");
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 13);
+        assert_eq!(plan.steps.len(), 14);
         assert_eq!(plan.steps[0].id, "session-writer-epoch-16-to-17");
         assert_eq!(plan.steps[1].id, "session-writer-epoch-17-to-18");
         assert_eq!(plan.steps[2].id, "session-writer-epoch-18-to-19");
@@ -786,6 +786,7 @@ mod tests {
         assert_eq!(plan.steps[10].id, "session-writer-epoch-27-to-28");
         assert_eq!(plan.steps[11].id, "session-writer-epoch-28-to-29");
         assert_eq!(plan.steps[12].id, "session-writer-epoch-29-to-30");
+        assert_eq!(plan.steps[13].id, "session-writer-epoch-30-to-31");
         let fixture = include_str!("../fixtures/stores/epoch-16-schema-52-events.jsonl");
         let mut seen = BTreeSet::new();
         for payload in fixture.lines() {
@@ -2311,7 +2312,7 @@ mod tests {
         assert!(normalized.metric_counter.is_none());
         let plan = crate::plan_writer_epoch_migration(17).unwrap();
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 12);
+        assert_eq!(plan.steps.len(), 13);
     }
 
     #[test]
@@ -3396,12 +3397,17 @@ mod tests {
                     id: "session-writer-epoch-29-to-30",
                     source_writer_epoch: 29,
                     target_writer_epoch: 30,
+                },
+                crate::MigrationStepDescriptor {
+                    id: "session-writer-epoch-30-to-31",
+                    source_writer_epoch: 30,
+                    target_writer_epoch: 31,
                 }
             ]
         );
         let plan = crate::plan_writer_epoch_migration(19).unwrap();
         assert_eq!(plan.target_writer_epoch, crate::CURRENT_WRITER_EPOCH);
-        assert_eq!(plan.steps.len(), 10);
+        assert_eq!(plan.steps.len(), 11);
         assert_eq!(
             plan.steps[0],
             crate::MigrationStepDescriptor {
@@ -3412,7 +3418,7 @@ mod tests {
         );
         assert_eq!(plan.steps[1..], latest.steps);
         let old = crate::plan_writer_epoch_migration(18).unwrap();
-        assert_eq!(old.steps.len(), 11);
+        assert_eq!(old.steps.len(), 12);
         assert_eq!(old.steps[0].id, "session-writer-epoch-18-to-19");
         assert_eq!(old.steps[1..], plan.steps);
         assert_eq!(crate::CURRENT_EVENT_SCHEMA, 61);
