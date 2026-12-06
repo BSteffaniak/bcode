@@ -210,8 +210,9 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   its own in-process daemon after it goes away.
 * The daemon's artifact identity and executable digest are those of the application's binary, so
   it is a daemon of a different artifact from the installed Bcode's and coexists with it on the
-  same state location through the existing lease and writer-epoch rules. Like any daemon it runs
-  the session store's automatic known-legacy migrations.
+  same state location through the lease and storage-feature rules
+  (`session-persistence-architecture.md`, "Session storage features"). Like any daemon it runs
+  the session store's automatic upgrades on open.
 * What differs from a daemon process:
   * Termination and hangup signals stay with the application.
   * No daemon lifecycle record is published and no process id is advertised, so tools that stop
@@ -469,10 +470,11 @@ SessionOrigin {
 * SDK-local sessions never touch the canonical store. The only way from an SDK store to the
   canonical store is the explicit import below.
 * An app-hosted runtime (decision D2) is a daemon of a different artifact on the same state
-  location. It relies on the existing artifact coexistence rules: leases fence conflicting
-  owners, and writer-epoch checks fence incompatible writers. Like every daemon it runs automatic
-  known-legacy session migration; a session it upgrades is then fenced from an older installed
-  Bcode until that Bcode is updated, exactly as between any two Bcode builds.
+  location. Leases give each session one owner at a time, and builds take turns as owners
+  release idle sessions. Compatibility follows storage features: an app-hosted runtime of any
+  feature-era version can drive any session whose recorded features it supports, and opens the
+  rest read-only or reports them unavailable. Its automatic upgrade on open never records a
+  feature, so upgrading a session does not lock out another product's Bcode.
 
 ## Connecting: the session bridge
 

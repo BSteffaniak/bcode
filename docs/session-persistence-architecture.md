@@ -872,6 +872,104 @@ projections through the same projector functions used by normal append, verifies
 canonical tail, and updates the writer contract only when validation succeeds. Any live session
 owner blocks migration. Unknown, future, dirty, ambiguous, or corrupt storage still fails closed.
 
+## Session storage features
+
+Several Bcode builds share one state location: the installed Bcode and every application that
+hosts Bcode in-process (BMUX, bdata and others), each on its own release schedule. A session's
+compatibility is therefore decided by what the session contains, not by which build touched it
+last. Any build may open, drive and automatically upgrade a session unless the session uses a
+storage feature that build cannot handle safely.
+
+### Feature era
+
+Writer epoch `31` starts the feature era and is the last writer epoch. Its migration edge from
+epoch `30` is an ordinary exclusive, backup-protected migration that adds the feature tables below
+and leaves canonical payloads unchanged. From then on:
+
+* `session_storage_contract.writer_epoch` stays `31`. Builds from before the feature era see a
+  future epoch and fail closed, as they always have.
+* The canonical event schema stays `61`. New event kinds and fields are storage features, not
+  schema versions.
+* The legacy migration ledger (`__bcode_session_migrations`) is frozen at the ids of epoch `31`.
+  Later schema changes are schema steps (below).
+* Every feature-era build understands everything up to epoch `31`: the canonical events of schema
+  `61` and the projections listed under "Canonical append and projections". That base requires no
+  feature records.
+
+### Features
+
+A storage feature is a named capability of stored data that some builds lack: a new event kind or
+field, a new projection, a column or index that every append must maintain. Each feature has
+exactly one class, fixed when it is defined:
+
+| Class | A build that does not know the feature |
+| --- | --- |
+| `compat` | Reads and writes the session; ignores and preserves data of the feature. |
+| `write_incompat` | Reads the session; must not write it (it would drop or misread the data). |
+| `read_incompat` | Must not decode the data; the session is unavailable to it. |
+
+A feature is `compat` only if ignoring it can never make an older writer's appends or derived
+state wrong. Otherwise it is `write_incompat`. `read_incompat` is reserved for representations an
+older decoder cannot even preserve (for example a changed payload encoding).
+
+* **Recorded by use.** `session_storage_features` (feature id, class, first event sequence,
+  introducing build, recorded time) holds the features a session's content uses. A feature is
+  recorded in the same transaction as the first event or row that uses it. Opening, reading,
+  upgrading, or appending events that do not use a feature never records it.
+* **Recorded per event.** `events.features` lists the features an event's payload uses; it is
+  empty for base events. The encoder derives it from the event, so the list cannot disagree with
+  the payload.
+* **Gates.** A build may write a session only if it knows every recorded `write_incompat` and
+  `read_incompat` feature. It may read the session only if it knows every recorded
+  `read_incompat` feature. A recorded class this build does not recognize counts as
+  `read_incompat`. Unknown `compat` features never block.
+* **Unknown compat events.** An event whose features include an unknown `compat` feature decodes
+  as inert history (`InertHistory { event_type, payload }`): preserved, listed in history, ignored
+  by model context and projections. An event that fails to decode without such a feature is
+  damage, as before.
+* **Read-only open.** A session with an unknown `write_incompat` feature opens as
+  `DegradedReadOnly`: history, observation and catalog work, and every mutation is refused with
+  `session_requires_features`, naming each feature and the build that introduced it.
+
+### Schema steps
+
+Schema changes after the feature era are schema steps in `__bcode_session_schema_steps` (step id,
+feature id, applied time). A step belongs to a feature and may only add: a table, a nullable or
+defaulted column, or an index that no append depends on for correctness. A builder that is not
+additive in this sense is a `write_incompat` feature of its own and its step is applied only to
+sessions that record the feature. Builds ignore applied steps they do not know; they never compare
+step lists.
+
+### Extension projections
+
+A projection added after the feature era is an extension projection with its own id, version and
+owning feature, and its own row in `projection_checkpoints`. A changed projection is a new
+projection id beside the old one, never a version bump in place, so builds that know only the old
+one keep maintaining it. Each build advances only the checkpoints of projections it maintains.
+
+An extension checkpoint behind the canonical tail means an older build appended events; it is not
+damage, because canonical history is authoritative. Opening the session for writing catches it up
+from its checkpoint in bounded pages before the session is used. A checkpoint ahead of the tail,
+an unknown version of a known projection id, or a missing checkpoint for a projection whose
+schema steps were applied remains `ProjectionStale` or repair-required.
+
+### Automatic upgrade on open
+
+First load keeps its exclusive upgrade path and runs, in order, under maintenance ownership:
+
+1. migration of pre-feature-era storage into epoch `31` (with backup, as for every released edge);
+2. the missing schema steps of every feature this build maintains;
+3. backfill of new extension projections and catch-up of lagging ones.
+
+Steps 2 and 3 are additive and run in one transaction without a backup. None of them records a
+feature or changes the contract row, so upgrading never narrows which builds can use the session.
+
+### Ownership across builds
+
+A session still has one runtime owner at a time. A lease is compatible only with the same daemon
+instance; it no longer compares writer epochs. Different builds take turns: an owner releases an
+idle session, and the next build to need it acquires the lease.
+
 ## Durable writer contract
 
 `session_storage_contract` contains a singleton versioned writer epoch. Mutation-capable processes
@@ -918,8 +1016,9 @@ A known pre-contract migration prefix with no contract table/row is legacy epoch
 contract after the migration ledger says contract initialization completed is inconsistent and
 repair-required. Future epochs are never downgraded or automatically migrated.
 
-The writer epoch must change whenever an older writer could no longer preserve canonical append
-atomicity or required projections. Epoch values govern compatibility, never filesystem location.
+Up to epoch `31` the writer epoch changed whenever an older writer could no longer preserve canonical
+append atomicity or required projections. Epoch `31` is final; later changes are storage features
+(see "Session storage features"). Epoch values govern compatibility, never filesystem location.
 
 ## Lock order and ownership
 
@@ -1043,10 +1142,15 @@ Recovery rules:
 A canonical append and all required projection updates are one transaction. Before insertion, the
 append path validates:
 
-* the durable writer epoch;
+* the durable writer epoch and the session's recorded storage features;
 * the next contiguous event sequence;
 * every required projection schema;
 * every required projection checkpoint against the prior canonical tail.
+
+The required projections are the base set (`milestones`, `submissions`, `turn_evidence`,
+`session_state`, `input_history`, `transcript`, `tool_runs`, `artifact_references`, `runtime_work`,
+`session_usage`, `context_occupancy`, model context and children) plus the extension projections
+this build maintains. The append records any storage feature the event uses for the first time.
 
 Each projector advances its checkpoint only after its projection update succeeds. Within one append
 transaction, all checkpointed projections are advanced together by a single multi-row upsert once
@@ -1361,5 +1465,9 @@ warnings clear only after successful delivery and recovery of every tracked stre
 * Normal reads do not migrate, repair, or full replay.
 * Known legacy migration requires exclusive maintenance ownership and may run only during first real
   session load.
-* Unknown, future, dirty, ambiguous, or corrupt storage fails closed.
+* Unknown, future, dirty, ambiguous, or corrupt storage fails closed. Unknown storage features
+  follow their class: `compat` is preserved and ignored, `write_incompat` opens read-only and
+  `read_incompat` is unavailable.
+* A session requires only the storage features its content uses; opening or upgrading never adds
+  one.
 * Historical duplicate roots are never merged automatically.
