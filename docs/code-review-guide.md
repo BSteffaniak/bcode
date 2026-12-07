@@ -23,15 +23,30 @@ or comments: it reads them, links to them, and helps produce them.
   live in the code review domain and its plugin, so every session (the review assistant, Ask AI
   sessions, child sessions, `bcode tui`) uses the same tools under Bcode policy. The review app
   owns only presentation and the host actions that need the live screen.
-* **Bounded.** Guide documents, sections, citations, excerpts and tool outputs have fixed bounds;
-  freshness and context reads are cached and bounded.
+* **Bounded storage, complete content.** Guide documents, sections, citations, excerpts and
+  tool outputs have fixed bounds; freshness and context reads are cached and bounded. Writing a
+  guide has no token cap unless one is configured, and a configured cap pauses the run so it can
+  be resumed: it never cancels areas or ends a guide early.
+* **Honest status.** A version is complete only when every part of it was written. A fan-out
+  version with an area missing (failed, stopped, left out, or waiting at a cap) is
+  *incomplete*, says which areas are missing, and can be resumed.
 
 ## Content
 
-A guide has a fixed core and adaptive parts:
+A guide teaches: a mental model of the change first, the evidence second. The default
+template is *explainer first, then walk*:
 
-* **Core sections**, always present: *purpose*, *scope*, and *reading order* (the walkthrough
-  steps, each a stop in the diff).
+* **Explainer sections**, each cited:
+  * *What this does* (the `purpose` section): the user-visible behavior, in a paragraph;
+  * *Before → after* (`before_after`): the behavior before and after, as a markdown table or a
+    Mermaid diagram;
+  * *How it works* (`how_it_works`): a Mermaid flowchart or sequence diagram of the real
+    components and data flow, with where each part lives;
+  * *Layer map* (`layer_map`, stack guides): what each layer adds and what it builds on, as a
+    table or diagram covering every layer;
+  * *Key concepts* (`key_concepts`): a glossary of the new types, terms and states.
+* **Core sections**: *scope*, and *reading order* (the walkthrough steps, each one idea with the
+  lines that show it, in the order that builds understanding).
 * **Adaptive sections**, included only with cited evidence: risks, behavior changes, API and
   contract changes, data and migrations, security, performance, concurrency, error handling,
   tests and coverage gaps, configuration and rollout, dependencies, UI, deleted code, follow-ups,
@@ -39,6 +54,10 @@ A guide has a fixed core and adaptive parts:
 * **Templates** add required sections (for example a `threat_model` section for security
   reviews); `explain` suits file-set and repository reviews with no diff; `freeform` requires
   only purpose.
+
+Markdown tables and fenced ```` ```mermaid ```` blocks render in the review panel, and the
+prompts ask for them. The explainer sections are topic sections (`SectionKind::Topic` with
+their keys), so no new section kind is stored.
 * **Free-form** notes and expansions sit under any section.
 
 User context comes from configuration (context files and directories, notes, the template) and
@@ -63,8 +82,9 @@ planning live in `bcode_code_review::guide`.
   `schema_version` (see [Compatibility](#compatibility)), the `heads` it is pinned to (per source:
   base, head, and label), what it was `based_on`, its `origin` (session, model, effort, strategy,
   depth, template, directions, and a digest of the context used), its `status` (planning,
-  generating, synthesizing, verifying, complete, failed, cancelled, superseded), optional
-  `generation` progress (areas and their child sessions, tokens used), the `outline` (a tree of
+  generating, synthesizing, verifying, complete, failed, cancelled, incomplete with what is
+  missing, superseded), optional
+  `generation` progress (areas and their child sessions, tokens used, a pause), the `outline` (a tree of
   sections), the `citations` its sections share, and the ids of sections removed from it
   (`retired_sections`, never used again in it).
 * **`Section`**: a stable id (`s3`, `s3.1`, never reused within its version), a kind (purpose, scope,
@@ -138,7 +158,11 @@ and guide writes never conflict with viewed marks.
 whose schema version is not the current one is neither written nor read as a known form: writes
 are rejected and reads fail with `StoreError::Guide` naming the version found, rather than
 guessing. Listing versions reads no documents, so it still shows such a version with its schema
-version. Statuses this build does not know are likewise reported, not mapped to known ones.
+version. Statuses this build does not know are likewise reported, not mapped to known ones:
+a build that predates `incomplete` reports such a version as an unknown status rather than
+reading it as another one. Fan-out progress fields added later (a pause, each area's split of
+uncached input, cached input and output) are optional and default to absent, so older progress
+reads as before.
 
 ## Citation checks
 
@@ -246,7 +270,9 @@ what each call reads.
     section's claim checks, recorded with the calling session.
   * `area_result {area_id, sections, status, message}`: writes one fan-out area's row; sent
     alone.
-  * `set_status {status: generating | complete | failed | cancelled, message}`.
+  * `set_status {status: generating | complete | failed | cancelled, message}`. `complete` on
+    a fan-out version with an area not written stores `incomplete` instead, naming the missing
+    areas.
 * Citations are inline objects `{id, source | layer, path, side, start_line, end_line, quote,
   symbol, relation_hint}` (checked at the version's pinned heads and stored under the id
   wanted when it is free or names the same lines, else the next free `c<n>`) or existing ids.
@@ -279,7 +305,9 @@ what each call reads.
 `code_review.guide.plan` (read)
 * Arguments: `strategy` (`auto` | `single` | `fan_out`), `depth`, `template`.
 * Returns `{plan: {strategy, reason, depth, verifier, metrics, areas, max_parallel, estimate,
-  guidance}, template, context}` (see [Orchestration](#orchestration)).
+  guidance}, template, context}` (see [Orchestration](#orchestration)). The estimate has
+  `rounds`, `estimated_tokens`, `estimated_uncached_tokens`, `needs_confirmation` and
+  `budget_tokens` (null without a cap).
 
 `code_review.guide.export` (read)
 * Arguments: `guide_id`, `version`, `format` (`markdown` only), `sections`,
@@ -375,9 +403,17 @@ lightest. A forced `single` is one agent; a forced `fan_out` is per layer for a 
 more stepped layers, else areas. `depth` (brief, standard, deep) adjusts what the guide covers
 (given as `guidance`), and `verify` decides the verifier (`deep`: only for deep guides).
 
-The estimate is made from the changed lines (60 bytes each), the context bytes, four bytes per
-token, a depth factor (1, 1.5, 2.5), 20,000 tokens for the writer and 30,000 per child; a fan-out
-whose estimate passes `confirm_above_tokens` needs confirmation.
+The estimate models each agent as a conversation of model rounds, because every round re-sends
+the instructions, the tool schemas and everything read and written so far. An agent walking
+`L` changed lines takes `8 + L / 60` rounds (scaled by depth), reads the diff (60 bytes a line,
+four bytes a token) and the context times the depth factor (1, 1.5, 2.5), and sends 12,000
+tokens of instructions and schemas plus what it has read and written each round, with 600
+tokens of output a round; its total grows with rounds × what it reads. Most of that input is
+served from a provider cache, so the estimate also gives the uncached input and output (the
+first round's base, what is read, and the output). A fan-out adds one such agent per area, the
+conversation's synthesis (6,000 tokens read per area), and the verifier when one runs. It is an
+estimate shown before starting, never a limit; a fan-out whose estimated total passes
+`confirm_above_tokens` needs confirmation.
 
 * **Streaming.** The writer calls `start` with a planned outline, then one `write` per section.
   Each finished call reaches the review app through tool reflection, which reloads just that
@@ -386,8 +422,9 @@ whose estimate passes `confirm_above_tokens` needs confirmation.
   a later step.
 * **Cancellation** is end to end: stopping cancels the parent and every child turn, marks the
   version cancelled, and keeps what was written.
-* **Cost** is estimated before fan-out from diff size, depth, children and catalog prices; above
-  `confirm_above_tokens` the reviewer confirms, and `budget_tokens` is a soft cap.
+* **Cost** is estimated before fan-out from diff size, depth, children, rounds and catalog
+  prices; above `confirm_above_tokens` the reviewer confirms. There is no token cap unless
+  `budget_tokens` is configured (see [Fan-out from the app](#fan-out-from-the-app)).
 * **Deep mode** runs a verifier child that records claim checks; unsupported claims go back to the
   writer under a `Refresh` grant.
 
@@ -402,8 +439,9 @@ whose estimate passes `confirm_above_tokens` needs confirmation.
   write directly. The children are children of the assistant's conversation, so it must have one.
 * **Confirming.** The app plans the review from the conversation's binding. When the estimate
   passes `confirm_above_tokens`, the panel (and a waiting tool call's answer) shows
-  "Fan out: 5 agents · ~350k tok · ≈$1.05 on <model>", the cost from the model's catalog input
-  price; `f` or `enter` starts it and `esc` drops it.
+  "Fan out: 5 agents · est. ~1.6M tok (~300k uncached) · ≤$4.80 on <model>" (and
+  "· pauses at 2.0M uncached" with a cap), the cost an upper bound from the model's catalog
+  input price applied to every token; `f` or `enter` starts it and `esc` drops it.
 * **Versions.** The conversation starts the version (strategy `areas` or `per_layer`) with the
   core outline. By layer, the version is a stack guide's and each layer gets its own layer guide
   (`parent_guide_id` the stack guide). The areas are recorded queued in the version's fan-out
@@ -421,14 +459,27 @@ whose estimate passes `confirm_above_tokens` needs confirmation.
   the area id's readable part, bounded, then a hash of the whole id), so the ids of every area
   are distinct even for areas whose ids read alike; a version write naming an area citation by id (in a citation
   list, a finding, or a body token) copies it into the version as it was checked.
-* **Synthesis.** When every area is done the version is marked synthesizing and the conversation
-  is asked, with a `Generate` grant for that message, to write purpose, scope and one reading
-  order across the areas, citing the areas' citations by id (by layer: the stack guide across the
-  layer guides; the app adds a Layers section of `LayerLink` sections, one per written layer
-  guide, and `enter` on one shows that layer's guide). When the conversation's turn ends the
-  version is complete.
-* **Budget.** Children's tokens add up in the progress; past `budget_tokens`, queued areas stop
-  with a note and the guide is synthesized from what exists, the note telling the writer so.
+* **Synthesis.** When every area is written the version is marked synthesizing and the
+  conversation is asked, with a `Generate` grant for that message, to write the explainer
+  sections, scope and one reading order across the areas, citing the areas' citations by id (by
+  layer: the stack guide across every layer guide, with a layer map covering every layer; the
+  app adds a Layers section of `LayerLink` sections, one per written layer guide, and `enter`
+  on one shows that layer's guide). When the conversation's turn ends the version is complete.
+* **Missing areas.** When every area is done but one is not written (its child failed, or it
+  was stopped), synthesis does not run: the version is marked `incomplete` with the missing
+  areas named, and the panel and card offer `f` Resume (new children write the missing areas,
+  then synthesis runs) or `shift+f` to continue without them (palette: "Guide: finish an
+  incomplete guide without its missing areas"). Continuing leaves the missing areas out, tells
+  the conversation which they are so the scope says so, and the version stays incomplete.
+* **Token cap.** Children's tokens add up in the progress, split into uncached input, cached
+  input and output from the session's usage accounting (`token_breakdown` of the session's
+  usage summary; a child whose split is not known counts its total). The panel shows
+  `areas 3/4 · 182k tok (in 30k · cached 140k · out 12k)`. Without `budget_tokens` there is no
+  cap. With one, the cap counts uncached input and output; it is checked before each area
+  starts and before synthesis, and once reached the run pauses: running children finish,
+  queued areas stay queued, nothing new starts, and the version becomes `incomplete` with
+  "paused at the token cap … before 3 areas". Resume raises the cap by `budget_tokens` past what
+  was spent (or lifts it when no cap is configured any more) and carries on.
 * **Verifier.** When a verifier runs (`verify`), a child under `bcode.code-review.guide-verifier`
   bound with `Verify` records claim checks. Checks render under the section ("Checked claims":
   the verified glyph for supported, the problem glyph for unsupported, the dimmed unverified
@@ -436,10 +487,11 @@ whose estimate passes `confirm_above_tokens` needs confirmation.
   claims go back to the conversation with a `Refresh` grant for them.
 * **Stopping and resuming.** Stopping the conversation's turn, `shift+x` in the guide panel or
   "Guide: stop the child agents writing the guide" cancels the conversation and every child and
-  marks the version cancelled; written areas stay. A child whose creation was still under way
+  marks the version cancelled; written areas stay, and no area is cancelled by anything else. A child whose creation was still under way
   when the fan-out stopped is not recorded running, and its turn is cancelled once it exists. A
   fan-out version that is not complete and that this app is not running (stopped, or the app
-  closed) shows "4/5 areas ready · f Resume": children still recorded running are adopted, not
+  closed) shows "4/5 areas ready · f Resume · F continue without the rest" (after the pause
+  reason, when paused at a cap): children still recorded running are adopted, not
   duplicated: they are followed, and an area is ready once its child ends having written it (a
   child that already finished is read at once); an area an adopted child ends without writing
   is queued again, and that child's turn is cancelled. Other areas not ready are queued again
@@ -474,8 +526,10 @@ written through the plugin tools.
   * The current section shows its body as rendered markdown (citation tokens as badges, written
     as the badges' text so they are measured and wrapped with the prose), its citations (path, lines,
     and how they relate to the review: changed, context, unchanged, or outside the review), and
-    its findings. A banner says when the version is being written, failed, was stopped, is not
-    the guide's current version, or has sections whose code changed since.
+    its findings. A banner says when the version is being written, failed, was stopped, is
+    incomplete (naming what is missing), is not the guide's current version, or has sections
+    whose code changed since. The guide card says `incomplete · 5/9 written` for an incomplete
+    version, with the same resume row as the panel.
   * The pane's title names the guide and version; its status counts reviewed sections,
     verified citations, and stale sections.
   * Every row is composed from styled spans and fitted with BMUX text primitives; one geometry
@@ -657,7 +711,8 @@ single_max_lines = 1500
 max_children = 8
 max_parallel = 4
 confirm_above_tokens = 250000
-budget_tokens = 600000
+# budget_tokens = 2000000      # no cap unless set: uncached input + output of the children;
+                               # reaching it pauses the fan-out until it is resumed
 verify = "deep"                # never | deep | always
 markers = "current"            # current | all | off
 mark_files_viewed = "covered"  # covered | cited | never
@@ -668,7 +723,7 @@ context_at = "worktree"        # worktree | head
 max_context_bytes = 65536
 notes = "We care most about backwards compatibility of the wire format."
 template = "default"           # default | explain | freeform | <name>
-required_sections = ["purpose", "scope", "reading_order"]
+required_sections = ["purpose", "before_after", "how_it_works", "key_concepts", "scope", "reading_order"]
 # base_agent = "build"         # agent the guide agents narrow; the assistant's base_agent when unset
 
 [plugins.config."bcode.code_review".guide.templates.security]
@@ -692,9 +747,11 @@ from the working tree, or at the review's newest head with `context_at = "head"`
 digest (files, notes, and template) is stored in the version's origin.
 
 Templates resolve through `extends` (at most eight deep, without loops) to a built-in one:
-`default` (purpose, scope, reading order required), `explain` (the default for a review without a
-diff; adds architecture, entry points, invariants, risks), and `freeform` (purpose required). The
-configuration's `required_sections` apply to the default template.
+`default` (explainer first: purpose as "What this does", before → after, how it works and key
+concepts, then scope and reading order, are required; a layer map is added for stacks),
+`explain` (the default for a review without a diff; adds architecture, entry points,
+invariants, risks), and `freeform` (purpose required). The configuration's `required_sections`
+apply to the default template.
 
 ## Export
 
