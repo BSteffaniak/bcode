@@ -9,6 +9,12 @@
 //!   balanced by changed lines into at most `max_children` areas.
 //!
 //! `depth` adjusts what the guide covers and whether a verifier pass runs.
+//!
+//! The cost estimate models each agent as a conversation of model rounds: every round re-sends
+//! the instructions, the tool schemas and everything read and written so far, so the input of
+//! one agent grows with its rounds × what it reads. Most of that re-sent input is served from a
+//! provider cache, so the estimate also says how much is uncached input and output (what a token
+//! cap counts). It is an estimate shown before starting, never a limit.
 
 use super::config::{GuideConfig, StrategyChoice, VerifyMode};
 use bcode_code_review_models::{GuideDepth, GuideStrategy};
@@ -17,10 +23,18 @@ use std::collections::BTreeMap;
 
 /// Bytes of diff counted per changed line, for estimates.
 pub const BYTES_PER_CHANGED_LINE: u64 = 60;
-/// Tokens a child agent spends beyond its share of the diff (instructions, tools, writing).
-pub const CHILD_OVERHEAD_TOKENS: u64 = 30_000;
-/// Tokens one agent spends beyond the diff (instructions, tools, writing).
-pub const AGENT_OVERHEAD_TOKENS: u64 = 20_000;
+/// Tokens every model round sends before anything is read: instructions and tool schemas.
+pub const ROUND_BASE_TOKENS: u64 = 12_000;
+/// Rounds an agent takes with nothing to read: planning, starting, and writing sections.
+pub const BASE_ROUNDS: u64 = 8;
+/// Changed lines an agent reads per further round.
+pub const LINES_PER_ROUND: u64 = 60;
+/// Rounds one agent is estimated to take at most.
+pub const MAX_ROUNDS: u64 = 60;
+/// Output tokens of one round: tool calls and section text.
+pub const OUTPUT_TOKENS_PER_ROUND: u64 = 600;
+/// Tokens the conversation reads per area when it synthesizes a guide from them.
+pub const SYNTHESIS_TOKENS_PER_AREA: u64 = 6_000;
 /// Directory levels below a package root tried when one cluster holds everything.
 const MAX_CLUSTER_DEPTH: usize = 3;
 
@@ -95,23 +109,92 @@ pub struct PlanArea {
     pub changed_lines: u64,
 }
 
-/// What a cost estimate is made from.
+/// A cost estimate and what it is made from. An estimate, never a limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanEstimate {
     /// Approximate diff bytes (changed lines × [`BYTES_PER_CHANGED_LINE`]).
     pub diff_bytes: u64,
-    /// Approximate input tokens of the diff and context (bytes / 4).
+    /// Approximate tokens of the diff and context (bytes / 4).
     pub input_tokens: u64,
-    /// Depth factor, in tenths (brief 10, standard 15, deep 25).
+    /// Depth factor, in tenths (brief 10, standard 15, deep 25): how much beyond the diff the
+    /// agents read.
     pub depth_factor_tenths: u64,
     /// Child agents.
     pub children: usize,
-    /// Estimated tokens in all.
+    /// Model rounds the agents are estimated to take in all.
+    pub rounds: u64,
+    /// Estimated tokens in all: every round's input (most of it served from a cache) and the
+    /// output.
     pub estimated_tokens: u64,
+    /// Of those, the estimated uncached input and output: what a token cap counts.
+    pub estimated_uncached_tokens: u64,
     /// Whether a fan-out asks first (`confirm_above_tokens`).
     pub needs_confirmation: bool,
-    /// Soft token cap of a fan-out.
-    pub budget_tokens: u64,
+    /// The token cap of a fan-out, counting uncached input and output; `None` for no cap.
+    pub budget_tokens: Option<u64>,
+}
+
+/// What one agent is estimated to spend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgentEstimate {
+    /// Model rounds.
+    pub rounds: u64,
+    /// Every round's input plus the output.
+    pub tokens: u64,
+    /// Uncached input plus output.
+    pub uncached_tokens: u64,
+}
+
+impl AgentEstimate {
+    /// An agent that reads `read_tokens` over its rounds, taking `rounds` of them.
+    ///
+    /// Each round sends [`ROUND_BASE_TOKENS`] plus what was read and written before it: what
+    /// is read is spread over the rounds, so it is re-sent for half of them on average, and so
+    /// is the output. Only the base of the first round, what is read, and the output (written
+    /// once and then re-sent as new input once) are not served from a cache.
+    #[must_use]
+    pub const fn of(read_tokens: u64, rounds: u64) -> Self {
+        let rounds = if rounds == 0 { 1 } else { rounds };
+        let output = rounds.saturating_mul(OUTPUT_TOKENS_PER_ROUND);
+        let resent = read_tokens
+            .saturating_add(output)
+            .saturating_mul(rounds + 1)
+            / 2;
+        let input = rounds
+            .saturating_mul(ROUND_BASE_TOKENS)
+            .saturating_add(resent);
+        Self {
+            rounds,
+            tokens: input.saturating_add(output),
+            uncached_tokens: ROUND_BASE_TOKENS
+                .saturating_add(read_tokens)
+                .saturating_add(output.saturating_mul(2)),
+        }
+    }
+
+    /// An agent walking through `changed_lines` with `context_tokens` of context at a depth
+    /// of `depth_tenths` (see [`PlanEstimate::depth_factor_tenths`]).
+    #[must_use]
+    pub fn walking(changed_lines: u64, context_tokens: u64, depth_tenths: u64) -> Self {
+        let diff_tokens = changed_lines.saturating_mul(BYTES_PER_CHANGED_LINE) / 4;
+        let read = diff_tokens
+            .saturating_add(context_tokens)
+            .saturating_mul(depth_tenths)
+            / 10;
+        let rounds =
+            (BASE_ROUNDS + changed_lines / LINES_PER_ROUND).saturating_mul(depth_tenths) / 15;
+        Self::of(read, rounds.clamp(BASE_ROUNDS / 2, MAX_ROUNDS))
+    }
+
+    /// The sum of `self` and `other`.
+    #[must_use]
+    pub const fn plus(self, other: Self) -> Self {
+        Self {
+            rounds: self.rounds.saturating_add(other.rounds),
+            tokens: self.tokens.saturating_add(other.tokens),
+            uncached_tokens: self.uncached_tokens.saturating_add(other.uncached_tokens),
+        }
+    }
 }
 
 /// A plan.
@@ -189,18 +272,21 @@ pub fn plan(
         VerifyMode::Deep => depth == GuideDepth::Deep,
     };
     let diff_bytes = changed_lines.saturating_mul(BYTES_PER_CHANGED_LINE);
-    let input_tokens = (diff_bytes + u64::try_from(input.context_bytes).unwrap_or(u64::MAX)) / 4;
+    let context_tokens = u64::try_from(input.context_bytes).unwrap_or(u64::MAX) / 4;
+    let input_tokens = diff_bytes / 4 + context_tokens;
     let depth_factor_tenths = match depth {
         GuideDepth::Brief => 10,
         GuideDepth::Standard => 15,
         GuideDepth::Deep => 25,
     };
     let children = areas.len() + usize::from(verifier);
-    let estimated_tokens = input_tokens.saturating_mul(depth_factor_tenths) / 10
-        + AGENT_OVERHEAD_TOKENS
-        + u64::try_from(children)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(CHILD_OVERHEAD_TOKENS);
+    let agents = estimate_agents(
+        &areas,
+        changed_lines,
+        context_tokens,
+        depth_factor_tenths,
+        verifier,
+    );
     GuidePlan {
         strategy,
         reason,
@@ -213,13 +299,47 @@ pub fn plan(
             input_tokens,
             depth_factor_tenths,
             children,
-            estimated_tokens,
-            needs_confirmation: !areas.is_empty() && estimated_tokens > config.confirm_above_tokens,
+            rounds: agents.rounds,
+            estimated_tokens: agents.tokens,
+            estimated_uncached_tokens: agents.uncached_tokens,
+            needs_confirmation: !areas.is_empty() && agents.tokens > config.confirm_above_tokens,
             budget_tokens: config.budget_tokens,
         },
         areas,
         guidance: guidance(depth, input.without_diff),
     }
+}
+
+/// What every agent of a plan is estimated to spend together: one writer, or a child per area
+/// plus the conversation synthesizing them, and the verifier when one runs.
+fn estimate_agents(
+    areas: &[PlanArea],
+    changed_lines: u64,
+    context_tokens: u64,
+    depth_tenths: u64,
+    verifier: bool,
+) -> AgentEstimate {
+    let mut sum = if areas.is_empty() {
+        AgentEstimate::walking(changed_lines, context_tokens, depth_tenths)
+    } else {
+        let children = areas.iter().fold(AgentEstimate::default(), |sum, area| {
+            sum.plus(AgentEstimate::walking(
+                area.changed_lines,
+                context_tokens,
+                depth_tenths,
+            ))
+        });
+        let count = u64::try_from(areas.len()).unwrap_or(u64::MAX);
+        children.plus(AgentEstimate::of(
+            count.saturating_mul(SYNTHESIS_TOKENS_PER_AREA),
+            BASE_ROUNDS + count,
+        ))
+    };
+    if verifier {
+        // The verifier reads the whole change once more, claim by claim.
+        sum = sum.plus(AgentEstimate::walking(changed_lines, 0, 10));
+    }
+    sum
 }
 
 /// The strategy `choice` comes to for `input`, and why.
@@ -267,21 +387,28 @@ fn choose(
 }
 
 fn guidance(depth: GuideDepth, without_diff: bool) -> Vec<String> {
-    let mut lines = vec![
-        "Write the core sections: purpose, scope, and a reading order whose steps each cite the lines they walk through.".to_owned(),
-    ];
+    let mut lines = Vec::new();
     if without_diff {
         lines.push(
             "The review shows files without a diff: explain the code (purpose, architecture, entry points, invariants) rather than changes."
                 .to_owned(),
         );
+    } else {
+        lines.push(
+            "Teach the change: give the reviewer a mental model first, evidence second. Open with what it does for users, before → after, how it works, and its key concepts, each cited; only then the reading order, whose steps each cite the lines they walk through, in the order that builds understanding."
+                .to_owned(),
+        );
+        lines.push(
+            "Use visuals where they explain: a ```mermaid flowchart or sequence diagram of the real components and data flow, and markdown tables for before → after and for what each layer adds; both render in the review panel."
+                .to_owned(),
+        );
     }
     match depth {
         GuideDepth::Brief => lines.push(
-            "Brief: core sections only; read nothing beyond the review's files.".to_owned(),
+            "Brief: the required sections only, each a paragraph or a small diagram or table; read nothing beyond the review's files.".to_owned(),
         ),
         GuideDepth::Standard => lines.push(
-            "Standard: add adaptive sections (risks, behavior changes, ...) only with cited evidence; read context outside the diff only when it matters."
+            "Standard: add adaptive sections (risks, behavior changes, ...) only with cited evidence; read context outside the diff when it explains how the change fits in."
                 .to_owned(),
         ),
         GuideDepth::Deep => lines.push(
@@ -544,6 +671,53 @@ mod tests {
         assert_eq!(plan.strategy, GuideStrategy::Areas);
         assert_eq!(plan.areas.len(), 3, "{:?}", plan.areas);
         assert!(plan.estimate.needs_confirmation || plan.estimate.estimated_tokens > 0);
+    }
+
+    #[test]
+    fn estimates_grow_with_rounds_and_count_uncached_tokens_apart() {
+        // A recorded stack guide: children walking layers of a few hundred changed lines each
+        // spent 250k-450k tokens, most of it cached input re-sent every round.
+        let layer = AgentEstimate::walking(500, 0, 15);
+        assert!(
+            (200_000..=600_000).contains(&layer.tokens),
+            "{layer:?} should be in the range recorded children spent"
+        );
+        assert!(
+            layer.uncached_tokens * 4 < layer.tokens,
+            "most input is re-sent from a cache: {layer:?}"
+        );
+        let larger = AgentEstimate::walking(1_000, 0, 15);
+        assert!(larger.rounds > layer.rounds);
+        assert!(
+            larger.tokens > layer.tokens * 2,
+            "input grows with rounds × what was read: {larger:?} vs {layer:?}"
+        );
+
+        let layers: Vec<PlanLayer> = (1..=7)
+            .map(|n| PlanLayer {
+                source_id: format!("layer-{n}"),
+                label: format!("#10{n}"),
+            })
+            .collect();
+        let files = (1..=7)
+            .map(|n| file(&format!("src/f{n}.rs"), &format!("layer-{n}"), 500))
+            .collect();
+        let input = PlanInput {
+            files,
+            layers,
+            ..PlanInput::default()
+        };
+        let config = GuideConfig::default();
+        let plan = plan(&input, &config, None, None);
+        assert_eq!(plan.estimate.children, 7);
+        assert!(
+            plan.estimate.estimated_tokens > 7 * layer.tokens,
+            "every child and the synthesis: {:?}",
+            plan.estimate
+        );
+        assert!(plan.estimate.estimated_uncached_tokens < plan.estimate.estimated_tokens);
+        assert!(plan.estimate.needs_confirmation);
+        assert_eq!(plan.estimate.budget_tokens, None, "no cap by default");
     }
 
     #[test]

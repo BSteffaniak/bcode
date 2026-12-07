@@ -179,6 +179,8 @@ pub struct Feed {
     pub permission: Option<PendingPermission>,
     /// Metered tokens of the session.
     pub tokens: u64,
+    /// Those tokens split into uncached input, cached input and output, when known.
+    pub usage: Option<bcode_session_models::SessionTokenBreakdown>,
     /// Estimated cost of the session, formatted (`$0.0123`), when known.
     pub cost: Option<String>,
 }
@@ -235,6 +237,7 @@ impl Feed {
             turns,
             permission,
             tokens: snapshot.runtime.cumulative_metered_tokens,
+            usage: snapshot.runtime.token_breakdown,
             cost: cost_label(&snapshot.runtime.cost.totals_micros),
         }
     }

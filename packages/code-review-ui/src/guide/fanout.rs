@@ -7,47 +7,64 @@
 //! `surface/guide_fanout.rs`).
 
 use bcode_code_review_models::{
-    ClaimStatus, GenerationArea, GenerationState, GuideAreaStatus, GuideStatus, GuideStrategy,
-    GuideVersion, Section, all_sections,
+    AreaTokens, ClaimStatus, GenerationArea, GenerationState, GuideAreaStatus, GuideStatus,
+    GuideStrategy, GuideVersion, Section, all_sections,
 };
 use bmux_tui::text::{Line, Span};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+/// A child's live tokens and, when known, their split.
+pub type LiveUsage = (u64, Option<bcode_session_models::SessionTokenBreakdown>);
 
 /// Area rows the panel and the card list at most; the rest are counted.
 pub const MAX_PROGRESS_ROWS: usize = 4;
 /// Area titles a confirmation names at most.
 const MAX_NAMED_AREAS: usize = 3;
 
-/// What a fan-out about to start would cost, as the reviewer is asked to confirm it.
+/// What a fan-out about to start is estimated to cost, as the reviewer is asked to confirm
+/// it. An estimate, never a limit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Estimate {
     /// Child agents.
     pub children: usize,
-    /// Estimated tokens in all.
+    /// Estimated tokens in all, most of them input re-sent from a cache each round.
     pub tokens: u64,
-    /// Estimated cost, formatted (`≈$1.05`), when the model's price is known.
+    /// Of those, estimated uncached input and output.
+    pub uncached_tokens: u64,
+    /// Estimated cost at most (every token at the input price), formatted (`$1.05`), when the
+    /// model's price is known.
     pub cost: Option<String>,
     /// The model the children run.
     pub model: String,
+    /// The configured token cap, when one is.
+    pub cap: Option<u64>,
 }
 
 impl Estimate {
-    /// `Fan out: 5 agents · ~350k tok · ≈$1.05 on <model>`.
+    /// `Fan out: 5 agents · est. ~1.6M tok (~300k uncached) · ≤$4.80 on <model>`, then the
+    /// cap when one is configured.
     #[must_use]
     pub fn text(&self) -> String {
         let mut text = format!(
-            "Fan out: {} agent{} · ~{} tok",
+            "Fan out: {} agent{} · est. ~{} tok (~{} uncached)",
             self.children,
             if self.children == 1 { "" } else { "s" },
-            short_tokens(self.tokens)
+            short_tokens(self.tokens),
+            short_tokens(self.uncached_tokens),
         );
         if let Some(cost) = &self.cost {
-            text.push_str(" · ");
+            text.push_str(" · ≤");
             text.push_str(cost);
         }
         if !self.model.is_empty() {
             text.push_str(" on ");
             text.push_str(&self.model);
+        }
+        if let Some(cap) = self.cap {
+            text.push_str(" · pauses at ");
+            text.push_str(&short_tokens(cap));
+            text.push_str(" uncached");
         }
         text
     }
@@ -63,8 +80,8 @@ pub fn short_tokens(tokens: u64) -> String {
     }
 }
 
-/// The cost of `tokens` at an input price per million tokens formatted like `$3.00`; `None`
-/// when the price is not in dollars.
+/// The cost of `tokens` (`$1.05`) at an input price per million tokens formatted like
+/// `$3.00`; `None` when the price is not in dollars.
 #[must_use]
 pub fn cost_of(tokens: u64, price_per_million: &str) -> Option<String> {
     let amount = price_per_million.trim().strip_prefix('$')?;
@@ -72,12 +89,16 @@ pub fn cost_of(tokens: u64, price_per_million: &str) -> Option<String> {
     let cents_per_million = dollars.parse::<u64>().ok()? * 100
         + format!("{cents:0<2}").get(..2)?.parse::<u64>().ok()?;
     let cents = (tokens.saturating_mul(cents_per_million)).div_ceil(1_000_000);
-    Some(format!("≈${}.{:02}", cents / 100, cents % 100))
+    Some(format!("${}.{:02}", cents / 100, cents % 100))
 }
 
 /// The areas to start now: queued ones, in plan order, while fewer than `max_parallel` run.
+/// None while the run is paused or past its token cap.
 #[must_use]
 pub fn to_start(generation: &GenerationState) -> Vec<String> {
+    if generation.paused.is_some() || over_cap(generation) {
+        return Vec::new();
+    }
     let running = generation
         .areas
         .iter()
@@ -97,39 +118,65 @@ pub fn to_start(generation: &GenerationState) -> Vec<String> {
         .collect()
 }
 
-/// Whether the children have used up the soft token budget.
+/// Whether the children reached the run's token cap (uncached input and output; see
+/// [`GenerationState::capped_tokens`]). Never without a cap.
 #[must_use]
-pub fn over_budget(generation: &GenerationState) -> bool {
+pub fn over_cap(generation: &GenerationState) -> bool {
     generation
         .budget_tokens
-        .is_some_and(|budget| generation.tokens_used >= budget)
+        .is_some_and(|cap| generation.capped_tokens() >= cap)
 }
 
-/// Stop the queued areas because the budget ran out, with a note saying so; returns how many
-/// were stopped.
-pub fn stop_for_budget(generation: &mut GenerationState) -> usize {
-    let mut stopped = 0;
-    for area in &mut generation.areas {
-        if area.status == GuideAreaStatus::Queued {
-            area.status = GuideAreaStatus::Cancelled;
-            area.message = Some("not started: the token budget ran out".to_owned());
-            stopped += 1;
-        }
+/// Pause the run at its token cap: queued areas stay queued and nothing new starts until it is
+/// resumed. `before` says what was about to start (`3 areas`, `synthesis`).
+pub fn pause_at_cap(generation: &mut GenerationState, before: &str) {
+    generation.paused = Some(format!(
+        "paused at the token cap ({} uncached) before {before}",
+        short_tokens(generation.budget_tokens.unwrap_or_default()),
+    ));
+}
+
+/// What a paused run waits to start: `3 areas`, or `synthesis` when no area waits.
+#[must_use]
+pub fn waiting_work(generation: &GenerationState) -> String {
+    let queued = generation
+        .areas
+        .iter()
+        .filter(|area| area.status == GuideAreaStatus::Queued)
+        .count();
+    match queued {
+        0 => "synthesis".to_owned(),
+        1 => "1 area".to_owned(),
+        queued => format!("{queued} areas"),
     }
-    if stopped > 0 {
-        generation.note = Some(format!(
-            "the token budget ({} tok) ran out: {stopped} area{} not written; the guide is \
-             synthesized from what exists",
-            short_tokens(generation.budget_tokens.unwrap_or_default()),
-            if stopped == 1 { " was" } else { "s were" }
-        ));
+}
+
+/// Raise a reached cap when the reviewer resumes: by the configured cap past what was spent,
+/// or no cap when none is configured now. A cap not reached is left as it is.
+pub fn raise_cap(generation: &mut GenerationState, configured: Option<u64>) {
+    if over_cap(generation) {
+        generation.budget_tokens =
+            configured.map(|step| generation.capped_tokens().saturating_add(step));
     }
-    stopped
 }
 
 /// Sum the areas' tokens into the version's total.
 pub fn total_tokens(generation: &mut GenerationState) {
     generation.tokens_used = generation.areas.iter().map(|area| area.tokens).sum();
+}
+
+/// Record a child's live usage on its area: each count only grows.
+pub fn observe_usage(
+    area: &mut GenerationArea,
+    tokens: u64,
+    usage: Option<bcode_session_models::SessionTokenBreakdown>,
+) {
+    area.tokens = area.tokens.max(tokens);
+    if let Some(usage) = usage {
+        area.uncached_input_tokens = area.uncached_input_tokens.max(usage.uncached_input);
+        area.cached_input_tokens = area.cached_input_tokens.max(usage.cached_input);
+        area.output_tokens = area.output_tokens.max(usage.output);
+    }
 }
 
 /// Whether `version` is a fan-out that did not finish (an area is not written, or every area
@@ -148,24 +195,39 @@ pub const fn resumable(version: &GuideVersion) -> bool {
     )
 }
 
-/// `4/5 areas ready · Resume`.
+/// `4/5 areas ready · Resume`, after why the run is paused, and the key that continues
+/// without the missing areas when one is bound and an area is missing.
 #[must_use]
-pub fn resume_label(generation: &GenerationState, key: &str) -> String {
-    let resume = if key.is_empty() {
-        "Resume".to_owned()
-    } else {
-        format!("{key} Resume")
+pub fn resume_label(generation: &GenerationState, key: &str, continue_key: &str) -> String {
+    let keyed = |key: &str, what: &str| {
+        if key.is_empty() {
+            what.to_owned()
+        } else {
+            format!("{key} {what}")
+        }
     };
-    format!(
-        "{}/{} {} ready · {resume}",
+    let mut label = String::new();
+    if let Some(paused) = &generation.paused {
+        label.push_str(paused);
+        label.push_str(" · ");
+    }
+    let _ = write!(
+        label,
+        "{}/{} {} ready · {}",
         generation.complete(),
         generation.areas.len(),
         if generation.areas.len() == 1 {
             "area"
         } else {
             "areas"
-        }
-    )
+        },
+        keyed(key, "Resume"),
+    );
+    if !continue_key.is_empty() && generation.complete() < generation.areas.len() {
+        label.push_str(" · ");
+        label.push_str(&keyed(continue_key, "continue without the rest"));
+    }
+    label
 }
 
 /// Make a fan-out the app closed on runnable again, adopting its children.
@@ -187,6 +249,29 @@ pub fn requeue_adopting(generation: &mut GenerationState) -> Vec<String> {
         }
     }
     generation.note = None;
+    generation.paused = None;
+    adopted
+}
+
+/// Continue an unfinished fan-out without its missing areas, as the reviewer chose.
+///
+/// Areas recorded running keep their sessions (adopted, as on resume), and every other area
+/// not written is left out with a message saying so. Returns the adopted sessions.
+pub fn leave_out_missing(generation: &mut GenerationState) -> Vec<String> {
+    let mut adopted = Vec::new();
+    for area in &mut generation.areas {
+        match (&area.status, &area.session_id) {
+            (GuideAreaStatus::Complete, _) => {}
+            (GuideAreaStatus::Running, Some(session)) => adopted.push(session.clone()),
+            _ => {
+                area.status = GuideAreaStatus::Cancelled;
+                area.session_id = None;
+                area.message = Some("left out: the reviewer continued without it".to_owned());
+            }
+        }
+    }
+    generation.paused = None;
+    generation.note = Some("continued without the missing areas".to_owned());
     adopted
 }
 
@@ -212,11 +297,15 @@ pub fn area_prompt(
     let mut prompt = format!(
         "Write the area {area_id} ({title}) of guide {guide_id}, version {version}, at {depth} \
          depth. It covers: {paths}.\n\nRead the area's changes (code_review.list_files, \
-         code_review.file_diff, code_review.diff_hunks), then send one code_review.guide.write \
-         with guide_id {guide_id}, version {version} and a single area_result operation \
-         (area_id {area_id}) holding a short purpose section and one step section per stop in \
-         the diff, citing exact lines with quotes. Keep section ids unique to the area (start \
-         them with a1, a2, ...).",
+         code_review.file_diff, code_review.diff_hunks) until you understand what they do, then \
+         send one code_review.guide.write with guide_id {guide_id}, version {version} and a \
+         single area_result operation (area_id {area_id}) holding: a purpose section saying \
+         what this area of the change does and how it works (a ```mermaid diagram of its \
+         components and data flow where one helps); a key_concepts topic section naming the \
+         new types and terms it introduces; then step sections in the order that builds \
+         understanding, each explaining one idea and citing the lines that show it with exact \
+         quotes. Explain what the code means, not each line it changes. Keep section ids \
+         unique to the area (start them with a1, a2, ...).",
         area_id = area.area_id,
         title = area.title,
         paths = if area.paths.is_empty() {
@@ -241,10 +330,16 @@ pub fn layer_prompt(
         "Write the guide of the stack layer {title} (source {source}): guide {layer_guide}, \
          its current version, at {depth} depth. It covers only this layer's own changes.\n\n\
          Read the layer's changes (code_review.list_files and code_review.file_diff with source \
-         {source}), then write the guide with code_review.guide.write (guide_id {layer_guide}, \
-         without `version`: this conversation writes the guide's current version): \
-         set_outline with purpose, scope and reading_order (one step per stop in the diff), \
-         put_section per section citing exact lines with quotes, and set_status complete.",
+         {source}) until you understand what they do, then write the guide with \
+         code_review.guide.write (guide_id {layer_guide}, without `version`: this \
+         conversation writes the guide's current version). Teach the layer: set_outline with \
+         purpose (\"What this does\": the user-visible behavior), the topics before_after (a \
+         markdown table or mermaid diagram of behavior before and after), how_it_works (a \
+         ```mermaid flowchart or sequence diagram of the real components and data flow) and \
+         key_concepts (a glossary of new types and terms), then scope and reading_order (steps \
+         in the order that builds understanding, each one idea with the lines that show it); \
+         then put_section per section, every one citing exact lines with quotes, and \
+         set_status complete.",
         title = area.title,
         source = area.layer.as_deref().unwrap_or(&area.area_id),
     );
@@ -272,27 +367,41 @@ pub fn synthesis_prompt(
         .iter()
         .map(|area| format!("{} ({})", area.title, area.status.as_str()))
         .collect();
-    let note = generation
-        .note
-        .as_deref()
-        .map(|note| format!("\n\nNote: {note}; say so in the scope section."))
+    let missing = generation
+        .missing_message()
+        .map(|missing| {
+            format!(
+                "\n\nThe reviewer chose to continue without the rest: {missing}. Say in the \
+                 scope section exactly which parts are missing; do not describe them as covered."
+            )
+        })
         .unwrap_or_default();
+    let teach = "Teach the change: a mental model first, evidence second. Write, each \
+                 cited: purpose (\"What this does\": the user-visible behavior), the topics \
+                 before_after (a markdown table or ```mermaid diagram of behavior before and \
+                 after), how_it_works (a ```mermaid flowchart or sequence diagram of the real \
+                 components and data flow)";
     match strategy {
         GuideStrategy::PerLayer => format!(
             "The layer guides are written: {finished}. Write the stack guide {guide_id} \
-             (version {version}): read each layer guide with code_review.guide.get, then write \
-             purpose, scope and a reading order across the layers with code_review.guide.write \
-             (the Layers section linking each layer guide is already there; do not remove it), \
-             and set_status complete.{note}",
+             (version {version}) across every layer: read each layer guide with \
+             code_review.guide.get, then write it with code_review.guide.write. {teach}, \
+             layer_map (a table or mermaid diagram of what each layer adds and what it builds \
+             on, with a row for every layer), key_concepts (a glossary of the new types and \
+             terms across the stack), then scope and a reading order across the layers that \
+             builds understanding (the Layers section linking each layer guide is already \
+             there; do not remove it), and set_status complete.{missing}",
             finished = finished.join(", "),
         ),
         _ => format!(
             "Areas finished: {finished}. Synthesize guide {guide_id} (version {version}) from \
              them: read them with code_review.guide.get (guide_id {guide_id}, include \
              [\"outline\", \"bodies\", \"citations\", \"areas\"]), then write the guide with \
-             code_review.guide.write: purpose, scope and one reading order across the areas, \
-             citing the areas' citations by their ids (such as \"crates-net-1f0c4a2e.c1\") instead of \
-             citing again, and set_status complete.{note}",
+             code_review.guide.write. {teach}, key_concepts (a glossary of the new types and \
+             terms), then scope and one reading order across the areas that builds \
+             understanding. Cite the areas' citations by their ids (such as \
+             \"crates-net-1f0c4a2e.c1\") instead of citing again, and set_status \
+             complete.{missing}",
             finished = finished.join(", "),
         ),
     }
@@ -359,6 +468,8 @@ pub struct FanOutView {
     pub total: usize,
     /// Tokens used in all.
     pub tokens: u64,
+    /// Those tokens split into uncached input, cached input and output, where known.
+    pub usage: AreaTokens,
     /// What the fan-out does now (`combining areas`, `checking claims`), or a note.
     pub phase: Option<String>,
     /// A fan-out waiting for confirmation: the estimate and the keys that answer.
@@ -370,17 +481,21 @@ pub struct FanOutView {
 }
 
 impl FanOutView {
-    /// The view of `generation`, with each area's live tokens (by session) where known.
+    /// The view of `generation`, with each area's live usage (by session) where known.
     #[must_use]
-    pub fn of(generation: &GenerationState, live: &BTreeMap<String, u64>) -> Self {
-        let tokens_of = |area: &GenerationArea| {
-            area.session_id
+    pub fn of(generation: &GenerationState, live: &BTreeMap<String, LiveUsage>) -> Self {
+        let observed = |area: &GenerationArea| {
+            let mut area = area.clone();
+            if let Some((tokens, usage)) = area
+                .session_id
                 .as_ref()
                 .and_then(|session| live.get(session))
-                .copied()
-                .unwrap_or(area.tokens)
-                .max(area.tokens)
+            {
+                observe_usage(&mut area, *tokens, *usage);
+            }
+            area
         };
+        let tokens_of = |area: &GenerationArea| observed(area).tokens;
         let mut rows: Vec<(usize, AreaRow)> = generation
             .areas
             .iter()
@@ -404,6 +519,11 @@ impl FanOutView {
         rows.sort_by_key(|(rank, _)| *rank);
         let total = rows.len();
         let tokens = rows.iter().map(|(_, row)| row.tokens).sum();
+        let usage = GenerationState {
+            areas: generation.areas.iter().map(observed).collect(),
+            ..GenerationState::default()
+        }
+        .usage();
         let areas: Vec<AreaRow> = rows
             .into_iter()
             .take(MAX_PROGRESS_ROWS)
@@ -415,12 +535,14 @@ impl FanOutView {
             done: generation.terminal(),
             total,
             tokens,
+            usage,
             phase: generation.note.clone(),
             ..Self::default()
         }
     }
 
-    /// The summary line: `areas 3/4 · 182k tok`, then the phase.
+    /// The summary line: `areas 3/4 · 182k tok (in 30k · cached 140k · out 12k)` (the split
+    /// where it is known), then the phase.
     #[must_use]
     pub fn summary(&self) -> String {
         let mut text = format!(
@@ -429,6 +551,16 @@ impl FanOutView {
             self.total,
             short_tokens(self.tokens)
         );
+        let usage = self.usage;
+        if usage.uncached_input + usage.cached_input + usage.output > 0 {
+            let _ = write!(
+                text,
+                " (in {} · cached {} · out {})",
+                short_tokens(usage.uncached_input),
+                short_tokens(usage.cached_input),
+                short_tokens(usage.output)
+            );
+        }
         if let Some(phase) = &self.phase {
             text.push_str(" · ");
             text.push_str(phase);
@@ -576,6 +708,9 @@ mod tests {
             layer: None,
             guide_id: None,
             tokens: 0,
+            uncached_input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
             message: None,
         }
     }
@@ -604,23 +739,97 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_stops_queued_areas_with_a_note_and_keeps_written_ones() {
+    fn without_a_cap_every_queued_area_starts_however_many_tokens_were_spent() {
+        use GuideAreaStatus::Queued;
+        let mut state = generation(&[Queued, Queued], 4);
+        state.areas[0].tokens = 50_000_000;
+        assert!(!over_cap(&state));
+        assert_eq!(to_start(&state).len(), 2);
+    }
+
+    #[test]
+    fn the_cap_counts_uncached_input_and_output_not_cached_input() {
+        use GuideAreaStatus::{Queued, Running};
+        let mut state = generation(&[Running, Queued], 4);
+        state.budget_tokens = Some(100_000);
+        observe_usage(
+            &mut state.areas[0],
+            443_000,
+            Some(bcode_session_models::SessionTokenBreakdown {
+                uncached_input: 60_000,
+                cached_input: 283_000,
+                output: 9_000,
+            }),
+        );
+        assert_eq!(state.capped_tokens(), 69_000);
+        assert!(!over_cap(&state), "cached input is not counted");
+        assert_eq!(to_start(&state), vec!["a1".to_owned()]);
+        let view = FanOutView::of(&state, &BTreeMap::new());
+        assert_eq!(
+            view.summary(),
+            "areas 0/2 · 443k tok (in 60k · cached 283k · out 9k)"
+        );
+        // A child whose split is not known counts in full.
+        state.areas[1].tokens = 40_000;
+        assert!(over_cap(&state));
+    }
+
+    #[test]
+    fn reaching_the_cap_pauses_with_queued_areas_kept_and_resume_raises_it() {
         use GuideAreaStatus::{Complete, Queued, Running};
-        let mut state = generation(&[Complete, Running, Queued, Queued], 1);
+        let mut state = generation(&[Complete, Running, Queued, Queued], 4);
         state.budget_tokens = Some(1_000);
         state.areas[0].tokens = 600;
         state.areas[1].tokens = 500;
-        total_tokens(&mut state);
-        assert!(over_budget(&state));
-        assert_eq!(stop_for_budget(&mut state), 2);
-        assert_eq!(state.areas[0].status, Complete);
-        assert_eq!(state.areas[1].status, Running);
-        assert!(
-            state
-                .note
-                .as_deref()
-                .is_some_and(|note| note.contains("2 areas"))
+        state.areas[1].session_id = Some("child".to_owned());
+        assert!(over_cap(&state));
+        assert_eq!(to_start(&state), Vec::<String>::new(), "nothing new starts");
+        let waiting = waiting_work(&state);
+        pause_at_cap(&mut state, &waiting);
+        assert_eq!(
+            state.areas[2].status, Queued,
+            "queued areas are never cancelled"
         );
+        assert_eq!(state.areas[3].status, Queued);
+        let label = resume_label(&state, "f", "F");
+        assert!(
+            label.starts_with(
+                "paused at the token cap (1k uncached) before 2 areas · 1/4 areas ready · f Resume"
+            ),
+            "{label}"
+        );
+        assert!(label.ends_with("F continue without the rest"), "{label}");
+
+        raise_cap(&mut state, Some(1_000));
+        assert_eq!(state.budget_tokens, Some(2_100));
+        let adopted = requeue_adopting(&mut state);
+        assert_eq!(adopted, vec!["child".to_owned()]);
+        assert_eq!(state.paused, None);
+        assert_eq!(to_start(&state), vec!["a2".to_owned(), "a3".to_owned()]);
+        raise_cap(&mut state, None);
+        assert_eq!(state.budget_tokens, Some(2_100), "a cap not reached stays");
+        state.areas[0].tokens = 5_000;
+        raise_cap(&mut state, None);
+        assert_eq!(state.budget_tokens, None, "no cap configured now");
+    }
+
+    #[test]
+    fn continuing_without_missing_areas_leaves_them_out_and_adopts_running_children() {
+        use GuideAreaStatus::{Cancelled, Complete, Failed, Queued, Running};
+        let mut state = generation(&[Complete, Running, Failed, Queued], 4);
+        state.areas[1].session_id = Some("child".to_owned());
+        state.paused = Some("paused".to_owned());
+        assert_eq!(leave_out_missing(&mut state), vec!["child".to_owned()]);
+        assert_eq!(state.areas[1].status, Running);
+        assert_eq!(state.areas[2].status, Cancelled);
+        assert_eq!(state.areas[3].status, Cancelled);
+        assert_eq!(state.paused, None);
+        assert_eq!(to_start(&state), Vec::<String>::new());
+        let missing = state.missing_message().expect("missing");
+        assert!(missing.starts_with("3 of 4 areas not written"), "{missing}");
+        let prompt = synthesis_prompt("g", 1, GuideStrategy::PerLayer, &state);
+        assert!(prompt.contains("continue without the rest"), "{prompt}");
+        assert!(prompt.contains("every layer"), "{prompt}");
     }
 
     #[test]
@@ -631,7 +840,10 @@ mod tests {
             4,
         );
         state.areas[1].session_id = Some("s".to_owned());
-        assert_eq!(resume_label(&state, "f"), "2/6 areas ready · f Resume");
+        assert_eq!(
+            resume_label(&state, "f", "F"),
+            "2/6 areas ready · f Resume · F continue without the rest"
+        );
         assert_eq!(requeue_adopting(&mut state), vec!["s".to_owned()]);
         assert_eq!(
             (state.areas[1].status, state.areas[1].session_id.as_deref()),
@@ -648,18 +860,22 @@ mod tests {
 
     #[test]
     fn estimates_name_children_tokens_cost_and_model() {
-        let estimate = Estimate {
+        let mut estimate = Estimate {
             children: 5,
-            tokens: 350_000,
-            cost: cost_of(350_000, "$3.00"),
+            tokens: 1_600_000,
+            uncached_tokens: 300_000,
+            cost: cost_of(1_600_000, "$3.00"),
             model: "Sonnet".to_owned(),
+            cap: None,
         };
         assert_eq!(
             estimate.text(),
-            "Fan out: 5 agents · ~350k tok · ≈$1.05 on Sonnet"
+            "Fan out: 5 agents · est. ~1.6M tok (~300k uncached) · ≤$4.80 on Sonnet"
         );
+        estimate.cap = Some(2_000_000);
+        assert!(estimate.text().ends_with(" · pauses at 2.0M uncached"));
         assert_eq!(cost_of(1_000_000, "12.00 EUR"), None);
-        assert_eq!(cost_of(500_000, "$0.5"), Some("≈$0.25".to_owned()));
+        assert_eq!(cost_of(500_000, "$0.5"), Some("$0.25".to_owned()));
     }
 
     #[test]
@@ -667,7 +883,7 @@ mod tests {
         use GuideAreaStatus::{Complete, Queued, Running};
         let mut state = generation(&[Complete, Queued, Running, Complete, Complete, Queued], 2);
         state.areas[2].session_id = Some("child".to_owned());
-        let live = BTreeMap::from([("child".to_owned(), 42_000)]);
+        let live = BTreeMap::from([("child".to_owned(), (42_000, None))]);
         let view = FanOutView::of(&state, &live);
         assert_eq!(view.areas[0].status, Running);
         assert_eq!(view.areas[0].tokens, 42_000);

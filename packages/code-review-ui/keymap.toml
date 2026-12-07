@@ -430,6 +430,8 @@ keymap_actions = [
     ] },
     { id = "bcode.code_review.guide_fan_out_stop", scope = "code-review", description = "Guide: stop the child agents writing the guide", defaults = [
     ] },
+    { id = "bcode.code_review.guide_fan_out_continue_start", scope = "code-review", description = "Guide: finish an incomplete guide without its missing areas", defaults = [
+    ] },
     { id = "bcode.code_review.guide_down", scope = "code-review-guide", description = "Next section", defaults = [
         "j",
         "down",
@@ -491,6 +493,9 @@ keymap_actions = [
     ] },
     { id = "bcode.code_review.guide_fan_out_cancel", scope = "code-review-guide", description = "Stop the child agents writing the guide", defaults = [
         "shift+x",
+    ] },
+    { id = "bcode.code_review.guide_fan_out_continue", scope = "code-review-guide", description = "Finish an incomplete guide without its missing areas", defaults = [
+        "shift+f",
     ] },
     { id = "bcode.code_review.guide_leave", scope = "code-review-guide", description = "Back to the review", defaults = [
         "esc",

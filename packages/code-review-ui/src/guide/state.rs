@@ -435,6 +435,11 @@ impl ActiveGuide {
             GuideStatus::Cancelled => Some(Banner::note(format!(
                 "stopped · {written} of {total} sections written"
             ))),
+            GuideStatus::Incomplete { message } => Some(Banner::problem(if message.is_empty() {
+                format!("incomplete · {written} of {total} sections written")
+            } else {
+                format!("incomplete · {message}")
+            })),
             GuideStatus::Complete | GuideStatus::Superseded => None,
         };
         if status.is_some() {

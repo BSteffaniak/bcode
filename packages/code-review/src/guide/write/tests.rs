@@ -391,6 +391,98 @@ fn status_is_set_and_area_results_go_to_their_own_write() {
 }
 
 #[test]
+fn planned_steps_written_under_their_parent_keep_their_order() {
+    let mut version = version();
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "set_outline", "sections": [
+            {"id": "s3", "kind": "reading_order", "title": "Reading order", "children": [
+                {"id": "s3.1", "kind": "step", "title": "One"},
+                {"id": "s3.2", "kind": "step", "title": "Two"},
+                {"id": "s3.3", "kind": "step", "title": "Three"}
+            ]}
+        ]}]),
+    )
+    .expect("outline");
+    for id in ["s3.1", "s3.2", "s3.3"] {
+        run(
+            &mut version,
+            &GrantMode::Generate,
+            json!([{"op": "put_section", "id": id, "parent": "s3", "body": "Step."}]),
+        )
+        .expect("step");
+    }
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([
+            {"op": "put_section", "id": "s3.4", "parent": "s3", "kind": "step", "title": "Four"},
+            {"op": "put_section", "id": "s3.5", "parent": "s3", "kind": "step", "title": "Five"}
+        ]),
+    )
+    .expect("new steps");
+    let order: Vec<&str> = version
+        .section("s3")
+        .expect("reading order")
+        .children
+        .iter()
+        .map(|section| section.id.as_str())
+        .collect();
+    assert_eq!(order, ["s3.1", "s3.2", "s3.3", "s3.4", "s3.5"]);
+}
+
+#[test]
+fn a_version_missing_fan_out_areas_is_incomplete_not_complete() {
+    let mut version = written();
+    let area = |id: &str, status| bcode_code_review_models::GenerationArea {
+        area_id: id.to_owned(),
+        title: format!("Layer {id}"),
+        session_id: None,
+        status,
+        paths: Vec::new(),
+        layer: None,
+        guide_id: None,
+        tokens: 0,
+        uncached_input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        message: None,
+    };
+    version.generation = Some(bcode_code_review_models::GenerationState {
+        areas: vec![
+            area("a", bcode_code_review_models::GuideAreaStatus::Complete),
+            area("b", bcode_code_review_models::GuideAreaStatus::Cancelled),
+            area("c", bcode_code_review_models::GuideAreaStatus::Queued),
+        ],
+        ..bcode_code_review_models::GenerationState::default()
+    });
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "set_status", "status": "complete"}]),
+    )
+    .expect("status");
+    let GuideStatus::Incomplete { message } = &version.status else {
+        panic!("expected incomplete, got {:?}", version.status);
+    };
+    assert!(
+        message.contains("2 of 3") && message.contains("Layer b") && message.contains("Layer c"),
+        "{message}"
+    );
+    for area in &mut version.generation.as_mut().expect("generation").areas {
+        area.status = bcode_code_review_models::GuideAreaStatus::Complete;
+    }
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "set_status", "status": "complete"}]),
+    )
+    .expect("status");
+    assert_eq!(version.status, GuideStatus::Complete);
+}
+
+#[test]
 fn a_narrow_writer_never_replaces_a_citation_other_sections_use() {
     let mut version = written();
     let shared = version.citations["c2"].clone();

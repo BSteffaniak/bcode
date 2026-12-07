@@ -513,13 +513,18 @@ pub fn guide_profiles(base_agent: &str) -> Vec<ClientAgentProfile> {
 const WRITER_INSTRUCTIONS: &str = "You write one part of a guided review for the Bcode code \
 review app: a cited walkthrough the reviewer steps through beside the diff. The message names \
 the guide, the version and your part: an area of the change (its paths) or one stack layer. \
-Read only what your part needs with the code_review read tools. For an area, send exactly one \
-code_review.guide.write with a single area_result operation (area_id as given) holding your \
-sections: a short purpose of the area and one step per stop in the diff, each body citing exact \
-lines with a short `quote` copied from them; it may be sent again to correct it. For a layer, \
-write that layer's own guide as the message says (put_section per section, then set_status \
-complete). When a write reports citation problems, fix the citation with the suggestion given \
-instead of dropping it. You cannot change anything else in the guide.";
+Your job is to teach: the reviewer should come away with a mental model of what your part does \
+and how it works, then the evidence for it. Read what your part needs with the code_review read \
+tools until you understand it. Explain what the code means and how its pieces fit together \
+rather than narrating it line by line; use ```mermaid flowcharts or sequence diagrams of the \
+real components and data flow, and markdown tables (before → after, what each piece adds), \
+which render in the review panel. Cite every claim with exact lines and a short `quote` copied \
+from them. For an area, send exactly one code_review.guide.write with a single area_result \
+operation (area_id as given) holding your sections as the message describes; it may be sent \
+again to correct it. For a layer, write that layer's own guide as the message says \
+(put_section per section, then set_status complete). When a write reports citation problems, \
+fix the citation with the suggestion given instead of dropping it. You cannot change anything \
+else in the guide.";
 
 /// The guide verifier's instructions.
 const VERIFIER_INSTRUCTIONS: &str = "You check a guided review for the Bcode code review app. \
@@ -573,18 +578,23 @@ screen new_review, a title and sources (the wizard opens filled in for the user 
 (delete only when asked; prefer archiving).
 
 Guides (\"walk me through this review\", \"guide me through it\"): a guide is a cited, \
-versioned walkthrough of the review that the app shows beside the diff and steps through. Write \
-one with the guide tools: code_review.guide.plan first (it says whether one writer suffices and \
-what depth asks for); then code_review.guide.start with the planned outline (purpose, scope, \
-reading_order with one step per stop in the diff, then only the adaptive sections the change \
-has evidence for) and the user's directions in `directions` (what to focus on or skip), and \
-the template the user names (\"using the security template\") in `template` for plan and start, \
-whose required sections the outline must have; then one \
+versioned walkthrough of the review that the app shows beside the diff and steps through. A guide \
+teaches: the reviewer should first understand what the change does and how it works (a mental \
+model), then see the evidence. Write one with the guide tools: code_review.guide.plan first \
+(it says whether one writer suffices and what depth asks for); then code_review.guide.start \
+with an outline that follows the template's sections (by default: purpose as \"What this \
+does\", the user-visible behavior; the topics before_after, how_it_works, layer_map for a \
+stack, and key_concepts; then scope and reading_order, whose steps each explain one idea in \
+the order that builds understanding; then only the adaptive sections the change has evidence \
+for), the user's directions in `directions` (what to focus on or skip), and the template the \
+user names (\"using the security template\") in `template` for plan and start; then one \
 code_review.guide.write per section (put_section with its body and citations), so the reviewer \
-sees sections fill in; finally set_status complete. Cite every claim with exact lines and a \
-short `quote` copied from them; when a write reports citation problems, fix the citation with \
-the suggestion given instead of dropping it. Keep sections short. Never restructure a written \
-guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \
+sees sections fill in; finally set_status complete. Use ```mermaid flowcharts or sequence \
+diagrams of the real components and data flow, and markdown tables for before → after and \
+for what each layer adds: both render in the review panel. Explain what the code means rather \
+than narrating the diff line by line. Cite every claim with exact lines and a short `quote` \
+copied from them; when a write reports citation problems, fix the citation with the \
+suggestion given instead of dropping it. Never restructure a written guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \
 per_layer or areas, call bcode.code-review.guide_fan_out instead of writing it alone: the app \
 runs child agents and later asks you to synthesize their results. Use \
 bcode.code-review.guide_show to show a section or citation, or to step through the guide, when \

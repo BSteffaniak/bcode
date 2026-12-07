@@ -759,6 +759,7 @@ impl AgentState {
                 turns: Vec::new(),
                 permission: None,
                 tokens: 0,
+                usage: None,
                 cost: None,
             },
             working: false,

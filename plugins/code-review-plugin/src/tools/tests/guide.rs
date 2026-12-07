@@ -609,7 +609,14 @@ fn plan_gives_one_agent_for_a_small_review_and_areas_for_a_large_multi_package_o
     assert_eq!(small["plan"]["strategy"], "single", "{small}");
     assert_eq!(
         small["template"]["required_sections"],
-        json!(["purpose", "scope", "reading_order"])
+        json!([
+            "purpose",
+            "before_after",
+            "how_it_works",
+            "key_concepts",
+            "scope",
+            "reading_order"
+        ])
     );
 
     let fixture = GitFixture::empty();

@@ -302,6 +302,13 @@ pub enum GuideStatus {
     },
     /// Writing was stopped; written sections stay usable.
     Cancelled,
+    /// Writing ended with parts of the guide missing (fan-out areas not written, or a run
+    /// paused at its token cap); written sections stay usable and the missing parts can be
+    /// written by resuming.
+    Incomplete {
+        /// What is missing, and why.
+        message: String,
+    },
     /// A newer version replaced it.
     Superseded,
 }
@@ -318,6 +325,7 @@ impl GuideStatus {
             Self::Complete => "complete",
             Self::Failed { .. } => "failed",
             Self::Cancelled => "cancelled",
+            Self::Incomplete { .. } => "incomplete",
             Self::Superseded => "superseded",
         }
     }
@@ -335,26 +343,33 @@ impl GuideStatus {
                 message: message.unwrap_or_default(),
             },
             "cancelled" => Self::Cancelled,
+            "incomplete" => Self::Incomplete {
+                message: message.unwrap_or_default(),
+            },
             "superseded" => Self::Superseded,
             _ => return None,
         })
     }
 
-    /// The failure message, for a failure.
+    /// The message of a failure, or of an incomplete version (what is missing).
     #[must_use]
     pub fn message(&self) -> Option<&str> {
         match self {
-            Self::Failed { message } => Some(message),
+            Self::Failed { message } | Self::Incomplete { message } => Some(message),
             _ => None,
         }
     }
 
-    /// Whether writing has ended (complete, failed, cancelled, or superseded).
+    /// Whether writing has ended (complete, failed, cancelled, incomplete, or superseded).
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Complete | Self::Failed { .. } | Self::Cancelled | Self::Superseded
+            Self::Complete
+                | Self::Failed { .. }
+                | Self::Cancelled
+                | Self::Incomplete { .. }
+                | Self::Superseded
         )
     }
 }
@@ -380,9 +395,13 @@ pub struct GenerationState {
     /// Whether the version's claims are checked by a verifier child after synthesis.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub verify: bool,
-    /// Why writing ended early, such as the token budget running out.
+    /// Why writing ended early, or a note about the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Why the run is paused (its token cap was reached): queued areas stay queued and no new
+    /// work starts until it is resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<String>,
 }
 
 impl GenerationState {
@@ -420,6 +439,71 @@ impl GenerationState {
     pub fn area_mut(&mut self, area_id: &str) -> Option<&mut GenerationArea> {
         self.areas.iter_mut().find(|area| area.area_id == area_id)
     }
+
+    /// Areas not written (queued, running, failed, or stopped), in plan order.
+    #[must_use]
+    pub fn missing(&self) -> Vec<&GenerationArea> {
+        self.areas
+            .iter()
+            .filter(|area| area.status != GuideAreaStatus::Complete)
+            .collect()
+    }
+
+    /// What is missing, when an area is not written: `3 of 7 areas not written: A, B, C`.
+    #[must_use]
+    pub fn missing_message(&self) -> Option<String> {
+        let missing = self.missing();
+        if missing.is_empty() {
+            return None;
+        }
+        let titles: Vec<&str> = missing.iter().map(|area| area.title.as_str()).collect();
+        Some(format!(
+            "{} of {} {} not written: {}",
+            missing.len(),
+            self.areas.len(),
+            if self.areas.len() == 1 {
+                "area"
+            } else {
+                "areas"
+            },
+            titles.join(", ")
+        ))
+    }
+
+    /// The areas' tokens split by how they were served.
+    #[must_use]
+    pub fn usage(&self) -> AreaTokens {
+        self.areas
+            .iter()
+            .fold(AreaTokens::default(), |sum, area| AreaTokens {
+                uncached_input: sum
+                    .uncached_input
+                    .saturating_add(area.uncached_input_tokens),
+                cached_input: sum.cached_input.saturating_add(area.cached_input_tokens),
+                output: sum.output.saturating_add(area.output_tokens),
+            })
+    }
+
+    /// Tokens a token cap counts: each area's uncached input and output, or its total where
+    /// its split is not known.
+    #[must_use]
+    pub fn capped_tokens(&self) -> u64 {
+        self.areas
+            .iter()
+            .map(GenerationArea::capped_tokens)
+            .fold(0, u64::saturating_add)
+    }
+}
+
+/// Tokens of fan-out children, split by how the provider served them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AreaTokens {
+    /// Input not served from a cache.
+    pub uncached_input: u64,
+    /// Input served from a cache.
+    pub cached_input: u64,
+    /// Output.
+    pub output: u64,
 }
 
 /// One planned area of a fan-out.
@@ -446,9 +530,38 @@ pub struct GenerationArea {
     /// Tokens the child used, as last observed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub tokens: u64,
+    /// Of those, input the provider did not serve from a cache, when the split is known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub uncached_input_tokens: u64,
+    /// Of those, input served from a cache, when the split is known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_input_tokens: u64,
+    /// Of those, output, when the split is known.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_tokens: u64,
     /// Why the area failed or was stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+impl GenerationArea {
+    /// Whether the child's tokens are known split by how they were served.
+    #[must_use]
+    pub const fn has_split(&self) -> bool {
+        self.uncached_input_tokens > 0 || self.cached_input_tokens > 0 || self.output_tokens > 0
+    }
+
+    /// Tokens a token cap counts: uncached input and output, or the total when the split is
+    /// not known.
+    #[must_use]
+    pub const fn capped_tokens(&self) -> u64 {
+        if self.has_split() {
+            self.uncached_input_tokens
+                .saturating_add(self.output_tokens)
+        } else {
+            self.tokens
+        }
+    }
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1462,6 +1575,9 @@ mod tests {
                 message: "boom".to_owned(),
             },
             GuideStatus::Cancelled,
+            GuideStatus::Incomplete {
+                message: "2 of 7 areas not written".to_owned(),
+            },
             GuideStatus::Superseded,
         ] {
             let parsed = GuideStatus::parse(status.as_str(), status.message().map(str::to_owned));

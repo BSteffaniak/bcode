@@ -1699,7 +1699,9 @@ enum Refusal {
 /// Whether a version another conversation wrote may be resumed without a grant, or the refusal.
 fn resumable(version: &GuideVersion, now: u64) -> Result<(), (&'static str, String)> {
     match &version.status {
-        GuideStatus::Failed { .. } | GuideStatus::Cancelled => Ok(()),
+        GuideStatus::Failed { .. } | GuideStatus::Cancelled | GuideStatus::Incomplete { .. } => {
+            Ok(())
+        }
         GuideStatus::Complete | GuideStatus::Superseded => Err((
             OUTSIDE_GRANT,
             format!(

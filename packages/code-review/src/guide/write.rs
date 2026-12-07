@@ -591,7 +591,7 @@ fn allowed(mode: &GrantMode, op: &GuideOp, version: &GuideVersion) -> OpResult {
                 if (write.parent.is_some() || write.after.is_some())
                     && version.section(&write.id).is_some_and(is_written)
                     && !same_place(
-                        version,
+                        &version.outline,
                         &write.id,
                         write.parent.as_deref(),
                         write.after.as_deref(),
@@ -653,8 +653,8 @@ fn allowed(mode: &GrantMode, op: &GuideOp, version: &GuideVersion) -> OpResult {
 }
 
 /// Whether placing `id` under `parent` after `after` leaves it where it is.
-fn same_place(version: &GuideVersion, id: &str, parent: Option<&str>, after: Option<&str>) -> bool {
-    let Some((current_parent, siblings)) = locate(&version.outline, id, None) else {
+fn same_place(outline: &[Section], id: &str, parent: Option<&str>, after: Option<&str>) -> bool {
+    let Some((current_parent, siblings)) = locate(outline, id, None) else {
         return false;
     };
     if current_parent.as_deref() != parent {
@@ -738,7 +738,7 @@ fn apply_one(
             remove(&mut doc, id);
         }
         GuideOp::MoveSection { id, parent, after } => {
-            move_section(doc.outline, id, parent.as_deref(), after.as_deref())?;
+            move_section(doc.outline, id, parent.as_deref(), after.as_deref(), true)?;
         }
         GuideOp::RecordChecks { section, checks } => {
             let known: BTreeSet<String> = doc.citations.keys().cloned().collect();
@@ -771,7 +771,14 @@ fn apply_one(
         GuideOp::SetStatus { status, message } => {
             version.status = match status {
                 StatusInput::Generating => GuideStatus::Generating,
-                StatusInput::Complete => GuideStatus::Complete,
+                // A version missing fan-out areas is never complete: it says what is missing.
+                StatusInput::Complete => version
+                    .generation
+                    .as_ref()
+                    .and_then(bcode_code_review_models::GenerationState::missing_message)
+                    .map_or(GuideStatus::Complete, |message| GuideStatus::Incomplete {
+                        message,
+                    }),
                 StatusInput::Cancelled => GuideStatus::Cancelled,
                 StatusInput::Failed => GuideStatus::Failed {
                     message: message
@@ -873,11 +880,14 @@ fn remove(doc: &mut Doc<'_>, id: &str) {
     }
 }
 
+/// Move `id` under `parent` after `after`; without `after`, first among its new siblings when
+/// `first`, else last.
 fn move_section(
     outline: &mut Vec<Section>,
     id: &str,
     parent: Option<&str>,
     after: Option<&str>,
+    first: bool,
 ) -> OpResult {
     if parent.is_some_and(|parent| within(outline, id, parent)) {
         return Err(invalid(format!("{id} cannot move under itself")));
@@ -887,7 +897,7 @@ fn move_section(
     }
     let saved = outline.clone();
     let section = detach(outline, id).ok_or_else(|| invalid(format!("no section {id}")))?;
-    if let Err(error) = insert(outline, section, parent, after, true) {
+    if let Err(error) = insert(outline, section, parent, after, first) {
         *outline = saved;
         return Err(error);
     }
@@ -1342,12 +1352,22 @@ fn put_section<'c>(
         if section.state == SectionState::Planned {
             section.state = provisional.unwrap_or(SectionState::Written);
         }
-        if write.parent.is_some() || write.after.is_some() {
+        // Naming the parent a section is already under keeps its place among its siblings;
+        // a new parent without `after` takes it last, as a new section would be.
+        if (write.parent.is_some() || write.after.is_some())
+            && !same_place(
+                doc.outline,
+                &write.id,
+                write.parent.as_deref(),
+                write.after.as_deref(),
+            )
+        {
             move_section(
                 doc.outline,
                 &write.id,
                 write.parent.as_deref(),
                 write.after.as_deref(),
+                false,
             )?;
         }
     } else {

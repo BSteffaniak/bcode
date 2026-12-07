@@ -24,6 +24,9 @@ pub enum CardStatus {
     Failed,
     /// Writing was stopped; written sections stay.
     Stopped,
+    /// Writing ended with parts missing (fan-out areas not written, or paused at a token
+    /// cap); written sections stay.
+    Incomplete,
     /// Another version than the one on screen (the card of a turn that wrote it): its
     /// sections are not listed.
     OtherVersion,
@@ -101,6 +104,7 @@ impl GuideCard {
             GuideStatus::Complete | GuideStatus::Superseded => CardStatus::Complete,
             GuideStatus::Failed { .. } => CardStatus::Failed,
             GuideStatus::Cancelled => CardStatus::Stopped,
+            GuideStatus::Incomplete { .. } => CardStatus::Incomplete,
         };
         let total = active.entries.len();
         let focus = if status == CardStatus::Writing {

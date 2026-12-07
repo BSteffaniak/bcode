@@ -102,7 +102,14 @@ fn a_configured_templates_required_sections_are_enforced_by_lint() {
         SESSION,
     );
     assert_eq!(started["template"]["name"], "security", "{started}");
-    assert_eq!(started["template"]["sections"][0]["key"], "threat_model");
+    assert!(
+        started["template"]["sections"]
+            .as_array()
+            .is_some_and(|sections| sections
+                .iter()
+                .any(|section| section["key"] == "threat_model")),
+        "{started}"
+    );
     let guide = started["guide_id"].as_str().expect("guide").to_owned();
 
     let written = harness.json(
@@ -183,8 +190,8 @@ fn the_freeform_template_accepts_a_purpose_only_guide() {
     );
     assert_eq!(
         missing(&written).len(),
-        2,
-        "the default template wants scope and reading order: {written}"
+        5,
+        "the default template wants its explainer sections, scope and reading order: {written}"
     );
 }
 

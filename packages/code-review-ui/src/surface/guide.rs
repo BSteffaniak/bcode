@@ -1146,6 +1146,7 @@ impl ReviewSurface {
             "guide_since" => self.guide_since(host),
             "guide_fan_out_start" => self.guide_fan_out_key(host),
             "guide_fan_out_stop" => self.stop_fan_out(host),
+            "guide_fan_out_continue_start" => self.continue_fan_out(host),
             "guide_versions_list" => self.open_guide_versions(),
             _ => return None,
         })
@@ -1199,6 +1200,7 @@ impl ReviewSurface {
                 return Some(self.guide_fan_out_key(host));
             }
             "guide_fan_out_cancel" => return Some(self.stop_fan_out(host)),
+            "guide_fan_out_continue" => return Some(self.continue_fan_out(host)),
             "guide_open" if self.open_layer_link() => return Some(Action::Redraw),
             _ => {}
         }

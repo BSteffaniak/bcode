@@ -1,9 +1,11 @@
 //! Guide templates: the sections a guide must have and the sections it may add.
 //!
 //! Every guide has core sections (purpose, scope, reading order); adaptive sections from the
-//! catalog are included only with cited evidence. Built-in templates are `default`, `explain`
-//! (file-set and repository reviews with no diff) and `freeform` (only purpose is required);
-//! configured templates extend them (see [`super::config`]).
+//! catalog are included only with cited evidence. Built-in templates are `default` (explainer
+//! first: what the change does, before → after, how it works, a layer map for stacks and key
+//! concepts, then the walkthrough), `explain` (file-set and repository reviews with no diff)
+//! and `freeform` (only purpose is required); configured templates extend them (see
+//! [`super::config`]).
 
 use super::config::{GuideConfig, TemplateSection};
 use bcode_code_review_models::SectionKind;
@@ -15,6 +17,47 @@ pub const PURPOSE: &str = "purpose";
 pub const SCOPE: &str = "scope";
 /// Section key of the reading order section.
 pub const READING_ORDER: &str = "reading_order";
+/// Section key of the before → after section.
+pub const BEFORE_AFTER: &str = "before_after";
+/// Section key of the how-it-works section.
+pub const HOW_IT_WORKS: &str = "how_it_works";
+/// Section key of a stack guide's layer map.
+pub const LAYER_MAP: &str = "layer_map";
+/// Section key of the key concepts section.
+pub const KEY_CONCEPTS: &str = "key_concepts";
+
+/// Sections the `default` template explains the change with before its walkthrough: key,
+/// title, what it should say, and when it applies (empty for always).
+pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
+    (
+        BEFORE_AFTER,
+        "Before → after",
+        "The behavior before and after the change as a markdown table (or a mermaid diagram), \
+         each row cited.",
+        "",
+    ),
+    (
+        HOW_IT_WORKS,
+        "How it works",
+        "A ```mermaid flowchart or sequence diagram of the real components and the data flow \
+         the change adds or alters, named as in the code, then a short explanation citing \
+         where each part lives.",
+        "",
+    ),
+    (
+        LAYER_MAP,
+        "Layer map",
+        "Stack guides only: what each layer (pull request) adds and what it builds on, as a \
+         table or a mermaid diagram, covering every layer.",
+        "stack",
+    ),
+    (
+        KEY_CONCEPTS,
+        "Key concepts",
+        "A glossary of the new types, terms and states a reviewer needs, one cited line each.",
+        "",
+    ),
+];
 
 /// The built-in templates.
 pub const BUILT_IN: [&str; 3] = ["default", "explain", "freeform"];
@@ -156,8 +199,29 @@ fn built_in(name: &str) -> Option<ResolvedTemplate> {
     Some(match name {
         "default" => ResolvedTemplate {
             name: name.to_owned(),
-            required_sections: core(),
-            sections: Vec::new(),
+            required_sections: [
+                PURPOSE,
+                BEFORE_AFTER,
+                HOW_IT_WORKS,
+                KEY_CONCEPTS,
+                SCOPE,
+                READING_ORDER,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            sections: EXPLAINER_SECTIONS
+                .iter()
+                .map(|(key, title, prompt, when)| TemplateSectionView {
+                    key: (*key).to_owned(),
+                    title: (*title).to_owned(),
+                    prompt: (*prompt).to_owned(),
+                    when: if when.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![(*when).to_owned()]
+                    },
+                })
+                .collect(),
             adaptive_sections: adaptive(),
         },
         "explain" => ResolvedTemplate {
@@ -260,7 +324,22 @@ mod tests {
         let default = resolve_template(&config, None, false).expect("default");
         assert_eq!(
             default.required_sections,
-            ["purpose", "scope", "reading_order"]
+            [
+                "purpose",
+                "before_after",
+                "how_it_works",
+                "key_concepts",
+                "scope",
+                "reading_order"
+            ],
+            "the default guide explains the change before walking through it"
+        );
+        assert!(
+            default
+                .sections
+                .iter()
+                .any(|section| section.key == "layer_map" && section.when == ["stack"]),
+            "stacks add a layer map"
         );
         let freeform = resolve_template(&config, Some("freeform"), false).expect("freeform");
         assert_eq!(freeform.required_sections, ["purpose"]);
@@ -310,7 +389,11 @@ mod tests {
                 .required_sections
                 .contains(&"threat_model".to_owned())
         );
-        assert_eq!(security.sections[0].key, "threat_model");
+        assert_eq!(
+            security.sections.last().map(|section| section.key.as_str()),
+            Some("threat_model"),
+            "a configured section follows the ones it extends"
+        );
         assert!(resolve_template(&config, Some("loop"), false).is_err());
         let unknown = resolve_template(&config, Some("nope"), false).expect_err("unknown");
         assert!(unknown.contains("security"), "{unknown}");

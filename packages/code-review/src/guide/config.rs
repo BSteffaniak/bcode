@@ -131,8 +131,9 @@ pub struct GuideConfig {
     pub max_parallel: usize,
     /// Estimated tokens above which a fan-out asks first.
     pub confirm_above_tokens: u64,
-    /// Soft cap of a fan-out's tokens.
-    pub budget_tokens: u64,
+    /// Token cap of a fan-out, counting the children's uncached input and output; `None` (the
+    /// default) for no cap. Reaching it pauses the run until it is resumed.
+    pub budget_tokens: Option<u64>,
     /// When a verifier pass runs.
     pub verify: VerifyMode,
     /// Which citations show inline markers.
@@ -172,7 +173,7 @@ impl Default for GuideConfig {
             max_children: 8,
             max_parallel: 4,
             confirm_above_tokens: 250_000,
-            budget_tokens: 600_000,
+            budget_tokens: None,
             verify: VerifyMode::default(),
             markers: Markers::default(),
             mark_files_viewed: MarkFilesViewed::default(),
@@ -251,6 +252,8 @@ impl GuideConfig {
         read.set_bounded("max_parallel", &mut config.max_parallel, 1, 16);
         read.set("confirm_above_tokens", &mut config.confirm_above_tokens);
         read.set("budget_tokens", &mut config.budget_tokens);
+        // Zero reads as no cap, like leaving it out.
+        config.budget_tokens = config.budget_tokens.filter(|cap| *cap > 0);
         read.set("verify", &mut config.verify);
         read.set("markers", &mut config.markers);
         read.set("mark_files_viewed", &mut config.mark_files_viewed);
@@ -375,6 +378,20 @@ mod tests {
         let (config, problems) = GuideConfig::from_value(None);
         assert_eq!(config, GuideConfig::default());
         assert_eq!(problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_fan_out_has_no_token_cap_unless_one_is_configured() {
+        assert_eq!(GuideConfig::default().budget_tokens, None);
+        let (config, problems) =
+            GuideConfig::from_value(Some(&json!({"budget_tokens": 2_000_000})));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(config.budget_tokens, Some(2_000_000));
+        let (config, _) = GuideConfig::from_value(Some(&json!({"budget_tokens": 0})));
+        assert_eq!(config.budget_tokens, None, "zero is no cap");
+        let (config, problems) = GuideConfig::from_value(Some(&json!({"budget_tokens": "lots"})));
+        assert_eq!(config.budget_tokens, None);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

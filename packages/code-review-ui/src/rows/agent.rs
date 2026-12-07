@@ -149,6 +149,13 @@ fn card_progress(card: &GuideCard, theme: &ReviewTheme) -> (String, bmux_tui::st
             format!("failed · {}/{} written", card.written, card.total),
             theme.error,
         ),
+        CardStatus::Incomplete => (
+            format!(
+                "{} incomplete · {}/{} written",
+                icons.alert, card.written, card.total
+            ),
+            theme.error,
+        ),
         CardStatus::OtherVersion => ("not the version shown".to_owned(), theme.muted),
     }
 }

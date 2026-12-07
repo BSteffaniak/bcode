@@ -12,10 +12,17 @@
 //!   grant (`Generate` on its own layer guide), at most `max_parallel` at once; the rest wait.
 //!   Children are followed like AI cards, so their tokens and permission requests show in the
 //!   panel and the guide card (the feed keys answer a child's request from the guide).
-//! * **Finishing.** When every area is done, the conversation is asked to synthesize the guide
-//!   from the areas (reusing their citation ids); at `deep` depth a verifier child then records
-//!   claim checks, and sections with unsupported claims are handed back for a refresh. Past the
-//!   soft `budget_tokens`, queued areas stop and the guide is synthesized from what exists.
+//! * **Finishing.** When every area is written, the conversation is asked to synthesize the
+//!   guide from the areas (reusing their citation ids); at `deep` depth a verifier child then
+//!   records claim checks, and sections with unsupported claims are handed back for a refresh.
+//!   When an area ends unwritten the run stops short of synthesis and the version is marked
+//!   incomplete, naming what is missing: Resume writes the missing areas, and the reviewer may
+//!   instead continue without them, which synthesizes from what exists and keeps the version
+//!   incomplete.
+//! * **Token cap.** There is none unless `budget_tokens` is configured. A configured cap counts
+//!   the children's uncached input and output; once reached, no new area (or synthesis) starts,
+//!   queued areas stay queued, and the run pauses with the version incomplete until it is
+//!   resumed, which raises the cap by the configured amount.
 //! * **Stopping and resuming.** Stopping the conversation's turn (or `shift+x`) stops the
 //!   conversation and every child, keeping what was written. The progress lives in the stored
 //!   version, so after a stop or the app closing the panel offers "4/5 areas ready · Resume":
@@ -118,6 +125,8 @@ pub struct FanOutRun {
     /// Why the synthesis message could not be sent, while [`Synthesis::Failed`].
     synthesis_error: Option<String>,
     verifier: Verifier,
+    /// Whether the reviewer chose to synthesize without the areas not written.
+    without_missing: bool,
 }
 
 /// Fan-out work that finished off the screen's thread.
@@ -553,6 +562,14 @@ impl ReviewSurface {
         result: Result<(GenerationState, GuideStatus), (String, String)>,
     ) {
         let Some(run) = self.guide.fan_out.run.as_mut() else {
+            // A run that ended (stopped, or incomplete) still shows what it wrote last.
+            if let Err((_, error)) = result {
+                self.set_status(
+                    format!("could not record the fan-out's progress: {error}"),
+                    StatusSeverity::Warning,
+                );
+            }
+            self.reload_guide();
             return;
         };
         match result {
@@ -622,8 +639,9 @@ impl ReviewSurface {
     // Driving
     // ----------------------------------------------------------------------------------------
 
-    /// Take the fan-out's next step: finish areas whose child ended, stop at the budget, start
-    /// queued areas, synthesize, verify. One step at a time; each writes the version.
+    /// Take the fan-out's next step: finish areas whose child ended, pause at a token cap, start
+    /// queued areas, end incomplete when an area is missing, synthesize, verify. One step at a
+    /// time; each writes the version.
     pub(super) fn pump_fan_out(&mut self, host: &UiContext) {
         if self.guide.fan_out.busy > 0 {
             return;
@@ -641,7 +659,7 @@ impl ReviewSurface {
             let Some(state) = self.agents.state(session) else {
                 continue;
             };
-            live.insert(session.clone(), state.feed.tokens);
+            live.insert(session.clone(), (state.feed.tokens, state.feed.usage));
             let adopted_and_ended = self.guide.fan_out.adopted.contains(session)
                 && state.phase == crate::agent::AgentPhase::Answered;
             if state.working {
@@ -650,23 +668,28 @@ impl ReviewSurface {
                 || adopted_and_ended
                 || state.phase == crate::agent::AgentPhase::Failed
             {
-                finished.push((area.area_id.clone(), state.feed.tokens));
+                finished.push((area.area_id.clone(), (state.feed.tokens, state.feed.usage)));
             }
         }
         let tokens_changed = run.generation.areas.iter().any(|area| {
             area.session_id
                 .as_ref()
                 .and_then(|session| live.get(session))
-                .is_some_and(|tokens| *tokens > area.tokens)
+                .is_some_and(|(tokens, usage)| {
+                    let mut observed = area.clone();
+                    fanout::observe_usage(&mut observed, *tokens, *usage);
+                    observed != *area
+                })
         });
         if tokens_changed && let Some(run) = self.guide.fan_out.run.as_mut() {
             for area in &mut run.generation.areas {
-                if let Some(tokens) = area
+                if let Some((tokens, usage)) = area
                     .session_id
                     .as_ref()
                     .and_then(|session| live.get(session))
+                    .copied()
                 {
-                    area.tokens = area.tokens.max(*tokens);
+                    fanout::observe_usage(area, tokens, usage);
                 }
             }
             fanout::total_tokens(&mut run.generation);
@@ -679,18 +702,7 @@ impl ReviewSurface {
             self.finish_areas(&run, finished, host);
             return;
         }
-        if fanout::over_budget(&run.generation)
-            && run
-                .generation
-                .areas
-                .iter()
-                .any(|area| area.status == GuideAreaStatus::Queued)
-        {
-            self.write_fan_out(&run, host, |version| {
-                if let Some(generation) = version.generation.as_mut() {
-                    fanout::stop_for_budget(generation);
-                }
-            });
+        if self.held_at_cap(&run, host) {
             return;
         }
         if let Some(area_id) = fanout::to_start(&run.generation).into_iter().next() {
@@ -701,11 +713,23 @@ impl ReviewSurface {
             return;
         }
         match run.synthesis {
+            Synthesis::Waiting if !run.without_missing => {
+                // Synthesis never runs over missing areas unless the reviewer chose to.
+                if let Some(missing) = run.generation.missing_message() {
+                    self.end_incomplete(&run, &missing, host);
+                } else {
+                    self.ask_synthesis(&run, host);
+                }
+            }
             Synthesis::Waiting => self.ask_synthesis(&run, host),
             Synthesis::Asked { ticket } => {
                 // Only the synthesis message's own turn ending counts: another turn of the
                 // conversation (the reviewer's) may end first.
-                if self.guide.fan_out.settled.remove(&ticket) || run.status == GuideStatus::Complete
+                if self.guide.fan_out.settled.remove(&ticket)
+                    || matches!(
+                        run.status,
+                        GuideStatus::Complete | GuideStatus::Incomplete { .. }
+                    )
                 {
                     self.synthesized(&run, host);
                 }
@@ -714,6 +738,40 @@ impl ReviewSurface {
             Synthesis::Failed => {}
             Synthesis::Done => self.after_synthesis(&run, host),
         }
+    }
+
+    /// Hold the run at a reached token cap: pause it before any new work (children already
+    /// running finish), and once a paused run has nothing running, end it incomplete. Returns
+    /// whether the run is held.
+    fn held_at_cap(&mut self, run: &FanOutRun, host: &UiContext) -> bool {
+        let generation = &run.generation;
+        let waiting = generation
+            .areas
+            .iter()
+            .any(|area| area.status == GuideAreaStatus::Queued)
+            || (run.synthesis == Synthesis::Waiting
+                && generation.all_terminal()
+                && (run.without_missing || generation.missing().is_empty()));
+        if generation.paused.is_none() && waiting && fanout::over_cap(generation) {
+            let before = fanout::waiting_work(generation);
+            self.write_fan_out(run, host, move |version| {
+                if let Some(generation) = version.generation.as_mut() {
+                    fanout::pause_at_cap(generation, &before);
+                }
+            });
+            return true;
+        }
+        let Some(paused) = generation.paused.clone() else {
+            return false;
+        };
+        let running = generation
+            .areas
+            .iter()
+            .any(|area| area.status == GuideAreaStatus::Running);
+        if !running {
+            self.end_incomplete(run, &paused, host);
+        }
+        true
     }
 
     /// Ask the conversation to synthesize the guide again after its message failed.
@@ -735,7 +793,12 @@ impl ReviewSurface {
     /// Record the areas whose child ended: written (its area row, or its layer guide) or not.
     /// An adopted child's area it did not write is queued for a new child instead, and the
     /// child's turn is stopped in case it still runs.
-    fn finish_areas(&mut self, run: &FanOutRun, finished: Vec<(String, u64)>, host: &UiContext) {
+    fn finish_areas(
+        &mut self,
+        run: &FanOutRun,
+        finished: Vec<(String, fanout::LiveUsage)>,
+        host: &UiContext,
+    ) {
         let mut adopted = BTreeMap::new();
         for (area_id, _) in &finished {
             if let Some(area) = run.generation.area(area_id)
@@ -775,7 +838,7 @@ impl ReviewSurface {
                         if let Some(area) = generation.area_mut(area_id)
                             && !area.status.is_terminal()
                         {
-                            area.tokens = area.tokens.max(*tokens);
+                            fanout::observe_usage(area, tokens.0, tokens.1);
                             if rewrite {
                                 // Written again by a new child.
                                 area.status = GuideAreaStatus::Queued;
@@ -962,7 +1025,8 @@ impl ReviewSurface {
         );
     }
 
-    /// The conversation's synthesis turn ended: mark the version complete (when it did not).
+    /// The conversation's synthesis turn ended: mark the version complete (when it did not),
+    /// or incomplete when it was synthesized without areas that are missing.
     fn synthesized(&mut self, run: &FanOutRun, host: &UiContext) {
         if let Some(stored) = self.guide.fan_out.run.as_mut() {
             stored.synthesis = Synthesis::Done;
@@ -970,10 +1034,39 @@ impl ReviewSurface {
         if !run.status.is_terminal() {
             self.write_fan_out(run, host, |version| {
                 if !version.status.is_terminal() {
-                    version.status = GuideStatus::Complete;
+                    version.status = finished_status(version.generation.as_ref());
                 }
             });
         }
+    }
+
+    /// End the run short of a finished guide: the version is marked incomplete with `reason`,
+    /// keeping its queued areas, and the panel offers to resume it (or to continue without
+    /// what is missing).
+    fn end_incomplete(&mut self, run: &FanOutRun, reason: &str, host: &UiContext) {
+        let message = reason.to_owned();
+        self.write_fan_out(run, host, move |version| {
+            if !matches!(
+                version.status,
+                GuideStatus::Complete | GuideStatus::Superseded | GuideStatus::Cancelled
+            ) {
+                version.status = GuideStatus::Incomplete {
+                    message: message.clone(),
+                };
+            }
+        });
+        self.guide.fan_out.run = None;
+        self.bump_fan_out();
+        let key = |action: &str| self.action_keys.get(action).cloned().unwrap_or_default();
+        let hint = fanout::resume_label(
+            &run.generation,
+            &key("guide_fan_out"),
+            &key("guide_fan_out_continue"),
+        );
+        self.set_status(
+            format!("the guide is incomplete: {reason} · {hint}"),
+            StatusSeverity::Warning,
+        );
     }
 
     /// After synthesis: run the verifier when wanted, else the fan-out is done.
@@ -999,7 +1092,15 @@ impl ReviewSurface {
             _ => {
                 self.guide.fan_out.run = None;
                 self.bump_fan_out();
-                self.set_status("child agents finished the guide", StatusSeverity::Success);
+                match &run.status {
+                    GuideStatus::Incomplete { message } => self.set_status(
+                        format!("child agents finished an incomplete guide: {message}"),
+                        StatusSeverity::Warning,
+                    ),
+                    _ => {
+                        self.set_status("child agents finished the guide", StatusSeverity::Success);
+                    }
+                }
             }
         }
     }
@@ -1163,7 +1264,34 @@ impl ReviewSurface {
     }
 
     /// Resume the guide's unfinished fan-out: missing areas get new children, or synthesis runs.
+    /// A cap the run paused at is raised by the configured cap (or lifted when none is).
     fn resume_fan_out(&mut self, host: &UiContext) {
+        self.reopen_fan_out(false, host);
+    }
+
+    /// Finish the guide's unfinished fan-out without its missing areas, as the reviewer chose:
+    /// children still recorded running are followed, the other missing areas are left out, and
+    /// the guide is synthesized from what exists and stays incomplete.
+    pub(super) fn continue_fan_out(&mut self, host: &UiContext) -> Action {
+        if self.guide.fan_out.run.is_some() {
+            self.set_status(
+                "child agents are writing the guide; stop them first to continue without the rest",
+                StatusSeverity::Info,
+            );
+        } else if self.fan_out_resumable() {
+            self.reopen_fan_out(true, host);
+        } else {
+            self.set_status(
+                "the guide has no unfinished fan-out to continue",
+                StatusSeverity::Info,
+            );
+        }
+        Action::Redraw
+    }
+
+    /// Run the guide's unfinished fan-out again: resume it, or (`without_missing`) finish it
+    /// without the areas not written.
+    fn reopen_fan_out(&mut self, without_missing: bool, host: &UiContext) {
         if self.guide.fan_out.busy > 0 {
             self.set_status(
                 "the fan-out is still settling; resume it in a moment",
@@ -1187,7 +1315,12 @@ impl ReviewSurface {
         // finished: they are adopted and followed, and their areas are written by them; only
         // an area an adopted child ends without writing gets a new child. Areas recorded
         // without a running child are written again by new children.
-        let adopted = fanout::requeue_adopting(&mut generation);
+        let adopted = if without_missing {
+            fanout::leave_out_missing(&mut generation)
+        } else {
+            fanout::raise_cap(&mut generation, self.services.guide_config().budget_tokens);
+            fanout::requeue_adopting(&mut generation)
+        };
         self.guide.fan_out.adopted = adopted.into_iter().collect();
         self.guide.fan_out.seen_working.clear();
         let strategy = version.origin.strategy.unwrap_or(GuideStrategy::Areas);
@@ -1203,6 +1336,7 @@ impl ReviewSurface {
             synthesis: Synthesis::Waiting,
             synthesis_error: None,
             verifier: Verifier::Idle,
+            without_missing,
         };
         self.guide.fan_out.busy += 1;
         let repo = self.note_scope().repo_path;
@@ -1218,7 +1352,14 @@ impl ReviewSurface {
         }));
         self.guide.fan_out.run = Some(run);
         self.bump_fan_out();
-        self.set_status("resuming the fan-out", StatusSeverity::Info);
+        self.set_status(
+            if without_missing {
+                "finishing the guide without its missing areas"
+            } else {
+                "resuming the fan-out"
+            },
+            StatusSeverity::Info,
+        );
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1251,7 +1392,8 @@ impl ReviewSurface {
                 .iter()
                 .filter_map(|area| {
                     let session = area.session_id.as_ref()?;
-                    Some((session.clone(), self.agents.state(session)?.feed.tokens))
+                    let feed = &self.agents.state(session)?.feed;
+                    Some((session.clone(), (feed.tokens, feed.usage)))
                 })
                 .collect::<BTreeMap<_, _>>()
         };
@@ -1285,7 +1427,11 @@ impl ReviewSurface {
         let generation = active.version.generation.as_ref()?;
         let mut view = FanOutView::of(generation, &BTreeMap::new());
         if self.fan_out_resumable() {
-            view.resume = Some(fanout::resume_label(generation, &key("guide_fan_out")));
+            view.resume = Some(fanout::resume_label(
+                generation,
+                &key("guide_fan_out"),
+                &key("guide_fan_out_continue"),
+            ));
         }
         Some(view)
     }
@@ -1439,12 +1585,14 @@ async fn prepare(
     let estimate = Estimate {
         children: plan.estimate.children,
         tokens: plan.estimate.estimated_tokens,
+        uncached_tokens: plan.estimate.estimated_uncached_tokens,
         cost: price
             .as_ref()
             .and_then(|(input, _)| fanout::cost_of(plan.estimate.estimated_tokens, input)),
         model: model
             .map(|model| model.model.display_name)
             .unwrap_or_default(),
+        cap: plan.estimate.budget_tokens,
     };
     Ok(Prepared {
         stack_layers,
@@ -1461,22 +1609,44 @@ fn failure(message: &str) -> bcode_code_review::provider::ProviderCallError {
     )
 }
 
-/// The planned outline of a guide written from areas: the core sections.
-fn core_outline() -> Vec<OutlineInput> {
+/// The planned outline of a guide written from areas: the explainer sections (a layer map for
+/// a stack guide), then scope and the reading order.
+fn core_outline(stack: bool) -> Vec<OutlineInput> {
+    use bcode_code_review::guide::template::{
+        BEFORE_AFTER, HOW_IT_WORKS, KEY_CONCEPTS, LAYER_MAP, PURPOSE, READING_ORDER, SCOPE,
+    };
     [
-        ("s1", "purpose", "Purpose"),
-        ("s2", "scope", "Scope"),
-        ("s3", "reading_order", "Reading order"),
+        ("s1", PURPOSE, "What this does"),
+        ("s2", BEFORE_AFTER, "Before → after"),
+        ("s3", HOW_IT_WORKS, "How it works"),
+        ("s4", LAYER_MAP, "Layer map"),
+        ("s5", KEY_CONCEPTS, "Key concepts"),
+        ("s6", SCOPE, "Scope"),
+        ("s7", READING_ORDER, "Reading order"),
     ]
     .into_iter()
-    .map(|(id, kind, title)| OutlineInput {
-        id: id.to_owned(),
-        kind: Some(kind.to_owned()),
-        key: None,
-        title: Some(title.to_owned()),
-        children: Vec::new(),
+    .filter(|(_, key, _)| stack || *key != LAYER_MAP)
+    .map(|(id, key, title)| {
+        let core = matches!(key, PURPOSE | SCOPE | READING_ORDER);
+        OutlineInput {
+            id: id.to_owned(),
+            kind: Some(if core { key } else { "topic" }.to_owned()),
+            key: (!core).then(|| key.to_owned()),
+            title: Some(title.to_owned()),
+            children: Vec::new(),
+        }
     })
     .collect()
+}
+
+/// The status a fan-out version ends with once synthesized: complete, or incomplete when an
+/// area is missing.
+fn finished_status(generation: Option<&GenerationState>) -> GuideStatus {
+    generation
+        .and_then(GenerationState::missing_message)
+        .map_or(GuideStatus::Complete, |message| GuideStatus::Incomplete {
+            message,
+        })
 }
 
 /// Start the fan-out's version (and the layer guides of a fan-out by layer), and record its
@@ -1521,11 +1691,12 @@ async fn begin(
     let generation = GenerationState {
         areas,
         tokens_used: 0,
-        budget_tokens: Some(budget),
+        budget_tokens: budget,
         max_parallel: Some(max_parallel),
         verifier_session: None,
         verify,
         note: None,
+        paused: None,
     };
     let recorded = generation.clone();
     let (generation, status) = update(
@@ -1551,6 +1722,7 @@ async fn begin(
         synthesis: Synthesis::Waiting,
         synthesis_error: None,
         verifier: Verifier::Idle,
+        without_missing: false,
     })
 }
 
@@ -1603,7 +1775,7 @@ fn start_versions(
                     baseline: None,
                 }),
                 title,
-                core_outline(),
+                core_outline(per_layer),
                 None,
             ),
             config,
@@ -1653,6 +1825,9 @@ fn start_versions(
             layer: planned.layer.clone(),
             guide_id: layer_guide,
             tokens: 0,
+            uncached_input_tokens: 0,
+            cached_input_tokens: 0,
+            output_tokens: 0,
             message: None,
         });
     }
@@ -1701,8 +1876,8 @@ async fn area_outcomes(
     guide_id: &str,
     version: u32,
     areas: &[GenerationArea],
-    finished: &[(String, u64)],
-) -> Result<BTreeMap<String, (GuideAreaStatus, u64, Option<String>)>, String> {
+    finished: &[(String, fanout::LiveUsage)],
+) -> Result<BTreeMap<String, (GuideAreaStatus, fanout::LiveUsage, Option<String>)>, String> {
     let rows = services
         .call(ListGuideAreasRequest {
             repo_path: repo.to_path_buf(),

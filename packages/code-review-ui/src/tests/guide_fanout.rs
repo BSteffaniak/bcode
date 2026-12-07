@@ -1374,3 +1374,206 @@ fn the_assistant_conversation_steps_in_and_out_and_its_chip_says_so() {
     palette(&mut setup, conversation_bypass);
     assert_eq!(host.permission_mode(&parent), TurnPermissionMode::Enforce);
 }
+
+/// Give the guide panel the keyboard: the guide toggle opens, focuses or closes it.
+fn focus_guide(setup: &mut Setup) {
+    setup.scenario.key("esc");
+    setup.settle();
+    for _ in 0..3 {
+        let screen = setup.settle();
+        if screen
+            .row_text(screen.height() - 1)
+            .contains("next citation")
+        {
+            return;
+        }
+        setup.scenario.key("alt+g");
+    }
+}
+
+/// Whether the conversation `parent` was asked to synthesize, and how many times.
+fn synthesis_asked(setup: &Setup, parent: &str) -> usize {
+    setup
+        .backend
+        .host()
+        .turns()
+        .iter()
+        .filter(|(session, request)| session == parent && request.text.contains("Synthesize"))
+        .count()
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn an_area_left_unwritten_makes_the_guide_incomplete_and_synthesis_waits_for_the_reviewer() {
+    let mut setup = setup_with(backend(serial()), 170, 50, true);
+    let parent = conversation(&mut setup);
+    fan_out(&mut setup);
+    settle_until(&mut setup, "the fan-out starts", |setup| {
+        progress(setup).is_some() && !setup.backend.host().child_sessions().is_empty()
+    });
+    let (guide_id, _, generation) = progress(&setup).expect("progress");
+    let areas: Vec<String> = generation
+        .areas
+        .iter()
+        .map(|area| area.area_id.clone())
+        .collect();
+    for (index, area_id) in areas.iter().enumerate() {
+        settle_until(&mut setup, "the area's child runs", |setup| {
+            child_of(setup, area_id).is_some()
+        });
+        let child = child_of(&setup, area_id).expect("child");
+        if index == 0 {
+            // The first child ends without writing its area.
+            run_turn(&mut setup, &child, "write your area");
+        } else {
+            child_writes_its_area(&mut setup, &guide_id, &child, area_id);
+        }
+    }
+    settle_until(&mut setup, "the version is incomplete", |setup| {
+        matches!(stored(setup, &guide_id).0, GuideStatus::Incomplete { .. })
+    });
+    let (status, generation) = stored(&setup, &guide_id);
+    let message = status.message().unwrap_or_default().to_owned();
+    assert!(
+        message.starts_with(&format!("1 of {} area", areas.len())),
+        "{message}"
+    );
+    assert_eq!(
+        synthesis_asked(&setup, &parent),
+        0,
+        "a guide missing an area is not synthesized as if complete"
+    );
+    assert_eq!(generation.areas[0].status, GuideAreaStatus::Failed);
+    assert!(
+        setup
+            .app()
+            .review()
+            .is_some_and(|review| !review.fan_out_running())
+    );
+    focus_guide(&mut setup);
+    let screen = setup.settle();
+    assert!(
+        screen.contains("incomplete") && screen.contains("Resume"),
+        "{}",
+        screen.text()
+    );
+
+    // The reviewer continues without the missing area: the guide is synthesized from what
+    // exists, told what is missing, and stays incomplete.
+    setup.scenario.key("shift+f");
+    settle_until(&mut setup, "synthesis is asked for", |setup| {
+        synthesis_asked(setup, &parent) == 1
+    });
+    let synthesis = synthesis_text(&setup, &parent);
+    assert!(
+        synthesis.contains("continue without the rest"),
+        "{synthesis}"
+    );
+    assert!(write_as(
+        &setup,
+        &parent,
+        &guide_id,
+        &serde_json::json!([{"op": "set_status", "status": "complete"}]),
+    ));
+    let mut items = vec![user("Hello"), answer("Hi."), user(&synthesis)];
+    let mut running = snapshot(items.clone());
+    running.runtime.active_turn_id = Some("turn-synthesis".to_owned());
+    setup.deliver(&parent, running);
+    items.push(answer("Synthesized."));
+    setup.deliver(&parent, snapshot(items));
+    settle_until(&mut setup, "the fan-out ends", |setup| {
+        setup
+            .app()
+            .review()
+            .is_some_and(|review| !review.fan_out_running())
+    });
+    assert!(
+        matches!(stored(&setup, &guide_id).0, GuideStatus::Incomplete { .. }),
+        "{:?}",
+        stored(&setup, &guide_id).0
+    );
+}
+
+#[test]
+fn a_configured_token_cap_pauses_the_run_without_cancelling_and_resume_carries_on() {
+    let config = GuideConfig {
+        budget_tokens: Some(10_000),
+        ..serial()
+    };
+    let mut setup = setup_with(backend(config), 170, 50, true);
+    let parent = conversation(&mut setup);
+    fan_out(&mut setup);
+    settle_until(&mut setup, "the fan-out starts", |setup| {
+        progress(setup).is_some() && !setup.backend.host().child_sessions().is_empty()
+    });
+    let (guide_id, _, generation) = progress(&setup).expect("progress");
+    let first = generation.areas[0].area_id.clone();
+    settle_until(&mut setup, "the first child runs", |setup| {
+        child_of(setup, &first).is_some()
+    });
+    let child = child_of(&setup, &first).expect("child");
+
+    // The child spends past the cap in uncached input and output (most input was cached),
+    // writes its area, and ends.
+    let (path, line) = cited_line(&setup);
+    assert!(write_as(
+        &setup,
+        &child,
+        &guide_id,
+        &serde_json::json!([{"op": "area_result", "area_id": first, "sections": [
+            {"id": "a1", "kind": "step", "title": "Area", "body": "Changes here [[1]].",
+             "citations": [{"path": path, "side": "new", "start_line": line, "end_line": line}]}
+        ]}]),
+    ));
+    let spent = |mut view: SessionViewSnapshot| {
+        view.runtime.cumulative_metered_tokens = 412_000;
+        view.runtime.token_breakdown = Some(bcode_session_models::SessionTokenBreakdown {
+            uncached_input: 9_000,
+            cached_input: 400_000,
+            output: 3_000,
+        });
+        view
+    };
+    let mut running = spent(snapshot(vec![user("write your area")]));
+    running.runtime.active_turn_id = Some("turn-1".to_owned());
+    setup.deliver(&child, running);
+    setup.deliver(
+        &child,
+        spent(snapshot(vec![user("write your area"), answer("Done.")])),
+    );
+    settle_until(&mut setup, "the run pauses at its cap", |setup| {
+        matches!(stored(setup, &guide_id).0, GuideStatus::Incomplete { .. })
+    });
+    let (status, generation) = stored(&setup, &guide_id);
+    assert!(
+        status
+            .message()
+            .is_some_and(|message| message.starts_with("paused at the token cap")),
+        "{status:?}"
+    );
+    assert_eq!(generation.areas[0].uncached_input_tokens, 9_000);
+    assert_eq!(generation.areas[0].cached_input_tokens, 400_000);
+    assert_eq!(generation.capped_tokens(), 12_000);
+    assert!(
+        generation
+            .areas
+            .iter()
+            .skip(1)
+            .all(|area| area.status == GuideAreaStatus::Queued),
+        "queued areas are kept, never cancelled: {generation:?}"
+    );
+    let children = setup.backend.host().child_sessions().len();
+    assert_eq!(children, 1, "nothing new starts past the cap");
+    assert_eq!(synthesis_asked(&setup, &parent), 0);
+
+    // Resume raises the cap by the configured amount and carries on.
+    focus_guide(&mut setup);
+    setup.scenario.key("f");
+    settle_until(&mut setup, "the run carries on", |setup| {
+        setup.backend.host().child_sessions().len() > children
+            || synthesis_asked(setup, &parent) > 0
+    });
+    let (_, generation) = stored(&setup, &guide_id);
+    assert_eq!(generation.paused, None);
+    assert_eq!(generation.budget_tokens, Some(22_000));
+}
