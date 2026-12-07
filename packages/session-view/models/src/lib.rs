@@ -1845,6 +1845,10 @@ pub struct SessionRuntimeViewState {
     /// Cumulative metered tokens observed across model usage events in the current projection.
     #[serde(default)]
     pub cumulative_metered_tokens: u64,
+    /// The metered tokens split into uncached input, cached input and output, while that split
+    /// covers every observed usage record.
+    #[serde(default)]
+    pub token_breakdown: Option<bcode_session_models::SessionTokenBreakdown>,
     /// Fixed canonical estimated-cost totals and coverage.
     #[serde(default)]
     pub cost: SessionCostSummary,

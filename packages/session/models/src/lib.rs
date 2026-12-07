@@ -4496,8 +4496,100 @@ pub struct SessionTokenUsage {
     pub reasoning_tokens: Option<u32>,
 }
 
+/// Tokens of one or more usage observations, split by how the provider served them.
+///
+/// Input served from a provider cache is counted apart from the rest of the input, so a
+/// multi-round conversation that re-sends its growing context each round is not mistaken for
+/// that much new input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTokenBreakdown {
+    /// Input not served from a provider cache (including input written to one).
+    #[serde(default)]
+    pub uncached_input: u64,
+    /// Input served from a provider cache.
+    #[serde(default)]
+    pub cached_input: u64,
+    /// Generated output.
+    #[serde(default)]
+    pub output: u64,
+}
+
+impl SessionTokenBreakdown {
+    /// The split of one usage observation.
+    #[must_use]
+    pub fn of(usage: &SessionTokenUsage) -> Self {
+        let input = u64::from(usage.input_tokens.unwrap_or_default());
+        let cached = u64::from(usage.cached_input_tokens.unwrap_or_default()).min(input);
+        Self {
+            uncached_input: input - cached,
+            cached_input: cached,
+            output: u64::from(usage.output_tokens.unwrap_or_default()),
+        }
+    }
+
+    /// Every token counted.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
+        self.uncached_input
+            .saturating_add(self.cached_input)
+            .saturating_add(self.output)
+    }
+
+    /// Uncached input plus output: the tokens a cache does not discount.
+    #[must_use]
+    pub const fn uncached_total(&self) -> u64 {
+        self.uncached_input.saturating_add(self.output)
+    }
+
+    /// The sum of `self` and `other`, saturating.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            uncached_input: self.uncached_input.saturating_add(other.uncached_input),
+            cached_input: self.cached_input.saturating_add(other.cached_input),
+            output: self.output.saturating_add(other.output),
+        }
+    }
+
+    /// `self` with `other` added (`add`) or taken away; `None` when a count would overflow or
+    /// go below zero.
+    #[must_use]
+    pub const fn checked_adjust(self, other: Self, add: bool) -> Option<Self> {
+        let (Some(uncached_input), Some(cached_input), Some(output)) = (if add {
+            (
+                self.uncached_input.checked_add(other.uncached_input),
+                self.cached_input.checked_add(other.cached_input),
+                self.output.checked_add(other.output),
+            )
+        } else {
+            (
+                self.uncached_input.checked_sub(other.uncached_input),
+                self.cached_input.checked_sub(other.cached_input),
+                self.output.checked_sub(other.output),
+            )
+        }) else {
+            return None;
+        };
+        Some(Self {
+            uncached_input,
+            cached_input,
+            output,
+        })
+    }
+
+    /// The larger of each count of `self` and `other`.
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            uncached_input: self.uncached_input.max(other.uncached_input),
+            cached_input: self.cached_input.max(other.cached_input),
+            output: self.output.max(other.output),
+        }
+    }
+}
+
 /// Compact canonical accounting state derived from all model-usage events in a session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUsageSummary {
     /// Published billing capture status from the latest request, without raw provider data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4528,6 +4620,30 @@ pub struct SessionUsageSummary {
     /// Most recently committed canonical usage observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_usage: Option<SessionTokenUsage>,
+    /// The represented observations' tokens split into uncached input, cached input and output.
+    ///
+    /// Present only while it covers every represented observation: a summary recorded without
+    /// it (or by a build that does not keep it) leaves it absent, and it is never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_breakdown: Option<SessionTokenBreakdown>,
+}
+
+impl Default for SessionUsageSummary {
+    /// An empty summary, whose (empty) token breakdown covers everything it represents.
+    fn default() -> Self {
+        Self {
+            original_usage_capture_issue: None,
+            cost_revision: 0,
+            through_sequence: None,
+            cumulative_metered_tokens: 0,
+            totals_micros: BTreeMap::new(),
+            estimated_usage_count: 0,
+            unavailable_usage_count: 0,
+            observed_usage_count: 0,
+            latest_usage: None,
+            token_breakdown: Some(SessionTokenBreakdown::default()),
+        }
+    }
 }
 
 impl SessionTokenUsage {

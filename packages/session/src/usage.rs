@@ -64,6 +64,11 @@ fn contribution(
     add: bool,
 ) -> Result<(), String> {
     adjust(&mut summary.observed_usage_count, 1, add)?;
+    // A breakdown that cannot take this contribution no longer covers the summary: it is
+    // dropped rather than guessed, and the metered total stays authoritative.
+    summary.token_breakdown = summary.token_breakdown.and_then(|breakdown| {
+        breakdown.checked_adjust(bcode_session_models::SessionTokenBreakdown::of(usage), add)
+    });
     adjust(
         &mut summary.cumulative_metered_tokens,
         u64::from(usage.metered_total_tokens().unwrap_or_default()),
@@ -115,6 +120,44 @@ mod tests {
         current.terminal = true;
         next.cost = current.cost.clone();
         assert!(accepts(Some(&current), &next).is_err());
+    }
+
+    #[test]
+    fn the_token_breakdown_follows_replaced_observations_and_is_never_guessed() {
+        let round = |ordinal, input, cached, output| SessionTokenUsage {
+            request_id: Some("request".into()),
+            observation_id: Some(format!("request:{ordinal}")),
+            observation_ordinal: ordinal,
+            input_tokens: Some(input),
+            cached_input_tokens: Some(cached),
+            output_tokens: Some(output),
+            ..SessionTokenUsage::default()
+        };
+        let mut summary = SessionUsageSummary::default();
+        let first = round(0, 100, 0, 5);
+        replace(&mut summary, None, &first).expect("first");
+        let second = round(1, 400, 300, 9);
+        replace(&mut summary, Some(&first), &second).expect("replaced");
+        let breakdown = summary.token_breakdown.expect("covered");
+        assert_eq!(
+            (
+                breakdown.uncached_input,
+                breakdown.cached_input,
+                breakdown.output
+            ),
+            (100, 300, 9)
+        );
+        assert_eq!(breakdown.uncached_total(), 109);
+        assert_eq!(summary.cumulative_metered_tokens, 409);
+
+        // A summary recorded without a breakdown keeps none: what it covered is unknown.
+        let mut legacy: SessionUsageSummary =
+            serde_json::from_str(r#"{"cumulative_metered_tokens": 10, "observed_usage_count": 1}"#)
+                .expect("legacy summary");
+        assert_eq!(legacy.token_breakdown, None);
+        replace(&mut legacy, None, &round(0, 10, 0, 1)).expect("legacy");
+        assert_eq!(legacy.token_breakdown, None);
+        assert_eq!(legacy.cumulative_metered_tokens, 21);
     }
 
     #[test]

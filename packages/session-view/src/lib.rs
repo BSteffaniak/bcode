@@ -1862,6 +1862,8 @@ pub struct SessionView {
     pending_text_presentations: BTreeMap<TranscriptViewItemId, PendingTextPresentation>,
     usage_by_request: BTreeMap<String, bcode_session_models::SessionTokenUsage>,
     unattributed_metered_tokens: u64,
+    /// The split of the usage not keyed by request (or a usage summary's), while it is known.
+    unattributed_breakdown: Option<bcode_session_models::SessionTokenBreakdown>,
     unattributed_cost: bcode_session_view_models::SessionCostSummary,
     usage_cost_revision: u64,
     usage_checkpoint: Option<u64>,
@@ -4501,6 +4503,7 @@ impl SessionView {
             pending_text_presentations: BTreeMap::new(),
             usage_by_request: BTreeMap::new(),
             unattributed_metered_tokens: 0,
+            unattributed_breakdown: Some(bcode_session_models::SessionTokenBreakdown::default()),
             unattributed_cost: bcode_session_view_models::SessionCostSummary::default(),
             usage_cost_revision: 0,
             usage_checkpoint: None,
@@ -4629,6 +4632,7 @@ impl SessionView {
             pending_text_presentations: _,
             usage_by_request: _,
             unattributed_metered_tokens: _,
+            unattributed_breakdown: _,
             unattributed_cost: _,
             usage_cost_revision: _,
             usage_checkpoint: _,
@@ -5103,6 +5107,8 @@ impl SessionView {
         self.usage_by_request.clear();
         self.unattributed_metered_tokens = summary.cumulative_metered_tokens;
         self.snapshot.runtime.cumulative_metered_tokens = summary.cumulative_metered_tokens;
+        self.unattributed_breakdown = summary.token_breakdown;
+        self.snapshot.runtime.token_breakdown = summary.token_breakdown;
         self.snapshot.runtime.cost = bcode_session_view_models::SessionCostSummary {
             original_usage_incomplete: summary.original_usage_capture_issue.is_some(),
             revision: summary.cost_revision,
@@ -5752,6 +5758,7 @@ impl SessionView {
         replacement.snapshot.runtime = previous.runtime;
         replacement.usage_by_request = self.usage_by_request.clone();
         replacement.unattributed_metered_tokens = self.unattributed_metered_tokens;
+        replacement.unattributed_breakdown = self.unattributed_breakdown;
         replacement.unattributed_cost = self.unattributed_cost.clone();
         replacement.usage_cost_revision = self.usage_cost_revision;
         replacement.usage_checkpoint = self.usage_checkpoint;
@@ -6526,7 +6533,13 @@ impl SessionView {
         drop(std::mem::replace(&mut self.unattributed_cost, unattributed));
         drop(std::mem::replace(&mut self.snapshot.runtime.cost, cost));
         self.unattributed_metered_tokens = metered;
+        if usage.request_id.is_none() {
+            self.unattributed_breakdown = self.unattributed_breakdown.map(|breakdown| {
+                breakdown.saturating_add(bcode_session_models::SessionTokenBreakdown::of(usage))
+            });
+        }
         self.snapshot.runtime.cumulative_metered_tokens = total;
+        self.refresh_token_breakdown();
         self.finish_admitted_event(event);
         *retained = next;
         Ok(())
@@ -10227,6 +10240,16 @@ impl SessionView {
         Ok(())
     }
 
+    /// Recompute the runtime's token breakdown from the unattributed split and every request's
+    /// latest observation; unknown while the unattributed split is.
+    fn refresh_token_breakdown(&mut self) {
+        self.snapshot.runtime.token_breakdown = self.unattributed_breakdown.map(|base| {
+            self.usage_by_request.values().fold(base, |sum, usage| {
+                sum.saturating_add(bcode_session_models::SessionTokenBreakdown::of(usage))
+            })
+        });
+    }
+
     /// Observe one usage record through the ordinary unrestricted accounting path.
     fn observe_model_usage(&mut self, usage: &bcode_session_models::SessionTokenUsage) {
         let mut accepted = true;
@@ -10266,7 +10289,11 @@ impl SessionView {
             }
             self.unattributed_cost.observe(usage);
             self.snapshot.runtime.cost.observe(usage);
+            self.unattributed_breakdown = self.unattributed_breakdown.map(|breakdown| {
+                breakdown.saturating_add(bcode_session_models::SessionTokenBreakdown::of(usage))
+            });
         }
+        self.refresh_token_breakdown();
         if accepted {
             self.snapshot.runtime.latest_usage = Some(usage.clone());
         }
@@ -19400,6 +19427,56 @@ mod tests {
         assert_eq!(decoded.runtime.cost.totals_micros["USD"], 42);
         assert_eq!(decoded.runtime.cost.observed_usage_count, 1);
         assert!(decoded.runtime.cost.has_complete_coverage());
+    }
+
+    #[test]
+    fn the_token_breakdown_splits_cached_input_and_follows_usage_summaries() {
+        let session_id = SessionId::new();
+        let mut view = SessionView::new();
+        let round = |request: &str, ordinal, input, cached, output| SessionTokenUsage {
+            request_id: Some(request.to_string()),
+            observation_id: Some(format!("{request}:{ordinal}")),
+            observation_ordinal: ordinal,
+            input_tokens: Some(input),
+            cached_input_tokens: Some(cached),
+            output_tokens: Some(output),
+            ..SessionTokenUsage::default()
+        };
+        for (sequence, usage) in [
+            (1, round("request-1", 0, 1_000, 0, 50)),
+            (2, round("request-2", 0, 1_200, 1_000, 40)),
+            (3, round("request-2", 1, 1_300, 1_000, 60)),
+        ] {
+            view.apply_event(&event(
+                session_id,
+                sequence,
+                SessionEventKind::ModelUsage {
+                    turn_id: "turn-1".to_string(),
+                    usage,
+                },
+            ));
+        }
+        let breakdown = view
+            .snapshot()
+            .runtime
+            .token_breakdown
+            .expect("every observation is split");
+        assert_eq!(breakdown.uncached_input, 1_300);
+        assert_eq!(breakdown.cached_input, 1_000);
+        assert_eq!(breakdown.output, 110);
+        assert_eq!(
+            view.snapshot().runtime.cumulative_metered_tokens,
+            breakdown.total()
+        );
+
+        // A summary that does not carry the split leaves it unknown rather than guessed.
+        view.set_usage_summary(bcode_session_models::SessionUsageSummary {
+            through_sequence: Some(3),
+            cumulative_metered_tokens: 2_410,
+            token_breakdown: None,
+            ..bcode_session_models::SessionUsageSummary::default()
+        });
+        assert_eq!(view.snapshot().runtime.token_breakdown, None);
     }
 
     #[test]

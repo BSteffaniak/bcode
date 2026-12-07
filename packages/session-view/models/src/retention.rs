@@ -163,6 +163,8 @@ pub fn inspect_runtime(
         reasoning_summary,
         context_occupancy,
         cumulative_metered_tokens: _,
+        // A fixed-size value: no owned content to bound.
+        token_breakdown: _,
         cost,
         latest_usage,
         active_turn_id,

@@ -633,6 +633,7 @@ impl SessionView {
             // Usage accounting is the session owner's; a page is not a second source (E8).
             usage_by_request: _,
             unattributed_metered_tokens: _,
+            unattributed_breakdown: _,
             unattributed_cost: _,
             usage_cost_revision: _,
             usage_checkpoint: _,
