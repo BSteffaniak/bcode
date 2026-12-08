@@ -290,13 +290,7 @@ impl SessionSurface {
                         .iter()
                         .find(|permission| !permission.resolved)
                 })
-                .cloned()
-                // The browser resolves approve/deny only; remembered rule choices are offered
-                // by the terminal dialog.
-                .map(|mut permission| {
-                    permission.remember_options.clear();
-                    permission
-                });
+                .cloned();
             if self
                 .inner
                 .permission
@@ -1606,7 +1600,17 @@ impl SurfaceState {
             };
             serde_json::json!({"type":"permission_batch","batch_id":batch.batch_id,"approved":resolution.approved})
         } else {
-            serde_json::json!({"type":"permission","permission_id":permission.permission_id,"approved":resolution.approved,"remember":resolution.remember})
+            // A remember choice names its scope; the permission owner stores the rules its
+            // policy proposed for that scope.
+            let remember_scope = resolution
+                .remember_option
+                .and_then(|index| permission.remember_options.get(index))
+                .map(|option| option.scope);
+            let mut action = serde_json::json!({"type":"permission","permission_id":permission.permission_id,"approved":resolution.approved,"remember":resolution.remember});
+            if let Some(scope) = remember_scope {
+                action["remember_scope"] = serde_json::json!(scope);
+            }
+            action
         };
         self.push_intent(serde_json::json!({"type":"control","action_json":action.to_string()}));
         self.permission_inflight = true;
@@ -1768,10 +1772,15 @@ impl SurfaceState {
             }
             content = content.flex(Flex::new(
                 1,
-                TextBlock::new(format!(
-                    "{}\n{}",
-                    permission.tool_name, permission.arguments_json
-                )),
+                TextBlock::new(if permission.resources.is_empty() {
+                    format!("{}\n{}", permission.tool_name, permission.arguments_json)
+                } else {
+                    format!(
+                        "{} reaches:\n{}",
+                        permission.tool_name,
+                        permission.resources.join("\n")
+                    )
+                }),
             ));
             let modal =
                 ModalFrameComponent::new("bcode-web/permission", permission_modal(theme), content);

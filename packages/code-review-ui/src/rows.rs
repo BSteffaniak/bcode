@@ -246,8 +246,10 @@ pub enum AgentAction {
     Reject,
     /// Allow the session's pending permission request once.
     Allow,
-    /// Allow it and remember the rule.
+    /// Allow it and remember the rule (or the policy's exact-URL remember choice).
     Always,
+    /// Allow it with the policy's remember choice for the request's hosts.
+    AlwaysHosts,
     /// Decline it once.
     Decline,
     /// Decline it and remember the rule.

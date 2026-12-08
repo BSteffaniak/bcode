@@ -37,6 +37,7 @@ pub(super) enum FeedRequest {
         permission_id: String,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     /// Stop the running turn.
     Stop { session: String },
@@ -71,14 +72,11 @@ impl ReviewSurface {
         let keys = self.agents.keys();
         let hints: Vec<(&str, &str)> = match &state.feed.permission {
             Some(permission) if !self.agents.is_answering(&permission.permission_id) => {
-                let mut hints = vec![(keys.allow.as_str(), "allow")];
-                if permission.can_remember {
-                    hints.push((&keys.always, "always"));
-                }
-                hints.push((&keys.decline, "decline"));
-                if permission.can_remember {
-                    hints.push((&keys.never, "never"));
-                }
+                let mut hints = permission
+                    .choices(true)
+                    .into_iter()
+                    .map(|(action, label)| (keys.of(action), label))
+                    .collect::<Vec<_>>();
                 hints.push((&keys.open, "open in Bcode"));
                 hints
             }
@@ -117,6 +115,7 @@ impl ReviewSurface {
         self.agents.set_keys(FeedKeys {
             allow: first(FEED_SCOPE, "feed_allow"),
             always: first(FEED_SCOPE, "feed_always"),
+            always_hosts: first(FEED_SCOPE, "feed_always_hosts"),
             decline: first(FEED_SCOPE, "feed_decline"),
             never: first(FEED_SCOPE, "feed_never"),
             stop: first(FEED_SCOPE, "feed_stop"),
@@ -155,6 +154,7 @@ impl ReviewSurface {
         let action = match action {
             "feed_allow" if pending => AgentAction::Allow,
             "feed_always" if pending => AgentAction::Always,
+            "feed_always_hosts" if pending => AgentAction::AlwaysHosts,
             "feed_decline" if pending => AgentAction::Decline,
             "feed_never" if pending => AgentAction::Never,
             "feed_stop" if state.working && !state.cancelling => AgentAction::Stop,
@@ -222,13 +222,6 @@ impl ReviewSurface {
 
     /// Answer the pending permission request of `session` (allow, always, decline, never).
     pub(super) fn answer_permission(&mut self, session: &str, action: AgentAction) {
-        let (approved, remember) = match action {
-            AgentAction::Allow => (true, false),
-            AgentAction::Always => (true, true),
-            AgentAction::Decline => (false, false),
-            AgentAction::Never => (false, true),
-            _ => return,
-        };
         let Some(permission) = self
             .agents
             .state(session)
@@ -240,15 +233,22 @@ impl ReviewSurface {
         if self.agents.is_answering(&permission.permission_id) {
             return;
         }
+        let Some(answer) = permission.answer(action, true) else {
+            return;
+        };
         self.agents
             .set_answering(session, &permission.permission_id, true);
         self.feed_requests.push_back(FeedRequest::Permission {
             session: session.to_owned(),
             permission_id: permission.permission_id,
-            approved,
-            remember: remember && permission.can_remember,
+            approved: answer.approved,
+            remember: answer.remember,
+            remember_scope: answer.remember_scope,
         });
-        let verb = match (approved, remember) {
+        let verb = match (
+            answer.approved,
+            answer.remember || answer.remember_scope.is_some(),
+        ) {
             (true, false) => "allowed",
             (true, true) => "always allowed",
             (false, false) => "declined",
@@ -298,9 +298,15 @@ impl ReviewSurface {
                         permission_id,
                         approved,
                         remember,
+                        remember_scope,
                     } => FeedOutcome {
                         error: host_ref
-                            .resolve_permission(permission_id.clone(), approved, remember)
+                            .resolve_permission(
+                                permission_id.clone(),
+                                approved,
+                                remember,
+                                remember_scope,
+                            )
                             .await
                             .err()
                             .map(|error| error.message),

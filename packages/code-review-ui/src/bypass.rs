@@ -240,7 +240,7 @@ pub async fn approve_waiting(services: &ReviewServices, sessions: &[String]) -> 
     {
         if services
             .host()
-            .resolve_permission(permission.permission_id, true, false)
+            .resolve_permission(permission.permission_id, true, false, None)
             .await
             .is_ok()
         {

@@ -166,8 +166,108 @@ pub struct PendingPermission {
     pub detail: Option<String>,
     /// Whether the answer can be remembered as a rule (Always, Never).
     pub can_remember: bool,
+    /// Resources the request reaches (URLs it fetches).
+    pub resources: Vec<String>,
+    /// Remember choices the permission policy proposed (always allow these URLs or hosts).
+    pub remember_options: Vec<bcode_session_models::PermissionRememberOption>,
     /// Further pending requests behind this one.
     pub more: usize,
+}
+
+/// How a permission prompt is answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionAnswer {
+    /// Allowed.
+    pub approved: bool,
+    /// Remembered as the policy owner's rule.
+    pub remember: bool,
+    /// Allowed with the remember choice of this scope.
+    pub remember_scope: Option<bcode_session_models::PermissionRememberScope>,
+}
+
+impl PendingPermission {
+    /// The remember choice of `scope`, when the policy proposed one.
+    #[must_use]
+    pub fn remember_option(
+        &self,
+        scope: bcode_session_models::PermissionRememberScope,
+    ) -> Option<&bcode_session_models::PermissionRememberOption> {
+        self.remember_options
+            .iter()
+            .find(|option| option.scope == scope)
+    }
+
+    /// The answer `action` gives this prompt, when it offers it. `rememberable` says whether
+    /// the surface lets this tool's decisions be remembered as policy rules (Always, Never).
+    /// Proposed remember choices take Always (exact URLs) and Always for hosts.
+    #[must_use]
+    pub fn answer(
+        &self,
+        action: crate::rows::AgentAction,
+        rememberable: bool,
+    ) -> Option<PermissionAnswer> {
+        use crate::rows::AgentAction;
+        use bcode_session_models::PermissionRememberScope;
+        let plain = |approved, remember| PermissionAnswer {
+            approved,
+            remember,
+            remember_scope: None,
+        };
+        let remembers = self.can_remember && rememberable;
+        let choice = |scope| {
+            self.remember_option(scope).map(|_| PermissionAnswer {
+                approved: true,
+                remember: false,
+                remember_scope: Some(scope),
+            })
+        };
+        match action {
+            AgentAction::Allow => Some(plain(true, false)),
+            AgentAction::Decline => Some(plain(false, false)),
+            AgentAction::Always if remembers => Some(plain(true, true)),
+            AgentAction::Always => choice(PermissionRememberScope::ExactUrls),
+            AgentAction::AlwaysHosts => choice(PermissionRememberScope::Hosts),
+            AgentAction::Never if remembers => Some(plain(false, true)),
+            _ => None,
+        }
+    }
+
+    /// Every answer this prompt offers, in order, with its label: allow, the remembered
+    /// allows, decline and the remembered decline.
+    #[must_use]
+    pub fn choices(&self, rememberable: bool) -> Vec<(crate::rows::AgentAction, &'static str)> {
+        use crate::rows::AgentAction;
+        let mut choices = vec![(AgentAction::Allow, "allow")];
+        choices.extend(self.remember_choices(rememberable));
+        choices.push((AgentAction::Decline, "decline"));
+        if self.can_remember && rememberable {
+            choices.push((AgentAction::Never, "never"));
+        }
+        choices
+    }
+
+    /// The remembered allows this prompt offers, with their labels.
+    #[must_use]
+    pub fn remember_choices(
+        &self,
+        rememberable: bool,
+    ) -> Vec<(crate::rows::AgentAction, &'static str)> {
+        use crate::rows::AgentAction;
+        use bcode_session_models::PermissionRememberScope;
+        if self.can_remember && rememberable {
+            return vec![(AgentAction::Always, "always")];
+        }
+        [
+            (AgentAction::Always, PermissionRememberScope::ExactUrls),
+            (AgentAction::AlwaysHosts, PermissionRememberScope::Hosts),
+        ]
+        .into_iter()
+        .filter_map(|(action, scope)| {
+            self.remember_option(scope)
+                .map(|option| (action, option.label()))
+        })
+        .collect()
+    }
 }
 
 /// The bounded feed of one session.
@@ -226,6 +326,8 @@ impl Feed {
                     .as_deref()
                     .map(|detail| bounded(detail.trim(), MAX_LINE_BYTES)),
                 can_remember: permission.can_remember,
+                resources: permission.resources.clone(),
+                remember_options: permission.remember_options.clone(),
                 more: snapshot
                     .permissions
                     .iter()

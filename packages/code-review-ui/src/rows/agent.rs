@@ -783,26 +783,24 @@ impl Card<'_> {
             self.push(vec![Span::styled("answering…", theme.muted)]);
             return;
         }
-        let mut buttons = vec![(
-            labelled("Allow", &keys.allow),
-            ItemAction::Agent(AgentAction::Allow),
-        )];
-        if permission.can_remember {
-            buttons.push((
-                labelled("Always", &keys.always),
-                ItemAction::Agent(AgentAction::Always),
-            ));
+        for resource in &permission.resources {
+            self.push(vec![
+                Span::raw("  "),
+                Span::styled(resource.clone(), theme.text),
+            ]);
         }
-        buttons.push((
-            labelled("Decline", &keys.decline),
-            ItemAction::Agent(AgentAction::Decline),
-        ));
-        if permission.can_remember {
-            buttons.push((
-                labelled("Never", &keys.never),
-                ItemAction::Agent(AgentAction::Never),
-            ));
-        }
+        let buttons = permission
+            .choices(true)
+            .into_iter()
+            .map(|(action, label)| {
+                let mut chars = label.chars();
+                let label = chars
+                    .next()
+                    .map(|first| first.to_uppercase().chain(chars).collect::<String>())
+                    .unwrap_or_default();
+                (labelled(&label, keys.of(action)), ItemAction::Agent(action))
+            })
+            .collect::<Vec<_>>();
         self.buttons(&buttons);
     }
 }

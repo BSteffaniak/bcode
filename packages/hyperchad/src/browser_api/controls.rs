@@ -28,6 +28,8 @@ enum Control {
         permission_id: String,
         approved: bool,
         remember: bool,
+        #[serde(default)]
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     PermissionBatch {
         batch_id: String,
@@ -139,6 +141,7 @@ fn permission_action(
     permission_id: String,
     approved: bool,
     remember: bool,
+    remember_scope: Option<bcode_session_models::PermissionRememberScope>,
 ) -> Result<SessionViewAction, &'static str> {
     if !valid_id(&permission_id) {
         return Err("invalid_control_identity");
@@ -157,6 +160,14 @@ fn permission_action(
     // destination membership. Compare every displayed checkpoint field, not just ID.
     if previous != current
         || (remember && !current.can_remember)
+        || remember_scope.is_some_and(|scope| {
+            !approved
+                || remember
+                || !current
+                    .remember_options
+                    .iter()
+                    .any(|option| option.scope == scope)
+        })
         || fresh.session_id != Some(session_id)
     {
         return Err("stale_control");
@@ -165,6 +176,7 @@ fn permission_action(
         permission_id,
         approved,
         remember,
+        remember_scope,
     })
 }
 
@@ -358,6 +370,7 @@ impl HyperChadAppState {
                 permission_id,
                 approved,
                 remember,
+                remember_scope,
             } => {
                 permission_action(
                     observed,
@@ -366,6 +379,7 @@ impl HyperChadAppState {
                     permission_id.clone(),
                     *approved,
                     *remember,
+                    *remember_scope,
                 )?;
                 Some((
                     permissions.decision(
@@ -374,6 +388,7 @@ impl HyperChadAppState {
                         None,
                         *approved,
                         *remember,
+                        *remember_scope,
                     )?,
                     false,
                 ))
@@ -381,7 +396,14 @@ impl HyperChadAppState {
             Control::PermissionBatch { batch_id, approved } => {
                 batch_action(observed, &fresh, batch_id.clone(), *approved)?;
                 Some((
-                    permissions.decision(session_id, None, Some(batch_id), *approved, false)?,
+                    permissions.decision(
+                        session_id,
+                        None,
+                        Some(batch_id),
+                        *approved,
+                        false,
+                        None,
+                    )?,
                     true,
                 ))
             }
@@ -580,20 +602,56 @@ mod tests {
         observed.permissions.push(permission);
         let mut fresh = observed.clone();
         assert!(
-            permission_action(&observed, &fresh, session_id, "p".to_owned(), true, false).is_ok()
+            permission_action(
+                &observed,
+                &fresh,
+                session_id,
+                "p".to_owned(),
+                true,
+                false,
+                None
+            )
+            .is_ok()
         );
         assert!(
-            permission_action(&observed, &fresh, session_id, "p".to_owned(), true, true).is_err()
+            permission_action(
+                &observed,
+                &fresh,
+                session_id,
+                "p".to_owned(),
+                true,
+                true,
+                None
+            )
+            .is_err()
         );
         assert!(batch_action(&observed, &fresh, "batch".to_owned(), true).is_ok());
         fresh.permissions[0].arguments_json = "changed".to_owned();
         assert!(
-            permission_action(&observed, &fresh, session_id, "p".to_owned(), true, false).is_err()
+            permission_action(
+                &observed,
+                &fresh,
+                session_id,
+                "p".to_owned(),
+                true,
+                false,
+                None
+            )
+            .is_err()
         );
         fresh = observed.clone();
         fresh.permissions[0].resolved = true;
         assert!(
-            permission_action(&observed, &fresh, session_id, "p".to_owned(), false, false).is_err()
+            permission_action(
+                &observed,
+                &fresh,
+                session_id,
+                "p".to_owned(),
+                false,
+                false,
+                None
+            )
+            .is_err()
         );
         observed.permissions[0].batch.as_mut().unwrap().call_count = 2;
         assert!(batch_action(&observed, &observed, "batch".to_owned(), true).is_err());

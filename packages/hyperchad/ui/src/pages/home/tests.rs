@@ -3824,3 +3824,61 @@ fn connection_recovery_states_explain_last_view_and_authoritative_refresh() {
         assert!(!rendered.contains("IPC transport"));
     }
 }
+
+#[test]
+fn permission_requests_offer_the_policy_remember_choices() {
+    use bcode_session_models::{
+        PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+    };
+    let session_id = bcode_session_models::SessionId::new();
+    let rule = |pattern: &str| PermissionRuleProposal {
+        category: "web".to_owned(),
+        pattern: pattern.to_owned(),
+        action: "allow".to_owned(),
+    };
+    let permission = PermissionView {
+        permission_id: "web-1".to_owned(),
+        session_id: Some(session_id),
+        tool_call_id: "call-web".to_owned(),
+        tool_name: "page_create".to_owned(),
+        producer_plugin_id: None,
+        arguments_json: "{}".to_owned(),
+        batch: None,
+        agent_id: "build".to_owned(),
+        title: None,
+        policy_source: None,
+        detail: None,
+        resolved: false,
+        approved: None,
+        can_remember: false,
+        resources: vec!["https://cdn.example/a.js".to_owned()],
+        remember_options: vec![
+            PermissionRememberOption {
+                scope: PermissionRememberScope::ExactUrls,
+                rules: vec![rule("https://cdn.example/a.js")],
+            },
+            PermissionRememberOption {
+                scope: PermissionRememberScope::Hosts,
+                rules: vec![rule("https://cdn.example/*")],
+            },
+        ],
+    };
+    let rendered = format!(
+        "{:?}",
+        permission_request(
+            &permission,
+            Some(session_id),
+            &crate::context::StaticPresentationContext
+        )
+    );
+    for expected in [
+        "https://cdn.example/a.js",
+        "approve once",
+        "always allow this URL",
+        "always allow this host",
+        "exact_urls",
+        "\"hosts\"",
+    ] {
+        assert!(rendered.contains(expected), "{expected}: {rendered}");
+    }
+}

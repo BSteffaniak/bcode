@@ -1482,6 +1482,7 @@ impl ReviewSurface {
         let action = match action.strip_prefix("bcode.code_review.").unwrap_or(&action) {
             "feed_allow" => crate::rows::AgentAction::Allow,
             "feed_always" => crate::rows::AgentAction::Always,
+            "feed_always_hosts" => crate::rows::AgentAction::AlwaysHosts,
             "feed_decline" => crate::rows::AgentAction::Decline,
             "feed_never" => crate::rows::AgentAction::Never,
             _ => return None,

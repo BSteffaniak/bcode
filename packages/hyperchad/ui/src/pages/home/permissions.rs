@@ -56,6 +56,9 @@ pub(super) fn permission_request(
             } @else {
                 div color=(color::MUTED) { "No additional details provided." }
             }
+            @for resource in &permission.resources {
+                div color=(color::STRONG) font-size=((typeface::DETAIL)) margin-top=((space::S3)) { (resource) }
+            }
             div color=(color::MUTED) font-size=((typeface::DETAIL)) margin-top=((space::S6)) {
                 @if !permission.agent_id.is_empty() { "agent " (permission.agent_id) }
                 @if let Some(policy_source) = &permission.policy_source { " · policy " (policy_source) }
@@ -75,7 +78,18 @@ pub(super) fn permission_request(
                                 " remember"
                             }
                         }
-                        button type=submit background=(accent::POSITIVE) color=(color::ON_ACCENT) border-radius=((radius::CONTROL)) padding="10, 14" { "approve" }
+                        button type=submit background=(accent::POSITIVE) color=(color::ON_ACCENT) border-radius=((radius::CONTROL)) padding="10, 14" {
+                            @if permission.remember_options.is_empty() { "approve" } @else { "approve once" }
+                        }
+                    }
+                    @for option in &permission.remember_options {
+                        form hx-post=(context.action_target(PresentationAction::ResolvePermission)) hx-target="#bcode-web-shell" hx-swap=this {
+                            input type=hidden name="session_id" value=(session_id.to_string());
+                            input type=hidden name="permission_id" value=(permission.permission_id.clone());
+                            input type=hidden name="approved" value="true";
+                            input type=hidden name="remember_scope" value=(option.scope.as_str());
+                            button type=submit background=(accent::POSITIVE) color=(color::ON_ACCENT) border-radius=((radius::CONTROL)) padding="10, 14" { (option.label()) }
+                        }
                     }
                     form hx-post=(context.action_target(PresentationAction::ResolvePermission)) hx-target="#bcode-web-shell" hx-swap=this {
                         input type=hidden name="session_id" value=(session_id.to_string());

@@ -9590,11 +9590,30 @@ impl BcodeClient {
         approved: bool,
         remember: bool,
     ) -> Result<bool, ClientError> {
+        self.resolve_permission_choice(permission_id, approved, remember, None)
+            .await
+    }
+
+    /// Resolve a pending permission checkpoint; with `remember_scope`, approve it and have the
+    /// permission owner store the rules of the remember choice its policy proposed with that
+    /// scope (the request's [`bcode_session_models::PermissionSummary::remember_options`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be reached or rejects the request.
+    pub async fn resolve_permission_choice(
+        &self,
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
+    ) -> Result<bool, ClientError> {
         match self
             .send_request(Request::ResolvePermission {
                 permission_id,
                 approved,
                 remember,
+                remember_scope,
             })
             .await?
         {
@@ -14491,6 +14510,7 @@ impl bcode_plugin_sdk::interaction_application::InteractionApplication
                 permission_id: permission_id.into(),
                 approved,
                 remember,
+                remember_scope: None,
             })
             .await
             .map_err(interaction_application_failure)?

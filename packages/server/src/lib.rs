@@ -12589,12 +12589,14 @@ async fn handle_permission_interaction_request(
             permission_id,
             approved,
             remember,
+            remember_scope,
         } => {
-            let resolved = interaction_operations::resolve_permission(
+            let resolved = interaction_operations::resolve_permission_remembering(
                 state,
                 &permission_id,
                 approved,
                 remember,
+                remember_scope,
             )
             .await;
             send_response(

@@ -651,6 +651,30 @@ pub struct PermissionRememberOption {
     pub rules: Vec<PermissionRuleProposal>,
 }
 
+impl PermissionRememberScope {
+    /// Stable wire name (its serialized form).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ExactUrls => "exact_urls",
+            Self::Hosts => "hosts",
+        }
+    }
+}
+
+impl PermissionRememberOption {
+    /// The choice's label on an approval surface.
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match (self.scope, self.rules.len() > 1) {
+            (PermissionRememberScope::Hosts, false) => "always allow this host",
+            (PermissionRememberScope::Hosts, true) => "always allow these hosts",
+            (PermissionRememberScope::ExactUrls, false) => "always allow this URL",
+            (PermissionRememberScope::ExactUrls, true) => "always allow these URLs",
+        }
+    }
+}
+
 /// Explicit destination for execution interaction notifications.
 ///
 /// Routing grants no permission to decide requests and does not copy canonical history.

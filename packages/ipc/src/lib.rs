@@ -1279,6 +1279,9 @@ pub enum Request {
         approved: bool,
         #[serde(default)]
         remember: bool,
+        /// Approve and remember the policy's proposed remember choice of this scope.
+        #[serde(default)]
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     AddPermissionRule {
         agent_id: String,
@@ -3895,6 +3898,7 @@ mod scoped_permission_wire_tests {
                     expected: vec![identity],
                     approved: false,
                     remember: false,
+                    remember_scope: None,
                 },
             },
         ] {

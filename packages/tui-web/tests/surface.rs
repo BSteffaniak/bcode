@@ -871,6 +871,95 @@ fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
     assert!(sent[0]["action_json"].as_str().unwrap().contains("p2"));
 }
 
+#[test]
+fn web_approvals_offer_and_send_the_policy_remember_choices() {
+    use bcode_session_models::{
+        PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+    };
+    let mut snapshot = empty_snapshot();
+    let rule = |pattern: &str| PermissionRuleProposal {
+        category: "web".into(),
+        pattern: pattern.into(),
+        action: "allow".into(),
+    };
+    snapshot
+        .permissions
+        .push(bcode_session_view_models::PermissionView {
+            permission_id: "web".into(),
+            session_id: snapshot.session_id,
+            tool_call_id: "call".into(),
+            tool_name: "page_create".into(),
+            producer_plugin_id: None,
+            arguments_json: "{}".into(),
+            batch: None,
+            agent_id: "build".into(),
+            title: None,
+            policy_source: None,
+            detail: None,
+            resolved: false,
+            approved: None,
+            can_remember: false,
+            resources: vec!["https://cdn.example/a.js".into()],
+            remember_options: vec![
+                PermissionRememberOption {
+                    scope: PermissionRememberScope::ExactUrls,
+                    rules: vec![rule("https://cdn.example/a.js")],
+                },
+                PermissionRememberOption {
+                    scope: PermissionRememberScope::Hosts,
+                    rules: vec![rule("https://cdn.example/*")],
+                },
+            ],
+        });
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let frame = present(&mut surface);
+    assert!(
+        frame.text().contains("https://cdn.example/a.js"),
+        "{}",
+        frame.text()
+    );
+    let accessibility: serde_json::Value =
+        serde_json::from_str(&surface.accessibility().unwrap()).unwrap();
+    let labels: Vec<_> = accessibility["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|region| {
+            region["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("bcode-web/permission/"))
+        })
+        .map(|region| region["label"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "approve once",
+            "always allow this URL",
+            "always allow this host",
+            "deny once"
+        ]
+    );
+    let hosts = frame
+        .hits
+        .iter()
+        .find(|(id, _)| id.as_str() == "bcode-web/permission/2")
+        .map(|(_, area)| *area)
+        .expect("the hosts choice is actionable");
+    click(&mut surface, hosts);
+    let sent = intents(&mut surface);
+    let action: serde_json::Value =
+        serde_json::from_str(sent[0]["action_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        action,
+        serde_json::json!({"type":"permission","permission_id":"web","approved":true,
+            "remember":false,"remember_scope":"hosts"})
+    );
+}
+
 fn shell_artifact() -> serde_json::Value {
     serde_json::json!({"artifact":{"artifact_id":"shell-result","producer_plugin_id":"bcode.shell","schema":"bcode.shell.run","schema_version":1,
         "refs":[{"key":"clean_output","content_type":"text/plain","metadata":{"semantic_preview":{"version":1,"command":"printf hello","text":"界🙂 hello\n","bytes":17,"truncated":false}}}]},

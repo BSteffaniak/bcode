@@ -328,6 +328,8 @@ struct PermissionForm {
     approved: bool,
     #[serde(default)]
     remember: bool,
+    #[serde(default)]
+    remember_scope: Option<bcode_session_models::PermissionRememberScope>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -378,6 +380,7 @@ fn permission_action(form: PermissionForm) -> Result<(SessionId, SessionViewActi
             permission_id: form.permission_id,
             approved: form.approved,
             remember: form.remember,
+            remember_scope: form.remember_scope,
         },
     ))
 }
@@ -5024,6 +5027,7 @@ mod tests {
                     permission_id: "permission-1".to_owned(),
                     approved,
                     remember,
+                    remember_scope: None,
                 }),
                 Ok((
                     session_id,
@@ -5031,10 +5035,29 @@ mod tests {
                         permission_id: "permission-1".to_owned(),
                         approved,
                         remember,
+                        remember_scope: None,
                     },
                 ))
             );
         }
+        // A remember choice posted by its form names the scope the policy proposed.
+        let form: PermissionForm = serde_json::from_value(serde_json::json!({
+            "session_id": session_id.to_string(),
+            "permission_id": "permission-1",
+            "approved": true,
+            "remember_scope": "hosts",
+        }))
+        .unwrap();
+        assert!(matches!(
+            permission_action(form),
+            Ok((
+                _,
+                SessionViewAction::ResolvePermission {
+                    remember_scope: Some(bcode_session_models::PermissionRememberScope::Hosts),
+                    ..
+                }
+            ))
+        ));
         for approved in [true, false] {
             assert_eq!(
                 permission_batch_action(PermissionBatchForm {

@@ -861,6 +861,7 @@ impl ReviewSurface {
             }
             AgentAction::Allow
             | AgentAction::Always
+            | AgentAction::AlwaysHosts
             | AgentAction::Decline
             | AgentAction::Never
             | AgentAction::Stop

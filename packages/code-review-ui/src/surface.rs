@@ -3241,6 +3241,7 @@ impl ReviewSurface {
             }
             "feed_allow" => self.feed_action(super::rows::AgentAction::Allow),
             "feed_always" => self.feed_action(super::rows::AgentAction::Always),
+            "feed_always_hosts" => self.feed_action(super::rows::AgentAction::AlwaysHosts),
             "feed_decline" => self.feed_action(super::rows::AgentAction::Decline),
             "feed_never" => self.feed_action(super::rows::AgentAction::Never),
             "feed_stop" => self.feed_action(super::rows::AgentAction::Stop),

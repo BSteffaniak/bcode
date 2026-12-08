@@ -1082,6 +1082,7 @@ pub enum PermissionInteractionRequest {
         permission_id: String,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     /// Resolve every currently pending checkpoint in one exact authorization batch.
     ResolvePermissionBatch {
@@ -2194,10 +2195,12 @@ impl RoutedRequest {
                 permission_id,
                 approved,
                 remember,
+                remember_scope,
             } => Self::PermissionInteraction(PermissionInteractionRequest::ResolvePermission {
                 permission_id,
                 approved,
                 remember,
+                remember_scope,
             }),
             Request::AddPermissionRule {
                 agent_id,

@@ -297,6 +297,60 @@ fn permission_requests_are_answered_from_the_card() {
 }
 
 #[test]
+fn web_permissions_offer_the_policy_remember_choices_on_the_card() {
+    use bcode_session_models::{
+        PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+    };
+    let fixture = fixture();
+    let mut setup = setup(&fixture, 140, 60);
+    let (session, prompt) = ask(&mut setup, "Draw the flow?");
+    let mut asking = snapshot(vec![user(&prompt)], true);
+    let rule = |pattern: &str| PermissionRuleProposal {
+        category: "web".to_owned(),
+        pattern: pattern.to_owned(),
+        action: "allow".to_owned(),
+    };
+    let mut web = permission("perm-web");
+    web.tool_name = "page_create".to_owned();
+    web.can_remember = false;
+    web.resources = vec!["https://cdn.example/mermaid.min.js".to_owned()];
+    web.remember_options = vec![
+        PermissionRememberOption {
+            scope: PermissionRememberScope::ExactUrls,
+            rules: vec![rule("https://cdn.example/mermaid.min.js")],
+        },
+        PermissionRememberOption {
+            scope: PermissionRememberScope::Hosts,
+            rules: vec![rule("https://cdn.example/*")],
+        },
+    ];
+    asking.permissions.push(web);
+    let screen = send(&mut setup, &session, asking);
+    let text = screen.text();
+    for expected in [
+        "https://cdn.example/mermaid.min.js",
+        "Allow y",
+        "Always allow this URL a",
+        "Always allow this host",
+        "Decline n",
+    ] {
+        assert!(screen.contains(expected), "{expected}: {text}");
+    }
+    assert!(!screen.contains("Never d"), "{text}");
+    let hosts = screen.find("Always allow this host").expect("hosts choice");
+    setup.scenario.click(hosts.x, hosts.y);
+    stable(&mut setup.scenario);
+    assert_eq!(
+        setup.scenario.host().permission_answers(),
+        [("perm-web".to_owned(), true, false)]
+    );
+    assert_eq!(
+        setup.scenario.host().permission_remember_scopes(),
+        [("perm-web".to_owned(), PermissionRememberScope::Hosts)]
+    );
+}
+
+#[test]
 fn stop_cancels_the_running_turn_and_errors_show_in_the_card() {
     let fixture = fixture();
     let mut setup = setup(&fixture, 120, 60);

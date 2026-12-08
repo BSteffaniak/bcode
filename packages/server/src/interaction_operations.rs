@@ -311,6 +311,7 @@ mod scoped_permission_tests {
                 .collect(),
             approved: true,
             remember: false,
+            remember_scope: None,
         }
     }
 
@@ -348,6 +349,7 @@ mod scoped_permission_tests {
                     .collect(),
                 approved,
                 remember: false,
+                remember_scope: None,
             };
             assert_eq!(
                 resolve_permissions_conditional(&state, request.clone()).await,
@@ -380,6 +382,59 @@ mod scoped_permission_tests {
                 committed
             );
         }
+    }
+
+    #[tokio::test]
+    async fn remember_choices_store_the_proposed_rules_before_approving() {
+        use bcode_session_models::{
+            PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+        };
+        let (state, session, _, _) = fixture().await;
+        let mut web = checkpoint(session, "web", 0, 1);
+        web.summary.batch = None;
+        web.summary.agent_id = "plan".into();
+        web.summary.remember_options = vec![PermissionRememberOption {
+            scope: PermissionRememberScope::Hosts,
+            rules: vec![PermissionRuleProposal {
+                category: "web".into(),
+                pattern: "https://cdn.example/*".into(),
+                action: "allow".into(),
+            }],
+        }];
+        register_checkpoint(&state, &web).await;
+        let stored = std::sync::Mutex::new(Vec::new());
+        let store = |agent: &str, rule: &PermissionRuleProposal| {
+            stored
+                .lock()
+                .unwrap()
+                .push((agent.to_owned(), rule.pattern.clone()));
+        };
+        for refused in [
+            (true, false, Some(PermissionRememberScope::ExactUrls)),
+            (false, false, Some(PermissionRememberScope::Hosts)),
+            (true, true, Some(PermissionRememberScope::Hosts)),
+        ] {
+            assert!(!resolve_permission_remembering_with(&state, "web", refused, &store).await);
+        }
+        assert!(
+            stored.lock().unwrap().is_empty(),
+            "nothing was offered or approved"
+        );
+        assert_eq!(*web.decision.lock().await, None);
+        assert!(
+            resolve_permission_remembering_with(
+                &state,
+                "web",
+                (true, false, Some(PermissionRememberScope::Hosts)),
+                &store,
+            )
+            .await
+        );
+        assert_eq!(
+            *stored.lock().unwrap(),
+            [("plan".to_owned(), "https://cdn.example/*".to_owned())]
+        );
+        assert_eq!(*web.decision.lock().await, Some(true));
     }
 
     #[tokio::test]
@@ -454,6 +509,7 @@ mod scoped_permission_tests {
                 .collect(),
             approved: false,
             remember: false,
+            remember_scope: None,
         };
         state.pending_permissions.lock().await.remove("individual");
         state
@@ -816,6 +872,7 @@ mod scoped_permission_tests {
             expected,
             approved: false,
             remember: false,
+            remember_scope: None,
         };
         let pending = state.pending_permissions.lock().await;
         let mut operation = Box::pin(resolve_permissions_conditional(&state, decision));
@@ -1584,6 +1641,23 @@ pub async fn resolve_permissions_conditional(
         .unwrap_or(bcode_session_models::ConditionalPermissionResult::CompletionFailed)
 }
 
+/// Whether a conditional decision is malformed: no or too many checkpoints, an individual
+/// decision naming several, a remembered batch, or a remember choice that does not approve.
+fn malformed_conditional(
+    request: &bcode_session_models::ConditionalPermissionDecision,
+    max: usize,
+) -> bool {
+    request.expected.is_empty()
+        || request.expected.len() > max
+        || (request.batch_id.is_none() && request.expected.len() != 1)
+        || (request.batch_id.is_some() && (request.remember || request.remember_scope.is_some()))
+        || (request.remember_scope.is_some() && (!request.approved || request.remember))
+        || request
+            .batch_id
+            .as_deref()
+            .is_some_and(|id| !valid_permission_identity(id))
+}
+
 async fn resolve_permissions_conditional_owned(
     state: &ServerState,
     request: bcode_session_models::ConditionalPermissionDecision,
@@ -1591,15 +1665,7 @@ async fn resolve_permissions_conditional_owned(
     use bcode_session_models::{
         ConditionalPermissionResult as Result, MAX_SCOPED_PERMISSION_CHECKPOINTS as MAX,
     };
-    if request.expected.is_empty()
-        || request.expected.len() > MAX
-        || (request.batch_id.is_none() && request.expected.len() != 1)
-        || (request.batch_id.is_some() && request.remember)
-        || request
-            .batch_id
-            .as_deref()
-            .is_some_and(|id| !valid_permission_identity(id))
-    {
+    if malformed_conditional(&request, MAX) {
         return Result::Invalid;
     }
     let expected: BTreeMap<_, _> = request
@@ -1666,6 +1732,12 @@ async fn resolve_permissions_conditional_owned(
         if request.remember && !permission.summary.can_remember_policy {
             return Result::Invalid;
         }
+        if request
+            .remember_scope
+            .is_some_and(|scope| remember_option(permission, scope).is_none())
+        {
+            return Result::Invalid;
+        }
     }
     if request.batch_id.is_some() {
         let batch = batch.as_ref().expect("validated batch");
@@ -1682,6 +1754,13 @@ async fn resolve_permissions_conditional_owned(
         })
         .collect::<Vec<_>>();
     drop(pending);
+    if let Some(scope) = request.remember_scope {
+        for permission in &permissions {
+            if let Some(option) = remember_option(permission, scope) {
+                remember_rules(&permission.summary.agent_id, option);
+            }
+        }
+    }
     complete_conditional_permissions(state, &request, permissions, decision).await
 }
 
@@ -1775,6 +1854,91 @@ async fn complete_conditional_permissions(
     } else {
         Result::CompletionFailed
     }
+}
+
+/// The remember choice of `permission` with `scope`, when its policy proposed one.
+fn remember_option(
+    permission: &PendingPermission,
+    scope: bcode_session_models::PermissionRememberScope,
+) -> Option<&bcode_session_models::PermissionRememberOption> {
+    permission
+        .summary
+        .remember_options
+        .iter()
+        .find(|option| option.scope == scope)
+}
+
+/// Store the rules of a remember choice as permission rules of the requesting agent, before
+/// the approval is released, so the approval never runs ahead of the rules it promises. A
+/// rule that cannot be stored leaves the approval itself in effect.
+fn remember_rules(agent_id: &str, option: &bcode_session_models::PermissionRememberOption) {
+    for rule in &option.rules {
+        store_rule(agent_id, rule);
+    }
+}
+
+/// Persist one proposed rule through the configuration owner.
+fn store_rule(agent_id: &str, rule: &bcode_session_models::PermissionRuleProposal) {
+    if let Err(error) =
+        add_permission_rule(agent_id, &rule.category, rule.pattern.clone(), &rule.action)
+    {
+        tracing::warn!(?error, "remembering a permission choice failed");
+    }
+}
+
+/// Resolve one pending permission, approving it with the remember choice of
+/// `remember_scope` when given: the rules the permission policy proposed for that scope are
+/// stored for the requesting agent first. A scope the request does not offer, or one given
+/// with a denial, resolves nothing.
+pub async fn resolve_permission_remembering(
+    state: &ServerState,
+    permission_id: &str,
+    approved: bool,
+    remember: bool,
+    remember_scope: Option<bcode_session_models::PermissionRememberScope>,
+) -> bool {
+    resolve_permission_remembering_with(
+        state,
+        permission_id,
+        (approved, remember, remember_scope),
+        &store_rule,
+    )
+    .await
+}
+
+/// [`resolve_permission_remembering`], storing remembered rules with `store`.
+async fn resolve_permission_remembering_with(
+    state: &ServerState,
+    permission_id: &str,
+    (approved, remember, remember_scope): (
+        bool,
+        bool,
+        Option<bcode_session_models::PermissionRememberScope>,
+    ),
+    store: &(dyn Fn(&str, &bcode_session_models::PermissionRuleProposal) + Sync),
+) -> bool {
+    let Some(scope) = remember_scope else {
+        return resolve_permission(state, permission_id, approved, remember).await;
+    };
+    if !approved || remember {
+        return false;
+    }
+    let offered = state
+        .pending_permissions
+        .lock()
+        .await
+        .get(permission_id)
+        .and_then(|permission| {
+            remember_option(permission, scope)
+                .map(|option| (permission.summary.agent_id.clone(), option.clone()))
+        });
+    let Some((agent_id, option)) = offered else {
+        return false;
+    };
+    for rule in &option.rules {
+        store(&agent_id, rule);
+    }
+    resolve_permission(state, permission_id, true, false).await
 }
 
 /// Resolve one pending permission without transport framing.

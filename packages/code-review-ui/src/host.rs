@@ -616,12 +616,15 @@ pub trait ReviewHost: Send + Sync {
     }
 
     /// Answer the pending permission request `permission_id`: allow it (`approved`) or decline
-    /// it, once or remembered as a rule (`remember`).
+    /// it, once or remembered as a rule (`remember`); with `remember_scope`, allow it with the
+    /// remember choice its permission policy proposed for that scope (the permission owner
+    /// stores the choice's rules).
     fn resolve_permission(
         &self,
         permission_id: String,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     ) -> HostFuture<()>;
 
     /// Stop the running turn of `session_id`.
@@ -1456,13 +1459,14 @@ impl ReviewHost for StandaloneHost {
         permission_id: String,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     ) -> HostFuture<()> {
         let bcode = Arc::clone(&self.bcode);
         Box::pin(async move {
             let resolved = bcode
                 .client()
                 .await?
-                .resolve_permission_with_remember(permission_id, approved, remember)
+                .resolve_permission_choice(permission_id, approved, remember, remember_scope)
                 .await
                 .map_err(|error| bcode.failure(&error))?;
             if resolved {

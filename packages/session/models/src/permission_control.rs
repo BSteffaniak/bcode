@@ -75,6 +75,10 @@ pub struct ConditionalPermissionDecision {
     pub approved: bool,
     /// Remember only a supported individual decision; never a batch.
     pub remember: bool,
+    /// Approve an individual request and remember it as the permission rules of the
+    /// remember choice the permission policy proposed with this scope; never a batch.
+    #[serde(default)]
+    pub remember_scope: Option<crate::PermissionRememberScope>,
 }
 
 /// Conditional admission result, not a durable exactly-once receipt.

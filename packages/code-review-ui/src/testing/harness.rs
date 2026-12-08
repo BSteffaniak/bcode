@@ -71,6 +71,8 @@ pub struct ScriptedHost {
     history_reads: Mutex<Vec<String>>,
     session_failure: Mutex<Option<String>>,
     permissions: Mutex<Vec<(String, bool, bool)>>,
+    /// Remember choices permission answers named, by permission.
+    remember_scopes: Mutex<Vec<(String, bcode_session_models::PermissionRememberScope)>>,
     cancels: Mutex<Vec<String>>,
     delayed_redraws: AtomicUsize,
     provider: OnceLock<std::sync::Arc<FakeProvider>>,
@@ -186,6 +188,7 @@ impl ScriptedHost {
             history_reads: Mutex::default(),
             session_failure: Mutex::default(),
             permissions: Mutex::default(),
+            remember_scopes: Mutex::default(),
             cancels: Mutex::default(),
             delayed_redraws: AtomicUsize::new(0),
             provider: OnceLock::new(),
@@ -716,6 +719,21 @@ impl ScriptedHost {
     #[must_use]
     pub fn permission_answers(&self) -> Vec<(String, bool, bool)> {
         self.permissions.lock().expect("permissions lock").clone()
+    }
+
+    /// Remember choices permission answers named: `(permission id, scope)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned.
+    #[must_use]
+    pub fn permission_remember_scopes(
+        &self,
+    ) -> Vec<(String, bcode_session_models::PermissionRememberScope)> {
+        self.remember_scopes
+            .lock()
+            .expect("remember scopes lock")
+            .clone()
     }
 
     /// Sessions whose running turn was stopped, in order.
@@ -1258,7 +1276,14 @@ impl ReviewHost for ScriptedHost {
         permission_id: String,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     ) -> HostFuture<()> {
+        if let Some(scope) = remember_scope {
+            self.remember_scopes
+                .lock()
+                .expect("remember scopes lock")
+                .push((permission_id.clone(), scope));
+        }
         let gated = self.gated.lock().expect("gate lock").remove(&permission_id);
         if let Some(call) = gated {
             if approved {

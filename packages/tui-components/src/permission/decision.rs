@@ -140,22 +140,16 @@ impl PermissionDialogState {
     /// The label of `choice`.
     #[must_use]
     pub fn choice_label(&self, choice: PermissionChoice) -> &'static str {
-        use bcode_session_models::PermissionRememberScope;
         match choice {
             PermissionChoice::Approve if self.plain() => "approve",
             PermissionChoice::Approve => "approve once",
             PermissionChoice::ApproveBatch => "approve batch",
             PermissionChoice::RememberAllow => "remember allow",
-            PermissionChoice::RememberOption(index) => {
-                let option = self.permission.remember_options.get(index);
-                let many = option.is_some_and(|option| option.rules.len() > 1);
-                match (option.map(|option| option.scope), many) {
-                    (Some(PermissionRememberScope::Hosts), false) => "always allow this host",
-                    (Some(PermissionRememberScope::Hosts), true) => "always allow these hosts",
-                    (_, false) => "always allow this URL",
-                    (_, true) => "always allow these URLs",
-                }
-            }
+            PermissionChoice::RememberOption(index) => self
+                .permission
+                .remember_options
+                .get(index)
+                .map_or("always allow this URL", |option| option.label()),
             PermissionChoice::Deny if self.plain() => "deny",
             PermissionChoice::Deny => "deny once",
             PermissionChoice::DenyBatch => "deny batch",

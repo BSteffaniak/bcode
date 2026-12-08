@@ -148,7 +148,11 @@ pub async fn execute_session_view_action(
             permission_id,
             approved,
             remember,
-        } => execute_resolve_permission(client, permission_id, approved, remember).await,
+            remember_scope,
+        } => {
+            execute_resolve_permission(client, permission_id, approved, remember, remember_scope)
+                .await
+        }
         SessionViewAction::ResolvePermissionBatch { batch_id, approved } => {
             Ok(SessionViewActionOutcome::PermissionBatchResolved {
                 resolved_count: client.resolve_permission_batch(batch_id, approved).await?,
@@ -442,10 +446,11 @@ async fn execute_resolve_permission(
     permission_id: String,
     approved: bool,
     remember: bool,
+    remember_scope: Option<bcode_session_models::PermissionRememberScope>,
 ) -> Result<SessionViewActionOutcome, ClientError> {
     Ok(SessionViewActionOutcome::PermissionResolved {
         resolved: client
-            .resolve_permission_with_remember(permission_id, approved, remember)
+            .resolve_permission_choice(permission_id, approved, remember, remember_scope)
             .await?,
     })
 }

@@ -36,8 +36,8 @@ fn view(permission: &PermissionSummary) -> PermissionView {
         resolved: false,
         approved: None,
         can_remember: permission.can_remember_policy,
-        resources: Vec::new(),
-        remember_options: Vec::new(),
+        resources: permission.resources.clone(),
+        remember_options: permission.remember_options.clone(),
     }
 }
 
@@ -49,9 +49,10 @@ impl PermissionObservation {
         batch_id: Option<&str>,
         approved: bool,
         remember: bool,
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     ) -> Result<ConditionalPermissionDecision, &'static str> {
         let expected = if let Some(batch_id) = batch_id {
-            if remember || !self.batches.contains(batch_id) {
+            if remember || remember_scope.is_some() || !self.batches.contains(batch_id) {
                 return Err("stale_control");
             }
             self.checkpoints
@@ -72,6 +73,14 @@ impl PermissionObservation {
                 .ok_or("stale_control")?;
             if checkpoint.permission.batch.is_some()
                 || (remember && !checkpoint.permission.can_remember_policy)
+                || remember_scope.is_some_and(|scope| {
+                    !approved
+                        || !checkpoint
+                            .permission
+                            .remember_options
+                            .iter()
+                            .any(|option| option.scope == scope)
+                })
             {
                 return Err("stale_control");
             }
@@ -86,6 +95,7 @@ impl PermissionObservation {
             expected,
             approved,
             remember,
+            remember_scope,
         })
     }
 }
@@ -228,12 +238,12 @@ mod tests {
         let mut first = checkpoint(session, "p1");
         observation.checkpoints.insert("p1".into(), first.clone());
         let decision = observation
-            .decision(session, Some("p1"), None, true, false)
+            .decision(session, Some("p1"), None, true, false, None)
             .unwrap();
         assert_eq!(decision.expected, vec![first.identity.clone()]);
         assert!(
             observation
-                .decision(session, Some("p1"), None, true, true)
+                .decision(session, Some("p1"), None, true, true, None)
                 .is_err()
         );
         first.permission.batch = Some(bcode_session_models::PermissionBatchCorrelation {
@@ -251,23 +261,71 @@ mod tests {
         observation.checkpoints.insert("p2".into(), second.clone());
         assert!(
             observation
-                .decision(session, Some("p1"), None, true, false)
+                .decision(session, Some("p1"), None, true, false, None)
                 .is_err()
         );
         assert!(
             observation
-                .decision(session, None, Some("batch"), true, false)
+                .decision(session, None, Some("batch"), true, false, None)
                 .is_err()
         );
         observation.batches.insert("batch".into());
         let decision = observation
-            .decision(session, None, Some("batch"), true, false)
+            .decision(session, None, Some("batch"), true, false, None)
             .unwrap();
         assert_eq!(decision.expected, vec![first.identity, second.identity]);
         assert!(
             observation
-                .decision(session, None, Some("batch"), true, true)
+                .decision(session, None, Some("batch"), true, true, None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn remember_choices_carry_the_offered_scope_only() {
+        use bcode_session_models::{
+            PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+        };
+        let session = SessionId::new();
+        let mut observation = PermissionObservation::default();
+        let mut web = checkpoint(session, "p1");
+        web.permission.resources = vec!["https://cdn.example/a.js".into()];
+        web.permission.remember_options = vec![PermissionRememberOption {
+            scope: PermissionRememberScope::Hosts,
+            rules: vec![PermissionRuleProposal {
+                category: "web".into(),
+                pattern: "https://cdn.example/*".into(),
+                action: "allow".into(),
+            }],
+        }];
+        observation.checkpoints.insert("p1".into(), web.clone());
+        let decision = observation
+            .decision(
+                session,
+                Some("p1"),
+                None,
+                true,
+                false,
+                Some(PermissionRememberScope::Hosts),
+            )
+            .unwrap();
+        assert_eq!(
+            decision.remember_scope,
+            Some(PermissionRememberScope::Hosts)
+        );
+        for (approved, scope) in [
+            (true, PermissionRememberScope::ExactUrls),
+            (false, PermissionRememberScope::Hosts),
+        ] {
+            assert!(
+                observation
+                    .decision(session, Some("p1"), None, approved, false, Some(scope))
+                    .is_err(),
+                "only an offered scope, and only to approve"
+            );
+        }
+        let view = view(&web.permission);
+        assert_eq!(view.resources, web.permission.resources);
+        assert_eq!(view.remember_options, web.permission.remember_options);
     }
 }

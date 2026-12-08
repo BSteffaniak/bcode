@@ -71,6 +71,8 @@ enum BrowserControl {
         permission_id: String,
         approved: bool,
         remember: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     PermissionBatch {
         batch_id: String,
@@ -319,13 +321,21 @@ impl SnapshotState {
             }
             BrowserControl::Permission {
                 permission_id,
+                approved,
                 remember,
-                ..
+                remember_scope,
             } => {
                 if !snapshot.permissions.iter().any(|value| {
                     value.permission_id == *permission_id
                         && !value.resolved
                         && (!*remember || value.can_remember)
+                        && remember_scope.is_none_or(|scope| {
+                            *approved
+                                && value
+                                    .remember_options
+                                    .iter()
+                                    .any(|option| option.scope == scope)
+                        })
                 }) {
                     return Err("stale browser control");
                 }
@@ -785,6 +795,35 @@ mod tests {
                 .accept_control(action, r#"{"schema_version":1,"outcome":{"type":"none"}}"#)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn remember_controls_name_only_an_offered_scope_to_approve() {
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(SESSION.parse().unwrap());
+        let permission: bcode_session_view_models::PermissionView =
+            serde_json::from_value(serde_json::json!({
+                "permission_id": "web", "session_id": SESSION, "tool_call_id": "call",
+                "tool_name": "page_create", "producer_plugin_id": null, "arguments_json": "{}",
+                "agent_id": "build", "resolved": false, "approved": null, "can_remember": false,
+                "resources": ["https://cdn.example/a.js"],
+                "remember_options": [{"scope": "hosts", "rules": [
+                    {"category": "web", "pattern": "https://cdn.example/*", "action": "allow"}]}],
+            }))
+            .unwrap();
+        snapshot.permissions.push(permission);
+        let mut state = SnapshotState::new(SESSION.into()).unwrap();
+        state.accept(&serde_json::json!({"schema_version":1,"epoch":EPOCH,"revision":1,"snapshot":snapshot}).to_string()).unwrap();
+        let hosts = r#"{"type":"permission","permission_id":"web","approved":true,"remember":false,"remember_scope":"hosts"}"#;
+        let request: serde_json::Value =
+            serde_json::from_str(&state.prepare_control(hosts).unwrap()).unwrap();
+        assert_eq!(request["action"]["remember_scope"], "hosts");
+        for refused in [
+            r#"{"type":"permission","permission_id":"web","approved":true,"remember":false,"remember_scope":"exact_urls"}"#,
+            r#"{"type":"permission","permission_id":"web","approved":false,"remember":false,"remember_scope":"hosts"}"#,
+        ] {
+            assert!(state.prepare_control(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

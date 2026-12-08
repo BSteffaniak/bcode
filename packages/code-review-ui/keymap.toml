@@ -703,6 +703,9 @@ keymap_actions = [
     { id = "bcode.code_review.feed_always", scope = "code-review-feed", description = "Always allow the AI card's permission request", defaults = [
         "a",
     ] },
+    { id = "bcode.code_review.feed_always_hosts", scope = "code-review-feed", description = "Always allow the hosts the AI card's permission request reaches", defaults = [
+        "shift+a",
+    ] },
     { id = "bcode.code_review.feed_decline", scope = "code-review-feed", description = "Decline the AI card's permission request once", defaults = [
         "n",
     ] },

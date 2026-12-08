@@ -991,6 +991,8 @@ pub struct FeedKeys {
     pub allow: String,
     /// Allow it and remember the rule.
     pub always: String,
+    /// Allow it with the policy's remember choice for the request's hosts.
+    pub always_hosts: String,
     /// Decline it once.
     pub decline: String,
     /// Decline it and remember the rule.
@@ -999,6 +1001,21 @@ pub struct FeedKeys {
     pub stop: String,
     /// Open the session in Bcode.
     pub open: String,
+}
+
+impl FeedKeys {
+    /// The key of a permission answer.
+    #[must_use]
+    pub fn of(&self, action: crate::rows::AgentAction) -> &str {
+        use crate::rows::AgentAction;
+        match action {
+            AgentAction::Always => &self.always,
+            AgentAction::AlwaysHosts => &self.always_hosts,
+            AgentAction::Never => &self.never,
+            AgentAction::Decline => &self.decline,
+            _ => &self.allow,
+        }
+    }
 }
 
 /// What changed in a session that the reviewer may need to know about while its card is off

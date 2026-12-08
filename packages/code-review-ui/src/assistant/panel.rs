@@ -1182,6 +1182,7 @@ impl Assistant {
         self.agents.set_keys(FeedKeys {
             allow: first(feed, "feed_allow"),
             always: first(feed, "feed_always"),
+            always_hosts: first(feed, "feed_always_hosts"),
             decline: first(feed, "feed_decline"),
             never: first(feed, "feed_never"),
             stop: first(ASSISTANT_SCOPE, "assistant_stop"),
@@ -2277,6 +2278,7 @@ impl Assistant {
             let answer = match action {
                 "feed_allow" => Some(AgentAction::Allow),
                 "feed_always" => Some(AgentAction::Always),
+                "feed_always_hosts" => Some(AgentAction::AlwaysHosts),
                 "feed_decline" => Some(AgentAction::Decline),
                 "feed_never" => Some(AgentAction::Never),
                 _ => None,
@@ -2491,14 +2493,9 @@ impl Assistant {
         let Some(permission) = self.pending_permission().cloned() else {
             return;
         };
-        let remembered =
-            permission.can_remember && !NEVER_REMEMBER.contains(&permission.tool.as_str());
-        let (approved, remember) = match action {
-            AgentAction::Allow => (true, false),
-            AgentAction::Decline => (false, false),
-            AgentAction::Always if remembered => (true, true),
-            AgentAction::Never if remembered => (false, true),
-            _ => return,
+        let rememberable = !NEVER_REMEMBER.contains(&permission.tool.as_str());
+        let Some(answer) = permission.answer(action, rememberable) else {
+            return;
         };
         self.agents
             .set_answering(&session, &permission.permission_id, true);
@@ -2507,7 +2504,12 @@ impl Assistant {
         let permission_id = permission.permission_id;
         ui.spawn(Box::pin(async move {
             let error = host
-                .resolve_permission(permission_id.clone(), approved, remember)
+                .resolve_permission(
+                    permission_id.clone(),
+                    answer.approved,
+                    answer.remember,
+                    answer.remember_scope,
+                )
                 .await
                 .err()
                 .map(|error| error.message);
@@ -3037,6 +3039,7 @@ impl Assistant {
             }
             AgentAction::Allow
             | AgentAction::Always
+            | AgentAction::AlwaysHosts
             | AgentAction::Decline
             | AgentAction::Never => {
                 self.answer(action, ui);
@@ -3941,15 +3944,9 @@ impl Assistant {
         }
         if let Some(permission) = self.pending_permission() {
             let keys = self.agents.keys();
-            let remember =
-                permission.can_remember && !NEVER_REMEMBER.contains(&permission.tool.as_str());
-            push(Some(keys.allow.clone()), "allow");
-            if remember {
-                push(Some(keys.always.clone()), "always");
-            }
-            push(Some(keys.decline.clone()), "decline");
-            if remember {
-                push(Some(keys.never.clone()), "never");
+            let rememberable = !NEVER_REMEMBER.contains(&permission.tool.as_str());
+            for (action, label) in permission.choices(rememberable) {
+                push(Some(keys.of(action).to_owned()), label);
             }
             push(self.key_of("assistant_back"), "back");
             return hints;

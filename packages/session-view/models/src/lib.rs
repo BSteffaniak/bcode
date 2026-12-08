@@ -2290,6 +2290,10 @@ pub enum SessionViewAction {
         approved: bool,
         /// Whether the decision should be remembered.
         remember: bool,
+        /// Approve and remember the permission policy's proposed remember choice of this
+        /// scope ([`PermissionView::remember_options`]); the permission owner stores its rules.
+        #[serde(default)]
+        remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
     /// Resolve every pending permission in one authorization batch.
     ResolvePermissionBatch {
