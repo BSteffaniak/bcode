@@ -72,6 +72,8 @@ pub struct Deskewed {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+// Only const without a linked Tesseract, where the stand-in just returns an error.
+#[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn background_normalize(image: &GrayImage) -> Result<GrayImage> {
     linked::background_normalize(image)
 }
@@ -81,6 +83,8 @@ pub fn background_normalize(image: &GrayImage) -> Result<GrayImage> {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+// Only const without a linked Tesseract, where the stand-in just returns an error.
+#[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn contrast_normalize(image: &GrayImage, tile: u32) -> Result<GrayImage> {
     linked::contrast_normalize(image, tile)
 }
@@ -92,6 +96,8 @@ pub fn contrast_normalize(image: &GrayImage, tile: u32) -> Result<GrayImage> {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+// Only const without a linked Tesseract, where the stand-in just returns an error.
+#[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn sauvola_binarize(
     image: &GrayImage,
     window_half_size: u32,
@@ -105,6 +111,8 @@ pub fn sauvola_binarize(
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+// Only const without a linked Tesseract, where the stand-in just returns an error.
+#[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn deskew(image: &GrayImage) -> Result<Deskewed> {
     linked::deskew(image)
 }
@@ -117,6 +125,8 @@ pub fn deskew(image: &GrayImage) -> Result<Deskewed> {
 /// # Errors
 ///
 /// * Leptonica fails, or Leptonica is not linked in this build
+// Only const without a linked Tesseract, where the stand-in just returns an error.
+#[cfg_attr(not(bcode_tesseract_linked), allow(clippy::missing_const_for_fn))]
 pub fn dewarp(image: &GrayImage) -> Result<Option<GrayImage>> {
     linked::dewarp(image)
 }
