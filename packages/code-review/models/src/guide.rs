@@ -27,6 +27,16 @@ pub const MAX_GUIDE_CITATIONS: usize = 1_000;
 pub const MAX_GUIDE_DOCUMENT_BYTES: usize = 1024 * 1024;
 /// Most bytes of one section body.
 pub const MAX_GUIDE_SECTION_BODY_BYTES: usize = 16 * 1024;
+/// Most bytes of the body of a guide's single page section (the `page` template), which holds
+/// the whole guide as one HTML page.
+pub const MAX_GUIDE_PAGE_BODY_BYTES: usize = 512 * 1024;
+/// Most bytes of one HTML section body other than a guide's page section (markup takes more
+/// room than markdown).
+pub const MAX_GUIDE_HTML_SECTION_BODY_BYTES: usize = 64 * 1024;
+/// Most parts (`<bc-section>` elements) of one HTML section body.
+pub const MAX_GUIDE_SECTION_PARTS: usize = 200;
+/// Catalog key of the single section of a guide written as one HTML page.
+pub const GUIDE_PAGE_SECTION_KEY: &str = "page";
 /// Most bytes of one citation excerpt.
 pub const MAX_GUIDE_EXCERPT_BYTES: usize = 2 * 1024;
 /// Most bytes of a guide, section, or finding title, and of a thread question's first line.
@@ -174,6 +184,26 @@ impl GuideVersion {
     #[must_use]
     pub fn section(&self, id: &str) -> Option<&Section> {
         find_section(&self.outline, id)
+    }
+
+    /// The citation ids an outline entry uses: a section's own (see [`Section::cited_ids`]), or
+    /// for a part's entry (`s1#overview`) the ones inside that part. `None` when the version
+    /// has no such section or part.
+    #[must_use]
+    pub fn entry_citations(&self, entry_id: &str) -> Option<Vec<&str>> {
+        let (section, part) = split_entry_id(entry_id);
+        let section = self.section(section)?;
+        match part {
+            None => Some(section.cited_ids()),
+            Some(part) => Some(
+                section
+                    .part(part)?
+                    .citations
+                    .iter()
+                    .map(String::as_str)
+                    .collect(),
+            ),
+        }
     }
 }
 
@@ -627,9 +657,17 @@ pub struct Section {
     pub kind: SectionKind,
     /// Title.
     pub title: String,
-    /// Markdown body; citation tokens are `[[c7]]`.
+    /// Body in [`Self::body_format`]: markdown with citation tokens `[[c7]]`, or HTML with
+    /// `<bc-cite ref="c7">` elements.
     #[serde(default)]
     pub body: String,
+    /// The body's markup; markdown for documents written before HTML bodies existed.
+    #[serde(default, skip_serializing_if = "BodyFormat::is_markdown")]
+    pub body_format: BodyFormat,
+    /// Parts of an HTML body (its `<bc-section>` elements) in document order: outline entries
+    /// below the section, each with the citations inside it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<SectionPart>,
     /// Risks, questions, suggestions, and notes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub findings: Vec<Finding>,
@@ -664,6 +702,103 @@ impl Section {
         }
         ids
     }
+}
+
+/// Separates a section id from a part id in the id of a part's outline entry
+/// (`s1#overview`).
+pub const SECTION_PART_SEPARATOR: char = '#';
+
+impl Section {
+    /// The part `part_id` of the section's HTML body.
+    #[must_use]
+    pub fn part(&self, part_id: &str) -> Option<&SectionPart> {
+        self.parts.iter().find(|part| part.id == part_id)
+    }
+}
+
+/// The id of part `part` of section `section` as outline entries name it (`s1#overview`).
+#[must_use]
+pub fn part_entry_id(section: &str, part: &str) -> String {
+    format!("{section}{SECTION_PART_SEPARATOR}{part}")
+}
+
+/// The section id and, for a part's entry id (`s1#overview`), the part id.
+#[must_use]
+pub fn split_entry_id(id: &str) -> (&str, Option<&str>) {
+    id.split_once(SECTION_PART_SEPARATOR)
+        .map_or((id, None), |(section, part)| (section, Some(part)))
+}
+
+/// The markup of a section body.
+///
+/// Stored as its name. A name this build does not know is kept as [`Self::Unknown`] and shown
+/// as plain text, never guessed at.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum BodyFormat {
+    /// Markdown; citations are `[[c7]]` tokens.
+    #[default]
+    Markdown,
+    /// HTML; citations are `<bc-cite>` elements.
+    Html,
+    /// A format a newer writer used.
+    Unknown(String),
+}
+
+impl BodyFormat {
+    /// Stable name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Unknown(name) => name,
+        }
+    }
+
+    /// Whether the body is markdown.
+    #[must_use]
+    pub const fn is_markdown(&self) -> bool {
+        matches!(self, Self::Markdown)
+    }
+
+    /// Whether the body is HTML.
+    #[must_use]
+    pub const fn is_html(&self) -> bool {
+        matches!(self, Self::Html)
+    }
+}
+
+impl From<String> for BodyFormat {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "markdown" | "" => Self::Markdown,
+            "html" => Self::Html,
+            _ => Self::Unknown(value),
+        }
+    }
+}
+
+impl From<BodyFormat> for String {
+    fn from(value: BodyFormat) -> Self {
+        match value {
+            BodyFormat::Markdown => "markdown".to_owned(),
+            BodyFormat::Html => "html".to_owned(),
+            BodyFormat::Unknown(name) => name,
+        }
+    }
+}
+
+/// One part of an HTML section body: a `<bc-section id title>` element.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionPart {
+    /// The element's id, unique within the section.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+    /// Citation ids inside it, first use first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<String>,
 }
 
 /// What a section is.
@@ -1522,6 +1657,8 @@ mod tests {
             children,
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }
     }

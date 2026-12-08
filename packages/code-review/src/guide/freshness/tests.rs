@@ -194,6 +194,8 @@ fn a_guide_stays_fresh_through_a_rebase_and_notices_edits_and_deletions() {
             children: Vec::new(),
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }],
         citations: BTreeMap::from([("c1".to_owned(), cited)]),
@@ -251,4 +253,47 @@ fn a_guide_stays_fresh_through_a_rebase_and_notices_edits_and_deletions() {
     // The source left the review: gone.
     let elsewhere = assess_version(&data, &repo.root, &version, &[]).expect("assess");
     assert_eq!(elsewhere.citations["c1"], Freshness::Gone);
+}
+
+#[test]
+fn a_stale_citation_marks_its_section_and_the_parts_enclosing_it() {
+    use bcode_code_review_models::SectionPart;
+    let part = |id: &str, citations: &[&str]| SectionPart {
+        id: id.to_owned(),
+        title: id.to_owned(),
+        citations: citations.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    let page = Section {
+        id: "s1".to_owned(),
+        kind: SectionKind::Topic {
+            key: "page".to_owned(),
+        },
+        title: "Guide".to_owned(),
+        body: String::new(),
+        findings: Vec::new(),
+        citations: vec!["c1".to_owned(), "c2".to_owned()],
+        children: Vec::new(),
+        state: SectionState::Written,
+        refreshed_from: None,
+        body_format: bcode_code_review_models::BodyFormat::Html,
+        parts: vec![
+            part("overview", &["c1"]),
+            part("flow", &["c2"]),
+            part("outer", &["c1", "c2"]),
+        ],
+        checks: Vec::new(),
+    };
+    let freshness = BTreeMap::from([
+        ("c1".to_owned(), Freshness::Fresh),
+        (
+            "c2".to_owned(),
+            Freshness::Stale {
+                reason: "lines 3-4 changed".to_owned(),
+            },
+        ),
+    ]);
+    assert_eq!(
+        stale_sections(&[page], &freshness),
+        ["s1", "s1#flow", "s1#outer"]
+    );
 }

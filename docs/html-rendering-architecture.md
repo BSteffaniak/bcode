@@ -1,9 +1,10 @@
 # HTML Pages: Agent-Authored HTML Everywhere
 
-Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX), 3 (Bcode pages), 5
-(JavaScript: the engine in BMUX, its wiring in Bcode) and 6 (plugin page surfaces) are
-implemented; phases 4 and 7 are not. See [Pages](pages.md) for the user and developer guide and
-the status sections below for how the implementation differs from this plan.
+Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX), 3 (Bcode pages), 4
+(HTML guides), 5 (JavaScript: the engine in BMUX, its wiring in Bcode) and 6 (plugin page
+surfaces) are implemented; phase 7 is not. See [Pages](pages.md) for the user and developer guide,
+[Guided Review](code-review-guide.md#html-sections) for HTML guide sections, and the status
+sections below for how the implementation differs from this plan.
 
 Agents can produce HTML (structure, CSS, SVG, images, tables, and optionally JavaScript).
 Bcode renders it in the transcript, in review guides, in arbitrary plugin UI regions, and in
@@ -425,6 +426,30 @@ adapter contract version 6). Deviations from the plan above:
   the `PageMessage` request; every version 4 operation keeps its meaning and a projection without
   a page is a version 4 projection. As with earlier versions, the contract identity names the
   version and peers of other versions are rejected explicitly rather than reinterpreted.
+
+## Phase 4 status
+
+Implemented: `Section.body_format` (markdown by default; unknown formats kept and shown as text),
+`bc-cite` / `bc-file` / `bc-section` in HTML bodies, the `page` template, panel rendering, HTML
+sections in markdown export, and "Guide: Open in browser". Deviations and notes:
+
+* **Bridge elements are extracted with the page tokenizer.** `bcode_page::html::rewrite_bridge`
+  is a visitor of the same tokenizer rewrite engine as the sanitizer; it closes every bridge
+  element exactly once. `bcode_code_review::guide::html` resolves citations at write time
+  (checked with the operation's other inline citations by the existing verifier) and renders
+  stored bodies for the panel (`bcode://cite?id=` and `bcode://open?file=&line=` links) and for
+  a whole-guide page (anchors to the citation list).
+* **Parts are stored, not parsed on read.** `<bc-section>` elements become `Section.parts` (id,
+  title, citations) at write time, so the outline, stale detection (`s1#part` entries),
+  coverage and reviewed fingerprints never parse HTML.
+* **The panel lays out with its own bounded worker**, not `PageLayoutWorker`: the review app
+  does not depend on the TUI host crate. Layouts run on the review host's blocking tasks and
+  are cached per section content, width and color scheme. Image islands show their alt text or
+  caption in the panel (no terminal images there yet); the browser view has full fidelity.
+* **Engine selection.** The review app's `html-pages` feature enables the Blitz engine;
+  `bcode`'s `html-pages` feature turns it on through the bundled review plugin.
+* **Not yet:** scripts in guide sections (phase 5) and `bc-diff` / `bc-thread` elements (they
+  render as their content).
 
 ## Risks
 

@@ -7,14 +7,18 @@
 //! arrive here with their results, in the order [`inline_citations`] lists them.
 //!
 //! Section ids are stable: a removed section's id is retired in its version and never used
-//! again. Body tokens `[[c7]]` name citations by id; `[[2]]` names the second citation of the
-//! same operation's `citations` list and is rewritten to its id.
+//! again. Markdown body tokens `[[c7]]` name citations by id; `[[2]]` names the second citation
+//! of the same operation's `citations` list and is rewritten to its id. HTML bodies
+//! (`body_format: html`) cite with `<bc-cite>` elements instead (see [`super::html`]): their
+//! inline citations are checked with the operation's others and stored, every citation element
+//! is rewritten to `ref` its id, and the section lists the body's citations and parts.
 
+use super::html::{self, CiteElement};
 use super::template::{is_adaptive, kind_of_key};
 use bcode_code_review_models::{
-    Citation, CitationCheck, CitationRequest, ClaimCheck, ClaimStatus, Finding, FindingKind,
-    GrantMode, GuideAreaStatus, GuideStatus, GuideVersion, ProvisionalOrigin, ReviewThreadSeverity,
-    Section, SectionKind, SectionState, all_sections, find_section,
+    BodyFormat, Citation, CitationCheck, CitationRequest, ClaimCheck, ClaimStatus, Finding,
+    FindingKind, GrantMode, GuideAreaStatus, GuideStatus, GuideVersion, ProvisionalOrigin,
+    ReviewThreadSeverity, Section, SectionKind, SectionState, all_sections, find_section,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -160,9 +164,13 @@ pub struct SectionWrite {
     /// Title.
     #[serde(default)]
     pub title: Option<String>,
-    /// Markdown body with citation tokens.
+    /// Body with citations: markdown tokens, or HTML citation elements.
     #[serde(default)]
     pub body: Option<String>,
+    /// The body's markup, `markdown` or `html`; a new section's is markdown and an existing
+    /// section keeps its own when absent.
+    #[serde(default)]
+    pub body_format: Option<String>,
     /// Citations in reading order: ids or inline citations.
     #[serde(default)]
     pub citations: Option<Vec<CiteInput>>,
@@ -181,9 +189,12 @@ pub struct ExpansionWrite {
     pub id: Option<String>,
     /// Title.
     pub title: String,
-    /// Markdown body with citation tokens.
+    /// Body with citations: markdown tokens, or HTML citation elements.
     #[serde(default)]
     pub body: String,
+    /// The body's markup, `markdown` (default) or `html`.
+    #[serde(default)]
+    pub body_format: Option<String>,
     /// Citations: ids or inline citations.
     #[serde(default)]
     pub citations: Vec<CiteInput>,
@@ -340,43 +351,71 @@ pub struct Writer<'a> {
     pub now_ms: u64,
 }
 
+/// Whether a write's body is read for HTML citation elements: an HTML body, or a body whose
+/// format is not given (the section's own may be HTML) that holds citation elements.
+fn reads_html(format: Option<&str>, body: Option<&str>) -> bool {
+    body.is_some_and(|body| {
+        format.map(str::trim).map_or_else(
+            || html::mentions_citations(body),
+            |format| format.eq_ignore_ascii_case("html"),
+        )
+    })
+}
+
+/// The inline citation elements of a write's body (see [`reads_html`]), in document order.
+fn body_requests(format: Option<&str>, body: Option<&str>) -> Vec<CitationRequest> {
+    match body {
+        Some(body) if reads_html(format, Some(body)) => html::inline_requests(body),
+        _ => Vec::new(),
+    }
+}
+
 /// Every inline citation of `op` in the order [`apply`] consumes their checks: the section's
-/// (or expansion's) list, then each finding's.
+/// (or expansion's) list, then each finding's, then its HTML body's citation elements.
 #[must_use]
-pub fn inline_citations(op: &GuideOp) -> Vec<&CitationRequest> {
-    fn of_section<'a>(
-        citations: Option<&'a [CiteInput]>,
-        findings: Option<&'a [FindingInput]>,
-        out: &mut Vec<&'a CitationRequest>,
+pub fn inline_citations(op: &GuideOp) -> Vec<CitationRequest> {
+    fn of_section(
+        citations: Option<&[CiteInput]>,
+        findings: Option<&[FindingInput]>,
+        (format, body): (Option<&str>, Option<&str>),
+        out: &mut Vec<CitationRequest>,
     ) {
         for cite in citations.unwrap_or_default() {
             if let CiteInput::Inline(inline) = cite {
-                out.push(&inline.request);
+                out.push(inline.request.clone());
             }
         }
         for finding in findings.unwrap_or_default() {
             for cite in &finding.citations {
                 if let FindingCite::Inline(inline) = cite {
-                    out.push(&inline.request);
+                    out.push(inline.request.clone());
                 }
             }
         }
+        out.extend(body_requests(format, body));
     }
     let mut out = Vec::new();
     match op {
         GuideOp::PutSection(write) => of_section(
             write.citations.as_deref(),
             write.findings.as_deref(),
+            (write.body_format.as_deref(), write.body.as_deref()),
             &mut out,
         ),
         GuideOp::AddExpansion(write) => {
-            of_section(Some(&write.citations), Some(&write.findings), &mut out);
+            of_section(
+                Some(&write.citations),
+                Some(&write.findings),
+                (write.body_format.as_deref(), Some(&write.body)),
+                &mut out,
+            );
         }
         GuideOp::AreaResult { sections, .. } => {
             for write in sections {
                 of_section(
                     write.citations.as_deref(),
                     write.findings.as_deref(),
+                    (write.body_format.as_deref(), write.body.as_deref()),
                     &mut out,
                 );
             }
@@ -391,7 +430,7 @@ pub fn inline_citations(op: &GuideOp) -> Vec<&CitationRequest> {
 #[must_use]
 pub fn named_citation_ids(ops: &[GuideOp]) -> Vec<String> {
     fn of_section(
-        body: Option<&str>,
+        (format, body): (Option<&str>, Option<&str>),
         citations: Option<&[CiteInput]>,
         findings: Option<&[FindingInput]>,
         out: &mut Vec<String>,
@@ -413,9 +452,15 @@ pub fn named_citation_ids(ops: &[GuideOp]) -> Vec<String> {
                 }
             }
         }
-        for token in body_tokens(body.unwrap_or_default()) {
-            if token.parse::<usize>().is_err() {
-                push(&token);
+        if reads_html(format, body) {
+            for id in html::named_ids(body.unwrap_or_default()) {
+                push(&id);
+            }
+        } else {
+            for token in body_tokens(body.unwrap_or_default()) {
+                if token.parse::<usize>().is_err() {
+                    push(&token);
+                }
             }
         }
     }
@@ -423,13 +468,13 @@ pub fn named_citation_ids(ops: &[GuideOp]) -> Vec<String> {
     for op in ops {
         match op {
             GuideOp::PutSection(write) => of_section(
-                write.body.as_deref(),
+                (write.body_format.as_deref(), write.body.as_deref()),
                 write.citations.as_deref(),
                 write.findings.as_deref(),
                 &mut out,
             ),
             GuideOp::AddExpansion(write) => of_section(
-                Some(&write.body),
+                (write.body_format.as_deref(), Some(&write.body)),
                 Some(&write.citations),
                 Some(&write.findings),
                 &mut out,
@@ -473,9 +518,7 @@ pub fn area_citation_prefix(area_id: &str) -> String {
 /// Every inline citation of `ops`, in order.
 #[must_use]
 pub fn batch_citations(ops: &[GuideOp]) -> Vec<CitationRequest> {
-    ops.iter()
-        .flat_map(|op| inline_citations(op).into_iter().cloned())
-        .collect()
+    ops.iter().flat_map(inline_citations).collect()
 }
 
 /// The outline, citations and retired ids a write changes: a version's or an area's.
@@ -1021,6 +1064,8 @@ fn build(
                 children,
                 state: SectionState::Planned,
                 refreshed_from: None,
+                body_format: bcode_code_review_models::BodyFormat::Markdown,
+                parts: Vec::new(),
                 checks: Vec::new(),
             })
         })
@@ -1311,22 +1356,20 @@ fn put_section<'c>(
     if !exists {
         fresh_section_id(doc, &write.id)?;
     }
-    let listed = match &write.citations {
-        Some(cites) => Some(resolve_cites(doc, cites, index, checks, outcome)?),
-        None => None,
-    };
+    let listed = write
+        .citations
+        .as_ref()
+        .map(|cites| resolve_cites(doc, cites, index, checks, outcome))
+        .transpose()?;
     let empty = Vec::new();
     let token_ids = listed.as_ref().unwrap_or(&empty);
-    let findings = match &write.findings {
-        Some(findings) => Some(resolve_findings(
-            doc, findings, token_ids, index, checks, outcome,
-        )?),
-        None => None,
-    };
-    let body = match &write.body {
-        Some(body) => Some(rewrite_tokens(body, token_ids)?),
-        None => None,
-    };
+    let findings = write
+        .findings
+        .as_ref()
+        .map(|findings| resolve_findings(doc, findings, token_ids, index, checks, outcome))
+        .transpose()?;
+    let (format, body) = write_body(doc, write, token_ids, index, checks, outcome)?;
+    let listed = with_body_citations(listed, body.as_ref(), &format);
     if exists {
         let section = find_mut(doc.outline, &write.id)
             .ok_or_else(|| invalid(format!("no section {}", write.id)))?;
@@ -1341,7 +1384,9 @@ fn put_section<'c>(
             section.title.clone_from(title);
         }
         if let Some(body) = body {
-            section.body = body;
+            section.body = body.text;
+            section.parts = body.parts;
+            section.body_format = format;
         }
         if let Some(listed) = listed {
             section.citations = listed;
@@ -1386,13 +1431,13 @@ fn put_section<'c>(
                 .ok_or_else(|| {
                     invalid(format!("{} is a new section and needs a title", write.id))
                 })?,
-            body: body.unwrap_or_default(),
             findings: findings.unwrap_or_default(),
             citations: listed.unwrap_or_default(),
             children: Vec::new(),
             state: provisional.unwrap_or(SectionState::Written),
             refreshed_from: None,
             checks: Vec::new(),
+            ..Body::section(body, format)
         };
         insert(
             doc.outline,
@@ -1445,6 +1490,7 @@ fn add_expansion(
         key: None,
         title: Some(write.title.clone()),
         body: Some(write.body.clone()),
+        body_format: write.body_format.clone(),
         citations: Some(write.citations.clone()),
         findings: Some(write.findings.clone()),
     };
@@ -1460,6 +1506,175 @@ fn add_expansion(
             thread_id: None,
         }),
     )
+}
+
+/// A written body: its stored text, and for HTML its citations and parts.
+struct Body {
+    text: String,
+    citations: Vec<String>,
+    parts: Vec<bcode_code_review_models::SectionPart>,
+}
+
+impl Body {
+    /// A section holding `body` (in `format`) and nothing else; markdown and empty without one.
+    fn section(body: Option<Self>, format: BodyFormat) -> Section {
+        let (text, parts, body_format) = body.map_or_else(
+            || (String::new(), Vec::new(), BodyFormat::Markdown),
+            |body| (body.text, body.parts, format),
+        );
+        Section {
+            id: String::new(),
+            kind: SectionKind::Note,
+            title: String::new(),
+            body: text,
+            body_format,
+            parts,
+            findings: Vec::new(),
+            citations: Vec::new(),
+            children: Vec::new(),
+            state: SectionState::Written,
+            refreshed_from: None,
+            checks: Vec::new(),
+        }
+    }
+}
+
+/// The body format named `name`.
+fn parse_format(name: &str) -> Result<BodyFormat, (&'static str, String)> {
+    match BodyFormat::from(name.to_ascii_lowercase()) {
+        BodyFormat::Unknown(other) => Err(invalid(format!(
+            "unknown body_format {other:?}; use markdown or html"
+        ))),
+        format => Ok(format),
+    }
+}
+
+/// A section's citations: `listed`, then for an HTML body the body's not listed (an HTML body
+/// defines its section's citations).
+fn with_body_citations(
+    listed: Option<Vec<String>>,
+    body: Option<&Body>,
+    format: &BodyFormat,
+) -> Option<Vec<String>> {
+    match body {
+        Some(body) if format.is_html() => {
+            let mut ids = listed.unwrap_or_default();
+            for id in &body.citations {
+                if !ids.contains(id) {
+                    ids.push(id.clone());
+                }
+            }
+            Some(ids)
+        }
+        _ => listed,
+    }
+}
+
+/// The format of `write`'s section (given, else the section's own, else markdown) and its body
+/// in stored form, its HTML citation elements resolved with the next of `checks`.
+fn write_body<'c>(
+    doc: &mut Doc<'_>,
+    write: &SectionWrite,
+    token_ids: &[String],
+    index: usize,
+    checks: &mut impl Iterator<Item = &'c CitationCheck>,
+    outcome: &mut ApplyOutcome,
+) -> Result<(BodyFormat, Option<Body>), (&'static str, String)> {
+    let body_checks: Vec<&CitationCheck> =
+        (0..body_requests(write.body_format.as_deref(), write.body.as_deref()).len())
+            .map(|_| {
+                checks
+                    .next()
+                    .ok_or_else(|| invalid("a citation was not checked"))
+            })
+            .collect::<Result<_, _>>()?;
+    let format = match write.body_format.as_deref().map(str::trim) {
+        None => find_section(doc.outline, &write.id).map(|section| section.body_format.clone()),
+        Some(format) => Some(parse_format(format)?),
+    }
+    .unwrap_or_default();
+    let body = match (&write.body, &format) {
+        (Some(body), BodyFormat::Markdown) => Some(Body {
+            text: rewrite_tokens(body, token_ids)?,
+            citations: Vec::new(),
+            parts: Vec::new(),
+        }),
+        (Some(body), BodyFormat::Html) => Some(html_body(
+            doc,
+            body,
+            token_ids,
+            &mut body_checks.into_iter(),
+            index,
+            outcome,
+        )?),
+        (Some(_), BodyFormat::Unknown(name)) => {
+            return Err(invalid(format!(
+                "{} has a {name} body, which this writer cannot write; give body_format markdown or html with the body",
+                write.id
+            )));
+        }
+        (None, _) => None,
+    };
+    Ok((format, body))
+}
+
+/// An HTML body in its stored form: its citation elements resolved against the guide's
+/// citations (`ref` ids, positions in `listed`, and inline citations stored with `checks`).
+fn html_body<'c>(
+    doc: &mut Doc<'_>,
+    body: &str,
+    listed: &[String],
+    checks: &mut impl Iterator<Item = &'c CitationCheck>,
+    index: usize,
+    outcome: &mut ApplyOutcome,
+) -> Result<Body, (&'static str, String)> {
+    let resolved = html::resolve(body, &mut |cite| match cite {
+        CiteElement::Id(id) => {
+            let qualified = format!("{}{id}", doc.id_prefix);
+            Ok(if doc.citations.contains_key(id) {
+                Some(id.clone())
+            } else if doc.citations.contains_key(&qualified) {
+                Some(qualified)
+            } else {
+                None
+            })
+        }
+        CiteElement::Position(position) => listed
+            .get(position.wrapping_sub(1))
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "the body cites ref=\"{position}\", but the operation lists {} citations",
+                    listed.len()
+                )
+            }),
+        CiteElement::Inline(inline) => {
+            let check = checks
+                .next()
+                .ok_or_else(|| "a citation was not checked".to_owned())?;
+            store_citation(doc, inline.id.as_deref(), check, index, outcome)
+                .map(Some)
+                .map_err(|(_, message)| message)
+        }
+        CiteElement::Invalid(why) => Err(why.clone()),
+    })
+    .map_err(invalid)?;
+    Ok(Body {
+        text: resolved.body,
+        citations: resolved.citations,
+        parts: resolved.parts,
+    })
+}
+
+/// The citation ids a section's body names: markdown tokens, or HTML citation elements.
+#[must_use]
+pub fn section_body_ids(section: &Section) -> Vec<String> {
+    match section.body_format {
+        BodyFormat::Markdown => body_tokens(&section.body),
+        BodyFormat::Html => html::body_citation_ids(&section.body),
+        BodyFormat::Unknown(_) => Vec::new(),
+    }
 }
 
 /// The citation ids a body's tokens name.
@@ -1486,7 +1701,7 @@ fn prune_citations(outline: &[Section], citations: &mut BTreeMap<String, Citatio
     let mut used: BTreeSet<String> = BTreeSet::new();
     for section in all_sections(outline) {
         used.extend(section.cited_ids().into_iter().map(str::to_owned));
-        used.extend(body_tokens(&section.body));
+        used.extend(section_body_ids(section));
         for check in &section.checks {
             used.extend(check.citations.iter().cloned());
         }

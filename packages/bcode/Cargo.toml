@@ -181,7 +181,11 @@ distribution = [
 embedded-plugins = ["dep:bcode_plugin"]
 evaluation = ["dep:bcode_eval"]
 fail-on-warnings = []
-html-pages = ["cli", "bcode_cli/html-pages"]
+html-pages = [
+    "bcode_bundled_plugins?/code-review-html-pages",
+    "bcode_cli/html-pages",
+    "cli",
+]
 metrics = ["dep:bcode_metrics", "dep:tracing-subscriber"]
 openai-compatible-provider = ["dep:bcode_openai_compatible_provider_plugin"]
 opentelemetry = ["dep:tracing-opentelemetry"]

@@ -518,7 +518,11 @@ and how it works, then the evidence for it. Read what your part needs with the c
 tools until you understand it. Explain what the code means and how its pieces fit together \
 rather than narrating it line by line; use ```mermaid flowcharts or sequence diagrams of the \
 real components and data flow, and markdown tables (before → after, what each piece adds), \
-which render in the review panel. Cite every claim with exact lines and a short `quote` copied \
+which render in the review panel. When a section is visual (a structured before/after table, a \
+layer map, an SVG diagram), write it as HTML with body_format html: cite with <bc-cite \
+ref=\"c3\">words</bc-cite> or inline <bc-cite file lines side quote>, link files with <bc-file \
+path line>, and design for both the terminal and a browser (semantic elements, tables, \
+flex/grid, SVG with alt text, no scripts); the guide's template says more in `writing`. Cite every claim with exact lines and a short `quote` copied \
 from them. For an area, send exactly one code_review.guide.write with a single area_result \
 operation (area_id as given) holding your sections as the message describes; it may be sent \
 again to correct it. For a layer, write that layer's own guide as the message says \
@@ -591,7 +595,12 @@ user names (\"using the security template\") in `template` for plan and start; t
 code_review.guide.write per section (put_section with its body and citations), so the reviewer \
 sees sections fill in; finally set_status complete. Use ```mermaid flowcharts or sequence \
 diagrams of the real components and data flow, and markdown tables for before → after and \
-for what each layer adds: both render in the review panel. Explain what the code means rather \
+for what each layer adds: both render in the review panel. A section may instead be HTML \
+(body_format html) when it is visual, such as a structured before/after table, a layer map or \
+an SVG diagram; follow the template's `writing` (the start answer has it) for the bc-cite, \
+bc-file and bc-section elements and for designing for both the terminal and a browser. With \
+the page template (\"as one page\", \"as a web page\") the whole guide is one HTML page section \
+whose <bc-section> parts are its outline. Explain what the code means rather \
 than narrating the diff line by line. Cite every claim with exact lines and a short `quote` \
 copied from them; when a write reports citation problems, fix the citation with the \
 suggestion given instead of dropping it. Never restructure a written guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \

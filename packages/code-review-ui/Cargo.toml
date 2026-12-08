@@ -23,6 +23,7 @@ bcode_ipc = { workspace = true }
 bcode_keymap = { workspace = true }
 bcode_markdown_render = { workspace = true }
 bcode_model = { workspace = true }
+bcode_page = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
 bcode_session_view_models = { workspace = true }
@@ -31,6 +32,9 @@ bcode_tool_models = { workspace = true }
 bcode_tui_components = { workspace = true, features = ["diff-viewer"] }
 bcode_tui_theme = { workspace = true, features = ["components"] }
 bmux_color = { workspace = true }
+bmux_html = { workspace = true }
+bmux_html_models = { workspace = true }
+bmux_html_view = { workspace = true }
 bmux_keyboard = { workspace = true }
 bmux_text_edit = { workspace = true }
 bmux_tui = { workspace = true, features = ["terminal-io"] }
@@ -79,8 +83,11 @@ toml = { workspace = true }
 bcode_agent_policy          = { workspace = true }
 bcode_code_review           = { workspace = true, features = ["testing"] }
 bcode_default_agents_plugin = { workspace = true }
+bmux_html                   = { workspace = true, features = ["simulator"] }
 tempfile                    = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+# Lay HTML guide sections out with the Blitz engine (without it they show their text).
+html-pages = ["bmux_html/blitz", "bmux_html/resvg"]

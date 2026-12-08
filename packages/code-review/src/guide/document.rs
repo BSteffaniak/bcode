@@ -2,10 +2,12 @@
 //! fingerprints for reviewed marks.
 
 use bcode_code_review_models::{
-    Citation, GuideArea, GuideThread, GuideVersion, MAX_GUIDE_CITATIONS, MAX_GUIDE_DOCUMENT_BYTES,
-    MAX_GUIDE_EXCERPT_BYTES, MAX_GUIDE_FINDING_BYTES, MAX_GUIDE_QUESTION_BYTES,
-    MAX_GUIDE_SECTION_BODY_BYTES, MAX_GUIDE_SECTIONS, MAX_GUIDE_TITLE_BYTES,
-    REVIEW_GUIDE_SCHEMA_VERSION, Section, all_sections,
+    BodyFormat, Citation, GUIDE_PAGE_SECTION_KEY, GuideArea, GuideThread, GuideVersion,
+    MAX_GUIDE_CITATIONS, MAX_GUIDE_DOCUMENT_BYTES, MAX_GUIDE_EXCERPT_BYTES,
+    MAX_GUIDE_FINDING_BYTES, MAX_GUIDE_HTML_SECTION_BODY_BYTES, MAX_GUIDE_PAGE_BODY_BYTES,
+    MAX_GUIDE_QUESTION_BYTES, MAX_GUIDE_SECTION_BODY_BYTES, MAX_GUIDE_SECTION_PARTS,
+    MAX_GUIDE_SECTIONS, MAX_GUIDE_TITLE_BYTES, REVIEW_GUIDE_SCHEMA_VERSION, Section, SectionKind,
+    all_sections,
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,14 +203,24 @@ pub fn check_document(
         }
         let owner = || format!("section {}", section.id);
         bounded("the title", owner, &section.title, MAX_GUIDE_TITLE_BYTES)?;
-        bounded(
-            "the body",
-            owner,
-            &section.body,
-            MAX_GUIDE_SECTION_BODY_BYTES,
-        )?;
+        bounded("the body", owner, &section.body, body_limit(section))?;
         for id in &section.citations {
             known(&owner, id)?;
+        }
+        if section.parts.len() > MAX_GUIDE_SECTION_PARTS {
+            return Err(GuideDocumentError::FieldTooLarge {
+                what: "the parts",
+                owner: owner(),
+                bytes: section.parts.len(),
+                max: MAX_GUIDE_SECTION_PARTS,
+            });
+        }
+        for part in &section.parts {
+            let owner = || format!("part {} of section {}", part.id, section.id);
+            bounded("the title", owner, &part.title, MAX_GUIDE_TITLE_BYTES)?;
+            for id in &part.citations {
+                known(&owner, id)?;
+            }
         }
         for finding in &section.findings {
             if finding.id.is_empty() {
@@ -236,6 +248,18 @@ pub fn check_document(
         return Err(GuideDocumentError::TooLarge { bytes });
     }
     Ok(())
+}
+
+/// Most bytes of `section`'s body: a guide's page section holds the whole guide as HTML, other
+/// HTML bodies leave room for markup.
+fn body_limit(section: &Section) -> usize {
+    match (&section.body_format, &section.kind) {
+        (BodyFormat::Html, SectionKind::Topic { key }) if key == GUIDE_PAGE_SECTION_KEY => {
+            MAX_GUIDE_PAGE_BODY_BYTES
+        }
+        (BodyFormat::Html, _) => MAX_GUIDE_HTML_SECTION_BODY_BYTES,
+        _ => MAX_GUIDE_SECTION_BODY_BYTES,
+    }
 }
 
 /// The document's size as stored JSON.
@@ -272,8 +296,22 @@ fn bounded(
 /// section is no longer reviewed.
 #[must_use]
 pub fn section_fingerprint(section: &Section, citations: &BTreeMap<String, Citation>) -> String {
+    citations_fingerprint(&section.cited_ids(), citations)
+}
+
+/// Fingerprint of the code an outline entry cites: a section (see [`section_fingerprint`]) or a
+/// part of an HTML body (`s1#overview`), its own citations. `None` when `version` has no such
+/// entry.
+#[must_use]
+pub fn entry_fingerprint(version: &GuideVersion, entry_id: &str) -> Option<String> {
+    version
+        .entry_citations(entry_id)
+        .map(|ids| citations_fingerprint(&ids, &version.citations))
+}
+
+fn citations_fingerprint(ids: &[&str], citations: &BTreeMap<String, Citation>) -> String {
     let mut hasher = Sha256::new();
-    for id in section.cited_ids() {
+    for &id in ids {
         hasher.update(id.as_bytes());
         hasher.update(b"\0");
         if let Some(citation) = citations.get(id) {
@@ -305,6 +343,8 @@ mod tests {
             children: Vec::new(),
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }
     }

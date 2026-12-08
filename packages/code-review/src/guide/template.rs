@@ -3,9 +3,10 @@
 //! Every guide has core sections (purpose, scope, reading order); adaptive sections from the
 //! catalog are included only with cited evidence. Built-in templates are `default` (explainer
 //! first: what the change does, before → after, how it works, a layer map for stacks and key
-//! concepts, then the walkthrough), `explain` (file-set and repository reviews with no diff)
-//! and `freeform` (only purpose is required); configured templates extend them (see
-//! [`super::config`]).
+//! concepts, then the walkthrough), `explain` (file-set and repository reviews with no diff),
+//! `freeform` (only purpose is required) and `page` (the whole guide as one HTML page whose
+//! `<bc-section>` parts are its outline); configured templates extend them (see
+//! [`super::config`]). Sections of every template may use HTML bodies.
 
 use super::config::{GuideConfig, TemplateSection};
 use bcode_code_review_models::SectionKind;
@@ -25,6 +26,32 @@ pub const HOW_IT_WORKS: &str = "how_it_works";
 pub const LAYER_MAP: &str = "layer_map";
 /// Section key of the key concepts section.
 pub const KEY_CONCEPTS: &str = "key_concepts";
+/// Section key of the single section of a guide written as one HTML page.
+pub const PAGE: &str = bcode_code_review_models::GUIDE_PAGE_SECTION_KEY;
+
+/// How any section may be written as HTML: when to choose it, the bridge elements, and designing
+/// for the terminal and the browser.
+pub const HTML_BODY_GUIDANCE: &str = "A section body is markdown by default. Write it as HTML \
+(body_format html) when the explanation is visual: before/after tables with structure markdown \
+cannot hold, layer maps, side-by-side comparisons, or inline SVG diagrams. Keep prose-only \
+sections markdown. In HTML, cite with <bc-cite ref=\"c3\">the claim's words</bc-cite> (an \
+existing citation id, or ref=\"2\" for the second entry of the operation's citations) or inline \
+with <bc-cite file=\"path\" lines=\"10-20\" side=\"new\" quote=\"text at those lines\">the claim's \
+words</bc-cite>; inline citations are checked and stored like the citations list, and an \
+unverified one is kept and marked. Link a file with <bc-file path=\"path\" line=\"10\">text</bc-file>. \
+The page renders in the terminal (text, borders, tables and colors as cells; SVG and images as \
+terminal images where the terminal can show them) and in a browser: prefer semantic elements, \
+tables, flex and grid with relative units, give every SVG and image alt text or a figcaption, \
+use no scripts, and do not rely on fixed pixel widths or hover.";
+
+/// How a guide written as one HTML page is written.
+pub const PAGE_GUIDANCE: &str = "Write the whole guide as one page section: put_section with \
+kind page, body_format html and the page as the body. Structure it with <bc-section \
+id=\"overview\" title=\"Overview\">...</bc-section> elements: each becomes an entry of the \
+guide's outline that the reviewer steps through, and its citations are the ones inside it, so a \
+stale citation marks its part stale. Write each part's visible heading yourself. Teach first \
+(what the change does, before → after, how it works, a layer map for stacks, key concepts), \
+then walk through the evidence in the order that builds understanding, citing every claim.";
 
 /// Sections the `default` template explains the change with before its walkthrough: key,
 /// title, what it should say, and when it applies (empty for always).
@@ -32,8 +59,8 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
     (
         BEFORE_AFTER,
         "Before → after",
-        "The behavior before and after the change as a markdown table (or a mermaid diagram), \
-         each row cited.",
+        "The behavior before and after the change as a table (markdown, or HTML for richer \
+         structure) or a mermaid diagram, each row cited.",
         "",
     ),
     (
@@ -48,7 +75,7 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
         LAYER_MAP,
         "Layer map",
         "Stack guides only: what each layer (pull request) adds and what it builds on, as a \
-         table or a mermaid diagram, covering every layer.",
+         table, an HTML layer map or a mermaid diagram, covering every layer.",
         "stack",
     ),
     (
@@ -60,7 +87,7 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
 ];
 
 /// The built-in templates.
-pub const BUILT_IN: [&str; 3] = ["default", "explain", "freeform"];
+pub const BUILT_IN: [&str; 4] = ["default", "explain", "freeform", "page"];
 
 /// Adaptive sections: included only with cited evidence.
 pub const ADAPTIVE_SECTIONS: [(&str, &str); 15] = [
@@ -115,6 +142,9 @@ pub struct ResolvedTemplate {
     pub sections: Vec<TemplateSectionView>,
     /// Adaptive section keys and titles, included only with cited evidence.
     pub adaptive_sections: Vec<SectionChoice>,
+    /// How its sections are written: when to use HTML bodies and the elements they use, and for
+    /// the `page` template how the one page is structured.
+    pub writing: String,
 }
 
 /// A template section as a guide writer sees it.
@@ -198,6 +228,7 @@ fn built_in(name: &str) -> Option<ResolvedTemplate> {
     };
     Some(match name {
         "default" => ResolvedTemplate {
+            writing: HTML_BODY_GUIDANCE.to_owned(),
             name: name.to_owned(),
             required_sections: [
                 PURPOSE,
@@ -225,6 +256,7 @@ fn built_in(name: &str) -> Option<ResolvedTemplate> {
             adaptive_sections: adaptive(),
         },
         "explain" => ResolvedTemplate {
+            writing: HTML_BODY_GUIDANCE.to_owned(),
             name: name.to_owned(),
             required_sections: core(),
             sections: EXPLAIN_SECTIONS
@@ -239,10 +271,25 @@ fn built_in(name: &str) -> Option<ResolvedTemplate> {
             adaptive_sections: adaptive(),
         },
         "freeform" => ResolvedTemplate {
+            writing: HTML_BODY_GUIDANCE.to_owned(),
             name: name.to_owned(),
             required_sections: vec![PURPOSE.to_owned()],
             sections: Vec::new(),
             adaptive_sections: adaptive(),
+        },
+        "page" => ResolvedTemplate {
+            writing: format!("{PAGE_GUIDANCE} {HTML_BODY_GUIDANCE}"),
+            name: name.to_owned(),
+            required_sections: vec![PAGE.to_owned()],
+            sections: vec![TemplateSectionView {
+                key: PAGE.to_owned(),
+                title: "Guide".to_owned(),
+                prompt: "The whole guide as one HTML page (body_format html), its parts \
+                         <bc-section> elements."
+                    .to_owned(),
+                when: Vec::new(),
+            }],
+            adaptive_sections: Vec::new(),
         },
         _ => return None,
     })
@@ -343,6 +390,21 @@ mod tests {
         );
         let freeform = resolve_template(&config, Some("freeform"), false).expect("freeform");
         assert_eq!(freeform.required_sections, ["purpose"]);
+        assert!(
+            default.writing.contains("body_format html") && default.writing.contains("<bc-cite"),
+            "every template tells writers when and how to write HTML bodies"
+        );
+        let page = resolve_template(&config, Some("page"), false).expect("page");
+        assert_eq!(page.required_sections, ["page"]);
+        assert!(
+            page.writing.contains("<bc-section") && page.writing.contains("kind page"),
+            "the page template says how the one page is structured: {}",
+            page.writing
+        );
+        assert!(
+            page.adaptive_sections.is_empty(),
+            "the page holds every topic"
+        );
         let explain = resolve_template(&config, None, true).expect("explain");
         assert_eq!(
             explain.name, "explain",

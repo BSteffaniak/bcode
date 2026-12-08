@@ -119,6 +119,22 @@ pub(super) struct GuideUi {
     pub(super) fan_out: super::guide_fanout::FanOutUi,
     /// The layer whose guide the panel last followed (`guide.follow_layer`).
     pub(super) followed_layer: Option<String>,
+    /// HTML section bodies laid out for the panel.
+    pub(super) html: crate::guide::html_body::GuideHtml,
+    /// The part anchor the panel last scrolled to.
+    pub(super) anchored: RefCell<Option<String>>,
+    /// The UI host the panel's HTML layouts run on (the one the surface is polled with).
+    pub(super) layout_host: Option<LayoutHost>,
+}
+
+/// The UI host HTML layouts run on.
+#[derive(Clone)]
+pub(super) struct LayoutHost(pub(super) std::sync::Arc<dyn crate::host::ReviewHost>);
+
+impl std::fmt::Debug for LayoutHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LayoutHost")
+    }
 }
 
 /// Which guide the next load shows.
@@ -162,6 +178,9 @@ impl GuideUi {
             view: None,
             grant: None,
             grant_epoch: 0,
+            html: crate::guide::html_body::GuideHtml::new(),
+            anchored: RefCell::new(None),
+            layout_host: None,
         }
     }
 }
@@ -540,6 +559,16 @@ impl ReviewSurface {
                 });
     }
 
+    /// Where the panel's HTML layouts run: the UI host, else the services' host.
+    pub(super) fn guide_layout_runner(&self) -> crate::guide::panel::LayoutRunner<'_> {
+        crate::guide::panel::LayoutRunner::Host(
+            self.guide
+                .layout_host
+                .as_ref()
+                .map_or_else(|| self.services.host(), |host| &*host.0),
+        )
+    }
+
     /// Rebuild what the panel says for `placement` when the guide or the theme changed.
     pub(super) fn sync_guide_model(&mut self, placement: SidePlacement) {
         let placement = if placement == SidePlacement::Bottom {
@@ -555,7 +584,10 @@ impl ReviewSurface {
         let stamp = (
             self.guide.state.revision,
             placement,
-            self.paint_revision ^ self.guide_threads_revision() ^ fan_out.rotate_left(7),
+            self.paint_revision
+                ^ self.guide_threads_revision()
+                ^ fan_out.rotate_left(7)
+                ^ self.guide.html.generation().rotate_left(41),
             self.comparing.active(),
         );
         if self.guide.model_stamp == Some(stamp) {
@@ -584,7 +616,8 @@ impl ReviewSurface {
             .guide
             .model
             .revision
-            .wrapping_add(self.guide_threads_revision().rotate_left(17));
+            .wrapping_add(self.guide_threads_revision().rotate_left(17))
+            .wrapping_add(self.guide.html.generation().rotate_left(29));
         self.guide.empty = self.guide_empty_lines();
     }
 
@@ -898,6 +931,51 @@ impl ReviewSurface {
         }
         self.guide.state.pending = None;
         self.guide_move(&file, &target)
+    }
+
+    /// Go to `path` (at `line`) in the review, from a file link of an HTML section body.
+    fn guide_open_file(&mut self, path: &str, line: Option<u32>, host: &UiContext) {
+        let line = line.unwrap_or(1).max(1);
+        let lines = ReviewLineInterval {
+            start: line,
+            end: line,
+        };
+        let file = self.review.as_ref().and_then(|review| {
+            review
+                .doc
+                .file_keys()
+                .find(|file| file.path == path)
+                .cloned()
+        });
+        let Some(file) = file else {
+            self.set_status(
+                format!("{path} is not in this review"),
+                StatusSeverity::Info,
+            );
+            return;
+        };
+        let target = CiteTarget {
+            citation: String::new(),
+            source_id: None,
+            path: path.to_owned(),
+            side: ReviewLineSide::New,
+            lines,
+            relation: CitationRelation::InReview,
+            revision: RevisionRef::WorkingTree,
+            cited: lines,
+        };
+        if let Some(cursor) = self
+            .review
+            .as_ref()
+            .and_then(|review| review.cursor.clone())
+        {
+            self.guide.state.push_jump(cursor);
+        }
+        let _ = host;
+        if self.guide_move(&file, &target) {
+            self.guide.peek = None;
+            self.focus_document_for_guide();
+        }
     }
 
     /// Select section `entry` and show its citation at `cite` (when it has one).
@@ -1367,6 +1445,15 @@ impl ReviewSurface {
                     });
                     if let Some((entry, cite)) = found {
                         self.guide_show(entry, Some(cite), host);
+                    }
+                }
+                PanelClick::File(path, line) => self.guide_open_file(&path, line, host),
+                PanelClick::Web(url) => {
+                    if let Err(error) = host.host().open_external(&url) {
+                        self.set_status(
+                            format!("Could not open {url}: {}", error.message),
+                            StatusSeverity::Warning,
+                        );
                     }
                 }
                 PanelClick::Previous | PanelClick::Next => {

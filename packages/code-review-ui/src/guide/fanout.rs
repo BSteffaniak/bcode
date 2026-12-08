@@ -304,8 +304,10 @@ pub fn area_prompt(
          components and data flow where one helps); a key_concepts topic section naming the \
          new types and terms it introduces; then step sections in the order that builds \
          understanding, each explaining one idea and citing the lines that show it with exact \
-         quotes. Explain what the code means, not each line it changes. Keep section ids \
-         unique to the area (start them with a1, a2, ...).",
+         quotes. Explain what the code means, not each line it changes. A visual section (a \
+         structured table, an SVG diagram) may be HTML with body_format html, citing with \
+         <bc-cite ref=\"c3\">words</bc-cite> or inline <bc-cite file lines quote>. Keep \
+         section ids unique to the area (start them with a1, a2, ...).",
         area_id = area.area_id,
         title = area.title,
         paths = if area.paths.is_empty() {
@@ -339,7 +341,9 @@ pub fn layer_prompt(
          key_concepts (a glossary of new types and terms), then scope and reading_order (steps \
          in the order that builds understanding, each one idea with the lines that show it); \
          then put_section per section, every one citing exact lines with quotes, and \
-         set_status complete.",
+         set_status complete. A visual section (a structured before/after table, an SVG \
+         diagram) may be HTML with body_format html, citing with <bc-cite> elements as the \
+         guide's template `writing` says.",
         title = area.title,
         source = area.layer.as_deref().unwrap_or(&area.area_id),
     );
@@ -380,7 +384,8 @@ pub fn synthesis_prompt(
                  cited: purpose (\"What this does\": the user-visible behavior), the topics \
                  before_after (a markdown table or ```mermaid diagram of behavior before and \
                  after), how_it_works (a ```mermaid flowchart or sequence diagram of the real \
-                 components and data flow)";
+                 components and data flow; a visual section may be HTML with body_format \
+                 html, citing with <bc-cite> elements)";
     match strategy {
         GuideStrategy::PerLayer => format!(
             "The layer guides are written: {finished}. Write the stack guide {guide_id} \

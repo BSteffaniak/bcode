@@ -8,6 +8,11 @@
 //! * **Export.** "Guide: Export to file" writes the same markdown with the built-in
 //!   `markdown_file` publisher to `.bcode/guides/<guide>-v<N>.md` in the repository; the
 //!   publisher keeps the path inside the repository.
+//! * **Browser.** "Guide: Open in browser" renders the whole version as one HTML page (every
+//!   section, citations linking to their excerpts) and asks the page plugin to serve it on its
+//!   own localhost origin, under the same capability token and content security policy as any
+//!   page (scripts and network off). Without the plugin it writes a self-contained file to the
+//!   temporary directory and opens that.
 //! * **Template.** "Guide: walk me through this review, with a template…" lists the built-in
 //!   and configured templates; choosing one puts the request with that template in the
 //!   assistant's input for the reviewer to add directions.
@@ -53,6 +58,7 @@ impl ReviewSurface {
             "guide_walkthrough_template" => self.open_template_menu(),
             "guide_copy_all" => self.guide_copy_markdown(false),
             "guide_export" => self.guide_export(host),
+            "guide_open_browser" => self.guide_open_browser(host),
             _ => return None,
         }
         Some(Action::Redraw)
@@ -135,6 +141,72 @@ impl ReviewSurface {
         }));
     }
 
+    /// The guide on screen as one HTML page, ready to serve. `None` without a guide.
+    pub(super) fn guide_page(&self) -> Option<bcode_page::models::PageRef> {
+        let active = self.guide.state.active.as_ref()?;
+        let repositories = self
+            .workspace
+            .as_ref()
+            .map(|workspace| forge_repositories(&workspace.sources))
+            .unwrap_or_default();
+        let html = bcode_code_review::guide::export::render_html(
+            &active.version,
+            &ExportOptions {
+                title: &active.guide.title,
+                repositories,
+                links: LinkStyle::Permalink,
+                include_unverified: true,
+                sections: Vec::new(),
+            },
+        );
+        let id = safe_file_name(&format!(
+            "guide-{}-v{}",
+            active.guide.guide_id, active.version.version
+        ));
+        let id = bcode_page::models::PageId::new(
+            id.replace('.', "-").chars().take(64).collect::<String>(),
+        )
+        .or_else(|_| bcode_page::models::PageId::new("guide"))
+        .ok()?;
+        Some(bcode_page::page_ref(
+            id,
+            None,
+            Some(active.guide.title.clone()),
+            guide_page_policy(),
+            &html,
+            &std::collections::BTreeMap::new(),
+        ))
+    }
+
+    /// Open the whole guide in a browser: served by the page plugin, else as a file.
+    fn guide_open_browser(&mut self, host: &UiContext) {
+        let Some(page) = self.guide_page() else {
+            self.no_guide();
+            return;
+        };
+        let services = self.services.clone();
+        let inbox = self.inbox.clone();
+        self.set_status("opening the guide in a browser…", StatusSeverity::Info);
+        host.spawn(Box::pin(async move {
+            let result = open_page(&services, page).await;
+            inbox.push(Message::GuideOpened(result));
+        }));
+    }
+
+    /// Opening the guide in a browser finished: say where, or why it did not.
+    pub(super) fn guide_opened(&mut self, result: Result<String, String>) {
+        match result {
+            Ok(target) => self.set_status(
+                format!("opened the guide in the browser: {target}"),
+                StatusSeverity::Info,
+            ),
+            Err(error) => self.set_status(
+                format!("could not open the guide in a browser: {error}"),
+                StatusSeverity::Warning,
+            ),
+        }
+    }
+
     /// A guide export finished: say where it went, or why it did not.
     pub(super) fn guide_exported(&mut self, result: Result<String, String>) {
         match result {
@@ -192,6 +264,66 @@ impl ReviewSurface {
             StatusSeverity::Info,
         );
     }
+}
+
+/// The policy of a guide page: no scripts, no network, opened in a browser.
+const fn guide_page_policy() -> bcode_page::models::PagePolicy {
+    bcode_page::models::PagePolicy {
+        js: bcode_page::models::ScriptPolicy::Off,
+        network: bcode_page::models::NetworkPolicy::Deny,
+        storage: bcode_page::models::StoragePolicy::Memory,
+        open: bcode_page::models::PageOpen::Browser,
+    }
+}
+
+/// Open `page` in a browser: the page plugin serves it on its own origin (`bcode.page/v1`
+/// `serve`), or, when no plugin serves pages, a self-contained export in the temporary
+/// directory. Returns what was opened.
+async fn open_page(
+    services: &ReviewServices,
+    page: bcode_page::models::PageRef,
+) -> Result<String, String> {
+    use bcode_page::models::{
+        OP_SERVE_PAGE, PAGE_PLUGIN_ID, PAGE_SERVICE_INTERFACE_ID, ServePageRequest,
+        ServePageResponse,
+    };
+    let host = services.host();
+    let serving = host
+        .plugins_serving(PAGE_SERVICE_INTERFACE_ID.to_owned())
+        .await
+        .unwrap_or_default();
+    let served = if serving.iter().any(|plugin| plugin == PAGE_PLUGIN_ID)
+        && let Ok(payload) = serde_json::to_vec(&ServePageRequest { page: page.clone() })
+        && let Ok(response) = host
+            .invoke_plugin(
+                PAGE_PLUGIN_ID.to_owned(),
+                PAGE_SERVICE_INTERFACE_ID.to_owned(),
+                OP_SERVE_PAGE.to_owned(),
+                payload,
+            )
+            .await
+    {
+        serde_json::from_slice::<ServePageResponse>(&response)
+            .ok()
+            .map(|response| response.url)
+    } else {
+        None
+    };
+    let target = if let Some(url) = served {
+        url
+    } else {
+        let html = page
+            .html
+            .as_deref()
+            .ok_or_else(|| "the guide is too large to open as one page".to_owned())?;
+        let file = std::env::temp_dir().join(format!("bcode-{}.html", page.page_id));
+        let export =
+            bcode_page::export_html(html, &std::collections::BTreeMap::new(), &page.policy);
+        std::fs::write(&file, export).map_err(|error| error.to_string())?;
+        format!("file://{}", file.display())
+    };
+    host.open_external(&target).map_err(|error| error.message)?;
+    Ok(target)
 }
 
 /// Submit `markdown` to the markdown file publisher at `file` (relative to the repository).

@@ -10,12 +10,14 @@
 //!   the panel and the card show.
 //! * [`panel`]: the read-only guide panel (outline and current section) and the context peek of
 //!   cited code outside the review.
+//! * [`html_body`]: HTML section bodies laid out off the draw path for the panel.
 //!
 //! The guide is read here, never written: guides are written through the review plugin's
 //! `code_review.guide.*` tools.
 
 pub mod card;
 pub mod fanout;
+pub mod html_body;
 pub mod marks;
 pub mod panel;
 pub mod state;

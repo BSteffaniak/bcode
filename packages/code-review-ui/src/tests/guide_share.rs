@@ -101,7 +101,8 @@ fn a_walkthrough_template_is_chosen_from_a_menu_and_waits_for_directions() {
         [
             "guide_template:default",
             "guide_template:explain",
-            "guide_template:freeform"
+            "guide_template:freeform",
+            "guide_template:page"
         ]
     );
     setup.scenario.key("down");

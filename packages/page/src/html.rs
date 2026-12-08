@@ -183,12 +183,23 @@ enum Decision {
     Drop,
     /// Emit this markup instead of the element and its content.
     Replace(String),
+    /// Emit this markup instead of the start tag only (content stays).
+    Markup(String),
 }
 
 trait Visitor {
     fn start_tag(&mut self, tag: &mut Tag) -> Decision;
     fn text(&mut self, _element: Option<&str>, text: &str) -> Option<String> {
         let _ = text;
+        None
+    }
+    /// Markup to emit instead of the end tag `name` (`None` keeps it).
+    fn end_tag(&mut self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+    /// Markup to append once the document ends.
+    fn finish(&mut self) -> Option<String> {
         None
     }
 }
@@ -294,6 +305,10 @@ impl TokenSink for Sink<'_> {
                             state
                         }
                         Decision::Drop => raw_state_of(&name, tag.self_closing),
+                        Decision::Markup(markup) => {
+                            out.push_str(&markup);
+                            raw_state_of(&name, tag.self_closing)
+                        }
                         Decision::Replace(markup) => {
                             out.push_str(&markup);
                             if !tag.self_closing && !VOID.contains(&name.as_str()) {
@@ -308,7 +323,9 @@ impl TokenSink for Sink<'_> {
                     if self.raw.borrow().as_deref() == Some(name.as_str()) {
                         *self.raw.borrow_mut() = None;
                     }
-                    if name != "base" {
+                    if let Some(markup) = self.visitor.borrow_mut().end_tag(&name) {
+                        out.push_str(&markup);
+                    } else if name != "base" {
                         write_tag(&mut out, &tag);
                     }
                     TokenSinkResult::Continue
@@ -383,7 +400,11 @@ fn rewrite(html: &str, visitor: &mut dyn Visitor) -> String {
     queue.push_back(StrTendril::from_slice(html));
     while tokenizer.feed(&queue) == TokenizerResult::Script(()) {}
     tokenizer.end();
-    tokenizer.sink.out.into_inner()
+    let mut out = tokenizer.sink.out.into_inner();
+    if let Some(tail) = tokenizer.sink.visitor.into_inner().finish() {
+        out.push_str(&tail);
+    }
+    out
 }
 
 fn attribute<'t>(tag: &'t Tag, name: &str) -> Option<&'t str> {
@@ -583,6 +604,147 @@ pub fn replace_element(html: &str, id: &str, replacement: &str) -> Option<String
     };
     let out = rewrite(html, &mut patcher);
     patcher.found.then_some(out)
+}
+
+/// Prefix of bridge element names (`bc-cite`, `bc-file`, `bc-section`).
+pub const BRIDGE_PREFIX: &str = "bc-";
+
+/// A bridge element (`bc-*`) as a [`BridgeRewriter`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BridgeElement {
+    /// Element name, lowercase (`bc-cite`).
+    pub name: String,
+    /// Attributes by lowercase name (the first of repeated names), values as written.
+    pub attributes: BTreeMap<String, String>,
+    /// Position among the document's bridge elements, from 0, in document order.
+    pub index: usize,
+}
+
+impl BridgeElement {
+    /// The attribute `name`, trimmed, when present and not empty.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .get(name)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+    }
+}
+
+/// Rewrites the bridge elements of a document (see [`rewrite_bridge`]).
+pub trait BridgeRewriter {
+    /// The start of `element`: markup emitted instead of its start tag, or `None` to keep it.
+    fn start(&mut self, element: &BridgeElement) -> Option<String>;
+
+    /// The end of `element` (its end tag, an enclosing element's end, or the end of the
+    /// document when it was never closed): markup emitted instead of its end tag, or `None`
+    /// to write `</name>`.
+    fn end(&mut self, element: &BridgeElement) -> Option<String>;
+
+    /// Text outside raw-text elements, as decoded; `inside` is the innermost open bridge
+    /// element.
+    fn text(&mut self, inside: Option<&BridgeElement>, text: &str) {
+        let _ = (inside, text);
+    }
+}
+
+struct Bridge<'r> {
+    rewriter: &'r mut dyn BridgeRewriter,
+    open: Vec<BridgeElement>,
+    count: usize,
+}
+
+impl Bridge<'_> {
+    fn close(&mut self, element: &BridgeElement) -> String {
+        self.rewriter
+            .end(element)
+            .unwrap_or_else(|| format!("</{}>", element.name))
+    }
+}
+
+impl Visitor for Bridge<'_> {
+    fn start_tag(&mut self, tag: &mut Tag) -> Decision {
+        if !tag.name.starts_with(BRIDGE_PREFIX) {
+            return Decision::Keep;
+        }
+        let mut attributes = BTreeMap::new();
+        for attr in &tag.attrs {
+            attributes
+                .entry(attr.name.local.to_string())
+                .or_insert_with(|| attr.value.to_string());
+        }
+        let element = BridgeElement {
+            name: tag.name.to_string(),
+            attributes,
+            index: self.count,
+        };
+        self.count += 1;
+        let start = self.rewriter.start(&element);
+        // A bridge element is never void: `<bc-cite ... />` is an empty element.
+        if tag.self_closing {
+            let mut open = tag.clone();
+            open.self_closing = false;
+            let mut markup = start.unwrap_or_else(|| {
+                let mut markup = String::new();
+                write_tag(&mut markup, &open);
+                markup
+            });
+            markup.push_str(&self.close(&element));
+            return Decision::Markup(markup);
+        }
+        self.open.push(element);
+        start.map_or(Decision::Keep, Decision::Markup)
+    }
+
+    fn text(&mut self, element: Option<&str>, text: &str) -> Option<String> {
+        if element.is_none() {
+            self.rewriter.text(self.open.last(), text);
+        }
+        None
+    }
+
+    fn end_tag(&mut self, name: &str) -> Option<String> {
+        if !name.starts_with(BRIDGE_PREFIX) {
+            return None;
+        }
+        // A stray end tag is dropped; one closing an outer element closes the inner ones too.
+        let Some(position) = self.open.iter().rposition(|open| open.name == name) else {
+            return Some(String::new());
+        };
+        let mut markup = String::new();
+        while self.open.len() > position {
+            let Some(element) = self.open.pop() else {
+                break;
+            };
+            markup.push_str(&self.close(&element));
+        }
+        Some(markup)
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        let mut markup = String::new();
+        while let Some(element) = self.open.pop() {
+            markup.push_str(&self.close(&element));
+        }
+        (!markup.is_empty()).then_some(markup)
+    }
+}
+
+/// Rewrite the bridge elements (`bc-*`) of `html` with `rewriter`, keeping everything else
+/// as the tokenizer saw it.
+///
+/// Elements inside raw-text elements (`<script>`, `<style>`, ...) are text, not elements.
+/// Every bridge element is closed exactly once: a self-closing tag (`<bc-cite ... />`) is an
+/// empty element, an end tag closes the inner bridge elements still open, a stray bridge end
+/// tag is dropped, and elements open at the end of the document are closed there.
+#[must_use]
+pub fn rewrite_bridge(html: &str, rewriter: &mut dyn BridgeRewriter) -> String {
+    let mut bridge = Bridge {
+        rewriter,
+        open: Vec::new(),
+        count: 0,
+    };
+    rewrite(html, &mut bridge)
 }
 
 /// Text content and title of a document.
@@ -824,5 +986,73 @@ mod tests {
         assert!(out.contains("url(\"data:image/png;base64,AA\")"));
         let headless = inline_assets("<p>x</p>", &assets, Some("<meta x>"));
         assert!(headless.starts_with("<meta x><p>"));
+    }
+
+    /// Records bridge elements and wraps them in brackets naming their attributes.
+    #[derive(Default)]
+    struct Recorder {
+        seen: Vec<(String, usize)>,
+        text: Vec<(Option<String>, String)>,
+    }
+
+    impl BridgeRewriter for Recorder {
+        fn start(&mut self, element: &BridgeElement) -> Option<String> {
+            self.seen.push((element.name.clone(), element.index));
+            Some(format!(
+                "[{}{}",
+                element.name,
+                element
+                    .attribute("ref")
+                    .map(|value| format!(" {value}"))
+                    .unwrap_or_default()
+            ))
+        }
+
+        fn end(&mut self, element: &BridgeElement) -> Option<String> {
+            Some(format!("/{}]", element.name))
+        }
+
+        fn text(&mut self, inside: Option<&BridgeElement>, text: &str) {
+            self.text
+                .push((inside.map(|element| element.name.clone()), text.to_owned()));
+        }
+    }
+
+    #[test]
+    fn bridge_elements_are_rewritten_and_always_closed_once() {
+        let mut recorder = Recorder::default();
+        let out = rewrite_bridge(
+            "<p>a <bc-cite REF=\"c1\" ref=\"x\">one</bc-cite> <bc-cite ref=\"c2\"/>\
+             <bc-section id=s><bc-cite ref=c3>open</bc-section></bc-file>\
+             <script>\"<bc-cite ref=no>\"</script><bc-file path=a>tail",
+            &mut recorder,
+        );
+        assert_eq!(
+            out,
+            "<p>a [bc-cite c1one/bc-cite] [bc-cite c2/bc-cite]\
+             [bc-section[bc-cite c3open/bc-cite]/bc-section]\
+             <script>\"<bc-cite ref=no>\"</script>[bc-filetail/bc-file]",
+            "an outer end closes inner elements, a stray end is dropped, the end of the \
+             document closes what is open, and raw text is never parsed"
+        );
+        assert_eq!(
+            recorder
+                .seen
+                .iter()
+                .map(|(name, index)| format!("{name}@{index}"))
+                .collect::<Vec<_>>(),
+            [
+                "bc-cite@0",
+                "bc-cite@1",
+                "bc-section@2",
+                "bc-cite@3",
+                "bc-file@4"
+            ]
+        );
+        assert!(
+            recorder
+                .text
+                .contains(&(Some("bc-cite".to_owned()), "open".to_owned()))
+        );
     }
 }

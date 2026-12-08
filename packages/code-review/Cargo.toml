@@ -17,9 +17,11 @@ bcode_code_review_provider = { workspace = true }
 bcode_config = { workspace = true }
 bcode_forge_models = { workspace = true }
 bcode_git = { workspace = true }
+bcode_page = { workspace = true }
 bcode_path_display = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }
+pulldown-cmark = { workspace = true, features = ["html"] }
 regex = { workspace = true, features = ["std", "unicode"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }

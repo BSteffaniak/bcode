@@ -1,13 +1,19 @@
-//! Guide export: a version as markdown with numbered citations.
+//! Guide export: a version as markdown with numbered citations, or as one HTML page.
 //!
 //! Citations are numbered in order of first use. A citation of a pull request source at a commit
 //! links to the forge's permalink (`https://github.com/<owner>/<repo>/blob/<sha>/<path>#L12-L40`);
 //! others render as `path:12-40 @ <short sha>`. Verification is written out as text.
+//!
+//! In markdown, an HTML section body is written as its text: each citation's text with its
+//! number, each file link with its path and line. As a page ([`render_html`]), markdown bodies
+//! are rendered to HTML and HTML bodies are kept, every citation linking to its entry in the
+//! page's citation list, which shows the cited lines' excerpt.
 
-use super::write::body_tokens;
+use super::html::{CiteBadge, CiteLinks};
+use super::write::section_body_ids;
 use bcode_code_review_models::{
-    Citation, CitationRelation, FindingKind, GuideVersion, ReviewLineSide, ReviewSource,
-    ReviewSourceKind, RevisionRef, Section, SectionState, Verification,
+    BodyFormat, Citation, CitationRelation, FindingKind, GuideVersion, ReviewLineSide,
+    ReviewSource, ReviewSourceKind, RevisionRef, Section, SectionState, Verification,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -184,7 +190,11 @@ fn write_section(
     if section.state == SectionState::Planned {
         out.push_str("_Not written yet._\n\n");
     } else {
-        let body = replace_tokens(&section.body, included, numbers, order);
+        let source = match section.body_format {
+            BodyFormat::Html => super::html::text_with_tokens(&section.body),
+            BodyFormat::Markdown | BodyFormat::Unknown(_) => section.body.clone(),
+        };
+        let body = replace_tokens(&source, included, numbers, order);
         if !body.trim().is_empty() {
             out.push_str(body.trim_end());
             out.push_str("\n\n");
@@ -192,7 +202,7 @@ fn write_section(
         let unmentioned: Vec<String> = section
             .citations
             .iter()
-            .filter(|id| included(id) && !body_tokens(&section.body).contains(id))
+            .filter(|id| included(id) && !section_body_ids(section).contains(id))
             .map(|id| format!("[{}]", number_of(id, numbers, order)))
             .collect();
         if !unmentioned.is_empty() {
@@ -270,6 +280,20 @@ fn replace_tokens(
 }
 
 fn location(citation: &Citation, version: &GuideVersion, options: &ExportOptions<'_>) -> String {
+    let (text, url, suffix) = location_parts(citation, version, options);
+    url.map_or_else(
+        || format!("`{text}`{suffix}"),
+        |url| format!("[{text}]({url}){suffix}"),
+    )
+}
+
+/// Where a citation is: its `path:lines` text, the address it links to, and what follows the
+/// link (` @ <short sha>`, or the live revision's name).
+fn location_parts(
+    citation: &Citation,
+    version: &GuideVersion,
+    options: &ExportOptions<'_>,
+) -> (String, Option<String>, String) {
     let lines = if citation.lines.start == citation.lines.end {
         citation.lines.start.to_string()
     } else {
@@ -306,15 +330,231 @@ fn location(citation: &Citation, version: &GuideVersion, options: &ExportOptions
                     }
                 });
             repository.map_or_else(
-                || format!("`{text}` @ {}", short(oid)),
-                |web| format!("[{text}]({web}/blob/{oid}/{}{anchor})", citation.path),
+                || (text.clone(), None, format!(" @ {}", short(oid))),
+                |web| {
+                    (
+                        text.clone(),
+                        Some(format!("{web}/blob/{oid}/{}{anchor}", citation.path)),
+                        String::new(),
+                    )
+                },
             )
         }
-        (LinkStyle::Relative, Some(oid)) => {
-            format!("[{text}]({}{anchor}) @ {}", citation.path, short(oid))
-        }
-        (_, None) => format!("`{text}` ({})", live_name(&citation.revision)),
+        (LinkStyle::Relative, Some(oid)) => (
+            text,
+            Some(format!("{}{anchor}", citation.path)),
+            format!(" @ {}", short(oid)),
+        ),
+        (_, None) => (text, None, format!(" ({})", live_name(&citation.revision))),
     }
+}
+
+/// Text of a page, escaped.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Styles of a guide page: readable in light and dark color schemes.
+const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;\
+padding:0 1rem;line-height:1.5}pre{overflow:auto;padding:.5rem;border:1px solid #8884}\
+code,pre{font-family:ui-monospace,monospace}table{border-collapse:collapse}\
+td,th{border:1px solid #8886;padding:.2rem .5rem}.bc-cite{text-decoration:none}\
+.bc-unverified,.bc-problem{opacity:.75}.meta{opacity:.7}.citations li{margin-bottom:1rem}\
+@media (prefers-color-scheme:dark){body{background:#111;color:#ddd}a{color:#8cf}}";
+
+/// The verification glyph of a citation's badge.
+const fn badge_glyph(verification: &Verification) -> (&'static str, &'static str) {
+    match verification {
+        Verification::Verified { .. } => ("\u{2713}", "verified"),
+        Verification::Unverified => ("?", "unverified"),
+        Verification::Problem { .. } => ("!", "problem"),
+    }
+}
+
+/// `version` as one HTML page.
+///
+/// Every section in outline order (markdown bodies rendered, HTML bodies kept), their findings,
+/// and the citations with where they are and their excerpts. Citations link to their entry in the page (`#cite-<id>`); badges are numbered by first use
+/// as in markdown. The page is sanitized like any page.
+#[must_use]
+pub fn render_html(version: &GuideVersion, options: &ExportOptions<'_>) -> String {
+    let included = |id: &str| {
+        version.citations.get(id).is_some_and(|citation| {
+            options.include_unverified || citation.verification.is_verified()
+        })
+    };
+    let numbers = std::cell::RefCell::new((BTreeMap::<String, usize>::new(), Vec::<String>::new()));
+    let badge = |id: &str| -> Option<CiteBadge> {
+        let citation = version.citations.get(id).filter(|_| included(id))?;
+        let mut numbers = numbers.borrow_mut();
+        let (map, order) = &mut *numbers;
+        let number = number_of(id, map, order);
+        let (glyph, class) = badge_glyph(&citation.verification);
+        Some(CiteBadge {
+            text: format!("[{number}]{glyph}"),
+            class,
+        })
+    };
+    let mut out = String::new();
+    let title = format!("{} · v{}", options.title, version.version);
+    let _ = write!(
+        out,
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{PAGE_STYLE}</style></head><body><h1>{}</h1>",
+        escape(&title),
+        escape(&title)
+    );
+    let roots: Vec<(Vec<usize>, &Section)> = if options.sections.is_empty() {
+        numbered(&version.outline, &[])
+    } else {
+        numbered(&version.outline, &[])
+            .into_iter()
+            .filter(|(_, section)| options.sections.contains(&section.id))
+            .collect()
+    };
+    for (number, section) in roots {
+        page_section(&mut out, &number, section, &badge);
+    }
+    let order = numbers.borrow().1.clone();
+    page_citations(&mut out, &order, version, options);
+    out.push_str("</body></html>");
+    bcode_page::html::sanitize(&out).0
+}
+
+/// One section of a guide page: its numbered heading, body and findings.
+fn page_section(
+    out: &mut String,
+    number: &[usize],
+    section: &Section,
+    badge: &dyn Fn(&str) -> Option<CiteBadge>,
+) {
+    let level = (number.len() + 1).min(6);
+    let label: Vec<String> = number.iter().map(ToString::to_string).collect();
+    let _ = write!(
+        out,
+        "<section id=\"section-{}\"><h{level}>{} {}</h{level}>",
+        escape(&section.id),
+        label.join("."),
+        escape(&section.title)
+    );
+    if section.state == SectionState::Planned {
+        out.push_str("<p class=\"meta\">Not written yet.</p>");
+    }
+    match &section.body_format {
+        BodyFormat::Html => {
+            out.push_str(&super::html::render(
+                &section.body,
+                &badge,
+                CiteLinks::Anchor,
+            ));
+        }
+        BodyFormat::Markdown => {
+            let markdown = markdown_with_links(&section.body, &badge);
+            pulldown_cmark::html::push_html(
+                out,
+                pulldown_cmark::Parser::new_ext(&markdown, pulldown_cmark::Options::all()),
+            );
+        }
+        BodyFormat::Unknown(_) => {
+            let _ = write!(out, "<pre>{}</pre>", escape(&section.body));
+        }
+    }
+    if !section.findings.is_empty() {
+        out.push_str("<ul class=\"findings\">");
+        for finding in &section.findings {
+            let kind = match finding.kind {
+                FindingKind::Risk => "Risk",
+                FindingKind::Question => "Question",
+                FindingKind::Suggestion => "Suggestion",
+                FindingKind::Note => "Note",
+            };
+            let _ = write!(out, "<li><b>{kind}</b>: {}", escape(finding.text.trim()));
+            for id in &finding.citations {
+                if let Some(badge) = badge(id) {
+                    let _ = write!(
+                        out,
+                        " <a class=\"bc-cite bc-{}\" href=\"#cite-{}\">{}</a>",
+                        badge.class,
+                        escape(id),
+                        escape(&badge.text)
+                    );
+                }
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+    }
+    for id in &section.citations {
+        let _ = badge(id);
+    }
+    out.push_str("</section>");
+}
+
+/// The citations of a guide page in badge order: where each is, how it relates and checked
+/// out, and its excerpt.
+fn page_citations(
+    out: &mut String,
+    order: &[String],
+    version: &GuideVersion,
+    options: &ExportOptions<'_>,
+) {
+    if !order.is_empty() {
+        out.push_str("<h2>Citations</h2><ol class=\"citations\">");
+        for id in order {
+            let Some(citation) = version.citations.get(id) else {
+                continue;
+            };
+            let (text, url, suffix) = location_parts(citation, version, options);
+            let place = url.map_or_else(
+                || format!("<code>{}</code>", escape(&text)),
+                |url| {
+                    format!(
+                        "<a href=\"{}\"><code>{}</code></a>",
+                        escape(&url),
+                        escape(&text)
+                    )
+                },
+            );
+            let _ = write!(
+                out,
+                "<li id=\"cite-{}\">{place}{} · {} · {} · {}",
+                escape(id),
+                escape(&suffix),
+                side_name(citation.side),
+                relation_name(citation.relation),
+                verification_name(&citation.verification)
+            );
+            if !citation.excerpt.is_empty() {
+                let _ = write!(out, "<pre>{}</pre>", escape(&citation.excerpt));
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ol>");
+    }
+}
+
+/// Markdown with `[[c7]]` tokens as links to the citations' entries in the page.
+fn markdown_with_links(body: &str, badge: &dyn Fn(&str) -> Option<CiteBadge>) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(start) = rest.find("[[") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("]]") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let id = after[..end].trim();
+        if let Some(badge) = badge(id) {
+            let text = badge.text.replace('[', "\\[").replace(']', "\\]");
+            let _ = write!(out, "[{text}](#cite-{id})");
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn short(oid: &str) -> String {
@@ -422,6 +662,8 @@ mod tests {
                 children: Vec::new(),
                 state: SectionState::Written,
                 refreshed_from: None,
+                body_format: bcode_code_review_models::BodyFormat::Markdown,
+                parts: Vec::new(),
                 checks: Vec::new(),
             }],
             citations: BTreeMap::from([
@@ -553,6 +795,97 @@ mod tests {
                 ("layer".to_owned(), "https://github.com/o/s".to_owned()),
                 ("pr".to_owned(), "https://github.com/o/r".to_owned()),
             ])
+        );
+    }
+
+    /// The version with its step written as an HTML body.
+    fn html_version() -> GuideVersion {
+        let mut version = version();
+        let step = &mut version.outline[0];
+        step.body_format = BodyFormat::Html;
+        step.body = "<bc-section id=\"flow\" title=\"Flow\"><p>A <bc-cite ref=\"c1\">token \
+                     bucket</bc-cite>, refilled <bc-cite ref=\"c2\"></bc-cite> in \
+                     <bc-file path=\"net/budget.rs\" line=\"50\">refill</bc-file>.</p>\
+                     </bc-section>"
+            .to_owned();
+        version.citations.get_mut("c1").expect("c1").excerpt = "struct <Budget>".to_owned();
+        version
+    }
+
+    #[test]
+    fn html_sections_export_to_markdown_as_their_text_with_numbered_citations() {
+        let options = ExportOptions {
+            title: "Retry budget",
+            include_unverified: true,
+            ..ExportOptions::default()
+        };
+        let markdown = render_markdown(&html_version(), &options);
+        assert!(
+            markdown.contains("A token bucket [1], refilled [2] in refill (net/budget.rs:50)."),
+            "{markdown}"
+        );
+        assert!(
+            !markdown.contains("See ["),
+            "every citation is mentioned: {markdown}"
+        );
+        assert!(
+            markdown.contains("1. `net/budget.rs:12-40` @ 0123456"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn a_guide_renders_as_one_page_whose_citations_link_to_their_excerpts() {
+        let options = ExportOptions {
+            title: "Retry <budget>",
+            include_unverified: true,
+            ..ExportOptions::default()
+        };
+        let mut version = html_version();
+        let mut markdown = version.outline[0].clone();
+        markdown.id = "s2".to_owned();
+        markdown.body_format = BodyFormat::Markdown;
+        markdown.body = "Markdown cites [[c2]] and **bold**.".to_owned();
+        markdown.findings.clear();
+        version.outline.push(markdown);
+        let page = render_html(&version, &options);
+        assert!(
+            page.contains("<title>Retry &lt;budget&gt; · v2</title>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<section class=\"bc-section\" id=\"flow\">"),
+            "HTML bodies keep their parts: {page}"
+        );
+        assert!(
+            page.contains(
+                "<a class=\"bc-cite bc-verified\" href=\"#cite-c1\">token bucket [1]\u{2713}</a>"
+            ),
+            "{page}"
+        );
+        assert!(
+            page.contains("<a class=\"bc-cite bc-unverified\" href=\"#cite-c2\">[2]?</a>"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<a href=\"#cite-c2\">[2]?</a>"),
+            "markdown citations link the same way: {page}"
+        );
+        assert!(
+            page.contains("<strong>bold</strong>"),
+            "markdown is rendered: {page}"
+        );
+        assert!(
+            page.contains("<li id=\"cite-c1\"><code>net/budget.rs:12-40</code> @ 0123456"),
+            "{page}"
+        );
+        assert!(
+            page.contains("<pre>struct &lt;Budget&gt;</pre>"),
+            "citations show their excerpt: {page}"
+        );
+        assert!(
+            page.contains("<a class=\"bc-file\" title=\"net/budget.rs:50\">refill</a>"),
+            "{page}"
         );
     }
 }

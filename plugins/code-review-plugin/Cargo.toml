@@ -44,4 +44,6 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
-tui              = ["dep:bcode_code_review_ui", "dep:clap"]
+# Lay HTML guide sections out with the Blitz engine in the review app.
+html-pages = ["bcode_code_review_ui?/html-pages"]
+tui        = ["dep:bcode_code_review_ui", "dep:clap"]

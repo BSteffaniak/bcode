@@ -560,3 +560,189 @@ fn area_citation_prefixes_stay_distinct_for_areas_that_read_alike() {
         "the same area keeps its prefix"
     );
 }
+
+/// `checks` of `ops`, the `unverified`-th (from 0) unverified.
+fn checks_with_unverified(ops: &[GuideOp], unverified: usize) -> Vec<CitationCheck> {
+    let mut checks = checks(ops);
+    checks[unverified].citation.verification = Verification::Unverified;
+    checks[unverified].status = CitationCheckStatus::Unverified;
+    checks
+}
+
+#[test]
+fn an_html_body_cites_with_elements_that_are_checked_stored_and_listed() {
+    let mut version = written();
+    let ops = ops(json!([
+        {"op": "put_section", "id": "s5", "kind": "how_it_works", "title": "How it works",
+         "body_format": "html",
+         "citations": [{"path": "net/pool.rs", "start_line": 1, "end_line": 2, "quote": "pool"}],
+         "body": "<bc-section id=\"flow\" title=\"Flow\"><p>A <bc-cite ref=\"c1\">bucket</bc-cite> \
+                  feeds <bc-cite ref=\"1\">the pool</bc-cite>, refilled by \
+                  <bc-cite file=\"net/refill.rs\" lines=\"5-9\" quote=\"tick\">a tick</bc-cite>.</p>\
+                  </bc-section><bc-section id=\"rest\" title=\"Rest\">\
+                  <bc-cite file=\"net/other.rs\" lines=\"1\">unquoted</bc-cite></bc-section>"}
+    ]));
+    let checks = checks_with_unverified(&ops, 2);
+    let outcome = apply(
+        &mut version,
+        &ops,
+        &checks,
+        &Writer {
+            mode: &GrantMode::Generate,
+            session_id: None,
+            now_ms: 9,
+        },
+    )
+    .expect("writes");
+    let section = version.section("s5").expect("section");
+    assert_eq!(section.body_format, BodyFormat::Html);
+    assert_eq!(
+        section.citations,
+        ["c3", "c1", "c4", "c5"],
+        "the listed citations, then the body's in reading order"
+    );
+    assert!(
+        section
+            .body
+            .contains("<bc-cite ref=\"c3\">the pool</bc-cite>")
+            && section
+                .body
+                .contains("<bc-cite ref=\"c4\">a tick</bc-cite>")
+            && !section.body.contains("quote="),
+        "every citation element names its stored id: {}",
+        section.body
+    );
+    assert_eq!(version.citations["c4"].path, "net/refill.rs");
+    assert_eq!(
+        version.citations["c5"].verification,
+        Verification::Unverified,
+        "an unverified citation is kept and marked"
+    );
+    assert_eq!(
+        outcome
+            .citations
+            .iter()
+            .map(|cite| cite.id.as_str())
+            .collect::<Vec<_>>(),
+        ["c3", "c4", "c5"]
+    );
+    let parts: Vec<(&str, Vec<&str>)> = section
+        .parts
+        .iter()
+        .map(|part| {
+            (
+                part.id.as_str(),
+                part.citations.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [("flow", vec!["c1", "c3", "c4"]), ("rest", vec!["c5"])]
+    );
+    assert_eq!(
+        version.entry_citations("s5#rest"),
+        Some(vec!["c5"]),
+        "a part's entry uses the citations inside it"
+    );
+}
+
+#[test]
+fn an_html_section_keeps_its_format_and_unknown_formats_are_refused() {
+    let mut version = written();
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "put_section", "id": "s5", "kind": "note", "title": "Map",
+                "body_format": "html", "body": "<p>map</p>"}]),
+    )
+    .expect("html");
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "put_section", "id": "s5",
+                "body": "<p>map <bc-cite file=\"a.rs\" lines=\"1-2\" quote=\"q\">x</bc-cite></p>"}]),
+    )
+    .expect("rewrite without a format");
+    let section = version.section("s5").expect("section");
+    assert_eq!(
+        section.body_format,
+        BodyFormat::Html,
+        "the section keeps html"
+    );
+    assert!(
+        section.body.contains("<bc-cite ref=\"c3\">x</bc-cite>"),
+        "its inline citation was checked and stored: {}",
+        section.body
+    );
+    let errors = run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "put_section", "id": "s5", "body_format": "latex", "body": "x"}]),
+    )
+    .expect_err("unknown format");
+    assert!(
+        errors[0].message.contains("unknown body_format"),
+        "{errors:?}"
+    );
+    let errors = run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "put_section", "id": "s5", "body_format": "html",
+                "body": "<bc-cite lines=\"1\">no file</bc-cite>"}]),
+    )
+    .expect_err("a citation naming nothing");
+    assert!(errors[0].message.contains("bc-cite 1"), "{errors:?}");
+    run(
+        &mut version,
+        &GrantMode::Generate,
+        json!([{"op": "put_section", "id": "s5", "body_format": "markdown",
+                "body": "Back to [[c1]]."}]),
+    )
+    .expect("markdown");
+    let section = version.section("s5").expect("section");
+    assert_eq!(section.body_format, BodyFormat::Markdown);
+    assert_eq!(section.parts, Vec::new(), "a markdown body has no parts");
+}
+
+#[test]
+fn citations_an_html_body_names_survive_pruning() {
+    let mut version = written();
+    run(
+        &mut version,
+        &GrantMode::Restructure,
+        json!([
+            {"op": "put_section", "id": "s1", "body_format": "html",
+             "body": "<p>Uses <bc-cite ref=\"c2\">refill</bc-cite>.</p>"},
+            {"op": "put_section", "id": "s3.1", "body": "Rewritten.", "citations": [], "findings": []}
+        ]),
+    )
+    .expect("writes");
+    assert!(
+        version.citations.contains_key("c2"),
+        "the html body cites c2"
+    );
+    assert!(!version.citations.contains_key("c1"), "nothing cites c1");
+}
+
+#[test]
+fn an_unknown_body_format_is_kept_and_named_on_read() {
+    let mut section: Section = serde_json::from_value(json!({
+        "id": "s1", "kind": {"kind": "note"}, "title": "T", "body": "x", "body_format": "latex"
+    }))
+    .expect("decodes");
+    assert_eq!(section.body_format, BodyFormat::Unknown("latex".to_owned()));
+    assert_eq!(
+        serde_json::to_value(&section).expect("encodes")["body_format"],
+        "latex",
+        "a newer format survives a round trip"
+    );
+    section.body_format = BodyFormat::Markdown;
+    assert!(
+        serde_json::to_value(&section)
+            .expect("encodes")
+            .get("body_format")
+            .is_none(),
+        "markdown sections are stored as before"
+    );
+}

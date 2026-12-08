@@ -77,8 +77,10 @@ pub struct SectionEntry {
     pub state: SectionState,
     /// Citation ids it uses (its own and its findings'), first use first.
     pub citations: Vec<String>,
-    /// Whether it has child sections.
+    /// Whether it has child sections (or parts).
     pub has_children: bool,
+    /// The part of its section's HTML body it is (`overview` of `s1#overview`), when it is one.
+    pub part: Option<String>,
 }
 
 /// A cited range the screen moves to.
@@ -236,12 +238,8 @@ impl ActiveGuide {
         let Some(mark) = self.marks.get(id) else {
             return false;
         };
-        self.section(id).is_some_and(|section| {
-            bcode_code_review::guide::document::section_fingerprint(
-                section,
-                &self.version.citations,
-            ) == mark.fingerprint
-        })
+        bcode_code_review::guide::document::entry_fingerprint(&self.version, id)
+            .is_some_and(|fingerprint| fingerprint == mark.fingerprint)
     }
 
     /// The selected section.
@@ -250,10 +248,11 @@ impl ActiveGuide {
         self.entries.get(self.selected)
     }
 
-    /// The section with `id`.
+    /// The section with `id`; for a part's entry (`s1#overview`), the section holding it.
     #[must_use]
     pub fn section(&self, id: &str) -> Option<&Section> {
-        self.version.section(id)
+        self.version
+            .section(bcode_code_review_models::split_entry_id(id).0)
     }
 
     /// The citation with `id`.
@@ -578,6 +577,8 @@ impl Banner {
 }
 
 /// Flatten `sections` (numbered under `prefix`) into `entries`, parents before children.
+/// Sections in reading order: each section, then the parts of its HTML body (`<bc-section>`
+/// elements, numbered first under it), then its child sections.
 fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<SectionEntry>) {
     for (index, section) in sections.iter().enumerate() {
         let number = if prefix.is_empty() {
@@ -593,10 +594,59 @@ fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<Sec
             kind: section.kind.clone(),
             state: section.state.clone(),
             citations: section.cited_ids().into_iter().map(str::to_owned).collect(),
-            has_children: !section.children.is_empty(),
+            has_children: !section.children.is_empty() || !section.parts.is_empty(),
+            part: None,
         });
-        flatten(&section.children, &number, depth.saturating_add(1), entries);
+        for (offset, part) in section.parts.iter().enumerate() {
+            entries.push(SectionEntry {
+                id: bcode_code_review_models::part_entry_id(&section.id, &part.id),
+                number: format!("{number}.{}", offset + 1),
+                depth: depth.saturating_add(1),
+                title: part.title.clone(),
+                kind: section.kind.clone(),
+                state: section.state.clone(),
+                citations: part.citations.clone(),
+                has_children: false,
+                part: Some(part.id.clone()),
+            });
+        }
+        let children_prefix = number.clone();
+        let mut children = Vec::new();
+        flatten(
+            &section.children,
+            &children_prefix,
+            depth.saturating_add(1),
+            &mut children,
+        );
+        let parts = section.parts.len();
+        if parts > 0 {
+            // Child sections are numbered after the parts.
+            for child in &mut children {
+                child.number = renumber(&child.number, &children_prefix, parts);
+            }
+        }
+        entries.extend(children);
     }
+}
+
+/// `number` (under `prefix`) with its first component below `prefix` moved past `offset`.
+fn renumber(number: &str, prefix: &str, offset: usize) -> String {
+    let Some(rest) = number
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('.'))
+    else {
+        return number.to_owned();
+    };
+    let (first, tail) = rest
+        .split_once('.')
+        .map_or((rest, None), |(a, b)| (a, Some(b)));
+    let first = first
+        .parse::<usize>()
+        .map_or_else(|_| first.to_owned(), |n| (n + offset).to_string());
+    tail.map_or_else(
+        || format!("{prefix}.{first}"),
+        |tail| format!("{prefix}.{first}.{tail}"),
+    )
 }
 
 /// The review's guides on screen.
@@ -698,6 +748,8 @@ mod tests {
             children,
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }
     }

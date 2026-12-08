@@ -36,14 +36,13 @@ fn walk<'a>(outline: &'a [Section], out: &mut Vec<&'a Section>) {
     }
 }
 
-/// The in-diff files the section `id` of `version` cites.
+/// The in-diff files the section (or part entry, `s1#overview`) `id` of `version` cites.
 #[must_use]
 pub fn cited_files(version: &GuideVersion, id: &str) -> BTreeSet<ReviewFile> {
-    let Some(section) = version.section(id) else {
+    let Some(cited) = version.entry_citations(id) else {
         return BTreeSet::new();
     };
-    section
-        .cited_ids()
+    cited
         .into_iter()
         .filter_map(|cited| version.citations.get(cited))
         .filter(|citation| in_diff(citation.relation))
@@ -56,15 +55,23 @@ pub fn cited_files(version: &GuideVersion, id: &str) -> BTreeSet<ReviewFile> {
         .collect()
 }
 
-/// The sections of `version` that cite any of `files` in the diff, in reading order.
+/// The sections of `version` (and parts of HTML bodies, as `s1#overview`) that cite any of
+/// `files` in the diff, in reading order.
 #[must_use]
 pub fn sections_citing(version: &GuideVersion, files: &BTreeSet<ReviewFile>) -> Vec<String> {
     let mut sections = Vec::new();
     walk(&version.outline, &mut sections);
     sections
         .into_iter()
-        .filter(|section| !cited_files(version, &section.id).is_disjoint(files))
-        .map(|section| section.id.clone())
+        .flat_map(|section| {
+            std::iter::once(section.id.clone()).chain(
+                section
+                    .parts
+                    .iter()
+                    .map(|part| bcode_code_review_models::part_entry_id(&section.id, &part.id)),
+            )
+        })
+        .filter(|id| !cited_files(version, id).is_disjoint(files))
         .collect()
 }
 
@@ -84,11 +91,10 @@ pub fn files_to_view(
     // Lines each file's reviewed citations cover, by side.
     let mut covered: BTreeMap<(ReviewFile, ReviewLineSide), Vec<(u32, u32)>> = BTreeMap::new();
     for id in reviewed {
-        let Some(section) = version.section(id) else {
+        let Some(ids) = version.entry_citations(id) else {
             continue;
         };
-        for citation in section
-            .cited_ids()
+        for citation in ids
             .into_iter()
             .filter_map(|cited| version.citations.get(cited))
             .filter(|citation| in_diff(citation.relation))
@@ -176,6 +182,8 @@ mod tests {
             children: Vec::new(),
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }
     }

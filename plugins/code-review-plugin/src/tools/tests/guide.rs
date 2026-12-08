@@ -977,6 +977,8 @@ fn a_citation_heavy_guide_reads_as_whole_json_within_the_output_bound() {
                         children: Vec::new(),
                         state: bcode_code_review_models::SectionState::Written,
                         refreshed_from: None,
+                        body_format: bcode_code_review_models::BodyFormat::Markdown,
+                        parts: Vec::new(),
                         checks: Vec::new(),
                     })
                     .collect();

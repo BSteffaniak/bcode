@@ -211,17 +211,16 @@ impl ReviewSurface {
             self.guide_unreview(&id, &number, guide_id, scope, host);
             return;
         }
-        let Some(section) = active.section(&id) else {
+        let Some(fingerprint) =
+            bcode_code_review::guide::document::entry_fingerprint(&active.version, &id)
+        else {
             return;
         };
         let mark = GuideSectionMark {
             guide_id,
             section_id: id.clone(),
             reviewed_at_ms: crate::assistant::panel::now_ms(),
-            fingerprint: bcode_code_review::guide::document::section_fingerprint(
-                section,
-                &active.version.citations,
-            ),
+            fingerprint,
         };
         active.marks.insert(id.clone(), mark.clone());
         let reviewed: BTreeSet<String> = active
@@ -1040,6 +1039,7 @@ impl ReviewSurface {
             wrap: true,
             action: None,
             markdown: None,
+            html: None,
         };
         let hint = || {
             Span::styled(

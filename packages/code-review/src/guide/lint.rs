@@ -4,13 +4,15 @@
 //! * `missing_required`: a section the template requires is absent.
 //! * `planned_unwritten`: a planned section is still unwritten (reported once the version is
 //!   complete).
-//! * `unknown_citation_token`: a body token names no citation of the guide.
+//! * `unknown_citation_token`: a body token (or HTML citation element) names no citation of
+//!   the guide.
+//! * `unknown_body_format`: a body is in a format this version does not know.
 //! * `uncited_section`: a written step, topic, findings section or expansion cites nothing.
 //! * `boilerplate`: an adaptive section says only that there is nothing to say ("No risks
 //!   found"); adaptive sections belong in a guide only with cited evidence.
 
 use super::template::{ResolvedTemplate, is_adaptive, section_key};
-use super::write::body_tokens;
+use super::write::section_body_ids;
 use bcode_code_review_models::{
     Citation, GuideStatus, GuideVersion, Section, SectionKind, SectionState, all_sections,
 };
@@ -89,17 +91,32 @@ pub fn lint(version: &GuideVersion, template: &ResolvedTemplate) -> Vec<LintItem
 #[must_use]
 pub fn lint_section(section: &Section, citations: &BTreeMap<String, Citation>) -> Vec<LintItem> {
     let mut items = Vec::new();
-    for token in body_tokens(&section.body) {
+    for token in section_body_ids(section) {
         if !citations.contains_key(&token) {
+            let cited = if section.body_format.is_html() {
+                format!("<bc-cite ref=\"{token}\">")
+            } else {
+                format!("[[{token}]]")
+            };
             items.push(LintItem {
                 code: "unknown_citation_token",
                 section: Some(section.id.clone()),
                 message: format!(
-                    "the body of {} cites [[{token}]], which the guide does not have; cite it in the section's citations",
+                    "the body of {} cites {cited}, which the guide does not have; cite it in the section's citations or inline",
                     section.id
                 ),
             });
         }
+    }
+    if let bcode_code_review_models::BodyFormat::Unknown(name) = &section.body_format {
+        items.push(LintItem {
+            code: "unknown_body_format",
+            section: Some(section.id.clone()),
+            message: format!(
+                "{} has a {name} body, which this version shows as plain text; rewrite it as markdown or html",
+                section.id
+            ),
+        });
     }
     if section.state == SectionState::Planned {
         return items;
@@ -111,7 +128,7 @@ pub fn lint_section(section: &Section, citations: &BTreeMap<String, Citation>) -
             | SectionKind::Findings
             | SectionKind::Expansion
     );
-    if needs_citations && section.cited_ids().is_empty() && body_tokens(&section.body).is_empty() {
+    if needs_citations && section.cited_ids().is_empty() && section_body_ids(section).is_empty() {
         items.push(LintItem {
             code: "uncited_section",
             section: Some(section.id.clone()),
@@ -160,6 +177,8 @@ mod tests {
             children: Vec::new(),
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }
     }

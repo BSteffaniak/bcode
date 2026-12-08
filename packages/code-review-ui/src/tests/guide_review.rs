@@ -281,6 +281,7 @@ fn expand_is_granted_one_section_and_changes_only_its_subtree() {
         id: None,
         title: "Why it retries".to_owned(),
         body: "It retries on success too.".to_owned(),
+        body_format: None,
         citations: Vec::new(),
         findings: Vec::new(),
     });
@@ -337,6 +338,7 @@ fn expand_is_granted_one_section_and_changes_only_its_subtree() {
             id: None,
             title: "Another".to_owned(),
             body: "More.".to_owned(),
+            body_format: None,
             citations: Vec::new(),
             findings: Vec::new(),
         })],

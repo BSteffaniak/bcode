@@ -93,6 +93,9 @@ pub enum Message {
     GuideLifecycle(Box<super::surface::LifecycleDone>),
     /// Where a guide export was written, or why not.
     GuideExported(Result<String, String>),
+    /// What opened the guide in a browser (a served page's address or an exported file), or
+    /// why it could not be opened.
+    GuideOpened(Result<String, String>),
     /// Fan-out work finished.
     GuideFanOut(Box<super::surface::FanOutDone>),
     /// A session's earlier user messages were searched for the threads questions were asked

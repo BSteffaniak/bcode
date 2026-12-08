@@ -743,6 +743,8 @@ fn every_line_cited(doc: &bcode_code_review::document::ReviewDocument) -> crate:
             children: Vec::new(),
             state: SectionState::Written,
             refreshed_from: None,
+            body_format: bcode_code_review_models::BodyFormat::Markdown,
+            parts: Vec::new(),
             checks: Vec::new(),
         }],
         citations,

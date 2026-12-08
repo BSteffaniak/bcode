@@ -164,18 +164,32 @@ pub struct GuideFreshness {
 }
 
 /// Sections of `outline` that use a citation `freshness` calls stale or gone.
+///
+/// Each is followed by its HTML body's parts (`s1#overview`, see
+/// [`bcode_code_review_models::part_entry_id`]) whose own citations are stale: a citation
+/// belongs to every part that encloses it.
 #[must_use]
 pub fn stale_sections(outline: &[Section], freshness: &BTreeMap<String, Freshness>) -> Vec<String> {
-    all_sections(outline)
-        .into_iter()
-        .filter(|section| {
-            section
-                .cited_ids()
-                .into_iter()
-                .any(|id| freshness.get(id).is_some_and(Freshness::is_stale))
-        })
-        .map(|section| section.id.clone())
-        .collect()
+    let stale = |id: &String| freshness.get(id).is_some_and(Freshness::is_stale);
+    let mut out = Vec::new();
+    for section in all_sections(outline) {
+        if section
+            .cited_ids()
+            .into_iter()
+            .any(|id| freshness.get(id).is_some_and(Freshness::is_stale))
+        {
+            out.push(section.id.clone());
+        }
+        for part in &section.parts {
+            if part.citations.iter().any(stale) {
+                out.push(bcode_code_review_models::part_entry_id(
+                    &section.id,
+                    &part.id,
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// The freshness of every citation of `version` against `current`, the review's sources as they

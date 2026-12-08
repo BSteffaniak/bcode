@@ -53,11 +53,61 @@ template is *explainer first, then walk*:
   open questions. Boilerplate such as "No risks found" is linted away.
 * **Templates** add required sections (for example a `threat_model` section for security
   reviews); `explain` suits file-set and repository reviews with no diff; `freeform` requires
-  only purpose.
+  only purpose; `page` writes the whole guide as one HTML page (see
+  [HTML sections](#html-sections)).
 
 Markdown tables and fenced ```` ```mermaid ```` blocks render in the review panel, and the
 prompts ask for them. The explainer sections are topic sections (`SectionKind::Topic` with
 their keys), so no new section kind is stored.
+
+### HTML sections
+
+Any section body may be HTML instead of markdown (`body_format: html` in `put_section`,
+`add_expansion` or an area result's sections). Writers choose HTML when the explanation is
+visual: a before/after table with structure markdown cannot hold, a layer map, a side-by-side
+comparison, or an inline SVG diagram; prose stays markdown. Every template's `writing` (in the
+`guide.start` and `guide.plan` answers) says when to choose HTML, which elements to use, and to
+design for both the terminal and a browser: semantic elements, tables, flex and grid with
+relative units, alt text or a caption for every SVG and image, no scripts, no fixed pixel widths
+or hover.
+
+HTML bodies use bridge elements:
+
+| Element | Means |
+|---|---|
+| `<bc-cite ref="c3">words</bc-cite>` | A citation of the guide by id; `ref="2"` is the second entry of the same operation's `citations`. |
+| `<bc-cite file="src/a.rs" lines="10-20" side="new" quote="...">words</bc-cite>` | An inline citation (also `path`, `line`, `start`/`end`, `symbol`, `source`/`layer`, `relation="diff"\|"context"`, and `id` for the id wanted). |
+| `<bc-file path="src/a.rs" line="10">text</bc-file>` | A link to a file and line. |
+| `<bc-section id="overview" title="Overview">...</bc-section>` | A part: an outline entry under the section. |
+
+At write time the body is rewritten to its stored form:
+
+* Inline citation elements are checked with the operation's other inline citations (in order:
+  the `citations` list, the findings', then the body's) by the same verifier, stored in the
+  version's citations, and rewritten to `ref` their ids. An unverified citation is kept and
+  marked, never dropped. An id the guide does not have is kept as written and linted
+  (`unknown_citation_token`); an element that names nothing (no `ref`, no file and lines, a bad
+  side) refuses the operation with the element's position.
+* The section's citation list becomes the listed citations followed by the body's, in reading
+  order, so badges, diff gutter marks, freshness, stale sections, reviewed fingerprints and
+  "verified" counts treat them exactly like markdown `[[c7]]` citations.
+* Parts get an id (`part-<n>` when absent) and a title (their id when absent) and are stored as
+  `Section.parts`, each with the citations inside it (a citation belongs to every part that
+  encloses it). Part ids are unique within the section.
+* Elements are always closed exactly once (an unclosed element is closed at the end; a stray end
+  tag is dropped), and the body is sanitized like a page (no `<base>`, refresh or disallowed
+  URL schemes).
+
+A body without `body_format` keeps its section's format (markdown for new sections); its
+citation elements are still checked when it holds any. A format this build does not know is
+kept and shown as plain text, never guessed at, and `put_section` refuses unknown formats.
+
+**The `page` template.** The guide is one section of kind `page` (`SectionKind::Topic` with key
+`page`), `body_format: html`, holding the whole guide as one page structured with
+`<bc-section>` parts. The outline shows each part as an entry under the page (`1.1`, `1.2`), and
+stepping moves through them; selecting a part scrolls the page to it. A stale citation marks its
+section and every part enclosing it stale (`s1#overview` in `stale_sections`). Marking a part
+reviewed fingerprints the part's own citations.
 * **Free-form** notes and expansions sit under any section.
 
 User context comes from configuration (context files and directories, notes, the template) and
@@ -88,9 +138,13 @@ planning live in `bcode_code_review::guide`.
   sections), the `citations` its sections share, and the ids of sections removed from it
   (`retired_sections`, never used again in it).
 * **`Section`**: a stable id (`s3`, `s3.1`, never reused within its version), a kind (purpose, scope,
-  reading order, step, topic, findings, layer link, expansion, note), a title, a markdown body
-  with citation tokens `[[c7]]`, findings, citation ids in reading order, child sections, a state
-  (planned, written, or provisional from an expand or ask), and verifier checks.
+  reading order, step, topic, findings, layer link, expansion, note), a title, a body and its
+  `body_format` (markdown with citation tokens `[[c7]]`, or HTML with
+  [citation elements](#html-sections); markdown when absent, so documents written before HTML
+  bodies read unchanged), the `parts` of an HTML body (`<bc-section>` id, title and citations),
+  findings, citation ids in reading order, child sections, a state (planned, written, or
+  provisional from an expand or ask), and verifier checks. Outline entries of parts are named
+  `<section id>#<part id>`.
 * **`Finding`**: a risk, question, suggestion, or note, with an optional review thread severity
   (info, nit, warning, blocker), its citations, and the draft thread it became, when it did.
 * **`Citation`**: an optional source id, path, side, line interval, the revision read, the blob
@@ -113,7 +167,8 @@ planning live in `bcode_code_review::guide`.
 ### Bounds
 
 Per version or area: 200 sections, 1,000 citations, and 1 MiB of document JSON. Per section body:
-16 KiB. Per citation excerpt: 2 KiB. Titles: 1 KiB; finding text and claim checks: 4 KiB; thread
+16 KiB of markdown, 64 KiB of HTML, or 512 KiB for the `page` template's one page; 200 parts per
+section. Per citation excerpt: 2 KiB. Titles: 1 KiB; finding text and claim checks: 4 KiB; thread
 questions: 16 KiB. Writes over a bound are rejected with the bound named. The store also rejects
 structurally inconsistent documents: empty or duplicate section and finding ids, citation keys
 that differ from their citation's id, and sections, findings, or checks that cite an unknown
@@ -258,11 +313,12 @@ what each call reads.
   * `set_outline {sections}`: the whole tree. New ids become planned sections; existing
     sections keep their content (a planned section's kind and title may change). Sections left
     out are removed and their ids retired.
-  * `put_section {id, parent, after, kind, key, title, body, citations, findings}`: creates a
-    section (kind and title required) or changes the fields given; a planned section becomes
-    written. `kind` is `purpose`, `scope`, `reading_order`, `step`, `findings`, `note`, `topic`
-    with `key`, or a catalog or template key such as `risks`.
-  * `add_expansion {under, id, title, body, citations, findings}`: a provisional expansion
+  * `put_section {id, parent, after, kind, key, title, body, body_format, citations,
+    findings}`: creates a section (kind and title required) or changes the fields given; a
+    planned section becomes written. `kind` is `purpose`, `scope`, `reading_order`, `step`,
+    `findings`, `note`, `topic` with `key`, or a catalog or template key such as `risks`.
+    `body_format` is `markdown` or `html` (see [HTML sections](#html-sections)).
+  * `add_expansion {under, id, title, body, body_format, citations, findings}`: a provisional expansion
     (`<under>.x<n>` by default), from an ask when the grant is `Ask`.
   * `promote {section}`, `discard {section}` (provisional sections only), `remove_section {id}`,
     `move_section {id, parent, after}`.
@@ -523,6 +579,16 @@ written through the plugin tools.
     until dragged.
   * Under the document, the current section shows alone; its header says where it is (`3.1/9`).
   * Narrower than 24 columns, only the outline's numbers and titles show.
+  * An HTML body (see [HTML sections](#html-sections)) is laid out with the `bmux_html` engine
+    on a blocking task, never while drawing, at the panel's width and the theme's light or dark
+    color scheme, and cached per section content, width and scheme (bounded); until it lands the
+    body keeps the rows of its last layout and says `laying out…`. It is painted from the snapshot
+    with `bmux_html_view`: citations are links carrying their badges (`[3]◈`), and clicking one
+    shows it in the diff exactly as clicking its citation row does; a file link goes to the file
+    in the review; web links open through the safe opener. Hit regions and clicks come from the
+    snapshot's link regions. A part entry scrolls the page to its part once. Builds without page
+    rendering (the `html-pages` feature of `bcode`, which enables the review app's) show the
+    body's text.
   * The current section shows its body as rendered markdown (citation tokens as badges, written
     as the badges' text so they are measured and wrapped with the prose), its citations (path, lines,
     and how they relate to the review: changed, context, unchanged, or outside the review), and
@@ -762,8 +828,10 @@ at the end with side, relation and verification as text. A citation of a GitHub 
 stack layer or stack source at a commit links to its permalink; repository context links through
 the review's only forge repository when it has one; others render as `path:12-40 @ <short sha>`
 (or name the working tree or index). Without `include_unverified`, unverified citations and
-their tokens are left out. Writing a file goes through the markdown file publisher with an output
-path inside the repository, so write-path rules apply.
+their tokens are left out. An HTML section exports as its text, one line per block: each
+citation's text followed by its number, each file link followed by its `path:line`. Writing a
+file goes through the markdown file publisher with an output path inside the repository, so
+write-path rules apply.
 
 On the review screen:
 
@@ -775,6 +843,14 @@ On the review screen:
   document as its `document` option. With a document the publisher writes only inside the
   repository: the output path must be relative, without `..`, and must not lead outside through
   a symbolic link; the status line says where it went.
+* **Open in browser.** `Guide: Open in browser` renders the whole version as one HTML page
+  (`bcode_code_review::guide::export::render_html`): every section in outline order (markdown
+  rendered, HTML bodies kept with their parts), findings, and the citations numbered by first use
+  and listed at the end with where they are (permalinks as in markdown), how they relate and
+  verified, and their excerpt; each citation's badge links to its entry. The page plugin serves
+  it on its own loopback origin (`bcode.page/v1` `serve`) with the same capability token, `Host`
+  checks and content security policy as any page, scripts and network off. Without the plugin
+  the page is written as a self-contained file to the temporary directory and opened.
 * **Templates.** `Guide: walk me through this review, with a template…` (also in the AI menu)
   lists the built-in and configured templates with the sections each requires; choosing one puts
   "Walk me through this review using the `<name>` template. Directions: " in the assistant's
@@ -802,6 +878,7 @@ On the review screen:
 | P6 | Freshness in the UI, refresh forks, versions picker, since guides | Yes |
 | P7 | Fan-out child sessions, synthesis, cost confirmation, Resume, verifier | Yes |
 | P8 | Templates and lint, `explain` and `freeform`, copy and export to file as markdown | Yes |
+| P9 | HTML section bodies (`bc-cite`, `bc-file`, `bc-section`), the `page` template, HTML in the panel, open in browser | Yes |
 
 The app sets grants: expand (`Expand`) and restructure (`Restructure`) bind the assistant's
 conversation for one message, ask sessions are bound with `Ask`, and refresh (`Refresh`) and

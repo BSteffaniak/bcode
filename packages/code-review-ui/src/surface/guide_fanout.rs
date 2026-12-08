@@ -2023,6 +2023,8 @@ fn link_layers(version: &mut GuideVersion, layers: &[GenerationArea]) {
                 children: Vec::new(),
                 state: SectionState::Written,
                 refreshed_from: None,
+                body_format: bcode_code_review_models::BodyFormat::Markdown,
+                parts: Vec::new(),
                 checks: Vec::new(),
             })
         })
@@ -2037,6 +2039,8 @@ fn link_layers(version: &mut GuideVersion, layers: &[GenerationArea]) {
         children,
         state: SectionState::Written,
         refreshed_from: None,
+        body_format: bcode_code_review_models::BodyFormat::Markdown,
+        parts: Vec::new(),
         checks: Vec::new(),
     });
 }

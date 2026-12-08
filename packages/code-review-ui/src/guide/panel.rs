@@ -18,9 +18,17 @@
 //! geometry ([`GuidePanelView::geometry`]) drives painting, hit regions, and clicks, so they
 //! agree, and only rows that are painted register hits.
 //!
+//! An HTML section body is laid out off the draw path ([`super::html_body`]) and painted from
+//! its snapshot with `bmux_html_view`; clicks on it resolve against the same snapshot's link
+//! regions: a citation shows its cited lines as a citation row does, a file link goes to the
+//! file. A part entry (`<bc-section>`) scrolls the body to its part once laid out.
+//!
 //! [`PeekView`] shows cited code outside the review read-only in the document's place.
 
+use super::html_body::{BodyLink, GuideHtml, HtmlBody, Shown, anchor_row, link_at};
 use crate::theme::ReviewTheme;
+use bmux_html_models::{CellPoint, LayoutSnapshot};
+use bmux_html_view::{HtmlView, HtmlViewOptions, HtmlViewState, PageColors};
 use bmux_tui::component::{
     Component, ComponentRevision, Constraints, EventCx, LayoutCx, LayoutId, LayoutNode, LogicalSize,
 };
@@ -35,6 +43,7 @@ use bmux_tui_components::panel_group::{
     PanelGroupPolicy, PanelGroupResizePolicy, PanelGroupState, PanelSize,
 };
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 /// Narrower than this, the panel shows only the outline's numbers and titles.
 pub const OUTLINE_ONLY_WIDTH: u16 = 24;
@@ -56,6 +65,10 @@ pub enum PanelClick {
     Section(usize),
     /// Show this citation.
     Citation(String),
+    /// Go to this file (at this line), from a file link of an HTML body.
+    File(String, Option<u32>),
+    /// Open this web address, from a link of an HTML body.
+    Web(String),
     /// The previous section.
     Previous,
     /// The next section.
@@ -90,6 +103,53 @@ pub struct DetailLine {
     pub action: Option<PanelClick>,
     /// Markdown shown in place of `line`, rendered at the panel's width.
     pub markdown: Option<MarkdownBody>,
+    /// An HTML body shown in place of `line`, laid out at the panel's width.
+    pub html: Option<HtmlBody>,
+}
+
+/// One row of the current section below its header.
+#[derive(Debug, Clone)]
+enum BodyRow {
+    /// A line, and what clicking it does.
+    Line(Line, Option<PanelClick>),
+    /// Row `row` of a laid-out HTML body.
+    Html {
+        snapshot: Arc<LayoutSnapshot>,
+        row: u32,
+    },
+}
+
+/// Where HTML body layouts run.
+#[derive(Clone, Copy)]
+pub enum LayoutRunner<'a> {
+    /// On the host's blocking tasks, off the draw path; the host asks for a frame when one
+    /// finishes.
+    Host(&'a dyn crate::host::ReviewHost),
+    /// At once, while drawing (tests and hosts without tasks).
+    Now,
+}
+
+impl LayoutRunner<'_> {
+    fn run(self, task: Box<dyn FnOnce() + Send>) {
+        match self {
+            Self::Host(host) => host.spawn_blocking(task),
+            Self::Now => task(),
+        }
+    }
+}
+
+/// How the panel lays HTML bodies out: the snapshots, how layouts are started, the color
+/// scheme, and the part anchor last scrolled to.
+#[derive(Clone, Copy)]
+pub struct HtmlLane<'a> {
+    /// Snapshots and the engine.
+    pub cache: &'a GuideHtml,
+    /// Runs layouts.
+    pub runner: LayoutRunner<'a>,
+    /// Whether the theme is dark.
+    pub dark: bool,
+    /// The anchor of the body last scrolled to its part, so it scrolls there once.
+    pub anchored: &'a RefCell<Option<String>>,
 }
 
 /// A section body as markdown, its citation tokens written as their badges' text.
@@ -210,6 +270,8 @@ pub struct GuidePanelView<'a> {
     clicks: &'a RefCell<Vec<PanelClick>>,
     /// The split between the outline and the current section.
     split: &'a RefCell<PanelGroupState>,
+    /// How HTML bodies are laid out; without it they show their text.
+    html: Option<HtmlLane<'a>>,
 }
 
 /// The split between the outline and the current section before it is dragged: two fifths for
@@ -279,7 +341,15 @@ impl<'a> GuidePanelView<'a> {
             scroll,
             clicks,
             split,
+            html: None,
         }
+    }
+
+    /// Lay HTML bodies out with `lane`.
+    #[must_use]
+    pub const fn html(mut self, lane: HtmlLane<'a>) -> Self {
+        self.html = Some(lane);
+        self
     }
 
     /// The rows below the banner the outline and the current section share, when both show,
@@ -430,18 +500,24 @@ impl<'a> GuidePanelView<'a> {
         )
     }
 
-    /// The current section's rows below its header at `width`: wrapped prose, one row per
-    /// citation and header line.
-    fn section_rows(&self, width: usize) -> Vec<(Line, Option<PanelClick>)> {
+    /// The current section's rows below its header at `width`: wrapped prose, the rows of a
+    /// laid-out HTML body, one row per citation and header line; and the row an HTML body's
+    /// part anchor starts at.
+    fn section_rows(&self, width: usize) -> (Vec<BodyRow>, Option<(String, usize)>) {
         let mut rows = Vec::new();
+        let mut anchor = None;
         for detail in &self.model.detail {
-            if let Some(markdown) = &detail.markdown {
+            if let Some(body) = &detail.html {
+                if width > 0 {
+                    self.html_rows(body, width, &mut rows, &mut anchor);
+                }
+            } else if let Some(markdown) = &detail.markdown {
                 if width > 0 {
                     rows.extend(
                         markdown
                             .rows(width)
                             .into_iter()
-                            .map(|row| (row, detail.action.clone())),
+                            .map(|row| BodyRow::Line(row, detail.action.clone())),
                     );
                 }
             } else if detail.wrap && detail.line.width() > width && width > 0 {
@@ -450,16 +526,167 @@ impl<'a> GuidePanelView<'a> {
                     TextWrapGeometry::with_continuation(width, width),
                     TextWrap::Word,
                 ) {
-                    rows.push((row, detail.action.clone()));
+                    rows.push(BodyRow::Line(row, detail.action.clone()));
                 }
             } else {
-                rows.push((
+                rows.push(BodyRow::Line(
                     fit(&detail.line, &Line::default(), width),
                     detail.action.clone(),
                 ));
             }
         }
-        rows
+        (rows, anchor)
+    }
+
+    /// The rows of HTML `body` at `width`: its snapshot's rows once laid out; meanwhile a
+    /// placeholder of the last snapshot's height; its text without an engine.
+    fn html_rows(
+        &self,
+        body: &HtmlBody,
+        width: usize,
+        rows: &mut Vec<BodyRow>,
+        anchor: &mut Option<(String, usize)>,
+    ) {
+        let theme = self.theme;
+        let shown = self.html.map_or(Shown::Unavailable, |lane| {
+            lane.cache.shown(
+                body,
+                u16::try_from(width).unwrap_or(u16::MAX),
+                lane.dark,
+                &|task| lane.runner.run(task),
+            )
+        });
+        match shown {
+            Shown::Ready(snapshot) => {
+                let first = rows.len();
+                if let Some(part) = &body.anchor
+                    && let Some(row) = anchor_row(&snapshot, part)
+                {
+                    *anchor = Some((
+                        format!("{}#{part}", body.key),
+                        first + usize::try_from(row).unwrap_or(usize::MAX),
+                    ));
+                }
+                for row in 0..snapshot.rows {
+                    rows.push(BodyRow::Html {
+                        snapshot: Arc::clone(&snapshot),
+                        row,
+                    });
+                }
+            }
+            Shown::Pending { rows: reserved } => {
+                rows.push(BodyRow::Line(
+                    fit(
+                        &Line::from_spans(vec![Span::styled("laying out…", theme.muted)]),
+                        &Line::default(),
+                        width,
+                    ),
+                    None,
+                ));
+                for _ in 1..reserved {
+                    rows.push(BodyRow::Line(Line::default(), None));
+                }
+            }
+            Shown::Unavailable => {
+                for text in body.text.lines() {
+                    let line = Line::from_spans(vec![Span::styled(text.to_owned(), theme.text)]);
+                    for row in bmux_tui::text::wrap_line_bounded(
+                        &line,
+                        TextWrapGeometry::with_continuation(width, width),
+                        TextWrap::Word,
+                    ) {
+                        rows.push(BodyRow::Line(row, None));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Scroll to the part anchor of the current HTML body once its snapshot is laid out.
+    fn follow_anchor(&self, anchor: Option<&(String, usize)>, rows: usize, height: u16) {
+        let Some(lane) = self.html else {
+            return;
+        };
+        let mut anchored = lane.anchored.borrow_mut();
+        match anchor {
+            Some((key, row)) if anchored.as_deref() != Some(key.as_str()) => {
+                let max = rows.saturating_sub(usize::from(height));
+                self.scroll
+                    .set(u16::try_from((*row).min(max)).unwrap_or(u16::MAX));
+                *anchored = Some(key.clone());
+            }
+            Some(_) => {}
+            None => {
+                let pending = self.model.detail.iter().any(|detail| {
+                    detail
+                        .html
+                        .as_ref()
+                        .is_some_and(|body| body.anchor.is_some())
+                });
+                if !pending {
+                    *anchored = None;
+                }
+            }
+        }
+    }
+
+    /// What clicking body row `row` at column `x` does.
+    fn row_click(row: &BodyRow, x: u16) -> Option<PanelClick> {
+        match row {
+            BodyRow::Line(_, action) => action.clone(),
+            BodyRow::Html { snapshot, row } => {
+                match link_at(snapshot, CellPoint::new(u32::from(x), *row))? {
+                    BodyLink::Citation(id) => Some(PanelClick::Citation(id)),
+                    BodyLink::File(path, line) => Some(PanelClick::File(path, line)),
+                    BodyLink::Web(url) => Some(PanelClick::Web(url)),
+                }
+            }
+        }
+    }
+
+    fn view_options(&self) -> HtmlViewOptions {
+        let mut options = HtmlViewOptions::new(format!("{HIT_PREFIX}.{}.html", self.id.as_str()));
+        options.colors = PageColors::Author;
+        options.base = self.theme.text;
+        options.fallback_hint = Some("open the guide in a browser to see it".to_owned());
+        options
+    }
+
+    /// Paint row `row` of an HTML body at panel row `y`, with a hit region per citation link
+    /// on it.
+    fn paint_html_row(
+        &self,
+        cx: &mut PaintCx<'_, '_>,
+        snapshot: &LayoutSnapshot,
+        row: u32,
+        y: u16,
+        width: u16,
+    ) {
+        let state = HtmlViewState {
+            scroll_row: row,
+            focus: None,
+        };
+        let options = self.view_options();
+        cx.paint_component(
+            &HtmlView::new(snapshot, &state, &options),
+            Rect::new(0, y, width, 1),
+        );
+        for link in &snapshot.links {
+            let Some(BodyLink::Citation(id)) = super::html_body::link_target(&link.href) else {
+                continue;
+            };
+            for rect in link.rects.iter().filter(|rect| rect.rows().contains(&row)) {
+                let start = u16::try_from(rect.col).unwrap_or(u16::MAX).min(width);
+                let end = u16::try_from(rect.right()).unwrap_or(u16::MAX).min(width);
+                if end > start {
+                    self.hit(
+                        cx,
+                        &format!("cite.{id}"),
+                        Rect::new(start, y, end - start, 1),
+                    );
+                }
+            }
+        }
     }
 
     /// The scroll of the current section, clamped so its last row stays at the bottom.
@@ -491,10 +718,10 @@ impl<'a> GuidePanelView<'a> {
             }
             return None;
         }
-        let body = self.section_rows(usize::from(width));
+        let (body, _) = self.section_rows(usize::from(width));
         let scroll = self.clamped_scroll(body.len(), rows.saturating_sub(1));
         body.get(scroll + usize::from(y - top - 1))
-            .and_then(|(_, action)| action.clone())
+            .and_then(|row| Self::row_click(row, x))
     }
 
     fn hit(&self, cx: &mut PaintCx<'_, '_>, name: &str, rect: Rect) {
@@ -526,6 +753,12 @@ pub(crate) fn fit(content: &Line, trailing: &Line, width: usize) -> Line {
 
 impl Component for GuidePanelView<'_> {
     fn revision(&self) -> ComponentRevision {
+        let html = self.html.map_or(0, |lane| {
+            lane.cache
+                .generation()
+                .wrapping_mul(2)
+                .wrapping_add(u64::from(lane.dark))
+        });
         ComponentRevision::new(
             self.model.revision,
             self.model
@@ -533,7 +766,9 @@ impl Component for GuidePanelView<'_> {
                 .wrapping_mul(31)
                 .wrapping_add(u64::from(self.scroll.get()))
                 .wrapping_mul(2)
-                .wrapping_add(u64::from(self.beside)),
+                .wrapping_add(u64::from(self.beside))
+                .wrapping_mul(131)
+                .wrapping_add(html),
         )
     }
 
@@ -609,18 +844,26 @@ impl Component for GuidePanelView<'_> {
                 }
             }
             let body_rows = rows.saturating_sub(1);
-            let body = self.section_rows(cells);
+            let (body, anchor) = self.section_rows(cells);
+            self.follow_anchor(anchor.as_ref(), body.len(), body_rows);
             let scroll = self.clamped_scroll(body.len(), body_rows);
-            for (offset, (line, action)) in body
+            for (offset, row) in body
                 .iter()
                 .skip(scroll)
                 .take(usize::from(body_rows))
                 .enumerate()
             {
                 let y = top + 1 + u16::try_from(offset).unwrap_or(u16::MAX);
-                cx.write_line(row_rect(y), line);
-                if let Some(PanelClick::Citation(id)) = action {
-                    self.hit(cx, &format!("cite.{id}"), Rect::new(0, y, width, 1));
+                match row {
+                    BodyRow::Line(line, action) => {
+                        cx.write_line(row_rect(y), line);
+                        if let Some(PanelClick::Citation(id)) = action {
+                            self.hit(cx, &format!("cite.{id}"), Rect::new(0, y, width, 1));
+                        }
+                    }
+                    BodyRow::Html { snapshot, row } => {
+                        self.paint_html_row(cx, snapshot, *row, y, width);
+                    }
                 }
             }
         }
@@ -681,7 +924,7 @@ impl Component for GuidePanelView<'_> {
                 if y < top {
                     return EventOutcome::Ignored;
                 }
-                let body = self.section_rows(usize::from(width)).len();
+                let body = self.section_rows(usize::from(width)).0.len();
                 let body_rows = rows.saturating_sub(1);
                 let current = self.clamped_scroll(body, body_rows);
                 let max = body.saturating_sub(usize::from(body_rows));
@@ -1016,6 +1259,7 @@ fn detail_lines(active: &super::state::ActiveGuide, theme: &ReviewTheme) -> Vec<
             wrap: true,
             action: None,
             markdown: None,
+            html: None,
         });
         return lines;
     };
@@ -1027,6 +1271,7 @@ fn detail_lines(active: &super::state::ActiveGuide, theme: &ReviewTheme) -> Vec<
         wrap: true,
         action: None,
         markdown: None,
+        html: None,
     };
     if section.state == SectionState::Planned {
         lines.push(prose(Line::from_spans(vec![
@@ -1035,10 +1280,29 @@ fn detail_lines(active: &super::state::ActiveGuide, theme: &ReviewTheme) -> Vec<
         ])));
     }
     if !section.body.trim().is_empty() {
-        lines.push(DetailLine {
-            markdown: Some(markdown_body(active, &section.body, theme)),
-            ..prose(Line::default())
-        });
+        match &section.body_format {
+            bcode_code_review_models::BodyFormat::Markdown => lines.push(DetailLine {
+                markdown: Some(markdown_body(active, &section.body, theme)),
+                html: None,
+                ..prose(Line::default())
+            }),
+            bcode_code_review_models::BodyFormat::Html => lines.push(DetailLine {
+                html: Some(html_body(active, section, entry.part.clone(), theme)),
+                ..prose(Line::default())
+            }),
+            bcode_code_review_models::BodyFormat::Unknown(name) => {
+                lines.push(prose(Line::from_spans(vec![Span::styled(
+                    format!("a {name} body, shown as text"),
+                    theme.muted,
+                )])));
+                for text in section.body.lines() {
+                    lines.push(prose(Line::from_spans(vec![Span::styled(
+                        text.to_owned(),
+                        theme.text,
+                    )])));
+                }
+            }
+        }
     }
     let cited = &entry.citations;
     if !cited.is_empty() {
@@ -1153,6 +1417,7 @@ fn citation_line(
         wrap: false,
         action: Some(PanelClick::Citation(id.to_owned())),
         markdown: None,
+        html: None,
     })
 }
 
@@ -1194,6 +1459,42 @@ fn finding_line(
         spans.push(Span::styled("  drafted → thread", theme.muted));
     }
     Line::from_spans(spans)
+}
+
+/// An HTML section body as the panel lays it out: its citations as links with their badges,
+/// scrolled to `part` when a part entry is selected.
+fn html_body(
+    active: &super::state::ActiveGuide,
+    section: &bcode_code_review_models::Section,
+    part: Option<String>,
+    theme: &ReviewTheme,
+) -> HtmlBody {
+    use super::state::CitationLook;
+    use bcode_code_review::guide::html::CiteBadge;
+    let badge = |id: &str| -> Option<CiteBadge> {
+        let number = active.number(id)?;
+        let (glyph, class) = match active.citation_look(id) {
+            CitationLook::Verified => (theme.icons.guide_verified, "verified"),
+            CitationLook::Unverified => (theme.icons.guide_unverified, "unverified"),
+            CitationLook::Problem => (theme.icons.guide_stale, "problem"),
+        };
+        Some(CiteBadge {
+            text: format!("[{number}]{glyph}"),
+            class,
+        })
+    };
+    HtmlBody::new(&section.id, &section.body, &badge, part)
+}
+
+/// Whether `theme` is dark: HTML bodies lay out with `prefers-color-scheme: dark` then.
+#[must_use]
+pub fn theme_is_dark(theme: &ReviewTheme) -> bool {
+    match theme.canvas.bg {
+        Some(bmux_tui::style::Color::Rgb(r, g, b)) => {
+            bmux_color::Rgb::new(r, g, b).contrast_ratio(bmux_color::Rgb::BLACK) < 5.0
+        }
+        _ => true,
+    }
 }
 
 /// A section body as markdown, its `[[c7]]` tokens written as their badges' text so they are

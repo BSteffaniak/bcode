@@ -51,6 +51,8 @@ pub(super) fn section(id: &str, kind: SectionKind, title: &str, citations: &[&st
         children: Vec::new(),
         state: SectionState::Written,
         refreshed_from: None,
+        body_format: bcode_code_review_models::BodyFormat::Markdown,
+        parts: Vec::new(),
         checks: Vec::new(),
     }
 }
@@ -218,7 +220,7 @@ pub(super) fn seed(setup: &mut Setup, cited: &Cited) {
 }
 
 /// A durable review at `width` x `height` whose guide markers follow `markers`.
-fn setup_with(
+pub(super) fn setup_with(
     fixture: &crate::testing::fixture::GitFixture,
     width: u16,
     height: u16,
@@ -307,7 +309,7 @@ pub(super) fn selected(scenario: &Scenario<ReviewSurface>) -> String {
 }
 
 /// The line the cursor is on, when it is on a diff line: file, new-side line.
-fn cursor_line(scenario: &Scenario<ReviewSurface>) -> Option<(FileRef, u32)> {
+pub(super) fn cursor_line(scenario: &Scenario<ReviewSurface>) -> Option<(FileRef, u32)> {
     let doc = scenario.surface().document()?;
     let index = doc.index_of(scenario.surface().cursor()?)?;
     match doc.item(index)? {

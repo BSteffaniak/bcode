@@ -1514,9 +1514,15 @@ fn fit_sections(
                 "state": section.state,
                 "citations": section.citations,
             });
+            if !section.parts.is_empty() {
+                item["parts"] = encode(&section.parts);
+            }
             if bodies && (wanted.is_empty() || wanted.contains(&section.id)) {
                 let mut full = item.clone();
                 full["body"] = json!(section.body);
+                if !section.body_format.is_markdown() {
+                    full["body_format"] = json!(section.body_format.as_str());
+                }
                 if !section.findings.is_empty() {
                     full["findings"] = encode(&section.findings);
                 }

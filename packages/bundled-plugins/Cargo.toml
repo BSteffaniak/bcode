@@ -98,6 +98,8 @@ bundled-ocr-tesseract-v5-5-2 = [
     "static-bundled-ocr-plugin",
     "bcode_ocr_plugin/bundled-tesseract-v5-5-2",
 ]
+# Lay HTML guide sections out with the Blitz engine in the bundled review app.
+code-review-html-pages = ["bcode_code_review_plugin?/html-pages"]
 default = []
 fail-on-warnings = []
 git-ui = ["static-bundled-git-plugin", "bcode_git_plugin/git-ui"]

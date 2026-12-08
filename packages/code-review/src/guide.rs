@@ -14,7 +14,9 @@
 //! * [`plan`] decides, deterministically, between one agent and a fan-out, and partitions a
 //!   fan-out.
 //! * [`write`] applies a batch of write operations under the writer's grant; [`lint`] reports
-//!   what a writer should fix; [`export`] renders a version as markdown.
+//!   what a writer should fix; [`export`] renders a version as markdown or as one HTML page.
+//! * [`html`] reads and rewrites the bridge elements (`bc-cite`, `bc-file`, `bc-section`) of
+//!   HTML section bodies.
 
 pub mod cite;
 pub mod config;
@@ -23,6 +25,7 @@ pub mod coverage;
 pub mod document;
 pub mod export;
 pub mod freshness;
+pub mod html;
 pub mod lifecycle;
 pub mod lint;
 pub mod plan;

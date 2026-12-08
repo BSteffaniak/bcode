@@ -2317,6 +2317,7 @@ impl ReviewSurface {
             Message::GuideReview(done) => self.guide_review_done(*done),
             Message::GuideLifecycle(done) => self.apply_guide_lifecycle(*done),
             Message::GuideExported(result) => self.guide_exported(result),
+            Message::GuideOpened(result) => self.guide_opened(result),
             Message::GuideFanOut(done) => self.fan_out_done(*done, host),
             Message::ExchangeHistory { found, searched } => {
                 self.exchange_threads.found.extend(found);
@@ -5517,7 +5518,13 @@ impl ReviewSurface {
             &self.guide.scroll,
             &self.guide.clicks,
             &self.guide.split,
-        );
+        )
+        .html(crate::guide::panel::HtmlLane {
+            cache: &self.guide.html,
+            runner: self.guide_layout_runner(),
+            dark: crate::guide::panel::theme_is_dark(theme),
+            anchored: &self.guide.anchored,
+        });
         self.panel_pane(PanelId::Guide, chrome, &self.guide.pane, view)
     }
 
@@ -6325,6 +6332,9 @@ impl View for ReviewSurface {
     }
 
     fn poll(&mut self, host: &UiContext) -> Action {
+        if self.guide.layout_host.is_none() {
+            self.guide.layout_host = Some(guide::LayoutHost(std::sync::Arc::clone(host.host())));
+        }
         if matches!(self.phase, Phase::Idle) {
             self.start_open(host);
             return Action::Redraw;

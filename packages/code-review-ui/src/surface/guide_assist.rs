@@ -520,7 +520,13 @@ impl ReviewSurface {
             &self.guide.scroll,
             &self.guide.clicks,
             &self.guide.split,
-        );
+        )
+        .html(crate::guide::panel::HtmlLane {
+            cache: &self.guide.html,
+            runner: self.guide_layout_runner(),
+            dark: crate::guide::panel::theme_is_dark(theme),
+            anchored: &self.guide.anchored,
+        });
         Column::new()
             .id("guide.tab.column")
             .child(TextBlock::new(Text::from_lines(vec![header])))
