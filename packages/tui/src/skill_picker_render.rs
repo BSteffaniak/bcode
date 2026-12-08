@@ -18,7 +18,7 @@ use super::text_input_flow;
 pub fn render_skill_picker_with_keymap(
     app: &mut SkillPickerApp,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let Some((inner, list_y)) = render_picker_chrome(
@@ -60,7 +60,7 @@ fn render_bottom(
     app: &mut SkillPickerApp,
     inner: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> u16 {
     let bottom_height = match app.mode() {
         SkillPickerMode::Filter => 1,

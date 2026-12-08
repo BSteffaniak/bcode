@@ -41,7 +41,7 @@ fn paint_with_inspector(host: &mut TranscriptV2Host, at: Instant) -> (Buffer, Ve
         host.paint(REGION, &mut cx, &style(Duration::ZERO), at);
         host.paint_inspector(
             &mut cx,
-            TuiTheme::for_theme_id("terminal-native"),
+            &TuiTheme::for_theme_id("terminal-native"),
             &bmux_tui_components::theme::ComponentTheme::default(),
         );
         frame.hits().regions().to_vec()

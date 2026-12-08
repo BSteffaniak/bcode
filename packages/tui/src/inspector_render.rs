@@ -116,7 +116,7 @@ pub fn paint_panel(
     lines: &[Line],
     scroll: &Cell<ScrollViewState>,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     component_theme: &bmux_tui_components::theme::ComponentTheme,
 ) -> Option<PaintedInspectorBody> {
     let view = body_view(lines, scroll).styles(TextViewStyles {

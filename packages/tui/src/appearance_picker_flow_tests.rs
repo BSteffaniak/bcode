@@ -280,7 +280,7 @@ async fn profile_route_opens_on_the_profile_axis_and_wheel_previews_live() {
     let column = super::super::appearance_picker_render::appearance_picker_layout(
         loop_state.appearance_picker.as_ref().unwrap(),
         area,
-        theme,
+        &theme,
     )
     .profile
     .expect("wide layout shows the profile column");

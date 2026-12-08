@@ -15,7 +15,7 @@ pub fn paint(
     state: &mut ComposerInteraction,
     composer: Rect,
     cx: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     state.painted_list = None;
     state.painted_layout = None;
@@ -140,7 +140,7 @@ mod tests {
                 &mut state,
                 Rect::new(0, 16, 90, 2),
                 &mut PaintCx::new(&mut frame),
-                TuiTheme::for_theme_id("terminal-native"),
+                &TuiTheme::for_theme_id("terminal-native"),
             );
             let geometry = state.painted_list.unwrap();
             // The live owner temporarily lacks current measured geometry after an edit.
@@ -158,7 +158,7 @@ mod tests {
                 &mut state,
                 Rect::new(0, 16, 90, 2),
                 &mut PaintCx::new(&mut frame),
-                TuiTheme::for_theme_id("terminal-native"),
+                &TuiTheme::for_theme_id("terminal-native"),
             );
             assert_eq!(state.painted_list, Some(geometry));
             assert!(state.complete(completion(&request)));
@@ -199,7 +199,7 @@ mod tests {
                 &mut state,
                 Rect::new(0, height.saturating_sub(2), width, 2),
                 &mut PaintCx::new(&mut frame),
-                TuiTheme::for_theme_id("terminal-native"),
+                &TuiTheme::for_theme_id("terminal-native"),
             );
             for hit in frame.hits().regions() {
                 assert!(hit.area.right() <= area.right());
@@ -240,7 +240,7 @@ mod tests {
             &mut state,
             Rect::new(0, 16, 90, 2),
             &mut PaintCx::new(&mut frame),
-            TuiTheme::for_theme_id("terminal-native"),
+            &TuiTheme::for_theme_id("terminal-native"),
         );
         let (outcome, accept) =
             state.command(bmux_tui_components::completion::CompletionCommand::Next);

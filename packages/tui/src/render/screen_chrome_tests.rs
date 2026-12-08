@@ -147,7 +147,7 @@ fn busy_frame(
     let mut buffer = Buffer::empty(area);
     render(&mut app, &mut PaintCx::new(&mut Frame::new(&mut buffer)));
     let theme = TuiTheme::for_app(&app);
-    let line = activity_line(&app, theme, std::time::Instant::now());
+    let line = activity_line(&app, &theme, std::time::Instant::now());
     let (_, text, shimmer) = theme.activity_styles(app.presented_theme().surfaces);
     drop(app);
     let rows = (0..20)

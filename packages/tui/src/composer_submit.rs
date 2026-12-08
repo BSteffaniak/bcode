@@ -347,7 +347,7 @@ pub fn paint_menu(
     area: Rect,
     enabled: bool,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     if !submit.open || !enabled {
         submit.open = false;
@@ -466,7 +466,7 @@ mod tests {
             area,
             !text.trim().is_empty(),
             &mut PaintCx::new(&mut frame),
-            theme,
+            &theme,
         );
         frame.hits().clone()
     }
@@ -539,7 +539,7 @@ mod tests {
             area,
             true,
             &mut PaintCx::new(&mut frame),
-            TuiTheme::for_theme_id("terminal-native"),
+            &TuiTheme::for_theme_id("terminal-native"),
         );
         let hits = frame.hits();
         assert_eq!(

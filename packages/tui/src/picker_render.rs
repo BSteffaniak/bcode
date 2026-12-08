@@ -19,7 +19,7 @@ use super::text_input_flow;
 
 /// Return the standard picker base style.
 #[must_use]
-pub const fn picker_base_style(theme: TuiTheme) -> Style {
+pub const fn picker_base_style(theme: &TuiTheme) -> Style {
     theme.text
 }
 
@@ -30,7 +30,7 @@ pub fn render_picker_chrome(
     input: &mut TextInputState,
     placeholder: &'static str,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Option<(Rect, u16)> {
     let area = Rect::new(0, 0, frame.area().width, frame.area().height);
     if area.is_empty() {
@@ -55,7 +55,7 @@ pub fn paint_picker_input(
     input_area: Rect,
     placeholder: &str,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let retained = std::cell::RefCell::new(input.clone());
     let policy = text_input_flow::single_line_policy();
@@ -81,7 +81,7 @@ pub fn render_picker_status(
     text: &str,
     style: Style,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> u16 {
     let y = inner.bottom().saturating_sub(1);
     frame.write_line_with_fallback_style(
@@ -111,7 +111,7 @@ pub fn render_picker_panel(
     title: &'static str,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Rect {
     let shell = PickerFrame::new()
         .chrome(crate::render::component_chrome())
@@ -162,7 +162,7 @@ pub fn render_picker_list(
     state: &SelectableListState,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     render_picker_list_with_selection(items, state, area, frame, theme, theme.selection);
 }
@@ -173,7 +173,7 @@ pub fn render_picker_list_with_selection(
     state: &SelectableListState,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     selection: Style,
 ) {
     let rows = items
@@ -223,7 +223,7 @@ mod tests {
             " Picker ",
             area,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            theme,
+            &theme,
         );
         assert_eq!(
             frame.buffer().row_symbols(0).as_deref(),
@@ -242,7 +242,7 @@ mod tests {
                 " Picker ",
                 frame.area(),
                 &mut bmux_tui::paint::PaintCx::new(&mut frame),
-                theme,
+                &theme,
             );
             assert_eq!(inner, Rect::new(2, 2, 20, 4));
             assert_eq!(

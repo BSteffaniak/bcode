@@ -14,7 +14,7 @@ use super::render::TuiTheme;
 pub fn render_auth_pool_picker_with_keymap(
     app: &mut AuthPoolPickerApp,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let area = Rect::new(0, 0, frame.area().width, frame.area().height);
@@ -33,7 +33,7 @@ fn render_accounts(
     app: &mut AuthPoolPickerApp,
     inner: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let headers = [
@@ -104,7 +104,7 @@ fn render_form(
     app: &mut AuthPoolPickerApp,
     inner: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let text = app
@@ -181,7 +181,7 @@ fn render_form(
     }
 }
 
-fn paint_line(frame: &mut PaintCx<'_, '_>, area: Rect, line: &Line, theme: TuiTheme) {
+fn paint_line(frame: &mut PaintCx<'_, '_>, area: Rect, line: &Line, theme: &TuiTheme) {
     if !area.is_empty() {
         frame.write_line_with_fallback_style(
             LocalRect::terminal(Rect::new(area.x, area.y, area.width, 1)),
@@ -214,7 +214,7 @@ mod tests {
         render_auth_pool_picker_with_keymap(
             &mut app,
             &mut PaintCx::new(&mut frame),
-            theme,
+            &theme,
             &keymap,
         );
         let text = (0..12)
@@ -244,7 +244,7 @@ mod tests {
             let area = Rect::new(0, 0, width, 1);
             let mut buffer = Buffer::empty(area);
             let mut frame = Frame::new(&mut buffer);
-            app.render_list(area, &mut PaintCx::new(&mut frame), theme);
+            app.render_list(area, &mut PaintCx::new(&mut frame), &theme);
             assert!(
                 frame
                     .buffer()
@@ -284,7 +284,7 @@ mod tests {
                 render_auth_pool_picker_with_keymap(
                     &mut app,
                     &mut PaintCx::new(&mut frame),
-                    theme,
+                    &theme,
                     &keymap,
                 );
                 assert_eq!(frame.area(), area);

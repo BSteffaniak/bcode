@@ -586,7 +586,7 @@ fn monitor_painted_panel_preserves_status_color_and_visible_chevron_geometry() {
     use crate::monitor_presentation::MonitorAction;
     let (app, child) = monitor_paint_fixture();
     let theme = crate::render::TuiTheme::for_app(&app);
-    let styles = monitor_test_styles(theme);
+    let styles = monitor_test_styles(&theme);
     assert_eq!(theme.raised, app.presented_theme().surfaces.raised);
     for focused in [true, false] {
         for (width, height) in [
@@ -732,7 +732,7 @@ fn monitor_paint_fixture() -> (BmuxApp, bcode_session_models::SessionSummary) {
 }
 
 fn monitor_test_styles(
-    theme: crate::render::TuiTheme,
+    theme: &crate::render::TuiTheme,
 ) -> crate::monitor_presentation::MonitorStyles {
     crate::monitor_presentation::MonitorStyles {
         text: theme.text,

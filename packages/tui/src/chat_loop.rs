@@ -1063,7 +1063,7 @@ impl ChatLoopState {
         let theme = super::render::TuiTheme::for_app(&chat.app);
         if let Some((row, raise)) =
             super::appearance_picker_render::appearance_picker_contrast_wheel(
-                picker, mouse, frame_area, theme,
+                picker, mouse, frame_area, &theme,
             )
         {
             let outcome = picker.step_contrast(row, raise);
@@ -1071,14 +1071,14 @@ impl ChatLoopState {
             return true;
         }
         if let Some((axis, forward)) = super::appearance_picker_render::appearance_picker_wheel(
-            picker, mouse, frame_area, theme,
+            picker, mouse, frame_area, &theme,
         ) {
             let outcome = picker.scroll(axis, forward);
             self.apply_appearance_picker_outcome(chat, outcome);
             return true;
         }
         let outcome = match super::appearance_picker_render::appearance_picker_hit(
-            picker, mouse, frame_area, theme,
+            picker, mouse, frame_area, &theme,
         ) {
             Some(AppearanceHit::Row(axis, row)) => picker.select_row(axis, row),
             Some(AppearanceHit::Axis(axis)) => {
@@ -6555,7 +6555,7 @@ pub fn draw_chat_frame<W: Write>(
                         transcript.paint(region, frame, &transcript_style, now);
                     }
                     if let Some(component_theme) = &inspector_component_theme {
-                        transcript.paint_inspector(frame, theme, component_theme);
+                        transcript.paint_inspector(frame, &theme, component_theme);
                     }
                     if !pinned && geometry.is_some() {
                         let placed = transcript.inline_interaction_area().map_or_else(
@@ -6647,7 +6647,7 @@ fn paint_launch_dialogs(
     loop_state: &mut ChatLoopState,
     foreground: Option<super::foreground::Foreground>,
     frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
-    theme: render::TuiTheme,
+    theme: &render::TuiTheme,
     effective: &BmuxKeyMap,
 ) {
     if let Some(dialog) = &mut loop_state.ralph_start_dialog
@@ -6716,7 +6716,7 @@ fn paint_owner_completion_overlay(
     state: &mut ChatLoopState,
     foreground: Option<super::foreground::Foreground>,
     frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
-    theme: render::TuiTheme,
+    theme: &render::TuiTheme,
 ) {
     if foreground.is_none() || foreground == Some(super::foreground::Foreground::Plugin) {
         super::composer_interaction_render::paint(
@@ -6743,7 +6743,7 @@ fn paint_foreground_pickers(
         && foreground == Some(super::foreground::Foreground::Appearance)
     {
         super::appearance_picker_render::render_appearance_picker_with_keymap(
-            picker, frame, theme, effective,
+            picker, frame, &theme, effective,
         );
     }
 }
@@ -6763,7 +6763,7 @@ fn paint_foreground(
         frame.set_focus_scope(Some(bmux_tui::hit::HitId::new("bcode.foreground")));
     }
     let theme = render::TuiTheme::for_app(&chat.app);
-    paint_owner_completion_overlay(chat, loop_state, foreground, frame, theme);
+    paint_owner_completion_overlay(chat, loop_state, foreground, frame, &theme);
     if let Some(slash_palette) = &loop_state.slash_palette
         && foreground == Some(super::foreground::Foreground::Slash)
     {
@@ -6771,14 +6771,14 @@ fn paint_foreground(
             slash_palette,
             chat.app.composer_content_area(),
             frame,
-            theme,
+            &theme,
             chat.app.presented_theme().unit_chrome.menus,
         );
     }
     if let Some(palette) = &mut loop_state.palette
         && foreground == Some(super::foreground::Foreground::Commands)
     {
-        command_palette_render::render_palette(palette, frame, theme);
+        command_palette_render::render_palette(palette, frame, &theme);
     }
     paint_foreground_configurator(chat, loop_state, frame, &effective);
     paint_foreground_pickers(chat, loop_state, frame, foreground, &effective);
@@ -6788,30 +6788,30 @@ fn paint_foreground(
         if let Some(dock) = loop_state.permission_dock {
             let numbered = chat.app.presented_theme().unit_chrome.dialogs.actions
                 == bcode_tui_theme::chrome::DialogActions::Numbered;
-            permission_dialog_render::DockedDialog::new(dialog, dock.width, theme, numbered)
-                .paint(dock, frame, theme, numbered);
+            permission_dialog_render::DockedDialog::new(dialog, dock.width, &theme, numbered)
+                .paint(dock, frame, &theme, numbered);
         } else {
-            permission_dialog_render::render_permission_dialog(dialog, frame, theme);
+            permission_dialog_render::render_permission_dialog(dialog, frame, &theme);
         }
     }
     if let Some(dialog) = &loop_state.thinking_dialog
         && foreground == Some(super::foreground::Foreground::Thinking)
     {
         thinking_dialog_render::render_thinking_dialog_with_keymap(
-            dialog, frame, theme, &effective,
+            dialog, frame, &theme, &effective,
         );
     }
     if let Some(dialog) = &mut loop_state.timeline_dialog
         && foreground == Some(super::foreground::Foreground::Timeline)
     {
         timeline_dialog_render::render_timeline_dialog_with_keymap(
-            dialog, frame, theme, &effective,
+            dialog, frame, &theme, &effective,
         );
     }
     if let Some(picker) = &mut loop_state.session_picker
         && foreground == Some(super::foreground::Foreground::Sessions)
     {
-        super::session_picker_render::render_picker_with_keymap(picker, frame, theme, &effective);
+        super::session_picker_render::render_picker_with_keymap(picker, frame, &theme, &effective);
     }
     paint_plugin_foreground(chat, loop_state, foreground, frame);
     if foreground == Some(super::foreground::Foreground::Plugin) {
@@ -6819,7 +6819,7 @@ fn paint_foreground(
             &mut loop_state.composer_interaction,
             chat.app.composer_panel_area(),
             frame,
-            theme,
+            &theme,
         );
     }
     if let Some(open) = &mut loop_state.model_switcher
@@ -6834,17 +6834,17 @@ fn paint_foreground(
         && foreground == Some(super::foreground::Foreground::AuthPool)
     {
         super::auth_pool_picker_render::render_auth_pool_picker_with_keymap(
-            picker, frame, theme, &effective,
+            picker, frame, &theme, &effective,
         );
     }
     if let Some(picker) = &mut loop_state.skill_picker
         && foreground == Some(super::foreground::Foreground::Skill)
     {
         super::skill_picker_render::render_skill_picker_with_keymap(
-            picker, frame, theme, &effective,
+            picker, frame, &theme, &effective,
         );
     }
-    paint_launch_dialogs(loop_state, foreground, frame, theme, &effective);
+    paint_launch_dialogs(loop_state, foreground, frame, &theme, &effective);
 }
 
 /// The docked layout of the permission dialog in the foreground, when the theme docks dialogs.
@@ -6864,7 +6864,7 @@ fn docked_permission_dialog(
     Some(permission_dialog_render::DockedDialog::new(
         dialog,
         width,
-        theme,
+        &theme,
         dialogs.actions == bcode_tui_theme::chrome::DialogActions::Numbered,
     ))
 }
@@ -6883,13 +6883,13 @@ fn paint_foreground_configurator(
         let geometry = super::streaming_configurator_render::streaming_configurator_geometry(
             configurator,
             Rect::new(0, 0, frame.area().width, frame.area().height),
-            theme,
+            &theme,
         );
         configurator.commit_geometry(geometry);
         super::streaming_configurator_render::render_streaming_configurator_with_keymap(
             configurator,
             frame,
-            theme,
+            &theme,
             keymap,
         );
     }

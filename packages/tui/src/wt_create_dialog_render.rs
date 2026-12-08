@@ -20,7 +20,7 @@ use super::wt_create_dialog::{WorktreeCreateDialog, WorktreeCreateFocus};
 pub fn render_dialog_with_keymap(
     dialog: &mut WorktreeCreateDialog,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let modal = modal_frame(theme);
@@ -52,7 +52,7 @@ pub fn render_dialog_with_keymap(
     render_line(&status, &modal, content, &mut row, frame);
 }
 
-fn modal_frame(theme: TuiTheme) -> ModalFrame {
+fn modal_frame(theme: &TuiTheme) -> ModalFrame {
     ModalFrame::new(
         ModalSizing::new(Size::new(56, 10), Size::new(80, 12), Insets::all(4)),
         theme.modal_theme(),
@@ -69,7 +69,7 @@ fn render_name_field(
     content: Rect,
     row: &mut u16,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     if *row >= content.bottom() {
         return;
@@ -125,7 +125,7 @@ fn render_line(
     *row = row.saturating_add(1);
 }
 
-fn help_line(theme: TuiTheme, keymap: &super::keymap::BmuxKeyMap) -> Line {
+fn help_line(theme: &TuiTheme, keymap: &super::keymap::BmuxKeyMap) -> Line {
     Line::from_spans(vec![
         Span::styled(
             keymap.hint("worktree_create", "tui.control.submit"),
@@ -150,7 +150,7 @@ fn help_line(theme: TuiTheme, keymap: &super::keymap::BmuxKeyMap) -> Line {
     ])
 }
 
-fn field_line(label: &str, value: &str, focused: bool, theme: TuiTheme) -> Line {
+fn field_line(label: &str, value: &str, focused: bool, theme: &TuiTheme) -> Line {
     let style = if focused { theme.selection } else { theme.text };
     Line::from_spans(vec![
         Span::styled(

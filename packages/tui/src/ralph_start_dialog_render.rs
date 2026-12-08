@@ -20,7 +20,7 @@ use super::render::TuiTheme;
 pub fn render_dialog_with_keymap(
     dialog: &mut RalphStartDialog,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let modal = modal_frame(theme);
@@ -86,7 +86,7 @@ pub fn render_dialog_with_keymap(
     render_line(&status, &modal, content, &mut row, frame);
 }
 
-fn modal_frame(theme: TuiTheme) -> ModalFrame {
+fn modal_frame(theme: &TuiTheme) -> ModalFrame {
     ModalFrame::new(
         ModalSizing::new(Size::new(76, 12), Size::new(112, 14), Insets::all(4)),
         theme.modal_theme(),
@@ -106,7 +106,7 @@ fn render_input_field(
     frame: &mut PaintCx<'_, '_>,
     field: RalphStartDialogField,
     label: &str,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     if *row >= content.bottom() {
         return;
@@ -180,14 +180,14 @@ fn render_line(
     *row = row.saturating_add(1);
 }
 
-fn setup_explanation_line(theme: TuiTheme) -> Line {
+fn setup_explanation_line(theme: &TuiTheme) -> Line {
     Line::from_spans(vec![Span::styled(
         "Creates docs/worktree/session/validation. After setup: review docs → prepare run → approve/start.",
         theme.muted,
     )])
 }
 
-fn help_line(theme: TuiTheme, keymap: &super::keymap::BmuxKeyMap) -> Line {
+fn help_line(theme: &TuiTheme, keymap: &super::keymap::BmuxKeyMap) -> Line {
     Line::from_spans(vec![
         Span::styled(
             keymap.hint("ralph_start", "tui.control.submit"),

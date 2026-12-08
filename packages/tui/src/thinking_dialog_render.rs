@@ -22,7 +22,7 @@ const MAX_DIALOG_HEIGHT: u16 = 22;
 pub fn render_thinking_dialog_with_keymap(
     state: &ThinkingDialogState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let body = rows_with_keymap(state, theme, keymap);
@@ -53,7 +53,7 @@ const fn dialog_sizing() -> ModalSizing {
 
 fn rows_with_keymap(
     state: &ThinkingDialogState,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) -> Vec<Line> {
     let mut rows = Vec::new();
@@ -136,7 +136,7 @@ fn rows_with_keymap(
     rows
 }
 
-fn modal_blank_line(theme: TuiTheme) -> Line {
+fn modal_blank_line(theme: &TuiTheme) -> Line {
     Line::from_spans(vec![Span::styled("", theme.text)])
 }
 
@@ -145,7 +145,7 @@ fn setting_row(
     label: &str,
     value: &str,
     help: Option<&str>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Line {
     let marker = if focused { "›" } else { " " };
     let marker_style = if focused {

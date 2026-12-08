@@ -27,7 +27,7 @@ const MIN_USEFUL_HEIGHT: u16 = 29;
 pub fn streaming_configurator_geometry(
     _state: &StreamingConfiguratorState,
     frame_area: Rect,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Option<StreamingConfiguratorGeometry> {
     let modal = configurator_modal(theme);
     let content = modal.content_area(frame_area);
@@ -103,7 +103,7 @@ pub fn streaming_configurator_geometry(
 pub fn render_streaming_configurator(
     state: &StreamingConfiguratorState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     render_streaming_configurator_with_keymap(
         state,
@@ -117,7 +117,7 @@ pub fn render_streaming_configurator(
 pub fn render_streaming_configurator_with_keymap(
     state: &StreamingConfiguratorState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let modal = configurator_modal(theme);
@@ -178,7 +178,7 @@ fn wrapped_row_count(text: &Text, width: u16) -> usize {
         .sum()
 }
 
-fn configurator_modal(theme: TuiTheme) -> ModalFrame {
+fn configurator_modal(theme: &TuiTheme) -> ModalFrame {
     ModalFrame::new(
         ModalSizing::new(Size::new(54, 29), Size::new(140, 52), Insets::all(1)),
         theme.modal_theme(),
@@ -222,7 +222,7 @@ fn render_preview(
     follow_latest: bool,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let shell = Surface::new(TextBlock::new(""))
         .border(Border::rounded())
@@ -271,7 +271,7 @@ fn render_controls(
     state: &StreamingConfiguratorState,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let policy = state.selected_policy();
@@ -474,7 +474,7 @@ fn render_controls(
     );
 }
 
-fn label_value_line(label: &str, value: &str, theme: TuiTheme) -> Line {
+fn label_value_line(label: &str, value: &str, theme: &TuiTheme) -> Line {
     Line::from_spans(vec![
         Span::styled(format!("{label}: "), theme.muted),
         Span::styled(value.to_owned(), theme.text),
@@ -519,7 +519,7 @@ mod tests {
         render_streaming_configurator(
             state,
             &mut bmux_tui::paint::PaintCx::new(&mut Frame::new(&mut buffer)),
-            theme,
+            &theme,
         );
         (0..area.height)
             .filter_map(|row| buffer.row_symbols(row))
@@ -543,7 +543,7 @@ mod tests {
                 true,
                 area,
                 &mut bmux_tui::paint::PaintCx::new(&mut Frame::new(&mut buffer)),
-                theme,
+                &theme,
             );
             assert_eq!(
                 buffer.row_symbols(0).as_deref(),
@@ -579,7 +579,7 @@ mod tests {
                 true,
                 area,
                 &mut bmux_tui::paint::PaintCx::new(&mut Frame::new(&mut buffer)),
-                theme,
+                &theme,
             );
             (0..area.height)
                 .filter_map(|row| buffer.row_symbols(row))
@@ -608,7 +608,7 @@ mod tests {
         render_streaming_configurator(
             &state,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            theme,
+            &theme,
         );
         let ids = frame
             .hits()

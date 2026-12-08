@@ -24,7 +24,7 @@ const TIMESTAMP_WIDTH: usize = 19;
 pub fn render_timeline_dialog_with_keymap(
     state: &mut TimelineDialogState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let sizing = dialog_sizing();
@@ -87,7 +87,7 @@ fn rows(
     state: &TimelineDialogState,
     width: u16,
     visible_entries: usize,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) -> Vec<Line> {
     let mut rows = Vec::new();
@@ -123,7 +123,7 @@ fn rows(
     rows
 }
 
-fn entry_line(entry: &TimelineEntry, selected: bool, width: u16, theme: TuiTheme) -> Line {
+fn entry_line(entry: &TimelineEntry, selected: bool, width: u16, theme: &TuiTheme) -> Line {
     let marker = if selected { "›" } else { " " };
     let base = if selected {
         theme.selection.add_modifier(Modifier::BOLD)
@@ -235,7 +235,7 @@ mod tests {
             super::render_timeline_dialog_with_keymap(
                 &mut state,
                 &mut PaintCx::new(&mut frame),
-                theme,
+                &theme,
                 &keymap,
             );
             for hit in frame.hits().regions() {
@@ -254,7 +254,7 @@ mod tests {
         super::render_timeline_dialog_with_keymap(
             &mut state,
             &mut PaintCx::new(&mut frame),
-            theme,
+            &theme,
             &keymap,
         );
         let mut text = String::new();
@@ -277,7 +277,7 @@ mod tests {
                 &entry,
                 true,
                 width,
-                super::TuiTheme::for_theme_id("terminal-native"),
+                &super::TuiTheme::for_theme_id("terminal-native"),
             );
             assert!(line.width() <= usize::from(width));
             assert_eq!(entry.sequence(), 42);

@@ -15,7 +15,7 @@ use super::render::TuiTheme;
 pub fn render_palette(
     palette: &mut BmuxCommandPalette,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let shell = command_palette_frame().styles(command_palette_styles(theme));
     let query = std::cell::RefCell::new(palette.query_mut().clone());
@@ -97,7 +97,7 @@ fn command_palette_frame() -> PickerFrame<'static> {
         )
 }
 
-const fn command_palette_styles(theme: TuiTheme) -> PickerFrameStyles {
+const fn command_palette_styles(theme: &TuiTheme) -> PickerFrameStyles {
     PickerFrameStyles {
         border: theme.focused,
         background: theme.raised,

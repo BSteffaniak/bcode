@@ -77,7 +77,7 @@ fn status_line_joins_segments_with_the_theme_separator() {
         let wide = text(&statusline_spans(
             &app,
             200,
-            theme,
+            &theme,
             TranscriptStatusPosition::default(),
         ));
         assert!(
@@ -90,13 +90,13 @@ fn status_line_joins_segments_with_the_theme_separator() {
             let line = text(&statusline_spans(
                 &app,
                 width,
-                theme,
+                &theme,
                 TranscriptStatusPosition::default(),
             ));
             let reference = text(&statusline_spans(
                 &plain,
                 width,
-                plain_theme,
+                &plain_theme,
                 TranscriptStatusPosition::default(),
             ));
             assert_eq!(

@@ -7725,7 +7725,7 @@ mod tests {
             &mut model.loop_state.composer_interaction,
             bmux_tui::geometry::Rect::new(0, height.saturating_sub(2), width, 2),
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            super::super::render::TuiTheme::for_theme_id("terminal-native"),
+            &super::super::render::TuiTheme::for_theme_id("terminal-native"),
         );
     }
 

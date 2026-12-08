@@ -3036,7 +3036,7 @@ fn slash_palette_renders_above_composer() {
         &palette,
         Rect::new(2, 18, 76, 1),
         &mut bmux_tui::paint::PaintCx::new(&mut frame),
-        render::TuiTheme::for_agent("build", None, true),
+        &render::TuiTheme::for_agent("build", None, true),
         bcode_tui_theme::chrome::MenuChrome::default(),
     );
     let output = rendered_text(&buffer);
@@ -3071,7 +3071,7 @@ fn slash_palette_layout_is_bounded_at_tiny_sizes() {
                 &palette,
                 composer,
                 &mut bmux_tui::paint::PaintCx::new(&mut frame),
-                render::TuiTheme::for_agent("build", None, true),
+                &render::TuiTheme::for_agent("build", None, true),
                 bcode_tui_theme::chrome::MenuChrome::default(),
             );
             if area.is_none() {
@@ -3117,7 +3117,7 @@ fn slash_palette_mouse_agrees_with_painted_scrolled_rows() {
         &palette,
         composer,
         &mut bmux_tui::paint::PaintCx::new(&mut frame),
-        render::TuiTheme::for_agent("build", None, true),
+        &render::TuiTheme::for_agent("build", None, true),
         bcode_tui_theme::chrome::MenuChrome::default(),
     );
     for y in area.y..area.bottom() {
@@ -3181,7 +3181,7 @@ fn slash_palette_command_first_unicode_clipping_and_styles() {
             &palette,
             composer,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            theme,
+            &theme,
             bcode_tui_theme::chrome::MenuChrome::default(),
         );
         let area = slash_palette_render::slash_palette_area(
@@ -3248,7 +3248,7 @@ fn slash_palette_repaints_presented_focus_and_selection_styles() {
             &palette,
             composer,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            theme,
+            &theme,
             bcode_tui_theme::chrome::MenuChrome::default(),
         );
         for point in [
@@ -4171,7 +4171,7 @@ fn plain_slash_menus_list_rows_without_chrome_and_mouse_agrees_with_paint() {
         &palette,
         composer,
         &mut bmux_tui::paint::PaintCx::new(&mut frame),
-        render::TuiTheme::for_agent("build", None, true),
+        &render::TuiTheme::for_agent("build", None, true),
         menus,
     );
     let rows: Vec<String> = (area.y..area.bottom())

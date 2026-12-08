@@ -17,7 +17,7 @@ use super::session_picker::{SessionPickerApp, SessionPickerMode};
 
 /// Render the session picker.
 #[cfg(test)]
-pub fn render_picker(app: &mut SessionPickerApp, frame: &mut PaintCx<'_, '_>, theme: TuiTheme) {
+pub fn render_picker(app: &mut SessionPickerApp, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme) {
     render_picker_with_keymap(
         app,
         frame,
@@ -30,7 +30,7 @@ pub fn render_picker(app: &mut SessionPickerApp, frame: &mut PaintCx<'_, '_>, th
 pub fn render_picker_with_keymap(
     app: &mut SessionPickerApp,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     app.set_list_area(None);
@@ -117,7 +117,7 @@ fn render_scope_controls(
     all: bool,
     inner: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let next = format!(
@@ -319,7 +319,7 @@ mod tests {
             render_picker(
                 &mut app,
                 &mut bmux_tui::paint::PaintCx::new(&mut frame),
-                theme,
+                &theme,
             );
             let text = buffer_text(frame.buffer(), area);
             assert!(text.contains("Design review"), "{theme_id}");
@@ -343,7 +343,7 @@ mod tests {
             render_picker(
                 &mut app,
                 &mut bmux_tui::paint::PaintCx::new(&mut frame),
-                TuiTheme::for_theme_id("terminal-native"),
+                &TuiTheme::for_theme_id("terminal-native"),
             );
             for hit in frame.hits().regions() {
                 assert!(hit.area.right() <= area.right());
@@ -382,7 +382,7 @@ mod tests {
         render_picker(
             &mut app,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            TuiTheme::for_theme_id("terminal-native"),
+            &TuiTheme::for_theme_id("terminal-native"),
         );
         let text = buffer_text(frame.buffer(), area);
         assert!(text.contains("Sessions"));

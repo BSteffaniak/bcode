@@ -521,7 +521,7 @@ impl AuthPoolPickerApp {
         &mut self,
         area: bmux_tui::geometry::Rect,
         frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
-        theme: super::render::TuiTheme,
+        theme: &super::render::TuiTheme,
     ) {
         let items = self
             .snapshot

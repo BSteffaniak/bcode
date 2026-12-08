@@ -310,7 +310,7 @@ impl TranscriptV2Host {
     pub fn paint_inspector(
         &mut self,
         cx: &mut PaintCx<'_, '_>,
-        theme: TuiTheme,
+        theme: &TuiTheme,
         component_theme: &bmux_tui_components::theme::ComponentTheme,
     ) {
         let placement = self.inspector_area();
@@ -453,7 +453,7 @@ pub fn inspection_properties(inspection: &Inspection) -> Vec<InspectedProperty> 
 /// Inspector content rows for `report`, or a placeholder
 /// when nothing structural is focused. Rows are semantic lines; wrapping is BMUX's.
 #[must_use]
-pub fn report_lines(report: Option<&Inspection>, theme: TuiTheme) -> Vec<Line> {
+pub fn report_lines(report: Option<&Inspection>, theme: &TuiTheme) -> Vec<Line> {
     let heading = |text: &str| {
         Line::from_spans(vec![Span::styled(
             text.to_owned(),

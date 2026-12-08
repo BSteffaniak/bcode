@@ -62,7 +62,7 @@ pub fn render_palette(
     palette: &SlashPalette,
     composer_content_area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     menus: MenuChrome,
 ) {
     let frame_area = Rect::new(0, 0, frame.area().width, frame.area().height);
@@ -125,7 +125,7 @@ fn render_plain(
     palette: &SlashPalette,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     menus: MenuChrome,
 ) {
     let marker = menu_marker(menus);
@@ -285,7 +285,7 @@ fn slash_item_line(
     item: &SlashItem,
     selected: bool,
     width: u16,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     menus: MenuChrome,
 ) -> Line {
     let marker = menu_marker(menus);

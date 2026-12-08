@@ -320,7 +320,7 @@ pub fn appearance_layout(
 pub fn appearance_picker_layout(
     picker: &AppearancePickerState,
     frame_area: Rect,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> AppearanceLayout {
     appearance_layout(
         appearance_picker_modal(theme).content_area(frame_area),
@@ -333,7 +333,7 @@ pub fn appearance_picker_layout(
 pub fn render_appearance_picker_with_keymap(
     picker: &mut AppearancePickerState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let hint = |action| keymap.hint(APPEARANCE_PICKER_SCOPE, action);
@@ -383,7 +383,7 @@ fn render_contrast_row(
     picker: &AppearancePickerState,
     layout: ContrastRowLayout,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let focused = picker.contrast().focus() == Some(layout.row);
     let shown = picker.contrast().shown();
@@ -499,7 +499,7 @@ fn render_column(
     picker: &mut AppearancePickerState,
     column: AppearanceColumn,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     // A focused contrast row takes the focus from the columns.
     let active = picker.axis() == column.axis && picker.contrast().focus().is_none();
@@ -593,7 +593,7 @@ fn render_preview(
     picker: &mut AppearancePickerState,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     frame.fill(LocalRect::terminal(area), " ", theme.raised);
     let palette = picker.palettes().selected_entry();
@@ -678,7 +678,7 @@ pub fn appearance_picker_hit(
     picker: &AppearancePickerState,
     mouse: MouseEvent,
     frame_area: Rect,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Option<AppearanceHit> {
     if !matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
         return None;
@@ -697,7 +697,7 @@ pub fn appearance_picker_wheel(
     picker: &AppearancePickerState,
     mouse: MouseEvent,
     frame_area: Rect,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Option<(AppearanceAxis, bool)> {
     let forward = match mouse.kind {
         MouseEventKind::ScrollDown => true,
@@ -717,7 +717,7 @@ pub fn appearance_picker_contrast_wheel(
     picker: &AppearancePickerState,
     mouse: MouseEvent,
     frame_area: Rect,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) -> Option<(ContrastRow, bool)> {
     let raise = match mouse.kind {
         MouseEventKind::ScrollUp => true,
@@ -754,7 +754,7 @@ fn hit_in_layout(
     })
 }
 
-fn appearance_picker_modal(theme: TuiTheme) -> ModalFrame {
+fn appearance_picker_modal(theme: &TuiTheme) -> ModalFrame {
     ModalFrame::new(
         ModalSizing::new(Size::new(40, 8), Size::new(150, 40), Insets::all(2)),
         theme.modal_theme(),
@@ -787,7 +787,7 @@ mod tests {
         render_appearance_picker_with_keymap(
             picker,
             &mut PaintCx::new(&mut Frame::new(&mut buffer)),
-            theme,
+            &theme,
             &crate::keymap::BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
         );
         let text = (0..area.height)
@@ -870,7 +870,7 @@ mod tests {
             let mut picker = picker(AppearanceAxis::Palette);
             let (buffer, _) = render_into(&mut picker, area);
             let theme = TuiTheme::for_theme_id("bcode-dark");
-            let preview = appearance_picker_layout(&picker, area, theme)
+            let preview = appearance_picker_layout(&picker, area, &theme)
                 .preview
                 .expect("wide enough for the preview");
             let sample_area = Rect::new(
@@ -904,7 +904,7 @@ mod tests {
         render_appearance_picker_with_keymap(
             &mut picker,
             &mut PaintCx::new(&mut Frame::new(&mut buffer)),
-            TuiTheme::for_theme_id("bcode-dark"),
+            &TuiTheme::for_theme_id("bcode-dark"),
             &crate::keymap::BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
         );
         let text = (0..area.height)
@@ -943,7 +943,7 @@ mod tests {
             let (buffer, text) = render_into(&mut picker, area);
             assert!(!text.contains("let row = 1"), "{area:?}: {text}");
             let layout =
-                appearance_picker_layout(&picker, area, TuiTheme::for_theme_id("bcode-dark"));
+                appearance_picker_layout(&picker, area, &TuiTheme::for_theme_id("bcode-dark"));
             assert!(layout.preview.is_none());
             if stacked {
                 assert!(matches!(
@@ -972,7 +972,7 @@ mod tests {
             let area = Rect::new(0, 0, width, 16);
             let (buffer, _) = render_into(&mut picker, area);
             let layout =
-                appearance_picker_layout(&picker, area, TuiTheme::for_theme_id("bcode-dark"));
+                appearance_picker_layout(&picker, area, &TuiTheme::for_theme_id("bcode-dark"));
             let (Some(palette), Some(profile)) = (layout.palette, layout.profile) else {
                 continue;
             };
@@ -1000,11 +1000,11 @@ mod tests {
         ] {
             let mut picker = picker(AppearanceAxis::Palette);
             let (buffer, _) = render_into(&mut picker, area);
-            let layout = appearance_picker_layout(&picker, area, theme);
+            let layout = appearance_picker_layout(&picker, area, &theme);
             for column in layout.columns() {
                 let header = column.header.expect("tall enough for headers");
                 assert_eq!(
-                    appearance_picker_hit(&picker, press(header.x, header.y), area, theme),
+                    appearance_picker_hit(&picker, press(header.x, header.y), area, &theme),
                     Some(AppearanceHit::Axis(column.axis))
                 );
                 // Every listed row is clickable where its name was painted.
@@ -1020,7 +1020,7 @@ mod tests {
                     };
                     assert!(painted.contains(name), "{area:?} row {row}: {painted}");
                     assert_eq!(
-                        appearance_picker_hit(&picker, press(column.list.x, y), area, theme),
+                        appearance_picker_hit(&picker, press(column.list.x, y), area, &theme),
                         Some(AppearanceHit::Row(column.axis, row))
                     );
                 }
@@ -1028,19 +1028,19 @@ mod tests {
                 let below = column.list.y + u16::try_from(picker.row_count(column.axis)).unwrap();
                 if below < column.list.bottom() {
                     assert_eq!(
-                        appearance_picker_hit(&picker, press(column.list.x, below), area, theme),
+                        appearance_picker_hit(&picker, press(column.list.x, below), area, &theme),
                         Some(AppearanceHit::Axis(column.axis))
                     );
                 }
             }
             if let Some(preview) = layout.preview {
                 assert_eq!(
-                    appearance_picker_hit(&picker, press(preview.x, preview.y), area, theme),
+                    appearance_picker_hit(&picker, press(preview.x, preview.y), area, &theme),
                     None
                 );
             }
             let release = MouseEvent::new(MouseEventKind::Up(MouseButton::Left), Point::new(0, 0));
-            assert_eq!(appearance_picker_hit(&picker, release, area, theme), None);
+            assert_eq!(appearance_picker_hit(&picker, release, area, &theme), None);
         }
     }
 
@@ -1059,13 +1059,13 @@ mod tests {
             AppearanceAxis::Palette,
         );
         let _ = render_into(&mut picker, area);
-        let column = appearance_picker_layout(&picker, area, theme)
+        let column = appearance_picker_layout(&picker, area, &theme)
             .palette
             .unwrap();
         let offset = picker.list_offset(AppearanceAxis::Palette);
         assert!(offset > 0);
         assert_eq!(
-            appearance_picker_hit(&picker, press(column.list.x, column.list.y), area, theme),
+            appearance_picker_hit(&picker, press(column.list.x, column.list.y), area, &theme),
             Some(AppearanceHit::Row(AppearanceAxis::Palette, offset))
         );
     }
@@ -1107,13 +1107,13 @@ mod tests {
             ]);
             let (buffer, text) = render_into(&mut picker, area);
             assert!(text.contains("Skipped: themes/broken.toml"), "{text}");
-            let layout = appearance_picker_layout(&picker, area, theme);
+            let layout = appearance_picker_layout(&picker, area, &theme);
             let row = layout.diagnostic.expect("diagnostic row reserved");
             if area.width > 100 {
                 assert!(text.contains("(+1 more)"), "{text}");
             }
             assert_eq!(
-                appearance_picker_hit(&picker, press(row.x, row.y), area, theme),
+                appearance_picker_hit(&picker, press(row.x, row.y), area, &theme),
                 None
             );
             assert!(
@@ -1135,9 +1135,9 @@ mod tests {
         let area = Rect::new(0, 0, 130, 44);
         let mut picker = picker(AppearanceAxis::Palette);
         let _ = render_into(&mut picker, area);
-        let layout = appearance_picker_layout(&picker, area, theme);
+        let layout = appearance_picker_layout(&picker, area, &theme);
         let wheel = |kind, point| {
-            appearance_picker_wheel(&picker, MouseEvent::new(kind, point), area, theme)
+            appearance_picker_wheel(&picker, MouseEvent::new(kind, point), area, &theme)
         };
         let profile = layout.profile.unwrap().list;
         assert_eq!(
@@ -1169,11 +1169,11 @@ mod tests {
         let area = Rect::new(0, 0, 130, 44);
         let mut picker = picker(AppearanceAxis::Palette);
         let (buffer, _) = render_into(&mut picker, area);
-        let panel = appearance_picker_modal(theme).panel_area(area);
+        let panel = appearance_picker_modal(&theme).panel_area(area);
         let top = buffer.row_symbols(panel.y).expect("modal top row");
         assert!(top.contains(" Appearance "), "{top}");
         assert!(top.contains("─╮"), "title erased border: {top}");
-        let layout = appearance_picker_layout(&picker, area, theme);
+        let layout = appearance_picker_layout(&picker, area, &theme);
         let preview = layout.preview.expect("wide picker has a preview");
         let gap = Point::new(layout.profile.unwrap().list.right(), preview.y);
         assert_eq!(buffer.get(gap).unwrap().style.bg, theme.overlay.bg);
@@ -1206,8 +1206,8 @@ mod tests {
             let mut picker = picker(AppearanceAxis::Palette);
             picker.focus_contrast(ContrastRow::Minimum);
             let (buffer, _) = render_into(&mut picker, area);
-            let layout = appearance_picker_layout(&picker, area, theme);
-            let content = appearance_picker_modal(theme).content_area(area);
+            let layout = appearance_picker_layout(&picker, area, &theme);
+            let content = appearance_picker_modal(&theme).content_area(area);
             if content.height < 2 + CONTRAST_MIN_COLUMNS_HEIGHT {
                 assert!(layout.contrast.is_none(), "{area:?}");
             }
@@ -1234,7 +1234,7 @@ mod tests {
                 // A press anywhere on the row focuses it; the wheel over it steps it.
                 for x in [row.area.x, row.area.right() - 1] {
                     assert_eq!(
-                        appearance_picker_hit(&picker, press(x, row.area.y), area, theme),
+                        appearance_picker_hit(&picker, press(x, row.area.y), area, &theme),
                         Some(AppearanceHit::Contrast(row.row))
                     );
                     assert_eq!(
@@ -1242,7 +1242,7 @@ mod tests {
                             &picker,
                             MouseEvent::new(MouseEventKind::ScrollUp, Point::new(x, row.area.y)),
                             area,
-                            theme
+                            &theme
                         ),
                         Some((row.row, true))
                     );

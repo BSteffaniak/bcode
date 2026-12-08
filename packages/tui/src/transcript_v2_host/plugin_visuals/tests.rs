@@ -336,7 +336,7 @@ fn frame_with_inspector(host: &mut TranscriptV2Host, at: Instant) {
         );
         host.paint_inspector(
             &mut cx,
-            crate::render::TuiTheme::for_theme_id("terminal-native"),
+            &crate::render::TuiTheme::for_theme_id("terminal-native"),
             &bmux_tui_components::theme::ComponentTheme::default(),
         );
     }

@@ -603,7 +603,7 @@ pub fn render_prepared_damage_with(
     let theme = TuiTheme::for_app(app);
     paint_child_monitor(app, frame, layout, &intersects);
     if intersects(layout.header) {
-        render_header_damage(app, layout.header, frame, theme);
+        render_header_damage(app, layout.header, frame, &theme);
     }
     if intersects(layout.composer) {
         frame.fill(
@@ -611,7 +611,7 @@ pub fn render_prepared_damage_with(
             " ",
             app.presented_theme().canvas,
         );
-        render_composer(app, layout.composer, frame, theme);
+        render_composer(app, layout.composer, frame, &theme);
     }
     if intersects(layout.status) {
         frame.fill(
@@ -619,7 +619,13 @@ pub fn render_prepared_damage_with(
             " ",
             app.presented_theme().canvas,
         );
-        render_status(app, layout.status, frame, theme, chrome.transcript_position);
+        render_status(
+            app,
+            layout.status,
+            frame,
+            &theme,
+            chrome.transcript_position,
+        );
     }
     if !layout.activity.is_empty() && intersects(layout.activity) {
         frame.fill(
@@ -627,7 +633,7 @@ pub fn render_prepared_damage_with(
             " ",
             app.presented_theme().canvas,
         );
-        let line = activity_line(app, theme, std::time::Instant::now());
+        let line = activity_line(app, &theme, std::time::Instant::now());
         frame.write_line(LocalRect::terminal(layout.activity), &line);
     }
     if let Some(confirmation) = &app.queue_recovery.confirmation {
@@ -664,11 +670,11 @@ pub fn render_prepared_damage_with(
         layout.area,
         enabled,
         frame,
-        theme,
+        &theme,
     );
 }
 
-fn render_header_damage(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: TuiTheme) {
+fn render_header_damage(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme) {
     frame.fill(LocalRect::terminal(area), " ", app.presented_theme().canvas);
     render_header(app, area, frame, theme);
 }
@@ -767,7 +773,7 @@ fn frame_layout(app: &BmuxApp, area: Rect) -> Option<FrameLayout> {
         activity,
         status,
         composer,
-        composer_content: composer_content_area(composer, TuiTheme::for_app(app)),
+        composer_content: composer_content_area(composer, &TuiTheme::for_app(app)),
     })
 }
 
@@ -917,7 +923,7 @@ fn composer_height(app: &BmuxApp, area: Rect) -> u16 {
         .min(area.height)
 }
 
-fn composer_content_area(area: Rect, theme: TuiTheme) -> Rect {
+fn composer_content_area(area: Rect, theme: &TuiTheme) -> Rect {
     let state = RefCell::new(bmux_tui_components::text_input::TextInputState::default());
     let policy = composer_policy();
     let submit = super::composer_submit::ComposerSubmit::default();
@@ -926,7 +932,7 @@ fn composer_content_area(area: Rect, theme: TuiTheme) -> Rect {
         &policy,
         &submit,
         &super::composer_submit::ComposerPresentation {
-            theme,
+            theme: *theme,
             focused: false,
             enabled: false,
             size: area.size(),
@@ -947,7 +953,7 @@ fn composer_content_area(area: Rect, theme: TuiTheme) -> Rect {
     )
 }
 
-fn render_header(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: TuiTheme) {
+fn render_header(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme) {
     if area.is_empty() {
         return;
     }
@@ -956,7 +962,7 @@ fn render_header(app: &BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: 
     frame.write_line(LocalRect::terminal(area), &line);
 }
 
-fn header_spans(app: &BmuxApp, width: usize, theme: TuiTheme) -> Vec<Span> {
+fn header_spans(app: &BmuxApp, width: usize, theme: &TuiTheme) -> Vec<Span> {
     let muted = theme.muted;
     let accent = theme.focused;
     let session_title = app
@@ -1019,7 +1025,7 @@ fn render_status(
     app: &BmuxApp,
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     position: TranscriptStatusPosition,
 ) {
     if area.is_empty() {
@@ -1087,7 +1093,7 @@ use bcode_tui_components::chrome::ChromeLine;
 fn statusline_spans(
     app: &BmuxApp,
     width: usize,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     position: TranscriptStatusPosition,
 ) -> Vec<Span> {
     let muted = theme.muted;
@@ -1130,7 +1136,7 @@ fn push_status_segment(
     mut line: ChromeLine,
     segment: bcode_tui_theme::chrome::StatusSegment,
     app: &BmuxApp,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     position: TranscriptStatusPosition,
 ) -> ChromeLine {
     use bcode_tui_theme::chrome::StatusSegment;
@@ -1373,7 +1379,7 @@ const SHIMMER_CELLS: usize = 3;
 /// The activity row: the spinner frame, then a verb (one per busy period, with an ellipsis)
 /// or the detailed activity label, then the busy period's elapsed time in muted text. A
 /// shimmering theme sweeps a highlight across the verb or label as motion allows.
-fn activity_line(app: &BmuxApp, theme: TuiTheme, now: std::time::Instant) -> Line {
+fn activity_line(app: &BmuxApp, theme: &TuiTheme, now: std::time::Instant) -> Line {
     use unicode_segmentation::UnicodeSegmentation as _;
     let chrome = app.presented_theme().unit_chrome.activity;
     let (spinner_style, text_style, shimmer_style) =
@@ -1448,7 +1454,7 @@ fn spinner_frame(activity_frame: usize) -> &'static str {
     SPINNER.frame(SPINNER.interval() * step)
 }
 
-fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: TuiTheme) {
+fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme) {
     if area.is_empty() {
         return;
     }
@@ -1468,7 +1474,7 @@ fn render_composer(app: &mut BmuxApp, area: Rect, frame: &mut PaintCx<'_, '_>, t
         &policy,
         &app.composer_submit,
         &super::composer_submit::ComposerPresentation {
-            theme,
+            theme: *theme,
             focused: app.cursor_visible(),
             enabled: !app.composer().text().trim().is_empty(),
             size: area.size(),
@@ -1537,7 +1543,7 @@ mod header_tests {
     #[test]
     fn header_shows_build_version_when_space_is_available() {
         let app = BmuxApp::new_with_history(None, &[], &[]);
-        let rendered = text(&header_spans(&app, 200, TuiTheme::for_app(&app)));
+        let rendered = text(&header_spans(&app, 200, &TuiTheme::for_app(&app)));
         drop(app);
         assert!(rendered.contains("bcode"));
         assert!(rendered.contains(super::super::build_info().display_version()));
@@ -1546,7 +1552,7 @@ mod header_tests {
     #[test]
     fn header_omits_build_version_before_required_context() {
         let app = BmuxApp::new_with_history(None, &[], &[]);
-        let rendered = text(&header_spans(&app, 50, TuiTheme::for_app(&app)));
+        let rendered = text(&header_spans(&app, 50, &TuiTheme::for_app(&app)));
         assert!(rendered.contains("bcode"));
         assert!(rendered.contains(app.display_agent_id()));
         drop(app);

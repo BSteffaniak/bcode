@@ -20,7 +20,7 @@ use super::working_directory_dialog::WorkingDirectoryDialog;
 pub fn render_dialog_with_keymap(
     dialog: &mut WorkingDirectoryDialog,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
     let modal = ModalFrame::new(

@@ -24,7 +24,7 @@ use super::render::TuiTheme;
 pub fn render_permission_dialog(
     state: &PermissionDialogState,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let modal = modal_frame(theme);
     let area = modal.panel_area(Rect::new(0, 0, frame.area().width, frame.area().height));
@@ -41,7 +41,7 @@ pub fn render_permission_dialog(
         details: &presentation.details,
         raw_details: presentation.raw_details.as_deref(),
         width: area.width.saturating_sub(4),
-        theme,
+        theme: *theme,
     });
 
     let root = Rect::new(0, 0, frame.area().width, frame.area().height);
@@ -84,7 +84,12 @@ impl DockedDialog {
     /// light rules, the question, the actions (one numbered row each, or one row of buttons),
     /// and a hint row.
     #[must_use]
-    pub fn new(state: &PermissionDialogState, width: u16, theme: TuiTheme, numbered: bool) -> Self {
+    pub fn new(
+        state: &PermissionDialogState,
+        width: u16,
+        theme: &TuiTheme,
+        numbered: bool,
+    ) -> Self {
         let permission = state.permission();
         let presentation =
             permission_presentation(&permission.tool_name, &permission.arguments_json);
@@ -185,7 +190,7 @@ impl DockedDialog {
 
     /// Paint the dialog into `dock` and register one hit region per action (numbered) or
     /// per button (a row of buttons), as the modal dialog's actions are registered.
-    pub fn paint(&self, dock: Rect, frame: &mut PaintCx<'_, '_>, theme: TuiTheme, numbered: bool) {
+    pub fn paint(&self, dock: Rect, frame: &mut PaintCx<'_, '_>, theme: &TuiTheme, numbered: bool) {
         frame.fill(
             LocalRect::terminal(dock),
             " ",
@@ -240,11 +245,11 @@ impl DockedDialog {
 /// Return the permission dialog panel area for a terminal area.
 #[must_use]
 #[cfg(test)]
-pub fn dialog_area(area: Rect, theme: TuiTheme) -> Rect {
+pub fn dialog_area(area: Rect, theme: &TuiTheme) -> Rect {
     modal_frame(theme).panel_area(area)
 }
 
-fn modal_frame(theme: TuiTheme) -> ModalFrame {
+fn modal_frame(theme: &TuiTheme) -> ModalFrame {
     bcode_tui_components::permission::permission_modal(theme.modal_theme())
 }
 
@@ -284,7 +289,13 @@ fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
         input.theme.text,
     )]));
     rows.push(Line::default());
-    push_metadata_row(&mut rows, "tool", input.tool_name, input.width, input.theme);
+    push_metadata_row(
+        &mut rows,
+        "tool",
+        input.tool_name,
+        input.width,
+        &input.theme,
+    );
     if let Some(batch) = input.batch {
         push_metadata_row(
             &mut rows,
@@ -295,22 +306,28 @@ fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
                 batch.call_count
             ),
             input.width,
-            input.theme,
+            &input.theme,
         );
     }
-    push_metadata_row(&mut rows, "agent", input.agent_id, input.width, input.theme);
-    push_metadata_row(&mut rows, "risk", input.risk, input.width, input.theme);
+    push_metadata_row(
+        &mut rows,
+        "agent",
+        input.agent_id,
+        input.width,
+        &input.theme,
+    );
+    push_metadata_row(&mut rows, "risk", input.risk, input.width, &input.theme);
     if let Some(source) = input
         .policy_source
         .filter(|source| !source.trim().is_empty())
     {
-        push_metadata_row(&mut rows, "policy", source, input.width, input.theme);
+        push_metadata_row(&mut rows, "policy", source, input.width, &input.theme);
     }
     if let Some(reason) = input
         .policy_reason
         .filter(|reason| !reason.trim().is_empty())
     {
-        push_metadata_row(&mut rows, "reason", reason, input.width, input.theme);
+        push_metadata_row(&mut rows, "reason", reason, input.width, &input.theme);
     }
     rows.push(Line::default());
 
@@ -365,7 +382,7 @@ fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
     rows
 }
 
-fn push_metadata_row(rows: &mut Vec<Line>, label: &str, value: &str, width: u16, theme: TuiTheme) {
+fn push_metadata_row(rows: &mut Vec<Line>, label: &str, value: &str, width: u16, theme: &TuiTheme) {
     push_wrapped_rows(
         rows,
         &[
@@ -422,7 +439,7 @@ fn render_actions(
     state: &PermissionDialogState,
     content: Rect,
     frame: &mut PaintCx<'_, '_>,
-    theme: TuiTheme,
+    theme: &TuiTheme,
 ) {
     let dialog = Rect::new(
         content.x.saturating_sub(3),
@@ -495,7 +512,7 @@ fn action_buttons(has_batch: bool, can_remember_policy: bool) -> Vec<ActionButto
     }
 }
 
-const fn action_styles(theme: TuiTheme) -> ActionRowStyles {
+const fn action_styles(theme: &TuiTheme) -> ActionRowStyles {
     ActionRowStyles {
         normal: theme.text,
         focused: theme.selection.add_modifier(Modifier::BOLD),
@@ -526,7 +543,7 @@ mod tests {
     fn dialog_area_scales_beyond_old_tiny_modal() {
         let area = dialog_area(
             bmux_tui::geometry::Rect::new(0, 0, 140, 50),
-            TuiTheme::for_agent("test", None, false),
+            &TuiTheme::for_agent("test", None, false),
         );
 
         assert!(area.width > 76);
@@ -561,7 +578,7 @@ mod tests {
         render_permission_dialog(
             &state,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            TuiTheme::for_agent("test", None, false),
+            &TuiTheme::for_agent("test", None, false),
         );
 
         let action_hits = frame
@@ -611,7 +628,7 @@ mod tests {
         render_permission_dialog(
             &state,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            TuiTheme::for_agent("test", None, false),
+            &TuiTheme::for_agent("test", None, false),
         );
         let rendered = (0..30)
             .filter_map(|row| frame.buffer().row_symbols(row))
@@ -650,7 +667,7 @@ mod tests {
         render_permission_dialog(
             &state,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            TuiTheme::for_agent("test", None, false),
+            &TuiTheme::for_agent("test", None, false),
         );
         let rendered = (0..30)
             .filter_map(|row| frame.buffer().row_symbols(row))
@@ -684,7 +701,7 @@ mod tests {
     fn docked(numbered: bool, width: u16) -> (Vec<String>, Vec<bmux_tui::hit::HitRegion>, u16) {
         let state = shell_state();
         let theme = TuiTheme::for_agent("test", None, false);
-        let dialog = super::DockedDialog::new(&state, width, theme, numbered);
+        let dialog = super::DockedDialog::new(&state, width, &theme, numbered);
         let height = dialog.height();
         let dock = bmux_tui::geometry::Rect::new(0, 2, width, height);
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, width, height + 2));
@@ -692,7 +709,7 @@ mod tests {
         dialog.paint(
             dock,
             &mut bmux_tui::paint::PaintCx::new(&mut frame),
-            theme,
+            &theme,
             numbered,
         );
         let hits = frame.hits().regions().to_vec();
