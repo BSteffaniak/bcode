@@ -144,11 +144,12 @@ async fn requests_before_hello_and_unknown_fields_are_refused() {
     };
     let early = exchange(r#"{"id":1,"request":{"op":"list_agents"}}"#).await;
     assert_eq!(early["error"]["code"], "hello_required");
-    let hello = exchange(
-        r#"{"id":2,"request":{"op":"hello","client_name":"raw","versions":{"min":2,"max":2}}}"#,
-    )
+    let oldest = VersionRange::supported().min;
+    let hello = exchange(&format!(
+        r#"{{"id":2,"request":{{"op":"hello","client_name":"raw","versions":{{"min":{oldest},"max":{oldest}}}}}}}"#
+    ))
     .await;
-    assert_eq!(hello["ok"]["version"], 2);
+    assert_eq!(hello["ok"]["version"], oldest);
     let unknown =
         exchange(r#"{"id":3,"request":{"op":"summary","session_id":"x","surprise":true}}"#).await;
     assert_eq!(unknown["id"], 3);

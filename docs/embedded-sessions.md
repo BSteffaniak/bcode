@@ -133,7 +133,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.
   Requests run concurrently; responses are matched by id.
-* Versions: `BRIDGE_PROTOCOL_VERSION` is 4 and the window is the current version and up to two
+* Versions: `BRIDGE_PROTOCOL_VERSION` is 5 and the window is the current version and up to two
   earlier ones (`VersionRange::supported()`). `hello` must come first (`hello_required`
   otherwise); it returns the highest shared version, the bridge's window and the Bcode version,
   or `version_mismatch` with a message naming both ranges and whether to update the application
@@ -164,6 +164,15 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (a note attributed to an agent) and `feedback_resolve` (mark an item `agent_resolved` as an
   agent, with a note, optional session and commits, so it waits for the person to verify).
   Verifying and dismissing stay the person's.
+  Protocol 5 adds `feedback_report`: the application's agent or its own detector reports a
+  problem with the application (title, what happened, expected, impact, evidence, area and an
+  optional fingerprint such as `tool_unavailable:<tool>`). The report is saved at once and the
+  response says whether it became an occurrence of a known item, a new item, was held by a cap
+  on new items, or waits for the intake agent. Items gain `reporter`, `fingerprint`,
+  `occurrence_summary` (count, sessions, first and last seen), `suspected_regression`,
+  `merged_into` and recent `occurrences`, and may have the `merged` status. A connection that
+  negotiated protocol 4 or earlier never receives merged items in lists, and reading one alone
+  fails with `feedback_status_unsupported`; protocol 2 now falls outside the window.
   Events: `observation`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
   `tools_lost`.
 * Every operation is an adapter over an existing daemon application operation through an

@@ -190,7 +190,7 @@ where
                 while handlers.try_join_next().is_some() {}
                 let bridge = Arc::clone(&bridge);
                 handlers.spawn(async move {
-                    let result = bridge.handle(request).await;
+                    let result = feedback::for_version(bridge.handle(request).await, version);
                     bridge.respond(frame.id, result).await;
                 });
             }
@@ -611,6 +611,12 @@ impl Bridge {
             }
             BridgeRequest::FeedbackResolve { resolve } => {
                 feedback_item(bcode_feedback_client::resolve(client, &resolve).await)
+            }
+            BridgeRequest::FeedbackReport { report } => {
+                bcode_feedback_client::report(client, &report)
+                    .await
+                    .map(|receipt| BridgeResponse::FeedbackReported { receipt })
+                    .map_err(|failure| feedback::error(&failure))
             }
             BridgeRequest::OpenCommand { session_id: id } => {
                 session_id(&id)?;

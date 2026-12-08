@@ -286,3 +286,115 @@ async fn feedback_requests_need_protocol_two() {
     );
     daemon.stop().await;
 }
+
+fn report(
+    app: &str,
+    session: &str,
+) -> bcode_session_bridge::models::bcode_feedback_models::ReportFeedbackRequest {
+    use bcode_session_bridge::models::bcode_feedback_models::{
+        AgentReport, Reporter, ReporterKind,
+    };
+    bcode_session_bridge::models::bcode_feedback_models::ReportFeedbackRequest {
+        report: AgentReport {
+            app: app.into(),
+            title: "pane capture tool missing".into(),
+            what_happened: "The docs mention test-app.capture but it was not offered.".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("tool_unavailable:test-app.capture".into()),
+        },
+        reporter: Reporter {
+            session_id: Some(session.into()),
+            ..Reporter::new(ReporterKind::Agent)
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_report_agent_friction_and_see_occurrences_while_older_apps_never_see_merged_items() {
+    use bcode_session_bridge::models::bcode_feedback_models::{
+        FeedbackStatus, MergeFeedbackRequest, ReportState, ReporterKind,
+    };
+    let _serial = SERIAL.lock().await;
+    let daemon = start_daemon(vec![feedback_plugin()]).await;
+    let _state = use_daemon_state(&daemon);
+    let (app, _events) = bridge(&daemon).await;
+    let first = app
+        .feedback_report(report("test-app", "s-1"))
+        .await
+        .expect("report");
+    assert_eq!(first.state, ReportState::Filed);
+    let again = app
+        .feedback_report(report("test-app", "s-2"))
+        .await
+        .expect("report");
+    assert_eq!(
+        (again.state, again.item),
+        (ReportState::Attached, first.item)
+    );
+    let item = app.feedback_get(first.item.unwrap()).await.expect("get");
+    assert_eq!(item.reporter_kind(), ReporterKind::Agent);
+    assert_eq!(item.occurrence_summary.unwrap().count, 2);
+
+    let other = app
+        .feedback_record(RecordFeedbackRequest {
+            app: "test-app".into(),
+            text: "capture is missing".into(),
+            facets: Vec::new(),
+        })
+        .await
+        .expect("record")
+        .item
+        .id;
+    bcode_feedback_client::merge(
+        &daemon.client,
+        &MergeFeedbackRequest {
+            survivor: item.id,
+            loser: other,
+            reasoning: "same missing tool".into(),
+        },
+    )
+    .await
+    .expect("merge");
+    let merged = app
+        .feedback_get(other)
+        .await
+        .expect("protocol 5 reads merged items");
+    assert_eq!(merged.status, FeedbackStatus::Merged);
+
+    // An application that speaks protocol 4 never receives a status it cannot decode.
+    let (old, _events) = connect(&daemon, VersionRange::supported(), VersionRange::exactly(4))
+        .await
+        .expect("protocol 4 connects");
+    let refused = old
+        .feedback_get(other)
+        .await
+        .expect_err("merged needs protocol 5");
+    assert!(
+        refused.to_string().contains("feedback_status_unsupported"),
+        "{refused}"
+    );
+    let page = old
+        .feedback_list(FeedbackQuery {
+            statuses: [FeedbackStatus::Merged, FeedbackStatus::Open].into(),
+            ..FeedbackQuery::default()
+        })
+        .await
+        .expect("list");
+    assert!(
+        page.items
+            .iter()
+            .all(|item| item.status == FeedbackStatus::Open)
+    );
+    let refused = old
+        .feedback_report(report("test-app", "s-3"))
+        .await
+        .expect_err("reports need protocol 5");
+    assert!(
+        refused.to_string().contains("unsupported_request"),
+        "{refused}"
+    );
+    daemon.stop().await;
+}

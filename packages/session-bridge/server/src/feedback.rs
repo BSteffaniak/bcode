@@ -5,9 +5,12 @@ use std::pin::Pin;
 
 use bcode_feedback_client::FeedbackClientError;
 use bcode_feedback_models::{
-    FeedbackItem, RecordFeedbackRequest, RecordForTriageRequest, TriageDispatchState, TriageIntent,
+    FeedbackItem, FeedbackStatus, RecordFeedbackRequest, RecordForTriageRequest,
+    TriageDispatchState, TriageIntent,
 };
-use bcode_session_bridge_models::{BridgeError, BridgeResponse, FeedbackIntake};
+use bcode_session_bridge_models::{
+    BridgeError, BridgeResponse, FEEDBACK_REPORT_PROTOCOL_VERSION, FeedbackIntake,
+};
 use bcode_session_models::SessionId;
 
 use crate::{Bridge, Handled};
@@ -22,6 +25,46 @@ pub fn error(failure: &FeedbackClientError) -> BridgeError {
     BridgeError {
         code: failure.code().to_owned(),
         message: failure.to_string(),
+    }
+}
+
+/// Error code for an item an application cannot decode at the negotiated protocol version.
+pub const UNSUPPORTED_STATUS: &str = "feedback_status_unsupported";
+
+/// Adapt a feedback response to the negotiated protocol `version`.
+///
+/// Sessions negotiated below [`FEEDBACK_REPORT_PROTOCOL_VERSION`] cannot decode statuses added
+/// since, such as `merged`: such items are left out of pages, and reading one alone is refused
+/// with [`UNSUPPORTED_STATUS`], naming the protocol that has it. Other responses pass through.
+pub fn for_version(result: Handled, version: u32) -> Handled {
+    if version >= FEEDBACK_REPORT_PROTOCOL_VERSION {
+        return result;
+    }
+    let decodable = |item: &FeedbackItem| {
+        matches!(
+            item.status,
+            FeedbackStatus::Open
+                | FeedbackStatus::AgentResolved
+                | FeedbackStatus::Verified
+                | FeedbackStatus::Dismissed
+        )
+    };
+    match result {
+        Ok(BridgeResponse::FeedbackPage(mut page)) => {
+            page.items.retain(decodable);
+            Ok(BridgeResponse::FeedbackPage(page))
+        }
+        Ok(BridgeResponse::Feedback { item }) if !decodable(&item) => Err(BridgeError {
+            code: UNSUPPORTED_STATUS.to_owned(),
+            message: format!(
+                "{} has status {}, which needs session bridge protocol \
+                 {FEEDBACK_REPORT_PROTOCOL_VERSION}; version {version} was negotiated: update \
+                 the application",
+                item.id,
+                item.status.as_str()
+            ),
+        }),
+        other => other,
     }
 }
 

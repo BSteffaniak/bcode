@@ -24,7 +24,7 @@ pub use bcode_feedback_models;
 use serde::{Deserialize, Serialize};
 
 /// Bridge protocol version this build speaks natively.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 4;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 5;
 
 /// First protocol version with the `feedback_*` requests.
 pub const FEEDBACK_PROTOCOL_VERSION: u32 = 2;
@@ -35,6 +35,14 @@ pub const FEEDBACK_EDITING_PROTOCOL_VERSION: u32 = 3;
 /// First protocol version with the requests an application's agent uses to record its own
 /// work on feedback: agent notes and agent resolution.
 pub const FEEDBACK_AGENT_PROTOCOL_VERSION: u32 = 4;
+
+/// First protocol version with agent and detector reports, occurrences and merged items.
+///
+/// Feedback items gain `reporter`, `fingerprint`,
+/// `occurrence_summary`, `merged_into`, `suspected_regression` and `occurrences`, and may have
+/// the `merged` status, which earlier versions cannot decode: sessions negotiated below this
+/// version never receive merged items or statuses they do not know.
+pub const FEEDBACK_REPORT_PROTOCOL_VERSION: u32 = 5;
 
 /// How many earlier protocol versions a bridge keeps accepting.
 pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 2;
@@ -402,6 +410,13 @@ pub enum BridgeRequest {
         /// The resolution.
         resolve: bcode_feedback_models::ResolveFeedbackRequest,
     },
+    /// File a report from the application's agent or its own detector about a problem with
+    /// the application (protocol 5). It is saved at once and becomes an occurrence of a known
+    /// item or a new item; the response says which, or that the intake agent will decide.
+    FeedbackReport {
+        /// The report; its reporter is an agent or a detector, never a person.
+        report: bcode_feedback_models::ReportFeedbackRequest,
+    },
 }
 
 impl BridgeRequest {
@@ -422,6 +437,7 @@ impl BridgeRequest {
             Self::FeedbackAgentNote { .. } | Self::FeedbackResolve { .. } => {
                 FEEDBACK_AGENT_PROTOCOL_VERSION
             }
+            Self::FeedbackReport { .. } => FEEDBACK_REPORT_PROTOCOL_VERSION,
             _ => 1,
         }
     }
@@ -568,6 +584,11 @@ pub enum BridgeResponse {
     },
     /// A page of feedback items.
     FeedbackPage(bcode_feedback_models::FeedbackPage),
+    /// What filing a report did (protocol 5).
+    FeedbackReported {
+        /// Where the report stands.
+        receipt: bcode_feedback_models::ReportReceipt,
+    },
     /// The request succeeded and has nothing to report.
     Done,
 }

@@ -891,6 +891,28 @@ impl BridgeClient {
             .await
     }
 
+    /// File a report from the application's agent or its own detector (protocol 5). The
+    /// report is saved at once; the receipt says whether it was attached to a known item,
+    /// filed as a new one, held by a cap, or left for the intake agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns `invalid_request` for a malformed report or a reporter claiming to be a person,
+    /// `forbidden` when configuration turns reports off, `unsupported_request` before protocol
+    /// 5, or a transport error.
+    pub async fn feedback_report(
+        &self,
+        report: models::bcode_feedback_models::ReportFeedbackRequest,
+    ) -> Result<models::bcode_feedback_models::ReportReceipt, BridgeClientError> {
+        match self
+            .request(BridgeRequest::FeedbackReport { report })
+            .await?
+        {
+            BridgeResponse::FeedbackReported { receipt } => Ok(receipt),
+            _ => Err(BridgeClientError::UnexpectedResponse),
+        }
+    }
+
     async fn feedback_item(
         &self,
         request: BridgeRequest,
