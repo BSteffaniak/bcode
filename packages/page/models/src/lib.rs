@@ -304,6 +304,9 @@ pub struct PageVersionRecord {
     pub html_digest: String,
     /// Creation time, Unix milliseconds.
     pub created_at_ms: u64,
+    /// External resources of a promoted `page` fence (pages written by fence promotion).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<FenceResources>,
 }
 
 /// Portable reference to one rendering of a page, carried by tool artifacts
@@ -375,6 +378,130 @@ impl PageRef {
     pub fn display_title(&self) -> &str {
         self.title.as_deref().unwrap_or(self.page_id.as_str())
     }
+}
+
+/// A page resource that was not fetched, and why.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PageResourceIssue {
+    /// The URL.
+    pub url: String,
+    /// Why it was not fetched.
+    pub reason: String,
+}
+
+/// The external resources of a promoted `page` fence.
+///
+/// What was fetched, what waits for the user's approval and what was not fetched. Stored with
+/// the page version, so reopening a session neither asks nor fetches again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceResources {
+    /// SHA-256 (hex) of the fence's sanitized HTML: which fence this state belongs to.
+    pub source_digest: String,
+    /// Canonical sequence of the message that holds the fence.
+    pub message_sequence: u64,
+    /// Agent that authored the message; its policy and remembered rules decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// URLs fetched into the page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetched: Vec<String>,
+    /// URLs waiting for the user's approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
+    /// URLs not fetched, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_fetched: Vec<PageResourceIssue>,
+}
+
+/// Service operation: promote the complete `page` fences of a completed assistant message,
+/// fetching the external resources `[page.sources]` allows ([`ObserveMessageRequest`] →
+/// [`PageResourcesResponse`]).
+pub const OP_OBSERVE_MESSAGE: &str = "observe_message";
+/// Service operation: fetch (approved) or refuse (denied) the resources a fence waits for
+/// ([`ResolveFenceResourcesRequest`] → [`PageResourcesResponse`]).
+pub const OP_RESOLVE_FENCE_RESOURCES: &str = "resolve_fence_resources";
+/// Service operation: the resources a fence still waits for ([`FenceResourcesRequest`] →
+/// [`PendingFenceResources`]).
+pub const OP_PENDING_FENCE_RESOURCES: &str = "pending_fence_resources";
+
+/// Request of [`OP_OBSERVE_MESSAGE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObserveMessageRequest {
+    /// The session's artifact directory (absolute).
+    pub artifact_root: String,
+    /// Canonical sequence of the message.
+    pub message_sequence: u64,
+    /// Creation time of the message, Unix milliseconds.
+    pub created_at_ms: u64,
+    /// The message text.
+    pub text: String,
+    /// Agent that authored the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// One fence of a message, by identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceResourcesRequest {
+    /// The session's artifact directory (absolute).
+    pub artifact_root: String,
+    /// Page identity.
+    pub page_id: PageId,
+    /// SHA-256 (hex) of the fence's sanitized HTML.
+    pub source_digest: String,
+}
+
+/// Request of [`OP_RESOLVE_FENCE_RESOURCES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveFenceResourcesRequest {
+    /// The fence.
+    pub fence: FenceResourcesRequest,
+    /// Whether the user approved fetching.
+    pub approved: bool,
+    /// The URLs the decision covers (those the approval listed).
+    pub urls: Vec<String>,
+}
+
+/// Response of [`OP_PENDING_FENCE_RESOURCES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFenceResources {
+    /// Canonical sequence of the message that holds the fence.
+    pub message_sequence: u64,
+    /// URLs waiting for approval.
+    pub urls: Vec<String>,
+    /// Agent that authored the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// A fence's resources changed state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceResourcesUpdate {
+    /// Page identity.
+    pub page_id: PageId,
+    /// SHA-256 (hex) of the fence's sanitized HTML.
+    pub source_digest: String,
+    /// Canonical sequence of the message that holds the fence.
+    pub message_sequence: u64,
+    /// The page with what was fetched, when a version with resources was stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageRef>,
+    /// URLs waiting for approval.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<String>,
+    /// URLs not fetched, with the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_fetched: Vec<PageResourceIssue>,
+    /// Agent that authored the message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+/// Response of [`OP_OBSERVE_MESSAGE`] and [`OP_RESOLVE_FENCE_RESOURCES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageResourcesResponse {
+    /// Fences whose resources changed state.
+    pub updates: Vec<FenceResourcesUpdate>,
 }
 
 /// Service operation: take the messages served pages sent through `window.bcode.send`.

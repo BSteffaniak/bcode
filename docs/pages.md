@@ -24,9 +24,29 @@ A fenced block whose info string starts with `page` renders as a page:
 * Only complete fences at the top level of a message are pages. A fence inside a list, quote or
   footnote, or one still streaming without its closing fence, stays ordinary Markdown.
 * A plain ```` ```html ```` block is always a code sample.
-* When the message completes, its pages are promoted into the session's page store. A later fence
-  with the same `id=` and different content becomes the next version; `page_update` can update it
-  too.
+* When the message completes, the page plugin promotes its pages into the session's page store.
+  A later fence with the same `id=` and different content becomes the next version;
+  `page_update` can update it too.
+* **External resources.** Fences get the same resource pipeline as `page_create`
+  ([External resources](#external-resources)): when the message completes, URLs `[page.sources]`
+  allows are fetched, denied ones are recorded as not fetched, and the rest wait for the
+  user's approval. The page shows at once without the waiting resources; its card shows one
+  line, `⧉ Wants 2 external resources (cdn.jsdelivr.net) · a approve`.
+  * The approval is a real permission request owned by the fence (not a tool call): the
+    authoring agent's policy and remembered `web` rules decide first, and otherwise it waits in
+    the normal queue and dialog with the same choices (approve once, always allow these URLs or
+    hosts, deny). It never blocks or reopens the turn and adds no model turn; it outlives the
+    turn that wrote the message.
+  * After approval the resources are fetched, the page is stored as a new version with them
+    and the fence re-renders in place (a canonical `page_resources_resolved` event carries the
+    new rendering to every frontend).
+  * What was fetched, what waits and what was denied is stored with the page version, so
+    reopening the session neither asks nor fetches again. A daemon restart raises nothing on
+    its own: the card keeps its line, and activating it (a click, or `a` on the message) asks
+    again.
+  * Fence pages carry their resources inline, so a fence whose resources exceed the 1 MiB
+    inline bound shows its fallback text in the transcript. Prefer `page_create` for large or
+    long-lived pages (it shares libraries by digest and keeps a page id the agent can update).
 
 ### Page tools (`bcode.page` plugin)
 
@@ -98,8 +118,6 @@ after approval.
   (images, media) inlined: pages larger than that show their fallback text in the transcript
   and render in the browser view and exports. A library over `[page.limits] library_mb` is
   not fetched. The terminal runs classic scripts, not `type=module` scripts; use UMD builds.
-  Inline ```` ```page ```` fences never fetch: use `page_create` for pages with external
-  resources.
 * **Mermaid.** Use the UMD build
   `https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js` (about 3.3 MB) and render
   explicitly; node labels (HTML in `<foreignObject>`) are drawn as SVG text in the terminal:

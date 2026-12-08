@@ -2597,6 +2597,7 @@ mod text_update_retention_tests {
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
         };
@@ -3003,6 +3004,64 @@ mod text_update_retention_tests {
     }
 
     #[test]
+    fn page_resource_states_project_newest_first_with_bounded_parity() {
+        let session_id = SessionId::new();
+        let page = bcode_page::fence_page_ref(
+            &bcode_page::fence::page_fences("```page id=chart\n<p>chart</p>\n```\n")[0],
+            &bcode_page_models::PagePolicy::default(),
+        );
+        let event = |sequence: u64, pending: Vec<String>, fetched: bool| SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            session_id,
+            sequence,
+            timestamp_ms: sequence,
+            provenance: None,
+            kind: SessionEventKind::PageResourcesResolved {
+                page_id: "chart".into(),
+                source_digest: page.html_digest.clone(),
+                message_sequence: 1,
+                page: fetched.then(|| Box::new(page.clone())),
+                pending,
+                not_fetched: Vec::new(),
+            },
+        };
+        let waiting = event(2, vec!["https://cdn.example/chart.js".into()], false);
+        let fetched = event(3, Vec::new(), true);
+        let mut view = SessionView::default();
+        let mut bounded = view.clone();
+        let mut retained = bounded.observation_retention_usage(limits()).unwrap();
+        let roomy = ObservationRetentionLimits {
+            scalar_capacity_bytes: 1 << 20,
+            ..limits()
+        };
+        for event in [&waiting, &fetched] {
+            view.apply_event(event);
+            bounded
+                .apply_event_bounded(event, &mut retained, roomy)
+                .unwrap();
+            let actual = bounded.observation_retention_usage(roomy).unwrap();
+            assert_eq!(retained.scalar_capacity_bytes, actual.scalar_capacity_bytes);
+            assert_eq!(retained.collection_entries, actual.collection_entries);
+        }
+        assert_eq!(
+            view.snapshot().page_resources,
+            bounded.snapshot().page_resources
+        );
+        let key = bcode_session_view_models::pages::page_resources_key("chart", &page.html_digest);
+        let state = &view.snapshot().page_resources[&key];
+        assert_eq!(state.sequence, 3);
+        assert_eq!(state.pending.len(), 0);
+        assert!(state.page.is_some());
+        // An older state arriving later (an older history page) does not replace it.
+        let mut older = SessionView::default();
+        older.apply_event(&fetched);
+        let mut out_of_order = older.clone();
+        out_of_order.snapshot.latest_sequence = Some(1);
+        out_of_order.apply_event(&waiting);
+        assert_eq!(out_of_order.snapshot().page_resources[&key].sequence, 3);
+    }
+
+    #[test]
     fn bounded_permission_request_and_resolution_move_owners_with_peak_parity() {
         let mut view = SessionView::default();
         let mut ordinary = view.clone();
@@ -3017,6 +3076,7 @@ mod text_update_retention_tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
             SessionEventKind::PermissionResolved {
                 permission_id: "p".into(),
@@ -4650,6 +4710,10 @@ impl SessionView {
             self.request_usage_retention_usage(limits)?,
             self.tool_aggregate_retention_usage(limits)?,
             self.text_update_retention_usage(limits)?,
+            bcode_session_view_models::retention::inspect_page_resources(
+                &snapshot.page_resources,
+                limits,
+            )?,
         ] {
             nested.depth = nested
                 .depth
@@ -6392,6 +6456,9 @@ impl SessionView {
             }
             SessionEventKind::PermissionRequested { .. } => {
                 return self.apply_permission_request_bounded(event, retained, limits);
+            }
+            SessionEventKind::PageResourcesResolved { .. } => {
+                return self.apply_page_resources_bounded(event, retained, limits);
             }
             SessionEventKind::RuntimeWorkStarted { .. }
             | SessionEventKind::RuntimeWorkProgress { .. }
@@ -9042,6 +9109,83 @@ impl SessionView {
         })
     }
 
+    /// The fence resource state an event carries, by its key.
+    fn page_resources_view(
+        event: &SessionEvent,
+    ) -> Option<(String, bcode_session_view_models::pages::PageResourcesView)> {
+        let SessionEventKind::PageResourcesResolved {
+            page_id,
+            source_digest,
+            message_sequence,
+            page,
+            pending,
+            not_fetched,
+        } = &event.kind
+        else {
+            return None;
+        };
+        Some((
+            bcode_session_view_models::pages::page_resources_key(page_id, source_digest),
+            bcode_session_view_models::pages::PageResourcesView {
+                page_id: page_id.clone(),
+                source_digest: source_digest.clone(),
+                message_sequence: *message_sequence,
+                sequence: event.sequence,
+                page: page.clone(),
+                pending: pending.clone(),
+                not_fetched: not_fetched.clone(),
+            },
+        ))
+    }
+
+    /// Whether `view` is newer than the state kept for `key` (history pages may arrive out of
+    /// order).
+    fn page_resources_newer(
+        &self,
+        key: &str,
+        view: &bcode_session_view_models::pages::PageResourcesView,
+    ) -> bool {
+        self.snapshot
+            .page_resources
+            .get(key)
+            .is_none_or(|current| current.sequence < view.sequence)
+    }
+
+    fn apply_page_resources_bounded(
+        &mut self,
+        event: &SessionEvent,
+        retained: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
+        use bcode_session_view_models::retention::{
+            ObservationRetentionExceeded, inspect_page_resource,
+        };
+        self.snapshot.session_id = Some(event.session_id);
+        if event.sequence != 0 {
+            self.snapshot.latest_sequence = Some(event.sequence);
+        }
+        let Some((key, view)) = Self::page_resources_view(event) else {
+            return Err(ObservationRetentionExceeded);
+        };
+        if !self.page_resources_newer(&key, &view) {
+            return Ok(());
+        }
+        let mut next = *retained;
+        let mut charge = inspect_page_resource(&view)?;
+        charge.depth = charge
+            .depth
+            .checked_add(1)
+            .ok_or(ObservationRetentionExceeded)?;
+        next.try_add(charge, limits)?;
+        if let Some(old) = self.snapshot.page_resources.get(&key) {
+            next.try_release(inspect_page_resource(old)?)?;
+        }
+        self.snapshot.page_resources.insert(key, view);
+        *retained = next;
+        self.bump_revision();
+        Ok(())
+    }
+
     fn apply_permission_request_bounded(
         &mut self,
         event: &SessionEvent,
@@ -11420,6 +11564,14 @@ impl SessionView {
                     false,
                     TranscriptViewItemKind::Permission { permission },
                 );
+            }
+            SessionEventKind::PageResourcesResolved { .. } => {
+                if let Some((key, view)) = Self::page_resources_view(event)
+                    && self.page_resources_newer(&key, &view)
+                {
+                    self.snapshot.page_resources.insert(key, view);
+                    self.bump_revision();
+                }
             }
             SessionEventKind::PermissionResolved {
                 permission_id,
@@ -21754,6 +21906,7 @@ mod tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: Some("approval required".to_owned()),
+                owner: None,
             },
         ));
         assert_preview(&view);
@@ -22200,6 +22353,7 @@ mod tests {
                         batch: None,
                         policy_source: None,
                         policy_reason: Some("approval required".to_owned()),
+                        owner: None,
                     },
                 ));
             } else if cancellation_point == "execution" {
@@ -24791,6 +24945,7 @@ mod tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: Some("requires approval".to_owned()),
+                owner: None,
             },
         ));
         view.apply_event(&event(
@@ -24833,6 +24988,7 @@ mod tests {
                 }),
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
         ));
 
@@ -25358,6 +25514,7 @@ mod tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: Some("approval required".to_owned()),
+                owner: None,
             },
         ));
         view.apply_live_event(&SessionLiveEvent {

@@ -227,6 +227,7 @@ mod tests {
                 can_remember_policy: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
+                owner: None,
             },
         }
     }

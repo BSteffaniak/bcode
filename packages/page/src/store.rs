@@ -86,6 +86,8 @@ pub struct PageDraft {
     pub owner: PageOwner,
     /// Creation time, Unix milliseconds.
     pub created_at_ms: u64,
+    /// External resources of a promoted fence, when fence promotion writes the version.
+    pub resources: Option<bcode_page_models::FenceResources>,
 }
 
 /// One `sources/` index entry: the asset an external resource was fetched into.
@@ -388,6 +390,7 @@ impl PageStore {
                 policy: draft.policy.clone(),
                 owner: draft.owner.clone(),
                 created_at_ms: draft.created_at_ms,
+                resources: draft.resources.clone(),
             };
             let bytes = serde_json::to_vec_pretty(&record)
                 .map_err(|error| PageStoreError::Corrupt(error.to_string()))?;
@@ -430,6 +433,7 @@ impl PageStore {
             policy: policy.clone(),
             owner: PageOwner::Message { sequence },
             created_at_ms,
+            resources: None,
         })
         .map(Some)
     }
@@ -514,6 +518,42 @@ impl PageStore {
         }))
     }
 
+    /// The renderable [`PageRef`] of a stored version with every asset inlined (libraries
+    /// too): the form a page carries when no artifact serves its libraries (fence pages).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an asset cannot be read.
+    pub fn inlined_page_ref(&self, record: &PageVersionRecord) -> Result<PageRef, PageStoreError> {
+        let assets = self.resolve_assets(record)?;
+        Ok(crate::page_ref(
+            record.page_id.clone(),
+            Some(record.version),
+            record.title.clone(),
+            record.policy.clone(),
+            &record.source.html,
+            &assets,
+        ))
+    }
+
+    /// The latest version of `page_id` when it holds the fence resources of `source_digest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the page cannot be listed or its latest record read.
+    pub fn fence_version(
+        &self,
+        page_id: &PageId,
+        source_digest: &str,
+    ) -> Result<Option<PageVersionRecord>, PageStoreError> {
+        Ok(self.latest(page_id)?.filter(|record| {
+            record
+                .resources
+                .as_ref()
+                .is_some_and(|resources| resources.source_digest == source_digest)
+        }))
+    }
+
     /// Path of the stored bytes of `digest`, relative to the owner's artifact directory
     /// (the storage location of a library's artifact reference).
     #[must_use]
@@ -583,6 +623,7 @@ mod tests {
                 tool_call_id: "call-1".to_owned(),
             },
             created_at_ms: 1,
+            resources: None,
         }
     }
 

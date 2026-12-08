@@ -17,6 +17,9 @@
 //!   (`page:<contribution>`) and one per link (`page:<contribution>#<link index>`), clipped to
 //!   the block. The host resolves them against the accepted snapshot: clicking focuses the
 //!   page, links follow the host's link policy.
+//! * **Resources.** A `page` fence whose external resources wait for the user's approval shows
+//!   one line above its page ([`ResourcesNote`]); activating it (a click, or `a` on the unit)
+//!   asks for the approval ([`parse_resources_action`]).
 
 use std::sync::Arc;
 
@@ -50,6 +53,84 @@ pub use bmux_html_models::Rendering as PageRendering;
 #[must_use]
 pub fn block_action(contribution_id: &str) -> String {
     format!("{PAGE_ACTION_PREFIX}{contribution_id}")
+}
+
+/// Hit-region action prefix of a fence's waiting resources (`page-resources:<key>`).
+pub const RESOURCES_ACTION_PREFIX: &str = "page-resources:";
+
+/// The action key of a fence's waiting-resources line.
+#[must_use]
+pub fn resources_action(page_id: &str, source_digest: &str) -> String {
+    format!(
+        "{RESOURCES_ACTION_PREFIX}{}",
+        bcode_session_view_models::pages::page_resources_key(page_id, source_digest)
+    )
+}
+
+/// The fence (page id and sanitized-HTML digest) a waiting-resources action key names.
+#[must_use]
+pub fn parse_resources_action(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix(RESOURCES_ACTION_PREFIX)?.split_once('@')
+}
+
+/// The line a fence shows while its external resources wait for approval:
+/// `⧉ Wants 2 external resources (cdn.jsdelivr.net) · a approve`.
+#[derive(Debug, Clone)]
+pub struct ResourcesNote {
+    action: String,
+    text: TextBlock,
+}
+
+impl ResourcesNote {
+    /// The note of `state`, when resources wait.
+    #[must_use]
+    pub fn pending(
+        state: &bcode_session_view_models::pages::PageResourcesView,
+        style: Style,
+    ) -> Option<Self> {
+        let summary = state.pending_summary()?;
+        Some(Self {
+            action: resources_action(&state.page_id, &state.source_digest),
+            text: TextBlock::new(Text::from_lines(vec![Line::from_spans(vec![
+                Span::styled(format!("⧉ {summary} · a approve"), style),
+            ])]))
+            .wrap(TextWrap::Word),
+        })
+    }
+}
+
+impl Component for ResourcesNote {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        self.text.layout(constraints, cx)
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        self.text.paint(layout, cx);
+    }
+
+    fn revision(&self) -> ComponentRevision {
+        ComponentRevision::default()
+    }
+}
+
+impl ItemContent for ResourcesNote {
+    fn geometry(&self, layout: &LayoutNode) -> ItemGeometry {
+        let mut geometry = ItemGeometry::default();
+        let (width, rows) = (layout.size.width, layout.size.height);
+        if rows == 0 || width == 0 {
+            return geometry;
+        }
+        geometry.hit_regions.push(ItemHitRegion {
+            rect: LogicalRect::new(0, 0, width, rows),
+            action: ItemAction::Activate(self.action.clone()),
+        });
+        geometry.selection_fragments.push(ItemSelectionFragment {
+            rows: 0..rows,
+            source: None,
+            rendered: true,
+        });
+        geometry
+    }
 }
 
 /// What a page action key names.

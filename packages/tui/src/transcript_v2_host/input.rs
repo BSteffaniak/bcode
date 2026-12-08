@@ -739,7 +739,10 @@ impl TranscriptV2Host {
             action: bcode_tui_transcript::layout::geometry::ItemAction::Activate(key),
         }) = hit
         {
-            if bcode_tui_transcript::layout::producers::page::parse_action(&key).is_some() {
+            if bcode_tui_transcript::layout::producers::page::parse_resources_action(&key).is_some()
+            {
+                changed |= self.request_page_resources(&key);
+            } else if bcode_tui_transcript::layout::producers::page::parse_action(&key).is_some() {
                 changed |= self.page_hit(&unit, &key);
             } else {
                 changed |= self.activate_markdown_hit(&unit, &key, at);

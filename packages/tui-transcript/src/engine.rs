@@ -672,9 +672,13 @@ impl TranscriptEngine {
     /// Replace the render configuration (theme, Markdown and diff options, plugin visuals).
     /// Units whose fingerprint changed are re-measured in this update; keyed anchors keep the
     /// reading position (P1). A theme change re-measures every unit (L3).
-    pub fn set_render_config(&mut self, config: RenderConfig, at: Instant) -> EngineUpdate {
+    pub fn set_render_config(&mut self, mut config: RenderConfig, at: Instant) -> EngineUpdate {
         self.observe_time(at);
+        // Fence resource states come from this engine's own session view.
+        config.markdown.page_resources =
+            std::sync::Arc::clone(&self.render.markdown.page_resources);
         self.render = config;
+        let _ = self.sync_page_resources();
         self.remeasure();
         let effects = self.reduce_input(
             NavInput::Geometry {
@@ -1264,7 +1268,27 @@ impl TranscriptEngine {
             &self.structure,
         );
         self.splice_units(&unit_changes);
+        if self.sync_page_resources() {
+            self.remeasure();
+        }
         unit_changes
+    }
+
+    /// Take the session view's fence resource states into the render configuration. Returns
+    /// whether they changed (every resident unit is then re-measured; states change rarely).
+    fn sync_page_resources(&mut self) -> bool {
+        let current = &self.session.snapshot().page_resources;
+        let rendered = &self.render.markdown.page_resources;
+        let unchanged = current.len() == rendered.len()
+            && current
+                .iter()
+                .zip(rendered.iter())
+                .all(|(a, b)| a.0 == b.0 && a.1.sequence == b.1.sequence);
+        if unchanged {
+            return false;
+        }
+        self.render.markdown.page_resources = std::sync::Arc::new(current.clone());
+        true
     }
 
     /// Apply derived unit changes to the layout cache and the measured index with exact

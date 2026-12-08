@@ -166,6 +166,7 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::PositionedToolCallRequested { .. }
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
+        | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -557,6 +558,7 @@ fn project_non_transcript_event(
         | SessionEventKind::ContextCompacted { .. }
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
+        | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -2739,6 +2741,7 @@ mod tests {
                 batch: None,
                 policy_source: Some("agent-policy".to_owned()),
                 policy_reason: Some("requires approval".to_owned()),
+                owner: None,
             },
         );
         assert_eq!(

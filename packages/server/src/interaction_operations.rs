@@ -171,6 +171,7 @@ mod scoped_permission_tests {
                 can_remember_policy: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
+                owner: None,
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(tokio::sync::Notify::new()),
@@ -250,6 +251,7 @@ mod scoped_permission_tests {
                 batch: summary.batch.clone(),
                 policy_source: summary.policy_source.clone(),
                 policy_reason: summary.policy_reason.clone(),
+                owner: summary.owner.clone(),
             },
         )
         .await
@@ -435,6 +437,67 @@ mod scoped_permission_tests {
             [("plan".to_owned(), "https://cdn.example/*".to_owned())]
         );
         assert_eq!(*web.decision.lock().await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn fence_owned_requests_outlive_the_turn_and_are_found_by_owner() {
+        let (state, session, _, _) = fixture().await;
+        let owner = bcode_session_models::PermissionOwner::Page {
+            page_id: "chart".into(),
+            source_digest: "d".repeat(64),
+            message_sequence: 4,
+        };
+        let mut fence = checkpoint(session, "fence", 0, 1);
+        fence.summary.batch = None;
+        fence.summary.tool_call_id = String::new();
+        fence.summary.owner = Some(owner.clone());
+        register_checkpoint(&state, &fence).await;
+        let mut tool = checkpoint(session, "tool", 0, 1);
+        tool.summary.batch = None;
+        register_checkpoint(&state, &tool).await;
+        assert_eq!(
+            pending_permission_for_owner(&state, &owner)
+                .await
+                .as_deref(),
+            Some("fence")
+        );
+        cancel_pending_permissions_for_session(&state, session).await;
+        assert_eq!(
+            *tool.decision.lock().await,
+            Some(false),
+            "the turn's request ends"
+        );
+        assert_eq!(
+            *fence.decision.lock().await,
+            None,
+            "the fence's request waits"
+        );
+        assert_eq!(
+            pending_permission_for_owner(&state, &owner)
+                .await
+                .as_deref(),
+            Some("fence")
+        );
+        let committed = state.sessions.session_history(session).await.unwrap();
+        let requested = committed
+            .iter()
+            .find_map(|event| match &event.kind {
+                bcode_session_models::SessionEventKind::PermissionRequested {
+                    permission_id,
+                    owner,
+                    ..
+                } if permission_id == "fence" => Some(owner.clone()),
+                _ => None,
+            })
+            .expect("the request is canonical history");
+        assert_eq!(
+            requested,
+            Some(owner.clone()),
+            "the owner is canonical history"
+        );
+        assert!(resolve_permission(&state, "fence", true, false).await);
+        assert_eq!(*fence.decision.lock().await, Some(true));
+        assert!(pending_permission_for_owner(&state, &owner).await.is_none());
     }
 
     #[tokio::test]
@@ -641,6 +704,7 @@ mod scoped_permission_tests {
             batch: late.summary.batch.clone(),
             policy_source: None,
             policy_reason: None,
+            owner: None,
         };
         assert_eq!(
             register_pending_permission(&state, &late, event).await,
@@ -1405,6 +1469,7 @@ pub async fn restore_permission(
             can_remember_policy: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
         },
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(tokio::sync::Notify::new()),
@@ -2162,6 +2227,20 @@ pub async fn cancel_pending_permission(state: &ServerState, permission_id: &str)
 }
 
 /// Deny and complete every pending permission for one cancelled session.
+/// The id of the waiting request owned by `owner`, if any.
+pub async fn pending_permission_for_owner(
+    state: &ServerState,
+    owner: &bcode_session_models::PermissionOwner,
+) -> Option<String> {
+    state
+        .pending_permissions
+        .lock()
+        .await
+        .iter()
+        .find(|(_, permission)| permission.summary.owner.as_ref() == Some(owner))
+        .map(|(id, _)| id.clone())
+}
+
 pub async fn cancel_pending_permissions_for_session(state: &ServerState, session_id: SessionId) {
     let batches = state
         .pending_permission_batches
@@ -2180,9 +2259,13 @@ pub async fn cancel_pending_permissions_for_session(state: &ServerState, session
 
     let permissions = {
         let mut pending = state.pending_permissions.lock().await;
+        // Requests owned by something other than a tool call (a fence's resources) belong to
+        // no turn: ending or cancelling the turn leaves them waiting.
         let permission_ids = pending
             .iter()
-            .filter(|(_, permission)| permission.summary.session_id == session_id)
+            .filter(|(_, permission)| {
+                permission.summary.session_id == session_id && permission.summary.owner.is_none()
+            })
             .map(|(permission_id, _)| permission_id.clone())
             .collect::<Vec<_>>();
         let mut permissions = Vec::with_capacity(permission_ids.len());

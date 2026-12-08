@@ -369,9 +369,18 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   checks against DNS rebinding, CSP from the page policy, SSE live update admitted by script
   hash. The TUI asks the plugin through the `bcode.page/v1` service and falls back to a file
   export when the plugin is disabled or `[page] browser = "file"`.
-* **Fence promotion runs in the server** when it publishes a completed `AssistantMessage`
-  event: it writes to the session's page store (best effort, idempotent). Promoted fence pages
-  use the default policy; configuration narrows it where pages are rendered or served.
+* **Fence promotion runs in the page plugin.** The server feeds each completed assistant message
+  with fences to the plugin (`observe_message` on `bcode.page/v1`) off the publishing path; the
+  plugin writes the session's page store (idempotent), fetches what `[page.sources]` allows and
+  reports each fence's resource state. The server records it as a `page_resources_resolved`
+  event (storage feature `page_resources_resolved`, `compat`) and routes waiting URLs through a
+  permission request owned by the fence (`PermissionOwner::Page`, storage feature
+  `permission_request_owner`, `write_incompat`; the tool call id is empty). The authoring
+  agent's policy decides first; a decision goes back to the plugin
+  (`resolve_fence_resources`), which stores a new version. Session-view projects the events
+  into `SessionViewSnapshot::page_resources`, and fence segments show the fetched version.
+  Promoted fence pages use the default policy; configuration narrows it where pages are
+  rendered or served.
 * **Artifacts carry the renderable page.** `PageRef.html` is the sanitized page with assets
   inlined, bounded at 1 MiB (a session-content resource bound; the store keeps everything).
   Larger pages show fallback text and open in the browser. Libraries (fetched scripts and

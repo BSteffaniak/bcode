@@ -78,6 +78,10 @@ enum BrowserControl {
         batch_id: String,
         approved: bool,
     },
+    FenceApproval {
+        page_id: String,
+        source_digest: String,
+    },
     Interaction {
         interaction_id: String,
         input: BrowserInteractionInput,
@@ -340,6 +344,20 @@ impl SnapshotState {
                     return Err("stale browser control");
                 }
             }
+            BrowserControl::FenceApproval {
+                page_id,
+                source_digest,
+            } => {
+                let key =
+                    bcode_session_view_models::pages::page_resources_key(page_id, source_digest);
+                if snapshot
+                    .page_resources
+                    .get(&key)
+                    .is_none_or(|state| state.pending.is_empty())
+                {
+                    return Err("stale browser control");
+                }
+            }
             BrowserControl::PermissionBatch { batch_id, .. } => {
                 if !snapshot.permissions.iter().any(|value| {
                     !value.resolved
@@ -411,7 +429,8 @@ impl SnapshotState {
                 BrowserControl::Interaction { .. },
                 SessionViewActionOutcome::None
                 | SessionViewActionOutcome::InteractionResolved { .. },
-            ) => Ok(()),
+            )
+            | (BrowserControl::FenceApproval { .. }, SessionViewActionOutcome::None) => Ok(()),
             _ => Err("unmatched control response"),
         }
     }
@@ -824,6 +843,44 @@ mod tests {
         ] {
             assert!(state.prepare_control(refused).is_err(), "{refused}");
         }
+    }
+
+    #[test]
+    fn fence_approval_controls_name_a_fence_that_waits() {
+        let mut snapshot = SessionViewSnapshot::empty();
+        snapshot.session_id = Some(SESSION.parse().unwrap());
+        let key = bcode_session_view_models::pages::page_resources_key("chart", "digest");
+        snapshot.page_resources.insert(
+            key,
+            bcode_session_view_models::pages::PageResourcesView {
+                page_id: "chart".into(),
+                source_digest: "digest".into(),
+                message_sequence: 1,
+                sequence: 2,
+                page: None,
+                pending: vec!["https://cdn.example/a.js".into()],
+                not_fetched: Vec::new(),
+            },
+        );
+        let mut state = SnapshotState::new(SESSION.into()).unwrap();
+        state.accept(&serde_json::json!({"schema_version":1,"epoch":EPOCH,"revision":1,"snapshot":snapshot}).to_string()).unwrap();
+        let action = r#"{"type":"fence_approval","page_id":"chart","source_digest":"digest"}"#;
+        let request: serde_json::Value =
+            serde_json::from_str(&state.prepare_control(action).unwrap()).unwrap();
+        assert_eq!(request["action"]["type"], "fence_approval");
+        assert!(
+            state
+                .prepare_control(
+                    r#"{"type":"fence_approval","page_id":"other","source_digest":"digest"}"#
+                )
+                .is_err(),
+            "a fence that waits for nothing is stale"
+        );
+        assert!(
+            state
+                .accept_control(action, r#"{"schema_version":1,"outcome":{"type":"none"}}"#)
+                .is_ok()
+        );
     }
 
     #[test]

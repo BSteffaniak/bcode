@@ -28,9 +28,9 @@ open = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
-url      = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

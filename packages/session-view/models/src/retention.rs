@@ -1129,6 +1129,7 @@ pub fn inspect_snapshot(
         native_context_compactions: _,
         native_connection_ended: _,
         session_summary: _,
+        page_resources: _,
     } = value;
     let mut walker = Walker::new(limits, 8)?;
     walker.nested(inspect_execution_lifecycle(execution_lifecycle, limits)?, 1)?;
@@ -1396,6 +1397,38 @@ fn inspect_snapshot_application(
         )?;
     }
     Ok(())
+}
+
+/// Usage of one fence's resource state: its serialized size as one owned scalar.
+///
+/// # Errors
+/// Returns an error when the state cannot be serialized.
+pub fn inspect_page_resource(
+    value: &crate::pages::PageResourcesView,
+) -> Result<ObservationRetentionUsage, ObservationRetentionExceeded> {
+    let bytes = serde_json::to_vec(value).map_err(|_| ObservationRetentionExceeded)?;
+    Ok(ObservationRetentionUsage {
+        scalar_capacity_bytes: bytes.len(),
+        collection_entries: 1,
+        value_nodes: 1,
+        depth: 3,
+        copies: 0,
+    })
+}
+
+/// Usage of the fences' resource states of a snapshot.
+///
+/// # Errors
+/// Returns an error on any exceeded structural dimension or counter overflow.
+pub fn inspect_page_resources(
+    value: &std::collections::BTreeMap<String, crate::pages::PageResourcesView>,
+    limits: ObservationRetentionLimits,
+) -> Result<ObservationRetentionUsage, ObservationRetentionExceeded> {
+    let mut usage = ObservationRetentionUsage::default();
+    for entry in value.values() {
+        usage.try_add(inspect_page_resource(entry)?, limits)?;
+    }
+    Ok(usage)
 }
 
 #[cfg(test)]

@@ -925,6 +925,32 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// Ask the daemon to raise the approval a fence's waiting resources need; the request then
+    /// shows through the normal permission dialog.
+    fn dispatch_fence_approval(&mut self, page_id: String, source_digest: String) {
+        let (Some(handle), Some(client), Some(session_id)) = (
+            self.runtime_handle.clone(),
+            self.loop_state.foreground_client(),
+            self.chat.viewing_session_id(),
+        ) else {
+            self.chat
+                .app
+                .set_status("The page's resources need a connected session".to_owned());
+            return;
+        };
+        tokio::spawn(async move {
+            let notice = match client
+                .request_fence_approval(session_id, page_id, source_digest)
+                .await
+            {
+                Ok(Some(_)) => "Approve fetching the page's external resources".to_owned(),
+                Ok(None) => "The page waits for no external resources".to_owned(),
+                Err(error) => format!("Could not ask for the page's resources: {error}"),
+            };
+            let _ = handle.send(BcodeRuntimeMessage::PageOpened(notice)).await;
+        });
+    }
+
     fn dispatch_page_open(&mut self, request: super::transcript_v2_host::pages::PageOpenRequest) {
         let Some(handle) = self.runtime_handle.clone() else {
             return;
@@ -4238,8 +4264,12 @@ impl BcodeRuntimeModel {
         let notice = notice.is_some() || markdown_notice.is_some() || page_notice.is_some();
         let page_opens = host.take_page_open_requests();
         let page_messages = host.take_page_messages();
+        let resource_requests = host.take_page_resource_requests();
         for request in page_opens {
             self.dispatch_page_open(request);
+        }
+        for (page_id, source_digest) in resource_requests {
+            self.dispatch_fence_approval(page_id, source_digest);
         }
         for message in page_messages {
             self.deliver_page_message(message);

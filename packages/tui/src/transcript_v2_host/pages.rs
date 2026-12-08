@@ -135,6 +135,9 @@ pub struct PageHost {
     focused: Option<FocusedPage>,
     panel: Option<PagePanel>,
     open_requests: Vec<PageOpenRequest>,
+    /// Fences (page id, sanitized-HTML digest) whose waiting resources the user asked to
+    /// approve.
+    resource_requests: Vec<(String, String)>,
     notice: Option<String>,
     /// Live pages: input forwarding, ticks and bridge messages ([`live`]).
     live: live::LiveState,
@@ -252,6 +255,47 @@ impl TranscriptV2Host {
             _ => None,
         };
         Some((page, rendering))
+    }
+
+    /// The waiting-resources action of `unit`, when one of its fences waits for approval.
+    fn unit_resources_action(&self, unit: &UnitKey) -> Option<String> {
+        self.engine
+            .layouts()
+            .current(unit)?
+            .geometry
+            .hit_regions
+            .iter()
+            .find_map(|region| match &region.action {
+                ItemAction::Activate(key)
+                    if bcode_tui_transcript::layout::producers::page::parse_resources_action(
+                        key,
+                    )
+                    .is_some() =>
+                {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+    }
+
+    /// Ask to approve the waiting resources a fence's action key names (its line was
+    /// activated, or `a` pressed on its unit). Returns whether a request was queued.
+    pub(super) fn request_page_resources(&mut self, key: &str) -> bool {
+        let Some((page_id, digest)) =
+            bcode_tui_transcript::layout::producers::page::parse_resources_action(key)
+        else {
+            return false;
+        };
+        self.pages
+            .resource_requests
+            .push((page_id.to_owned(), digest.to_owned()));
+        self.page_notice("Asking to fetch the page's external resources…");
+        true
+    }
+
+    /// Fences whose waiting resources the user asked to approve since the last call.
+    pub fn take_page_resource_requests(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pages.resource_requests)
     }
 
     /// The first page contribution of `unit`, if it holds one.
@@ -378,6 +422,12 @@ impl TranscriptV2Host {
                     self.open_panel(focused.unit, focused.contribution_id);
                     true
                 }
+                _ if plain(stroke, 'a') && self.unit_resources_action(&focused.unit).is_some() => {
+                    let key = self
+                        .unit_resources_action(&focused.unit)
+                        .unwrap_or_default();
+                    self.request_page_resources(&key)
+                }
                 _ if super::focus::resolve_key(keymap, stroke, false)
                     .is_some_and(|key| matches!(key, super::focus::TranscriptKey::Scroll(_))) =>
                 {
@@ -397,6 +447,12 @@ impl TranscriptV2Host {
             });
         }
         let unit = self.engine.focus().transcript_target()?.unit.clone();
+        if plain(stroke, 'a')
+            && let Some(key) = self.unit_resources_action(&unit)
+        {
+            self.request_page_resources(&key);
+            return Some(TranscriptInputOutcome::Redraw);
+        }
         let contribution_id = self.unit_page(&unit)?;
         if plain(stroke, 'o') {
             self.request_open(&unit, &contribution_id);

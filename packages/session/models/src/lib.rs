@@ -618,7 +618,30 @@ pub struct PermissionSummary {
     /// Choices that approve the request and remember it as permission rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remember_options: Vec<PermissionRememberOption>,
+    /// What asks, when it is not a tool call ([`Self::tool_call_id`] is then empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PermissionOwner>,
 }
+
+/// What a permission request belongs to when it is not a tool call.
+///
+/// Tool-call requests carry no owner (their [`PermissionSummary::tool_call_id`] names the
+/// call). Other owners leave the tool call id empty.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PermissionOwner {
+    /// The external resources of a `page` fence in an assistant message.
+    Page {
+        /// Page identity.
+        page_id: String,
+        /// SHA-256 (hex) of the fence's sanitized HTML, identifying the fence version.
+        source_digest: String,
+        /// Canonical sequence of the message that holds the fence.
+        message_sequence: u64,
+    },
+}
+
+pub use bcode_page_models::PageResourceIssue;
 
 /// What a remembered permission choice covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -1744,6 +1767,7 @@ pub const fn persisted_session_event_kind_name(kind: &SessionEventKind) -> &'sta
         SessionEventKind::ToolCallRequested { .. } => "tool_call_requested",
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
+        SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -5230,6 +5254,7 @@ pub enum SessionEventKind {
     },
     PermissionRequested {
         permission_id: String,
+        /// The asking tool call; empty when `owner` names another owner.
         tool_call_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         producer_plugin_id: Option<String>,
@@ -5241,6 +5266,31 @@ pub enum SessionEventKind {
         policy_source: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_reason: Option<String>,
+        /// What asks when it is not a tool call (storage feature
+        /// [`storage_features::PERMISSION_REQUEST_OWNER`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<PermissionOwner>,
+    },
+    /// The external resources of a `page` fence changed state: fetched into a new page version,
+    /// waiting for approval, or denied (storage feature
+    /// [`storage_features::PAGE_RESOURCES_RESOLVED`]). Renderers show its `page` in place of
+    /// the fence.
+    PageResourcesResolved {
+        /// Page identity.
+        page_id: String,
+        /// SHA-256 (hex) of the fence's sanitized HTML.
+        source_digest: String,
+        /// Canonical sequence of the message that holds the fence.
+        message_sequence: u64,
+        /// The page with its fetched resources, when a version was stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<Box<bcode_page_models::PageRef>>,
+        /// URLs waiting for the user's approval.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending: Vec<String>,
+        /// URLs not fetched (denied by policy or the user, or failed), with the reason.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_fetched: Vec<PageResourceIssue>,
     },
     PermissionResolved {
         permission_id: String,

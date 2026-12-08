@@ -4704,6 +4704,7 @@ mod tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
         ));
         assert_eq!(view.snapshot().permissions.len(), 1);

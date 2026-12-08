@@ -463,6 +463,7 @@ mod tests {
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             ),
         ];
@@ -597,6 +598,7 @@ mod tests {
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
             .await
@@ -743,6 +745,7 @@ mod tests {
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
             .await

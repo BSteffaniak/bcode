@@ -49,6 +49,7 @@ mod model_ignores;
 mod model_request_target;
 #[cfg(test)]
 mod native_delegation_tests;
+mod page_resources;
 mod permission_mode;
 pub use command_application::CommandApplicationHandle;
 mod activity_changes;
@@ -614,6 +615,8 @@ pub struct ServerState {
         Mutex<BTreeMap<(SessionId, SkillId), RequiredSkillModelOverride>>,
     pending_permissions: Mutex<interaction_operations::PendingPermissions>,
     recovered_permissions: Mutex<BTreeMap<String, bcode_session::InvocationRecoveryCheckpoint>>,
+    /// The state itself, for work that outlives the call that starts it (fence resources).
+    shared_self: std::sync::OnceLock<std::sync::Weak<Self>>,
     pending_permission_batches: Arc<StdMutex<BTreeMap<String, Arc<PendingPermissionBatch>>>>,
     /// Runtime permission modes set by clients, by session (daemon memory only; a session
     /// without one has none set since the daemon started). See [`permission_mode`].
@@ -1719,6 +1722,7 @@ impl WorkflowPermissionResolver<'_> {
                 can_remember_policy: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
+                owner: None,
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -1733,6 +1737,7 @@ impl WorkflowPermissionResolver<'_> {
             batch: None,
             policy_source: Some("workflow_policy".to_string()),
             policy_reason: pending.summary.policy_reason.clone(),
+            owner: None,
         };
         if interaction_operations::register_pending_permission(self.state, &pending, event)
             .await
@@ -2877,6 +2882,7 @@ impl ServerState {
             required_skill_model_overrides: Mutex::default(),
             pending_permissions: Mutex::default(),
             recovered_permissions: Mutex::default(),
+            shared_self: std::sync::OnceLock::new(),
             pending_permission_batches: Arc::new(StdMutex::default()),
             session_permission_modes: StdMutex::default(),
             delegated_inherit_children: StdMutex::default(),
@@ -3070,6 +3076,17 @@ impl ServerState {
             .lock()
             .await
             .invalidate_continuations(session_id);
+    }
+
+    /// Remember the shared handle of this state, so work started from a borrowed state can
+    /// outlive the call (fence resources).
+    fn share(&self, state: &Arc<Self>) {
+        let _ = self.shared_self.set(Arc::downgrade(state));
+    }
+
+    /// The shared handle of this state, once [`Self::share`] recorded it.
+    fn shared(&self) -> Option<Arc<Self>> {
+        self.shared_self.get().and_then(std::sync::Weak::upgrade)
     }
 
     async fn session_current_turn(&self, session_id: SessionId) -> Option<RuntimeCurrentTurn> {
@@ -5748,6 +5765,7 @@ async fn run_with_services(
         state_root,
         locations,
     ));
+    state.share(&state);
     tracing::debug!(
         target: "bcode_server::startup",
         elapsed_ms = construction_started_at.elapsed().as_millis(),
@@ -7465,6 +7483,7 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::ScopedPermissions { .. } => "scoped_permissions",
         Request::ResolvePermissionsConditional { .. } => "resolve_permissions_conditional",
         Request::ListPermissions => "list_permissions",
+        Request::RequestFenceApproval { .. } => "request_fence_approval",
         Request::ResolvePermission { .. } => "resolve_permission",
         Request::ResolvePermissionBatch { .. } => "resolve_permission_batch",
         Request::AddPermissionRule { .. } => "add_permission_rule",
@@ -12580,6 +12599,21 @@ async fn handle_permission_interaction_request(
         | PermissionInteractionRequest::ResolvePermissionsConditional { .. }) => {
             let payload = scoped_permission_response(state, request).await;
             send_response(writer, request_id, Response::Ok(payload)).await
+        }
+        PermissionInteractionRequest::RequestFenceApproval {
+            session_id,
+            page_id,
+            source_digest,
+        } => {
+            let permission_id =
+                page_resources::request_fence_approval(state, session_id, page_id, source_digest)
+                    .await;
+            send_response(
+                writer,
+                request_id,
+                Response::Ok(ResponsePayload::FenceApprovalRequested { permission_id }),
+            )
+            .await
         }
         PermissionInteractionRequest::ListPermissions => {
             let permissions = interaction_operations::list_permissions(state).await;
@@ -40602,6 +40636,7 @@ async fn request_tool_permission_from(
             can_remember_policy: policy_context.skill_decision_key.is_some(),
             resources: policy_context.resources,
             remember_options: policy_context.remember_options,
+            owner: None,
         },
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(Notify::new()),
@@ -40616,6 +40651,7 @@ async fn request_tool_permission_from(
         batch: policy_context.batch.clone(),
         policy_source: policy_context.source,
         policy_reason: policy_context.reason,
+        owner: None,
     };
     if let Err(decision) =
         interaction_operations::register_pending_permission(state, &pending, event).await
@@ -47465,43 +47501,8 @@ fn observe_substantive_stage(state: &ServerState, event: &bcode_session_models::
     }
 }
 
-/// Promote the complete top-level `page` fences of a completed assistant message into the
-/// session's page store, so they gain versions, export and the browser view. Promotion is
-/// idempotent (unchanged content writes nothing) and best effort: a session without durable
-/// artifact storage, or a store failure, leaves the message as it is.
-async fn promote_message_pages(state: &ServerState, event: &bcode_session_models::SessionEvent) {
-    let (SessionEventKind::AssistantMessage { text }
-    | SessionEventKind::AssistantResponseSegment { text, .. }
-    | SessionEventKind::PositionedAssistantResponseSegment { text, .. }) = &event.kind
-    else {
-        return;
-    };
-    let fences = bcode_page::fence::page_fences(text);
-    if fences.is_empty() {
-        return;
-    }
-    let Ok(root) = session_artifact_dir(state, event.session_id) else {
-        return;
-    };
-    let (sequence, created_at_ms) = (event.sequence, event.timestamp_ms);
-    let promoted = tokio::task::spawn_blocking(move || {
-        let store = bcode_page::store::PageStore::for_artifact_root(&root);
-        let policy = bcode_page_models::PagePolicy::default();
-        fences
-            .iter()
-            .map(|fence| store.promote_fence(fence, &policy, sequence, created_at_ms))
-            .collect::<Result<Vec<_>, _>>()
-    })
-    .await;
-    match promoted {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => tracing::warn!("failed to promote message pages: {error}"),
-        Err(error) => tracing::warn!("message page promotion task failed: {error}"),
-    }
-}
-
 async fn publish_session_event(state: &ServerState, event: &bcode_session_models::SessionEvent) {
-    promote_message_pages(state, event).await;
+    page_resources::observe(state, event);
     xray_projection::canonical_event(state, event);
     state.activity_observations.lock().await.observe(event);
     observe_substantive_stage(state, event);
@@ -47560,6 +47561,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::ToolCallRequested { .. } => "tool_call_requested",
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
+        SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -66277,6 +66279,7 @@ library = "test"
                     batch: None,
                     policy_source: Some("PRIVATE_POLICY_SOURCE".to_owned()),
                     policy_reason: Some("PRIVATE_POLICY_REASON".to_owned()),
+                    owner: None,
                 },
             ),
             session_event(
@@ -75480,6 +75483,7 @@ library = "libbcode_shell_plugin.dylib"
                         batch: None,
                         policy_source: None,
                         policy_reason: None,
+                        owner: None,
                     },
                 )
                 .await
@@ -75596,6 +75600,7 @@ library = "libbcode_shell_plugin.dylib"
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
             .await
@@ -78440,6 +78445,7 @@ library = "libbcode_shell_plugin.dylib"
                 can_remember_policy: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
+                owner: None,
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -78479,6 +78485,7 @@ library = "libbcode_shell_plugin.dylib"
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             );
             tokio::pin!(registration);
@@ -78542,6 +78549,7 @@ library = "libbcode_shell_plugin.dylib"
                 batch: None,
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
         )
         .await;
@@ -78896,6 +78904,7 @@ library = "libbcode_shell_plugin.dylib"
             batch: None,
             policy_source: None,
             policy_reason: None,
+            owner: None,
         };
         interaction_operations::register_pending_permission(&state, &pending, event)
             .await
@@ -82938,6 +82947,7 @@ library = "libbcode_shell_plugin.dylib"
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
             .await
@@ -82959,6 +82969,7 @@ library = "libbcode_shell_plugin.dylib"
                     can_remember_policy: false,
                     resources: Vec::new(),
                     remember_options: Vec::new(),
+                    owner: None,
                 },
                 decision: Arc::new(Mutex::new(None)),
                 notify: Arc::new(Notify::new()),
@@ -84314,6 +84325,7 @@ library = "libbcode_shell_plugin.dylib"
                     batch: None,
                     policy_source: None,
                     policy_reason: None,
+                    owner: None,
                 },
             )
             .await
@@ -84348,6 +84360,7 @@ library = "libbcode_shell_plugin.dylib"
                 can_remember_policy: false,
                 resources: Vec::new(),
                 remember_options: Vec::new(),
+                owner: None,
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),

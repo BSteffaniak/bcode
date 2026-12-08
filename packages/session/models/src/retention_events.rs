@@ -975,6 +975,7 @@ fn durable_composition(
             batch,
             policy_source,
             policy_reason,
+            owner,
         } => {
             for text in [permission_id, tool_call_id, tool_name, arguments_json] {
                 i.text(text, 3)?;
@@ -987,7 +988,9 @@ fn durable_composition(
                 i.nodes(3, 4)?;
                 i.text(&batch.batch_id, 5)?;
             }
+            permission_owner(i, owner.as_ref())?;
         }
+        kind @ SessionEventKind::PageResourcesResolved { .. } => page_resources(i, kind)?,
         SessionEventKind::ModelFeatureFidelityNegotiated { turn_id, feature } => {
             i.text(turn_id, 3)?;
             i.nodes(2, 3)?;
@@ -1002,6 +1005,57 @@ fn durable_composition(
             }
         }
         kind => durable_child_and_results(i, kind)?,
+    }
+    Ok(())
+}
+
+fn permission_owner(
+    i: &mut Inspector,
+    owner: Option<&crate::PermissionOwner>,
+) -> Result<(), ObservationRetentionExceeded> {
+    if let Some(crate::PermissionOwner::Page {
+        page_id,
+        source_digest,
+        ..
+    }) = owner
+    {
+        i.nodes(4, 4)?;
+        i.text(page_id, 5)?;
+        i.text(source_digest, 5)?;
+    }
+    Ok(())
+}
+
+fn page_resources(
+    i: &mut Inspector,
+    kind: &SessionEventKind,
+) -> Result<(), ObservationRetentionExceeded> {
+    let SessionEventKind::PageResourcesResolved {
+        page_id,
+        source_digest,
+        page,
+        pending,
+        not_fetched,
+        ..
+    } = kind
+    else {
+        return Ok(());
+    };
+    i.text(page_id, 3)?;
+    i.text(source_digest, 3)?;
+    if let Some(page) = page {
+        let value = serde_json::to_value(page).unwrap_or(serde_json::Value::Null);
+        i.json(&value, 3)?;
+    }
+    i.collection(pending.len(), 3)?;
+    for url in pending {
+        i.text(url, 4)?;
+    }
+    i.collection(not_fetched.len(), 3)?;
+    for issue in not_fetched {
+        i.nodes(2, 4)?;
+        i.text(&issue.url, 5)?;
+        i.text(&issue.reason, 5)?;
     }
     Ok(())
 }

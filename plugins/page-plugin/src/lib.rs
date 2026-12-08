@@ -19,6 +19,7 @@
 //!   host lays it out with `bmux_html_view`. Without this plugin the artifact shows its
 //!   generic fallback (title and fallback text).
 
+pub(crate) mod fences;
 #[cfg(feature = "tui")]
 mod page_tui;
 pub mod serve;
@@ -719,6 +720,43 @@ impl PagePlugin {
 
     fn invoke_page_service(&self, context: &NativeServiceContext) -> ServiceResponse {
         let request = &context.request;
+        let config = PluginPageConfig::of(context);
+        match request.operation.as_str() {
+            bcode_page_models::OP_OBSERVE_MESSAGE => {
+                return match request.payload_json::<bcode_page_models::ObserveMessageRequest>() {
+                    Ok(observe) => {
+                        fences::observe_message(self.fetcher.as_ref(), &config, &observe)
+                            .map_or_else(
+                                |error| ServiceResponse::error("observe_failed", error),
+                                |response| json_response(&response),
+                            )
+                    }
+                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+                };
+            }
+            bcode_page_models::OP_RESOLVE_FENCE_RESOURCES => {
+                return match request
+                    .payload_json::<bcode_page_models::ResolveFenceResourcesRequest>()
+                {
+                    Ok(resolve) => fences::resolve(self.fetcher.as_ref(), &config, &resolve)
+                        .map_or_else(
+                            |error| ServiceResponse::error("resolve_failed", error),
+                            |response| json_response(&response),
+                        ),
+                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+                };
+            }
+            bcode_page_models::OP_PENDING_FENCE_RESOURCES => {
+                return match request.payload_json::<bcode_page_models::FenceResourcesRequest>() {
+                    Ok(fence) => fences::pending(&fence).map_or_else(
+                        |error| ServiceResponse::error("pending_failed", error),
+                        |response| json_response(&response),
+                    ),
+                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+                };
+            }
+            _ => {}
+        }
         if request.operation == bcode_page_models::OP_TAKE_MESSAGES {
             return json_response(&bcode_page_models::TakePageMessagesResponse {
                 messages: self.server.take_messages("client"),
@@ -734,7 +772,6 @@ impl PagePlugin {
             Ok(serve_request) => serve_request,
             Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
         };
-        let config = PluginPageConfig::of(context);
         let page = serve_request.page;
         let Some(version) = serve::ServedVersion::of_page_ref(&page, config.cap(&page.policy))
         else {
@@ -933,6 +970,7 @@ fn create(
                 tool_call_id: invocation.tool_call_id.clone(),
             },
             created_at_ms: now_ms(),
+            resources: None,
         })
         .map_err(|error| error.to_string())?;
     resources.remember(&localized, &record);
@@ -987,6 +1025,7 @@ fn update(
                 tool_call_id: invocation.tool_call_id.clone(),
             },
             created_at_ms: now_ms(),
+            resources: None,
         })
         .map_err(|error| error.to_string())?;
     resources.remember(&localized, &record);
@@ -1046,7 +1085,7 @@ fn assets_schema() -> serde_json::Value {
     })
 }
 
-const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. Style for the reader's theme: leave the root background unset (the page then takes the terminal's own colors) or pick colors under @media (prefers-color-scheme: dark) and light; never force a light page background. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Libraries can come from a CDN: external https <script src>, <link rel=stylesheet>, images and media are fetched once when the page is written (after the user approves the listed URLs) and stored with the page, so they work in the terminal, the browser and exports, offline. Use version-pinned CDN URLs (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js, not @latest), classic (non-module) UMD builds, and add integrity= when you know the hash. Large libraries render in the terminal too, and a library is stored once and shared by every page that uses it (later pages reuse it without asking). Mermaid: load https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js, call mermaid.initialize({startOnLoad:false}), then mermaid.render('d1', 'graph TD; A-->B').then(({svg}) => { el.innerHTML = svg; }). The result lists any URL that was not fetched (denied, failed, too large, integrity mismatch); inline that resource or drop it. If the user denies the approval, the call fails: retry without the external URLs. Runtime fetch()/XMLHttpRequest from page scripts does not reach the network in the terminal. The user clicks, drags, scrolls, types and tabs through a page, so make every interaction work by mouse and by keyboard: use real <button>, <a href>, <input> (including type=range), <select> and <form> elements rather than click handlers on plain elements. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
+const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. Style for the reader's theme: leave the root background unset (the page then takes the terminal's own colors) or pick colors under @media (prefers-color-scheme: dark) and light; never force a light page background. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Libraries can come from a CDN: external https <script src>, <link rel=stylesheet>, images and media are fetched once when the page is written (after the user approves the listed URLs) and stored with the page, so they work in the terminal, the browser and exports, offline. Use version-pinned CDN URLs (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js, not @latest), classic (non-module) UMD builds, and add integrity= when you know the hash. Large libraries render in the terminal too, and a library is stored once and shared by every page that uses it (later pages reuse it without asking). Mermaid: load https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js, call mermaid.initialize({startOnLoad:false}), then mermaid.render('d1', 'graph TD; A-->B').then(({svg}) => { el.innerHTML = svg; }). The result lists any URL that was not fetched (denied, failed, too large, integrity mismatch); inline that resource or drop it. If the user denies the approval, the call fails: retry without the external URLs. Inline ```page fences in a reply get the same resources: allowed URLs are fetched when the reply completes and the rest after the user approves them from the page's card (the page shows meanwhile without them); prefer page_create for large or long-lived pages. Runtime fetch()/XMLHttpRequest from page scripts does not reach the network in the terminal. The user clicks, drags, scrolls, types and tabs through a page, so make every interaction work by mouse and by keyboard: use real <button>, <a href>, <input> (including type=range), <select> and <form> elements rather than click handlers on plain elements. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
 
 fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -1070,7 +1109,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: PAGE_UPDATE.to_owned(),
-            description: "Publish a new version of a page: either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. External https resources the new HTML references are fetched into the page like page_create's (after approval). Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here (fences never fetch external resources).".to_owned(),
+            description: "Publish a new version of a page: either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. External https resources the new HTML references are fetched into the page like page_create's (after approval). Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here. Fences get external resources like page_create (fetched when allowed, otherwise after the user approves); prefer page_create for large or long-lived pages.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

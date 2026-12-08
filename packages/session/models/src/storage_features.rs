@@ -58,7 +58,23 @@ pub struct StorageFeature {
 ///
 /// Everything up to writer epoch 31 is the base that every feature-era build understands and needs
 /// no entry here. Entries are only ever added; an identifier is never reused.
-pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[];
+pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] =
+    &[PERMISSION_REQUEST_OWNER, PAGE_RESOURCES_RESOLVED];
+
+/// Permission requests owned by something other than a tool call
+/// ([`crate::PermissionOwner`]). Builds that do not know owners would read such a request as a
+/// tool call's, so they may not write the session.
+pub const PERMISSION_REQUEST_OWNER: StorageFeature = StorageFeature {
+    id: "permission_request_owner",
+    class: StorageFeatureClass::WriteIncompat,
+};
+
+/// `page_resources_resolved` events. Presentation only: builds that do not know them keep them
+/// as inert history and render the fence without its fetched resources.
+pub const PAGE_RESOURCES_RESOLVED: StorageFeature = StorageFeature {
+    id: "page_resources_resolved",
+    class: StorageFeatureClass::Compat,
+};
 
 /// Whether this build implements the feature with this identifier.
 #[must_use]
@@ -71,8 +87,14 @@ pub fn is_known_storage_feature(id: &str) -> bool {
 /// The storage features an event uses. Base events use none; an event kind or field added after
 /// writer epoch 31 names its feature here, so the stored event and the session record agree.
 #[must_use]
-pub const fn event_storage_features(_kind: &crate::SessionEventKind) -> Vec<StorageFeature> {
-    Vec::new()
+pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeature> {
+    match kind {
+        crate::SessionEventKind::PermissionRequested { owner: Some(_), .. } => {
+            vec![PERMISSION_REQUEST_OWNER]
+        }
+        crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
+        _ => Vec::new(),
+    }
 }
 
 /// A feature recorded by a session or listed by one of its events.

@@ -362,6 +362,9 @@ pub struct SessionViewSnapshot {
     pub native_connection_ended: Option<u64>,
     /// Session summary metadata, when supplied by the daemon/catalog.
     pub session_summary: Option<SessionSummary>,
+    /// External resources of `page` fences by [`pages::page_resources_key`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_resources: BTreeMap<String, pages::PageResourcesView>,
 }
 
 impl SessionViewSnapshot {
@@ -400,6 +403,7 @@ impl SessionViewSnapshot {
             native_context_compactions: 0,
             native_connection_ended: None,
             session_summary: None,
+            page_resources: BTreeMap::new(),
         }
     }
 

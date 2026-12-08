@@ -256,3 +256,73 @@ fn zero_and_tiny_widths_do_not_panic() {
         }
     }
 }
+
+#[test]
+fn waiting_resources_show_an_approval_line_and_fetched_versions_replace_the_fence() {
+    let written = bcode_session_view::pages::markdown_segments(
+        MESSAGE,
+        &bcode_page_models::PagePolicy::default(),
+    )
+    .into_iter()
+    .find_map(|segment| match segment {
+        bcode_session_view_models::pages::MessageSegment::Page { page, .. } => Some(page),
+        bcode_session_view_models::pages::MessageSegment::Markdown { .. } => None,
+    })
+    .expect("a fence");
+    let key = bcode_session_view_models::pages::page_resources_key("demo", &written.html_digest);
+    let state = bcode_session_view_models::pages::PageResourcesView {
+        page_id: "demo".to_owned(),
+        source_digest: written.html_digest.clone(),
+        message_sequence: 1,
+        sequence: 2,
+        page: None,
+        pending: vec![
+            "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js".to_owned(),
+            "https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js".to_owned(),
+        ],
+        not_fetched: Vec::new(),
+    };
+    let mut config = RenderConfig::default();
+    config.markdown.page_resources = Arc::new(BTreeMap::from([(key.clone(), state.clone())]));
+    let rendered = render(&config, 80);
+    let line = rendered
+        .rows
+        .iter()
+        .find(|row| row.contains("Wants 2 external resources"))
+        .unwrap_or_else(|| panic!("{:#?}", rendered.rows));
+    assert!(line.contains("(cdn.jsdelivr.net) · a approve"), "{line}");
+    let action = resources_action("demo", &written.html_digest);
+    assert!(
+        rendered
+            .geometry
+            .hit_regions
+            .iter()
+            .any(|region| matches!(&region.action, ItemAction::Activate(key) if *key == action)),
+        "the line activates the approval"
+    );
+    assert_eq!(
+        parse_resources_action(&action),
+        Some(("demo", written.html_digest.as_str()))
+    );
+    // Once fetched, the fence shows the stored version and no approval line.
+    let mut fetched = (*written).clone();
+    fetched.fallback_text = "Fetched report".to_owned();
+    fetched.html = None;
+    let done = bcode_session_view_models::pages::PageResourcesView {
+        pending: Vec::new(),
+        page: Some(Box::new(fetched)),
+        sequence: 3,
+        ..state
+    };
+    config.markdown.page_resources = Arc::new(BTreeMap::from([(key, done)]));
+    let rendered = render(&config, 80);
+    assert!(rendered.rows.iter().all(|row| !row.contains("Wants")));
+    assert!(
+        rendered
+            .rows
+            .iter()
+            .any(|row| row.contains("Fetched report")),
+        "{:#?}",
+        rendered.rows
+    );
+}

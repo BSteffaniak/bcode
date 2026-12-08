@@ -1480,7 +1480,19 @@ impl SurfaceState {
                 let (update, _) = self.transcript.engine_mut().toggle_disclosure(target, at);
                 self.transcript.absorb(update)
             }
-            ItemAction::Activate(key) => self.activate_markdown(&hit, key, at),
+            ItemAction::Activate(key) => {
+                if let Some((page_id, source_digest)) =
+                    bcode_tui_transcript::layout::producers::page::parse_resources_action(key)
+                {
+                    // The page's waiting resources: ask the daemon to raise their approval.
+                    let action = serde_json::json!({"type":"fence_approval","page_id":page_id,"source_digest":source_digest});
+                    self.push_intent(
+                        serde_json::json!({"type":"control","action_json":action.to_string()}),
+                    );
+                    return false;
+                }
+                self.activate_markdown(&hit, key, at)
+            }
             ItemAction::Visual { .. } => {
                 // Resolved against the visual accepted now: a replaced adapter or revision
                 // resolves nothing, and nothing falls back to a retained payload.

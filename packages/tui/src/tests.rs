@@ -3462,6 +3462,7 @@ fn denied_file_permission_marks_preview_failed() {
             batch: None,
             policy_source: None,
             policy_reason: None,
+            owner: None,
         },
     ));
     app.absorb_session_event(&event(

@@ -49,6 +49,12 @@ pub fn find_page(events: &[SessionEvent], page_id: &PageId) -> Option<PageRef> {
             }
             _ => None,
         },
+        // A fence's version with its fetched resources replaces the fence as written.
+        SessionEventKind::PageResourcesResolved {
+            page_id: id,
+            page: Some(page),
+            ..
+        } if id == page_id.as_str() => Some((**page).clone()),
         SessionEventKind::AssistantMessage { text }
         | SessionEventKind::AssistantResponseSegment { text, .. }
         | SessionEventKind::PositionedAssistantResponseSegment { text, .. } => {
@@ -175,5 +181,39 @@ mod tests {
         let page = find_page(&events, &PageId::new("report").unwrap()).unwrap();
         assert!(page.html.unwrap().contains("new"));
         assert!(find_page(&events, &PageId::new("other").unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_fence_exports_its_version_with_fetched_resources() {
+        let fence = "```page id=chart\n<script src=\"https://cdn.example/c.js\"></script>\n```\n";
+        let mut fetched = bcode_page::fence_page_ref(
+            &bcode_page::fence::page_fences(fence)[0],
+            &PagePolicy::default(),
+        );
+        fetched.html =
+            Some("<script src=\"data:text/javascript;base64,Yw==\"></script>".to_owned());
+        let events = vec![
+            event(
+                1,
+                SessionEventKind::AssistantMessage {
+                    text: fence.to_owned(),
+                },
+            ),
+            event(
+                2,
+                SessionEventKind::PageResourcesResolved {
+                    page_id: "chart".to_owned(),
+                    source_digest: fetched.html_digest.clone(),
+                    message_sequence: 1,
+                    page: Some(Box::new(fetched.clone())),
+                    pending: Vec::new(),
+                    not_fetched: Vec::new(),
+                },
+            ),
+        ];
+        assert_eq!(
+            find_page(&events, &PageId::new("chart").unwrap()),
+            Some(fetched)
+        );
     }
 }

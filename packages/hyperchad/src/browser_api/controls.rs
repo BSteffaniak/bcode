@@ -35,6 +35,11 @@ enum Control {
         batch_id: String,
         approved: bool,
     },
+    /// Ask again for the external resources a `page` fence waits for.
+    FenceApproval {
+        page_id: String,
+        source_digest: String,
+    },
     Interaction {
         interaction_id: String,
         input: Input,
@@ -344,6 +349,26 @@ impl HyperChadAppState {
         permissions: &super::permissions::PermissionObservation,
         control: Control,
     ) -> Result<Content, &'static str> {
+        if let Control::FenceApproval {
+            page_id,
+            source_digest,
+        } = &control
+        {
+            return self
+                .request_fence_approval(session_id, page_id, source_digest)
+                .await;
+        }
+        self.execute_session_control(session_id, observed, permissions, control)
+            .await
+    }
+
+    async fn execute_session_control(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        observed: &SessionViewSnapshot,
+        permissions: &super::permissions::PermissionObservation,
+        control: Control,
+    ) -> Result<Content, &'static str> {
         if self
             .try_durable_browser_control(session_id, observed, &control)
             .await?
@@ -407,7 +432,7 @@ impl HyperChadAppState {
                     true,
                 ))
             }
-            Control::Interaction { .. } | Control::CancelTurn { .. } => None,
+            _ => None,
         };
         if let Some((decision, batch)) = decision {
             let result = self
@@ -443,6 +468,27 @@ impl HyperChadAppState {
         self.execute_browser_interaction(session_id, observed, &fresh, interaction_id, input)
             .await
     }
+    /// Ask the daemon to raise the approval a fence's waiting resources need; it decides what
+    /// still waits and raises the normal permission request.
+    async fn request_fence_approval(
+        &self,
+        session_id: bcode_session_models::SessionId,
+        page_id: &str,
+        source_digest: &str,
+    ) -> Result<Content, &'static str> {
+        if !valid_id(page_id) || !valid_id(source_digest) {
+            return Err("invalid_control_identity");
+        }
+        self.client
+            .request_fence_approval(session_id, page_id.to_owned(), source_digest.to_owned())
+            .await
+            .map_err(|_| "control_outcome_unknown")?;
+        Ok(json_content(&BrowserActionResponse {
+            schema_version: 1,
+            outcome: bcode_session_view_models::SessionViewActionOutcome::None,
+        }))
+    }
+
     async fn cancel_browser_turn(
         &self,
         session_id: bcode_session_models::SessionId,

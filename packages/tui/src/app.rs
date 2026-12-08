@@ -5356,6 +5356,7 @@ const fn event_affects_transcript_rows(event: &SessionEvent) -> bool {
         | SessionEventKind::ToolInvocationResultRecorded { .. }
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
+        | SessionEventKind::PageResourcesResolved { .. }
         | SessionEventKind::ModelUsage { .. }
         | SessionEventKind::ContextCompacted { .. }
         | SessionEventKind::ProviderContextCompacted { .. }

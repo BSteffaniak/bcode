@@ -1283,6 +1283,12 @@ pub enum Request {
         #[serde(default)]
         remember_scope: Option<bcode_session_models::PermissionRememberScope>,
     },
+    /// Ask again for the external resources a `page` fence waits for.
+    RequestFenceApproval {
+        session_id: SessionId,
+        page_id: String,
+        source_digest: String,
+    },
     AddPermissionRule {
         agent_id: String,
         category: String,
@@ -2730,6 +2736,10 @@ pub enum ResponsePayload {
     },
     PermissionResolved {
         resolved: bool,
+    },
+    /// The permission request a fence's resources wait on, when one waits.
+    FenceApprovalRequested {
+        permission_id: Option<String>,
     },
     PermissionRuleAdded {
         config_path: String,
@@ -5548,6 +5558,7 @@ mod tests {
             can_remember_policy: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
         };
         let value = serde_json::to_value(&summary).expect("permission summary should encode");
         let decoded: PermissionSummary =
@@ -8053,6 +8064,7 @@ mod tests {
                 batch: None,
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
             SessionEventKind::PermissionResolved {
                 permission_id: "perm-1".to_string(),

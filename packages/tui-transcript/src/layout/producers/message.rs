@@ -866,7 +866,11 @@ fn markdown_with_pages(
 ) -> (Box<dyn ItemContent>, ProducerWork) {
     use bcode_session_view_models::pages::MessageSegment;
 
-    let segments = bcode_session_view::pages::markdown_segments(source, &cx.markdown.page_policy);
+    let segments = bcode_session_view::pages::markdown_segments_with(
+        source,
+        &cx.markdown.page_policy,
+        &cx.markdown.page_resources,
+    );
     if !segments
         .iter()
         .any(|segment| matches!(segment, MessageSegment::Page { .. }))
@@ -898,7 +902,15 @@ fn markdown_with_pages(
                 work.projections += part_work.projections;
                 parts.push(Box::new(body.with_source_base(range.start as u64)));
             }
-            MessageSegment::Page { page, .. } => {
+            MessageSegment::Page {
+                page, resources, ..
+            } => {
+                if let Some(note) = resources
+                    .as_deref()
+                    .and_then(|state| super::page::ResourcesNote::pending(state, styles.muted))
+                {
+                    parts.push(Box::new(note));
+                }
                 let page = std::sync::Arc::new(*page);
                 let id = super::page::contribution_id(document_id, &page);
                 parts.push(Box::new(super::page::PageBlock::new(

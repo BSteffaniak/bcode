@@ -19,6 +19,7 @@ bcode_harness_models = { workspace = true }
 bcode_metrics = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
 bcode_session_migration_target = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_skill_models = { workspace = true }
 bmux_codec = { workspace = true, features = ["stable"] }

@@ -333,6 +333,8 @@ impl TranscriptV2Host {
                 html,
                 pages,
                 page_policy,
+                // The engine fills fence resource states from its own session view.
+                page_resources: std::sync::Arc::default(),
             },
             diff_viewer: diff_viewer_options(diff),
             plugin_visuals: self.render.visuals.clone(),

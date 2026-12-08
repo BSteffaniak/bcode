@@ -129,6 +129,7 @@ pub(super) fn push_permission(session: &mut ScenarioSession, command: &str) {
         batch: None,
         policy_source: None,
         policy_reason: None,
+        owner: None,
     });
 }
 

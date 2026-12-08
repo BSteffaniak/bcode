@@ -933,6 +933,13 @@ older decoder cannot even preserve (for example a changed payload encoding).
   `DegradedReadOnly`: history, observation and catalog work, and every mutation is refused with
   `session_requires_features`, naming each feature and the build that introduced it.
 
+### Known features
+
+| Feature | Class | Used by |
+| --- | --- | --- |
+| `permission_request_owner` | `write_incompat` | `permission_requested` events owned by something other than a tool call (`owner`, with an empty `tool_call_id`): the external resources of a `page` fence. |
+| `page_resources_resolved` | `compat` | `page_resources_resolved` events: the resource state of a `page` fence and its fetched rendering (presentation only). |
+
 ### Schema steps
 
 Schema changes after the feature era are schema steps in `__bcode_session_schema_steps` (step id,

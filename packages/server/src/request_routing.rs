@@ -1078,6 +1078,11 @@ pub enum PermissionInteractionRequest {
         decision: bcode_session_models::ConditionalPermissionDecision,
     },
     ListPermissions,
+    RequestFenceApproval {
+        session_id: SessionId,
+        page_id: String,
+        source_digest: String,
+    },
     ResolvePermission {
         permission_id: String,
         approved: bool,
@@ -2191,6 +2196,15 @@ impl RoutedRequest {
             Request::ListPermissions => {
                 Self::PermissionInteraction(PermissionInteractionRequest::ListPermissions)
             }
+            Request::RequestFenceApproval {
+                session_id,
+                page_id,
+                source_digest,
+            } => Self::PermissionInteraction(PermissionInteractionRequest::RequestFenceApproval {
+                session_id,
+                page_id,
+                source_digest,
+            }),
             Request::ResolvePermission {
                 permission_id,
                 approved,

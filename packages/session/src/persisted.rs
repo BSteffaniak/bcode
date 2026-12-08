@@ -784,10 +784,23 @@ enum PersistedSessionEventKind {
         policy_source: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<bcode_session_models::PermissionOwner>,
     },
     PermissionResolved {
         permission_id: String,
         approved: bool,
+    },
+    PageResourcesResolved {
+        page_id: String,
+        source_digest: String,
+        message_sequence: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<Box<bcode_page_models::PageRef>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_fetched: Vec<bcode_session_models::PageResourceIssue>,
     },
     ModelChanged {
         provider: String,
@@ -1317,6 +1330,7 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                 batch,
                 policy_source,
                 policy_reason,
+                owner,
             } => Self::PermissionRequested {
                 permission_id: permission_id.clone(),
                 tool_call_id: tool_call_id.clone(),
@@ -1326,6 +1340,22 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                 batch: batch.clone(),
                 policy_source: policy_source.clone(),
                 policy_reason: policy_reason.clone(),
+                owner: owner.clone(),
+            },
+            SessionEventKind::PageResourcesResolved {
+                page_id,
+                source_digest,
+                message_sequence,
+                page,
+                pending,
+                not_fetched,
+            } => Self::PageResourcesResolved {
+                page_id: page_id.clone(),
+                source_digest: source_digest.clone(),
+                message_sequence: *message_sequence,
+                page: page.clone(),
+                pending: pending.clone(),
+                not_fetched: not_fetched.clone(),
             },
             SessionEventKind::PermissionResolved {
                 permission_id,
@@ -1846,6 +1876,7 @@ impl PersistedSessionEventKind {
                 batch,
                 policy_source,
                 policy_reason,
+                owner,
             } => SessionEventKind::PermissionRequested {
                 permission_id,
                 tool_call_id,
@@ -1855,6 +1886,22 @@ impl PersistedSessionEventKind {
                 batch,
                 policy_source,
                 policy_reason,
+                owner,
+            },
+            Self::PageResourcesResolved {
+                page_id,
+                source_digest,
+                message_sequence,
+                page,
+                pending,
+                not_fetched,
+            } => SessionEventKind::PageResourcesResolved {
+                page_id,
+                source_digest,
+                message_sequence,
+                page,
+                pending,
+                not_fetched,
             },
             Self::PermissionResolved {
                 permission_id,
@@ -2258,6 +2305,72 @@ mod tests {
                 Err(PersistedSessionEventError::UnsupportedEventKind { .. })
             ));
         }
+    }
+
+    #[test]
+    fn fence_owned_requests_and_page_resources_persist_with_their_storage_features() {
+        let session_id = SessionId::new();
+        let event = |sequence, kind| SessionEvent {
+            schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence,
+            timestamp_ms: 1,
+            session_id,
+            provenance: None,
+            kind,
+        };
+        let requested = event(
+            3,
+            SessionEventKind::PermissionRequested {
+                permission_id: "p".into(),
+                tool_call_id: String::new(),
+                producer_plugin_id: Some("bcode.page".into()),
+                tool_name: "page".into(),
+                arguments_json: "{}".into(),
+                batch: None,
+                policy_source: None,
+                policy_reason: None,
+                owner: Some(bcode_session_models::PermissionOwner::Page {
+                    page_id: "chart".into(),
+                    source_digest: "d".repeat(64),
+                    message_sequence: 2,
+                }),
+            },
+        );
+        let resolved = event(
+            4,
+            SessionEventKind::PageResourcesResolved {
+                page_id: "chart".into(),
+                source_digest: "d".repeat(64),
+                message_sequence: 2,
+                page: None,
+                pending: vec!["https://cdn.example/a.js".into()],
+                not_fetched: Vec::new(),
+            },
+        );
+        for (event, feature, class) in [
+            (&requested, "permission_request_owner", "write_incompat"),
+            (&resolved, "page_resources_resolved", "compat"),
+        ] {
+            let encoded = encode_session_event(event).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(value["storage_features"][0]["id"], feature);
+            assert_eq!(value["storage_features"][0]["class"], class);
+            assert_eq!(&decode_session_event(&encoded).unwrap(), event);
+        }
+        // A request a tool call owns stays a base event.
+        let mut tool = requested;
+        if let SessionEventKind::PermissionRequested {
+            owner,
+            tool_call_id,
+            ..
+        } = &mut tool.kind
+        {
+            *owner = None;
+            *tool_call_id = "call".into();
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(&encode_session_event(&tool).unwrap()).unwrap();
+        assert!(value.get("storage_features").is_none());
     }
 
     fn child_creation_event(spawned: bool) -> SessionEvent {

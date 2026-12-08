@@ -418,6 +418,7 @@ async fn assert_attention_contributors_are_change_driven(
                 batch: None,
                 policy_source: None,
                 policy_reason: None,
+                owner: None,
             },
         )
         .await
@@ -656,6 +657,7 @@ async fn evidence_release_wakes_existing_watch_and_preserves_unknown() {
         batch: None,
         policy_source: None,
         policy_reason: None,
+        owner: None,
     };
     cache.observe(&seeded);
     *state.activity_observations.lock().await = cache;

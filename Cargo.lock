@@ -3682,6 +3682,7 @@ dependencies = [
  "bcode_database_observability",
  "bcode_harness_models",
  "bcode_metrics",
+ "bcode_page_models",
  "bcode_plugin_sdk",
  "bcode_session_migration_target",
  "bcode_session_models",
@@ -3868,6 +3869,7 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_harness_models",
  "bcode_model_catalog_models",
+ "bcode_page_models",
  "bcode_skill_models",
  "bcode_tool_models",
  "serde",

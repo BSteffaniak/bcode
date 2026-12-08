@@ -21849,6 +21849,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::ToolCallRequested { .. } => "tool_call_requested",
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
+        SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -23789,6 +23790,21 @@ fn print_non_trace_session_event(event: &SessionEvent) {
             println!(
                 "#{} permission resolved: {permission_id} approved={approved}",
                 event.sequence
+            );
+        }
+        SessionEventKind::PageResourcesResolved {
+            page_id,
+            page,
+            pending,
+            not_fetched,
+            ..
+        } => {
+            println!(
+                "#{} page resources: {page_id} fetched={} pending={} not_fetched={}",
+                event.sequence,
+                page.is_some(),
+                pending.len(),
+                not_fetched.len()
             );
         }
         SessionEventKind::ModelChanged {
@@ -32825,6 +32841,7 @@ mod json_stream_output_tests {
             can_remember_policy: true,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
         });
         let destination = bcode_session_models::SessionId::new();
         let mut routed = permissions.to_vec();

@@ -1,7 +1,9 @@
 //! Message segments: the inline pages of a Markdown message.
 
+use std::collections::BTreeMap;
+
 use bcode_page_models::PagePolicy;
-use bcode_session_view_models::pages::MessageSegment;
+use bcode_session_view_models::pages::{MessageSegment, PageResourcesView, page_resources_key};
 use bcode_session_view_models::{ChatMessageView, TextFormat};
 
 /// Split a Markdown message into Markdown and page segments, in source order.
@@ -26,6 +28,20 @@ pub fn message_segments(message: &ChatMessageView, policy: &PagePolicy) -> Vec<M
 /// [`message_segments`]).
 #[must_use]
 pub fn markdown_segments(text: &str, policy: &PagePolicy) -> Vec<MessageSegment> {
+    markdown_segments_with(text, policy, &BTreeMap::new())
+}
+
+/// [`markdown_segments`] with the fences' resource states.
+///
+/// The states are [`bcode_session_view_models::SessionViewSnapshot::page_resources`]: a fence
+/// whose resources were fetched shows that version, and every fence with external resources
+/// carries its state.
+#[must_use]
+pub fn markdown_segments_with(
+    text: &str,
+    policy: &PagePolicy,
+    resources: &BTreeMap<String, PageResourcesView>,
+) -> Vec<MessageSegment> {
     let fences = bcode_page::fence::page_fences(text);
     let mut segments = Vec::with_capacity(fences.len() * 2 + 1);
     let mut cursor = 0;
@@ -36,9 +52,21 @@ pub fn markdown_segments(text: &str, policy: &PagePolicy) -> Vec<MessageSegment>
             });
         }
         cursor = fence.range.end;
+        let written = bcode_page::fence_page_ref(&fence, policy);
+        let state = resources
+            .get(&page_resources_key(
+                written.page_id.as_str(),
+                &written.html_digest,
+            ))
+            .cloned();
+        let page = state
+            .as_ref()
+            .and_then(|state| state.page.clone())
+            .unwrap_or_else(|| Box::new(written));
         segments.push(MessageSegment::Page {
-            page: Box::new(bcode_page::fence_page_ref(&fence, policy)),
+            page,
             range: fence.range,
+            resources: state.map(Box::new),
         });
     }
     if cursor < text.len() && (cursor == 0 || !text[cursor..].trim().is_empty()) {
@@ -60,7 +88,7 @@ mod tests {
         );
         let segments = message_segments(&message, &PagePolicy::default());
         assert_eq!(segments.len(), 3);
-        let MessageSegment::Page { page, range } = &segments[1] else {
+        let MessageSegment::Page { page, range, .. } = &segments[1] else {
             panic!("page segment expected: {segments:?}");
         };
         assert_eq!(page.page_id.as_str(), "a");
@@ -82,6 +110,63 @@ mod tests {
         assert!(matches!(
             message_segments(&streaming, &PagePolicy::default())[..],
             [MessageSegment::Markdown { .. }]
+        ));
+    }
+
+    #[test]
+    fn fences_show_their_fetched_version_and_resource_state() {
+        let text = "```page id=chart\n<p>chart</p>\n```\n";
+        let written = &markdown_segments(text, &PagePolicy::default())[0];
+        let MessageSegment::Page {
+            page, resources, ..
+        } = written
+        else {
+            panic!("a page segment");
+        };
+        assert!(resources.is_none());
+        let mut fetched = (**page).clone();
+        fetched.html = Some("<p>chart with its library</p>".to_owned());
+        let state = PageResourcesView {
+            page_id: "chart".to_owned(),
+            source_digest: page.html_digest.clone(),
+            message_sequence: 1,
+            sequence: 2,
+            page: Some(Box::new(fetched.clone())),
+            pending: vec![
+                "https://cdn.example/a.js".to_owned(),
+                "https://cdn.example/b.js".to_owned(),
+            ],
+            not_fetched: Vec::new(),
+        };
+        assert_eq!(
+            state.pending_summary().as_deref(),
+            Some("Wants 2 external resources (cdn.example)")
+        );
+        let states = BTreeMap::from([(
+            page_resources_key("chart", &page.html_digest),
+            state.clone(),
+        )]);
+        let segments = markdown_segments_with(text, &PagePolicy::default(), &states);
+        let MessageSegment::Page {
+            page, resources, ..
+        } = &segments[0]
+        else {
+            panic!("a page segment");
+        };
+        assert_eq!(**page, fetched);
+        assert_eq!(resources.as_deref(), Some(&state));
+        // Another version of the fence (different content) keeps its own state.
+        let changed = markdown_segments_with(
+            "```page id=chart\n<p>changed</p>\n```\n",
+            &PagePolicy::default(),
+            &states,
+        );
+        assert!(matches!(
+            &changed[0],
+            MessageSegment::Page {
+                resources: None,
+                ..
+            }
         ));
     }
 }

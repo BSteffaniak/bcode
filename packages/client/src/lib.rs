@@ -9594,6 +9594,32 @@ impl BcodeClient {
             .await
     }
 
+    /// Ask again for the external resources the `page` fence `page_id` (of sanitized-HTML
+    /// digest `source_digest`) waits for. Returns the waiting permission request's id, or `None`
+    /// when the fence waits for nothing or the policy decided on its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon cannot be reached or rejects the request.
+    pub async fn request_fence_approval(
+        &self,
+        session_id: SessionId,
+        page_id: String,
+        source_digest: String,
+    ) -> Result<Option<String>, ClientError> {
+        match self
+            .send_request(Request::RequestFenceApproval {
+                session_id,
+                page_id,
+                source_digest,
+            })
+            .await?
+        {
+            ResponsePayload::FenceApprovalRequested { permission_id } => Ok(permission_id),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     /// Resolve a pending permission checkpoint; with `remember_scope`, approve it and have the
     /// permission owner store the rules of the remember choice its policy proposed with that
     /// scope (the request's [`bcode_session_models::PermissionSummary::remember_options`]).

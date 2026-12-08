@@ -130,6 +130,11 @@ pub struct MarkdownOptions {
     pub pages: bool,
     /// Policy of inline `page` fences (`[page]` configuration).
     pub page_policy: bcode_page_models::PagePolicy,
+    /// External resources of `page` fences (the session view's
+    /// `SessionViewSnapshot::page_resources`): fetched versions replace their fences and
+    /// waiting resources show an approval line.
+    pub page_resources:
+        std::sync::Arc<BTreeMap<String, bcode_session_view_models::pages::PageResourcesView>>,
 }
 
 impl MarkdownOptions {
@@ -160,6 +165,7 @@ impl MarkdownOptions {
             html,
             pages,
             page_policy,
+            page_resources,
         } = self;
         mermaid.hash(state);
         images.hash(state);
@@ -167,6 +173,10 @@ impl MarkdownOptions {
         html.hash(state);
         pages.hash(state);
         page_policy.hash(state);
+        for (key, resources) in page_resources.iter() {
+            key.hash(state);
+            resources.sequence.hash(state);
+        }
     }
 }
 
