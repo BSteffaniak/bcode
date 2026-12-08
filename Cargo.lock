@@ -1767,6 +1767,7 @@ dependencies = [
 name = "bcode_bundled_plugins"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "bcode_agent_policy",
  "bcode_antigravity_harness_plugin",
  "bcode_auth_broker_plugin",
  "bcode_auth_broker_provider_plugin",

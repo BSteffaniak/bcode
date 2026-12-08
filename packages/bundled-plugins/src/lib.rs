@@ -832,6 +832,77 @@ mod tests {
         }
     }
 
+    /// Every model-callable tool a bundled plugin registers must reach real models through the
+    /// default profiles, or be deliberately withheld with a reason. Tools a profile does not
+    /// offer are invisible to the model even though the plugin answers calls to them.
+    #[cfg(feature = "static-bundled-plugins")]
+    #[test]
+    fn default_profiles_offer_every_bundled_tool_unless_withheld() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let _entered = runtime.enter();
+        let bundles = super::static_bundled_plugins();
+        let all = bcode_plugin::filter_selected_static_registrations(
+            &bundles,
+            &bcode_plugin::PluginSelection::all_enabled(),
+        )
+        .expect("bundle manifests");
+        let mut host = super::test_host::load_selected(&all).expect("bundled plugins activate");
+        let registered = tool_catalogs(&host)
+            .into_iter()
+            .flat_map(|(plugin_id, catalog)| {
+                serde_json::from_value::<bcode_tool::ToolList>(catalog)
+                    .expect("catalog round-trip")
+                    .tools
+                    .into_iter()
+                    .map(move |tool| (tool.name, plugin_id.clone()))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        host.deactivate_all().expect("bundled plugins deactivate");
+        assert!(
+            !registered.is_empty(),
+            "bundled tool catalogs should be discoverable"
+        );
+
+        let config = bcode_default_agents_plugin::default_config();
+        let build = bcode_agent_policy::active_tools_for(&bcode_agent_policy::agent_config(
+            &config,
+            bcode_agent_policy::BUILD_AGENT,
+        ))
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+        let withheld = bcode_default_agents_plugin::withheld_tools();
+
+        let unoffered = registered
+            .iter()
+            .filter(|(tool, _)| !build.contains(*tool) && !withheld.contains_key(*tool))
+            .map(|(tool, plugin_id)| format!("{tool} ({plugin_id})"))
+            .collect::<Vec<_>>();
+        assert!(
+            unoffered.is_empty(),
+            "bundled tools neither offered by the default build profile nor withheld with a \
+             reason in the default-agents manifest: {unoffered:#?}"
+        );
+        let stale = withheld
+            .keys()
+            .filter(|tool| !registered.contains_key(*tool))
+            .collect::<Vec<_>>();
+        assert!(
+            stale.is_empty(),
+            "withheld tools no bundled plugin registers: {stale:#?}"
+        );
+        let offered_and_withheld = withheld
+            .keys()
+            .filter(|tool| build.contains(*tool))
+            .collect::<Vec<_>>();
+        assert!(
+            offered_and_withheld.is_empty(),
+            "tools both offered by default and withheld: {offered_and_withheld:#?}"
+        );
+    }
+
     fn tool_catalogs(
         host: &bcode_plugin::PluginHost,
     ) -> std::collections::BTreeMap<String, serde_json::Value> {

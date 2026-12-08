@@ -65,6 +65,7 @@ bmux_plugin_sdk                         = { workspace = true }
 bcode_recap_plugin = { workspace = true, optional = true }
 bcode_vox_plugin   = { workspace = true, optional = true }
 [dev-dependencies]
+bcode_agent_policy  = { workspace = true }
 bcode_command       = { workspace = true }
 bcode_config        = { workspace = true }
 bcode_tool          = { workspace = true }

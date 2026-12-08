@@ -19,6 +19,10 @@ build_tools = [
     "filesystem.write",
     "filesystem.edit",
     "filesystem.multi_edit",
+    # Bounded reads of saved tool-output artifacts, which truncated tool results point to.
+    "artifact.metadata",
+    "artifact.read",
+    "artifact.grep",
     "vim_edit.preview",
     "vim_edit.apply",
     "web.search",
@@ -40,6 +44,7 @@ build_tools = [
     "workflow.publish_run_graph_edit",
     "workflow.accept_run_graph_publication",
     "document.extract",
+    "document.status",
     "ocr.extract",
     "ocr.status",
     "question",
@@ -97,6 +102,8 @@ build_tools = [
     "feedback.triage",
     "feedback.set_status",
     "feedback.link",
+    "feedback.note",
+    "feedback.attach",
 ]
 # These tools mutate only the authenticated active run. Application policy, ownership,
 # exact-candidate publication, execution ceilings and downstream tool permissions still apply.
@@ -113,6 +120,7 @@ build_preauthorizations = [
     "feedback.triage",
     "feedback.set_status",
     "feedback.link",
+    "feedback.note",
 ]
 plan_disabled_tools = [
     "workflow.stage_delegation",
@@ -146,7 +154,21 @@ plan_disabled_tools = [
     "feedback.triage",
     "feedback.set_status",
     "feedback.link",
+    "feedback.note",
+    "feedback.attach",
 ]
+
+# Bundled plugin tools the default profiles deliberately do not offer, with the reason. Every
+# other tool a bundled plugin registers must be in `build_tools`.
+[agent_defaults.withheld_tools]
+"harness.followup" = "Raw request_json form for workflow blocks and palette commands; models use harness.continue."
+"harness.inspect"  = "Raw request_json form for workflow blocks and palette commands; models use harness.result and harness.context."
+"harness.start"    = "Raw request_json form for workflow blocks and palette commands; models use harness.delegate."
+"recap.create"     = "Opt-in: downloads video, runs media subprocesses and model inference; users run /recap-create or enable it."
+"recap.export"     = "Opt-in with the other recap tools; users run /recap-export or enable it."
+"recap.inspect"    = "Opt-in with the other recap tools; users run /recap-inspect or enable it."
+"recap.refine"     = "Opt-in: runs model inference over a recap; users run /recap-refine or enable it."
+"recap.resume"     = "Opt-in: may repeat media and inference work; users run /recap-resume or enable it."
 
 [runtime]
 abi_version = 5

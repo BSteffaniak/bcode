@@ -19,7 +19,7 @@ use bcode_agent_profile::{
 use bcode_plugin_sdk::prelude::*;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use toml::{Table, Value};
@@ -40,6 +40,8 @@ struct AgentDefaultsManifestExtension {
     build_tools: Vec<String>,
     plan_disabled_tools: Vec<String>,
     build_preauthorizations: Vec<String>,
+    #[serde(default)]
+    withheld_tools: BTreeMap<String, String>,
 }
 
 fn manifest_defaults() -> Result<AgentDefaultsManifestExtension, toml::de::Error> {
@@ -47,6 +49,19 @@ fn manifest_defaults() -> Result<AgentDefaultsManifestExtension, toml::de::Error
         .map(|extension| extension.agent_defaults)
 }
 
+/// Bundled plugin tools the default profiles intentionally do not offer, keyed by tool name
+/// with the reason each one is withheld.
+///
+/// Every other model-callable tool a bundled plugin registers is offered by the default
+/// `build` profile. An unparsable manifest yields an empty map.
+#[must_use]
+pub fn withheld_tools() -> BTreeMap<String, String> {
+    manifest_defaults()
+        .map(|defaults| defaults.withheld_tools)
+        .unwrap_or_default()
+}
+
+/// Built-in default agent policy, including the plugin-owned default tool selection.
 #[must_use]
 pub fn default_config() -> AgentPermissionConfig {
     let (config, _) = default_config_with_diagnostics();
@@ -1023,6 +1038,16 @@ read = { "**" = "deny" }
             assert!(
                 defaults.build_tools.contains(disabled_tool),
                 "plan-disabled tool {disabled_tool} should be declared in build defaults"
+            );
+        }
+        for (tool, reason) in &defaults.withheld_tools {
+            assert!(
+                !defaults.build_tools.contains(tool),
+                "withheld tool {tool} must not also be a build default"
+            );
+            assert!(
+                !reason.trim().is_empty(),
+                "withheld tool {tool} needs a reason"
             );
         }
     }
