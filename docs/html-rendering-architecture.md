@@ -374,7 +374,13 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   use the default policy; configuration narrows it where pages are rendered or served.
 * **Artifacts carry the renderable page.** `PageRef.html` is the sanitized page with assets
   inlined, bounded at 1 MiB (a session-content resource bound; the store keeps everything).
-  Larger pages show fallback text and open in the browser.
+  Larger pages show fallback text and open in the browser. Libraries (fetched scripts and
+  stylesheets) are not inlined: `PageRef.libraries` names them by digest and the page
+  artifact serves each one as an artifact reference (`page-library/<sha256>`) over the
+  shared stored copy. Terminal hosts read them through the daemon's bounded artifact ranges
+  (`bcode_page_engine::libraries`), verify them, cache them for the process within a memory
+  budget and load them before the page, off the draw path; the browser view, `bcode web`
+  frames and exports inline them.
 * **`bcode page export`** reads the page from the session's recent history (tool artifacts and
   fences) through the bounded history API rather than from the store, so the CLI uses no
   private persistence paths.

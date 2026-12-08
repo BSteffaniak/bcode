@@ -935,10 +935,37 @@ impl BcodeRuntimeModel {
             .then(|| self.loop_state.foreground_client())
             .flatten();
         let page = request.page;
+        let worker = self.transcript_host.page_layout_worker();
         if client.is_some() && self.page_bridge == PageBridgePoll::Off {
             self.page_bridge = PageBridgePoll::Idle;
         }
         tokio::spawn(async move {
+            // The browser view and exports carry the page's libraries inline.
+            let page = if page.libraries.is_empty() {
+                page
+            } else {
+                let worker = worker.clone();
+                let shared = std::sync::Arc::clone(&page);
+                match tokio::task::spawn_blocking(move || {
+                    worker.map_or_else(
+                        || Err("this terminal cannot load page libraries".to_owned()),
+                        |worker| worker.self_contained(&shared),
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                {
+                    Ok(page) => std::sync::Arc::new(page),
+                    Err(error) => {
+                        let _ = handle
+                            .send(BcodeRuntimeMessage::PageOpened(format!(
+                                "Could not open the page: {error}"
+                            )))
+                            .await;
+                        return;
+                    }
+                }
+            };
             let url = match (
                 &client,
                 serde_json::to_vec(&bcode_page_models::ServePageRequest {
@@ -4231,6 +4258,16 @@ impl BcodeRuntimeModel {
                 .pages
                 .map(|worker| worker.with_config(page_engine.clone()));
             workers
+        });
+        host.ensure_page_library_reader(|| {
+            let client = self.loop_state.foreground_client()?;
+            let runtime = tokio::runtime::Handle::try_current().ok()?;
+            Some(
+                std::sync::Arc::new(super::transcript_v2_host::pages::ClientLibraryReader::new(
+                    client, runtime,
+                ))
+                    as std::sync::Arc<dyn bcode_page_engine::libraries::LibraryReader>,
+            )
         });
         let _queued = host.schedule_markdown_visuals(
             transcript_v2_visual_policy(&self.chat.app, &self.loop_state),

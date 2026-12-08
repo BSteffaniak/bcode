@@ -375,6 +375,33 @@ export async function mountBrowserSession({
   // geometry (from the presented frame), the documents and the reserved heights; a frame only
   // reports its height and its `bcode.send` calls, and a stale report is ignored by Rust.
   const pageFrames = new Map();
+  // Page libraries (shared scripts and stylesheets referenced by digest) load before a frame
+  // is built: Rust names each bounded artifact range and verifies the bytes; JS only carries
+  // requests and responses, one library load per frame at a time.
+  const libraryLoads = new Set();
+  function loadPageLibraries(key, source) {
+    const id = `${key}\u0000${source}`;
+    if (libraryLoads.has(id) || typeof rust.page_library_request !== 'function') return;
+    libraryLoads.add(id);
+    const instance = rust;
+    void (async () => {
+      let loaded = false;
+      for (let ranges = 0; ranges < 512; ranges++) {
+        const next = await enqueue(() => (disposed || rust !== instance ? null : rust.page_library_request(key, source)));
+        if (typeof next !== 'string') break;
+        const response = await request('/api/session-view/artifact', next, 512 * 1024);
+        const accepted = await enqueue(() => {
+          if (disposed || rust !== instance) return false;
+          rust.accept_page_library(key, source, response);
+          return true;
+        });
+        if (!accepted) return;
+        loaded = true;
+      }
+      // Only a completed load builds the frame; a stale frame needs no presentation.
+      if (loaded) await enqueue(async () => { if (!disposed && rust === instance) await present(); });
+    })().catch(report).finally(() => libraryLoads.delete(id));
+  }
   function removePageFrames() {
     for (const frame of pageFrames.values()) frame.wrap.remove();
     pageFrames.clear();
@@ -393,7 +420,11 @@ export async function mountBrowserSession({
       if (!frame || frame.source !== overlay.source) {
         frame?.wrap.remove();
         const html = rust.page_document(overlay.key, overlay.source);
-        if (typeof html !== 'string') { pageFrames.delete(overlay.key); continue; }
+        if (typeof html !== 'string') {
+          pageFrames.delete(overlay.key);
+          loadPageLibraries(overlay.key, overlay.source);
+          continue;
+        }
         const document = container.ownerDocument;
         const wrap = document.createElement('div');
         wrap.style.cssText = 'position:absolute;overflow:hidden;background:transparent;';

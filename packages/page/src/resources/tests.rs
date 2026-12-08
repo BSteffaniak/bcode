@@ -438,3 +438,78 @@ fn asset_paths_are_safe_store_paths() {
         );
     }
 }
+
+#[test]
+fn libraries_have_their_own_size_cap() {
+    let html =
+        r#"<script src="https://a.example/big.js"></script><img src="https://a.example/big.png">"#;
+    let fetcher = TableFetcher::default()
+        .with("https://a.example/big.js", None, &[b' '; 40])
+        .with("https://a.example/big.png", None, &[1; 40]);
+    let limits = FetchLimits {
+        max_resource_bytes: 20,
+        max_library_bytes: 50,
+        ..FetchLimits::default()
+    };
+    let out = localize_all(html, &fetcher, limits);
+    assert_eq!(out.assets.len(), 1, "{:?}", out.issues);
+    assert_eq!(out.assets[0].content_type, "text/javascript");
+    assert_eq!(out.issues[0].url, "https://a.example/big.png");
+    let capped = localize_all(
+        html,
+        &fetcher,
+        FetchLimits {
+            max_library_bytes: 30,
+            ..limits
+        },
+    );
+    assert_eq!(capped.assets.len(), 0);
+    assert_eq!(capped.issues[0].url, "https://a.example/big.js");
+    assert!(capped.issues[0].reason.contains("larger than 30 bytes"));
+}
+
+struct Known(BTreeMap<String, (String, Vec<u8>)>);
+
+impl KnownResources for Known {
+    fn known(&self, url: &Url) -> Option<(String, Vec<u8>)> {
+        self.0.get(url.as_str()).cloned()
+    }
+}
+
+#[test]
+fn known_resources_are_reused_without_fetching() {
+    let html = format!(r#"<script src="{CHART}"></script>"#);
+    let fetcher = TableFetcher::default();
+    let known = Known(BTreeMap::from([(
+        CHART.to_owned(),
+        ("text/javascript".to_owned(), b"window.Chart=1".to_vec()),
+    )]));
+    let out = localize_with(
+        &html,
+        None,
+        &all(&html),
+        &SourceRules::default(),
+        &Transport::default(),
+        &fetcher,
+        FetchLimits::default(),
+        &known,
+    );
+    assert_eq!(fetcher.requests.borrow().len(), 0, "nothing is fetched");
+    assert_eq!(out.assets[0].bytes, b"window.Chart=1");
+    assert!(out.fetched[0].reused);
+    assert!(out.html.contains(&out.assets[0].path));
+    // A known copy that does not match the element's integrity is fetched again.
+    let pinned = format!(r#"<script src="{CHART}" integrity="sha256-AAAA"></script>"#);
+    let out = localize_with(
+        &pinned,
+        None,
+        &all(&pinned),
+        &SourceRules::default(),
+        &Transport::default(),
+        &fetcher,
+        FetchLimits::default(),
+        &known,
+    );
+    assert_eq!(fetcher.requests.borrow().len(), 1);
+    assert_eq!(out.assets.len(), 0);
+}

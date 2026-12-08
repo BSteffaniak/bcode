@@ -55,19 +55,25 @@ after approval.
   `<source src|srcset>`, `<video src|poster>`, `<audio src>`, `<track src>`, SVG
   `<image href>`, and `url()` / `@import` in `<style>` elements and `style` attributes. Links
   (`<a href>`) and forms are navigation, not resources.
+* **Reuse.** A URL the session's pages fetched before is reused from the page store (the
+  `sources/` index), unless the element's `integrity` does not match the stored copy: it is
+  neither fetched nor stored again, and reaches no network, so it is not asked about.
 * **Approval.** Preparation lists the URLs as web operations of the tool call, so the normal
   tool approval and agent `web` permission rules decide: the approval shows every URL it will
   fetch and offers *approve once*, *always allow these URLs*, *always allow these hosts* and
-  *deny*. The two *always* choices add `web` allow rules for the agent to the permission state
-  (`https://cdn.jsdelivr.net/*` for a host); later pages that use only those URLs or hosts are
-  written without asking. Denying the approval denies the tool call; the agent can retry
+  *deny*, in the terminal, `bcode web`, the HyperChad UI and the review app alike. The two
+  *always* choices add `web` allow rules for the agent to the permission state
+  (`https://cdn.jsdelivr.net/*` for a host): the surface names the chosen scope and the
+  permission owner stores the rules the policy proposed for it before approving. Later pages
+  that use only those URLs or hosts are written without asking. Denying the approval denies the tool call; the agent can retry
   without the external URLs. Page writes without external resources never ask.
 * **`[page] sources`.** `allow`, `ask` and `deny` list hosts (`cdn.jsdelivr.net`,
   `*.example.com` for subdomains, `host:port`) or exact URLs. Allowed URLs are fetched without
   asking, denied ones are never fetched, everything else is asked about (the default). An
   exact URL outranks a host; at the same rank `deny` outranks `ask`, which outranks `allow`.
 * **Safety rails.** `https` only (redirects included). At most 24 resources, 6 MiB per
-  resource and 16 MiB per page, 20 seconds per request. A `GET` without cookies or
+  image or media resource, `[page.limits] library_mb` (12 MiB, at most 16) per script or
+  stylesheet, 32 MiB per page, 20 seconds per request. A `GET` without cookies or
   credentials. When an element has an `integrity` attribute, the fetched bytes must match it
   (the strongest listed algorithm decides); the rewritten element drops `integrity` and
   `crossorigin`, since its asset was verified when stored.
@@ -79,11 +85,34 @@ after approval.
   reason (denied by `[page] sources`, not `https`, a failed request or error status, too
   large, too many resources, an integrity mismatch), so the agent can inline the resource or
   drop it.
-* **Limits.** Pages whose self-contained rendering exceeds 1 MiB (large libraries such as
-  Mermaid's 3 MB bundle) are not carried inline in the transcript: they show their fallback
-  text there and render in the browser view and exports. The terminal runs classic scripts,
-  not `type=module` scripts; use UMD builds. Inline ```` ```page ```` fences never fetch: use
-  `page_create` for pages with external resources.
+* **Libraries.** Fetched scripts and stylesheets are libraries: the page carries a reference
+  (`ext/<hash>-<name>` and the asset's digest), not the bytes, so pages that use the same
+  library share one stored copy. The page artifact serves each library as an artifact
+  reference (`page-library/<sha256>`, stored at `pages/assets/<sha256>`). The terminal reads a
+  library through the daemon's bounded artifact ranges, verifies it against its digest, keeps
+  it in a process-wide cache (64 MiB, least recently used out) and compiles it once per
+  process (the script engine's bytecode cache is keyed by the exact source). Libraries load on
+  the layout worker, never the draw path. `bcode web` frames, the browser view and exports
+  carry them inline.
+* **Limits.** The 1 MiB inline bound applies to the page's own HTML with its other assets
+  (images, media) inlined: pages larger than that show their fallback text in the transcript
+  and render in the browser view and exports. A library over `[page.limits] library_mb` is
+  not fetched. The terminal runs classic scripts, not `type=module` scripts; use UMD builds.
+  Inline ```` ```page ```` fences never fetch: use `page_create` for pages with external
+  resources.
+* **Mermaid.** Use the UMD build
+  `https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js` (about 3.3 MB) and render
+  explicitly; node labels (HTML in `<foreignObject>`) are drawn as SVG text in the terminal:
+
+  ```html
+  <div id="diagram"></div>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+  <script>
+    mermaid.initialize({ startOnLoad: false });
+    mermaid.render('flow', 'graph TD; A[Start]-->B{Decide}; B-->C[Done];')
+      .then(({ svg }) => { document.getElementById('diagram').innerHTML = svg; });
+  </script>
+  ```
 * **Testing.** Debug builds also admit plain `http` to loopback hosts when
   `BCODE_PAGE_LOOPBACK_HTTP=1`, so end-to-end tests can serve resources locally. Release
   builds ignore it.
@@ -228,6 +257,7 @@ deny = []                # never fetched
 memory_mb = 256          # script heap of one page
 cpu_ms_per_tick = 10000  # CPU time of one script turn (a script, timer, frame or event)
 island_max_px = 4194304  # pixels one image, SVG or canvas island is drawn with
+library_mb = 12          # largest fetched script or stylesheet (at most 16)
 ```
 
 Configuration only narrows what a page asks for: a page that allows scripts still runs none when
@@ -240,7 +270,8 @@ when it is written follow `[page.sources]` and the tool approval.
 * Pages are explicit durable content of their session, written only by page tools and by fence
   promotion, under the session's artifact directory:
   `pages/p/<page-id>/v<N>.json` (one record per version, never rewritten) and
-  `pages/assets/<sha256>` (content-addressed assets). Reads are bounded.
+  `pages/assets/<sha256>` (content-addressed assets), with `pages/sources/<sha256 of URL>.json`
+  naming the asset an external resource was fetched into. Reads are bounded.
 * Stored HTML is sanitized: `<base>` and refresh `<meta>` elements are removed, URL attributes
   with schemes other than `http`, `https`, `mailto`, `tel` and `bcode` (navigation) or `http`,
   `https`, `data` and `blob` (embedding) are dropped, and page-relative URLs are normalized under
@@ -283,7 +314,8 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
   paints it with `bmux_html_view`.
 * `bcode_page_engine`: how pages run in terminal hosts, shared by the transcript, guide
   sections and plugin page surfaces. `PageLayoutWorker` loads, lays out and rasterizes pages;
-  its `live` module holds the engine hooks (bridge, console, storage), live jobs and the
+  `libraries` loads page libraries by digest (`LibraryReader`, with a daemon-client reader
+  behind the `client` feature); its `live` module holds the engine hooks (bridge, console, storage), live jobs and the
   `LiveScheduler` that runs one bounded job at a time for a host, keyed by the host's own names
   for its pages.
 * The TUI page block lives in `bcode_tui_transcript::layout::producers::page`; focus and the

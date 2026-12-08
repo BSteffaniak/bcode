@@ -327,6 +327,36 @@ impl BrowserSession {
         Ok(self.surface()?.page_document(key, source))
     }
 
+    /// The next bounded artifact request for a page frame's libraries; `None` once they are
+    /// loaded.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state and a missing observation.
+    pub fn page_library_request(
+        &mut self,
+        key: &str,
+        source: &str,
+    ) -> Result<Option<String>, JsValue> {
+        self.surface()?
+            .page_library_request(key, source)
+            .map_err(error)
+    }
+
+    /// Accept one library range (the artifact route's response) of a page frame.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state, stale frames and ranges that do not verify.
+    pub fn accept_page_library(
+        &mut self,
+        key: &str,
+        source: &str,
+        json: &str,
+    ) -> Result<(), JsValue> {
+        self.surface()?
+            .accept_page_library(key, source, json)
+            .map_err(error)
+    }
+
     /// A page frame's measured height in rows; returns whether the transcript must be
     /// presented again.
     ///

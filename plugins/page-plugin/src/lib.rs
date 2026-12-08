@@ -89,10 +89,18 @@ struct SourcesConfig {
     deny: Vec<String>,
 }
 
+/// `[page.limits]` as delivered to the plugin.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct LimitsConfig {
+    library_mb: Option<u32>,
+}
+
 /// `[page]` configuration as delivered to the plugin (merged by the host from `[page]`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 struct PluginPageConfig {
+    limits: LimitsConfig,
     js: Option<String>,
     network: Option<String>,
     network_hosts: Vec<String>,
@@ -143,6 +151,17 @@ impl PluginPageConfig {
             }
         };
         capped
+    }
+
+    /// Fetch bounds: the defaults, with libraries capped by `[page.limits] library_mb`
+    /// (never above what the page store keeps).
+    fn fetch_limits(&self) -> FetchLimits {
+        let mut limits = FetchLimits::default();
+        if let Some(mb) = self.limits.library_mb {
+            limits.max_library_bytes =
+                (u64::from(mb) * 1024 * 1024).min(bcode_page::store::MAX_ASSET_BYTES as u64);
+        }
+        limits
     }
 
     fn browser_file(&self) -> bool {
@@ -292,7 +311,27 @@ struct ResourcePlan {
     skipped: Vec<SkippedResource>,
 }
 
-fn resource_plan(html: &str, rules: &SourceRules, transport: &Transport) -> ResourcePlan {
+/// Whether the page store already holds `resource` as fetched before (and, when the element
+/// pins it with `integrity`, the stored copy matches): writing it reaches no network.
+fn already_stored(
+    store: Option<&PageStore>,
+    resource: &bcode_page::resources::ResourceRef,
+) -> bool {
+    store
+        .and_then(|store| store.known_source(resource.url.as_str()).ok().flatten())
+        .is_some_and(|(_, bytes)| {
+            resource.integrity.as_deref().is_none_or(|integrity| {
+                bcode_page::resources::verify_integrity(integrity, &bytes).is_ok()
+            })
+        })
+}
+
+fn resource_plan(
+    html: &str,
+    rules: &SourceRules,
+    transport: &Transport,
+    store: Option<&PageStore>,
+) -> ResourcePlan {
     let limit = FetchLimits::default().max_resources;
     let mut plan = ResourcePlan::default();
     for resource in bcode_page::resources::discover(html, None) {
@@ -316,7 +355,8 @@ fn resource_plan(html: &str, rules: &SourceRules, transport: &Transport) -> Reso
                 .push(skip(format!("a page fetches at most {limit} resources")));
             continue;
         }
-        if decision == SourceDecision::Allow {
+        // A resource fetched for an earlier page is reused from the store: no web operation.
+        if decision == SourceDecision::Allow || already_stored(store, &resource) {
             plan.allowed.push(url);
         } else {
             plan.asked.push(url);
@@ -359,17 +399,20 @@ fn page_policy_operation(
     definition: &ToolDefinition,
     config: &PluginPageConfig,
 ) -> Result<bcode_plugin_sdk::ToolPolicyPreparation, String> {
+    let artifact_root = artifact_root(request)?;
+    let store = artifact_root.as_deref().map(PageStore::for_artifact_root);
     let plan = written_html(&definition.name, &request.invocation.arguments)?
         .map(|html| {
             resource_plan(
                 &html,
                 &config.source_rules(),
                 &Transport::from_environment(),
+                store.as_ref(),
             )
         })
         .unwrap_or_default();
     let descriptor = PageDescriptor {
-        artifact_root: artifact_root(request)?,
+        artifact_root,
         fetch: plan.allowed.iter().chain(&plan.asked).cloned().collect(),
         skipped: plan.skipped,
     };
@@ -485,7 +528,27 @@ fn page_response(
         &page.fallback_text,
         MAX_OUTPUT_FALLBACK_BYTES,
     ));
-    let metadata = serde_json::to_value(page).unwrap_or(serde_json::Value::Null);
+    let artifact_id = format!(
+        "{tool_call_id}-page-{}-{}",
+        page.page_id,
+        page.version.map_or(0, |version| version.0)
+    );
+    // Libraries are served by this artifact's references (the shared stored copy), never
+    // inlined into the page.
+    let mut page = page.clone();
+    let refs = page
+        .libraries
+        .iter()
+        .map(|library| bcode_tool::ToolArtifactRef {
+            key: bcode_page_models::library_reference_key(&library.asset.digest),
+            content_type: Some(library.asset.content_type.clone()),
+            storage_uri: Some(PageStore::asset_relative_path(&library.asset.digest)),
+            byte_len: Some(library.asset.byte_len),
+            metadata: None,
+        })
+        .collect::<Vec<_>>();
+    page.library_artifact = (!refs.is_empty()).then(|| artifact_id.clone());
+    let metadata = serde_json::to_value(&page).unwrap_or(serde_json::Value::Null);
     ToolInvocationResponse {
         output,
         is_error: false,
@@ -493,18 +556,14 @@ fn page_response(
         full_output: None,
         result: Some(ToolInvocationResult::Artifact {
             artifact: Box::new(ToolArtifact {
-                artifact_id: format!(
-                    "{tool_call_id}-page-{}-{}",
-                    page.page_id,
-                    page.version.map_or(0, |version| version.0)
-                ),
+                artifact_id,
                 producer_plugin_id: PAGE_PLUGIN_ID.to_owned(),
                 schema: PAGE_ARTIFACT_SCHEMA.to_owned(),
                 schema_version: PAGE_ARTIFACT_SCHEMA_VERSION,
                 tool_call_id: Some(tool_call_id.to_owned()),
                 title: Some(title),
                 metadata,
-                refs: Vec::new(),
+                refs,
             }),
         }),
     }
@@ -568,6 +627,8 @@ impl PagePlugin {
         };
         let store = PageStore::for_artifact_root(&root);
         let resources = Resources {
+            store: &store,
+            limits: config.fetch_limits(),
             approved: descriptor.fetch.into_iter().collect(),
             skipped: descriptor.skipped,
             rules: config.source_rules(),
@@ -697,6 +758,8 @@ impl PagePlugin {
 
 /// What an invocation may fetch, decided at preparation.
 struct Resources<'a> {
+    store: &'a PageStore,
+    limits: FetchLimits,
     approved: std::collections::BTreeSet<String>,
     skipped: Vec<SkippedResource>,
     rules: SourceRules,
@@ -708,6 +771,8 @@ struct LocalizedPage {
     html: String,
     assets: Vec<AssetInput>,
     report: Option<String>,
+    /// Resources fetched from the network (URL and asset path).
+    fetched: Vec<(String, String)>,
 }
 
 /// Most resources the model-visible report names in each of its lists.
@@ -721,14 +786,15 @@ impl Resources<'_> {
                 ..bcode_page::resources::Localized::default()
             }
         } else {
-            bcode_page::resources::localize(
+            bcode_page::resources::localize_with(
                 &html,
                 None,
                 &self.approved,
                 &self.rules,
                 &Transport::from_environment(),
                 self.fetcher,
-                FetchLimits::default(),
+                self.limits,
+                self.store,
             )
         };
         let issues = self
@@ -744,6 +810,23 @@ impl Resources<'_> {
             report: resource_report(&localized.fetched, &issues),
             html: localized.html,
             assets: localized.assets,
+            fetched: localized
+                .fetched
+                .into_iter()
+                .filter(|resource| !resource.reused)
+                .map(|resource| (resource.url, resource.path))
+                .collect(),
+        }
+    }
+
+    /// Remember what `localized` fetched into `record`, so later pages reuse it.
+    fn remember(&self, localized: &LocalizedPage, record: &PageVersionRecord) {
+        for (url, path) in &localized.fetched {
+            if let Some(asset) = record.source.assets.get(path) {
+                // Reuse is an optimization: a page whose source is not remembered fetches
+                // it again later.
+                let _ = self.store.remember_source(url, asset);
+            }
         }
     }
 }
@@ -837,13 +920,13 @@ fn create(
         storage: arguments.policy.storage.unwrap_or_default(),
     };
     let mut supplied = assets(&arguments.assets)?;
-    let localized = resources.localize(arguments.html);
-    supplied.extend(localized.assets);
+    let mut localized = resources.localize(arguments.html);
+    supplied.append(&mut localized.assets);
     let record = store
         .append(PageDraft {
             page_id,
             title: arguments.title,
-            html: localized.html,
+            html: std::mem::take(&mut localized.html),
             assets: supplied,
             policy: config.cap(&policy),
             owner: PageOwner::ToolCall {
@@ -852,6 +935,7 @@ fn create(
             created_at_ms: now_ms(),
         })
         .map_err(|error| error.to_string())?;
+    resources.remember(&localized, &record);
     let page = store.page_ref(&record).map_err(|error| error.to_string())?;
     Ok(page_response(
         &invocation.tool_call_id,
@@ -890,13 +974,13 @@ fn update(
         _ => return Err("provide exactly one of `html` or `patch`".to_owned()),
     };
     let mut supplied = assets(&arguments.assets)?;
-    let localized = resources.localize(html);
-    supplied.extend(localized.assets);
+    let mut localized = resources.localize(html);
+    supplied.append(&mut localized.assets);
     let record = store
         .append(PageDraft {
             page_id,
             title: arguments.title.or_else(|| previous.title.clone()),
-            html: localized.html,
+            html: std::mem::take(&mut localized.html),
             assets: supplied,
             policy: previous.policy,
             owner: PageOwner::ToolCall {
@@ -905,6 +989,7 @@ fn update(
             created_at_ms: now_ms(),
         })
         .map_err(|error| error.to_string())?;
+    resources.remember(&localized, &record);
     let page = store.page_ref(&record).map_err(|error| error.to_string())?;
     Ok(page_response(
         &invocation.tool_call_id,
@@ -961,7 +1046,7 @@ fn assets_schema() -> serde_json::Value {
     })
 }
 
-const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. Style for the reader's theme: leave the root background unset (the page then takes the terminal's own colors) or pick colors under @media (prefers-color-scheme: dark) and light; never force a light page background. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Libraries can come from a CDN: external https <script src>, <link rel=stylesheet>, images and media are fetched once when the page is written (after the user approves the listed URLs) and stored with the page, so they work in the terminal, the browser and exports, offline. Use version-pinned CDN URLs (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js, not @latest), classic (non-module) UMD builds, and add integrity= when you know the hash. The result lists any URL that was not fetched (denied, failed, too large, integrity mismatch); inline that resource or drop it. If the user denies the approval, the call fails: retry without the external URLs. Runtime fetch()/XMLHttpRequest from page scripts does not reach the network in the terminal. The user clicks, drags, scrolls, types and tabs through a page, so make every interaction work by mouse and by keyboard: use real <button>, <a href>, <input> (including type=range), <select> and <form> elements rather than click handlers on plain elements. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
+const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. Style for the reader's theme: leave the root background unset (the page then takes the terminal's own colors) or pick colors under @media (prefers-color-scheme: dark) and light; never force a light page background. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Libraries can come from a CDN: external https <script src>, <link rel=stylesheet>, images and media are fetched once when the page is written (after the user approves the listed URLs) and stored with the page, so they work in the terminal, the browser and exports, offline. Use version-pinned CDN URLs (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js, not @latest), classic (non-module) UMD builds, and add integrity= when you know the hash. Large libraries render in the terminal too, and a library is stored once and shared by every page that uses it (later pages reuse it without asking). Mermaid: load https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js, call mermaid.initialize({startOnLoad:false}), then mermaid.render('d1', 'graph TD; A-->B').then(({svg}) => { el.innerHTML = svg; }). The result lists any URL that was not fetched (denied, failed, too large, integrity mismatch); inline that resource or drop it. If the user denies the approval, the call fails: retry without the external URLs. Runtime fetch()/XMLHttpRequest from page scripts does not reach the network in the terminal. The user clicks, drags, scrolls, types and tabs through a page, so make every interaction work by mouse and by keyboard: use real <button>, <a href>, <input> (including type=range), <select> and <form> elements rather than click handlers on plain elements. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
 
 fn tool_definitions() -> Vec<ToolDefinition> {
     vec![

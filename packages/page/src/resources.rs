@@ -82,6 +82,8 @@ pub struct FetchedResource {
     pub path: String,
     /// Stored bytes (after inlining what a stylesheet references).
     pub bytes: u64,
+    /// Whether the stored copy of an earlier fetch was reused instead of fetching again.
+    pub reused: bool,
 }
 
 fn strip_fragment(mut url: Url) -> Url {
@@ -612,8 +614,10 @@ pub fn verify_integrity(integrity: &str, bytes: &[u8]) -> Result<(), String> {
 /// Bounds of fetching one page's resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchLimits {
-    /// Largest single resource, in bytes.
+    /// Largest single resource other than a script or stylesheet, in bytes.
     pub max_resource_bytes: u64,
+    /// Largest script or stylesheet (a library), in bytes (`[page.limits] library_mb`).
+    pub max_library_bytes: u64,
     /// Most bytes fetched for one page.
     pub max_page_bytes: u64,
     /// Most resources fetched for one page (including what stylesheets reference).
@@ -626,7 +630,8 @@ impl Default for FetchLimits {
     fn default() -> Self {
         Self {
             max_resource_bytes: 6 * 1024 * 1024,
-            max_page_bytes: 16 * 1024 * 1024,
+            max_library_bytes: crate::DEFAULT_MAX_LIBRARY_BYTES,
+            max_page_bytes: 32 * 1024 * 1024,
             max_resources: 24,
             timeout: Duration::from_secs(20),
         }
@@ -659,6 +664,26 @@ pub trait Fetcher {
         max_bytes: u64,
         timeout: Duration,
     ) -> Result<Fetched, String>;
+}
+
+/// Resources the page's owner fetched before, by URL.
+///
+/// They are as they were stored (a fetched stylesheet with what it references inlined).
+/// [`localize_with`] reuses them instead of fetching the URL again, so a library many pages
+/// use is fetched and stored once.
+pub trait KnownResources {
+    /// The stored form of `url` (media type and bytes), when it was fetched before.
+    fn known(&self, url: &Url) -> Option<(String, Vec<u8>)>;
+}
+
+/// No resource was fetched before.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoKnownResources;
+
+impl KnownResources for NoKnownResources {
+    fn known(&self, _url: &Url) -> Option<(String, Vec<u8>)> {
+        None
+    }
 }
 
 /// The outcome of [`localize`].
@@ -694,6 +719,11 @@ impl Session<'_> {
     }
 
     fn fetch(&mut self, url: &Url, integrity: Option<&str>) -> Option<Fetched> {
+        let max = self.limits.max_resource_bytes;
+        self.fetch_within(url, integrity, max)
+    }
+
+    fn fetch_within(&mut self, url: &Url, integrity: Option<&str>, max: u64) -> Option<Fetched> {
         if self.requests >= self.limits.max_resources {
             self.issue(
                 url,
@@ -712,7 +742,7 @@ impl Session<'_> {
             .limits
             .max_page_bytes
             .saturating_sub(self.bytes)
-            .min(self.limits.max_resource_bytes);
+            .min(max);
         if budget == 0 {
             self.issue(
                 url,
@@ -891,6 +921,39 @@ pub fn localize(
     fetcher: &dyn Fetcher,
     limits: FetchLimits,
 ) -> Localized {
+    localize_with(
+        html,
+        base,
+        approved,
+        rules,
+        transport,
+        fetcher,
+        limits,
+        &NoKnownResources,
+    )
+}
+
+/// [`localize`], reusing what `known` stored before instead of fetching it again.
+///
+/// A known resource is reused only when the element's `integrity` (if any) matches the
+/// stored bytes; otherwise it is fetched like any other. Scripts and stylesheets may be as
+/// large as [`FetchLimits::max_library_bytes`], other resources
+/// [`FetchLimits::max_resource_bytes`].
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the fetching context of one page, passed as given"
+)]
+pub fn localize_with(
+    html: &str,
+    base: Option<&Url>,
+    approved: &BTreeSet<String>,
+    rules: &SourceRules,
+    transport: &Transport,
+    fetcher: &dyn Fetcher,
+    limits: FetchLimits,
+    known: &dyn KnownResources,
+) -> Localized {
     let mut session = Session {
         fetcher,
         rules,
@@ -907,22 +970,45 @@ pub fn localize(
         if !approved.contains(resource.url.as_str()) {
             continue;
         }
-        let Some(response) = session.fetch(&resource.url, resource.integrity.as_deref()) else {
-            continue;
-        };
         let stylesheet = resource.kind == ResourceKind::Stylesheet;
-        let content_type =
-            content_type(response.content_type.as_deref(), &response.url, stylesheet);
-        let bytes = if stylesheet {
-            session.stylesheet(&response, MAX_IMPORT_DEPTH)
+        let library = matches!(
+            resource.kind,
+            ResourceKind::Script | ResourceKind::Stylesheet
+        );
+        let reused = known.known(&resource.url).filter(|(_, bytes)| {
+            resource
+                .integrity
+                .as_deref()
+                .is_none_or(|integrity| verify_integrity(integrity, bytes).is_ok())
+        });
+        let (content_type, bytes, reused) = if let Some((content_type, bytes)) = reused {
+            (content_type, bytes, true)
         } else {
-            response.bytes
+            let max = if library {
+                limits.max_library_bytes
+            } else {
+                limits.max_resource_bytes
+            };
+            let Some(response) =
+                session.fetch_within(&resource.url, resource.integrity.as_deref(), max)
+            else {
+                continue;
+            };
+            let content_type =
+                content_type(response.content_type.as_deref(), &response.url, stylesheet);
+            let bytes = if stylesheet {
+                session.stylesheet(&response, MAX_IMPORT_DEPTH)
+            } else {
+                response.bytes
+            };
+            (content_type, bytes, false)
         };
         let path = asset_path(&resource.url);
         fetched_resources.push(FetchedResource {
             url: resource.url.to_string(),
             path: path.clone(),
             bytes: bytes.len() as u64,
+            reused,
         });
         replacements.insert(resource.url.to_string(), path.clone());
         assets.push(AssetInput {

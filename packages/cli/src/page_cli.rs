@@ -98,6 +98,34 @@ pub async fn handle_page_command(command: PageCommand) -> Result<(), CliError> {
                     "page `{page_id}` was not found in the session's recent history"
                 ))
             })?;
+            let page = if page.libraries.is_empty() {
+                page
+            } else {
+                // The export carries the page's libraries inline, read through the daemon.
+                let reader = bcode_page_engine::libraries::ClientLibraryReader::new(
+                    client.clone(),
+                    tokio::runtime::Handle::current(),
+                );
+                tokio::task::spawn_blocking(move || {
+                    let libraries = bcode_page_engine::libraries::PageLibraries::new(
+                        bcode_page_engine::live::MAX_LIBRARY_BYTES,
+                    );
+                    libraries.set_reader(Some(std::sync::Arc::new(reader)));
+                    let loaded = libraries.load(Some(session), &page)?;
+                    let bytes = loaded
+                        .into_iter()
+                        .map(|(path, (content_type, bytes))| (path, (content_type, bytes.to_vec())))
+                        .collect();
+                    Ok::<_, String>(bcode_page::inline_libraries(&page, &bytes))
+                })
+                .await
+                .map_err(|error| CliError::InvalidArguments(error.to_string()))?
+                .map_err(|error| {
+                    CliError::InvalidArguments(format!(
+                        "cannot load the libraries of page `{page_id}`: {error}"
+                    ))
+                })?
+            };
             let html = page.html.as_deref().ok_or_else(|| {
                 CliError::InvalidArguments(format!(
                     "page `{page_id}` is too large to carry inline; open it with page_open"

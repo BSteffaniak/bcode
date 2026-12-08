@@ -1874,6 +1874,7 @@ dependencies = [
  "bcode_model_catalog",
  "bcode_model_provider_runtime",
  "bcode_page",
+ "bcode_page_engine",
  "bcode_page_models",
  "bcode_plugin",
  "bcode_plugin_config",
@@ -3142,6 +3143,7 @@ dependencies = [
  "html5ever",
  "pulldown-cmark",
  "reqwest 0.12.28",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
@@ -3154,6 +3156,7 @@ dependencies = [
 name = "bcode_page_engine"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "bcode_client",
  "bcode_config",
  "bcode_page",
  "bcode_page_models",
@@ -3161,7 +3164,9 @@ dependencies = [
  "bmux_html",
  "bmux_html_models",
  "bmux_keyboard",
+ "hex",
  "serde_json",
+ "sha2 0.11.1",
  "tempfile",
  "tokio",
  "tracing",

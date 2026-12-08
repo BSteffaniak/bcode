@@ -20,17 +20,44 @@ use std::fmt::Write as _;
 
 use base64::Engine as _;
 pub use bcode_page_models as models;
-use bcode_page_models::{NetworkPolicy, PageId, PagePolicy, PageRef, ScriptPolicy};
+use bcode_page_models::{NetworkPolicy, PageId, PageLibrary, PagePolicy, PageRef, ScriptPolicy};
 use sha2::Digest as _;
 
 /// Longest fallback text, in bytes.
 pub const MAX_FALLBACK_BYTES: usize = 4096;
 /// Largest self-contained HTML carried inline by a [`PageRef`].
 ///
-/// Applies to tool artifacts and message segments. Larger pages carry only their fallback
-/// text and open in the browser view. A resource bound for session content, not a content
-/// cap: the stored page keeps all of it.
+/// Applies to tool artifacts and message segments, and to the page's own HTML with its
+/// non-library assets inlined: library assets ([`is_library_asset`]) are referenced by
+/// digest instead and bounded by [`DEFAULT_MAX_LIBRARY_BYTES`]. Larger pages carry only
+/// their fallback text and open in the browser view. A resource bound for session content,
+/// not a content cap: the stored page keeps all of it.
 pub const MAX_INLINE_RENDER_BYTES: usize = 1024 * 1024;
+pub use bcode_page_models::DEFAULT_MAX_LIBRARY_BYTES;
+
+/// Whether a stored asset is a library: a fetched (external) script or stylesheet.
+///
+/// Pages reference libraries by digest instead of carrying them inline, so a library used by
+/// many pages is stored and loaded once.
+#[must_use]
+pub fn is_library_asset(path: &str, content_type: &str) -> bool {
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    path.starts_with(&format!("{}/", resources::EXTERNAL_ASSET_DIR))
+        && matches!(
+            essence.as_str(),
+            "text/javascript"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "text/ecmascript"
+                | "application/ecmascript"
+                | "text/css"
+        )
+}
 
 /// Lowercase hex SHA-256 of `bytes`.
 #[must_use]
@@ -191,7 +218,7 @@ pub fn fence_page_ref(fence: &fence::PageFence, policy: &PagePolicy) -> PageRef 
     )
 }
 
-/// A [`PageRef`] of sanitized `html` and its resolved assets.
+/// A [`PageRef`] of sanitized `html` and its resolved assets, all inlined.
 #[must_use]
 pub fn page_ref(
     page_id: PageId,
@@ -201,18 +228,57 @@ pub fn page_ref(
     html: &str,
     assets: &BTreeMap<String, (String, Vec<u8>)>,
 ) -> PageRef {
+    page_ref_with_libraries(page_id, version, title, policy, html, assets, Vec::new())
+}
+
+/// A [`PageRef`] of sanitized `html` with `assets` inlined and `libraries` referenced by path
+/// (renderers load them by digest). The inline bound applies to the HTML with its inlined
+/// assets only.
+#[must_use]
+pub fn page_ref_with_libraries(
+    page_id: PageId,
+    version: Option<bcode_page_models::PageVersion>,
+    title: Option<String>,
+    policy: PagePolicy,
+    html: &str,
+    assets: &BTreeMap<String, (String, Vec<u8>)>,
+    libraries: Vec<PageLibrary>,
+) -> PageRef {
     let text = html::document_text(html);
     let title = title.or(text.title);
     let export = html::link_bridge(&self_contained_html(html, assets));
+    let fits = export.len() <= MAX_INLINE_RENDER_BYTES;
     PageRef {
         page_id,
         version,
         fallback_text: fallback_text(title.as_deref(), html),
         title,
         policy,
-        html: (export.len() <= MAX_INLINE_RENDER_BYTES).then_some(export),
+        html: fits.then_some(export),
         html_digest: sha256_hex(html.as_bytes()),
+        libraries: if fits { libraries } else { Vec::new() },
+        library_artifact: None,
     }
+}
+
+/// `page` with its libraries inlined from `bytes` (by library path: media type and bytes):
+/// the self-contained form a browser view or an export needs. Libraries missing from `bytes`
+/// stay referenced by path.
+#[must_use]
+pub fn inline_libraries(page: &PageRef, bytes: &BTreeMap<String, (String, Vec<u8>)>) -> PageRef {
+    let mut inlined = page.clone();
+    if let Some(html) = &page.html
+        && !bytes.is_empty()
+    {
+        inlined.html = Some(html::inline_assets(html, &data_urls(bytes), None));
+        inlined
+            .libraries
+            .retain(|library| !bytes.contains_key(&library.path));
+    }
+    if inlined.libraries.is_empty() {
+        inlined.library_artifact = None;
+    }
+    inlined
 }
 
 #[cfg(test)]

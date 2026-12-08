@@ -23,7 +23,7 @@ const ID = '00000000-0000-4000-8000-000000000002';
 
 // Host contract double only: native semantic validation and real Canvas/browser
 // behavior require their owning native tests and packaged browser smoke harness.
-async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision } = {}) {
+async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signal, capabilities = {}, intents = [], visualReferences, acceptVisual, feed, document, policyRevision, pages } = {}) {
   const calls = [], errors = [], results = [], accessibility = [], instances = [], bodies = [], states = [], semantics = [];
   let callbacks;
   class BrowserSession {
@@ -123,6 +123,15 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       accept_live(json) { this.check(); const batch = JSON.parse(json); this.cursor = batch.cursor; calls.push(`live:${batch.continuity}`); return true; },
       next_deadline() { this.check(); return feed.deadline ?? null; },
       advance() { this.check(); feed.deadline = null; calls.push('advance'); return true; },
+    });
+  }
+  if (pages) {
+    // Page frame ABI: Rust names library ranges and verifies them; the document waits for them.
+    Object.assign(BrowserSession.prototype, {
+      page_overlays() { this.check(); return JSON.stringify(pages.overlays); },
+      page_document(key, source) { this.check(); calls.push(`document:${key}`); return pages.document(key, source); },
+      page_library_request(key, source) { this.check(); const next = pages.requests.shift(); return next === undefined ? null : next; },
+      accept_page_library(key, source, json) { this.check(); calls.push(`library:${key}`); pages.accepted.push(json); },
     });
   }
   const window = { performance: { now: () => 1234.9 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout };
@@ -1018,4 +1027,39 @@ test('artifact ranges reject wrong offsets, overflow, quoted integer metadata an
     await assert.rejects(host.readArtifact('i', 'r'), /invalid/);
     await host.dispose();
   }
+});
+
+test('page frames load their libraries through Rust-named artifact ranges before their document', async () => {
+  const pages = {
+    overlays: [{ key: 'block', source: 'flow@1', x: 0, y: 0, width: 10, height: 4, clipped_top: 0, rows: 4, title: 'Flow' }],
+    requests: ['{"artifact_id":"call-page-1","reference_key":"page-library/aa","offset":0,"length":65536}',
+      '{"artifact_id":"call-page-1","reference_key":"page-library/aa","offset":65536,"length":65536}'],
+    accepted: [],
+    document: () => null,
+  };
+  const artifactBodies = [];
+  const f = await fixture({ pages, fetch: async (url, options) => {
+    if (url.pathname === '/api/session-view/artifact') {
+      artifactBodies.push(options.body);
+      return jsonResponse({ reference_key: 'page-library/aa', offset: artifactBodies.length - 1, total_bytes: 2, bytes: [1] });
+    }
+    return jsonResponse({ epoch: 'first' });
+  } });
+  const host = await f.mounting;
+  try {
+    const documents = () => f.calls.filter(call => call === 'document:block').length;
+    for (let index = 0; index < 20 && documents() < 2; index++) await tick();
+    const before = documents();
+    for (let index = 0; index < 100 && (pages.accepted.length < 2 || documents() === before); index++) await tick();
+    assert.deepEqual(artifactBodies, [
+      '{"artifact_id":"call-page-1","reference_key":"page-library/aa","offset":0,"length":65536}',
+      '{"artifact_id":"call-page-1","reference_key":"page-library/aa","offset":65536,"length":65536}',
+    ], 'JS carries exactly the requests Rust prepared');
+    assert.equal(pages.accepted.length, 2);
+    assert.equal(JSON.parse(pages.accepted[1]).offset, 1);
+    assert.ok(documents() > before, 'a loaded library presents again');
+    const presents = f.calls.filter(call => call === 'present').length;
+    for (let index = 0; index < 10; index++) await tick();
+    assert.equal(f.calls.filter(call => call === 'present').length, presents, 'nothing left to load: no presentation loop');
+  } finally { await host.dispose(); }
 });

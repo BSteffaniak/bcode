@@ -16,6 +16,7 @@ bcode_page_models = { workspace = true }
 hex               = { workspace = true }
 html5ever         = { workspace = true }
 pulldown-cmark    = { workspace = true }
+serde             = { workspace = true, features = ["derive", "std"] }
 reqwest           = { workspace = true, optional = true }
 serde_json        = { workspace = true, features = ["std"] }
 sha2              = { workspace = true }

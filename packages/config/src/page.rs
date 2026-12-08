@@ -64,6 +64,9 @@ pub struct PageLimitsConfig {
     pub cpu_ms_per_tick: u32,
     /// Most pixels one rasterized image island is drawn with; larger islands scale down.
     pub island_max_px: u64,
+    /// Largest library (a fetched script or stylesheet) a page uses, in MiB, at most 16.
+    /// Pages share one stored copy of a library and the terminal loads it once.
+    pub library_mb: u32,
 }
 
 impl Default for PageLimitsConfig {
@@ -72,6 +75,7 @@ impl Default for PageLimitsConfig {
             memory_mb: 256,
             cpu_ms_per_tick: 10_000,
             island_max_px: 4_194_304,
+            library_mb: 12,
         }
     }
 }

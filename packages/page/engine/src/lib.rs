@@ -11,6 +11,9 @@
 //!   rasterizes its image islands when the terminal shows images. Hosts call it off the draw
 //!   path. Engine panics are caught by the engine and reported as error snapshots; the worker
 //!   keeps their messages out of the terminal.
+//! * **Libraries.** Fetched scripts and stylesheets a page references by digest load through
+//!   [`libraries::PageLibraries`] (the host's [`libraries::LibraryReader`], verified, cached
+//!   for the process within a memory budget) before the page loads, off the draw path.
 //! * **Policy.** A page's own policy and `[page]` configuration decide whether its scripts run
 //!   ([`PageEngineConfig`]); the terminal installs no network resolver.
 //! * **Live pages.** [`live`] holds the engine hooks (the `bcode` bridge, console, storage),
@@ -27,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use bcode_page_models::PageRef;
 
+pub mod libraries;
 pub mod live;
 
 pub use live::PageEngineConfig;
@@ -60,7 +64,9 @@ impl PageCancellation {
 
 struct WorkerInner {
     engine: bmux_html::HtmlEngine,
-    documents: Mutex<Vec<(String, Arc<bmux_html::Document>)>>,
+    /// Loaded documents by render key, with their document base.
+    documents: Mutex<Vec<(String, String, Arc<bmux_html::Document>)>>,
+    libraries: Arc<libraries::PageLibraries>,
     config: PageEngineConfig,
     storage: Arc<live::PageStorage>,
     session: Mutex<Option<bcode_session_models::SessionId>>,
@@ -139,7 +145,9 @@ impl PageLayoutWorker {
     pub fn with_engine_config(engine: bmux_html::HtmlEngine, config: PageEngineConfig) -> Self {
         install_panic_hook();
         let storage = Arc::new(live::PageStorage::new(config.limits.storage_bytes));
+        let libraries = Arc::new(libraries::PageLibraries::new(config.max_library_bytes));
         let engine = engine
+            .with_resolver(Arc::clone(&libraries) as Arc<dyn bmux_html::AssetResolver>)
             .with_bridge(bmux_html::BridgeConfig::new(
                 live::BRIDGE_GLOBAL,
                 live::BRIDGE_METHODS,
@@ -150,6 +158,7 @@ impl PageLayoutWorker {
             inner: Arc::new(WorkerInner {
                 engine,
                 documents: Mutex::new(Vec::new()),
+                libraries,
                 config,
                 storage,
                 session: Mutex::new(None),
@@ -158,13 +167,56 @@ impl PageLayoutWorker {
         }
     }
 
-    /// The same engine under `config`, with no loaded documents.
+    /// The same engine under `config`, with no loaded documents (and the same library
+    /// reader).
     #[must_use]
     pub fn with_config(self, config: PageEngineConfig) -> Self {
         if self.inner.config == config {
             return self;
         }
-        Self::with_engine_config(self.inner.engine.clone(), config)
+        let worker = Self::with_engine_config(self.inner.engine.clone(), config);
+        worker
+            .inner
+            .libraries
+            .set_reader(self.inner.libraries.reader());
+        worker
+    }
+
+    /// Whether a reader of page libraries is installed.
+    #[must_use]
+    pub fn has_library_reader(&self) -> bool {
+        self.inner.libraries.reader().is_some()
+    }
+
+    /// Install the host's reader of page libraries (session artifact references).
+    pub fn set_library_reader(&self, reader: Option<Arc<dyn libraries::LibraryReader>>) {
+        self.inner.libraries.set_reader(reader);
+    }
+
+    /// `page` with its libraries inlined: the self-contained form a browser view or an export
+    /// needs. Reads libraries like a layout does; call it off the draw path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a library cannot be loaded ([`libraries::PageLibraries::load`]).
+    pub fn self_contained(&self, page: &PageRef) -> Result<PageRef, String> {
+        if page.libraries.is_empty() {
+            return Ok(page.clone());
+        }
+        let loaded = self.inner.libraries.load(self.session(), page)?;
+        let bytes = loaded
+            .into_iter()
+            .map(|(path, (content_type, bytes))| (path, (content_type, bytes.to_vec())))
+            .collect();
+        Ok(bcode_page::inline_libraries(page, &bytes))
+    }
+
+    fn session(&self) -> Option<bcode_session_models::SessionId> {
+        *self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Engine configuration.
@@ -192,7 +244,7 @@ impl PageLayoutWorker {
         self.inner.epoch + time
     }
 
-    fn documents(&self) -> MutexGuard<'_, Vec<(String, Arc<bmux_html::Document>)>> {
+    fn documents(&self) -> MutexGuard<'_, Vec<(String, String, Arc<bmux_html::Document>)>> {
         self.inner
             .documents
             .lock()
@@ -201,12 +253,12 @@ impl PageLayoutWorker {
 
     fn cached(&self, key: &str) -> Option<Arc<bmux_html::Document>> {
         let mut documents = self.documents();
-        let index = documents.iter().position(|(cached, _)| cached == key)?;
+        let index = documents.iter().position(|(cached, _, _)| cached == key)?;
         let entry = documents.remove(index);
-        if entry.1.crashed() {
+        if entry.2.crashed() {
             return None;
         }
-        let document = Arc::clone(&entry.1);
+        let document = Arc::clone(&entry.2);
         documents.push(entry);
         drop(documents);
         Some(document)
@@ -222,14 +274,14 @@ impl PageLayoutWorker {
             .as_deref()
             .ok_or_else(|| "the page carries no renderable HTML".to_owned())?;
         let base = live::document_base(page);
-        let session = *self
-            .inner
-            .session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let session = self.session();
         if let Some(file) = live::storage_file(session, page) {
             self.inner.storage.register(&base, file);
         }
+        // Libraries are read and verified before the document loads, so its scripts and
+        // stylesheets resolve from memory.
+        let libraries = self.inner.libraries.load(session, page)?;
+        self.inner.libraries.register(&base, &libraries);
         let document = Arc::new(
             self.inner
                 .engine
@@ -239,15 +291,18 @@ impl PageLayoutWorker {
         let mut documents = self.documents();
         // Another worker may have loaded the same rendering meanwhile (a layout and a live
         // job): keep one document per rendering so input and layout see the same state.
-        if let Some((_, existing)) = documents
+        if let Some((_, _, existing)) = documents
             .iter()
-            .find(|(cached, existing)| *cached == key && !existing.crashed())
+            .find(|(cached, _, existing)| *cached == key && !existing.crashed())
         {
             return Ok(Arc::clone(existing));
         }
-        documents.push((key, Arc::clone(&document)));
+        documents.push((key, base, Arc::clone(&document)));
         while documents.len() > MAX_CACHED_DOCUMENTS {
-            documents.remove(0);
+            let (_, evicted, _) = documents.remove(0);
+            if !documents.iter().any(|(_, base, _)| *base == evicted) {
+                self.inner.libraries.unregister(&evicted);
+            }
         }
         drop(documents);
         Ok(document)

@@ -166,6 +166,8 @@ pub struct SurfaceState {
     content_generation: u64,
     permission_inflight: bool,
     committed_permission: Option<bcode_session_view_models::PermissionView>,
+    /// Libraries of page frames.
+    page_libraries: crate::pages::PageLibraries,
     committed_turn: Option<String>,
     committed_revision: Option<u64>,
     presentation_generation: u64,
@@ -220,6 +222,7 @@ impl SessionSurface {
                 content_generation: 0,
                 permission_inflight: false,
                 committed_permission: None,
+                page_libraries: crate::pages::PageLibraries::default(),
                 committed_turn: None,
                 committed_revision: None,
                 presentation_generation: 0,
@@ -1119,7 +1122,56 @@ impl SessionSurface {
     #[must_use]
     pub fn page_document(&self, key: &str, source: &str) -> Option<String> {
         let page = self.inner.transcript.page(key, source)?;
-        crate::pages::frame_document(&page)
+        crate::pages::frame_document(&page, &self.inner.page_libraries)
+    }
+
+    /// The next bounded artifact request for the libraries of the page frame `key` showing
+    /// `source`; `None` when they are loaded (or the frame is stale).
+    ///
+    /// # Errors
+    /// Rejects a missing observation.
+    pub fn page_library_request(
+        &self,
+        key: &str,
+        source: &str,
+    ) -> Result<Option<String>, &'static str> {
+        let Some(page) = self.inner.transcript.page(key, source) else {
+            return Ok(None);
+        };
+        let Some((artifact, reference, offset)) = self.inner.page_libraries.request(&page) else {
+            return Ok(None);
+        };
+        self.inner
+            .semantic
+            .prepare_artifact_reference(
+                &artifact,
+                &reference,
+                offset,
+                crate::pages::LIBRARY_RANGE_BYTES,
+            )
+            .map(Some)
+    }
+
+    /// Accept one library range (the artifact route's JSON) of the page frame `key` showing
+    /// `source`.
+    ///
+    /// # Errors
+    /// Rejects stale frames and ranges that do not continue the library being read or do not
+    /// verify.
+    pub fn accept_page_library(
+        &mut self,
+        key: &str,
+        source: &str,
+        json: &str,
+    ) -> Result<(), &'static str> {
+        let page = self
+            .inner
+            .transcript
+            .page(key, source)
+            .ok_or("stale page frame")?;
+        self.inner
+            .page_libraries
+            .accept(&page, json, crate::pages::MAX_LIBRARY_BYTES)
     }
 
     /// The page frame `key` showing `source` measured `rows` rows. Returns whether the

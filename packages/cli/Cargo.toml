@@ -29,6 +29,7 @@ bcode_model_provider_runtime = { workspace = true, features = [
     "image-fixtures",
 ] }
 bcode_page = { workspace = true }
+bcode_page_engine = { workspace = true, features = ["client"] }
 bcode_page_models = { workspace = true }
 bcode_plugin = { workspace = true }
 bcode_plugin_config = { workspace = true }

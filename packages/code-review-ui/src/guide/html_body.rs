@@ -117,6 +117,8 @@ impl HtmlBody {
             fallback_text: text.clone(),
             html: Some(html.clone()),
             html_digest: digest.clone(),
+            libraries: Vec::new(),
+            library_artifact: None,
         };
         Self {
             key: format!("{section}@{}", digest.get(..16).unwrap_or(&digest)),

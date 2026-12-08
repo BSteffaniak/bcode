@@ -42,6 +42,9 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// Most bridge messages one page delivers per job.
 pub const MAX_MESSAGES_PER_JOB: usize = 4;
 
+/// The most `[page.limits] library_mb` admits: what the page store keeps of one asset.
+pub const MAX_LIBRARY_BYTES: u64 = 16 * 1024 * 1024;
+
 /// How pages run in this terminal, from `[page]` configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageEngineConfig {
@@ -49,6 +52,8 @@ pub struct PageEngineConfig {
     pub scripts: bool,
     /// Resource bounds (`[page.limits]`).
     pub limits: bmux_html::models::ResourceLimits,
+    /// Largest library a page loads, in bytes (`[page.limits] library_mb`).
+    pub max_library_bytes: u64,
 }
 
 impl Default for PageEngineConfig {
@@ -56,6 +61,7 @@ impl Default for PageEngineConfig {
         Self {
             scripts: true,
             limits: bmux_html::models::ResourceLimits::default(),
+            max_library_bytes: bcode_page_models::DEFAULT_MAX_LIBRARY_BYTES,
         }
     }
 }
@@ -73,6 +79,8 @@ impl PageEngineConfig {
                 script_turn_ms: u64::from(config.limits.cpu_ms_per_tick),
                 ..defaults
             },
+            max_library_bytes: (u64::from(config.limits.library_mb) * 1024 * 1024)
+                .min(MAX_LIBRARY_BYTES),
         }
     }
 }

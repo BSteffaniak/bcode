@@ -8,6 +8,7 @@
 //! pages/
 //!   p/<page-id>/v<N>.json     one PageVersionRecord per version (never rewritten)
 //!   assets/<sha256>           content-addressed asset bytes
+//!   sources/<sha256 of URL>.json   which asset an external resource was fetched into
 //! ```
 //!
 //! Versions are allocated by exclusive file creation, so concurrent writers never replace
@@ -85,6 +86,19 @@ pub struct PageDraft {
     pub owner: PageOwner,
     /// Creation time, Unix milliseconds.
     pub created_at_ms: u64,
+}
+
+/// One `sources/` index entry: the asset an external resource was fetched into.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SourceEntry {
+    url: String,
+    asset: AssetRef,
+}
+
+impl crate::resources::KnownResources for PageStore {
+    fn known(&self, url: &url::Url) -> Option<(String, Vec<u8>)> {
+        self.known_source(url.as_str()).ok().flatten()
+    }
 }
 
 /// Summary of one stored page.
@@ -425,16 +439,86 @@ impl PageStore {
     /// # Errors
     ///
     /// Returns an error when an asset cannot be read.
+    ///
+    /// Library assets ([`crate::is_library_asset`]) are referenced by digest, not inlined;
+    /// every other asset is inlined.
     pub fn page_ref(&self, record: &PageVersionRecord) -> Result<PageRef, PageStoreError> {
-        let assets = self.resolve_assets(record)?;
-        Ok(crate::page_ref(
+        let mut assets = BTreeMap::new();
+        let mut libraries = Vec::new();
+        for (path, asset) in &record.source.assets {
+            if crate::is_library_asset(path, &asset.content_type) {
+                libraries.push(bcode_page_models::PageLibrary {
+                    path: path.clone(),
+                    asset: asset.clone(),
+                });
+            } else if let Some(bytes) = self.asset(&asset.digest)? {
+                assets.insert(path.clone(), (asset.content_type.clone(), bytes));
+            }
+        }
+        Ok(crate::page_ref_with_libraries(
             record.page_id.clone(),
             Some(record.version),
             record.title.clone(),
             record.policy.clone(),
             &record.source.html,
             &assets,
+            libraries,
         ))
+    }
+
+    fn source_path(&self, url: &str) -> PathBuf {
+        self.root
+            .join("sources")
+            .join(format!("{}.json", crate::sha256_hex(url.as_bytes())))
+    }
+
+    /// Remember that the external resource `url` was fetched into `asset`, so later pages
+    /// that reference it reuse the stored bytes instead of fetching it again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index entry cannot be written.
+    pub fn remember_source(&self, url: &str, asset: &AssetRef) -> Result<(), PageStoreError> {
+        let entry = SourceEntry {
+            url: url.to_owned(),
+            asset: asset.clone(),
+        };
+        let bytes = serde_json::to_vec(&entry)
+            .map_err(|error| PageStoreError::Corrupt(error.to_string()))?;
+        fs::create_dir_all(self.root.join("sources"))?;
+        write_atomic(&self.source_path(url), &bytes)?;
+        Ok(())
+    }
+
+    /// The stored form of the external resource `url` (media type and bytes), when a page of
+    /// this owner fetched it before and its asset is intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the index entry or its asset exists but cannot be read.
+    pub fn known_source(&self, url: &str) -> Result<Option<(String, Vec<u8>)>, PageStoreError> {
+        let bytes = match fs::read(self.source_path(url)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Ok(entry) = serde_json::from_slice::<SourceEntry>(&bytes) else {
+            return Ok(None);
+        };
+        if entry.url != url {
+            return Ok(None);
+        }
+        Ok(self.asset(&entry.asset.digest)?.and_then(|bytes| {
+            (crate::sha256_hex(&bytes) == entry.asset.digest.0)
+                .then_some((entry.asset.content_type, bytes))
+        }))
+    }
+
+    /// Path of the stored bytes of `digest`, relative to the owner's artifact directory
+    /// (the storage location of a library's artifact reference).
+    #[must_use]
+    pub fn asset_relative_path(digest: &AssetDigest) -> String {
+        format!("pages/assets/{}", digest.0)
     }
 
     /// A self-contained `.html` export of a stored version.
@@ -582,5 +666,112 @@ mod tests {
         let record = store.promote_fence(second, &policy, 9, 2).unwrap().unwrap();
         assert_eq!(record.version, PageVersion(2));
         assert_eq!(record.owner, PageOwner::Message { sequence: 9 });
+    }
+
+    fn library(store: &PageStore, id: &str, html: &str, bytes: &[u8]) -> PageVersionRecord {
+        let mut page = draft(id, html);
+        page.assets = vec![AssetInput {
+            path: "ext/0123456789ab-lib.js".to_owned(),
+            content_type: "text/javascript".to_owned(),
+            bytes: bytes.to_vec(),
+        }];
+        store.append(page).unwrap()
+    }
+
+    #[test]
+    fn pages_share_one_stored_library_referenced_by_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::for_artifact_root(dir.path());
+        let html = r#"<script src="ext/0123456789ab-lib.js"></script><p>x</p>"#;
+        let code = vec![b' '; 2 * crate::MAX_INLINE_RENDER_BYTES];
+        let first = store
+            .page_ref(&library(&store, "one", html, &code))
+            .unwrap();
+        let second = store
+            .page_ref(&library(
+                &store,
+                "two",
+                &html.replace("<p>x", "<p>y"),
+                &code,
+            ))
+            .unwrap();
+        assert_eq!(
+            fs::read_dir(dir.path().join("pages/assets"))
+                .unwrap()
+                .count(),
+            1,
+            "one stored copy"
+        );
+        for page in [&first, &second] {
+            let rendered = page
+                .html
+                .as_deref()
+                .expect("a large library does not count");
+            assert!(
+                rendered.contains(r#"src="ext/0123456789ab-lib.js""#),
+                "{rendered}"
+            );
+            assert_eq!(page.libraries.len(), 1);
+        }
+        assert_eq!(first.libraries[0].asset, second.libraries[0].asset);
+        assert_eq!(first.libraries[0].asset.digest.0, crate::sha256_hex(&code));
+        let bytes = BTreeMap::from([(
+            "ext/0123456789ab-lib.js".to_owned(),
+            ("text/javascript".to_owned(), b"lib()".to_vec()),
+        )]);
+        let inlined = crate::inline_libraries(&first, &bytes);
+        assert_eq!(inlined.libraries.len(), 0);
+        assert!(
+            inlined
+                .html
+                .unwrap()
+                .contains("data:text/javascript;base64,bGliKCk=")
+        );
+    }
+
+    #[test]
+    fn the_inline_bound_still_applies_to_page_html() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::for_artifact_root(dir.path());
+        let text = "a".repeat(crate::MAX_INLINE_RENDER_BYTES);
+        let html = format!(r#"<script src="ext/0123456789ab-lib.js"></script><p>{text}</p>"#);
+        let page = store
+            .page_ref(&library(&store, "big", &html, b"lib()"))
+            .unwrap();
+        assert!(page.html.is_none());
+        assert_eq!(page.libraries.len(), 0);
+        // An image is not a library: it still counts toward the bound.
+        let mut draft = draft("image", r#"<img src="ext/0123456789ab-a.png">"#);
+        draft.assets = vec![AssetInput {
+            path: "ext/0123456789ab-a.png".to_owned(),
+            content_type: "image/png".to_owned(),
+            bytes: vec![0; crate::MAX_INLINE_RENDER_BYTES],
+        }];
+        let page = store.page_ref(&store.append(draft).unwrap()).unwrap();
+        assert!(page.html.is_none());
+    }
+
+    #[test]
+    fn fetched_sources_are_remembered_by_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = PageStore::for_artifact_root(dir.path());
+        let record = library(&store, "one", "<p>x</p>", b"lib()");
+        let asset = record.source.assets.values().next().unwrap();
+        let url = "https://cdn.example/lib.js";
+        assert!(store.known_source(url).unwrap().is_none());
+        store.remember_source(url, asset).unwrap();
+        assert_eq!(
+            store.known_source(url).unwrap(),
+            Some(("text/javascript".to_owned(), b"lib()".to_vec()))
+        );
+        fs::write(
+            dir.path().join("pages/assets").join(&asset.digest.0),
+            b"tampered",
+        )
+        .unwrap();
+        assert!(
+            store.known_source(url).unwrap().is_none(),
+            "a damaged copy is not reused"
+        );
     }
 }

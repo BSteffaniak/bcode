@@ -603,6 +603,25 @@ impl TranscriptV2Host {
         }
     }
 
+    /// The installed page layout worker (shared with layout and live jobs).
+    #[must_use]
+    pub fn page_layout_worker(&self) -> Option<super::pages::PageLayoutWorker> {
+        self.visuals.page_worker().cloned()
+    }
+
+    /// Install the reader of page libraries once one is available.
+    pub fn ensure_page_library_reader(
+        &self,
+        reader: impl FnOnce() -> Option<Arc<dyn bcode_page_engine::libraries::LibraryReader>>,
+    ) {
+        if let Some(worker) = self.visuals.page_worker()
+            && !worker.has_library_reader()
+            && let Some(reader) = reader()
+        {
+            worker.set_library_reader(Some(reader));
+        }
+    }
+
     /// Markdown visual state (scenario and test observation).
     #[must_use]
     pub const fn markdown_visuals(&self) -> &MarkdownVisuals {

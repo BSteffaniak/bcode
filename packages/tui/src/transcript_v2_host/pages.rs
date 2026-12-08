@@ -65,6 +65,8 @@ pub fn builtin_worker() -> Option<PageLayoutWorker> {
     }
 }
 
+pub use bcode_page_engine::libraries::ClientLibraryReader;
+
 /// Whether this build lays pages out.
 #[must_use]
 pub const fn pages_available() -> bool {

@@ -271,6 +271,34 @@ impl SnapshotState {
         Ok(json)
     }
 
+    /// Prepare one bounded range of reference `reference_key` of the session artifact
+    /// `artifact_id` (a page's library), named by its canonical identity.
+    ///
+    /// # Errors
+    /// Rejects a missing observation, invalid ranges and oversized requests.
+    pub fn prepare_artifact_reference(
+        &self,
+        artifact_id: &str,
+        reference_key: &str,
+        offset: u64,
+        length: u32,
+    ) -> Result<String, &'static str> {
+        let accepted = self.accepted.as_ref().ok_or("missing observation")?;
+        if length == 0 || length > 128 * 1024 || artifact_id.is_empty() {
+            return Err("invalid artifact range");
+        }
+        let json = serde_json::to_string(&serde_json::json!({
+            "session_id": self.session, "epoch": accepted.epoch, "revision": accepted.revision,
+            "item_id": "page-library", "artifact_id": artifact_id,
+            "reference_key": reference_key, "offset": offset, "length": length,
+        }))
+        .map_err(|_| "invalid artifact request")?;
+        if json.len() > MAX_REQUEST_BYTES {
+            return Err("request too large");
+        }
+        Ok(json)
+    }
+
     /// Prepare only a narrow browser permission, turn cancellation, or producer-owned interaction input.
     /// This does not retain a retry receipt or authorize arbitrary session actions.
     ///

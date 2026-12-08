@@ -54,6 +54,7 @@ static ENGINE_CONFIG: std::sync::RwLock<live::PageEngineConfig> =
             script_turn_ms: bmux_html::models::ResourceLimits::DEFAULT_SCRIPT_TURN_MS,
             storage_bytes: bmux_html::models::ResourceLimits::DEFAULT_STORAGE_BYTES,
         },
+        max_library_bytes: bcode_page_models::DEFAULT_MAX_LIBRARY_BYTES,
     });
 
 /// Apply `[page]` configuration to page surfaces opened from now on.

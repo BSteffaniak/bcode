@@ -11,25 +11,31 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_client         = { workspace = true, optional = true }
 bcode_config         = { workspace = true }
+bcode_page           = { workspace = true }
 bcode_page_models    = { workspace = true }
 bcode_session_models = { workspace = true }
 bmux_html            = { workspace = true }
 bmux_html_models     = { workspace = true }
 bmux_keyboard        = { workspace = true }
+hex                  = { workspace = true }
 serde_json           = { workspace = true, features = ["std"] }
+sha2                 = { workspace = true }
 tokio                = { workspace = true, features = ["rt"] }
 tracing              = { workspace = true }
 
 [dev-dependencies]
-bcode_page = { workspace = true }
 bmux_html  = { workspace = true, features = ["quickjs", "simulator"] }
 tempfile   = { workspace = true }
 
 [features]
 default = []
+# A library reader over the daemon client's session artifact ranges.
+client = ["dep:bcode_client"]
 fail-on-warnings = [
     "bcode_config/fail-on-warnings",
+    "bcode_page/fail-on-warnings",
     "bcode_page_models/fail-on-warnings",
     "bcode_session_models/fail-on-warnings",
 ]

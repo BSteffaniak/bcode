@@ -16,6 +16,11 @@
 //!   Security Policy matching its policy, plus a small reporter script (admitted by its hash)
 //!   that tells the host its height, and, when the page may run scripts, the `bcode` bridge
 //!   (`bcode.send`) posting to the host. The frame is sandboxed without same-origin access.
+//! * **Libraries.** A page's libraries (fetched scripts and stylesheets it references by
+//!   digest) are read through the session artifact route in bounded ranges
+//!   ([`PageLibraries::request`], [`PageLibraries::accept`]), verified against their digest
+//!   and kept within [`MAX_LIBRARY_CACHE_BYTES`]; the frame document inlines them, and is
+//!   built only once all of them are loaded.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -28,6 +33,138 @@ use bcode_tui_transcript::layout::producers::markdown::{
 };
 use bcode_tui_transcript::layout::producers::page::PageRendering;
 use bmux_tui::geometry::Rect;
+
+/// Largest library a frame loads (what the page store keeps of one asset).
+pub const MAX_LIBRARY_BYTES: u64 = 16 * 1024 * 1024;
+/// Bytes of one library range request.
+pub const LIBRARY_RANGE_BYTES: u32 = 64 * 1024;
+/// Most verified library bytes kept for frames.
+pub const MAX_LIBRARY_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// One artifact range of a library, as the artifact route answers.
+#[derive(serde::Deserialize)]
+struct LibraryRange {
+    reference_key: String,
+    offset: u64,
+    total_bytes: u64,
+    bytes: Vec<u8>,
+}
+
+/// Libraries of page frames: verified bytes by digest, and the one being read.
+#[derive(Debug, Default)]
+pub struct PageLibraries {
+    ready: BTreeMap<String, (Arc<[u8]>, u64)>,
+    bytes: usize,
+    clock: u64,
+    partial: Option<(String, Vec<u8>)>,
+}
+
+impl PageLibraries {
+    /// The next range request for `page`'s libraries (artifact id, reference key, offset),
+    /// or `None` when all of them are loaded.
+    #[must_use]
+    pub fn request(&self, page: &PageRef) -> Option<(String, String, u64)> {
+        let artifact = page.library_artifact.as_ref()?;
+        let library = page
+            .libraries
+            .iter()
+            .find(|library| !self.ready.contains_key(&library.asset.digest.0))?;
+        let offset = self
+            .partial
+            .as_ref()
+            .filter(|(digest, _)| *digest == library.asset.digest.0)
+            .map_or(0, |(_, bytes)| bytes.len() as u64);
+        Some((
+            artifact.clone(),
+            bcode_page_models::library_reference_key(&library.asset.digest),
+            offset,
+        ))
+    }
+
+    /// Accept one range (the artifact route's JSON) of `page`'s next library.
+    ///
+    /// # Errors
+    /// Rejects ranges of another library or offset, libraries over `max_bytes`, and bytes
+    /// that do not match the library's digest.
+    pub fn accept(
+        &mut self,
+        page: &PageRef,
+        json: &str,
+        max_bytes: u64,
+    ) -> Result<(), &'static str> {
+        let range: LibraryRange =
+            serde_json::from_str(json).map_err(|_| "invalid library range")?;
+        let library = page
+            .libraries
+            .iter()
+            .find(|library| {
+                bcode_page_models::library_reference_key(&library.asset.digest)
+                    == range.reference_key
+            })
+            .ok_or("unexpected library range")?;
+        let digest = library.asset.digest.0.clone();
+        if range.total_bytes > max_bytes || range.total_bytes != library.asset.byte_len {
+            self.partial = None;
+            return Err("library too large");
+        }
+        let partial = match self.partial.take() {
+            Some((current, bytes)) if current == digest => bytes,
+            _ => Vec::new(),
+        };
+        if range.offset != partial.len() as u64 {
+            return Err("unexpected library offset");
+        }
+        let mut bytes = partial;
+        bytes.extend_from_slice(&range.bytes);
+        if (bytes.len() as u64) < range.total_bytes {
+            if range.bytes.is_empty() {
+                return Err("library ended early");
+            }
+            self.partial = Some((digest, bytes));
+            return Ok(());
+        }
+        if bcode_page::sha256_hex(&bytes) != digest {
+            return Err("library does not match its digest");
+        }
+        self.insert(digest, bytes.into());
+        Ok(())
+    }
+
+    fn insert(&mut self, digest: String, bytes: Arc<[u8]>) {
+        self.clock += 1;
+        while self.bytes + bytes.len() > MAX_LIBRARY_CACHE_BYTES {
+            let Some(oldest) = self
+                .ready
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(digest, _)| digest.clone())
+            else {
+                break;
+            };
+            if let Some((evicted, _)) = self.ready.remove(&oldest) {
+                self.bytes -= evicted.len();
+            }
+        }
+        self.bytes += bytes.len();
+        self.ready.insert(digest, (bytes, self.clock));
+    }
+
+    /// `page`'s libraries by path (media type and bytes), when all of them are loaded.
+    #[must_use]
+    pub fn loaded(&self, page: &PageRef) -> Option<BTreeMap<String, (String, Vec<u8>)>> {
+        page.libraries
+            .iter()
+            .map(|library| {
+                self.ready.get(&library.asset.digest.0).map(|(bytes, _)| {
+                    (
+                        library.path.clone(),
+                        (library.asset.content_type.clone(), bytes.to_vec()),
+                    )
+                })
+            })
+            .collect()
+    }
+}
 
 /// Most rows a page frame may reserve.
 pub const MAX_PAGE_ROWS: u32 = 400;
@@ -194,7 +331,14 @@ impl PageFrames {
 /// The document a frame loads for `page`: its HTML with a Content Security Policy matching its
 /// policy, the height reporter and, for pages that may run scripts, the `bcode` bridge.
 #[must_use]
-pub fn frame_document(page: &PageRef) -> Option<String> {
+pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<String> {
+    let inlined;
+    let page = if page.libraries.is_empty() {
+        page
+    } else {
+        inlined = bcode_page::inline_libraries(page, &libraries.loaded(page)?);
+        &inlined
+    };
     let html = page.html.as_deref()?;
     let scripts = page.policy.js == bcode_page_models::ScriptPolicy::On;
     let mut hashes = vec![bcode_page::script_hash(REPORTER)];
@@ -259,12 +403,12 @@ mod tests {
 
     #[test]
     fn frame_documents_admit_only_their_own_helpers_under_the_page_policy() {
-        let off = frame_document(&page(false)).expect("document");
+        let off = frame_document(&page(false), &PageLibraries::default()).expect("document");
         assert!(off.contains("<p>hello</p>"));
         assert!(off.contains(&bcode_page::script_hash(REPORTER)));
         assert!(!off.contains("window.bcode"), "no bridge without scripts");
         assert!(off.contains("script-src 'sha256-") && !off.contains("script-src 'self'"));
-        let on = frame_document(&page(true)).expect("document");
+        let on = frame_document(&page(true), &PageLibraries::default()).expect("document");
         assert!(on.contains("window.bcode"));
         assert!(on.contains(&bcode_page::script_hash(BRIDGE)));
     }
@@ -282,5 +426,68 @@ mod tests {
         );
         let big = send_message(&page, &serde_json::to_string(&"x".repeat(40_000)).unwrap());
         assert!(big.len() < MAX_MESSAGE_BYTES + 64 && big.ends_with("(truncated)"));
+    }
+
+    #[test]
+    fn frames_load_libraries_in_verified_ranges_before_their_document() {
+        let library = b"window.lib = 42;".repeat(10_000);
+        let digest = bcode_page_models::AssetDigest(bcode_page::sha256_hex(&library));
+        let mut page = page(true);
+        page.html = Some(r#"<script src="ext/aaaaaaaaaaaa-lib.js"></script><p>x</p>"#.to_owned());
+        page.libraries = vec![bcode_page_models::PageLibrary {
+            path: "ext/aaaaaaaaaaaa-lib.js".to_owned(),
+            asset: bcode_page_models::AssetRef {
+                digest: digest.clone(),
+                content_type: "text/javascript".to_owned(),
+                byte_len: library.len() as u64,
+            },
+        }];
+        page.library_artifact = Some("call-page-1".to_owned());
+        let mut libraries = PageLibraries::default();
+        assert!(
+            frame_document(&page, &libraries).is_none(),
+            "no document before its libraries"
+        );
+        let key = bcode_page_models::library_reference_key(&digest);
+        let range = |offset: usize, bytes: &[u8]| {
+            serde_json::json!({"reference_key": key, "offset": offset,
+                "total_bytes": library.len(), "bytes": bytes})
+            .to_string()
+        };
+        let mut offset = 0;
+        while let Some((artifact, reference, at)) = libraries.request(&page) {
+            assert_eq!(
+                (artifact.as_str(), reference.as_str()),
+                ("call-page-1", key.as_str())
+            );
+            assert_eq!(at, offset as u64);
+            let end = (offset + LIBRARY_RANGE_BYTES as usize).min(library.len());
+            libraries
+                .accept(
+                    &page,
+                    &range(offset, &library[offset..end]),
+                    MAX_LIBRARY_BYTES,
+                )
+                .unwrap();
+            offset = end;
+        }
+        let document = frame_document(&page, &libraries).expect("loaded");
+        assert!(document.contains("data:text/javascript;base64,"));
+        // Out-of-order, oversized or tampered ranges are refused.
+        let mut fresh = PageLibraries::default();
+        assert!(
+            fresh
+                .accept(&page, &range(5, &library[5..10]), MAX_LIBRARY_BYTES)
+                .is_err()
+        );
+        assert!(fresh.accept(&page, &range(0, &library), 10).is_err());
+        let mut tampered = library.clone();
+        tampered[0] = b'X';
+        assert!(
+            fresh
+                .accept(&page, &range(0, &tampered), MAX_LIBRARY_BYTES)
+                .is_err()
+        );
+        assert!(fresh.loaded(&page).is_none());
     }
 }

@@ -329,6 +329,37 @@ pub struct PageRef {
     pub html: Option<String>,
     /// SHA-256 (hex) of the sanitized source HTML: a stable content identity.
     pub html_digest: String,
+    /// Library assets (fetched scripts and stylesheets) [`Self::html`] references by relative
+    /// path instead of inlining them, so pages that use the same library share one stored
+    /// copy. Renderers load them by digest through [`Self::library_artifact`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<PageLibrary>,
+    /// Session artifact whose references ([`library_reference_key`]) serve
+    /// [`Self::libraries`], when the page has libraries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub library_artifact: Option<String>,
+}
+
+/// Default largest library asset, in bytes (`[page.limits] library_mb`).
+pub const DEFAULT_MAX_LIBRARY_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Prefix of the artifact reference key of a page library ([`library_reference_key`]).
+pub const LIBRARY_REFERENCE_PREFIX: &str = "page-library/";
+
+/// Artifact reference key under which a page artifact serves the library `digest`.
+#[must_use]
+pub fn library_reference_key(digest: &AssetDigest) -> String {
+    format!("{LIBRARY_REFERENCE_PREFIX}{}", digest.0)
+}
+
+/// A library asset a page references by relative path: a fetched script or stylesheet,
+/// content-addressed in the page store and shared by every page that uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PageLibrary {
+    /// Page-relative path the HTML references it by (`ext/<hash>-<name>`).
+    pub path: String,
+    /// The stored asset.
+    pub asset: AssetRef,
 }
 
 impl PageRef {
@@ -446,8 +477,10 @@ mod tests {
         assert_eq!(page.html, None);
         assert_eq!(page.render_key(), "p1@abcdef0123456789");
         assert_eq!(page.display_title(), "p1");
+        assert_eq!(page.libraries.len(), 0);
         let round = serde_json::to_value(&page).unwrap();
         assert!(round.get("html").is_none());
+        assert!(round.get("libraries").is_none());
     }
 
     #[test]

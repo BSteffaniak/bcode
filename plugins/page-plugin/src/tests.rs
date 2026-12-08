@@ -357,12 +357,13 @@ fn approved_resources_are_fetched_into_assets_and_failures_reported() {
         &config,
     );
     let page = artifact_page(&response);
-    let html = page.html.unwrap();
+    let html = page.html.clone().unwrap();
     assert!(
-        html.contains("<script src=\"data:text/javascript;base64,"),
-        "the rendered page carries the fetched script: {html}"
+        html.contains("<script src=\"ext/"),
+        "the rendered page references the fetched library: {html}"
     );
     assert!(!html.contains("cdn.jsdelivr.net"));
+    assert_eq!(page.libraries.len(), 1);
     assert!(
         response.output.contains("Fetched 1 external resource"),
         "{}",
@@ -436,4 +437,106 @@ fn unapproved_urls_are_not_fetched_even_when_the_html_changes() {
     );
     assert!(!response.is_error);
     assert_eq!(*fetcher.requests.lock().unwrap(), Vec::<String>::new());
+}
+
+fn artifact(response: &ToolInvocationResponse) -> &bcode_tool::ToolArtifact {
+    let Some(ToolInvocationResult::Artifact { artifact }) = &response.result else {
+        panic!("artifact expected: {}", response.output);
+    };
+    artifact
+}
+
+#[test]
+fn pages_share_a_library_without_fetching_or_asking_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = vec![b';'; 2 * bcode_page::MAX_INLINE_RENDER_BYTES];
+    let fetcher = Arc::new(TableFetcher {
+        responses: BTreeMap::from([(CHART.to_owned(), library.clone())]),
+        ..TableFetcher::default()
+    });
+    let plugin = PagePlugin::with_fetcher(fetcher.clone());
+    let config = PluginPageConfig::default();
+    let write = |page_id: &str| {
+        let arguments = json!({"page_id": page_id, "html": format!(
+            r#"<p>{page_id}</p><script src="{CHART}"></script>"#
+        )});
+        let preparation = prepare(PAGE_CREATE, arguments.clone(), &config, dir.path());
+        let response = plugin.invoke_tool(
+            &prepared_invocation(PAGE_CREATE, arguments, &preparation),
+            &config,
+        );
+        (preparation, response)
+    };
+    let (first_preparation, first) = write("one");
+    assert!(first_preparation.requires_permission);
+    let (second_preparation, second) = write("two");
+    assert!(
+        !second_preparation.requires_permission,
+        "a stored library reaches no network, so nothing is asked"
+    );
+    assert_eq!(
+        *fetcher.requests.lock().unwrap(),
+        [CHART],
+        "the second page reuses the stored copy"
+    );
+    assert!(second.output.contains("Fetched 1 external resource"));
+    for response in [&first, &second] {
+        let page = artifact_page(response);
+        let html = page
+            .html
+            .as_deref()
+            .expect("a large library still renders inline");
+        assert!(html.len() < 4096, "the library is not inlined");
+        let artifact = artifact(response);
+        assert_eq!(
+            page.library_artifact.as_deref(),
+            Some(artifact.artifact_id.as_str())
+        );
+        let digest = &page.libraries[0].asset.digest;
+        assert_eq!(digest.0, bcode_page::sha256_hex(&library));
+        let reference = artifact
+            .refs
+            .iter()
+            .find(|reference| reference.key == bcode_page_models::library_reference_key(digest))
+            .expect("the artifact serves the library");
+        assert_eq!(
+            dir.path().join(reference.storage_uri.as_deref().unwrap()),
+            dir.path().join("pages/assets").join(&digest.0)
+        );
+        assert_eq!(reference.byte_len, Some(library.len() as u64));
+    }
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("pages/assets"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_library_cap_is_configurable() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(TableFetcher {
+        responses: BTreeMap::from([(CHART.to_owned(), vec![b';'; 2 * 1024 * 1024])]),
+        ..TableFetcher::default()
+    });
+    let plugin = PagePlugin::with_fetcher(fetcher);
+    let config = PluginPageConfig {
+        limits: LimitsConfig {
+            library_mb: Some(1),
+        },
+        ..PluginPageConfig::default()
+    };
+    let arguments = json!({"html": format!(r#"<script src="{CHART}"></script>"#)});
+    let preparation = prepare(PAGE_CREATE, arguments.clone(), &config, dir.path());
+    let response = plugin.invoke_tool(
+        &prepared_invocation(PAGE_CREATE, arguments, &preparation),
+        &config,
+    );
+    assert_eq!(artifact_page(&response).libraries.len(), 0);
+    assert!(
+        response.output.contains("larger than 1048576 bytes"),
+        "{}",
+        response.output
+    );
 }
