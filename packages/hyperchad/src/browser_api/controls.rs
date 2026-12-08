@@ -570,6 +570,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         let mut observed = SessionViewSnapshot {
             session_id: Some(session_id),

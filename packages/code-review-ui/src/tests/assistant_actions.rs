@@ -270,6 +270,8 @@ fn asking(id: &str, tool: &str, arguments: &str) -> bcode_session_view_models::P
         resolved: false,
         approved: None,
         can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     }
 }
 

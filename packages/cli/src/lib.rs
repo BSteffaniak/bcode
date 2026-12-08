@@ -32823,6 +32823,8 @@ mod json_stream_output_tests {
             policy_source: Some("plugin.policy".to_owned()),
             policy_reason: Some("approval required".to_owned()),
             can_remember_policy: true,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         });
         let destination = bcode_session_models::SessionId::new();
         let mut routed = permissions.to_vec();

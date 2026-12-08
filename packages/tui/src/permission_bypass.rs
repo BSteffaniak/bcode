@@ -221,6 +221,8 @@ fn waiting_prompts(chat: &mut ActiveChat, behavior: BypassWaitingPrompts) {
                     remember: false,
                     apply_to_batch: false,
                     batch_id: None,
+                    agent_id: String::new(),
+                    remember_rules: Vec::new(),
                 });
             }
         }

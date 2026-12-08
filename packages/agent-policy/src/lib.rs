@@ -151,8 +151,108 @@ pub fn active_tools_for(config: &AgentConfig) -> Vec<String> {
 }
 
 /// Evaluate a Bcode tool call against an agent policy.
+///
+/// When an operation made only of web reads is asked about, the response lists its URLs and
+/// proposes remembering the approval as `web` rules: for exactly those URLs, or for every
+/// URL on their hosts.
 #[must_use]
 pub fn evaluate_tool_call(
+    config: &AgentConfig,
+    request: &EvaluateToolCallRequest,
+    cwd: &Path,
+) -> PolicyEvaluation {
+    let mut result = evaluate_operation(config, request, cwd);
+    if result.response.decision == AgentDecision::Ask
+        && let Some(urls) = web_operation_urls(&request.operation)
+    {
+        if urls.len() > 1 {
+            result.response.reason = Some(format!(
+                "{} agent asks before fetching {} web URLs",
+                request.agent_id,
+                urls.len()
+            ));
+        }
+        result.response.remember_options = web_remember_options(&urls);
+        result.response.resources = urls;
+    }
+    result
+}
+
+/// The URLs of an operation made only of web reads.
+fn web_operation_urls(operation: &ToolPolicyOperation) -> Option<Vec<String>> {
+    let operations = match operation {
+        ToolPolicyOperation::Web { .. } => std::slice::from_ref(operation),
+        ToolPolicyOperation::Compound { operations } => operations.as_slice(),
+        _ => return None,
+    };
+    let mut urls = Vec::new();
+    for operation in operations {
+        match operation {
+            ToolPolicyOperation::Web { url: Some(url) } if !url.trim().is_empty() => {
+                if !urls.contains(url) {
+                    urls.push(url.clone());
+                }
+            }
+            _ => return None,
+        }
+    }
+    (!urls.is_empty()).then_some(urls)
+}
+
+/// `scheme://host[:port]/` of a URL, when it has one.
+fn url_origin_prefix(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")?;
+    let authority_start = scheme_end + 3;
+    let authority_end = url[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |end| authority_start + end);
+    let authority = &url[authority_start..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(&url[..authority_end])
+}
+
+/// Remember choices for asked web URLs: allow exactly them, or allow their hosts.
+fn web_remember_options(urls: &[String]) -> Vec<bcode_session_models::PermissionRememberOption> {
+    use bcode_session_models::{
+        PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+    };
+    let rule = |pattern: String| PermissionRuleProposal {
+        category: "web".to_owned(),
+        pattern,
+        action: "allow".to_owned(),
+    };
+    let exact = urls
+        .iter()
+        .map(|url| rule(globset::escape(url)))
+        .collect::<Vec<_>>();
+    let mut hosts = Vec::new();
+    for url in urls {
+        let Some(prefix) = url_origin_prefix(url) else {
+            return vec![PermissionRememberOption {
+                scope: PermissionRememberScope::ExactUrls,
+                rules: exact,
+            }];
+        };
+        let pattern = format!("{}/*", globset::escape(prefix));
+        if !hosts.contains(&pattern) {
+            hosts.push(pattern);
+        }
+    }
+    vec![
+        PermissionRememberOption {
+            scope: PermissionRememberScope::ExactUrls,
+            rules: exact,
+        },
+        PermissionRememberOption {
+            scope: PermissionRememberScope::Hosts,
+            rules: hosts.into_iter().map(rule).collect(),
+        },
+    ]
+}
+
+fn evaluate_operation(
     config: &AgentConfig,
     request: &EvaluateToolCallRequest,
     cwd: &Path,
@@ -1144,6 +1244,8 @@ const fn shell_evaluation(
             reason: Some(reason),
             shell: Some(shell),
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         },
         matched_rule,
         command_part,
@@ -1163,6 +1265,8 @@ fn evaluation(
             reason: (!reason.is_empty()).then_some(reason),
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         },
         matched_rule,
         command_part,
@@ -3190,6 +3294,81 @@ mod tests {
 
         assert_eq!(result.response.decision, AgentDecision::Allow);
         assert_eq!(result.matched_rule.as_deref(), Some("cargo check"));
+    }
+
+    #[test]
+    fn asked_web_reads_propose_url_and_host_rules_that_then_allow_them() {
+        let url = "https://cdn.example/npm/lib@1.0.0/lib.min.js?v=1";
+        let request = |config: &AgentConfig| {
+            let request = EvaluateToolCallRequest {
+                claimed: false,
+                session_id: bcode_session_models::SessionId::new(),
+                agent_id: BUILD_AGENT.to_string(),
+                tool_name: "page_create".to_string(),
+                operation: ToolPolicyOperation::Compound {
+                    operations: vec![
+                        ToolPolicyOperation::Web {
+                            url: Some(url.to_string()),
+                        },
+                        ToolPolicyOperation::Web {
+                            url: Some("https://cdn.example/other.css".to_string()),
+                        },
+                    ],
+                },
+                aliases: Vec::new(),
+                requires_permission: true,
+                policy_profile: None,
+                cwd: Some("/tmp/project".to_string()),
+                effective_config_toml: None,
+            };
+            evaluate_tool_call(config, &request, Path::new("/tmp/project"))
+        };
+        let mut config = agent_config(&default_config(), BUILD_AGENT);
+        let asked = request(&config);
+        assert_eq!(asked.response.decision, AgentDecision::Ask);
+        assert_eq!(
+            asked.response.resources,
+            [url, "https://cdn.example/other.css"]
+        );
+        let reason = asked.response.reason.clone().unwrap();
+        assert!(reason.contains("2 web URLs"), "{reason}");
+        let options = &asked.response.remember_options;
+        assert_eq!(options.len(), 2);
+        assert_eq!(
+            options[1]
+                .rules
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect::<Vec<_>>(),
+            ["https://cdn.example/*"],
+            "one host rule covers both URLs"
+        );
+        // Remembering exactly the URLs allows exactly them: glob characters in a URL are literal.
+        for rule in &options[0].rules {
+            config
+                .permission
+                .web
+                .insert(rule.pattern.clone(), Action::Allow);
+        }
+        assert_eq!(request(&config).response.decision, AgentDecision::Allow);
+        let mut other = agent_config(&default_config(), BUILD_AGENT);
+        other
+            .permission
+            .web
+            .insert(options[0].rules[0].pattern.clone(), Action::Allow);
+        assert_eq!(
+            request(&other).response.decision,
+            AgentDecision::Ask,
+            "one remembered URL never allows the other"
+        );
+        let mut hosts = agent_config(&default_config(), BUILD_AGENT);
+        for rule in &options[1].rules {
+            hosts
+                .permission
+                .web
+                .insert(rule.pattern.clone(), Action::Allow);
+        }
+        assert_eq!(request(&hosts).response.decision, AgentDecision::Allow);
     }
 
     #[test]

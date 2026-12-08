@@ -57,7 +57,11 @@ default = []
 diff-viewer = ["bmux_tui_components/diff-viewer"]
 fail-on-warnings = []
 grid-probe = ["terminal-viewer", "dep:serde_json"]
-permission = ["bmux_tui_components/modal-frame"]
+permission = [
+    "bmux_tui_components/modal-frame",
+    "dep:bcode_session_models",
+    "dep:bcode_session_view_models",
+]
 plugin-visual = [
     "dep:bcode_markdown_render",
     "dep:bcode_plugin_models",

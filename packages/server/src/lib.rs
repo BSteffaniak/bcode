@@ -1714,6 +1714,8 @@ impl WorkflowPermissionResolver<'_> {
                     scope.definition, scope.definition_version, scope.node
                 )),
                 can_remember_policy: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -36290,6 +36292,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             reason: agent_decision.reason,
             skill_decision_key: None,
             batch: None,
+            resources: agent_decision.resources,
+            remember_options: agent_decision.remember_options,
         };
         let should_ask = if agent_decision.decision == AgentDecision::Ask || always_ask {
             true
@@ -36344,6 +36348,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
                         reason: skill_tool_policy_reason(&skill_decision),
                         skill_decision_key: key,
                         batch: None,
+                        resources: Vec::new(),
+                        remember_options: Vec::new(),
                     };
                     true
                 }
@@ -38722,6 +38728,8 @@ async fn admit_plugin_process(
                             reason: decision.reason,
                             skill_decision_key: None,
                             batch: None,
+                            resources: Vec::new(),
+                            remember_options: Vec::new(),
                         },
                     )
                     .await
@@ -39993,6 +40001,8 @@ async fn evaluate_agent_tool_policy_with_metadata(
             )),
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
     }
     let request = EvaluateToolCallRequest {
@@ -40027,6 +40037,8 @@ async fn evaluate_agent_tool_policy_with_metadata(
             reason: None,
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         })
 }
 
@@ -40205,6 +40217,10 @@ struct PermissionPolicyContext {
     reason: Option<String>,
     skill_decision_key: Option<SkillToolDecisionKey>,
     batch: Option<PermissionBatchCorrelation>,
+    /// Resources the request reaches, as the policy reported them.
+    resources: Vec<String>,
+    /// Remember choices the policy proposed.
+    remember_options: Vec<bcode_session_models::PermissionRememberOption>,
 }
 
 async fn request_tool_permission(
@@ -40262,6 +40278,8 @@ async fn request_tool_permission_from(
             policy_source: policy_context.source.clone(),
             policy_reason: policy_context.reason.clone(),
             can_remember_policy: policy_context.skill_decision_key.is_some(),
+            resources: policy_context.resources,
+            remember_options: policy_context.remember_options,
         },
         decision: Arc::new(Mutex::new(None)),
         notify: Arc::new(Notify::new()),
@@ -68624,9 +68642,9 @@ library = "test"
                 }
             };
             let cancel = TurnCancelState::default();
-            let (response, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let (response, ()) = Box::pin(tokio::time::timeout(Duration::from_secs(10), async {
                 tokio::join!(
-                    invoke_prepared_tool_for_test(
+                    Box::pin(invoke_prepared_tool_for_test(
                         &state,
                         child_id,
                         &call,
@@ -68634,10 +68652,10 @@ library = "test"
                         preparation,
                         &metadata,
                         &cancel,
-                    ),
+                    )),
                     approve
                 )
-            })
+            }))
             .await
             .expect("registered workflow invocation deadline");
             let response = response.expect("tool transport");
@@ -78070,6 +78088,8 @@ library = "libbcode_shell_plugin.dylib"
                 policy_source: None,
                 policy_reason: None,
                 can_remember_policy: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -82587,6 +82607,8 @@ library = "libbcode_shell_plugin.dylib"
                     policy_source: None,
                     policy_reason: None,
                     can_remember_policy: false,
+                    resources: Vec::new(),
+                    remember_options: Vec::new(),
                 },
                 decision: Arc::new(Mutex::new(None)),
                 notify: Arc::new(Notify::new()),
@@ -83974,6 +83996,8 @@ library = "libbcode_shell_plugin.dylib"
                 policy_source: None,
                 policy_reason: None,
                 can_remember_policy: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
             },
             decision: Arc::new(Mutex::new(None)),
             notify: Arc::new(Notify::new()),
@@ -89851,6 +89875,8 @@ library = "libbcode_shell_plugin.dylib"
             reason: reason.map(ToString::to_string),
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         assert!(workflow_policy_decision(&response(AgentDecision::Allow, None), false).is_ok());
         assert!(workflow_policy_decision(&response(AgentDecision::Ask, None), true).is_ok());

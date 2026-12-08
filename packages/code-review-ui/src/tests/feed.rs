@@ -110,6 +110,8 @@ fn permission(id: &str) -> PermissionView {
         resolved: false,
         approved: None,
         can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     }
 }
 

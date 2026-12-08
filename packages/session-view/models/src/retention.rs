@@ -503,6 +503,8 @@ pub fn inspect_permission(
         resolved: _,
         approved: _,
         can_remember: _,
+        resources,
+        remember_options,
     } = value;
     let mut walker = Walker::new(limits, 5)?;
     for text in [
@@ -545,6 +547,16 @@ pub fn inspect_permission(
             limits,
         )?;
         walker.text(batch_id, 4)?;
+    }
+    for resource in resources {
+        walker.text(resource, 3)?;
+    }
+    for option in remember_options {
+        for rule in &option.rules {
+            for text in [&rule.category, &rule.pattern, &rule.action] {
+                walker.text(text, 4)?;
+            }
+        }
     }
     Ok(walker.usage)
 }
@@ -1669,6 +1681,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         assert_eq!(
             inspect_permission(&permission, limits())

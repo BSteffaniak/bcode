@@ -36,6 +36,8 @@ fn view(permission: &PermissionSummary) -> PermissionView {
         resolved: false,
         approved: None,
         can_remember: permission.can_remember_policy,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     }
 }
 
@@ -213,6 +215,8 @@ mod tests {
                 policy_source: None,
                 policy_reason: None,
                 can_remember_policy: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
             },
         }
     }

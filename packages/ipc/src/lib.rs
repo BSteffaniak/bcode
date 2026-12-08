@@ -5542,6 +5542,8 @@ mod tests {
             policy_source: None,
             policy_reason: None,
             can_remember_policy: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         let value = serde_json::to_value(&summary).expect("permission summary should encode");
         let decoded: PermissionSummary =

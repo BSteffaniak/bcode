@@ -577,6 +577,12 @@ pub struct EvaluateToolCallResponse {
     /// instead (and permission bypass allows it), unless the agent declares itself read-only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uncertain: bool,
+    /// Resources an asked operation reaches (the URLs it fetches), for the approval to show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
+    /// Choices that approve an asked operation and remember it as rules of this policy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remember_options: Vec<bcode_session_models::PermissionRememberOption>,
 }
 
 impl EvaluateToolCallResponse {
@@ -676,6 +682,8 @@ mod tests {
             reason: None,
             shell: None,
             uncertain,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         assert_eq!(response(Deny, false).interactive_decision(false), Deny);
         assert_eq!(response(Deny, true).interactive_decision(false), Ask);

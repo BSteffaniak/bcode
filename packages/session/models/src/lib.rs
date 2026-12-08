@@ -612,6 +612,43 @@ pub struct PermissionSummary {
     /// Whether the permission owner supports remembering this decision.
     #[serde(default)]
     pub can_remember_policy: bool,
+    /// Resources the request reaches (URLs it fetches), from the policy's operation facts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
+    /// Choices that approve the request and remember it as permission rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remember_options: Vec<PermissionRememberOption>,
+}
+
+/// What a remembered permission choice covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionRememberScope {
+    /// Exactly the URLs of the request.
+    ExactUrls,
+    /// Every URL on the hosts of the request.
+    Hosts,
+}
+
+/// One permission rule a remembered choice adds, in the policy owner's own pattern syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRuleProposal {
+    /// Permission category (`web`, `read`, ...).
+    pub category: String,
+    /// Rule pattern.
+    pub pattern: String,
+    /// Rule action (`allow`, `ask` or `deny`).
+    pub action: String,
+}
+
+/// A choice that approves a request and remembers it as permission rules of the requesting
+/// agent. Proposed by the permission policy from the request's operation facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionRememberOption {
+    /// What the choice covers.
+    pub scope: PermissionRememberScope,
+    /// The rules it adds.
+    pub rules: Vec<PermissionRuleProposal>,
 }
 
 /// Explicit destination for execution interaction notifications.

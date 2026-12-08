@@ -57,8 +57,8 @@ async fn waiting<F: Future>(future: Pin<&mut F>, queue: &Arc<tokio::sync::Mutex<
 #[tokio::test]
 async fn same_key_across_servers_waits_and_preserves_both_session_routes() {
     let root = tempfile::tempdir().unwrap();
-    let (first, first_session) = fixture(root.path()).await;
-    let (mut second, second_session) = fixture(root.path()).await;
+    let (first, first_session) = Box::pin(fixture(root.path())).await;
+    let (mut second, second_session) = Box::pin(fixture(root.path())).await;
     // An alias must use the same canonical root identity.
     second.state_root = root.path().join(".");
     let key = context(&first, first_session).await.unwrap().key;
@@ -95,8 +95,8 @@ async fn same_key_across_servers_waits_and_preserves_both_session_routes() {
 async fn different_configuration_and_state_root_writers_make_progress() {
     let root = tempfile::tempdir().unwrap();
     let other_root = tempfile::tempdir().unwrap();
-    let (first, first_session) = fixture(root.path()).await;
-    let (second, second_session) = fixture(root.path()).await;
+    let (first, first_session) = Box::pin(fixture(root.path())).await;
+    let (second, second_session) = Box::pin(fixture(root.path())).await;
     second
         .session_configs
         .lock()
@@ -104,7 +104,7 @@ async fn different_configuration_and_state_root_writers_make_progress() {
         .get_mut(&second_session)
         .unwrap()
         .active_context = Some("independent-routing-key".into());
-    let (third, third_session) = fixture(other_root.path()).await;
+    let (third, third_session) = Box::pin(fixture(other_root.path())).await;
     let key = context(&first, first_session).await.unwrap().key;
     assert_ne!(key, context(&second, second_session).await.unwrap().key);
     assert_eq!(key, context(&third, third_session).await.unwrap().key);
@@ -129,7 +129,7 @@ async fn different_configuration_and_state_root_writers_make_progress() {
 #[tokio::test]
 async fn freeze_rechecks_route_after_waiting_instead_of_using_stale_defaults() {
     let root = tempfile::tempdir().unwrap();
-    let (state, session) = fixture(root.path()).await;
+    let (state, session) = Box::pin(fixture(root.path())).await;
     let key = context(&state, session).await.unwrap().key;
     let queue = writer_queue(writer_root(root.path()).await.unwrap(), &key);
     let held = Arc::clone(&queue).lock_owned().await;
@@ -248,7 +248,7 @@ async fn every_mutation_waits_for_the_configuration_writer() {
         Mutation::Usage,
     ] {
         let root = tempfile::tempdir().unwrap();
-        let (state, session) = fixture(root.path()).await;
+        let (state, session) = Box::pin(fixture(root.path())).await;
         let key = context(&state, session).await.unwrap().key;
         let queue = writer_queue(writer_root(root.path()).await.unwrap(), &key);
         let held = Arc::clone(&queue).lock_owned().await;
@@ -309,7 +309,7 @@ async fn symlink_state_root_uses_the_same_writer_without_touching_other_roots() 
 #[tokio::test]
 async fn foreign_file_lock_and_corruption_still_deny_without_replacement() {
     let root = tempfile::tempdir().unwrap();
-    let (state, session) = fixture(root.path()).await;
+    let (state, session) = Box::pin(fixture(root.path())).await;
     let key = context(&state, session).await.unwrap().key;
     let directory = root.path().join("auth/account-routing");
     std::fs::create_dir_all(&directory).unwrap();

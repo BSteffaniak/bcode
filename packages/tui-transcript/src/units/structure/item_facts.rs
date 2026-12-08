@@ -510,6 +510,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         };
         let pending = item_facts(&item(TranscriptViewItemKind::Permission { permission }));
         assert!(pending.awaiting_decision);

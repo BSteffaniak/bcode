@@ -287,7 +287,13 @@ impl SessionSurface {
                         .iter()
                         .find(|permission| !permission.resolved)
                 })
-                .cloned();
+                .cloned()
+                // The browser resolves approve/deny only; remembered rule choices are offered
+                // by the terminal dialog.
+                .map(|mut permission| {
+                    permission.remember_options.clear();
+                    permission
+                });
             if self
                 .inner
                 .permission

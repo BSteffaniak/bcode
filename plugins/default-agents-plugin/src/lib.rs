@@ -382,6 +382,8 @@ fn evaluate_tool_request(
                 ),
                 shell: None,
                 uncertain: false,
+                resources: Vec::new(),
+                remember_options: Vec::new(),
             });
         }
     }
@@ -500,6 +502,8 @@ fn evaluate_tool(request: &ServiceRequest) -> ServiceResponse {
             reason: Some(error),
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         }),
     }
 }

@@ -53,6 +53,7 @@ impl PermissionDialogState {
     #[must_use]
     pub fn managed(mut permission: PermissionView, generation: u64, request_id: String) -> Self {
         permission.can_remember = false;
+        permission.remember_options.clear();
         permission.batch = None;
         Self {
             state: SharedState::new(permission),
@@ -68,7 +69,7 @@ impl PermissionDialogState {
         &self.origin
     }
     /// Resolve an already-configured native action through shared policy.
-    pub const fn handle_action(&mut self, action: BmuxAction) -> PermissionDialogOutcome {
+    pub fn handle_action(&mut self, action: BmuxAction) -> PermissionDialogOutcome {
         self.state.handle_action(match action {
             BmuxAction::SelectUp => PermissionAction::SelectUp,
             BmuxAction::SelectDown => PermissionAction::SelectDown,
@@ -112,6 +113,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: can_remember_policy,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         }
     }
 
@@ -201,6 +204,7 @@ mod tests {
                 approved: true,
                 remember: false,
                 apply_to_batch: true,
+                remember_option: None,
                 label: "approve batch",
             })
         );
@@ -210,6 +214,7 @@ mod tests {
                 approved: false,
                 remember: false,
                 apply_to_batch: false,
+                remember_option: None,
                 label: "deny",
             })
         );
@@ -251,9 +256,75 @@ mod tests {
                 approved: true,
                 remember: true,
                 apply_to_batch: false,
+                remember_option: None,
                 label: "remember allow",
             })
         );
         assert_eq!(dialog.activate_action(6), None);
+    }
+
+    fn web_permission(call_count: usize) -> PermissionView {
+        use bcode_session_models::{
+            PermissionRememberOption, PermissionRememberScope, PermissionRuleProposal,
+        };
+        let mut permission = permission_with_batch(false, true);
+        if let Some(batch) = permission.batch.as_mut() {
+            batch.call_count = call_count;
+            batch.call_index = 0;
+        }
+        let rule = |pattern: &str| PermissionRuleProposal {
+            category: "web".to_owned(),
+            pattern: pattern.to_owned(),
+            action: "allow".to_owned(),
+        };
+        permission.resources = vec!["https://cdn.example/a.js".to_owned()];
+        permission.remember_options = vec![
+            PermissionRememberOption {
+                scope: PermissionRememberScope::ExactUrls,
+                rules: vec![rule("https://cdn.example/a.js")],
+            },
+            PermissionRememberOption {
+                scope: PermissionRememberScope::Hosts,
+                rules: vec![rule("https://cdn.example/*")],
+            },
+        ];
+        permission
+    }
+
+    #[test]
+    fn remember_options_approve_and_name_their_scope() {
+        let mut dialog = PermissionDialogState::new(web_permission(1));
+        let labels: Vec<_> = (0..dialog.action_count())
+            .map(|index| {
+                dialog.focus_action(index);
+                dialog.focused_label()
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "approve once",
+                "always allow this URL",
+                "always allow this host",
+                "deny once"
+            ],
+            "a batch of one call offers no batch choices next to remember choices"
+        );
+        assert_eq!(
+            dialog.activate_action(2),
+            Some(PermissionDialogResolution {
+                approved: true,
+                remember: false,
+                apply_to_batch: false,
+                remember_option: Some(1),
+                label: "always allow this host",
+            })
+        );
+        let batched = PermissionDialogState::new(web_permission(3));
+        assert_eq!(
+            batched.action_count(),
+            6,
+            "larger batches keep their batch choices"
+        );
     }
 }

@@ -221,6 +221,8 @@ fn policy(context: &NativeServiceContext) -> ServiceResponse {
             reason: None,
             shell: None,
             uncertain: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         })
     }
 }

@@ -272,6 +272,8 @@ fn non_tool_permission_fixture_items(
         resolved,
         approved,
         can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     };
     [
         ("requested", false, None),
@@ -560,6 +562,8 @@ fn repeated_domain_components_use_stable_semantic_identities() {
         resolved: false,
         approved: None,
         can_remember: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     });
     snapshot.interactions.push(InteractionViewSummary {
         producer_id: None,
@@ -1156,6 +1160,8 @@ fn permission_controls_distinguish_single_batch_and_resolved_history() {
         resolved,
         approved,
         can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     };
 
     let single_containers = permission_request(
@@ -1223,6 +1229,8 @@ fn grouped_permission_renders_per_call_and_apply_to_all_actions() {
         resolved: false,
         approved: None,
         can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     });
 
     let rendered = format!(

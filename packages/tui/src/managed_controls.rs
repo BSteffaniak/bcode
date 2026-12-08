@@ -290,6 +290,8 @@ pub fn approval_permission_view(
         resolved: false,
         approved: None,
         can_remember: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
         // Native harness approvals are not produced by a Bcode plugin.
         producer_plugin_id: None,
     }

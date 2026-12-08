@@ -756,6 +756,8 @@ mod managed_model_filter_tests {
                 remember: false,
                 apply_to_batch: false,
                 batch_id: None,
+                agent_id: "build".into(),
+                remember_rules: Vec::new(),
             },
             TuiEffect::RespondManagedInteraction {
                 generation: 1,
@@ -1218,6 +1220,10 @@ pub enum TuiEffect {
         apply_to_batch: bool,
         /// Authorization batch id when `apply_to_batch` is true.
         batch_id: Option<String>,
+        /// Agent whose permission rules a remembered choice adds to.
+        agent_id: String,
+        /// Permission rules added before the approval (a chosen remember option).
+        remember_rules: Vec<bcode_session_models::PermissionRuleProposal>,
     },
     /// Answer one managed native interaction with a retained response identity.
     ///
@@ -3814,7 +3820,25 @@ impl TuiEffect {
                 remember,
                 apply_to_batch,
                 batch_id,
+                agent_id,
+                remember_rules,
             } => {
+                // A remembered choice adds its rules first, so the approval never runs ahead
+                // of the rules it promises; a rule that cannot be stored still leaves this
+                // approval in effect.
+                for rule in remember_rules {
+                    if let Err(error) = client
+                        .add_permission_rule(
+                            agent_id.clone(),
+                            rule.category,
+                            rule.pattern,
+                            rule.action,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, "remembering a permission choice failed");
+                    }
+                }
                 let result = if apply_to_batch {
                     let Some(batch_id) = batch_id else {
                         return TuiEffectResult::PermissionResolved {

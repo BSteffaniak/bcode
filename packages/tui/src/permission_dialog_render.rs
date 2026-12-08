@@ -38,6 +38,7 @@ pub fn render_permission_dialog(
         risk: &presentation.risk,
         policy_source: permission.policy_source.as_deref(),
         policy_reason: permission.detail.as_deref(),
+        resources: &permission.resources,
         details: &presentation.details,
         raw_details: presentation.raw_details.as_deref(),
         width: area.width.saturating_sub(4),
@@ -111,30 +112,14 @@ impl DockedDialog {
             ),
             rule("╌", theme.border),
         ];
-        let subject = if presentation.details.is_empty() {
-            presentation
-                .raw_details
-                .as_deref()
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        } else {
-            presentation
-                .details
-                .iter()
-                .flat_map(|detail| detail.value.lines().map(str::to_owned).collect::<Vec<_>>())
-                .collect()
-        };
         rows.extend(
-            subject
+            docked_subject(permission, &presentation, width)
                 .into_iter()
-                .take(DOCKED_SUBJECT_ROWS)
                 .map(|line| indented(line, theme.text)),
         );
         rows.push(rule("╌", theme.border));
         rows.push(indented("Do you want to proceed?".to_owned(), theme.text));
-        let buttons = action_buttons(permission.batch.is_some(), permission.can_remember);
+        let buttons = action_buttons(state);
         let focused = state.focused_action_index();
         let mut action_rows = Vec::new();
         if numbered {
@@ -258,10 +243,7 @@ fn modal_frame(theme: &TuiTheme) -> ModalFrame {
 pub fn action_areas(state: &PermissionDialogState, dialog: Rect) -> Vec<Rect> {
     let content = dialog.inset(Insets::new(2, 3, 2, 3));
     let y = content.bottom().saturating_sub(1);
-    let actions = action_buttons(
-        state.permission().batch.is_some(),
-        state.permission().can_remember,
-    );
+    let actions = action_buttons(state);
     ActionRow::new(&actions)
         .spacing(2)
         .action_areas(Rect::new(content.x, y, content.width, 1))
@@ -276,6 +258,7 @@ struct PermissionRowsInput<'a> {
     risk: &'a str,
     policy_source: Option<&'a str>,
     policy_reason: Option<&'a str>,
+    resources: &'a [String],
     details: &'a [PermissionDetail],
     raw_details: Option<&'a str>,
     width: u16,
@@ -328,6 +311,9 @@ fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
         .filter(|reason| !reason.trim().is_empty())
     {
         push_metadata_row(&mut rows, "reason", reason, input.width, &input.theme);
+    }
+    for url in input.resources {
+        push_metadata_row(&mut rows, "fetch", url, input.width, &input.theme);
     }
     rows.push(Line::default());
 
@@ -448,10 +434,7 @@ fn render_actions(
         content.height.saturating_add(4),
     );
     let areas = action_areas(state, dialog);
-    let buttons = action_buttons(
-        state.permission().batch.is_some(),
-        state.permission().can_remember,
-    );
+    let buttons = action_buttons(state);
     let focused = state.focused_action_index();
     let row_area = Rect::new(
         areas.first().map_or(content.x, |area| area.x),
@@ -483,33 +466,98 @@ fn render_actions(
     }
 }
 
-fn action_buttons(has_batch: bool, can_remember_policy: bool) -> Vec<ActionButton> {
-    match (has_batch, can_remember_policy) {
-        (true, true) => vec![
-            ActionButton::new("approve_once", "Approve once"),
-            ActionButton::new("approve_batch", "Approve batch"),
-            ActionButton::new("remember_allow", "Remember allow"),
-            ActionButton::new("deny_once", "Deny once"),
-            ActionButton::new("deny_batch", "Deny batch"),
-            ActionButton::new("remember_deny", "Remember deny"),
-        ],
-        (true, false) => vec![
-            ActionButton::new("approve_once", "Approve once"),
-            ActionButton::new("approve_batch", "Approve batch"),
-            ActionButton::new("deny_once", "Deny once"),
-            ActionButton::new("deny_batch", "Deny batch"),
-        ],
-        (false, true) => vec![
-            ActionButton::new("approve_once", "Approve once"),
-            ActionButton::new("remember_allow", "Remember allow"),
-            ActionButton::new("deny_once", "Deny once"),
-            ActionButton::new("remember_deny", "Remember deny"),
-        ],
-        (false, false) => vec![
-            ActionButton::new("approve", "Approve"),
-            ActionButton::new("deny", "Deny"),
-        ],
+fn action_buttons(state: &PermissionDialogState) -> Vec<ActionButton> {
+    use bcode_tui_components::permission::decision::PermissionChoice;
+    state
+        .choices()
+        .into_iter()
+        .map(|choice| {
+            let id = match choice {
+                PermissionChoice::Approve => "approve".to_owned(),
+                PermissionChoice::ApproveBatch => "approve_batch".to_owned(),
+                PermissionChoice::RememberAllow => "remember_allow".to_owned(),
+                PermissionChoice::RememberOption(index) => format!("remember_option_{index}"),
+                PermissionChoice::Deny => "deny".to_owned(),
+                PermissionChoice::DenyBatch => "deny_batch".to_owned(),
+                PermissionChoice::RememberDeny => "remember_deny".to_owned(),
+            };
+            ActionButton::new(id, capitalized(state.choice_label(choice)))
+        })
+        .collect()
+}
+
+fn capitalized(label: &str) -> String {
+    let mut chars = label.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
+/// The subject rows of a docked dialog: the URLs a request fetches, else its details (or raw
+/// arguments), bounded.
+fn docked_subject(
+    permission: &bcode_session_view_models::PermissionView,
+    presentation: &super::permission_present::PermissionPresentation,
+    width: u16,
+) -> Vec<String> {
+    let subject = if !permission.resources.is_empty() {
+        resource_rows(
+            &permission.resources,
+            width.saturating_sub(1),
+            DOCKED_RESOURCE_ROWS,
+        )
+    } else if presentation.details.is_empty() {
+        presentation
+            .raw_details
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    } else {
+        presentation
+            .details
+            .iter()
+            .flat_map(|detail| detail.value.lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect()
+    };
+    let subject_rows = if permission.resources.is_empty() {
+        DOCKED_SUBJECT_ROWS
+    } else {
+        DOCKED_RESOURCE_ROWS
+    };
+    subject.into_iter().take(subject_rows).collect()
+}
+
+/// Most rows the resources of a request take in a docked dialog.
+const DOCKED_RESOURCE_ROWS: usize = 16;
+
+/// The rows listing the resources a request reaches (URLs it fetches), wrapped to `width`
+/// and bounded to `max_rows` (the last row then counts what is not shown).
+fn resource_rows(resources: &[String], width: u16, max_rows: usize) -> Vec<String> {
+    let width = usize::from(width.max(1));
+    let mut rows = vec![format!(
+        "Fetches {} URL{}:",
+        resources.len(),
+        if resources.len() == 1 { "" } else { "s" }
+    )];
+    for (index, url) in resources.iter().enumerate() {
+        let wrapped = bmux_tui::text::wrap_line_bounded(
+            &Line::raw(url.clone()),
+            bmux_tui::text::TextWrapGeometry::uniform(width.saturating_sub(2).max(1)),
+            bmux_tui::text::TextWrap::Word,
+        );
+        if rows.len() + wrapped.len() > max_rows.saturating_sub(1) {
+            rows.push(format!("… and {} more", resources.len() - index));
+            break;
+        }
+        rows.extend(
+            wrapped
+                .into_iter()
+                .map(|line| format!("  {}", line.plain_text())),
+        );
     }
+    rows
 }
 
 const fn action_styles(theme: &TuiTheme) -> ActionRowStyles {
@@ -571,6 +619,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: true,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 120, 35));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -621,6 +671,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 100, 30));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -660,6 +712,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 100, 30));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -695,6 +749,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         })
     }
 

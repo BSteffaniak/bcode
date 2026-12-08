@@ -861,6 +861,8 @@ async fn hydrate_pending_permissions(
             resolved: false,
             approved: None,
             can_remember: permission.can_remember_policy,
+            resources: permission.resources,
+            remember_options: permission.remember_options,
         });
     }
     Ok(())

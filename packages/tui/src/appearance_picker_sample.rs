@@ -166,6 +166,8 @@ impl SampleBuilder {
                     resolved: false,
                     approved: None,
                     can_remember: false,
+                    resources: Vec::new(),
+                    remember_options: Vec::new(),
                 },
             },
         );

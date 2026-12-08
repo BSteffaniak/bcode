@@ -29,6 +29,9 @@ pub struct PermissionDialogResolution {
     pub remember: bool,
     /// Whether the decision applies to the complete permission batch.
     pub apply_to_batch: bool,
+    /// The chosen remember option (an index into the permission's `remember_options`): the
+    /// approval also adds that option's permission rules.
+    pub remember_option: Option<usize>,
     /// User-facing label for the selected decision.
     pub label: &'static str,
 }
@@ -42,6 +45,25 @@ pub enum PermissionDialogOutcome {
     Resolve(PermissionDialogResolution),
     /// The action is not owned by the permission dialog.
     Ignored,
+}
+
+/// One decision a permission dialog offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionChoice {
+    /// Approve this request (the only approval when nothing else is offered).
+    Approve,
+    /// Approve every request of the batch.
+    ApproveBatch,
+    /// Approve and remember the policy decision.
+    RememberAllow,
+    /// Approve and add the rules of one remember option.
+    RememberOption(usize),
+    /// Deny this request.
+    Deny,
+    /// Deny every request of the batch.
+    DenyBatch,
+    /// Deny and remember the policy decision.
+    RememberDeny,
 }
 
 /// Pending permission dialog state.
@@ -73,30 +95,97 @@ impl PermissionDialogState {
         &self.permission.permission_id
     }
 
+    /// The decisions this checkpoint offers, in order: approvals first, then denials.
+    #[must_use]
+    pub fn choices(&self) -> Vec<PermissionChoice> {
+        let batch = self.batched();
+        let remember = self.permission.can_remember;
+        let mut choices = vec![PermissionChoice::Approve];
+        if batch {
+            choices.push(PermissionChoice::ApproveBatch);
+        }
+        if remember {
+            choices.push(PermissionChoice::RememberAllow);
+        }
+        choices.extend(
+            (0..self.permission.remember_options.len()).map(PermissionChoice::RememberOption),
+        );
+        choices.push(PermissionChoice::Deny);
+        if batch {
+            choices.push(PermissionChoice::DenyBatch);
+        }
+        if remember {
+            choices.push(PermissionChoice::RememberDeny);
+        }
+        choices
+    }
+
+    /// Whether this checkpoint offers batch choices: it belongs to a batch, unless that batch
+    /// is this one call and remember choices are offered (approving or denying the batch would
+    /// only repeat approving or denying the call).
+    #[must_use]
+    pub fn batched(&self) -> bool {
+        self.permission.batch.as_ref().is_some_and(|batch| {
+            batch.call_count > 1 || self.permission.remember_options.is_empty()
+        })
+    }
+
+    /// Whether this checkpoint offers only approve and deny.
+    fn plain(&self) -> bool {
+        !self.batched()
+            && !self.permission.can_remember
+            && self.permission.remember_options.is_empty()
+    }
+
+    /// The label of `choice`.
+    #[must_use]
+    pub fn choice_label(&self, choice: PermissionChoice) -> &'static str {
+        use bcode_session_models::PermissionRememberScope;
+        match choice {
+            PermissionChoice::Approve if self.plain() => "approve",
+            PermissionChoice::Approve => "approve once",
+            PermissionChoice::ApproveBatch => "approve batch",
+            PermissionChoice::RememberAllow => "remember allow",
+            PermissionChoice::RememberOption(index) => {
+                let option = self.permission.remember_options.get(index);
+                let many = option.is_some_and(|option| option.rules.len() > 1);
+                match (option.map(|option| option.scope), many) {
+                    (Some(PermissionRememberScope::Hosts), false) => "always allow this host",
+                    (Some(PermissionRememberScope::Hosts), true) => "always allow these hosts",
+                    (_, false) => "always allow this URL",
+                    (_, true) => "always allow these URLs",
+                }
+            }
+            PermissionChoice::Deny if self.plain() => "deny",
+            PermissionChoice::Deny => "deny once",
+            PermissionChoice::DenyBatch => "deny batch",
+            PermissionChoice::RememberDeny => "remember deny",
+        }
+    }
+
+    fn focused_choice(&self) -> PermissionChoice {
+        self.choices()
+            .get(self.focused_action)
+            .copied()
+            .unwrap_or(PermissionChoice::Deny)
+    }
+
     /// Return whether the focused action should remember the policy decision.
     #[must_use]
-    pub const fn focused_remember(&self) -> bool {
-        match (
-            self.permission.batch.is_some(),
-            self.permission.can_remember,
-            self.focused_action,
-        ) {
-            (true, true, 2 | 5) | (false, true, 1 | 3) => true,
-            (true | false, true | false, _) => false,
-        }
+    pub fn focused_remember(&self) -> bool {
+        matches!(
+            self.focused_choice(),
+            PermissionChoice::RememberAllow | PermissionChoice::RememberDeny
+        )
     }
 
     /// Return whether the focused action applies to the complete authorization batch.
     #[must_use]
-    pub const fn focused_batch(&self) -> bool {
-        match (
-            self.permission.batch.is_some(),
-            self.permission.can_remember,
-            self.focused_action,
-        ) {
-            (true, true, 1 | 4) | (true, false, 1 | 3) => true,
-            (true | false, true | false, _) => false,
-        }
+    pub fn focused_batch(&self) -> bool {
+        matches!(
+            self.focused_choice(),
+            PermissionChoice::ApproveBatch | PermissionChoice::DenyBatch
+        )
     }
 
     /// Return the zero-based focused action index.
@@ -107,38 +196,24 @@ impl PermissionDialogState {
 
     /// Return the currently focused action approval value.
     #[must_use]
-    pub const fn focused_approval(&self) -> bool {
-        match (
-            self.permission.batch.is_some(),
-            self.permission.can_remember,
-        ) {
-            (true, true) => self.focused_action < 3,
-            (true, false) | (false, true) => self.focused_action < 2,
-            (false, false) => self.focused_action == 0,
-        }
+    pub fn focused_approval(&self) -> bool {
+        matches!(
+            self.focused_choice(),
+            PermissionChoice::Approve
+                | PermissionChoice::ApproveBatch
+                | PermissionChoice::RememberAllow
+                | PermissionChoice::RememberOption(_)
+        )
     }
 
     /// Return the currently focused action label.
     #[must_use]
-    pub const fn focused_label(&self) -> &'static str {
-        match (
-            self.permission.batch.is_some(),
-            self.permission.can_remember,
-            self.focused_action,
-        ) {
-            (true | false, true, 0) | (true, false, 0) => "approve once",
-            (true, true | false, 1) => "approve batch",
-            (true, true, 2) | (false, true, 1) => "remember allow",
-            (true, true, 3) | (true, false, 2) | (false, true, 2) => "deny once",
-            (true, true, 4) | (true, false, 3) => "deny batch",
-            (true, true, 5) | (false, true, 3) => "remember deny",
-            (false, false, 0) => "approve",
-            (true | false, true | false, _) => "deny",
-        }
+    pub fn focused_label(&self) -> &'static str {
+        self.choice_label(self.focused_choice())
     }
 
     /// Handle one semantic permission-dialog action.
-    pub const fn handle_action(&mut self, action: PermissionAction) -> PermissionDialogOutcome {
+    pub fn handle_action(&mut self, action: PermissionAction) -> PermissionDialogOutcome {
         match action {
             PermissionAction::SelectUp => {
                 self.focus_previous();
@@ -154,12 +229,9 @@ impl PermissionDialogState {
             PermissionAction::PermissionDeny | PermissionAction::SelectCancel => {
                 PermissionDialogOutcome::Resolve(Self::resolution(false, false, false, "deny"))
             }
-            PermissionAction::SelectConfirm => PermissionDialogOutcome::Resolve(Self::resolution(
-                self.focused_approval(),
-                self.focused_remember(),
-                self.focused_batch(),
-                self.focused_label(),
-            )),
+            PermissionAction::SelectConfirm => {
+                PermissionDialogOutcome::Resolve(self.focused_resolution())
+            }
             PermissionAction::Other => PermissionDialogOutcome::Ignored,
         }
     }
@@ -174,28 +246,37 @@ impl PermissionDialogState {
             approved,
             remember,
             apply_to_batch,
+            remember_option: None,
             label,
+        }
+    }
+
+    fn focused_resolution(&self) -> PermissionDialogResolution {
+        PermissionDialogResolution {
+            approved: self.focused_approval(),
+            remember: self.focused_remember(),
+            apply_to_batch: self.focused_batch(),
+            remember_option: match self.focused_choice() {
+                PermissionChoice::RememberOption(index) => Some(index),
+                _ => None,
+            },
+            label: self.focused_label(),
         }
     }
 
     /// Focus one action by zero-based index and return its resolution.
     #[must_use]
-    pub const fn activate_action(&mut self, index: usize) -> Option<PermissionDialogResolution> {
+    pub fn activate_action(&mut self, index: usize) -> Option<PermissionDialogResolution> {
         if !self.focus_action(index) {
             return None;
         }
-        Some(Self::resolution(
-            self.focused_approval(),
-            self.focused_remember(),
-            self.focused_batch(),
-            self.focused_label(),
-        ))
+        Some(self.focused_resolution())
     }
 
     /// Focus one action by zero-based index.
     ///
     /// Returns whether the requested action exists.
-    pub const fn focus_action(&mut self, index: usize) -> bool {
+    pub fn focus_action(&mut self, index: usize) -> bool {
         if index >= self.action_count() {
             return false;
         }
@@ -204,12 +285,12 @@ impl PermissionDialogState {
     }
 
     /// Focus next action.
-    pub const fn focus_next(&mut self) {
+    pub fn focus_next(&mut self) {
         self.focused_action = self.focused_action.saturating_add(1) % self.action_count();
     }
 
     /// Focus previous action.
-    pub const fn focus_previous(&mut self) {
+    pub fn focus_previous(&mut self) {
         if self.focused_action == 0 {
             self.focused_action = self.action_count().saturating_sub(1);
         } else {
@@ -219,14 +300,7 @@ impl PermissionDialogState {
 
     /// Number of available decisions for this checkpoint.
     #[must_use]
-    pub const fn action_count(&self) -> usize {
-        match (
-            self.permission.batch.is_some(),
-            self.permission.can_remember,
-        ) {
-            (true, true) => 6,
-            (true, false) | (false, true) => 4,
-            (false, false) => 2,
-        }
+    pub fn action_count(&self) -> usize {
+        self.choices().len()
     }
 }

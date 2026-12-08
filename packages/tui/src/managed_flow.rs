@@ -232,12 +232,19 @@ pub fn dispatch_permission_resolution(
                 .batch
                 .as_ref()
                 .map(|batch| batch.batch_id.clone());
+            let remember_rules = resolution
+                .remember_option
+                .and_then(|index| dialog.permission().remember_options.get(index))
+                .map(|option| option.rules.clone())
+                .unwrap_or_default();
             chat.start_effect(TuiEffect::ResolvePermission {
                 permission_id,
                 approved: resolution.approved,
                 remember: resolution.remember,
                 apply_to_batch: resolution.apply_to_batch,
                 batch_id,
+                agent_id: dialog.permission().agent_id.clone(),
+                remember_rules,
             });
             chat.app
                 .set_status(format!("resolving permission: {}", resolution.label));
@@ -693,6 +700,7 @@ mod tests {
                 approved: true,
                 remember: false,
                 apply_to_batch: false,
+                remember_option: None,
                 label: "approve",
             },
         );
@@ -739,6 +747,7 @@ mod tests {
                 approved: false,
                 remember: false,
                 apply_to_batch: false,
+                remember_option: None,
                 label: "deny",
             },
         );

@@ -9037,6 +9037,8 @@ impl SessionView {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         })
     }
 
@@ -11403,6 +11405,8 @@ impl SessionView {
                     resolved: false,
                     approved: None,
                     can_remember: false,
+                    resources: Vec::new(),
+                    remember_options: Vec::new(),
                 };
                 upsert_by(
                     &mut self.snapshot.permissions,
@@ -24759,6 +24763,8 @@ mod tests {
             resolved: false,
             approved: None,
             can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
         }]);
         assert_eq!(view.snapshot().permissions.len(), 1);
 

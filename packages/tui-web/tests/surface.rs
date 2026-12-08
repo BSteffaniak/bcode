@@ -807,6 +807,8 @@ fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
         resolved: false,
         approved: None,
         can_remember: false,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
     };
     snapshot.permissions.push(permission);
     let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();

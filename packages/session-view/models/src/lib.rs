@@ -1569,6 +1569,12 @@ pub struct PermissionView {
     pub approved: Option<bool>,
     /// Whether a remember option is available.
     pub can_remember: bool,
+    /// Resources the request reaches (URLs it fetches).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
+    /// Choices that approve the request and remember it as permission rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remember_options: Vec<bcode_session_models::PermissionRememberOption>,
 }
 
 /// Latest plugin-owned status note visible to renderers.
