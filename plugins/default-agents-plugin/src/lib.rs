@@ -1054,6 +1054,21 @@ read = { "**" = "deny" }
     }
 
     #[test]
+    fn default_profiles_offer_page_tools() {
+        let config = default_config();
+        for agent_id in [BUILD_AGENT, PLAN_AGENT] {
+            let agent = agent_config(&config, agent_id);
+            let tools = active_tools_for(&agent);
+            for tool in ["page_create", "page_update", "page_open"] {
+                assert!(
+                    tools.iter().any(|active| active == tool),
+                    "{agent_id} should offer {tool}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn default_plan_tools_are_plugin_owned_and_disable_writes() {
         let config = default_config();
         let plan = agent_config(&config, PLAN_AGENT);
