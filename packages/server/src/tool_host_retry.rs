@@ -30,6 +30,15 @@ impl PreparationFailure {
             Self::Permanent => "Tool host preparation cannot safely continue",
         }
     }
+
+    /// Stable short class for host failure reporting.
+    pub const fn class(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Unavailable => "unavailable",
+            Self::Permanent => "permanent",
+        }
+    }
 }
 
 fn retry_delay(config: &ToolExecutionConfig, attempt: u64, jitter: u64) -> Duration {
@@ -128,7 +137,7 @@ pub async fn prepare_host_context(
     session_id: crate::SessionId,
     context: &mut crate::RuntimeCommandContext<'_>,
     cancel: &TurnCancelState,
-    working_directory: &std::path::Path,
+    (working_directory, overrides): (&std::path::Path, crate::SessionRuntimeOverrides<'_>),
     config: &ToolExecutionConfig,
     timeout: Duration,
 ) -> Result<Vec<bcode_tool::ToolHostContextEntry>, ToolBatchOutcome> {
@@ -144,9 +153,14 @@ pub async fn prepare_host_context(
                     .map_err(|_| PreparationFailure::Unavailable)?
                     .join(working_directory)
             };
-            crate::invocation_service_host_context(state, session_id, &absolute_directory)
-                .await
-                .map_err(|_| PreparationFailure::Permanent)
+            crate::invocation_service_host_context_with(
+                state,
+                session_id,
+                &absolute_directory,
+                overrides,
+            )
+            .await
+            .map_err(|_| PreparationFailure::Permanent)
         },
         |failure, attempt, delay| retry_notice(state, session_id, failure, attempt, delay),
     );

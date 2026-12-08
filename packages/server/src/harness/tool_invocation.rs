@@ -756,10 +756,14 @@ impl InvocationRunner {
         let mut catalog = UnifiedToolCatalog::new();
         catalog.insert(retained.tool.clone());
         bridge_stage("invoke_context_start");
-        let host_context = invocation_service_host_context(
+        let host_context = invocation_service_host_context_with(
             &self.state,
             self.grant.owner.session_id,
             &self.grant.working_directory,
+            SessionRuntimeOverrides {
+                agent: Some(&self.grant.agent_id),
+                ..SessionRuntimeOverrides::default()
+            },
         )
         .await
         .map_err(|_| ())?;

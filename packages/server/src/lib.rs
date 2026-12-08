@@ -99,6 +99,7 @@ mod client_profiles_tests;
 mod client_tools;
 #[cfg(all(test, unix))]
 mod client_tools_tests;
+mod host_failure_observers;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
 mod session_operations;
@@ -498,6 +499,7 @@ pub struct ServerState {
         StdMutex<BTreeMap<SessionId, bcode_session_models::SessionCategorization>>,
     contextual_plugin_invocations: StdMutex<plugin_context::InvocationRegistry>,
     tool_catalog: tool_catalog::ToolCatalogCache,
+    host_failures: host_failure_observers::HostFailureObservers,
     client_tools: client_tools::ClientToolRegistry,
     request_only_contexts: turn_context::RequestOnlyContexts,
     /// Serializes imports of named files, so two imports of the same conversation cannot both
@@ -2749,6 +2751,7 @@ impl ServerState {
             optional_context: StdMutex::new(BTreeMap::new()),
             advisory_categorizations: StdMutex::new(BTreeMap::new()),
             tool_catalog: tool_catalog::ToolCatalogCache::default(),
+            host_failures: host_failure_observers::HostFailureObservers::default(),
             client_tools: client_tools::ClientToolRegistry::default(),
             request_only_contexts: turn_context::RequestOnlyContexts::default(),
             session_file_imports: Mutex::new(()),
@@ -23930,6 +23933,7 @@ async fn prepare_model_turn_setup(
                         ),
                     )
                     .await;
+                report_tool_discovery_failures(state, Some(session_id), &snapshot);
                 if snapshot.lists.is_empty()
                     && let Some(failure) = snapshot.failure()
                 {
@@ -34162,7 +34166,28 @@ async fn collect_tool_discovery(
     for plugin_id in snapshot.failures.keys() {
         tracing::warn!(%plugin_id, "tool catalog discovery incomplete");
     }
+    report_tool_discovery_failures(state, None, &snapshot);
     snapshot.discovery()
+}
+
+/// Report plugins whose tools could not be discovered. Deduplicated per plugin.
+fn report_tool_discovery_failures(
+    state: &ServerState,
+    session_id: Option<SessionId>,
+    snapshot: &tool_catalog::Snapshot,
+) {
+    for (plugin_id, failure) in &snapshot.failures {
+        state.host_failures.report(
+            &state.plugins,
+            &host_failure_observers::fact(
+                bcode_plugin_sdk::host_failure::HostFailureKind::PluginUnavailable,
+                session_id.map(|session_id| session_id.to_string()),
+                None,
+                Some(plugin_id),
+                failure.class(),
+            ),
+        );
+    }
 }
 
 fn tool_error(output: impl Into<String>) -> ToolInvocationResponse {
@@ -34182,7 +34207,15 @@ async fn invocation_service_routes(
     state: &ServerState,
     session_id: SessionId,
 ) -> Vec<ServerInvocationServiceRoute> {
-    let mut routes = provider_invocation_service_routes(state, session_id).await;
+    let selection = session_model_selection(state, session_id).await;
+    invocation_service_routes_for(state, selection)
+}
+
+fn invocation_service_routes_for(
+    state: &ServerState,
+    selection: SessionModelSelection,
+) -> Vec<ServerInvocationServiceRoute> {
+    let mut routes = provider_invocation_service_routes(state, selection);
     // Host-owned application route: no plugin discovery or provider fallback.
     routes.push(ServerInvocationServiceRoute {
         advertised: bcode_tool::ToolInvocationServiceRoute {
@@ -34243,11 +34276,10 @@ async fn invocation_service_routes(
     routes
 }
 
-async fn provider_invocation_service_routes(
+fn provider_invocation_service_routes(
     state: &ServerState,
-    session_id: SessionId,
+    selection: SessionModelSelection,
 ) -> Vec<ServerInvocationServiceRoute> {
-    let selection = session_model_selection(state, session_id).await;
     let target_plugin_id = selection.provider_plugin_id.or_else(|| {
         state
             .plugins
@@ -34331,13 +34363,86 @@ fn artifact_host_context_entry(root: &Path) -> bcode_tool::ToolHostContextEntry 
     }
 }
 
+/// Turn-scoped runtime facts a caller has already resolved for tool preparation.
+///
+/// Absent facts fall back to the session's current selection.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SessionRuntimeOverrides<'a> {
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) provider_plugin: Option<&'a str>,
+    pub(crate) model: Option<&'a str>,
+}
+
+impl<'a> SessionRuntimeOverrides<'a> {
+    /// Overrides captured immutably in a turn's execution options.
+    fn from_execution(
+        execution: &'a bcode_session_models::TurnExecutionOptions,
+        agent_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            agent: agent_id.or(execution.agent_profile.as_deref()),
+            provider_plugin: execution.provider_plugin_id.as_deref(),
+            model: execution.model_id.as_deref(),
+        }
+    }
+}
+
+/// Session runtime facts for tool preparation. Uses only the cached model selection and
+/// the session actor's current agent; it never enumerates profiles or providers.
+async fn session_runtime_host_context_entry(
+    state: &ServerState,
+    session_id: SessionId,
+    selection: &SessionModelSelection,
+    overrides: SessionRuntimeOverrides<'_>,
+) -> bcode_tool::ToolHostContextEntry {
+    let agent_id = match overrides.agent {
+        Some(agent_id) => Some(agent_id.to_owned()),
+        None => state
+            .sessions
+            .current_agent_selection(session_id)
+            .await
+            .ok()
+            .flatten(),
+    };
+    bcode_tool::ToolSessionRuntimeContext {
+        session_id: session_id.to_string(),
+        agent_id,
+        provider_plugin_id: overrides
+            .provider_plugin
+            .map(str::to_owned)
+            .or_else(|| selection.provider_plugin_id.clone()),
+        model_id: overrides
+            .model
+            .map(str::to_owned)
+            .or_else(|| selection.model_id.clone()),
+    }
+    .host_context_entry()
+}
+
 async fn invocation_service_host_context(
     state: &ServerState,
     session_id: SessionId,
     working_directory: &Path,
 ) -> Result<Vec<bcode_tool::ToolHostContextEntry>, String> {
-    let routes = invocation_service_routes(state, session_id)
-        .await
+    invocation_service_host_context_with(
+        state,
+        session_id,
+        working_directory,
+        SessionRuntimeOverrides::default(),
+    )
+    .await
+}
+
+async fn invocation_service_host_context_with(
+    state: &ServerState,
+    session_id: SessionId,
+    working_directory: &Path,
+    overrides: SessionRuntimeOverrides<'_>,
+) -> Result<Vec<bcode_tool::ToolHostContextEntry>, String> {
+    let selection = session_model_selection(state, session_id).await;
+    let session_runtime =
+        session_runtime_host_context_entry(state, session_id, &selection, overrides).await;
+    let routes = invocation_service_routes_for(state, selection)
         .into_iter()
         .map(|route| route.advertised)
         .collect::<Vec<_>>();
@@ -34348,6 +34453,7 @@ async fn invocation_service_host_context(
             payload: serde_json::to_value(routes).unwrap_or(serde_json::Value::Null),
         },
         workspace_host_context_entry(working_directory, Some(&session_id.to_string()))?,
+        session_runtime,
     ];
     if let Some(cli) = &state.bcode_cli {
         let launch = state
@@ -34479,6 +34585,68 @@ impl<'a> ServerToolInvoker<'a> {
     }
 }
 
+impl ServerToolInvoker<'_> {
+    /// Report a failed plugin tool transport unless the invocation was cancelled, and
+    /// convert it into the error result the model sees.
+    fn report_transport_failure(
+        &self,
+        scope: &InvocationScope,
+        tool_name: &str,
+        plugin_id: &str,
+        failure: ToolTransportFailure,
+    ) -> ToolInvocationResponse {
+        if !self.cancel_state.is_cancelled() && scope.accepts_work() {
+            self.state.host_failures.report(
+                &self.state.plugins,
+                &host_failure_observers::fact(
+                    failure.kind,
+                    Some(self.session_id.to_string()),
+                    Some(tool_name),
+                    Some(plugin_id),
+                    &failure.class,
+                ),
+            );
+        }
+        tool_error(failure.message)
+    }
+
+    /// Report a failed plugin preparation to host failure observers. Schema validation runs
+    /// only on this failure path, so successful preparations pay nothing.
+    fn report_preparation_failure(
+        &self,
+        tool: &RegisteredTool,
+        plugin_id: &str,
+        request: &ToolPreparationRequest,
+        error: &bcode_plugin::PluginServiceCallError,
+    ) {
+        if self.cancel_state.is_cancelled()
+            || matches!(
+                error,
+                bcode_plugin::PluginServiceCallError::Invoke(
+                    bcode_plugin::PluginLoadError::InvocationCancelled { .. }
+                )
+            )
+        {
+            return;
+        }
+        let schema_ok = host_failure_observers::arguments_match_schema(
+            &tool.definition.input_schema,
+            &request.invocation.arguments,
+        );
+        let (kind, class) = host_failure_observers::classify_preparation_error(error, schema_ok);
+        self.state.host_failures.report(
+            &self.state.plugins,
+            &host_failure_observers::fact(
+                kind,
+                Some(self.session_id.to_string()),
+                Some(&request.invocation.tool_name),
+                Some(plugin_id),
+                &class,
+            ),
+        );
+    }
+}
+
 impl ToolInvoker for ServerToolInvoker<'_> {
     fn prepare_tool<'a>(
         &'a self,
@@ -34516,9 +34684,12 @@ impl ToolInvoker for ServerToolInvoker<'_> {
                     self.plugin_scope(&request.invocation.invocation_id).await,
                 )
                 .await
-                .map_err(|error| RuntimeError::ToolPreparation {
-                    tool_name: request.invocation.tool_name.clone(),
-                    message: error.to_string(),
+                .map_err(|error| {
+                    self.report_preparation_failure(tool, plugin_id, &request, &error);
+                    RuntimeError::ToolPreparation {
+                        tool_name: request.invocation.tool_name.clone(),
+                        message: error.to_string(),
+                    }
                 })?;
             tool_policy_authorization_metadata(
                 &preparation.authorization,
@@ -34640,14 +34811,16 @@ async fn invoke_server_registered_tool(
         !invoker.persist_lifecycle,
         invoker.invocation_provenance.as_ref(),
     );
-    let result = if let Some(provenance) = &invoker.invocation_provenance {
+    let result = match if let Some(provenance) = &invoker.invocation_provenance {
         HOST_TOOL_INVOCATION_PROVENANCE
             .scope(provenance.clone(), transport)
             .await
     } else {
         transport.await
-    }
-    .unwrap_or_else(tool_error);
+    } {
+        Ok(result) => result,
+        Err(failure) => invoker.report_transport_failure(scope, &call.name, plugin_id, failure),
+    };
     if invoker.cancel_state.is_cancelled() || !scope.accepts_work() {
         let _ = scope.turn().control().begin_cancellation();
         if invoker.persist_lifecycle {
@@ -36701,12 +36874,19 @@ fn execute_model_tool_batch_with_catalog<'a>(
         else {
             return ToolBatchOutcome::PreparationFailed;
         };
+        let agent_id = match &execution.agent_profile {
+            Some(profile) => profile.clone(),
+            None => session_agent_selection(state, session_id).await,
+        };
         let host_context = match tool_host_retry::prepare_host_context(
             state,
             session_id,
             command_context,
             cancel_state.as_ref(),
-            &working_directory,
+            (
+                &working_directory,
+                SessionRuntimeOverrides::from_execution(execution, Some(&agent_id)),
+            ),
             &retry_config,
             Duration::from_millis(tool_execution.preparation_timeout_ms.get()),
         )
@@ -36729,6 +36909,7 @@ fn execute_model_tool_batch_with_catalog<'a>(
             catalog,
             working_directory,
             host_context,
+            agent_id,
         )
         .await
     })
@@ -36739,6 +36920,7 @@ fn dispatch_prepared_model_tool_batch<'a>(
     catalog: UnifiedToolCatalog,
     working_directory: PathBuf,
     host_context: Vec<bcode_tool::ToolHostContextEntry>,
+    agent_id: String,
 ) -> ProviderCallFuture<'a, tool_host_retry::ToolBatchOutcome> {
     let (
         state,
@@ -36753,7 +36935,6 @@ fn dispatch_prepared_model_tool_batch<'a>(
     let tool_policy = execution.tools;
     let permission_mode = execution.permission_mode;
     let allow_user_questions = execution.allow_user_questions;
-    let profile = execution.agent_profile.clone();
     Box::pin(async move {
         let sink_capacity = calls.len().saturating_mul(256).max(1_024);
         let (sink, sink_receiver) = SessionInvocationSink::new(sink_capacity);
@@ -36766,7 +36947,6 @@ fn dispatch_prepared_model_tool_batch<'a>(
         let invoker =
             ServerToolInvoker::new(state, session_id, &working_directory, cancel_state.as_ref())
                 .for_production_batch(output_positions);
-        let agent_id = profile.unwrap_or(session_agent_selection(state, session_id).await);
         let coordinator = ServerAuthorizationCoordinator {
             allow_user_questions,
             ..ServerAuthorizationCoordinator::new(
@@ -36905,6 +37085,7 @@ where
             continue;
         }
         let result = result.expect("checked result presence");
+        report_runtime_tool_failure(state, session_id, &call, result.as_ref().err());
         let runtime_error = result.as_ref().err().map(ToString::to_string);
         let (progress_output, progress_is_error) = result.as_ref().map_or_else(
             |_| (runtime_error.as_deref().unwrap_or_default(), true),
@@ -36986,6 +37167,33 @@ where
     } else {
         ToolBatchOutcome::Completed
     }
+}
+
+/// Report runtime-detected tool failures that no tool owner observed.
+fn report_runtime_tool_failure(
+    state: &ServerState,
+    session_id: SessionId,
+    call: &bcode_model::ToolCall,
+    error: Option<&RuntimeError>,
+) {
+    use bcode_plugin_sdk::host_failure::HostFailureKind;
+    let (kind, class) = match error {
+        Some(RuntimeError::ToolNotFound(_)) => (HostFailureKind::UnknownTool, "not_offered"),
+        Some(RuntimeError::ToolPreparationTimeout { .. }) => {
+            (HostFailureKind::InvocationFailed, "preparation_timeout")
+        }
+        _ => return,
+    };
+    state.host_failures.report(
+        &state.plugins,
+        &host_failure_observers::fact(
+            kind,
+            Some(session_id.to_string()),
+            Some(&call.name),
+            None,
+            class,
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -38793,7 +39001,7 @@ async fn invoke_plugin_tool_transport(
     invocation_scope: Option<&InvocationScope>,
     route_canonical_events_to_scope: bool,
     invocation_provenance: Option<&PluginInvocationScope>,
-) -> Result<ToolInvocationResponse, String> {
+) -> Result<ToolInvocationResponse, ToolTransportFailure> {
     if cancel_state.is_cancelled() {
         return Ok(ToolInvocationResponse {
             output: "tool cancelled before invocation".to_string(),
@@ -38887,7 +39095,7 @@ async fn invoke_plugin_tool_transport(
             Some(bridge),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ToolTransportFailure::runtime(&error))?;
     let tool_work_id = WorkId::new(format!("tool_{}", call.id));
     let _ = state
         .runtime_work
@@ -38963,7 +39171,7 @@ async fn invoke_plugin_tool_transport(
             }
             _ = bridge_resolutions.next(), if !bridge_resolutions.is_empty() => {}
             event = invocation.next_event() => {
-                match event.map_err(|error| error.to_string())? {
+                match event.map_err(|error| ToolTransportFailure::runtime(&error))? {
                     StreamingServiceInvocationEvent::Event(payload) => {
                         if !cancel_state.is_cancelled() {
                             if let Ok(lifecycle) = serde_json::from_slice::<
@@ -39039,7 +39247,7 @@ async fn invoke_plugin_tool_transport(
                         }
                     }
                     StreamingServiceInvocationEvent::Response(response) => {
-                        break response.map_err(|error| error.to_string())?;
+                        break response.map_err(|error| ToolTransportFailure::runtime(&error))?;
                     }
                 }
             }
@@ -39099,9 +39307,67 @@ async fn invoke_plugin_tool_transport(
     if let Some(scope) = invocation_scope {
         let _ = scope.unregister_cancellation();
     }
-    let response: ToolInvocationResponse =
-        bcode_plugin::decode_service_response(response).map_err(|error| error.to_string())?;
+    let response: ToolInvocationResponse = bcode_plugin::decode_service_response(response)
+        .map_err(|error| ToolTransportFailure::service(&error))?;
     Ok(response)
+}
+
+/// Failed plugin tool transport, with a stable class for host failure observers.
+#[derive(Debug)]
+struct ToolTransportFailure {
+    kind: bcode_plugin_sdk::host_failure::HostFailureKind,
+    class: String,
+    message: String,
+}
+
+impl ToolTransportFailure {
+    fn runtime(error: &bcode_plugin::PluginLoadError) -> Self {
+        Self {
+            kind: bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
+            class: host_failure_observers::plugin_load_error_class(error).to_owned(),
+            message: error.to_string(),
+        }
+    }
+
+    fn service(error: &bcode_plugin::PluginServiceCallError) -> Self {
+        let (kind, class) = match error {
+            bcode_plugin::PluginServiceCallError::Service { code, .. }
+                if host_failure_observers::is_argument_rejection_code(code) =>
+            {
+                (
+                    bcode_plugin_sdk::host_failure::HostFailureKind::ArgumentsRejected,
+                    code.clone(),
+                )
+            }
+            bcode_plugin::PluginServiceCallError::Service { .. } => (
+                bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
+                "service_error".to_owned(),
+            ),
+            bcode_plugin::PluginServiceCallError::Invoke(error) => (
+                bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
+                host_failure_observers::plugin_load_error_class(error).to_owned(),
+            ),
+            _ => (
+                bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
+                "protocol".to_owned(),
+            ),
+        };
+        Self {
+            kind,
+            class,
+            message: error.to_string(),
+        }
+    }
+}
+
+impl From<String> for ToolTransportFailure {
+    fn from(message: String) -> Self {
+        Self {
+            kind: bcode_plugin_sdk::host_failure::HostFailureKind::InvocationFailed,
+            class: "internal".to_owned(),
+            message,
+        }
+    }
 }
 
 async fn append_tool_exchange_requested_event(
@@ -78045,6 +78311,7 @@ library = "libbcode_shell_plugin.dylib"
             None,
         )
         .await
+        .map_err(|failure| failure.message)
     }
 
     #[cfg(unix)]

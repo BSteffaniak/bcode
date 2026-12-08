@@ -107,6 +107,58 @@ pub struct ToolBcodeRuntimeContext {
     pub session_id: String,
 }
 
+/// Host-context schema identifying the session, agent profile, and model serving an invocation.
+pub const TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA: &str = "bcode.session-runtime";
+/// Current session runtime host-context schema version.
+pub const TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION: u32 = 1;
+
+/// Session runtime selection in effect when the host prepares an invocation.
+///
+/// These are descriptive facts for tool owners; they never confer authority. Optional
+/// fields are absent when the host has not resolved them for the invocation. Readers
+/// ignore fields they do not recognize so later versions of this schema may add facts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSessionRuntimeContext {
+    /// Session that owns the invocation.
+    pub session_id: String,
+    /// Agent profile identifier selected for the turn, such as `build` or `plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Model-provider plugin selected for the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_plugin_id: Option<String>,
+    /// Provider-neutral model identifier selected for the turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+}
+
+impl ToolSessionRuntimeContext {
+    /// Encode this context as a host-context entry.
+    #[must_use]
+    pub fn host_context_entry(&self) -> ToolHostContextEntry {
+        ToolHostContextEntry {
+            schema: TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA.to_owned(),
+            schema_version: TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION,
+            payload: serde_json::to_value(self).unwrap_or(serde_json::Value::Null),
+        }
+    }
+
+    /// Find and decode the session runtime context among preparation host-context entries.
+    ///
+    /// Returns `None` when no entry with a supported schema version is present or the
+    /// payload does not decode.
+    #[must_use]
+    pub fn from_host_context(entries: &[ToolHostContextEntry]) -> Option<Self> {
+        entries
+            .iter()
+            .find(|entry| {
+                entry.schema == TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA
+                    && entry.schema_version == TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION
+            })
+            .and_then(|entry| serde_json::from_value(entry.payload.clone()).ok())
+    }
+}
+
 /// Opaque host-issued nested service route available to a prepared invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInvocationServiceRoute {

@@ -12,6 +12,7 @@ pub mod composer;
 pub mod definition;
 pub mod generation;
 pub mod harness;
+pub mod host_failure;
 pub mod interaction;
 pub mod interaction_application;
 pub mod milestones;
