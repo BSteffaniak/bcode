@@ -211,6 +211,7 @@ dynamic_repository_context = true
 agent_suffix = true
 user_authority = true # explicit user overrides of contextual workflow guidance
 skill_catalog = true
+plugin_contributions = true # guidance sections from enabled plugins
 ```
 
 Behavior:
@@ -226,6 +227,7 @@ Behavior:
 * Git status is generated repository context and remains bounded by default through configurable `system_prompt.git_status_max_chars`. There is no hidden aggregate cap on dynamic repository context.
 * Historical tool-call fallback text remains bounded through configurable `model.tool_output.fallback_argument_chars` (default `6000`) without changing canonical stored arguments.
 * `system_prompt.sections.skill_catalog = false` disables catalog injection even if `[skills.prompt]` is enabled.
+* `system_prompt.sections.plugin_contributions` adds sections that enabled plugins contribute through `bcode.prompt-contribution/v1`, such as when to use their tools, after the agent's own instructions and in plugin-id order. Only loaded, enabled plugins contribute; each is told the turn's agent profile and offered tools and may decline, and sections over their size bounds are dropped. Set it to `false` to leave all plugin sections out.
 * `skills.enabled = false` disables skill discovery and therefore disables the skill catalog.
 * `skills.prompt.catalog = "off"` disables only the prompt catalog while keeping skills available elsewhere.
 

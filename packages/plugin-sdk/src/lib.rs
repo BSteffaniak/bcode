@@ -16,6 +16,7 @@ pub mod host_failure;
 pub mod interaction;
 pub mod interaction_application;
 pub mod milestones;
+pub mod prompt_contribution;
 pub mod settled_turn;
 /// Human-friendly path presentation helpers.
 pub use bcode_path_display as path;

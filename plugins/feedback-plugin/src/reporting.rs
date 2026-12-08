@@ -282,6 +282,32 @@ struct DetachArgs {
     reason: Option<String>,
 }
 
+/// The system-prompt guidance for `feedback.report`.
+const PROMPT_GUIDANCE: &str = "\
+When bcode itself gets in your way, call feedback.report once and carry on with the task; it \
+returns at once and needs no follow-up. Report when instructions or docs mention a tool or \
+capability you were not given, a tool fails in a way that looks like a bcode bug, tool output is \
+confusing, truncated or misleading, you had to repeat a workaround, or permissions blocked you. \
+Do not report problems in the user's own code, provider or network outages, or anything the \
+person said (feedback.record is for their words). Never include secrets; quote user code only as \
+a minimal snippet.";
+
+/// Sections the feedback plugin adds to a turn's system prompt: guidance for `feedback.report`
+/// when the turn offers it and agent reports are on, otherwise nothing.
+#[must_use]
+pub fn prompt_sections(
+    request: &bcode_plugin_sdk::prompt_contribution::PromptContributionRequest,
+    agent_reports_on: bool,
+) -> Vec<bcode_plugin_sdk::prompt_contribution::PromptSection> {
+    if !agent_reports_on || !request.offers(REPORT) {
+        return Vec::new();
+    }
+    vec![bcode_plugin_sdk::prompt_contribution::PromptSection::new(
+        "Reporting problems with bcode",
+        PROMPT_GUIDANCE,
+    )]
+}
+
 /// `feedback.report`'s description: when to report, what not to report, and the rules.
 const REPORT_DESCRIPTION: &str = "\
 Report friction you yourself hit with this application (bcode, or the host app embedding you). \
@@ -364,4 +390,29 @@ pub fn definitions(id: &Value, include_report: bool) -> Vec<ToolDefinition> {
         ),
     ]);
     definitions
+}
+
+#[cfg(test)]
+mod tests {
+    use bcode_plugin_sdk::prompt_contribution::PromptContributionRequest;
+
+    use super::{REPORT, prompt_sections};
+
+    fn request(tools: &[&str]) -> PromptContributionRequest {
+        PromptContributionRequest {
+            session_id: "s".into(),
+            agent_id: Some("build".into()),
+            offered_tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn guidance_is_offered_only_with_the_tool_and_while_reports_are_on() {
+        let sections = prompt_sections(&request(&[REPORT, "shell.run"]), true);
+        assert_eq!(sections.len(), 1);
+        assert!(sections[0].is_within_bounds());
+        assert!(sections[0].text.contains("feedback.report"));
+        assert_eq!(prompt_sections(&request(&["shell.run"]), true), Vec::new());
+        assert_eq!(prompt_sections(&request(&[REPORT]), false), Vec::new());
+    }
 }

@@ -350,9 +350,31 @@ impl RustPlugin for FeedbackPlugin {
             },
             bcode_tool::TOOL_SERVICE_INTERFACE_ID => tools::invoke(self, &context),
             bcode_plugin_sdk::host_failure::INTERFACE_ID => self.observe_failure(&context),
+            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => prompt_contribution(&context),
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }
     }
+}
+
+/// Guidance for `feedback.report` in the system prompt of turns that offer it, unless
+/// configuration turns agent reports off.
+fn prompt_contribution(context: &NativeServiceContext) -> ServiceResponse {
+    use bcode_plugin_sdk::prompt_contribution::{
+        OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse,
+    };
+    let sections = match (
+        context.request.operation.as_str(),
+        context.request.payload_json::<PromptContributionRequest>(),
+    ) {
+        (OP_CONTRIBUTE, Ok(request)) => reporting::prompt_sections(
+            &request,
+            !policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY),
+        ),
+        _ => Vec::new(),
+    };
+    ServiceResponse::json(&PromptContributionResponse { sections }).unwrap_or_else(|_| {
+        ServiceResponse::error("encode_failed", "feedback response encoding failed")
+    })
 }
 
 /// What to do when a Bcode cannot write the intake session, from the plugin configuration.

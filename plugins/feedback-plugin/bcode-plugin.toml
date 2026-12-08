@@ -21,6 +21,12 @@ description  = "Files host-observed tool and plugin failures as detector reports
 interface_id = "bcode.host-failure-observer/v1"
 name         = "Feedback Detectors"
 
+[[services]]
+class        = "control"
+description  = "Tells agents when to report problems with bcode, while feedback.report is offered"
+interface_id = "bcode.prompt-contribution/v1"
+name         = "Feedback Reporting Guidance"
+
 [concurrency]
 max  = 1
 type = "limited"

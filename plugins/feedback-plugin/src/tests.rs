@@ -738,3 +738,27 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
     // A detector report without a session is only held by the daily cap.
     assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
 }
+
+#[test]
+fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
+    use bcode_plugin_sdk::prompt_contribution::{
+        INTERFACE_ID, OP_CONTRIBUTE, PromptContributionRequest, PromptContributionResponse,
+    };
+    let (_dir, mut plugin) = plugin();
+    let request = PromptContributionRequest {
+        session_id: "s".into(),
+        agent_id: Some("build".into()),
+        offered_tools: vec!["feedback.report".into()],
+    };
+    let mut ask = |config: Value| -> PromptContributionResponse {
+        let response = plugin.invoke_service(context_with_config(
+            INTERFACE_ID,
+            OP_CONTRIBUTE,
+            &request,
+            config,
+        ));
+        serde_json::from_slice(&response.payload).unwrap()
+    };
+    assert_eq!(ask(Value::Null).sections.len(), 1);
+    assert_eq!(ask(json!({"agent_reports": "off"})).sections, Vec::new());
+}

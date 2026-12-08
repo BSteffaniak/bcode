@@ -1510,6 +1510,9 @@ pub struct SystemPromptSectionsConfig {
     /// Apply model-scoped prompt-profile text.
     #[serde(default = "default_true")]
     pub model_profile: bool,
+    /// Include sections contributed by enabled plugins, such as guidance for their tools.
+    #[serde(default = "default_true")]
+    pub plugin_contributions: bool,
 }
 
 impl Default for SystemPromptSectionsConfig {
@@ -1532,6 +1535,7 @@ impl Default for SystemPromptSectionsConfig {
             user_authority: true,
             skill_catalog: true,
             model_profile: true,
+            plugin_contributions: true,
         }
     }
 }

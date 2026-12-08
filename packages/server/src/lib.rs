@@ -102,6 +102,7 @@ mod client_tools_tests;
 mod host_failure_observers;
 #[cfg(all(test, unix))]
 mod permission_mode_tests;
+mod prompt_contributions;
 mod session_operations;
 mod session_search_operations;
 mod settled_turn_observers;
@@ -30896,6 +30897,8 @@ async fn prepare_static_model_turn_context_inner(
     } else {
         collect_tool_definitions(state).await
     };
+    let available_tool_names: Vec<String> =
+        agent_tools.iter().map(|tool| tool.name.clone()).collect();
     let agent_context = Box::pin(agent_context_with_tools(
         state,
         session_id,
@@ -30903,6 +30906,18 @@ async fn prepare_static_model_turn_context_inner(
         agent_tools,
     ))
     .await;
+    let plugin_guidance = if config.system_prompt.sections.plugin_contributions {
+        let offered = offered_tool_names(
+            execution,
+            agent_context
+                .as_ref()
+                .and_then(|context| context.enabled_tools.clone())
+                .unwrap_or(available_tool_names),
+        );
+        prompt_contributions::collect(state, session_id, &agent_id, offered).await
+    } else {
+        None
+    };
     state.metrics.record_histogram_with_labels(
         "model.turn.static_context.agent_duration_ms",
         agent_timer.elapsed_ms(),
@@ -31105,6 +31120,7 @@ async fn prepare_static_model_turn_context_inner(
         agent_context
             .as_ref()
             .and_then(|context| context.system_prompt_suffix.as_deref()),
+        plugin_guidance.as_deref(),
         Some(&skill_catalog),
     );
     #[cfg(test)]
@@ -33110,12 +33126,43 @@ Tool and safety rules:
 
 const REPOSITORY_INVARIANTS_FILE: &str = "INVARIANTS.md";
 
+/// The names of the tools a turn offers the model: the agent's tools, narrowed by the turn's
+/// allowlist, or none when the turn disables tools.
+fn offered_tool_names(
+    execution: &bcode_session_models::TurnExecutionOptions,
+    agent_tools: Vec<String>,
+) -> Vec<String> {
+    if execution.tools == bcode_session_models::TurnToolPolicy::Disabled {
+        return Vec::new();
+    }
+    match &execution.tool_allowlist {
+        Some(allowlist) => agent_tools
+            .into_iter()
+            .filter(|tool| allowlist.contains(tool))
+            .collect(),
+        None => agent_tools,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offered_tools_follow_the_turns_tool_policy() {
+    let tools = vec!["feedback.report".to_owned(), "shell.run".to_owned()];
+    let mut execution = bcode_session_models::TurnExecutionOptions::default();
+    assert_eq!(offered_tool_names(&execution, tools.clone()), tools);
+    execution.tool_allowlist = Some(vec!["shell.run".to_owned()]);
+    assert_eq!(offered_tool_names(&execution, tools.clone()), ["shell.run"]);
+    execution.tools = bcode_session_models::TurnToolPolicy::Disabled;
+    assert_eq!(offered_tool_names(&execution, tools), Vec::<String>::new());
+}
+
 fn build_coding_system_prompt_parts(
     cwd: &Path,
     repository_root: Option<&Path>,
     config: &bcode_config::SystemPromptConfig,
     include_full_invariants: bool,
     agent_prompt_suffix: Option<&str>,
+    plugin_guidance: Option<&str>,
     skill_catalog: Option<&str>,
 ) -> (String, String) {
     let (stable_context, dynamic_context) = build_repository_context_parts(
@@ -33156,6 +33203,13 @@ fn build_coding_system_prompt_parts(
     {
         stable.push_str("\n\nAgent-specific instructions:\n");
         stable.push_str(suffix.trim());
+    }
+    if config.sections.plugin_contributions
+        && let Some(guidance) = plugin_guidance
+        && !guidance.trim().is_empty()
+    {
+        stable.push_str("\n\nPlugin guidance:\n\n");
+        stable.push_str(guidance.trim());
     }
 
     let mut dynamic_sections = Vec::new();
@@ -66758,8 +66812,29 @@ library = "test"
             &bcode_config::SystemPromptConfig::default(),
             true,
             Some("agent suffix"),
+            Some("Reporting problems:\nReport friction with feedback.report."),
             Some("<skills />"),
         );
+        let suffix_at = stable.find("agent suffix").expect("agent suffix");
+        let guidance_at = stable
+            .find("Plugin guidance:\n\nReporting problems:")
+            .expect("plugin guidance");
+        assert!(
+            guidance_at > suffix_at,
+            "plugin guidance follows the agent's own instructions"
+        );
+        let mut without = bcode_config::SystemPromptConfig::default();
+        without.sections.plugin_contributions = false;
+        let (stable_without, _) = build_coding_system_prompt_parts(
+            &cwd,
+            None,
+            &without,
+            false,
+            None,
+            Some("Reporting problems:\nReport friction with feedback.report."),
+            None,
+        );
+        assert!(!stable_without.contains("Plugin guidance"));
 
         assert!(stable.contains(DEFAULT_CODING_SYSTEM_PROMPT));
         assert!(stable.contains("Repository invariants:"));
@@ -66987,6 +67062,7 @@ library = "test"
                 &config,
                 false,
                 None,
+                None,
                 Some("skill catalog"),
             );
             for replacement in [None, Some("replacement".to_owned()), Some(String::new())] {
@@ -67026,7 +67102,8 @@ library = "test"
             ..bcode_config::SystemPromptConfig::default()
         };
 
-        let (stable, _) = build_coding_system_prompt_parts(&cwd, None, &config, false, None, None);
+        let (stable, _) =
+            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None);
         let datetime = format_datetime_context("2026-01-02T03:04:05+00:00", "UTC", "+00:00");
 
         assert!(stable.starts_with("custom base"));
@@ -67058,6 +67135,7 @@ library = "test"
             true,
             None,
             None,
+            None,
         );
 
         assert!(stable.contains(agents.trim()));
@@ -67075,7 +67153,8 @@ library = "test"
             ..bcode_config::SystemPromptConfig::default()
         };
 
-        let (stable, _) = build_coding_system_prompt_parts(&cwd, None, &config, true, None, None);
+        let (stable, _) =
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
 
         assert!(stable.contains("[truncated]"));
         assert!(stable.contains("Repository invariants truncated"));
@@ -67096,7 +67175,7 @@ library = "test"
         config.sections.skill_catalog = false;
 
         let (stable, dynamic) =
-            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None);
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
 
         assert!(stable.starts_with("custom base"));
         assert!(stable.contains("Repository invariants:"));
@@ -67110,7 +67189,8 @@ library = "test"
         let mut config = bcode_config::SystemPromptConfig::default();
         config.sections.repository_invariants = false;
 
-        let (stable, _) = build_coding_system_prompt_parts(&cwd, None, &config, true, None, None);
+        let (stable, _) =
+            build_coding_system_prompt_parts(&cwd, None, &config, true, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));
         assert!(stable.contains("Stable repository context:"));
@@ -67143,7 +67223,8 @@ library = "test"
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let config = bcode_config::SystemPromptConfig::default();
 
-        let (stable, _) = build_coding_system_prompt_parts(&cwd, None, &config, false, None, None);
+        let (stable, _) =
+            build_coding_system_prompt_parts(&cwd, None, &config, false, None, None, None);
 
         assert!(!stable.contains("Repository invariants:"));
         assert!(!stable.contains("Shared rendering remains renderer-neutral"));
