@@ -1,0 +1,331 @@
+//! Page blocks: agent-authored HTML pages in the transcript (inline `page` fences of
+//! messages and pages embedded by plugin visuals).
+//!
+//! A page block is one asynchronous visual slot ([`VisualSlotRequest::Page`]): host-side
+//! workers load the page and lay it out at the block's width outside drawing, and accept a
+//! [`PageRendering`] (the `bmux_html` layout snapshot plus rasterized islands) for the slot.
+//! The block then paints the snapshot with `bmux_html_view`, so painting, link hit regions
+//! and selection come from the one retained snapshot.
+//!
+//! * **Rows.** A block shows the accepted snapshot at its full height. Until a snapshot for
+//!   the current width is accepted it reserves the rows of the last accepted snapshot (after
+//!   a resize), or [`PLACEHOLDER_ROWS`] rows, and shows a placeholder. When the snapshot
+//!   arrives the unit is re-measured; the transcript re-anchors on stable unit identity.
+//! * **Fallback.** Pages without inline HTML, failed layouts and hosts without page
+//!   rendering show the page's renderer-neutral fallback text.
+//! * **Interaction.** The block registers one region for itself
+//!   (`page:<contribution>`) and one per link (`page:<contribution>#<link index>`), clipped to
+//!   the block. The host resolves them against the accepted snapshot: clicking focuses the
+//!   page, links follow the host's link policy.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bcode_session_view_models::pages::PageRef;
+use bmux_html_models::{IslandId, LayoutSnapshot, RasterImage};
+use bmux_html_view::{HtmlView, HtmlViewOptions, HtmlViewState, PageColors};
+use bmux_tui::component::{
+    Component, ComponentRevision, Constraints, LayoutCx, LayoutId, LayoutNode, LogicalRect,
+    LogicalSize,
+};
+use bmux_tui::composition::TextBlock;
+use bmux_tui::paint::PaintCx;
+use bmux_tui::style::Style;
+use bmux_tui::text::{Line, Span, Text, TextWrap};
+
+use super::ItemContent;
+use super::markdown::{MarkdownVisual, VisualSlot, VisualSlotRequest};
+use crate::layout::context::MarkdownOptions;
+use crate::layout::geometry::{ItemAction, ItemGeometry, ItemHitRegion, ItemSelectionFragment};
+
+/// Rows a page reserves before any snapshot of it was accepted.
+pub const PLACEHOLDER_ROWS: u64 = 3;
+
+/// Hit-region action prefix of page blocks.
+pub const PAGE_ACTION_PREFIX: &str = "page:";
+
+/// A laid-out page accepted for one slot.
+#[derive(Debug, Clone)]
+pub struct PageRendering {
+    /// Layout snapshot at the slot's width.
+    pub snapshot: Arc<LayoutSnapshot>,
+    /// Rasterized islands (empty without terminal images).
+    pub rasters: Arc<BTreeMap<IslandId, RasterImage>>,
+}
+
+impl PartialEq for PageRendering {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.snapshot, &other.snapshot) && Arc::ptr_eq(&self.rasters, &other.rasters)
+    }
+}
+
+impl Eq for PageRendering {}
+
+/// The action key of a page block's own region.
+#[must_use]
+pub fn block_action(contribution_id: &str) -> String {
+    format!("{PAGE_ACTION_PREFIX}{contribution_id}")
+}
+
+/// What a page action key names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageAction<'a> {
+    /// The block.
+    Block {
+        /// Contribution id.
+        contribution_id: &'a str,
+    },
+    /// A link of the block's accepted snapshot.
+    Link {
+        /// Contribution id.
+        contribution_id: &'a str,
+        /// Index into the snapshot's links.
+        link: u32,
+    },
+}
+
+/// Parse a page action key.
+#[must_use]
+pub fn parse_action(key: &str) -> Option<PageAction<'_>> {
+    let rest = key.strip_prefix(PAGE_ACTION_PREFIX)?;
+    match rest.rsplit_once('#') {
+        Some((contribution_id, link)) => Some(PageAction::Link {
+            contribution_id,
+            link: link.parse().ok()?,
+        }),
+        None => Some(PageAction::Block {
+            contribution_id: rest,
+        }),
+    }
+}
+
+/// The contribution id of a page in a unit's document (`<document id>:page:<render key>`).
+#[must_use]
+pub fn contribution_id(document_id: &str, page: &PageRef) -> String {
+    format!("{document_id}:page:{}", page.render_key())
+}
+
+/// What a block shows.
+#[derive(Debug, Clone)]
+enum Shown {
+    /// The accepted snapshot for this width.
+    Ready(PageRendering),
+    /// A placeholder reserving `rows` while the page lays out.
+    Pending { rows: u64 },
+    /// The fallback text (with an optional notice line).
+    Fallback { notice: Option<Arc<str>> },
+}
+
+/// One page block of a unit.
+#[derive(Debug, Clone)]
+pub struct PageBlock {
+    contribution_id: String,
+    page: Arc<PageRef>,
+    width: u64,
+    shown: Shown,
+    graphics: bool,
+    style: Style,
+    slot: bool,
+    fallback: TextBlock,
+}
+
+fn width_u16(width: u64) -> u16 {
+    u16::try_from(width).unwrap_or(u16::MAX)
+}
+
+impl PageBlock {
+    /// The block of `page` at `width` under the accepted visuals of `markdown`.
+    #[must_use]
+    pub fn new(
+        contribution_id: String,
+        page: Arc<PageRef>,
+        width: u64,
+        markdown: &MarkdownOptions,
+        (style, muted): (Style, Style),
+    ) -> Self {
+        let request = VisualSlotRequest::Page {
+            page: Arc::clone(&page),
+            width: width_u16(width),
+        };
+        let accepted = markdown.visuals.accepted(&contribution_id);
+        let current = accepted.filter(|accepted| accepted.source_key == request.source_key());
+        let slot = markdown.pages && page.html.is_some() && width > 0;
+        let shown = if slot {
+            match (current.map(|a| &a.visual), accepted.map(|a| &a.visual)) {
+                (Some(MarkdownVisual::Page(rendering)), _) => Shown::Ready(rendering.clone()),
+                (Some(MarkdownVisual::Notice(notice)), _) => Shown::Fallback {
+                    notice: Some(Arc::clone(notice)),
+                },
+                (_, Some(MarkdownVisual::Page(previous))) => Shown::Pending {
+                    rows: u64::from(previous.snapshot.rows).max(1),
+                },
+                _ => Shown::Pending {
+                    rows: PLACEHOLDER_ROWS,
+                },
+            }
+        } else {
+            Shown::Fallback { notice: None }
+        };
+        let fallback = fallback_block(&page, &shown, style, muted);
+        Self {
+            contribution_id,
+            page,
+            width,
+            shown,
+            graphics: markdown.images,
+            style,
+            slot,
+            fallback,
+        }
+    }
+
+    /// Whether the block shows a laid-out page.
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.shown, Shown::Ready(_))
+    }
+
+    fn slot_request(&self) -> Option<VisualSlotRequest> {
+        self.slot.then(|| VisualSlotRequest::Page {
+            page: Arc::clone(&self.page),
+            width: width_u16(self.width),
+        })
+    }
+
+    fn view_options(&self) -> HtmlViewOptions {
+        let mut options = HtmlViewOptions::new(self.contribution_id.clone());
+        options.graphics = self.graphics;
+        options.fallback_hint = Some("open the page in a browser to see it".to_owned());
+        options.colors = PageColors::Author;
+        options.base = self.style;
+        options
+    }
+}
+
+fn fallback_block(page: &PageRef, shown: &Shown, style: Style, muted: Style) -> TextBlock {
+    let mut lines = vec![Line::from_spans(vec![Span::styled(
+        format!("▤ {}", page.display_title()),
+        muted,
+    )])];
+    match shown {
+        Shown::Pending { .. } => {
+            lines.push(Line::from_spans(vec![Span::styled(
+                "laying out page…",
+                muted,
+            )]));
+        }
+        Shown::Fallback { notice } => {
+            if let Some(notice) = notice {
+                lines.push(Line::from_spans(vec![Span::styled(
+                    notice.to_string(),
+                    muted,
+                )]));
+            }
+            lines.extend(
+                page.fallback_text
+                    .lines()
+                    .map(|line| Line::from_spans(vec![Span::styled(line.to_owned(), style)])),
+            );
+        }
+        Shown::Ready(_) => {}
+    }
+    TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word)
+}
+
+impl Component for PageBlock {
+    fn layout(&self, constraints: Constraints, cx: &mut LayoutCx) -> LayoutNode {
+        match &self.shown {
+            Shown::Ready(rendering) => {
+                let rows = u64::from(rendering.snapshot.rows).max(1);
+                LayoutNode::leaf(
+                    LayoutId::new("page-block"),
+                    constraints.constrain(LogicalSize::new(constraints.max_width(), rows)),
+                )
+            }
+            Shown::Pending { rows } => {
+                let node = self.fallback.layout(constraints, cx);
+                let mut node = node;
+                node.size = constraints
+                    .constrain(LogicalSize::new(constraints.max_width(), (*rows).max(1)));
+                node
+            }
+            Shown::Fallback { .. } => self.fallback.layout(constraints, cx),
+        }
+    }
+
+    fn paint(&self, layout: &LayoutNode, cx: &mut PaintCx<'_, '_>) {
+        match &self.shown {
+            Shown::Ready(rendering) => {
+                let state = HtmlViewState::default();
+                let options = self.view_options();
+                let view = HtmlView::new(&rendering.snapshot, &state, &options)
+                    .with_rasters(&rendering.rasters);
+                view.paint(layout, cx);
+            }
+            Shown::Pending { .. } | Shown::Fallback { .. } => self.fallback.paint(layout, cx),
+        }
+    }
+
+    fn revision(&self) -> ComponentRevision {
+        ComponentRevision::default()
+    }
+}
+
+impl ItemContent for PageBlock {
+    fn geometry(&self, layout: &LayoutNode) -> ItemGeometry {
+        let rows = layout.size.height;
+        let width = layout.size.width;
+        let mut geometry = ItemGeometry::default();
+        if rows == 0 || width == 0 {
+            return geometry;
+        }
+        let rect = LogicalRect::new(0, 0, width, rows);
+        if let Some(request) = self.slot_request() {
+            geometry.visual_slots.push(VisualSlot {
+                contribution_id: self.contribution_id.clone(),
+                rect,
+                request,
+            });
+        }
+        geometry.hit_regions.push(ItemHitRegion {
+            rect,
+            action: ItemAction::Activate(block_action(&self.contribution_id)),
+        });
+        if let Shown::Ready(rendering) = &self.shown {
+            for (index, link) in rendering.snapshot.links.iter().enumerate() {
+                for cells in &link.rects {
+                    let clipped = cells.intersection(&bmux_html_models::CellRect::new(
+                        0,
+                        0,
+                        u32::try_from(width).unwrap_or(u32::MAX),
+                        u32::try_from(rows).unwrap_or(u32::MAX),
+                    ));
+                    if clipped.is_empty() {
+                        continue;
+                    }
+                    geometry.hit_regions.push(ItemHitRegion {
+                        rect: LogicalRect::new(
+                            u64::from(clipped.col),
+                            u64::from(clipped.row),
+                            u64::from(clipped.width),
+                            u64::from(clipped.height),
+                        ),
+                        action: ItemAction::Activate(format!(
+                            "{}#{index}",
+                            block_action(&self.contribution_id)
+                        )),
+                    });
+                }
+            }
+        }
+        geometry.selection_fragments.push(ItemSelectionFragment {
+            rows: 0..rows,
+            source: None,
+            rendered: true,
+        });
+        geometry
+    }
+}
+
+#[cfg(test)]
+mod tests;

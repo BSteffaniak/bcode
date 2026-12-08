@@ -25,6 +25,7 @@ use crate::transcript_v2_host::test_fixtures::{COMPOSER, REGION, event, style};
 const POLICY: VisualPolicy = VisualPolicy {
     terminal_images: true,
     network_images: true,
+    dark: true,
 };
 
 fn assistant(session: SessionId, sequence: u64, text: &str) -> SessionEvent {
@@ -76,6 +77,7 @@ fn attached(texts: &[&str], at: Instant) -> TranscriptV2Host {
     host.set_visual_workers(|| VisualWorkers {
         images: Some(MarkdownImageLoader::new().expect("loader")),
         mermaid: None,
+        pages: None,
     });
     host
 }
@@ -127,7 +129,7 @@ fn completion(
     VisualCompletion {
         lane: work.lane(),
         request: work.request().clone(),
-        result,
+        result: result.map(super::VisualOutput::Image),
     }
 }
 
@@ -274,7 +276,7 @@ fn notice(host: &TranscriptV2Host) -> Option<String> {
         .visual
     {
         MarkdownVisual::Notice(text) => Some(text.to_string()),
-        MarkdownVisual::Image(_) => None,
+        MarkdownVisual::Image(_) | MarkdownVisual::Page(_) => None,
     }
 }
 
@@ -286,6 +288,7 @@ fn failures_and_policy_become_notices_without_work() {
     let offline = VisualPolicy {
         terminal_images: true,
         network_images: false,
+        dark: true,
     };
     assert!(!host.schedule_markdown_visuals(offline, at));
     assert!(host.drain_visual_work().is_empty());
@@ -309,6 +312,7 @@ fn failures_and_policy_become_notices_without_work() {
     let unsupported = VisualPolicy {
         terminal_images: false,
         network_images: true,
+        dark: true,
     };
     assert!(!host.schedule_markdown_visuals(unsupported, at));
     assert_eq!(paint(&mut host, at), [] as [Rect; 0]);
@@ -349,7 +353,9 @@ async fn image_work_runs_the_bounded_loader_outside_drawing() {
     };
     assert_eq!(work.lane(), VisualLane::Image);
     let done = work.run().await;
-    let payload = done.result.expect("decoded");
+    let super::VisualOutput::Image(payload) = done.result.expect("decoded") else {
+        panic!("image output expected");
+    };
     assert!(matches!(
         *payload,
         ImagePayload::Pixels {

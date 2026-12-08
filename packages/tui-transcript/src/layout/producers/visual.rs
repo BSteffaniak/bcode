@@ -871,9 +871,19 @@ impl UnitProducer for PluginVisualProducer {
         // The adapter renders the call's arguments and result; the host keeps lifecycle chrome
         // and the failure notice.
         anatomy.sections.retain(|section| section.name == "error");
-        anatomy
-            .sections
-            .splice(0..0, visual_sections(&item.id, visual));
+        let mut sections = visual_sections(&item.id, visual);
+        if let Some(page) = &visual.page {
+            let document_id = crate::layout::context::markdown_document_id(&unit.unit.key);
+            sections.push(Section {
+                name: "page".to_owned(),
+                label: None,
+                body: SectionBody::Page {
+                    contribution_id: super::page::contribution_id(&document_id, page),
+                    page: Arc::clone(page),
+                },
+            });
+        }
+        anatomy.sections.splice(0..0, sections);
         let header = &mut anatomy.header;
         if visual.target.is_some() {
             header.target.clone_from(&visual.target);

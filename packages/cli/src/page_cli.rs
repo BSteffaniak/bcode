@@ -1,0 +1,151 @@
+//! `bcode page`: agent-authored HTML pages of a session.
+//!
+//! `bcode page export <page-id> --session <id>` writes the newest rendering of a page found in
+//! the session's recent history (a page tool artifact or a promoted `page` fence) as one
+//! self-contained `.html` file: assets inlined, policy enforced by a Content Security Policy.
+//! History is read through the daemon's bounded history API, newest first.
+
+use std::path::PathBuf;
+
+use bcode_page_models::{PAGE_ARTIFACT_SCHEMA, PageId, PagePolicy, PageRef};
+use bcode_session_models::{
+    SessionEvent, SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId,
+};
+use clap::Subcommand;
+
+use crate::CliError;
+
+/// Most history pages `page export` reads.
+pub const MAX_HISTORY_PAGES: usize = 20;
+/// Events per history page.
+pub const HISTORY_PAGE_EVENTS: usize = 200;
+
+#[derive(Debug, Subcommand)]
+pub enum PageCommand {
+    /// Write a page as a self-contained `.html` file.
+    Export {
+        /// Page id (from a page tool result or a `page id=...` fence).
+        page_id: String,
+        /// Session that owns the page.
+        #[arg(long)]
+        session: SessionId,
+        /// Output file; defaults to `<page-id>.html` in the current directory.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
+}
+
+/// The newest rendering of `page_id` in `events` (newest last).
+#[must_use]
+pub fn find_page(events: &[SessionEvent], page_id: &PageId) -> Option<PageRef> {
+    events.iter().rev().find_map(|event| match &event.kind {
+        SessionEventKind::ToolInvocationResultRecorded { record } => match &record.result {
+            Some(bcode_session_models::ToolInvocationResult::Artifact { artifact })
+                if artifact.schema == PAGE_ARTIFACT_SCHEMA =>
+            {
+                serde_json::from_value::<PageRef>(artifact.metadata.clone())
+                    .ok()
+                    .filter(|page| page.page_id == *page_id)
+            }
+            _ => None,
+        },
+        SessionEventKind::AssistantMessage { text }
+        | SessionEventKind::AssistantResponseSegment { text, .. }
+        | SessionEventKind::PositionedAssistantResponseSegment { text, .. } => {
+            bcode_page::fence::page_fences(text)
+                .iter()
+                .rev()
+                .find(|fence| fence.page_id == *page_id)
+                .map(|fence| bcode_page::fence_page_ref(fence, &PagePolicy::default()))
+        }
+        _ => None,
+    })
+}
+
+pub async fn handle_page_command(command: PageCommand) -> Result<(), CliError> {
+    match command {
+        PageCommand::Export {
+            page_id,
+            session,
+            output,
+        } => {
+            let page_id = PageId::new(page_id)
+                .map_err(|error| CliError::InvalidArguments(error.to_string()))?;
+            let client = crate::session_read_client(session).await?;
+            let mut cursor = None;
+            let mut found = None;
+            for _ in 0..MAX_HISTORY_PAGES {
+                let page = client
+                    .session_history_page(
+                        session,
+                        SessionHistoryQuery {
+                            cursor,
+                            limit: HISTORY_PAGE_EVENTS,
+                            direction: SessionHistoryDirection::Backward,
+                        },
+                    )
+                    .await?;
+                let mut events = page.events;
+                events.sort_by_key(|event| event.sequence);
+                found = find_page(&events, &page_id);
+                if found.is_some() || !page.has_more || page.next_cursor.is_none() {
+                    break;
+                }
+                cursor = page.next_cursor;
+            }
+            let page = found.ok_or_else(|| {
+                CliError::InvalidArguments(format!(
+                    "page `{page_id}` was not found in the session's recent history"
+                ))
+            })?;
+            let html = page.html.as_deref().ok_or_else(|| {
+                CliError::InvalidArguments(format!(
+                    "page `{page_id}` is too large to carry inline; open it with page_open"
+                ))
+            })?;
+            let export =
+                bcode_page::export_html(html, &std::collections::BTreeMap::new(), &page.policy);
+            let output = output.unwrap_or_else(|| PathBuf::from(format!("{page_id}.html")));
+            std::fs::write(&output, export)?;
+            println!("{}", output.display());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(sequence: u64, kind: SessionEventKind) -> SessionEvent {
+        SessionEvent {
+            schema_version: 1,
+            sequence,
+            timestamp_ms: 0,
+            session_id: SessionId::new(),
+            provenance: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn the_newest_rendering_of_a_page_wins() {
+        let events = vec![
+            event(
+                1,
+                SessionEventKind::AssistantMessage {
+                    text: "```page id=report\n<p>old</p>\n```\n".to_owned(),
+                },
+            ),
+            event(
+                2,
+                SessionEventKind::AssistantMessage {
+                    text: "```page id=report\n<p>new</p>\n```\n".to_owned(),
+                },
+            ),
+        ];
+        let page = find_page(&events, &PageId::new("report").unwrap()).unwrap();
+        assert!(page.html.unwrap().contains("new"));
+        assert!(find_page(&events, &PageId::new("other").unwrap()).is_none());
+    }
+}

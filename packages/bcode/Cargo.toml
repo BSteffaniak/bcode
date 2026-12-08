@@ -174,12 +174,14 @@ distribution = [
     "bundled-ocr-tesseract",
     "config",
     "git-ui",
+    "html-pages",
     "static-bundled-plugins",
     "web-renderer",
 ]
 embedded-plugins = ["dep:bcode_plugin"]
 evaluation = ["dep:bcode_eval"]
 fail-on-warnings = []
+html-pages = ["cli", "bcode_cli/html-pages"]
 metrics = ["dep:bcode_metrics", "dep:tracing-subscriber"]
 openai-compatible-provider = ["dep:bcode_openai_compatible_provider_plugin"]
 opentelemetry = ["dep:tracing-opentelemetry"]
@@ -253,6 +255,10 @@ static-bundled-filesystem-plugin = [
 static-bundled-git-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-git-plugin",
+]
+static-bundled-page-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-page-plugin",
 ]
 # Interactive `bcode git` client; part of `distribution`, omit it to opt out.
 git-ui = ["static-bundled-git-plugin", "bcode_bundled_plugins/git-ui"]

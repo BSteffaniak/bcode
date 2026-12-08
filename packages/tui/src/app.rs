@@ -363,6 +363,8 @@ pub struct BmuxApp {
     status: String,
     key_hints: String,
     tui_config: TuiConfig,
+    /// `[page]` configuration (agent-authored HTML pages).
+    page_config: bcode_config::PageConfig,
     /// Streaming-presentation policy last applied by the host shell (host configuration,
     /// shared by both transcript engines).
     streaming_presentation_policy: bcode_session_view_models::StreamingPresentationPolicy,
@@ -544,6 +546,7 @@ impl BmuxApp {
             status: String::from("Connecting to daemon…"),
             key_hints: String::new(),
             tui_config: TuiConfig::default(),
+            page_config: bcode_config::PageConfig::default(),
             // `SessionView` starts with immediate presentation until configuration applies one.
             streaming_presentation_policy:
                 bcode_session_view_models::StreamingPresentationPolicy::immediate(),
@@ -2088,6 +2091,17 @@ impl BmuxApp {
     #[must_use]
     pub const fn tui_config(&self) -> &TuiConfig {
         &self.tui_config
+    }
+
+    /// Return `[page]` configuration.
+    #[must_use]
+    pub const fn page_config(&self) -> &bcode_config::PageConfig {
+        &self.page_config
+    }
+
+    /// Apply `[page]` configuration.
+    pub fn apply_page_config(&mut self, config: bcode_config::PageConfig) {
+        self.page_config = config;
     }
 
     /// Return the effective diff viewer configuration.

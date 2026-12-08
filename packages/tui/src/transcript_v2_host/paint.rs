@@ -212,6 +212,8 @@ impl TranscriptV2Host {
         self.prepared = Some(region);
         self.last_frame = Some(snapshot);
         self.prepare_markdown(viewport);
+        self.reconcile_pages();
+        self.prepare_page_panel(viewport);
     }
 
     /// The damage of the prepared frame given the host shell's `damage` (F5, D6, BMUX 11).
@@ -321,12 +323,14 @@ impl TranscriptV2Host {
                 engine.paint_selection(snapshot, child, style.selection);
                 paint_interaction(snapshot, child, style.focus);
                 self.paint_markdown_focus(child);
+                self.paint_page_focus(child);
             },
         );
         if let Some(bar) = self.regions.latest_bar {
             paint_latest_bar(snapshot.latest_bar, bar, cx, style, snapshot.clock.now);
         }
         self.paint_markdown_source(cx, style.background, style.info, style.text);
+        self.paint_page_panel(cx, style.background, style.info);
     }
 
     /// The frame's single clock sample (F2): the paint context's presentation clock, else

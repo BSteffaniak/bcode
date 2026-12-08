@@ -3297,6 +3297,7 @@ impl ChatLoopState {
         super::transcript_v2_host::visuals::VisualWorkers {
             images: self.markdown_image_loader.clone(),
             mermaid: self.mermaid_renderer.clone(),
+            pages: super::transcript_v2_host::pages::PageLayoutWorker::new(),
         }
     }
 
@@ -4635,6 +4636,7 @@ pub fn apply_config_result(
             chat.app.apply_tui_config(config.tui.clone());
             chat.app
                 .apply_configured_structure_rules(config.presentation.rules.clone());
+            chat.app.apply_page_config(config.page.clone());
             if previous_interactions.placement != config.tui.interactions.placement {
                 loop_state.pinned_interaction_viewport = None;
                 loop_state.interactive_surface_geometry = None;

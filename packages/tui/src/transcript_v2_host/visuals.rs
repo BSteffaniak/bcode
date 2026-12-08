@@ -41,6 +41,7 @@ use bcode_markdown_render::MarkdownDestination;
 use bcode_tui_transcript::layout::producers::markdown::{
     AcceptedMarkdownVisual, MarkdownVisual, MarkdownVisualState, VisualSlot, VisualSlotRequest,
 };
+use bcode_tui_transcript::layout::producers::page::PageRendering;
 use bcode_tui_transcript::units::UnitKey;
 use bmux_mermaid_render::{MermaidCancellationToken, WasmMermaidRenderer};
 use bmux_tui::image::ImagePayload;
@@ -61,13 +62,15 @@ pub const MAX_CACHED_RESULTS: usize = 32;
 /// Most decoded pixel bytes held by the result cache.
 pub const MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Handles to the host-side workers (both are reference counted).
+/// Handles to the host-side workers (all are reference counted).
 #[derive(Clone, Default)]
 pub struct VisualWorkers {
     /// Bounded Markdown image loader, when it could be constructed.
     pub images: Option<MarkdownImageLoader>,
     /// Embedded Mermaid renderer, when it could be initialized.
     pub mermaid: Option<WasmMermaidRenderer>,
+    /// HTML page layout worker, when page rendering is built in.
+    pub pages: Option<super::pages::PageLayoutWorker>,
 }
 
 impl std::fmt::Debug for VisualWorkers {
@@ -75,6 +78,7 @@ impl std::fmt::Debug for VisualWorkers {
         f.debug_struct("VisualWorkers")
             .field("images", &self.images.is_some())
             .field("mermaid", &self.mermaid.is_some())
+            .field("pages", &self.pages.is_some())
             .finish()
     }
 }
@@ -86,6 +90,8 @@ pub struct VisualPolicy {
     pub terminal_images: bool,
     /// Whether remote (HTTP(S)) images may be fetched (`[tui.markdown] network_images`).
     pub network_images: bool,
+    /// Whether the theme is dark (pages lay out with `prefers-color-scheme: dark`).
+    pub dark: bool,
 }
 
 /// Worker lane of a request; each lane has one active and one pending request (D2).
@@ -95,6 +101,8 @@ pub enum VisualLane {
     Mermaid,
     /// Markdown images.
     Image,
+    /// HTML pages.
+    Page,
 }
 
 impl VisualLane {
@@ -104,6 +112,7 @@ impl VisualLane {
         match self {
             Self::Mermaid => "mermaid",
             Self::Image => "image",
+            Self::Page => "page",
         }
     }
 
@@ -111,6 +120,7 @@ impl VisualLane {
         match request {
             VisualSlotRequest::Mermaid { .. } => Self::Mermaid,
             VisualSlotRequest::Image { .. } => Self::Image,
+            VisualSlotRequest::Page { .. } => Self::Page,
         }
     }
 }
@@ -145,6 +155,7 @@ impl VisualRequest {
 enum Cancellation {
     Mermaid(MermaidCancellationToken),
     Image(MarkdownImageCancellationToken),
+    Page(super::pages::PageCancellation),
 }
 
 impl Cancellation {
@@ -152,6 +163,7 @@ impl Cancellation {
         match self {
             Self::Mermaid(token) => token.cancel(),
             Self::Image(token) => token.cancel(),
+            Self::Page(token) => token.cancel(),
         }
     }
 }
@@ -170,6 +182,12 @@ enum Job {
     Image {
         loader: MarkdownImageLoader,
         cancellation: MarkdownImageCancellationToken,
+    },
+    Page {
+        worker: super::pages::PageLayoutWorker,
+        cancellation: super::pages::PageCancellation,
+        dark: bool,
+        graphics: bool,
     },
 }
 
@@ -213,6 +231,7 @@ impl VisualWork {
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
+                .map(|payload| VisualOutput::Image(Arc::new(payload)))
             }
             (
                 Job::Image {
@@ -224,19 +243,76 @@ impl VisualWork {
                 .load_cancellable(source, &cancellation)
                 .await
                 .map(crate::markdown_image::DecodedMarkdownImage::into_payload)
+                .map(|payload| VisualOutput::Image(Arc::new(payload)))
                 .map_err(|error| error.to_string()),
+            (
+                Job::Page {
+                    worker,
+                    cancellation,
+                    dark,
+                    graphics,
+                },
+                VisualSlotRequest::Page { page, width },
+            ) => {
+                let (page, width) = (Arc::clone(page), *width);
+                tokio::task::spawn_blocking(move || {
+                    worker.layout(&page, width, dark, graphics, &cancellation)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                .map(VisualOutput::Page)
+            }
             _ => Err("visual worker does not match its request".to_owned()),
         };
         VisualCompletion {
             lane,
             request: self.request,
-            result: result.map(Arc::new).map_err(Arc::from),
+            result: result.map_err(Arc::from),
         }
     }
 }
 
-/// Decoded pixels of a worker request, or a readable diagnostic.
-pub type VisualResult = Result<Arc<ImagePayload>, Arc<str>>;
+/// What a worker produced.
+#[derive(Debug, Clone)]
+pub enum VisualOutput {
+    /// Decoded pixels (images, Mermaid).
+    Image(Arc<ImagePayload>),
+    /// A laid-out page.
+    Page(PageRendering),
+}
+
+impl VisualOutput {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Image(payload) => payload_bytes(payload),
+            Self::Page(rendering) => {
+                let snapshot = &rendering.snapshot;
+                let rasters: usize = rendering
+                    .rasters
+                    .values()
+                    .map(|raster| raster.rgba.len())
+                    .sum();
+                rasters
+                    + (snapshot.runs.len() + snapshot.boxes.len()) * 256
+                    + snapshot
+                        .runs
+                        .iter()
+                        .map(|run| run.text.len())
+                        .sum::<usize>()
+            }
+        }
+    }
+
+    fn accepted(self) -> MarkdownVisual {
+        match self {
+            Self::Image(payload) => MarkdownVisual::Image(payload),
+            Self::Page(rendering) => MarkdownVisual::Page(rendering),
+        }
+    }
+}
+
+/// Worker output of a request, or a readable diagnostic.
+pub type VisualResult = Result<VisualOutput, Arc<str>>;
 
 /// A finished worker request.
 #[derive(Debug, Clone)]
@@ -282,14 +358,14 @@ impl ResultCache {
         self.entries
             .values()
             .filter_map(|(_, result)| result.as_ref().ok())
-            .map(|payload| payload_bytes(payload))
+            .map(VisualOutput::bytes)
             .sum()
     }
 
     fn insert(&mut self, key: String, result: VisualResult) {
         if result
             .as_ref()
-            .is_ok_and(|payload| payload_bytes(payload) > MAX_CACHED_BYTES)
+            .is_ok_and(|output| output.bytes() > MAX_CACHED_BYTES)
         {
             return;
         }
@@ -403,6 +479,7 @@ fn failure_notice(request: &VisualSlotRequest, diagnostic: &str) -> Arc<str> {
             source,
             linked_destination.as_ref(),
         ),
+        VisualSlotRequest::Page { .. } => format!("page could not be laid out: {diagnostic}"),
     }
     .into()
 }
@@ -432,6 +509,15 @@ enum Plan {
 
 fn plan(policy: VisualPolicy, workers: &VisualWorkers, request: &VisualSlotRequest) -> Plan {
     match request {
+        VisualSlotRequest::Page { .. } => {
+            if workers.pages.is_some() {
+                Plan::Request
+            } else {
+                Plan::Accept(MarkdownVisual::Notice(
+                    "page rendering is not available in this build".into(),
+                ))
+            }
+        }
         VisualSlotRequest::Mermaid { .. } => {
             if policy.terminal_images && workers.mermaid.is_some() {
                 Plan::Request
@@ -488,6 +574,10 @@ impl TranscriptV2Host {
     /// (module documentation). Accepted visuals that changed are applied to the engine before
     /// this returns. Returns whether worker requests were started ([`Self::drain_visual_work`]).
     pub fn schedule_markdown_visuals(&mut self, policy: VisualPolicy, at: Instant) -> bool {
+        let policy = VisualPolicy {
+            dark: self.render_theme_dark(),
+            ..policy
+        };
         if self.visuals.policy != Some(policy) {
             // Policy notices and results depend on the policy: start over.
             if self.visuals.policy.is_some() && !self.visuals.accepted.is_empty() {
@@ -527,7 +617,7 @@ impl TranscriptV2Host {
             // The policy decides first; a slot it lets render reuses a cached result.
             let plan = match plan(policy, workers, &candidate.slot.request) {
                 Plan::Request => match self.visuals.results.get(&source_key) {
-                    Some(Ok(payload)) => Plan::Accept(MarkdownVisual::Image(payload)),
+                    Some(Ok(output)) => Plan::Accept(output.accepted()),
                     Some(Err(diagnostic)) => Plan::Accept(MarkdownVisual::Notice(failure_notice(
                         &candidate.slot.request,
                         &diagnostic,
@@ -608,7 +698,7 @@ impl TranscriptV2Host {
             });
         if current {
             let visual = match result {
-                Ok(payload) => MarkdownVisual::Image(payload),
+                Ok(output) => output.accepted(),
                 Err(diagnostic) => {
                     MarkdownVisual::Notice(failure_notice(&request.request, &diagnostic))
                 }
@@ -729,6 +819,7 @@ impl TranscriptV2Host {
     /// Start the pending request of every idle lane. Returns whether work was queued.
     fn promote_visual_requests(&mut self, workers: &VisualWorkers) -> bool {
         let mut queued = false;
+        let policy = self.visuals.policy.unwrap_or_default();
         for (lane, state) in &mut self.visuals.lanes {
             if state.active.is_some() {
                 continue;
@@ -767,6 +858,24 @@ impl TranscriptV2Host {
                             cancellation: token.clone(),
                         },
                         Cancellation::Image(token),
+                    )
+                }
+                (
+                    VisualLane::Page,
+                    VisualWorkers {
+                        pages: Some(worker),
+                        ..
+                    },
+                ) => {
+                    let token = super::pages::PageCancellation::default();
+                    (
+                        Job::Page {
+                            worker: worker.clone(),
+                            cancellation: token.clone(),
+                            dark: policy.dark,
+                            graphics: policy.terminal_images,
+                        },
+                        Cancellation::Page(token),
                     )
                 }
                 _ => continue,

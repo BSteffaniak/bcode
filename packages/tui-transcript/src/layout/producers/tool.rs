@@ -201,6 +201,13 @@ pub enum SectionBody {
         /// Images and action regions of `rows` (E2, L8; empty for named sections).
         placements: Arc<VisualPlacements>,
     },
+    /// A page embedded by a plugin visual, laid out by host workers ([`super::page`]).
+    Page {
+        /// The page.
+        page: Arc<bcode_session_view_models::pages::PageRef>,
+        /// Owner-qualified contribution id (`transcript:<unit>:page:<render key>`).
+        contribution_id: String,
+    },
 }
 
 impl SectionBody {
@@ -211,6 +218,7 @@ impl SectionBody {
             | Self::Line { text, .. }
             | Self::Diff { text } => text.trim().is_empty(),
             Self::Rows { rows, .. } => rows.is_empty(),
+            Self::Page { .. } => false,
         }
     }
 
@@ -221,6 +229,7 @@ impl SectionBody {
             }
             Self::Line { .. } => 1,
             Self::Rows { rows, .. } => rows.len(),
+            Self::Page { page, .. } => page.fallback_text.lines().count(),
         }
     }
 
@@ -235,6 +244,7 @@ impl SectionBody {
             | Self::Line { text, .. }
             | Self::Diff { text } => text.lines().find_map(first),
             Self::Rows { rows, .. } => rows.iter().find_map(|row| first(&row.plain_text())),
+            Self::Page { page, .. } => page.fallback_text.lines().find_map(first),
         }
     }
 }
@@ -1080,6 +1090,8 @@ struct Composer<'a> {
     item: &'a TranscriptViewItemId,
     /// Columns the unit's shell screen is scrolled by (C39).
     shell_columns: u64,
+    /// Markdown options (accepted page layouts).
+    markdown: &'a crate::layout::context::MarkdownOptions,
     /// Section presentation: label rows, or a connector before the first body row.
     connector: Option<Connector>,
 }
@@ -1514,6 +1526,21 @@ impl Composer<'_> {
                 correspondence,
                 placements,
             } => self.rows_body(&label, &rows, &key, (&correspondence, &placements), preview),
+            SectionBody::Page {
+                page,
+                contribution_id,
+            } => {
+                let indent = self.body_indent(BODY_INDENT);
+                let width = self.width.saturating_sub(indent);
+                let block = super::page::PageBlock::new(
+                    contribution_id,
+                    page,
+                    width,
+                    self.markdown,
+                    (self.style("tool.output"), self.style("tool.metadata")),
+                );
+                self.push_body(Box::new(block), BODY_INDENT);
+            }
         }
     }
 
@@ -1814,6 +1841,7 @@ pub fn compose(
         theme,
         item,
         shell_columns: cx.shell_columns,
+        markdown: cx.markdown,
         connector: (presentation.section_labels == SectionLabels::Connector)
             .then(|| Connector::new(theme)),
     };

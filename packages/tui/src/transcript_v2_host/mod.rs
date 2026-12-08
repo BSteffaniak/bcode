@@ -28,8 +28,10 @@
 //!   engine local rows (LR1–LR7).
 //! * [`markdown`]: Markdown contribution focus and activation (links, session links,
 //!   footnotes, fragments, `<details>`, the Mermaid source view).
-//! * [`visuals`]: Markdown images and Mermaid diagrams rendered by the host-side workers and
-//!   accepted into the render configuration.
+//! * [`visuals`]: Markdown images, Mermaid diagrams and HTML pages rendered by the host-side
+//!   workers and accepted into the render configuration.
+//! * [`pages`]: HTML page layout workers, page focus, links, the page panel and open
+//!   requests.
 //! * [`paint`]: viewport geometry, frame preparation, painting, commit, the latest bar and the
 //!   optional scrollbar.
 
@@ -53,6 +55,7 @@ pub mod interactions;
 pub mod latest_bar;
 pub mod local_rows;
 pub mod markdown;
+pub mod pages;
 pub mod paint;
 pub mod plugin_visuals;
 pub mod render_config;
@@ -116,6 +119,8 @@ pub struct TranscriptV2Host {
     /// Markdown activation: source view, focus highlight, notices and shell requests
     /// ([`markdown`]).
     markdown: markdown::MarkdownHost,
+    /// Page focus, the page panel and page open requests ([`pages`]).
+    pages: pages::PageHost,
     /// Focused shell screen and the plugin content position last requested
     /// ([`plugin_visuals`], E3, C39).
     content_input: plugin_visuals::ContentInput,
@@ -178,6 +183,7 @@ impl TranscriptV2Host {
             glow_frame_at: None,
             tools: inspector::HostTools::default(),
             markdown: markdown::MarkdownHost::default(),
+            pages: pages::PageHost::default(),
             content_input: plugin_visuals::ContentInput::default(),
             local_rows: None,
             handoffs: Vec::new(),

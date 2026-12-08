@@ -133,6 +133,7 @@ pub fn accepted_visual(routed: RoutedTuiVisual, revision: u64) -> AcceptedPlugin
         summary,
         target,
         sections,
+        page,
     } = routed;
     rows.truncate(MAX_PLUGIN_VISUAL_ROWS);
     let plugin = &route.plugin_id;
@@ -208,6 +209,13 @@ pub fn accepted_visual(routed: RoutedTuiVisual, revision: u64) -> AcceptedPlugin
         // none); copy-from-source comes from the selection rows above.
         images: Arc::default(),
         actions: Arc::default(),
+        page: page
+            .filter(|page| {
+                page.html
+                    .as_ref()
+                    .is_none_or(|html| html.len() <= bcode_page::MAX_INLINE_RENDER_BYTES)
+            })
+            .map(Arc::new),
     }
 }
 

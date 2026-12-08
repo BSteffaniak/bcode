@@ -11,22 +11,33 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_markdown_render     = { workspace = true }
+bcode_markdown_render = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_presentation_policy = { workspace = true }
-bcode_session_models      = { workspace = true }
-bcode_session_view        = { workspace = true }
+bcode_session_models = { workspace = true }
+bcode_session_view = { workspace = true }
 bcode_session_view_models = { workspace = true }
-bcode_syntax_render       = { workspace = true }
-bcode_tui_components      = { workspace = true, features = ["chrome", "plugin-visual", "transcript"] }
-bcode_tui_theme           = { workspace = true }
-bmux_tui                  = { workspace = true }
-bmux_tui_components       = { workspace = true, features = ["resident-window", "virtual-list"] }
-serde_json                = { workspace = true }
-web-time                  = { workspace = true }
+bcode_syntax_render = { workspace = true }
+bcode_tui_components = { workspace = true, features = [
+    "chrome",
+    "plugin-visual",
+    "transcript",
+] }
+bcode_tui_theme = { workspace = true }
+bmux_html_models = { workspace = true }
+bmux_html_view = { workspace = true }
+bmux_tui = { workspace = true }
+bmux_tui_components = { workspace = true, features = [
+    "resident-window",
+    "virtual-list",
+] }
+serde_json = { workspace = true }
+web-time = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
-toml     = { workspace = true }
+bmux_html = { workspace = true, features = ["simulator"] }
+proptest  = { workspace = true }
+toml      = { workspace = true }
 
 [features]
 default = []

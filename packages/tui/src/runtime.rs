@@ -568,6 +568,7 @@ fn apply_initial_config(
     settings.set_completion_settings(config.presentation.completion);
     settings.set_permissions(config.permissions);
     chat.app.apply_tui_config(config.tui.clone());
+    chat.app.apply_page_config(config.page.clone());
     chat_loop::apply_saved_appearance(
         chat,
         appearance.theme,

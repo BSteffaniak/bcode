@@ -13,6 +13,7 @@ pub mod interaction_automation;
 
 /// Supported secret-safe, versioned CLI diagnostic envelope.
 pub use clierror::CliDiagnosticError;
+mod page_cli;
 mod plugin_cli;
 pub mod plugin_cli_extension;
 pub mod portable_plugin_cli;
@@ -4886,6 +4887,7 @@ async fn handle_session_io_command(
             ))
             .await?;
         }
+        Commands::Page { command } => page_cli::handle_page_command(command).await?,
         Commands::Run(_)
         | Commands::Onboard { .. }
         | Commands::Settings { .. }
@@ -5649,6 +5651,11 @@ enum Commands {
     Theme {
         #[command(subcommand)]
         command: ThemeCommand,
+    },
+    /// Agent-authored HTML pages of a session.
+    Page {
+        #[command(subcommand)]
+        command: page_cli::PageCommand,
     },
     Model {
         #[command(subcommand)]

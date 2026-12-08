@@ -33,6 +33,7 @@ pub mod common;
 pub mod group;
 pub mod markdown;
 pub mod message;
+pub mod page;
 pub mod tool;
 pub mod visual;
 

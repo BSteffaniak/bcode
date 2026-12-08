@@ -505,6 +505,8 @@ pub struct RoutedTuiVisual {
     pub target: Option<String>,
     /// Ordered, validated named sections.
     pub sections: Vec<RoutedTuiSection>,
+    /// Page the adapter embeds after its rows (native adapters only).
+    pub page: Option<bcode_session_view_models::pages::PageRef>,
 }
 
 /// One named adapter-rendered section converted to native rows.
@@ -1726,17 +1728,10 @@ impl PluginTuiPresentation {
                     },
                 )
             {
-                let render_mode = registry
-                    .visual_render_mode(&route.adapter_id, &route.schema, payload)
-                    .unwrap_or_else(|| manifest_render_mode(route.render_mode));
-                let header = registry
-                    .visual_transcript_header(&route.adapter_id, &route.schema, payload)
-                    .unwrap_or_default();
-                let presentation = registry
-                    .visual_tool_presentation(&route.adapter_id, &route.schema, payload, context)
-                    .unwrap_or_default();
-                return Some(
-                    self.native_routed_visual(
+                let (render_mode, header, presentation, page) =
+                    native_visual_parts(&registry, &route, payload, context);
+                let mut routed = self
+                    .native_routed_visual(
                         invocation_id,
                         route,
                         render_mode,
@@ -1745,8 +1740,9 @@ impl PluginTuiPresentation {
                         anchors,
                         selection,
                     )
-                    .with_tool_presentation(presentation),
-                );
+                    .with_tool_presentation(presentation);
+                routed.page = page;
+                return Some(routed);
             }
             if !self.backend.has_service(
                 &route.plugin_id,
@@ -1831,6 +1827,7 @@ impl PluginTuiPresentation {
             summary: None,
             target: None,
             sections: Vec::new(),
+            page: None,
         }
     }
 
@@ -2166,7 +2163,35 @@ fn serialized_routed_visual(
                 label: section.label,
             })
             .collect(),
+        page: None,
     }
+}
+
+/// Render mode, header, tool presentation and embedded page a native adapter returns for one
+/// payload.
+fn native_visual_parts(
+    registry: &bcode_plugin_sdk::tui::PluginTuiRegistry,
+    route: &bcode_plugin::PluginVisualAdapterRoute,
+    payload: &serde_json::Value,
+    context: &bcode_plugin_sdk::tui::PluginTuiVisualRenderContext,
+) -> (
+    bcode_plugin_sdk::tui::PluginTuiVisualRenderMode,
+    bcode_plugin_sdk::tui::PluginTuiTranscriptHeader,
+    bcode_plugin_sdk::tui::PluginTuiToolPresentation,
+    Option<bcode_session_view_models::pages::PageRef>,
+) {
+    (
+        registry
+            .visual_render_mode(&route.adapter_id, &route.schema, payload)
+            .unwrap_or_else(|| manifest_render_mode(route.render_mode)),
+        registry
+            .visual_transcript_header(&route.adapter_id, &route.schema, payload)
+            .unwrap_or_default(),
+        registry
+            .visual_tool_presentation(&route.adapter_id, &route.schema, payload, context)
+            .unwrap_or_default(),
+        registry.visual_page(&route.adapter_id, &route.schema, payload),
+    )
 }
 
 fn theme_fingerprint(theme: &bcode_plugin_sdk::tui::PluginTuiTheme) -> u64 {

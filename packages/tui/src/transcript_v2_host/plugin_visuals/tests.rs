@@ -94,6 +94,7 @@ fn routed(rows: usize) -> RoutedTuiVisual {
                 .map(|row| Line::raw(format!("file {row}")))
                 .collect(),
         }],
+        page: None,
     }
 }
 

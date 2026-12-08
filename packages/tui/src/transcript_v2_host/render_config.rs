@@ -65,6 +65,7 @@ type SharedRenderInputs = (
     TuiDiffViewerConfig,
     Option<std::path::PathBuf>,
     bcode_markdown_render::MarkdownHtmlMode,
+    (bool, bcode_page_models::PagePolicy),
 );
 
 /// The Markdown raw HTML presentation configured by `[tui.markdown] html`.
@@ -124,6 +125,9 @@ pub struct RenderInputs {
     visual_gate: Option<VisualGate>,
     /// Horizontal offsets of canonical shell screens (C39, [`super::plugin_visuals`]).
     shell_scroll: ShellScroll,
+    /// Pages render without an application configuration (tests).
+    #[cfg(test)]
+    pub(super) pages_for_test: bool,
 }
 
 impl RenderInputs {
@@ -214,6 +218,10 @@ impl TranscriptV2Host {
             app.effective_diff_viewer_config(),
             app.working_directory().map(std::path::Path::to_path_buf),
             markdown_html_mode(app.tui_config().markdown.html),
+            (
+                app.page_config().inline && super::pages::PageLayoutWorker::available(),
+                app.page_config().default_policy(),
+            ),
         );
         if self.render.shared.as_ref() != Some(&shared) {
             self.render.shared = Some(shared);
@@ -232,6 +240,14 @@ impl TranscriptV2Host {
     /// Hand the engine a new render configuration when its inputs changed since the last one
     /// (`<details>` state, plugin visuals, accepted Markdown visuals, theme, Markdown and diff
     /// options). Returns whether a configuration was applied.
+    /// Render pages without an application configuration (tests).
+    #[cfg(test)]
+    pub(super) fn enable_pages_for_test(&mut self, at: Instant) {
+        self.render.pages_for_test = true;
+        self.render.render_dirty = true;
+        let _ = self.flush_render_config(at);
+    }
+
     pub(super) fn flush_render_config(&mut self, at: Instant) -> bool {
         let visuals_changed = self.visuals.take_changed();
         if !std::mem::take(&mut self.render.render_dirty) {
@@ -267,8 +283,26 @@ impl TranscriptV2Host {
         true
     }
 
+    /// The working directory relative page and Markdown file links resolve against.
+    pub(super) fn render_base_directory(&self) -> Option<std::path::PathBuf> {
+        self.render
+            .shared
+            .as_ref()
+            .and_then(|shared| shared.2.clone())
+    }
+
+    /// Whether the active theme is dark (pages lay out with `prefers-color-scheme: dark`).
+    pub(super) fn render_theme_dark(&self) -> bool {
+        self.render.theme.as_ref().is_none_or(|theme| {
+            theme.appearance() != bcode_tui_theme::definition::ResolvedThemeVariant::Light
+        })
+    }
+
     fn render_config(&self, theme: Arc<ResolvedThemeDefinition>) -> RenderConfig {
-        let (mermaid, diff, base_directory, html) = self.render.shared.clone().unwrap_or_default();
+        let (mermaid, diff, base_directory, html, (pages, page_policy)) =
+            self.render.shared.clone().unwrap_or_default();
+        #[cfg(test)]
+        let pages = pages || self.render.pages_for_test;
         RenderConfig {
             theme,
             markdown: MarkdownOptions {
@@ -278,6 +312,8 @@ impl TranscriptV2Host {
                 visuals: self.visuals.accepted().clone(),
                 base_directory,
                 html,
+                pages,
+                page_policy,
             },
             diff_viewer: diff_viewer_options(diff),
             plugin_visuals: self.render.visuals.clone(),

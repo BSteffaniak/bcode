@@ -112,6 +112,13 @@ pub enum VisualSlotRequest {
         /// Versioned renderer cache key (covers the source and the requested size).
         cache_key: String,
     },
+    /// An agent-authored page laid out at a width ([`super::page`]).
+    Page {
+        /// The page.
+        page: Arc<bcode_session_view_models::pages::PageRef>,
+        /// Layout width in cells.
+        width: u16,
+    },
     /// An inline image.
     Image {
         /// Parser-semantic alt text.
@@ -132,6 +139,7 @@ impl VisualSlotRequest {
         match self {
             Self::Mermaid { cache_key, .. } => format!("mermaid:{cache_key}"),
             Self::Image { source, .. } => format!("image:{}", destination_key(source)),
+            Self::Page { page, width } => format!("page:{}:{width}", page.render_key()),
         }
     }
 }
@@ -167,6 +175,8 @@ pub enum MarkdownVisual {
     Image(Arc<ImagePayload>),
     /// Text replacing the slot's rows (each line wrapped at word boundaries within the row).
     Notice(Arc<str>),
+    /// A laid-out page ([`super::page`]).
+    Page(super::page::PageRendering),
 }
 
 /// One accepted visual (L8): a worker result accepted for an exact contribution and source.
@@ -692,6 +702,18 @@ pub struct MarkdownBody {
 }
 
 impl MarkdownBody {
+    /// Shift the body's source anchors by `base` bytes: the body renders a part of a larger
+    /// source that starts at `base` (a message split around inline pages).
+    #[must_use]
+    pub fn with_source_base(mut self, base: u64) -> Self {
+        if base > 0 {
+            for source in self.line_sources.iter_mut().flatten() {
+                *source = source.saturating_add(base);
+            }
+        }
+        self
+    }
+
     /// Wrap a BMUX projection laid out at `width` cells. With `mapped`, per-row source
     /// anchors come from the projection's selection provenance; with `mermaid_placeholders`,
     /// Mermaid contributions were requested and occupy reserved placeholder rows. Visuals in
@@ -954,7 +976,7 @@ fn apply_visual(
         .map(|span| span.style)
         .unwrap_or_default();
     let (start, notice) = match &accepted.visual {
-        MarkdownVisual::Image(_) => (prefix, Vec::new()),
+        MarkdownVisual::Image(_) | MarkdownVisual::Page(_) => (prefix, Vec::new()),
         MarkdownVisual::Notice(text) => {
             let reclaimable = rows
                 .clone()

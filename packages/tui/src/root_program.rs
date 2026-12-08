@@ -57,6 +57,8 @@ pub enum BcodeRuntimeMessage {
     },
     /// Completed V2 transcript Markdown image or Mermaid worker request.
     TranscriptV2Visual(Box<super::transcript_v2_host::visuals::VisualCompletion>),
+    /// A page open request finished; the text reports through the status row.
+    PageOpened(String),
     /// Actual terminal effect result carrying its original frontend completion responsibility.
     /// Progress messages must use ordinary `EffectCompleted`, never this variant.
     FrontendEffectCompleted {
@@ -115,6 +117,7 @@ impl BcodeRuntimeMessage {
             | Self::EffectCompleted(_)
             | Self::ModelSwitcher { .. }
             | Self::TranscriptV2Visual(_)
+            | Self::PageOpened(_)
             | Self::FrontendEffectCompleted { .. }
             | Self::InteractiveSurfaceOpened(_)
             | Self::InteractiveSurfaceResolved(_)
@@ -863,6 +866,62 @@ impl BcodeRuntimeModel {
             registry_identity: presentation.composer_identity(),
             registry_revision: presentation.revision(),
         })
+    }
+
+    /// Open a page outside the terminal: through the page plugin's localhost origin when
+    /// `[page] browser = "server"` and the plugin serves it, else as an exported file. The
+    /// outcome reports through the status row.
+    fn dispatch_page_open(&self, request: super::transcript_v2_host::pages::PageOpenRequest) {
+        let Some(handle) = self.runtime_handle.clone() else {
+            return;
+        };
+        let server =
+            self.chat.app.page_config().browser == bcode_config::page::PageBrowserMode::Server;
+        let client = server
+            .then(|| self.loop_state.foreground_client())
+            .flatten();
+        let page = request.page;
+        tokio::spawn(async move {
+            let url = match (
+                &client,
+                serde_json::to_vec(&bcode_page_models::ServePageRequest {
+                    page: (*page).clone(),
+                }),
+            ) {
+                (Some(client), Ok(payload)) => client
+                    .invoke_plugin_service(
+                        bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
+                        bcode_page_models::PAGE_SERVICE_INTERFACE_ID.to_owned(),
+                        bcode_page_models::OP_SERVE_PAGE.to_owned(),
+                        payload,
+                    )
+                    .await
+                    .ok()
+                    .filter(|response| response.error.is_none())
+                    .and_then(|response| {
+                        serde_json::from_slice::<bcode_page_models::ServePageResponse>(
+                            &response.payload,
+                        )
+                        .ok()
+                    })
+                    .map(|response| response.url),
+                _ => None,
+            };
+            let notice = tokio::task::spawn_blocking(move || {
+                let target = match url {
+                    Some(url) => url,
+                    None => super::transcript_v2_host::pages::export_to_temp_file(&page)?
+                        .display()
+                        .to_string(),
+                };
+                open::that_detached(&target).map_err(|error| error.to_string())?;
+                Ok::<_, String>(format!("Opened page in the browser: {target}"))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+            .unwrap_or_else(|error| format!("Could not open the page: {error}"));
+            let _ = handle.send(BcodeRuntimeMessage::PageOpened(notice)).await;
+        });
     }
 
     /// Dispatch one bounded search, retaining the original client identity for cancellation.
@@ -4084,7 +4143,15 @@ impl BcodeRuntimeModel {
             let text = notice.text(&self.chat.app);
             self.chat.app.set_status(text);
         });
-        let notice = notice.is_some() || markdown_notice.is_some();
+        let page_notice = host.take_page_notice().map(|text| {
+            self.chat.app.set_status(text);
+        });
+        let notice = notice.is_some() || markdown_notice.is_some() || page_notice.is_some();
+        let page_opens = host.take_page_open_requests();
+        for request in page_opens {
+            self.dispatch_page_open(request);
+        }
+        let host = &mut self.transcript_host;
         for rule in host.take_default_rules() {
             self.chat.app.queue_default_rule(rule);
         }
@@ -4847,6 +4914,10 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             )) if super::transcript_v2_host::ingest::owns_effect_result(&result) => {
                 self.apply_transcript_effect_result(*result)
             }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageOpened(notice)) => {
+                self.chat.app.set_status(notice);
+                super::invalidation::UiInvalidation::Structural
+            }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2Visual(
                 completion,
             )) => {
@@ -5081,6 +5152,8 @@ fn transcript_v2_visual_policy(
     super::transcript_v2_host::visuals::VisualPolicy {
         terminal_images: loop_state.markdown_images_supported(),
         network_images: app.tui_config().markdown.network_images,
+        // The host derives the color scheme from the transcript's resolved theme.
+        dark: true,
     }
 }
 

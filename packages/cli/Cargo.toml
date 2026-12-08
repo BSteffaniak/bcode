@@ -28,6 +28,8 @@ bcode_model_catalog = { workspace = true }
 bcode_model_provider_runtime = { workspace = true, features = [
     "image-fixtures",
 ] }
+bcode_page = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_plugin = { workspace = true }
 bcode_plugin_config = { workspace = true }
 bcode_plugin_sdk = { workspace = true }
@@ -109,6 +111,7 @@ tempfile           = { workspace = true }
 _static-bundled = []
 default = []
 fail-on-warnings = []
+html-pages = ["bcode_tui/html-pages"]
 static-bundled-bedrock-provider-plugin = ["_static-bundled"]
 static-bundled-blims-plugin = ["_static-bundled"]
 static-bundled-code-review-plugin = [
@@ -128,6 +131,7 @@ static-bundled-github-review-publisher-plugin = ["_static-bundled"]
 static-bundled-graphite-plugin = ["_static-bundled"]
 static-bundled-openai-compatible-provider-plugin = ["_static-bundled"]
 static-bundled-opencode-session-import-plugin = ["_static-bundled"]
+static-bundled-page-plugin = ["_static-bundled"]
 static-bundled-pi-session-import-plugin = ["_static-bundled"]
 static-bundled-plugins = [
     "_static-bundled",
@@ -137,6 +141,7 @@ static-bundled-plugins = [
     "static-bundled-compressed-session-search-plugin",
     "static-bundled-default-agents-plugin",
     "static-bundled-document-plugin",
+    "static-bundled-page-plugin",
     "static-bundled-fake-provider-plugin",
     "static-bundled-filesystem-plugin",
     "static-bundled-git-plugin",

@@ -125,6 +125,11 @@ pub struct MarkdownOptions {
     pub base_directory: Option<std::path::PathBuf>,
     /// Presentation of raw HTML embedded in Markdown (`[tui.markdown] html`).
     pub html: bcode_markdown_render::MarkdownHtmlMode,
+    /// Whether pages (`page` fences and embedded plugin pages) render as laid-out pages;
+    /// without it they show their fallback text.
+    pub pages: bool,
+    /// Policy of inline `page` fences (`[page]` configuration).
+    pub page_policy: bcode_page_models::PagePolicy,
 }
 
 impl MarkdownOptions {
@@ -153,11 +158,15 @@ impl MarkdownOptions {
             visuals: _,
             base_directory,
             html,
+            pages,
+            page_policy,
         } = self;
         mermaid.hash(state);
         images.hash(state);
         base_directory.hash(state);
         html.hash(state);
+        pages.hash(state);
+        page_policy.hash(state);
     }
 }
 
@@ -229,6 +238,8 @@ pub struct AcceptedPluginVisual {
     /// are [`crate::layout::geometry::ItemAction::Visual`], resolved by
     /// [`PluginVisualState::resolve_action`].
     pub actions: Arc<[bcode_tui_components::plugin_visual::action::VisualActionRegion]>,
+    /// Page the adapter embeds after its rows, rendered by the page producer.
+    pub page: Option<Arc<bcode_session_view_models::pages::PageRef>>,
 }
 
 impl AcceptedPluginVisual {

@@ -440,6 +440,8 @@ struct Message<'a> {
     meta: bool,
     /// Noun of the hidden marker.
     noun: &'static str,
+    /// Whether complete top-level `page` fences render as pages (assistant messages).
+    pages: bool,
 }
 
 /// Body of a chat message by format: Markdown, plain text, or pretty-printed JSON.
@@ -499,6 +501,7 @@ fn compaction(theme: &ResolvedThemeDefinition, compaction: &CompactionView) -> M
         container: None,
         meta: true,
         noun: "note",
+        pages: false,
     }
 }
 
@@ -525,6 +528,7 @@ fn describe<'a>(
             container: Some("transcript.user"),
             meta: false,
             noun: "message",
+            pages: false,
         },
         TranscriptViewItemKind::AssistantMessage { message } => {
             let author = message.display_label.as_deref().unwrap_or("Bcode");
@@ -551,6 +555,7 @@ fn describe<'a>(
                 container: Some("transcript.assistant"),
                 meta: false,
                 noun: "message",
+                pages: true,
             }
         }
         TranscriptViewItemKind::ReasoningMessage { message } => Message {
@@ -567,6 +572,7 @@ fn describe<'a>(
             container: None,
             meta: false,
             noun: "reasoning block",
+            pages: false,
         },
         TranscriptViewItemKind::ReasoningActivity { activity } => Message {
             title: reasoning_title(activity.status, item.streaming).to_owned(),
@@ -577,6 +583,7 @@ fn describe<'a>(
             container: None,
             meta: false,
             noun: "reasoning block",
+            pages: false,
         },
         TranscriptViewItemKind::SystemMessage { message } => Message {
             title: message.display_label.as_deref().map_or_else(
@@ -590,6 +597,7 @@ fn describe<'a>(
             container: None,
             meta: false,
             noun: "note",
+            pages: false,
         },
         TranscriptViewItemKind::Compaction { compaction: note } => compaction(theme, note),
         TranscriptViewItemKind::Skill { skill } => {
@@ -615,6 +623,7 @@ fn describe<'a>(
                 container: None,
                 meta: false,
                 noun: "note",
+                pages: false,
             }
         }
         _ => return None,
@@ -821,6 +830,9 @@ fn body_content(
         (Box::new(common::single_row("·")), ProducerWork::default())
     } else {
         match &message.body {
+            Body::Markdown(source) if message.pages => {
+                markdown_with_pages(source, layout.body_width, &document_id, streaming, cx)
+            }
             Body::Markdown(source) => {
                 let request = MarkdownRequest::new(source, layout.body_width)
                     .document(document_id)
@@ -840,6 +852,66 @@ fn body_content(
         layout.column_width,
     );
     (content, work)
+}
+
+/// A Markdown body split around its complete top-level `page` fences (session-view message
+/// segments): Markdown parts render as Markdown (anchored at their source bytes, scoped to
+/// their own sub-document so contribution ids stay unique) and pages as page blocks.
+fn markdown_with_pages(
+    source: &str,
+    width: u64,
+    document_id: &str,
+    streaming: bool,
+    cx: &ItemRenderContext<'_>,
+) -> (Box<dyn ItemContent>, ProducerWork) {
+    use bcode_session_view_models::pages::MessageSegment;
+
+    let segments = bcode_session_view::pages::markdown_segments(source, &cx.markdown.page_policy);
+    if !segments
+        .iter()
+        .any(|segment| matches!(segment, MessageSegment::Page { .. }))
+    {
+        let request = MarkdownRequest::new(source, width)
+            .document(document_id)
+            .streaming(streaming);
+        let (body, work) = markdown::markdown_projection(&request, cx);
+        return (Box::new(body), work);
+    }
+    let styles = Styles::of(cx.theme);
+    let mut parts: Vec<Box<dyn ItemContent>> = Vec::with_capacity(segments.len());
+    let mut work = ProducerWork::default();
+    for (index, segment) in segments.into_iter().enumerate() {
+        match segment {
+            MessageSegment::Markdown { range } => {
+                let text = &source[range.clone()];
+                let document = if index == 0 {
+                    document_id.to_owned()
+                } else {
+                    format!("{document_id}:s{index}")
+                };
+                let request = MarkdownRequest::new(text, width)
+                    .document(document)
+                    .streaming(streaming);
+                let (body, part_work) = markdown::markdown_projection(&request, cx);
+                work.markdown_parses += part_work.markdown_parses;
+                work.highlights += part_work.highlights;
+                work.projections += part_work.projections;
+                parts.push(Box::new(body.with_source_base(range.start as u64)));
+            }
+            MessageSegment::Page { page, .. } => {
+                let page = std::sync::Arc::new(*page);
+                let id = super::page::contribution_id(document_id, &page);
+                parts.push(Box::new(super::page::PageBlock::new(
+                    id,
+                    page,
+                    width,
+                    cx.markdown,
+                    (styles.text, styles.muted),
+                )));
+            }
+        }
+    }
+    (Composite::column(parts), work)
 }
 
 /// Plain text rows wrapped at word boundaries by BMUX, mapped to source bytes.

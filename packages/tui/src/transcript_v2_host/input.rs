@@ -165,6 +165,7 @@ impl TranscriptV2Host {
         let releases = match event {
             Event::Key(stroke) => {
                 resolve_key(keymap, *stroke, true).is_none()
+                    && !self.page_claims_key(keymap, *stroke)
                     && resolve_markdown_key(keymap, *stroke).is_none()
                     && super::focus::tools_route(keymap, *stroke).is_none()
             }
@@ -184,6 +185,10 @@ impl TranscriptV2Host {
         stroke: KeyStroke,
         at: Instant,
     ) -> TranscriptInputOutcome {
+        // A focused page (or the page panel) takes its keys first.
+        if let Some(outcome) = self.page_key(keymap, stroke) {
+            return outcome;
+        }
         // A focused shell screen takes its keys first (C39).
         if let Some(outcome) = self.shell_screen_key(keymap, stroke, at) {
             return outcome;
@@ -714,6 +719,7 @@ impl TranscriptV2Host {
                 .scrollbar
                 .is_some_and(|track| track.contains(position))
             || self.markdown_overlay_contains(position)
+            || self.page_panel_contains(position)
         {
             return false;
         }
@@ -727,7 +733,13 @@ impl TranscriptV2Host {
             action: bcode_tui_transcript::layout::geometry::ItemAction::Activate(key),
         }) = hit
         {
-            changed |= self.activate_markdown_hit(&unit, &key, at);
+            if bcode_tui_transcript::layout::producers::page::parse_action(&key).is_some() {
+                changed |= self.page_hit(&unit, &key);
+            } else {
+                changed |= self.activate_markdown_hit(&unit, &key, at);
+            }
+        } else if self.pages_focus_clear() {
+            changed = true;
         }
         changed
     }
