@@ -19,12 +19,14 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 mod history;
+mod reports;
 
 pub use history::{
     AnswerFeedbackRequest, DetachFeedbackRequest, EditFeedbackRequest, FeedbackAnswer,
     FeedbackChange, FeedbackEvent, MAX_EVENTS, NoteFeedbackRequest, TriageField, TriageOverrides,
     UpdateFeedbackRequest, unanswered,
 };
+pub use reports::*;
 
 /// Plugin service interface owning the feedback store.
 pub const FEEDBACK_SERVICE_INTERFACE_ID: &str = "bcode.feedback/v1";
@@ -230,6 +232,25 @@ pub enum FeedbackValidationError {
     /// The item already has [`MAX_EVENTS`] changes in its history.
     #[error("this item's history is full ({MAX_EVENTS} changes)")]
     HistoryFull,
+    /// A reporter claims to be a person, or its model, profile or version is malformed.
+    #[error(
+        "reports come from agents or detectors; model, profile and version are 1-{MAX_REPORTER_FIELD_BYTES} bytes on one line"
+    )]
+    InvalidReporter,
+    /// A fingerprint is malformed.
+    #[error(
+        "fingerprints look like kind:subject with a known kind and a subject of [a-z0-9._:/-], at most {MAX_FINGERPRINT_BYTES} bytes"
+    )]
+    InvalidFingerprint,
+    /// A related-items list is empty or longer than [`MAX_RELATED`].
+    #[error("related decisions name 1-{MAX_RELATED} items")]
+    InvalidRelated,
+    /// Report thresholds are out of order or range.
+    #[error("thresholds are thousandths with review_threshold <= attach_threshold <= 1000")]
+    InvalidPolicy,
+    /// The item's status is not known to this build, so it cannot be changed here.
+    #[error("this item's status is not known to this build; update Bcode to change it")]
+    UnrecognizedStatus,
 }
 
 /// Stable, human-friendly identity of a feedback item, written `fb-<n>`.
@@ -313,6 +334,9 @@ pub enum Severity {
 }
 
 /// Lifecycle of an item.
+///
+/// Compatibility: statuses added by newer builds read as [`Self::Unrecognized`]. Such items
+/// stay listed and readable, keep their stored status, and cannot be changed by this build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedbackStatus {
@@ -324,6 +348,40 @@ pub enum FeedbackStatus {
     Verified,
     /// A person decided not to act on it.
     Dismissed,
+    /// Merged into another item ([`FeedbackItem::merged_into`]), which carries its occurrences
+    /// and notes. Hidden from lists unless asked for.
+    Merged,
+    /// A status a newer build wrote. Never written by this build.
+    #[serde(other)]
+    Unrecognized,
+}
+
+impl FeedbackStatus {
+    /// Stable name; `unrecognized` for [`Self::Unrecognized`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::AgentResolved => "agent_resolved",
+            Self::Verified => "verified",
+            Self::Dismissed => "dismissed",
+            Self::Merged => "merged",
+            Self::Unrecognized => "unrecognized",
+        }
+    }
+
+    /// Parse a stored name. Names this build does not know are [`Self::Unrecognized`].
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "open" => Self::Open,
+            "agent_resolved" => Self::AgentResolved,
+            "verified" => Self::Verified,
+            "dismissed" => Self::Dismissed,
+            "merged" => Self::Merged,
+            _ => Self::Unrecognized,
+        }
+    }
 }
 
 /// Whether an agent has triaged an item yet.
@@ -454,6 +512,25 @@ pub struct FeedbackItem {
     /// in lists.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<FeedbackEvent>,
+    /// Who filed it; absent for items a person recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<Reporter>,
+    /// Canonical fingerprint of the problem, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<Fingerprint>,
+    /// How often the problem was reported; absent until a report attaches or files it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_summary: Option<OccurrenceSummary>,
+    /// While [`FeedbackStatus::Merged`]: the item it was merged into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<FeedbackId>,
+    /// A person verified it fixed, and it was reported again since; awaiting their decision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suspected_regression: bool,
+    /// Latest occurrences, newest first, at most [`MAX_ITEM_OCCURRENCES`]. Filled when one
+    /// item is read, empty in lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<Occurrence>,
 }
 
 impl FeedbackItem {
@@ -486,6 +563,14 @@ impl FeedbackItem {
     #[must_use]
     pub fn unanswered_questions(&self) -> Vec<&str> {
         unanswered(self.triage.as_ref(), &self.answers)
+    }
+
+    /// Who filed it: the reporter kind, [`ReporterKind::Person`] when absent.
+    #[must_use]
+    pub fn reporter_kind(&self) -> ReporterKind {
+        self.reporter
+            .as_ref()
+            .map_or(ReporterKind::Person, |reporter| reporter.kind)
     }
 
     /// Return the triage title, or the first line of the text.
@@ -656,6 +741,37 @@ pub struct FeedbackQuery {
     pub before: Option<FeedbackId>,
     /// Maximum items returned.
     pub limit: usize,
+    /// Who filed the items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reporter: Option<ReporterKind>,
+    /// Order of the page.
+    #[serde(default, skip_serializing_if = "ListOrder::is_newest")]
+    pub order: ListOrder,
+    /// For orders other than newest: skip this many matches, from a previous page's
+    /// `next_offset`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+}
+
+/// Order of a listed page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListOrder {
+    /// Newest first.
+    #[default]
+    Newest,
+    /// Most reported first.
+    Occurrences,
+    /// Most recently reported first.
+    LastSeen,
+}
+
+impl ListOrder {
+    /// Whether this is the default order.
+    #[must_use]
+    pub const fn is_newest(&self) -> bool {
+        matches!(self, Self::Newest)
+    }
 }
 
 impl Default for FeedbackQuery {
@@ -670,6 +786,9 @@ impl Default for FeedbackQuery {
             text: None,
             before: None,
             limit: 25,
+            reporter: None,
+            order: ListOrder::Newest,
+            offset: None,
         }
     }
 }
@@ -696,6 +815,9 @@ pub struct FeedbackPage {
     /// Pass as [`FeedbackQuery::before`] to continue; absent when nothing older exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_before: Option<FeedbackId>,
+    /// For orders other than newest: pass as [`FeedbackQuery::offset`] to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
 }
 
 /// Replace an item's triage.
@@ -1329,7 +1451,11 @@ pub fn validate_label(label: &str) -> Result<(), FeedbackValidationError> {
     }
 }
 
-fn validate_note(note: &str) -> Result<(), FeedbackValidationError> {
+/// Check a summary, note or reason: 1-[`MAX_NOTE_BYTES`] bytes, not blank.
+///
+/// # Errors
+/// [`FeedbackValidationError::InvalidNote`] when blank or oversized.
+pub fn validate_note(note: &str) -> Result<(), FeedbackValidationError> {
     if note.trim().is_empty() || note.len() > MAX_NOTE_BYTES {
         Err(FeedbackValidationError::InvalidNote)
     } else {
@@ -1434,6 +1560,12 @@ mod tests {
             overrides: TriageOverrides::default(),
             answers: Vec::new(),
             history: Vec::new(),
+            reporter: None,
+            fingerprint: None,
+            occurrence_summary: None,
+            merged_into: None,
+            suspected_regression: false,
+            occurrences: Vec::new(),
             attachments: vec![FeedbackAttachment {
                 ordinal: 1,
                 name: "clip".into(),
@@ -1515,5 +1647,43 @@ mod tests {
             request.validate(),
             Err(FeedbackValidationError::InvalidLabel(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod compatibility_tests {
+    use super::*;
+
+    #[test]
+    fn statuses_from_newer_builds_decode_without_failing() {
+        let status: FeedbackStatus = serde_json::from_str("\"archived_later\"").unwrap();
+        assert_eq!(status, FeedbackStatus::Unrecognized);
+        assert_eq!(
+            FeedbackStatus::parse("archived_later"),
+            FeedbackStatus::Unrecognized
+        );
+        assert_eq!(FeedbackStatus::parse("merged"), FeedbackStatus::Merged);
+        for status in [
+            FeedbackStatus::Open,
+            FeedbackStatus::AgentResolved,
+            FeedbackStatus::Verified,
+            FeedbackStatus::Dismissed,
+            FeedbackStatus::Merged,
+        ] {
+            assert_eq!(FeedbackStatus::parse(status.as_str()), status);
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(
+                serde_json::from_str::<FeedbackStatus>(&json).unwrap(),
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn history_changes_from_newer_builds_decode_without_failing() {
+        let event: FeedbackEvent =
+            serde_json::from_str(r#"{"at_ms":1,"by":"agent","change":"something_new","x":1}"#)
+                .unwrap();
+        assert_eq!(event.change, FeedbackChange::Unrecognized);
     }
 }

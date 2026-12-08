@@ -3,8 +3,9 @@
 use std::fmt::Write as _;
 
 use bcode_feedback_models::{
-    Actor, FeedbackChange, FeedbackItem, FeedbackPage, FeedbackStatus, TriageDispatch,
-    TriageDispatchState, TriageField, TriageState,
+    Actor, FeedbackChange, FeedbackItem, FeedbackPage, FeedbackStats, FeedbackStatus, Occurrence,
+    Reporter, ReporterKind, StoredReport, TriageDispatch, TriageDispatchState, TriageField,
+    TriageState,
 };
 use serde_json::json;
 
@@ -207,6 +208,7 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
         status(item.status),
         item.headline()
     );
+    provenance(&mut out, item);
     if let Some(triage) = &item.triage {
         let mut labels = Vec::new();
         if let Some(category) = &triage.category {
@@ -259,6 +261,7 @@ pub fn item(item: &FeedbackItem, json: bool) -> Result<(), String> {
     for link in &item.links {
         let _ = writeln!(out, "{:?} → {}", link.kind, link.target);
     }
+    occurrences(&mut out, item);
     attachments_and_notes(&mut out, item);
     if let Some(change) = &item.status_change {
         let _ = write!(out, "\nLast status change by {:?}", change.by);
@@ -296,8 +299,238 @@ pub fn next_step(item: &FeedbackItem) -> Option<String> {
         FeedbackStatus::AgentResolved => Some(format!(
             "`feedback verify {id}` if it is fixed, or `feedback reopen {id} --note <why>`"
         )),
-        FeedbackStatus::Verified | FeedbackStatus::Dismissed => None,
+        FeedbackStatus::Verified if item.suspected_regression => Some(format!(
+            "`feedback reopen {id} --note <why>` if it is back, or `feedback clear-regression {id}`"
+        )),
+        FeedbackStatus::Merged => item
+            .merged_into
+            .map(|survivor| format!("see {survivor}; `feedback unmerge {id}` undoes the merge")),
+        FeedbackStatus::Verified | FeedbackStatus::Dismissed | FeedbackStatus::Unrecognized => None,
     }
+}
+
+/// Merges, regressions, who filed it and how often it was reported.
+fn provenance(out: &mut String, item: &FeedbackItem) {
+    if let Some(survivor) = item.merged_into {
+        let _ = writeln!(
+            out,
+            "Merged into {survivor}; `feedback unmerge {}` undoes it",
+            item.id
+        );
+    }
+    if item.suspected_regression {
+        let _ = writeln!(
+            out,
+            "Suspected regression: reported again after you verified it. `feedback reopen {id}` \
+             if it is back, or `feedback clear-regression {id}`",
+            id = item.id
+        );
+    }
+    if let Some(reporter) = &item.reporter
+        && reporter.kind != ReporterKind::Person
+    {
+        let _ = writeln!(out, "Filed by {}", reporter_label(reporter));
+    }
+    if let Some(summary) = &item.occurrence_summary {
+        let _ = writeln!(
+            out,
+            "Reported {} time{} in {} session{}; first {}, last {}",
+            summary.count,
+            plural(u64::from(summary.count)),
+            summary.sessions,
+            plural(u64::from(summary.sessions)),
+            timestamp(summary.first_seen_ms),
+            timestamp(summary.last_seen_ms)
+        );
+    }
+}
+
+/// Who filed something, with the model and profile they used.
+fn reporter_label(reporter: &Reporter) -> String {
+    let mut label = match reporter.kind {
+        ReporterKind::Person => "a person".to_owned(),
+        ReporterKind::Agent => "an agent".to_owned(),
+        ReporterKind::Detector => "a detector".to_owned(),
+    };
+    let context: Vec<String> = [
+        reporter.model.clone(),
+        reporter
+            .profile
+            .as_ref()
+            .map(|profile| format!("profile {profile}")),
+        reporter
+            .session_id
+            .as_ref()
+            .map(|session| format!("session {session}")),
+        reporter
+            .app_version
+            .as_ref()
+            .map(|version| format!("version {version}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !context.is_empty() {
+        let _ = write!(label, " ({})", context.join(", "));
+    }
+    label
+}
+
+const fn plural(count: u64) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// The item's latest occurrences, with how each was matched.
+fn occurrences(out: &mut String, item: &FeedbackItem) {
+    if item.occurrences.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\nOccurrences (newest first; `feedback detach-occurrence {} <n>` undoes a match):",
+        item.id
+    );
+    for occurrence in &item.occurrences {
+        let _ = writeln!(out, "  {}", occurrence_line(occurrence));
+    }
+}
+
+fn occurrence_line(occurrence: &Occurrence) -> String {
+    let mut line = format!(
+        "{}. {} {} via {}",
+        occurrence.id,
+        timestamp(occurrence.last_at_ms),
+        match occurrence.reporter.kind {
+            ReporterKind::Person => "person",
+            ReporterKind::Agent => "agent",
+            ReporterKind::Detector => "detector",
+        },
+        occurrence.matcher.as_str()
+    );
+    if occurrence.is_automatic() {
+        let _ = write!(
+            line,
+            " (automatic, score {:.2})",
+            f64::from(occurrence.score_permille) / 1000.0
+        );
+    }
+    if occurrence.repeat_count > 1 {
+        let _ = write!(line, " ×{}", occurrence.repeat_count);
+    }
+    if let Some(session) = &occurrence.reporter.session_id {
+        let _ = write!(line, " session {session}");
+    }
+    if let Some(from) = occurrence.moved_from {
+        let _ = write!(line, " (moved from {from})");
+    }
+    let _ = write!(line, ": {}", occurrence.context);
+    if !occurrence.signals.is_empty() {
+        let _ = write!(line, " [{}]", occurrence.signals.join(", "));
+    }
+    line
+}
+
+/// Reports as received, with how each was settled.
+pub fn reports(reports: &[StoredReport], json: bool) -> Result<(), String> {
+    if json {
+        return print_json(&reports);
+    }
+    if reports.is_empty() {
+        println!("No reports match.");
+        return Ok(());
+    }
+    for report in reports {
+        let outcome = match (report.item, report.decided_by) {
+            (Some(item), Some(by)) => {
+                format!("{} {item} by {}", report.state.as_str(), by.as_str())
+            }
+            (Some(item), None) => format!("{} {item}", report.state.as_str()),
+            _ => report.state.as_str().to_owned(),
+        };
+        let mut line = format!(
+            "{:<6} {}  {:<30} {}",
+            report.id.to_string(),
+            timestamp(report.at_ms),
+            outcome,
+            report.report.title
+        );
+        if let Some(fingerprint) = &report.fingerprint {
+            let _ = write!(line, "  [{fingerprint}]");
+        }
+        if let Some(reason) = &report.held_reason {
+            let _ = write!(line, "  ({reason})");
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `part` of `whole` in thousandths, rounded down.
+const fn per_thousand(part: u64, whole: u64) -> u64 {
+    part.saturating_mul(1000) / whole
+}
+
+/// How reports were settled.
+pub fn stats(stats: &FeedbackStats, json: bool) -> Result<(), String> {
+    if json {
+        return print_json(stats);
+    }
+    let decided = stats.filter_attached + stats.filter_filed + stats.llm_decided + stats.manual;
+    let share = |count: u64| {
+        if decided == 0 {
+            String::new()
+        } else {
+            format!(" ({}%)", (per_thousand(count, decided) + 5) / 10)
+        }
+    };
+    println!("Reports received: {}", stats.reports);
+    println!(
+        "  attached by the automatic filter: {}{}",
+        stats.filter_attached,
+        share(stats.filter_attached)
+    );
+    println!(
+        "  filed as new by the automatic filter: {}{}",
+        stats.filter_filed,
+        share(stats.filter_filed)
+    );
+    println!(
+        "  decided by the intake agent: {}{} ({} attached)",
+        stats.llm_decided,
+        share(stats.llm_decided),
+        stats.llm_attached
+    );
+    println!(
+        "  settled directly: {}{}",
+        stats.manual,
+        share(stats.manual)
+    );
+    println!("  waiting for the intake agent: {}", stats.pending);
+    println!("  held by a cap on new items: {}", stats.held);
+    let undo = if stats.automatic_attaches == 0 {
+        String::new()
+    } else {
+        let undone = per_thousand(stats.automatic_detached, stats.automatic_attaches);
+        format!(" ({}.{}% undone)", undone / 10, undone % 10)
+    };
+    println!(
+        "Automatic occurrences: {}, detached since: {}{undo}",
+        stats.automatic_attaches, stats.automatic_detached
+    );
+    println!("Merges: {}, undone: {}", stats.merges, stats.merges_undone);
+    println!(
+        "Deduplication by the intake agent: {} turn{}, {} tokens",
+        stats.llm_turns,
+        plural(stats.llm_turns),
+        stats.llm_tokens
+    );
+    if stats.audits > 0 {
+        println!(
+            "Audited automatic decisions: {}, disputed: {}",
+            stats.audits, stats.audit_disagreements
+        );
+    }
+    Ok(())
 }
 
 /// The item's attachments, with where each is stored, and how many notes it has.
@@ -439,6 +672,86 @@ fn describe(change: &FeedbackChange) -> String {
         FeedbackChange::Linked { kind, target } => format!("linked {kind:?} → {target}"),
         FeedbackChange::Triaged { title } => format!("triaged: {title}"),
         FeedbackChange::RetriageRequested { reason } => format!("triage again: {reason}"),
+        FeedbackChange::Unrecognized => "a change this build does not know".to_owned(),
+        change => describe_report_change(change),
+    }
+}
+
+/// Changes made by reports, the intake agent, merges and regressions.
+fn describe_report_change(change: &FeedbackChange) -> String {
+    match change {
+        FeedbackChange::Filed { report, reporter } => {
+            format!("filed from {report} by {}", reporter.as_str())
+        }
+        FeedbackChange::Occurred {
+            occurrence,
+            report,
+            matcher,
+            score_permille,
+            signals,
+            repeat,
+        } => {
+            let mut text = if *repeat {
+                format!("happened again in the same session (occurrence {occurrence})")
+            } else {
+                format!("occurrence {occurrence}")
+            };
+            if let Some(report) = report {
+                let _ = write!(text, " from {report}");
+            }
+            let _ = write!(text, " via {}", matcher.as_str());
+            if matcher.is_automatic() {
+                let _ = write!(
+                    text,
+                    " (automatic, score {:.2})",
+                    f64::from(*score_permille) / 1000.0
+                );
+            }
+            if !signals.is_empty() {
+                let _ = write!(text, " [{}]", signals.join(", "));
+            }
+            text
+        }
+        FeedbackChange::OccurrenceDetached {
+            occurrence,
+            report,
+            reason,
+        } => {
+            let mut text = format!("detached occurrence {occurrence}");
+            if let Some(report) = report {
+                let _ = write!(text, "; {report} went back to the intake agent");
+            }
+            if let Some(reason) = reason {
+                let _ = write!(text, ": {reason}");
+            }
+            text
+        }
+        FeedbackChange::Decided {
+            report,
+            decision,
+            reasoning,
+        } => format!(
+            "intake agent decided {decision} for {report}:\n{}",
+            indent(reasoning)
+        ),
+        FeedbackChange::MergedInto {
+            survivor,
+            reasoning,
+            ..
+        } => format!("merged into {survivor}: {reasoning}"),
+        FeedbackChange::Absorbed {
+            loser,
+            occurrences,
+            notes,
+            ..
+        } => format!("absorbed {loser} ({occurrences} occurrences, {notes} notes)"),
+        FeedbackChange::MergeUndone { other, .. } => format!("merge with {other} undone"),
+        FeedbackChange::RegressionSuspected { report } => report.map_or_else(
+            || "suspected regression".to_owned(),
+            |report| format!("suspected regression: {report} after verification"),
+        ),
+        FeedbackChange::RegressionCleared => "suspected regression cleared".to_owned(),
+        _ => String::new(),
     }
 }
 
@@ -517,8 +830,25 @@ fn line(item: &FeedbackItem) -> String {
         },
         (TriageState::Pending, None) => " (untriaged)",
     };
+    let mut flags = String::new();
+    if let Some(summary) = &item.occurrence_summary
+        && summary.count > 1
+    {
+        let _ = write!(flags, " ×{}", summary.count);
+    }
+    match item.reporter_kind() {
+        ReporterKind::Person => {}
+        ReporterKind::Agent => flags.push_str(" [agent]"),
+        ReporterKind::Detector => flags.push_str(" [detector]"),
+    }
+    if item.suspected_regression {
+        flags.push_str(" [regression?]");
+    }
+    if let Some(survivor) = item.merged_into {
+        let _ = write!(flags, " → {survivor}");
+    }
     format!(
-        "{:<7} {:<15} {:<10} {}{pending}",
+        "{:<7} {:<15} {:<10} {}{flags}{pending}",
         item.id.to_string(),
         status(item.status),
         item.app,
@@ -532,6 +862,8 @@ const fn status(status: FeedbackStatus) -> &'static str {
         FeedbackStatus::AgentResolved => "agent-resolved",
         FeedbackStatus::Verified => "verified",
         FeedbackStatus::Dismissed => "dismissed",
+        FeedbackStatus::Merged => "merged",
+        FeedbackStatus::Unrecognized => "unrecognized",
     }
 }
 

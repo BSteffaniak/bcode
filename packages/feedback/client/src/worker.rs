@@ -66,16 +66,35 @@ pub async fn run(
     options: WorkerOptions,
     stop: impl std::future::Future<Output = ()>,
 ) {
+    run_with_candidates(vec![client], options, stop).await;
+}
+
+/// Run passes until `stop` resolves, through the first of `clients` the daemon accepts.
+///
+/// A dispatcher inside the daemon cannot see which identity its daemon gives its state
+/// location, so it offers each candidate identity in turn and keeps the one accepted, trying
+/// the others again whenever that one stops being accepted.
+pub async fn run_with_candidates(
+    clients: Vec<BcodeClient>,
+    options: WorkerOptions,
+    stop: impl std::future::Future<Output = ()>,
+) {
     let mut stop = std::pin::pin!(stop);
     let mut pass: u32 = 0;
     let mut fresh = true;
+    let mut current = 0;
     loop {
         let check_started = pass.is_multiple_of(options.check_started_every.max(1));
+        let Some(client) = clients.get(current) else {
+            return;
+        };
         tokio::select! {
             () = &mut stop => return,
-            delivered = run_pass(&client, &options.holder, fresh, check_started) => {
+            delivered = run_pass(client, &options.holder, fresh, check_started) => {
                 if delivered {
                     fresh = false;
+                } else if !clients.is_empty() {
+                    current = (current + 1) % clients.len();
                 }
             }
         }
@@ -97,7 +116,8 @@ pub async fn run_pass(
     ignore_retry_delay: bool,
     check_started: bool,
 ) -> bool {
-    if client.ping().await.is_err() {
+    if let Err(error) = client.ping().await {
+        tracing::debug!(%error, "feedback: daemon not reachable; trying again next pass");
         return false;
     }
     if let Err(error) = deliver_due(client, holder, ignore_retry_delay).await {
@@ -106,7 +126,34 @@ pub async fn run_pass(
     if check_started && let Err(error) = check_started_turns(client).await {
         tracing::warn!(%error, "feedback: started triage not checked");
     }
+    report_pass(client, holder, ignore_retry_delay, check_started).await;
     true
+}
+
+/// The report work of one pass: settle interrupted and held reports, deliver a batch of
+/// uncertain reports to the intake agent, reconcile ended batch turns, and post notices.
+async fn report_pass(
+    client: &BcodeClient,
+    holder: &str,
+    ignore_retry_delay: bool,
+    check_started: bool,
+) {
+    if check_started && let Err(error) = crate::adjudication::settle_reports(client).await {
+        tracing::warn!(%error, "feedback: reports not settled");
+    }
+    match crate::adjudication::deliver_reports(client, holder, ignore_retry_delay).await {
+        Ok(Some(receipt)) => {
+            tracing::info!(turn = %receipt.turn_id, "feedback: reports sent to the intake agent");
+        }
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "feedback: reports not delivered"),
+    }
+    if check_started && let Err(error) = crate::adjudication::check_started_batches(client).await {
+        tracing::warn!(%error, "feedback: report turns not checked");
+    }
+    if let Err(error) = crate::adjudication::post_notices(client).await {
+        tracing::warn!(%error, "feedback: report notices not posted");
+    }
 }
 
 async fn deliver_due(
@@ -182,10 +229,21 @@ async fn turn_ending(
     client: &BcodeClient,
     started: &StartedTriage,
 ) -> Option<(IntakeTurnEnding, String)> {
-    let Ok(session_id) = started.session_id.parse::<SessionId>() else {
+    observed_ending(client, &started.session_id, &started.turn_id, OUTCOME_WAIT).await
+}
+
+/// How `turn_id` in `session_id` ended, or `None` while it runs or its end cannot be observed
+/// yet. A missing or malformed session counts as a failed turn.
+pub(crate) async fn observed_ending(
+    client: &BcodeClient,
+    session_id: &str,
+    turn_id: &str,
+    wait: Duration,
+) -> Option<(IntakeTurnEnding, String)> {
+    let Ok(session_id) = session_id.parse::<SessionId>() else {
         return Some((
             IntakeTurnEnding::Failed,
-            format!("intake session {} is not a session id", started.session_id),
+            format!("intake session {session_id} is not a session id"),
         ));
     };
     let mut watcher = match client.watch_session(session_id, 0).await {
@@ -199,7 +257,7 @@ async fn turn_ending(
         Err(_) => return None,
     };
     let outcome = watcher
-        .recover_and_wait_for_turn_outcome(&started.turn_id, OUTCOME_WAIT)
+        .recover_and_wait_for_turn_outcome(turn_id, wait)
         .await
         .ok()?;
     Some(ending(outcome))

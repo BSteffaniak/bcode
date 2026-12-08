@@ -573,3 +573,168 @@ fn people_edit_answer_and_detach_through_the_service_and_agents_note_and_attach_
     .unwrap();
     assert_eq!(detached.attachments.len(), 0);
 }
+
+fn prepare_report(
+    plugin: &mut FeedbackPlugin,
+    host_context: Vec<bcode_tool::ToolHostContextEntry>,
+) -> Value {
+    let arguments = json!({"title": "page_create was not offered", "what_happened": "missing"});
+    let response = plugin.invoke_service(context(
+        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
+        bcode_tool::OP_PREPARE_TOOL,
+        &bcode_tool::ToolPreparationRequest {
+            invocation: bcode_tool::ToolInvocationDescriptor {
+                invocation_id: "call".into(),
+                tool_name: "feedback.report".into(),
+                arguments,
+            },
+            host_context,
+        },
+    ));
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let prepared: bcode_tool::ToolPreparationResponse =
+        serde_json::from_slice(&response.payload).unwrap();
+    prepared.descriptor
+}
+
+fn report_with(
+    plugin: &mut FeedbackPlugin,
+    descriptor: Value,
+    arguments: Value,
+    config: Value,
+) -> ToolInvocationResponse {
+    let response = plugin.invoke_service(context_with_config(
+        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
+        bcode_tool::OP_INVOKE_TOOL,
+        &ToolInvocationRequest {
+            tool_call_id: "call".into(),
+            name: "feedback.report".into(),
+            arguments,
+            preparation_descriptor: descriptor,
+        },
+        config,
+    ));
+    serde_json::from_slice(&response.payload).unwrap()
+}
+
+#[test]
+fn agent_reports_carry_the_calling_session_model_and_profile_and_return_at_once() {
+    let (_dir, mut plugin) = plugin();
+    let descriptor = prepare_report(
+        &mut plugin,
+        vec![
+            bcode_tool::ToolHostContextEntry {
+                schema: bcode_tool::TOOL_WORKSPACE_CONTEXT_SCHEMA.into(),
+                schema_version: 1,
+                payload: json!({"working_directory": "/tmp", "workspace_id": "s-workspace"}),
+            },
+            bcode_tool::ToolHostContextEntry {
+                schema: "bcode.session-runtime".into(),
+                schema_version: 1,
+                payload: json!({"session_id": "s-1", "agent_id": "build", "provider_plugin_id": "bcode.fake-provider", "model_id": "fake-echo"}),
+            },
+        ],
+    );
+    let arguments = json!({
+        "title": "page_create was not offered",
+        "what_happened": "The instructions mention page_create but it was not in my tool list.",
+        "fingerprint": "missing tool: page_create"
+    });
+    let first = report_with(
+        &mut plugin,
+        descriptor.clone(),
+        arguments.clone(),
+        Value::Null,
+    );
+    assert!(!first.is_error, "{}", first.output);
+    let first: Value = serde_json::from_str(&first.output).unwrap();
+    assert_eq!(first["state"], "filed");
+    assert!(
+        first["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("received as r-1")
+    );
+    let item: FeedbackItem = service(&mut plugin, OP_GET, &json!({"id": first["item"]})).unwrap();
+    let reporter = item.reporter.unwrap();
+    assert_eq!(reporter.session_id.as_deref(), Some("s-1"));
+    assert_eq!(
+        reporter.model.as_deref(),
+        Some("bcode.fake-provider/fake-echo")
+    );
+    assert_eq!(reporter.profile.as_deref(), Some("build"));
+    assert_eq!(
+        item.fingerprint.unwrap().to_string(),
+        "tool_unavailable:page_create"
+    );
+    // The same problem from the same session raises the repeat count.
+    let again = report_with(&mut plugin, descriptor, arguments, Value::Null);
+    let again: Value = serde_json::from_str(&again.output).unwrap();
+    assert_eq!(again["state"], "attached");
+    assert_eq!(again["item"], first["item"]);
+}
+
+#[test]
+fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
+    let (_dir, mut plugin) = plugin();
+    let off = json!({"agent_reports": "off"});
+    let listed = plugin.invoke_service(context_with_config(
+        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
+        bcode_tool::OP_LIST_TOOLS,
+        &json!({}),
+        off.clone(),
+    ));
+    let listed = String::from_utf8(listed.payload).unwrap();
+    assert!(!listed.contains("\"feedback.report\""));
+    assert!(listed.contains("\"feedback.adjudicate\""));
+    let refused = report_with(
+        &mut plugin,
+        Value::Null,
+        json!({"title": "t", "what_happened": "w"}),
+        off,
+    );
+    assert!(refused.is_error);
+    assert!(refused.output.contains("agent_reports"));
+
+    let detector = bcode_feedback_models::ReportFeedbackRequest {
+        report: bcode_feedback_models::AgentReport {
+            app: "bcode".into(),
+            title: "plugin failed".into(),
+            what_happened: "bcode.page did not load".into(),
+            expected: None,
+            impact: None,
+            evidence: None,
+            area: None,
+            fingerprint: Some("plugin_load_failed:bcode.page".into()),
+        },
+        reporter: bcode_feedback_models::Reporter::new(
+            bcode_feedback_models::ReporterKind::Detector,
+        ),
+    };
+    let response = plugin.invoke_service(context_with_config(
+        FEEDBACK_SERVICE_INTERFACE_ID,
+        bcode_feedback_models::OP_REPORT,
+        &detector,
+        json!({"detectors": "off"}),
+    ));
+    assert_eq!(response.error.unwrap().code, "forbidden");
+
+    let invalid = plugin.invoke_service(context_with_config(
+        FEEDBACK_SERVICE_INTERFACE_ID,
+        bcode_feedback_models::OP_STATS,
+        &(),
+        json!({"attach_threshold": 0.2, "review_threshold": 0.5}),
+    ));
+    assert_eq!(invalid.error.unwrap().code, "invalid_config");
+    let capped = json!({"max_new_per_session": 0});
+    let held = plugin.invoke_service(context_with_config(
+        FEEDBACK_SERVICE_INTERFACE_ID,
+        bcode_feedback_models::OP_REPORT,
+        &detector,
+        capped,
+    ));
+    let receipt: bcode_feedback_models::ReportReceipt =
+        serde_json::from_slice(&held.payload).unwrap();
+    // A detector report without a session is only held by the daily cap.
+    assert_eq!(receipt.state, bcode_feedback_models::ReportState::Filed);
+}

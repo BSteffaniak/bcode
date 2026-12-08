@@ -17,6 +17,9 @@
 //! The store opens lazily on first use, so a damaged or newer feedback database fails only
 //! feedback operations and never the daemon.
 
+mod detectors;
+mod policy;
+mod reporting;
 mod tools;
 mod worker;
 
@@ -37,6 +40,15 @@ use bcode_feedback_models::{
     RequestTriageRequest, ResolveFeedbackRequest, SetFeedbackStatusRequest, StartedTriageQuery,
     TriageFailedRequest, TriageFeedbackRequest, TriageStartedRequest, TriageTurnEndedRequest,
     UpdateFeedbackRequest,
+};
+use bcode_feedback_models::{
+    AdjudicationFailedRequest, AdjudicationStartedRequest, AdjudicationTurnEndedRequest,
+    ClearRegressionRequest, DetachOccurrenceRequest, LeaseAdjudicationRequest,
+    MergeFeedbackRequest, NoticeQuery, NoticesShownRequest, OP_ADJUDICATION_FAILED,
+    OP_ADJUDICATION_STARTED, OP_ADJUDICATION_TURN_ENDED, OP_CLEAR_REGRESSION, OP_DETACH_OCCURRENCE,
+    OP_LEASE_ADJUDICATION, OP_MERGE, OP_NOTICES_SHOWN, OP_PENDING_NOTICES, OP_REPORT, OP_REPORTS,
+    OP_SETTLE_REPORTS, OP_STARTED_ADJUDICATIONS, OP_STATS, OP_UNMERGE, ReportFeedbackRequest,
+    ReportQuery, UnmergeFeedbackRequest,
 };
 use bcode_plugin_sdk::prelude::*;
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -159,6 +171,120 @@ impl FeedbackPlugin {
 }
 
 impl FeedbackPlugin {
+    /// Report, occurrence, merge and adjudication-queue operations, which read the report
+    /// policy from configuration. `None` for other operations.
+    fn invoke_reports(&mut self, context: &NativeServiceContext) -> Option<ServiceResponse> {
+        let request = &context.request;
+        let policy = match policy::report_policy(context) {
+            Ok(policy) => policy,
+            Err(message) => return Some(ServiceResponse::error("invalid_config", message)),
+        };
+        let now = now_ms();
+        let operation = request.operation.as_str();
+        if operation == OP_REPORT {
+            return Some(
+                decode::<ReportFeedbackRequest>(request)
+                    .and_then(|payload| {
+                        policy::check_reports_enabled(context, payload.reporter.kind)?;
+                        let store = self.store().map_err(|error| store_error(&error))?;
+                        encode(store.report(&payload, &policy, now))
+                    })
+                    .unwrap_or_else(|response| response),
+            );
+        }
+        let known = [
+            OP_REPORTS,
+            OP_MERGE,
+            OP_UNMERGE,
+            OP_DETACH_OCCURRENCE,
+            OP_CLEAR_REGRESSION,
+            OP_LEASE_ADJUDICATION,
+            OP_ADJUDICATION_STARTED,
+            OP_ADJUDICATION_FAILED,
+            OP_STARTED_ADJUDICATIONS,
+            OP_ADJUDICATION_TURN_ENDED,
+            OP_PENDING_NOTICES,
+            OP_NOTICES_SHOWN,
+            OP_STATS,
+            OP_SETTLE_REPORTS,
+        ];
+        if !known.contains(&operation) {
+            return None;
+        }
+        let store = match self.store() {
+            Ok(store) => store,
+            Err(error) => return Some(store_error(&error)),
+        };
+        let result = match operation {
+            OP_REPORTS => {
+                decode::<ReportQuery>(request).and_then(|query| encode(store.reports(&query)))
+            }
+            // Clients of this interface act for the person.
+            OP_MERGE => decode::<MergeFeedbackRequest>(request)
+                .and_then(|payload| encode(store.merge(&payload, Actor::User, now))),
+            OP_UNMERGE => decode::<UnmergeFeedbackRequest>(request)
+                .and_then(|payload| encode(store.unmerge(&payload, Actor::User, now))),
+            OP_DETACH_OCCURRENCE => {
+                decode::<DetachOccurrenceRequest>(request).and_then(|payload| {
+                    encode(store.detach_occurrence(&payload, Actor::User, &policy, now))
+                })
+            }
+            OP_CLEAR_REGRESSION => decode::<ClearRegressionRequest>(request)
+                .and_then(|payload| encode(store.clear_regression(&payload, now))),
+            OP_LEASE_ADJUDICATION => decode::<LeaseAdjudicationRequest>(request)
+                .and_then(|payload| encode(store.lease_adjudication(&payload, now))),
+            OP_ADJUDICATION_STARTED => decode::<AdjudicationStartedRequest>(request)
+                .and_then(|payload| encode(store.adjudication_started(&payload))),
+            OP_ADJUDICATION_FAILED => decode::<AdjudicationFailedRequest>(request)
+                .and_then(|payload| encode(store.adjudication_failed(&payload, &policy, now))),
+            OP_STARTED_ADJUDICATIONS => decode::<StartedTriageQuery>(request)
+                .and_then(|payload| encode(store.started_adjudications(payload.limit))),
+            OP_ADJUDICATION_TURN_ENDED => decode::<AdjudicationTurnEndedRequest>(request)
+                .and_then(|payload| encode(store.adjudication_turn_ended(&payload, &policy, now))),
+            OP_PENDING_NOTICES => decode::<NoticeQuery>(request)
+                .and_then(|payload| encode(store.pending_notices(payload.limit))),
+            OP_NOTICES_SHOWN => decode::<NoticesShownRequest>(request)
+                .and_then(|payload| encode(store.notices_shown(&payload.reports))),
+            OP_STATS => encode(store.stats()),
+            _ => encode(store.settle_received(&policy, now)),
+        };
+        Some(result.unwrap_or_else(|response| response))
+    }
+
+    /// File a host-observed failure as a detector report, unless detectors are off. Never an
+    /// error for the host: failures are logged.
+    fn observe_failure(&mut self, context: &NativeServiceContext) -> ServiceResponse {
+        let ok = || ServiceResponse::json(&()).unwrap_or_else(|_| ServiceResponse::ok(Vec::new()));
+        if context.request.operation != bcode_plugin_sdk::host_failure::OP_OBSERVE
+            || policy::switched_off(context, bcode_feedback_models::DETECTORS_CONFIG_KEY)
+        {
+            return ok();
+        }
+        let Ok(failure) = context
+            .request
+            .payload_json::<bcode_plugin_sdk::host_failure::HostFailure>()
+        else {
+            return ok();
+        };
+        let policy = match policy::report_policy(context) {
+            Ok(policy) => policy,
+            Err(error) => {
+                tracing::warn!(%error, "feedback: detector report skipped");
+                return ok();
+            }
+        };
+        let now = now_ms();
+        match self.store() {
+            Ok(store) => {
+                if let Err(error) = detectors::observe(store, &failure, &policy, now) {
+                    tracing::warn!(%error, "feedback: detector report not filed");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "feedback: detector report not filed"),
+        }
+        ok()
+    }
+
     /// Resolve an item as an agent, unless configuration withholds agent resolution.
     fn resolve(&mut self, context: &NativeServiceContext) -> ServiceResponse {
         if tools::agent_resolution_disabled(context) {
@@ -188,8 +314,11 @@ impl RustPlugin for FeedbackPlugin {
     /// Start the triage dispatcher. Activation runs only for the daemon-side component.
     fn activate(&mut self) -> Result<(), PluginError> {
         if self.dispatcher.is_none() {
-            match worker::Dispatcher::start(&self.state_dir()) {
-                Ok(dispatcher) => self.dispatcher = Some(dispatcher),
+            match worker::Dispatcher::start(self.state_dir.as_deref()) {
+                Ok(dispatcher) => {
+                    tracing::debug!("feedback: triage and report dispatcher started");
+                    self.dispatcher = Some(dispatcher);
+                }
                 // Feedback still records; queued items wait for a dispatcher.
                 Err(error) => tracing::warn!(%error, "feedback: triage dispatcher not started"),
             }
@@ -215,8 +344,12 @@ impl RustPlugin for FeedbackPlugin {
             FEEDBACK_SERVICE_INTERFACE_ID if context.request.operation == OP_RESOLVE => {
                 self.resolve(&context)
             }
-            FEEDBACK_SERVICE_INTERFACE_ID => self.invoke_store(&context.request),
+            FEEDBACK_SERVICE_INTERFACE_ID => match self.invoke_reports(&context) {
+                Some(response) => response,
+                None => self.invoke_store(&context.request),
+            },
             bcode_tool::TOOL_SERVICE_INTERFACE_ID => tools::invoke(self, &context),
+            bcode_plugin_sdk::host_failure::INTERFACE_ID => self.observe_failure(&context),
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),
         }
     }
@@ -278,7 +411,7 @@ fn encode<T: serde::Serialize>(
 fn store_error(error: &FeedbackStoreError) -> ServiceResponse {
     let code = match error {
         FeedbackStoreError::Invalid(_) => "invalid_request",
-        FeedbackStoreError::NotFound(_) => "not_found",
+        FeedbackStoreError::NotFound(_) | FeedbackStoreError::ReportNotFound(_) => "not_found",
         FeedbackStoreError::Forbidden(_) => "forbidden",
         FeedbackStoreError::Conflict(_) => "conflict",
         FeedbackStoreError::AttachmentRejected(_) => "attachment_rejected",

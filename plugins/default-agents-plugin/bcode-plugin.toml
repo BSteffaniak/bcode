@@ -104,6 +104,14 @@ build_tools = [
     "feedback.link",
     "feedback.note",
     "feedback.attach",
+    # Agents report their own friction with bcode or its host application; reporting never
+    # blocks the task, and deduplication happens afterwards.
+    "feedback.report",
+    # The intake agent settles uncertain reports and curates duplicates; merges are undoable.
+    "feedback.adjudicate",
+    "feedback.merge",
+    "feedback.unmerge",
+    "feedback.detach_occurrence",
 ]
 # These tools mutate only the authenticated active run. Application policy, ownership,
 # exact-candidate publication, execution ceilings and downstream tool permissions still apply.
@@ -121,7 +129,15 @@ build_preauthorizations = [
     "feedback.set_status",
     "feedback.link",
     "feedback.note",
+    "feedback.attach",
+    "feedback.report",
+    "feedback.adjudicate",
+    "feedback.merge",
+    "feedback.unmerge",
+    "feedback.detach_occurrence",
 ]
+# Reporting friction never changes the workspace, so plan reports without asking too.
+plan_preauthorizations = ["feedback.report"]
 plan_disabled_tools = [
     "workflow.stage_delegation",
     "workflow.stage_task_group",
@@ -156,6 +172,10 @@ plan_disabled_tools = [
     "feedback.link",
     "feedback.note",
     "feedback.attach",
+    "feedback.adjudicate",
+    "feedback.merge",
+    "feedback.unmerge",
+    "feedback.detach_occurrence",
 ]
 
 # Bundled plugin tools the default profiles deliberately do not offer, with the reason. Every

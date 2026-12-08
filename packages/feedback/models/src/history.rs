@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Actor, Facet, FeedbackId, FeedbackStatus, FeedbackValidationError, LinkKind, MAX_FACETS,
-    MAX_TAGS, MAX_TEXT_BYTES, MAX_TITLE_BYTES, Severity, Triage, validate_facets, validate_label,
-    validate_note,
+    MAX_TAGS, MAX_TEXT_BYTES, MAX_TITLE_BYTES, Matcher, ReportId, ReporterKind, Severity, Triage,
+    validate_facets, validate_label, validate_note,
 };
 
 /// Most events one item keeps; changes beyond it are refused.
@@ -115,6 +115,89 @@ pub enum FeedbackChange {
         /// Why.
         reason: String,
     },
+    /// The item was filed from a report.
+    Filed {
+        /// The report.
+        report: ReportId,
+        /// Who filed it.
+        reporter: ReporterKind,
+    },
+    /// The problem happened again: a report became an occurrence, or repeated one.
+    Occurred {
+        /// The occurrence.
+        occurrence: u64,
+        /// The report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<ReportId>,
+        /// How it matched.
+        matcher: Matcher,
+        /// Match score in thousandths.
+        score_permille: u16,
+        /// Why it matched.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signals: Vec<String>,
+        /// A repeat within a session that already reported it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        repeat: bool,
+    },
+    /// An occurrence was detached and its report sent back to the intake agent.
+    OccurrenceDetached {
+        /// The occurrence.
+        occurrence: u64,
+        /// Its report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<ReportId>,
+        /// Why.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The intake agent decided what a report is.
+    Decided {
+        /// The report.
+        report: ReportId,
+        /// `attach`, `new` or `related`.
+        decision: String,
+        /// The agent's reasoning.
+        reasoning: String,
+    },
+    /// This item was merged into another.
+    MergedInto {
+        /// The surviving item.
+        survivor: FeedbackId,
+        /// The merge.
+        merge: u64,
+        /// Why.
+        reasoning: String,
+    },
+    /// Another item was merged into this one.
+    Absorbed {
+        /// The merged item.
+        loser: FeedbackId,
+        /// The merge.
+        merge: u64,
+        /// Occurrences that moved here.
+        occurrences: u32,
+        /// Notes that moved here.
+        notes: u32,
+    },
+    /// A merge was undone.
+    MergeUndone {
+        /// The merge.
+        merge: u64,
+        /// The other item of the merge.
+        other: FeedbackId,
+    },
+    /// The item was verified fixed, then reported again.
+    RegressionSuspected {
+        /// The report.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<ReportId>,
+    },
+    /// A person cleared a suspected regression.
+    RegressionCleared,
+    /// A change a newer build recorded; shown as unknown and never written by this build.
+    #[serde(other)]
+    Unrecognized,
 }
 
 impl FeedbackChange {
@@ -135,6 +218,16 @@ impl FeedbackChange {
             Self::Linked { .. } => "linked",
             Self::Triaged { .. } => "triaged",
             Self::RetriageRequested { .. } => "retriage_requested",
+            Self::Filed { .. } => "filed",
+            Self::Occurred { .. } => "occurred",
+            Self::OccurrenceDetached { .. } => "occurrence_detached",
+            Self::Decided { .. } => "decided",
+            Self::MergedInto { .. } => "merged_into",
+            Self::Absorbed { .. } => "absorbed",
+            Self::MergeUndone { .. } => "merge_undone",
+            Self::RegressionSuspected { .. } => "regression_suspected",
+            Self::RegressionCleared => "regression_cleared",
+            Self::Unrecognized => "unrecognized",
         }
     }
 }

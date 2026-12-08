@@ -16,8 +16,10 @@
 //! [`create_work_session`] and [`submit_work`] start an agent session that investigates or fixes items and records its
 //! outcome back on them.
 
+pub mod adjudication;
 pub mod dispatch;
 mod intake;
+mod reports;
 mod work;
 pub mod worker;
 
@@ -41,6 +43,7 @@ pub use intake::{
     is_unwritable_session_code, replace_intake_session, submit_generation, submit_to_intake,
     turn_text, wait_for_reply,
 };
+pub use reports::{clear_regression, detach_occurrence, merge, report, reports, stats, unmerge};
 pub use work::{
     WorkItem, WorkMode, WorkRequest, WorkStart, WorkWorktree, app_repository, create_work_session,
     create_work_worktree, load_work_item, started_note, submit_work, work_prompt, work_title,

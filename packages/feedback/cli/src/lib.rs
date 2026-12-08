@@ -22,6 +22,11 @@
 //!
 //! Applications that do not link Bcode shell out to `bcode-feedback submit`, passing a
 //! [`RecordFeedbackRequest`] as JSON on stdin with `--request-json`.
+//!
+//! Agents and detectors file reports rather than feedback; a report becomes an occurrence of
+//! a known item or a new item. `show` lists an item's occurrences and how each was matched,
+//! `detach-occurrence` undoes a match, `merge` and `unmerge` combine and separate items,
+//! `reports` lists reports as received and `stats` says how they were settled.
 
 mod editing;
 mod render;
@@ -34,9 +39,11 @@ use std::time::Duration;
 use bcode_client::BcodeClient;
 use bcode_feedback_client as feedback;
 use bcode_feedback_models::{
-    Actor, Facet, FeedbackId, FeedbackItem, FeedbackQuery, FeedbackStatus, GetFeedbackRequest,
-    LinkFeedbackRequest, LinkKind, RecordFeedbackRequest, RecordForTriageRequest,
-    SetFeedbackStatusRequest, TriageDispatchState, TriageIntent, TriageState,
+    Actor, ClearRegressionRequest, DetachOccurrenceRequest, Facet, FeedbackId, FeedbackItem,
+    FeedbackQuery, FeedbackStatus, GetFeedbackRequest, LinkFeedbackRequest, LinkKind, ListOrder,
+    MergeFeedbackRequest, RecordFeedbackRequest, RecordForTriageRequest, ReportQuery, ReportState,
+    ReporterKind, SetFeedbackStatusRequest, TriageDispatchState, TriageIntent, TriageState,
+    UnmergeFeedbackRequest,
 };
 use bcode_session_models::{SessionId, TurnPermissionMode, TurnToolPolicy};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -151,6 +158,73 @@ pub enum FeedbackCommand {
     },
     /// Print the intake session id, creating the session if needed.
     Session,
+    /// Merge an item into another that reports the same problem: its occurrences and notes
+    /// move, and it is hidden from lists (`unmerge` undoes it).
+    Merge {
+        /// The item that remains.
+        survivor: FeedbackId,
+        /// The item merged into it.
+        loser: FeedbackId,
+        /// Why they are the same problem.
+        #[arg(long)]
+        reason: String,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Undo the merge of an item, moving its occurrences and notes back.
+    Unmerge {
+        /// The merged item.
+        id: FeedbackId,
+        /// Why.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Detach a wrongly matched occurrence; its report goes back to the intake agent and the
+    /// automatic filter stops matching reports like it to this item.
+    DetachOccurrence {
+        /// Item id, such as fb-12.
+        id: FeedbackId,
+        /// Occurrence number, as `show` lists it.
+        occurrence: u64,
+        /// Why it is a different problem.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear a suspected regression after deciding it is not one; reopen the item instead if
+    /// it is.
+    ClearRegression {
+        /// Item id, such as fb-12.
+        id: FeedbackId,
+    },
+    /// Reports from agents and detectors as received, newest first, with how each was settled.
+    Reports {
+        /// Only reports in this state (repeatable).
+        #[arg(long = "state", value_enum)]
+        states: Vec<ReportStateArg>,
+        /// Only reports from this session.
+        #[arg(long)]
+        session: Option<String>,
+        /// Maximum reports.
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// How reports were settled: by the automatic filter, by the intake agent, or held, and
+    /// what deduplication cost.
+    Stats {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 impl FeedbackCommand {
@@ -226,6 +300,15 @@ pub struct ListArgs {
     /// Continue after this id, from a previous page.
     #[arg(long)]
     pub before: Option<FeedbackId>,
+    /// Only items filed by this kind of reporter.
+    #[arg(long, value_enum)]
+    pub reporter: Option<ReporterArg>,
+    /// Order of the list.
+    #[arg(long, value_enum, default_value = "newest")]
+    pub sort: SortArg,
+    /// With --sort other than newest: skip this many items, from a previous page.
+    #[arg(long)]
+    pub offset: Option<usize>,
     /// Maximum items.
     #[arg(long, default_value_t = 25)]
     pub limit: usize,
@@ -255,6 +338,8 @@ pub enum StatusArg {
     Verified,
     /// Dismissed by a person.
     Dismissed,
+    /// Merged into another item; hidden unless asked for.
+    Merged,
 }
 
 impl From<StatusArg> for FeedbackStatus {
@@ -264,6 +349,76 @@ impl From<StatusArg> for FeedbackStatus {
             StatusArg::AgentResolved => Self::AgentResolved,
             StatusArg::Verified => Self::Verified,
             StatusArg::Dismissed => Self::Dismissed,
+            StatusArg::Merged => Self::Merged,
+        }
+    }
+}
+
+/// Reporter filter values.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReporterArg {
+    /// Feedback a person gave.
+    Person,
+    /// Reports agents filed about their own experience.
+    Agent,
+    /// Reports the host filed without a model.
+    Detector,
+}
+
+impl From<ReporterArg> for ReporterKind {
+    fn from(value: ReporterArg) -> Self {
+        match value {
+            ReporterArg::Person => Self::Person,
+            ReporterArg::Agent => Self::Agent,
+            ReporterArg::Detector => Self::Detector,
+        }
+    }
+}
+
+/// List orders.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SortArg {
+    /// Newest first.
+    Newest,
+    /// Most reported first.
+    Occurrences,
+    /// Most recently reported first.
+    LastSeen,
+}
+
+impl From<SortArg> for ListOrder {
+    fn from(value: SortArg) -> Self {
+        match value {
+            SortArg::Newest => Self::Newest,
+            SortArg::Occurrences => Self::Occurrences,
+            SortArg::LastSeen => Self::LastSeen,
+        }
+    }
+}
+
+/// Report state filter values.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ReportStateArg {
+    /// Saved, not yet compared with known problems.
+    Received,
+    /// Waiting for the intake agent.
+    Pending,
+    /// Recorded as an occurrence of a known item.
+    Attached,
+    /// Filed as a new item.
+    Filed,
+    /// Kept back by a cap on new items.
+    Held,
+}
+
+impl From<ReportStateArg> for ReportState {
+    fn from(value: ReportStateArg) -> Self {
+        match value {
+            ReportStateArg::Received => Self::Received,
+            ReportStateArg::Pending => Self::Pending,
+            ReportStateArg::Attached => Self::Attached,
+            ReportStateArg::Filed => Self::Filed,
+            ReportStateArg::Held => Self::Held,
         }
     }
 }
@@ -389,8 +544,86 @@ pub async fn run_with_execution(
             println!("{session}");
             Ok(())
         }
+        command => run_report_command(client, command).await,
     };
     result.map(|()| RunOutcome::default())
+}
+
+/// Commands about reports, occurrences, merges and statistics.
+async fn run_report_command(client: &BcodeClient, command: FeedbackCommand) -> Result<(), String> {
+    match command {
+        FeedbackCommand::Merge {
+            survivor,
+            loser,
+            reason,
+            json,
+        } => {
+            let item = feedback::merge(
+                client,
+                &MergeFeedbackRequest {
+                    survivor,
+                    loser,
+                    reasoning: reason,
+                },
+            )
+            .await
+            .map_err(text)?;
+            render::item(&item, json)
+        }
+        FeedbackCommand::Unmerge { id, reason, json } => {
+            let item = feedback::unmerge(client, &UnmergeFeedbackRequest { item: id, reason })
+                .await
+                .map_err(text)?;
+            render::item(&item, json)
+        }
+        FeedbackCommand::DetachOccurrence {
+            id,
+            occurrence,
+            reason,
+            json,
+        } => {
+            let item = feedback::detach_occurrence(
+                client,
+                &DetachOccurrenceRequest {
+                    item: id,
+                    occurrence,
+                    reason,
+                },
+            )
+            .await
+            .map_err(text)?;
+            render::item(&item, json)
+        }
+        FeedbackCommand::ClearRegression { id } => {
+            let item = feedback::clear_regression(client, &ClearRegressionRequest { item: id })
+                .await
+                .map_err(text)?;
+            render::item(&item, false)
+        }
+        FeedbackCommand::Reports {
+            states,
+            session,
+            limit,
+            json,
+        } => {
+            let reports = feedback::reports(
+                client,
+                &ReportQuery {
+                    states: states.into_iter().map(Into::into).collect(),
+                    session_id: session,
+                    limit,
+                },
+            )
+            .await
+            .map_err(text)?;
+            render::reports(&reports, json)
+        }
+        FeedbackCommand::Stats { json } => {
+            let stats = feedback::stats(client).await.map_err(text)?;
+            render::stats(&stats, json)
+        }
+        _ => Err("unsupported feedback command".to_owned()),
+    }
 }
 
 async fn submit(client: &BcodeClient, args: SubmitArgs) -> Result<(), String> {
@@ -548,6 +781,9 @@ fn list_query(args: ListArgs) -> FeedbackQuery {
         text: args.search,
         before: args.before,
         limit: args.limit,
+        reporter: args.reporter.map(Into::into),
+        order: args.sort.into(),
+        offset: args.offset,
     }
 }
 

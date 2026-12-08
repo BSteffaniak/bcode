@@ -101,6 +101,7 @@ pub async fn initialize(database: &dyn Database) -> Result<(), FeedbackStoreErro
             .execute(&*tx)
             .await?;
     }
+    crate::reports::schema::upgrade(&*tx).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -264,7 +265,7 @@ async fn create_schema(db: &dyn Database) -> Result<(), FeedbackStoreError> {
     Ok(())
 }
 
-fn column(name: &str, data_type: DataType, nullable: bool) -> Column {
+pub fn column(name: &str, data_type: DataType, nullable: bool) -> Column {
     Column {
         name: name.into(),
         nullable,

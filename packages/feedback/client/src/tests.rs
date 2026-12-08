@@ -18,6 +18,12 @@ fn item(facets: Vec<Facet>) -> FeedbackItem {
         overrides: bcode_feedback_models::TriageOverrides::default(),
         answers: Vec::new(),
         history: Vec::new(),
+        reporter: None,
+        fingerprint: None,
+        occurrence_summary: None,
+        merged_into: None,
+        suspected_regression: false,
+        occurrences: Vec::new(),
     }
 }
 

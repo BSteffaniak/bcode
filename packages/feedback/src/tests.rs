@@ -835,3 +835,4 @@ fn stores_written_before_triage_requests_gain_them_on_open() {
 }
 
 mod editing;
+mod reports;

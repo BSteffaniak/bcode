@@ -15,7 +15,7 @@ use bcode_tool::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{FeedbackPlugin, now_ms};
+use crate::{FeedbackPlugin, now_ms, reporting};
 
 const SEARCH: &str = "feedback.search";
 const GET: &str = "feedback.get";
@@ -45,7 +45,7 @@ pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
 pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> ServiceResponse {
     match context.request.operation.as_str() {
         bcode_tool::OP_LIST_TOOLS => ServiceResponse::json(
-            &ToolList::with_runtime_stable_discovery(definitions(), |definition| {
+            &ToolList::with_runtime_stable_discovery(definitions_for(context), |definition| {
                 ToolDiscoveryPolicy {
                     version: 1,
                     read_only: READ_ONLY.contains(&definition.name.as_str()),
@@ -54,21 +54,32 @@ pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> Se
             }),
         )
         .unwrap_or_else(|_| ServiceResponse::error("encode_failed", "tool list encoding failed")),
-        bcode_tool::OP_PREPARE_TOOL => {
-            prepare_tool_service_response(&context.request, definitions(), |_, definition| {
-                Ok(if READ_ONLY.contains(&definition.name.as_str()) {
-                    ToolPolicyPreparation::new(false, ToolPolicyOperation::ReadOnly)
-                } else {
-                    ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating)
-                })
-            })
-        }
+        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
+            &context.request,
+            definitions_for(context),
+            |request, definition| {
+                if READ_ONLY.contains(&definition.name.as_str()) {
+                    return Ok(ToolPolicyPreparation::new(
+                        false,
+                        ToolPolicyOperation::ReadOnly,
+                    ));
+                }
+                let preparation = ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating);
+                if definition.name == reporting::REPORT {
+                    let descriptor = serde_json::to_value(reporting::reporter_descriptor(request))
+                        .map_err(|error| error.to_string())?;
+                    return Ok(preparation.with_descriptor(descriptor));
+                }
+                Ok(preparation)
+            },
+        ),
         bcode_tool::OP_INVOKE_TOOL => {
             let Ok(request) = context.request.payload_json::<ToolInvocationRequest>() else {
                 return ServiceResponse::error("invalid_request", "invalid feedback tool call");
             };
             let agent_resolution_disabled = agent_resolution_disabled(context);
-            let result = run(plugin, &request, agent_resolution_disabled);
+            let result = run_reporting(plugin, &request, context)
+                .unwrap_or_else(|| run(plugin, &request, agent_resolution_disabled));
             ServiceResponse::json(&ToolInvocationResponse {
                 is_error: result.is_err(),
                 output: result.unwrap_or_else(|error| error),
@@ -85,6 +96,48 @@ pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> Se
             "unsupported feedback tool operation",
         ),
     }
+}
+
+/// Run a reporting or settling tool; `None` for the other feedback tools.
+fn run_reporting(
+    plugin: &mut FeedbackPlugin,
+    request: &ToolInvocationRequest,
+    context: &NativeServiceContext,
+) -> Option<Result<String, String>> {
+    if !reporting::NAMES.contains(&request.name.as_str()) {
+        return None;
+    }
+    if request.name == reporting::REPORT
+        && let Err(response) = crate::policy::check_reports_enabled(
+            context,
+            bcode_feedback_models::ReporterKind::Agent,
+        )
+    {
+        return Some(Err(response.error.map_or_else(
+            || "feedback reports are turned off".into(),
+            |error| error.message,
+        )));
+    }
+    let policy = match crate::policy::report_policy(context) {
+        Ok(policy) => policy,
+        Err(message) => return Some(Err(message)),
+    };
+    let store = match plugin.store() {
+        Ok(store) => store,
+        Err(error) => return Some(Err(error.to_string())),
+    };
+    reporting::run(store, request, &policy, now_ms())
+}
+
+/// The tools offered under `context`'s configuration: `feedback.report` only while agent
+/// reports are on.
+fn definitions_for(context: &NativeServiceContext) -> Vec<ToolDefinition> {
+    let include_report =
+        !crate::policy::switched_off(context, bcode_feedback_models::AGENT_REPORTS_CONFIG_KEY);
+    let mut definitions = definitions();
+    let id = json!({"type": "string", "description": "Feedback id, such as fb-12"});
+    definitions.extend(reporting::definitions(&id, include_report));
+    definitions
 }
 
 fn run(
@@ -245,6 +298,9 @@ struct SearchArgs {
     text: Option<String>,
     before: Option<String>,
     limit: Option<usize>,
+    reporter: Option<bcode_feedback_models::ReporterKind>,
+    order: Option<bcode_feedback_models::ListOrder>,
+    offset: Option<usize>,
 }
 
 impl SearchArgs {
@@ -263,6 +319,9 @@ impl SearchArgs {
             text: self.text,
             before: self.before.as_deref().map(parse_id).transpose()?,
             limit: self.limit.unwrap_or(25),
+            reporter: self.reporter,
+            order: self.order.unwrap_or_default(),
+            offset: self.offset,
         })
     }
 }
@@ -345,7 +404,7 @@ struct LinkArgs {
 
 pub fn definitions() -> Vec<ToolDefinition> {
     let id = json!({"type": "string", "description": "Feedback id, such as fb-12"});
-    let statuses = json!(["open", "agent_resolved", "verified", "dismissed"]);
+    let statuses = json!(["open", "agent_resolved", "verified", "dismissed", "merged"]);
     let label = json!({"type": "string", "pattern": "^[a-z0-9._-]{1,64}$"});
     let facets = |description: &str| {
         json!({
@@ -377,7 +436,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "facets": facets("Exact facet key/value pairs; items must match every one"),
                 "text": {"type": "string", "description": "Case-insensitive substring of the text, title or summary"},
                 "before": {"type": "string", "description": "next_before from a previous page"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_LIMIT}
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE_LIMIT},
+                "reporter": {"enum": ["person", "agent", "detector"], "description": "Who filed the items"},
+                "order": {"enum": ["newest", "occurrences", "last_seen"]},
+                "offset": {"type": "integer", "minimum": 0, "description": "next_offset from a previous page, for orders other than newest"}
             }),
             &[],
         ),
@@ -476,7 +538,12 @@ fn curation_definitions(id: &Value) -> [ToolDefinition; 3] {
     ]
 }
 
-fn tool(name: &str, description: &str, properties: &Value, required: &[&str]) -> ToolDefinition {
+pub fn tool(
+    name: &str,
+    description: &str,
+    properties: &Value,
+    required: &[&str],
+) -> ToolDefinition {
     ToolDefinition {
         name: name.into(),
         description: description.into(),

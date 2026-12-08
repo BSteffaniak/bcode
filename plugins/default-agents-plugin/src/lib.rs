@@ -40,6 +40,9 @@ struct AgentDefaultsManifestExtension {
     build_tools: Vec<String>,
     plan_disabled_tools: Vec<String>,
     build_preauthorizations: Vec<String>,
+    /// Tools the plan profile runs without asking: reports that never change the workspace.
+    #[serde(default)]
+    plan_preauthorizations: Vec<String>,
     #[serde(default)]
     withheld_tools: BTreeMap<String, String>,
 }
@@ -96,6 +99,12 @@ fn default_config_with_defaults(defaults: AgentDefaultsManifestExtension) -> Age
         for tool_id in defaults.plan_disabled_tools {
             plan.tools.insert(tool_id, false);
         }
+        plan.permission.tools.extend(
+            defaults
+                .plan_preauthorizations
+                .iter()
+                .map(|tool| (tool.clone(), bcode_agent_policy::Action::Allow)),
+        );
     }
     config
 }
@@ -1530,7 +1539,8 @@ tools = { "filesystem.read" = true }
         let _guard = ENV_LOCK.lock().unwrap();
         let root = unique_temp_dir();
         let _state = StateGuard::set(&root.join("missing-permissions.toml"));
-        for tool in manifest_defaults().unwrap().build_preauthorizations {
+        let defaults = manifest_defaults().unwrap();
+        for tool in defaults.build_preauthorizations {
             let mut request = EvaluateToolCallRequest {
                 claimed: false,
                 session_id: SessionId::new(),
@@ -1562,9 +1572,15 @@ tools = { "filesystem.read" = true }
             );
             request.agent_id = PLAN_AGENT.into();
             request.effective_config_toml = Some(Box::new(String::new()));
+            let plan = if defaults.plan_preauthorizations.contains(&tool) {
+                AgentDecision::Allow
+            } else {
+                AgentDecision::Deny
+            };
             assert_eq!(
                 evaluate_tool_request(&request).unwrap().decision,
-                AgentDecision::Deny
+                plan,
+                "{tool}"
             );
         }
     }

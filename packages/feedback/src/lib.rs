@@ -30,8 +30,10 @@
 
 mod attachments;
 mod database;
+pub mod dedup;
 pub mod dispatch;
 mod editing;
+pub mod reports;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -39,9 +41,9 @@ use std::time::Duration;
 use bcode_feedback_models::{
     Actor, ClaimIntakeSessionRequest, Facet, FeedbackAnswer, FeedbackChange, FeedbackEvent,
     FeedbackId, FeedbackItem, FeedbackLink, FeedbackPage, FeedbackQuery, FeedbackStatus,
-    FeedbackValidationError, IntakeSession, LinkFeedbackRequest, LinkKind, RecordFeedbackRequest,
-    SetFeedbackStatusRequest, StatusChange, Triage, TriageFeedbackRequest, TriageOverrides,
-    TriageState,
+    FeedbackValidationError, IntakeSession, LinkFeedbackRequest, LinkKind, ListOrder,
+    OccurrenceSummary, RecordFeedbackRequest, Reporter, SetFeedbackStatusRequest, StatusChange,
+    Triage, TriageFeedbackRequest, TriageOverrides, TriageState,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection, where_in};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -68,6 +70,9 @@ pub enum FeedbackStoreError {
     /// No item has this id.
     #[error("{0} does not exist")]
     NotFound(FeedbackId),
+    /// No report has this id.
+    #[error("{0} does not exist")]
+    ReportNotFound(bcode_feedback_models::ReportId),
     /// The actor may not make this status change.
     #[error("{0}")]
     Forbidden(&'static str),
@@ -203,6 +208,7 @@ impl FeedbackStore {
             let mut items = self.hydrate(std::slice::from_ref(row)).await?;
             let mut item = items.pop().ok_or(FeedbackStoreError::NotFound(id))?;
             item.history = history(&*self.database, id).await?;
+            item.occurrences = reports::item_occurrences(&*self.database, id).await?;
             Ok(item)
         })
     }
@@ -216,6 +222,9 @@ impl FeedbackStore {
     /// [`FeedbackStoreError::Invalid`] for a bad limit, or a database error.
     pub fn list(&self, query: &FeedbackQuery) -> Result<FeedbackPage, FeedbackStoreError> {
         query.validate()?;
+        if !query.order.is_newest() {
+            return self.list_ordered(query);
+        }
         let needle = query.text.as_ref().map(|text| text.to_lowercase());
         database::block_on(async {
             let mut page = FeedbackPage::default();
@@ -233,14 +242,7 @@ impl FeedbackStore {
                 if let Some(state) = query.triage_state {
                     select = select.where_eq("triage_state", triage_state_name(state));
                 }
-                if !query.statuses.is_empty() {
-                    let names: Vec<DatabaseValue> = query
-                        .statuses
-                        .iter()
-                        .map(|status| DatabaseValue::from(status_name(*status)))
-                        .collect();
-                    select = select.filter(Box::new(where_in("status", names)));
-                }
+                select = filter_statuses(select, query);
                 if let Some(before) = cursor {
                     select = select.where_lt("id", int(before.0)?);
                 }
@@ -266,6 +268,53 @@ impl FeedbackStore {
                     return Ok(page);
                 }
             }
+        })
+    }
+
+    /// List matching items most reported or most recently reported first.
+    ///
+    /// Reads at most a bounded number of rows in that order; `next_offset` continues.
+    fn list_ordered(&self, query: &FeedbackQuery) -> Result<FeedbackPage, FeedbackStoreError> {
+        let needle = query.text.as_ref().map(|text| text.to_lowercase());
+        let column = match query.order {
+            ListOrder::Occurrences => "occurrence_count",
+            ListOrder::LastSeen | ListOrder::Newest => "last_seen_ms",
+        };
+        database::block_on(async {
+            let mut select = self
+                .database
+                .select("feedback_items")
+                .sort(column, SortDirection::Desc)
+                .sort("id", SortDirection::Desc)
+                .limit(MAX_SCAN);
+            if let Some(app) = &query.app {
+                select = select.where_eq("app", app.as_str());
+            }
+            if let Some(state) = query.triage_state {
+                select = select.where_eq("triage_state", triage_state_name(state));
+            }
+            select = filter_statuses(select, query);
+            let rows = select.execute(&*self.database).await?;
+            let skip = query.offset.unwrap_or(0);
+            let mut page = FeedbackPage::default();
+            let mut matched = 0;
+            for chunk in rows.chunks(SCAN_CHUNK) {
+                for item in self.hydrate(chunk).await? {
+                    if !matches(&item, query, needle.as_deref()) {
+                        continue;
+                    }
+                    matched += 1;
+                    if matched <= skip {
+                        continue;
+                    }
+                    page.items.push(item);
+                    if page.items.len() == query.limit {
+                        page.next_offset = Some(matched);
+                        return Ok(page);
+                    }
+                }
+            }
+            Ok(page)
         })
     }
 
@@ -347,8 +396,8 @@ impl FeedbackStore {
             let changed = tx
                 .update("feedback_items")
                 .where_eq("id", int(request.id.0)?)
-                .where_eq("status", status_name(current.status))
-                .value("status", status_name(request.status))
+                .where_eq("status", current.status.as_str())
+                .value("status", request.status.as_str())
                 .value("status_change_json", change)
                 .value("updated_at_ms", int(now_ms)?)
                 .execute(&*tx)
@@ -625,6 +674,19 @@ fn check_transition(
     to: FeedbackStatus,
     actor: Actor,
 ) -> Result<(), FeedbackStoreError> {
+    if from == FeedbackStatus::Unrecognized || to == FeedbackStatus::Unrecognized {
+        return Err(FeedbackValidationError::UnrecognizedStatus.into());
+    }
+    if from == FeedbackStatus::Merged {
+        return Err(FeedbackStoreError::Forbidden(
+            "this item was merged into another; undo the merge to change it",
+        ));
+    }
+    if to == FeedbackStatus::Merged {
+        return Err(FeedbackStoreError::Forbidden(
+            "merge items with the merge operation, which moves their occurrences",
+        ));
+    }
     if actor == Actor::User {
         return Ok(());
     }
@@ -641,7 +703,29 @@ fn check_transition(
     Ok(())
 }
 
+/// Restrict `select` to the query's statuses; without any, every status but merged.
+fn filter_statuses<'a>(
+    select: switchy_database::query::SelectQuery<'a>,
+    query: &FeedbackQuery,
+) -> switchy_database::query::SelectQuery<'a> {
+    if query.statuses.is_empty() {
+        return select.where_not_eq("status", FeedbackStatus::Merged.as_str());
+    }
+    let names: Vec<DatabaseValue> = query
+        .statuses
+        .iter()
+        .map(|status| DatabaseValue::from(status.as_str()))
+        .collect();
+    select.filter(Box::new(where_in("status", names)))
+}
+
 fn matches(item: &FeedbackItem, query: &FeedbackQuery, needle: Option<&str>) -> bool {
+    if query
+        .reporter
+        .is_some_and(|reporter| reporter != item.reporter_kind())
+    {
+        return false;
+    }
     let triage = item.triage.as_ref();
     if let Some(category) = &query.category
         && triage.and_then(|triage| triage.category.as_ref()) != Some(category)
@@ -742,6 +826,21 @@ fn item_from_row(row: &Row) -> Result<FeedbackItem, FeedbackStoreError> {
         .map(|json| serde_json::from_str::<StatusChange>(&json))
         .transpose()
         .map_err(|error| FeedbackStoreError::Corrupt(error.to_string()))?;
+    let reporter = optional_text(row, "reporter_json")?
+        .map(|json| decode::<Reporter>(&json))
+        .transpose()?;
+    // A fingerprint this build cannot parse is ignored rather than failing the item.
+    let fingerprint = optional_text(row, "fingerprint")?.and_then(|value| value.parse().ok());
+    let occurrence_summary = match optional_unsigned(row, "occurrence_count")? {
+        Some(count) if count > 0 => Some(OccurrenceSummary {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            sessions: u32::try_from(optional_unsigned(row, "session_count")?.unwrap_or(0))
+                .unwrap_or(u32::MAX),
+            first_seen_ms: optional_unsigned(row, "first_seen_ms")?.unwrap_or(0),
+            last_seen_ms: optional_unsigned(row, "last_seen_ms")?.unwrap_or(0),
+        }),
+        _ => None,
+    };
     Ok(FeedbackItem {
         id: FeedbackId(unsigned(row, "id")?),
         app: text(row, "app")?,
@@ -751,7 +850,7 @@ fn item_from_row(row: &Row) -> Result<FeedbackItem, FeedbackStoreError> {
         updated_at_ms: unsigned(row, "updated_at_ms")?,
         triage_state: parse_triage_state(&text(row, "triage_state")?)?,
         triage,
-        status: parse_status(&text(row, "status")?)?,
+        status: FeedbackStatus::parse(&text(row, "status")?),
         status_change,
         links: Vec::new(),
         attachments: Vec::new(),
@@ -759,6 +858,12 @@ fn item_from_row(row: &Row) -> Result<FeedbackItem, FeedbackStoreError> {
         overrides: TriageOverrides::default(),
         answers: Vec::new(),
         history: Vec::new(),
+        reporter,
+        fingerprint,
+        occurrence_summary,
+        merged_into: optional_unsigned(row, "merged_into")?.map(FeedbackId),
+        suspected_regression: optional_unsigned(row, "suspected_regression")?.unwrap_or(0) != 0,
+        occurrences: Vec::new(),
     })
 }
 
@@ -775,7 +880,7 @@ async fn insert_item(
         .value("created_at_ms", int(now_ms)?)
         .value("updated_at_ms", int(now_ms)?)
         .value("triage_state", triage_state_name(TriageState::Pending))
-        .value("status", status_name(FeedbackStatus::Open))
+        .value("status", FeedbackStatus::Open.as_str())
         .execute(database)
         .await?;
     let id = FeedbackId(unsigned(&row, "id")?);
@@ -790,25 +895,6 @@ async fn insert_item(
             .await?;
     }
     Ok(id)
-}
-
-const fn status_name(status: FeedbackStatus) -> &'static str {
-    match status {
-        FeedbackStatus::Open => "open",
-        FeedbackStatus::AgentResolved => "agent_resolved",
-        FeedbackStatus::Verified => "verified",
-        FeedbackStatus::Dismissed => "dismissed",
-    }
-}
-
-fn parse_status(value: &str) -> Result<FeedbackStatus, FeedbackStoreError> {
-    Ok(match value {
-        "open" => FeedbackStatus::Open,
-        "agent_resolved" => FeedbackStatus::AgentResolved,
-        "verified" => FeedbackStatus::Verified,
-        "dismissed" => FeedbackStatus::Dismissed,
-        other => return Err(FeedbackStoreError::Corrupt(format!("status {other:?}"))),
-    })
 }
 
 const fn triage_state_name(state: TriageState) -> &'static str {
@@ -861,6 +947,17 @@ fn unsigned(row: &Row, column: &str) -> Result<u64, FeedbackStoreError> {
 fn text(row: &Row, column: &str) -> Result<String, FeedbackStoreError> {
     optional_text(row, column)?
         .ok_or_else(|| FeedbackStoreError::Corrupt(format!("column {column}")))
+}
+
+fn optional_unsigned(row: &Row, column: &str) -> Result<Option<u64>, FeedbackStoreError> {
+    match row.get(column) {
+        None | Some(DatabaseValue::Null | DatabaseValue::Int64Opt(None)) => Ok(None),
+        Some(value) => value
+            .as_i64()
+            .and_then(|value| u64::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| FeedbackStoreError::Corrupt(format!("column {column}"))),
+    }
 }
 
 fn optional_text(row: &Row, column: &str) -> Result<Option<String>, FeedbackStoreError> {

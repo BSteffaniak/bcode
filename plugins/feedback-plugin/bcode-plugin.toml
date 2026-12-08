@@ -15,6 +15,12 @@ description  = "Record, search, triage, link and resolve feedback"
 interface_id = "bcode.tool/v1"
 name         = "Feedback Tools"
 
+[[services]]
+class        = "control"
+description  = "Files host-observed tool and plugin failures as detector reports"
+interface_id = "bcode.host-failure-observer/v1"
+name         = "Feedback Detectors"
+
 [concurrency]
 max  = 1
 type = "limited"

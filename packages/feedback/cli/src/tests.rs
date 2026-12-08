@@ -264,6 +264,12 @@ fn next_steps_follow_the_items_status() {
         overrides: bcode_feedback_models::TriageOverrides::default(),
         answers: Vec::new(),
         history: Vec::new(),
+        reporter: None,
+        fingerprint: None,
+        occurrence_summary: None,
+        merged_into: None,
+        suspected_regression: false,
+        occurrences: Vec::new(),
     };
     let next = |item: &bcode_feedback_models::FeedbackItem| crate::render::next_step(item);
     assert!(next(&item).unwrap().contains("`feedback fix fb-2`"));

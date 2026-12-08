@@ -577,5 +577,7 @@ const fn status(status: FeedbackStatus) -> &'static str {
         FeedbackStatus::AgentResolved => "agent-resolved",
         FeedbackStatus::Verified => "verified",
         FeedbackStatus::Dismissed => "dismissed",
+        FeedbackStatus::Merged => "merged",
+        FeedbackStatus::Unrecognized => "unrecognized",
     }
 }

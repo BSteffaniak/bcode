@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use bcode_client::BcodeClient;
-use bcode_feedback_client::worker::{WorkerOptions, run};
+use bcode_feedback_client::worker::{WorkerOptions, run_with_candidates};
 
 /// A running dispatcher; stops when told to or when its plugin is dropped.
 pub struct Dispatcher {
@@ -11,23 +11,34 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Start delivering the queued triage requests of the store in `state_dir`, through the
-    /// daemon serving that state location.
+    /// Start delivering the queued triage requests and reports of this daemon's store.
     ///
-    /// The client never starts a daemon: it reaches the daemon this plugin runs in, at that
-    /// state location's endpoint, and the handshake rejects any daemon serving another location.
-    pub fn start(state_dir: &Path) -> Result<Self, String> {
+    /// It connects to this process's default endpoint, which is scoped to the state location
+    /// the daemon serves. The daemon identifies that location either by its resolved location
+    /// or by the process's runtime scope, depending on how it started, and the handshake
+    /// accepts only the identity it uses; the dispatcher offers the resolved location first
+    /// and the runtime scope second, and either way the handshake rejects a daemon serving
+    /// another location. With no explicit directory, the location is this process's default.
+    /// The client never starts a daemon.
+    pub fn start(state_dir: Option<&Path>) -> Result<Self, String> {
+        let root = state_dir.map_or_else(bcode_config::default_state_dir, Path::to_owned);
         let location = bcode_config::resolve_state_location_set(
             &bcode_config::StateConfig::default(),
             &bcode_config::StateLocationSelection {
-                root: Some(state_dir.to_owned()),
+                root: Some(root),
                 profile: None,
             },
         )
         .map_err(|error| error.to_string())?
         .primary()
         .clone();
-        let client = BcodeClient::for_state_location(bcode_ipc::default_endpoint(), &location);
+        let mut clients = vec![BcodeClient::for_state_location(
+            bcode_ipc::default_endpoint(),
+            &location,
+        )];
+        if state_dir.is_none() {
+            clients.push(BcodeClient::new(bcode_ipc::default_endpoint()));
+        }
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let options = WorkerOptions::new(bcode_feedback_client::holder("daemon"));
         std::thread::Builder::new()
@@ -43,7 +54,7 @@ impl Dispatcher {
                         return;
                     }
                 };
-                runtime.block_on(run(client, options, async move {
+                runtime.block_on(run_with_candidates(clients, options, async move {
                     let _ = stopped.await;
                 }));
             })

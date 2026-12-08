@@ -416,7 +416,20 @@ pub fn describe(change: &FeedbackChange, by: Actor) -> Option<String> {
             format!("{who} linked it ({kind:?}) to {target}")
         }
         FeedbackChange::RetriageRequested { reason } => format!("Triage again because {reason}"),
-        FeedbackChange::Triaged { .. } => return None,
+        FeedbackChange::Occurred { repeat: false, .. } => "It was reported again".to_owned(),
+        FeedbackChange::MergedInto { survivor, .. } => format!("{who} merged it into {survivor}"),
+        FeedbackChange::Absorbed { loser, .. } => format!("{who} merged {loser} into it"),
+        FeedbackChange::MergeUndone { other, .. } => format!("{who} undid its merge with {other}"),
+        FeedbackChange::RegressionSuspected { .. } => {
+            "It was reported again after a person verified it fixed".to_owned()
+        }
+        FeedbackChange::Triaged { .. }
+        | FeedbackChange::Filed { .. }
+        | FeedbackChange::Occurred { repeat: true, .. }
+        | FeedbackChange::OccurrenceDetached { .. }
+        | FeedbackChange::Decided { .. }
+        | FeedbackChange::RegressionCleared
+        | FeedbackChange::Unrecognized => return None,
     })
 }
 

@@ -12,6 +12,7 @@ version     = { workspace = true }
 
 [dependencies]
 bcode_client          = { workspace = true }
+bcode_command         = { workspace = true }
 bcode_config          = { workspace = true }
 bcode_feedback_models = { workspace = true }
 bcode_session_models  = { workspace = true }
