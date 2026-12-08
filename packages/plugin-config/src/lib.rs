@@ -140,6 +140,17 @@ fn resolved_plugin_config_value(
     {
         merge_json_values(&mut value, toml_value_to_json(&config.web_search));
     }
+    if manifest
+        .config
+        .as_ref()
+        .and_then(|config| config.section.as_deref())
+        == Some("page")
+    {
+        merge_json_values(
+            &mut value,
+            serde_json::to_value(&config.page).unwrap_or(serde_json::Value::Null),
+        );
+    }
     if let Some(plugin_value) = config.plugins.config.get(&manifest.id) {
         merge_json_values(&mut value, toml_value_to_json(plugin_value));
     }

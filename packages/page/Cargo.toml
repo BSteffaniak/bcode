@@ -1,0 +1,28 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Versioned, sanitized, exportable agent-authored HTML pages for bcode"
+edition     = { workspace = true }
+keywords    = ["bcode", "html", "page"]
+license     = { workspace = true }
+name        = "bcode_page"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+base64            = { workspace = true }
+bcode_page_models = { workspace = true }
+hex               = { workspace = true }
+html5ever         = { workspace = true }
+pulldown-cmark    = { workspace = true }
+serde_json        = { workspace = true, features = ["std"] }
+sha2              = { workspace = true }
+thiserror         = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+default          = []
+fail-on-warnings = ["bcode_page_models/fail-on-warnings"]

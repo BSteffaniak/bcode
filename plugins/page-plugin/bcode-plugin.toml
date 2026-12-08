@@ -1,0 +1,37 @@
+id      = "bcode.page"
+name    = "Bcode Page Plugin"
+version = "0.0.1"
+
+[config]
+categories = ["presentation"]
+section    = "page"
+
+[[services]]
+class        = "tool_execution"
+description  = "Model-callable HTML page tools"
+interface_id = "bcode.tool/v1"
+name         = "Page Tools"
+
+[[services]]
+class        = "query"
+description  = "Serve a page on its own localhost origin for the browser view"
+interface_id = "bcode.page/v1"
+name         = "Page Browser View"
+
+[[visual_adapters]]
+artifact_schema    = "bcode.page"
+id                 = "page-card"
+max_schema_version = 1
+min_schema_version = 1
+priority           = 100
+producer_default   = true
+render_mode        = "transcript_block"
+surfaces           = ["tui"]
+
+[concurrency]
+type = "exclusive"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_page_plugin.dylib"
+type        = "native"

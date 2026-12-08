@@ -41,6 +41,7 @@ bcode_model_plugin                      = { workspace = true, optional = true }
 bcode_ocr_plugin                        = { workspace = true, optional = true }
 bcode_openai_compatible_provider_plugin = { workspace = true, optional = true }
 bcode_opencode_session_import_plugin    = { workspace = true, optional = true }
+bcode_page_plugin                       = { workspace = true, optional = true }
 bcode_pi_session_import_plugin          = { workspace = true, optional = true }
 bcode_plugin                            = { workspace = true }
 bcode_plugin_sdk                        = { workspace = true, features = ["tui"] }
@@ -154,6 +155,7 @@ static-bundled-openai-compatible-provider-plugin = [
 static-bundled-opencode-session-import-plugin = [
     "dep:bcode_opencode_session_import_plugin",
 ]
+static-bundled-page-plugin = ["bcode_page_plugin/tui", "dep:bcode_page_plugin"]
 static-bundled-pi-session-import-plugin = ["dep:bcode_pi_session_import_plugin"]
 static-bundled-plugins = [
     "static-bundled-antigravity-harness-plugin",
@@ -167,6 +169,7 @@ static-bundled-plugins = [
     "static-bundled-default-agents-plugin",
     "static-bundled-prompt-profile-plugin",
     "static-bundled-document-plugin",
+    "static-bundled-page-plugin",
     "static-bundled-eval-plugin",
     "static-bundled-usage-plugin",
     "static-bundled-metrics-plugin",

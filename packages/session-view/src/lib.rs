@@ -22,6 +22,7 @@ mod external_reducer;
 #[cfg(feature = "client")]
 pub mod follow;
 pub mod navigation;
+pub mod pages;
 pub mod presentation;
 mod queue_refresh;
 pub mod window_ops;

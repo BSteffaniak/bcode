@@ -1,0 +1,42 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "HTML page tools, local browser view and TUI page adapter for bcode"
+edition     = { workspace = true }
+keywords    = ["bcode", "html", "page", "plugin", "tool"]
+license     = { workspace = true }
+name        = "bcode_page_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+base64 = { workspace = true }
+bcode_page = { workspace = true }
+bcode_page_models = { workspace = true }
+bcode_plugin_sdk = { workspace = true, features = ["tui"] }
+bcode_tool = { workspace = true }
+bcode_tui_components = { workspace = true, features = [
+    "tool-card",
+], optional = true }
+bmux_tui = { workspace = true, optional = true }
+hex = { workspace = true }
+open = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
+default          = []
+dynamic-backend  = []
+dynamic-frontend = []
+fail-on-warnings = []
+tui              = ["dep:bcode_tui_components", "dep:bmux_tui"]

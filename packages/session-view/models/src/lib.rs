@@ -10,6 +10,7 @@
 
 pub mod execution;
 pub mod external;
+pub mod pages;
 pub mod presentation;
 mod transcript_changes;
 

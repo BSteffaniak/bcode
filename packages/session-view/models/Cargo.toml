@@ -11,6 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_page_models    = { workspace = true }
 bcode_session_models = { workspace = true }
 partial-json-fixer   = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }

@@ -39,11 +39,13 @@ pub use execution::{ExecutionConfig, ExecutionPreference};
 pub mod bypass_confirmation;
 pub mod judgement;
 pub mod milestones;
+pub mod page;
 pub mod permissions;
 /// Verified declarative configuration restart recovery.
 pub mod recovery;
 pub mod shared_pools;
 pub use milestones::MilestonesConfig;
+pub use page::PageConfig;
 pub use permissions::PermissionsConfig;
 /// Versioned remembered startup choices and optional fallback support.
 pub mod startup;
@@ -261,6 +263,9 @@ pub struct BcodeConfig {
     pub presentation: PresentationConfig,
     #[serde(default)]
     pub tui: TuiConfig,
+    /// Agent-authored HTML pages.
+    #[serde(default)]
+    pub page: PageConfig,
     #[serde(default)]
     pub session_import: SessionImportConfig,
     #[serde(default)]
@@ -291,6 +296,7 @@ impl Default for BcodeConfig {
             contexts: None,
             composition: CompositionConfig::default(),
             plugins: PluginConfig::default(),
+            page: PageConfig::default(),
             model: ModelConfig::default(),
             execution: ExecutionConfig::default(),
             judgement: JudgementConfig::default(),
@@ -332,6 +338,7 @@ impl ConfigDocSchema for BcodeConfig {
 
     fn field_docs() -> Vec<FieldDoc> {
         let [agent, permissions] = permission_section_docs();
+        let [tui, page] = presentation_section_docs();
         vec![
             schema_section_doc::<contexts::ContextConfig>(
                 "contexts",
@@ -392,7 +399,8 @@ impl ConfigDocSchema for BcodeConfig {
                 "presentation",
                 "Renderer-neutral presentation behavior.",
             ),
-            schema_section_doc::<TuiConfig>("tui", "Terminal UI behavior and appearance."),
+            tui,
+            page,
             schema_section_doc::<SessionImportConfig>(
                 "session_import",
                 "External session import plugin settings.",
@@ -433,6 +441,17 @@ impl ConfigDocSchema for BcodeConfig {
     fn default_values() -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+}
+
+/// The top-level presentation sections: the terminal UI and agent-authored pages.
+fn presentation_section_docs() -> [FieldDoc; 2] {
+    [
+        schema_section_doc::<TuiConfig>("tui", "Terminal UI behavior and appearance."),
+        schema_section_doc::<PageConfig>(
+            "page",
+            "Agent-authored HTML pages: inline rendering, scripts, network, browser view.",
+        ),
+    ]
 }
 
 /// The top-level sections deciding tool permissions: per-agent policy and runtime bypass.
@@ -8002,6 +8021,11 @@ fn config_to_toml(config: &BcodeConfig) -> String {
     write_tui_toml(&mut output, &config.tui);
     write_client_toml(&mut output, &config.client);
     write_state_toml(&mut output, &config.state);
+    if config.page != PageConfig::default()
+        && let Ok(page) = toml::Value::try_from(&config.page)
+    {
+        write_domain_toml(&mut output, "page", &page);
+    }
     write_domain_toml(&mut output, "web_search", &config.web_search);
     output
 }

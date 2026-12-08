@@ -2469,6 +2469,19 @@ pub trait PluginTuiVisualAdapter: Send + Sync {
         PluginTuiToolPresentation::default()
     }
 
+    /// Return a page this visual embeds, rendered by the host's native page renderer after
+    /// the adapter's rows (the rows stay the renderer-neutral fallback).
+    ///
+    /// The host bounds and lays the page out outside drawing; pages never authorize
+    /// anything. The default embeds none.
+    fn page(
+        &self,
+        _kind: &str,
+        _payload: &serde_json::Value,
+    ) -> Option<bcode_session_view_models::pages::PageRef> {
+        None
+    }
+
     /// Build transcript rows for the artifact/view payload at the given width.
     fn rows(
         &self,
@@ -4559,6 +4572,20 @@ impl PluginTuiRegistry {
             .tool_presentation(kind, payload, context)
             .into_bounded()
             .ok()
+    }
+
+    /// The page a visual adapter embeds for one payload, if any.
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "Option already carries must-use semantics"
+    )]
+    pub fn visual_page(
+        &self,
+        adapter_id: &str,
+        kind: &str,
+        payload: &serde_json::Value,
+    ) -> Option<bcode_session_view_models::pages::PageRef> {
+        self.visual_adapter(adapter_id, kind)?.page(kind, payload)
     }
 
     /// Propose input for an allocated viewport without executing it.

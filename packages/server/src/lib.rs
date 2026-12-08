@@ -47125,7 +47125,43 @@ fn observe_substantive_stage(state: &ServerState, event: &bcode_session_models::
     }
 }
 
+/// Promote the complete top-level `page` fences of a completed assistant message into the
+/// session's page store, so they gain versions, export and the browser view. Promotion is
+/// idempotent (unchanged content writes nothing) and best effort: a session without durable
+/// artifact storage, or a store failure, leaves the message as it is.
+async fn promote_message_pages(state: &ServerState, event: &bcode_session_models::SessionEvent) {
+    let (SessionEventKind::AssistantMessage { text }
+    | SessionEventKind::AssistantResponseSegment { text, .. }
+    | SessionEventKind::PositionedAssistantResponseSegment { text, .. }) = &event.kind
+    else {
+        return;
+    };
+    let fences = bcode_page::fence::page_fences(text);
+    if fences.is_empty() {
+        return;
+    }
+    let Ok(root) = session_artifact_dir(state, event.session_id) else {
+        return;
+    };
+    let (sequence, created_at_ms) = (event.sequence, event.timestamp_ms);
+    let promoted = tokio::task::spawn_blocking(move || {
+        let store = bcode_page::store::PageStore::for_artifact_root(&root);
+        let policy = bcode_page_models::PagePolicy::default();
+        fences
+            .iter()
+            .map(|fence| store.promote_fence(fence, &policy, sequence, created_at_ms))
+            .collect::<Result<Vec<_>, _>>()
+    })
+    .await;
+    match promoted {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => tracing::warn!("failed to promote message pages: {error}"),
+        Err(error) => tracing::warn!("message page promotion task failed: {error}"),
+    }
+}
+
 async fn publish_session_event(state: &ServerState, event: &bcode_session_models::SessionEvent) {
+    promote_message_pages(state, event).await;
     xray_projection::canonical_event(state, event);
     state.activity_observations.lock().await.observe(event);
     observe_substantive_stage(state, event);

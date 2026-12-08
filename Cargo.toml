@@ -28,6 +28,9 @@ members = [
     "plugins/github-review-publisher-plugin",
     "plugins/graphite-plugin",
     "plugins/document-plugin",
+    "plugins/page-plugin",
+    "packages/page",
+    "packages/page/models",
     "plugins/ocr-plugin",
     "plugins/question-plugin",
     "plugins/bedrock-provider-plugin",
@@ -326,6 +329,9 @@ bcode_ocr_plugin                        = { version = "0.0.1-alpha.0", default-f
 bcode_openai_compatible_provider_plugin = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/openai-compatible-provider-plugin" }
 bcode_openai_responses                  = { version = "0.0.1-alpha.0", default-features = false, path = "packages/openai-responses" }
 bcode_opencode_session_import_plugin    = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/opencode-session-import-plugin" }
+bcode_page                              = { version = "0.0.1-alpha.0", default-features = false, path = "packages/page" }
+bcode_page_models                       = { version = "0.0.1-alpha.0", default-features = false, path = "packages/page/models" }
+bcode_page_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/page-plugin" }
 bcode_path_display                      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/path-display" }
 bcode_pi_session_import_plugin          = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/pi-session-import-plugin" }
 bcode_plugin                            = { version = "0.0.1-alpha.0", default-features = false, path = "packages/plugin" }
@@ -409,6 +415,9 @@ bmux_codec = { default-features = false, features = [
 ], version = "0.0.1-alpha.4" }
 bmux_color = { default-features = false, version = "0.0.1-alpha.4" }
 bmux_config_composition = { version = "0.0.1-alpha.4", default-features = false }
+bmux_html = { default-features = false, version = "0.0.1-alpha.4" }
+bmux_html_models = { default-features = false, version = "0.0.1-alpha.4" }
+bmux_html_view = { default-features = false, version = "0.0.1-alpha.4" }
 bmux_image = { default-features = false, version = "0.0.1-alpha.4" }
 bmux_ipc = { default-features = false, version = "0.0.1-alpha.4" }
 bmux_keyboard = { default-features = false, version = "0.0.1-alpha.4" }
@@ -486,6 +495,7 @@ gix-config = { version = "0.62.0", default-features = false, features = [
 ] }
 globset = { version = "0.4.18", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
+html5ever = { version = "0.40.1", default-features = false }
 http = { version = "1.4.0", default-features = false }
 httpdate = { version = "1.0.3", default-features = false }
 hyperchad = { version = "0.5.0", default-features = false }
@@ -699,6 +709,9 @@ bmux_codec                         = { git = "https://github.com/BSteffaniak/bmu
 bmux_color                         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_config_composition            = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_fonts                         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_html                          = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_html_models                   = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
+bmux_html_view                     = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_image                         = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_ipc                           = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }
 bmux_keyboard                      = { git = "https://github.com/BSteffaniak/bmux", branch = "master" }

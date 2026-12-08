@@ -22,6 +22,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.code_review" => Some(bcode_code_review_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-document-plugin")]
         "bcode.document" => Some(bcode_document_plugin::document_tui_registry()),
+        #[cfg(feature = "static-bundled-page-plugin")]
+        "bcode.page" => Some(bcode_page_plugin::page_tui_registry()),
         #[cfg(feature = "static-bundled-eval-plugin")]
         "bcode.eval" => Some(bcode_eval_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-file-references-plugin")]
@@ -151,6 +153,11 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(prompt_profile_plugin());
     #[cfg(feature = "static-bundled-document-plugin")]
     plugins.push(document_plugin());
+    #[cfg(feature = "static-bundled-page-plugin")]
+    plugins.push(bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/page-plugin/bcode-plugin.toml"),
+        bcode_page_plugin::plugin_definition,
+    ));
     #[cfg(feature = "static-bundled-eval-plugin")]
     plugins.push(eval_plugin());
     #[cfg(feature = "static-bundled-usage-plugin")]
