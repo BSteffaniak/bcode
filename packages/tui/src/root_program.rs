@@ -4366,6 +4366,17 @@ impl BcodeRuntimeModel {
         &self.transcript_host
     }
 
+    /// Override the transcript's follow policy as the theme's `chrome.follow` would.
+    #[cfg(test)]
+    pub(crate) fn set_transcript_follow_for_test(
+        &mut self,
+        follow: bcode_tui_theme::chrome::FollowPolicy,
+        at: std::time::Instant,
+    ) {
+        self.transcript_host
+            .set_follow_for_test(&mut self.chat.app, follow, at);
+    }
+
     /// The transcript host, mutably (scenario clock and observation seam).
     #[cfg(test)]
     pub(crate) fn transcript_host_mut_for_test(

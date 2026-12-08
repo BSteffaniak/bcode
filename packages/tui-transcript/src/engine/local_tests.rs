@@ -289,7 +289,17 @@ fn lr7_following_shows_a_new_local_row_and_reading_does_not_move() {
 
 #[test]
 fn lr6_a_canonical_message_before_a_pending_row_is_revealed_on_acceptance() {
-    let mut harness = Harness::attach(30);
+    let mut theme = bcode_tui_theme::definition::ResolvedThemeDefinition::empty("t", "T");
+    theme.chrome.follow = bcode_tui_theme::chrome::FollowPolicy::Reply;
+    let engine = TranscriptEngine::with_producer(
+        ViewportGeometry::new(WIDTH, HEIGHT),
+        MotionConfig::INSTANT,
+        Box::new(crate::layout::producers::testing::PlainTextProducer),
+    )
+    .with_render_config(crate::layout::RenderConfig::for_theme(std::sync::Arc::new(
+        theme,
+    )));
+    let mut harness = Harness::attach_with(30, engine);
     harness.present();
     harness.set(vec![pending("a", "zq", "sending")]);
     harness.present();

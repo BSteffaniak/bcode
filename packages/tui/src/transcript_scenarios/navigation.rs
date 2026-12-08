@@ -12,6 +12,7 @@ use std::ops::{Range, RangeInclusive};
 use std::time::Duration;
 
 use bcode_session_models::{SessionEvent, SessionEventKind};
+use bcode_tui_theme::chrome::FollowPolicy;
 
 use super::Scenario;
 use super::driver::{
@@ -271,6 +272,13 @@ fn enter_tail_space<D: TranscriptScenarioDriver>(
 }
 
 /// Following session whose newest item is a user prompt, ready for a streamed response.
+/// Hold a new reply's or submission's top instead of following the latest content (the
+/// theme's `follow = "reply"`).
+fn hold_replies<D: TranscriptScenarioDriver>(mut scenario: Scenario<D>) -> Scenario<D> {
+    scenario.configure(&ScenarioSetting::Follow(FollowPolicy::Reply));
+    scenario
+}
+
 fn prompt_last<D: TranscriptScenarioDriver>(turns: usize) -> Scenario<D> {
     let mut session = ScenarioSession::with_turns(turns, 2);
     session.push_user(1);
@@ -617,7 +625,10 @@ pub fn c8_staged_submission_does_not_move_view<D: TranscriptScenarioDriver>() {
 /// C8/T2: on acceptance, the user message moves to the top row and the space below it stays
 /// open; the motion settles.
 pub fn c8_accepted_submission_reveals_message_at_top<D: TranscriptScenarioDriver>() {
-    let mut scenario = attach_everything::<D>(ScenarioSession::with_turns(10, 3), WIDTH);
+    let mut scenario = hold_replies(attach_everything::<D>(
+        ScenarioSession::with_turns(10, 3),
+        WIDTH,
+    ));
     let settled = submit_and_accept(&mut scenario);
     let row = text_row(&settled, PROMPT);
     scenario.check(
@@ -641,7 +652,10 @@ pub fn c8_cleared_local_command_submission_does_not_anchor<D: TranscriptScenario
 /// C9/T4: tool activity after an accepted submission keeps the message on top while it fits,
 /// then resumes following the latest rows once it overflows.
 pub fn c9_tool_activity_after_submission_resumes_following<D: TranscriptScenarioDriver>() {
-    let mut scenario = attach_everything::<D>(ScenarioSession::with_turns(10, 3), WIDTH);
+    let mut scenario = hold_replies(attach_everything::<D>(
+        ScenarioSession::with_turns(10, 3),
+        WIDTH,
+    ));
     submit_and_accept(&mut scenario);
     scenario.append_live_with(push_tool_request);
     let fitting = settle(&mut scenario);
@@ -664,7 +678,7 @@ pub fn c9_tool_activity_after_submission_resumes_following<D: TranscriptScenario
 /// C10/T3: the first visible content of a new assistant segment is revealed; later updates to
 /// the same segment never move it.
 pub fn c10_later_stream_updates_do_not_move_revealed_response<D: TranscriptScenarioDriver>() {
-    let mut scenario = prompt_last::<D>(10);
+    let mut scenario = hold_replies(prompt_last::<D>(10));
     let item = stream(&mut scenario, None, 0..1);
     let revealed = settle(&mut scenario);
     let row = revealed.row_of(Marker::new(item, 0));
@@ -683,7 +697,7 @@ pub fn c10_later_stream_updates_do_not_move_revealed_response<D: TranscriptScena
 
 /// C11/T7: the assistant hold survives the segment's completion and later presentations.
 pub fn c11_assistant_hold_survives_completion<D: TranscriptScenarioDriver>() {
-    let mut scenario = prompt_last::<D>(10);
+    let mut scenario = hold_replies(prompt_last::<D>(10));
     let item = stream(&mut scenario, None, 0..1);
     let held = settle(&mut scenario);
     let row = held.row_of(Marker::new(item, 0));
@@ -704,7 +718,7 @@ pub fn c11_assistant_hold_survives_completion<D: TranscriptScenarioDriver>() {
 /// C11/T6: a new non-assistant item after the held response does not move content that fits,
 /// and overflowing content is then followed.
 pub fn c11_non_assistant_item_releases_hold_into_overflow_follow<D: TranscriptScenarioDriver>() {
-    let mut scenario = prompt_last::<D>(10);
+    let mut scenario = hold_replies(prompt_last::<D>(10));
     let item = stream(&mut scenario, None, 0..1);
     let held = settle(&mut scenario);
     scenario.check(item_top_at_viewport_top(&held, item), || {
@@ -746,7 +760,7 @@ pub fn c12_revealed_item_is_not_readmitted<D: TranscriptScenarioDriver>() {
 /// C13/T5–T6: a sticky assistant reveal holds through overflow until the segment ends; the next
 /// non-assistant item hands off to following the overflow.
 pub fn c13_sticky_reveal_hands_off_after_segment_end<D: TranscriptScenarioDriver>() {
-    let mut scenario = prompt_last::<D>(10);
+    let mut scenario = hold_replies(prompt_last::<D>(10));
     let item = stream(&mut scenario, None, 0..3);
     scenario.present();
     stream(&mut scenario, Some(item), 3..30);
@@ -761,6 +775,35 @@ pub fn c13_sticky_reveal_hands_off_after_segment_end<D: TranscriptScenarioDriver
     scenario.check(
         handed_off.shows(last) && handed_off.following_bottom,
         || "the next item after the held segment is not followed".to_owned(),
+    );
+}
+
+/// The default `follow = "latest"` policy: a reply that streams in after a tool call keeps the
+/// latest content at the bottom while the earlier turn stays in view above it; nothing pins the
+/// reply to the top.
+pub fn default_reply_after_tool_call_stays_on_latest_content<D: TranscriptScenarioDriver>() {
+    let mut scenario = prompt_last::<D>(10);
+    let first = stream(&mut scenario, None, 0..1);
+    let prompt = Marker::new(first - 1, 0);
+    settle(&mut scenario);
+    scenario.append_live_with(|session| assistant_completion(session, first, 1));
+    scenario.append_live_with(push_tool_request);
+    settle(&mut scenario);
+    let reply = stream(&mut scenario, None, 0..3);
+    let streaming = settle(&mut scenario);
+    scenario.check(
+        streaming.shows(Marker::new(reply, 2)) && streaming.following_bottom,
+        || "the reply after a tool call is not followed at the latest bottom".to_owned(),
+    );
+    scenario.check(
+        streaming.shows(prompt) && !item_top_at_viewport_top(&streaming, reply),
+        || "the reply after a tool call was pinned to the top, hiding the turn".to_owned(),
+    );
+    scenario.append_live_with(|session| assistant_completion(session, reply, 3));
+    let done = settle(&mut scenario);
+    scenario.check(
+        done.following_bottom && done.shows(prompt) && done.shows(Marker::new(reply, 2)),
+        || "the finished turn did not stay on the latest content".to_owned(),
     );
 }
 

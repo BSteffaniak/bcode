@@ -12,10 +12,12 @@ use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use bcode_tui_theme::chrome::FollowPolicy;
+
 use super::Scenario;
 use super::driver::{
-    HistoryRequestKind, RequestId, ScenarioInput, ScenarioIntent, TranscriptScenarioDriver,
-    WheelDirection,
+    HistoryRequestKind, RequestId, ScenarioInput, ScenarioIntent, ScenarioSetting,
+    TranscriptScenarioDriver, WheelDirection,
 };
 use super::frame::ScenarioFrame;
 use super::session::{Marker, ScenarioSession};
@@ -427,7 +429,8 @@ pub fn bug_b4_resident_jump_while_detached_lands_and_stays<D: TranscriptScenario
 // Height change during motion
 // ---------------------------------------------------------------------------------------------
 
-/// Start a streaming assistant response after a user prompt while following the bottom.
+/// Start a streaming assistant response after a user prompt while following the bottom, with
+/// replies held at the top (`follow = "reply"`).
 fn start_streaming_response<D: TranscriptScenarioDriver>(width: u16) -> (Scenario<D>, u64) {
     let mut session = ScenarioSession::with_turns(10, 2);
     session.push_user(1);
@@ -437,6 +440,7 @@ fn start_streaming_response<D: TranscriptScenarioDriver>(width: u16) -> (Scenari
         width,
         height: HEIGHT,
     });
+    scenario.configure(&ScenarioSetting::Follow(FollowPolicy::Reply));
     scenario.present();
     scenario.advance(SETTLE);
     scenario.present();

@@ -146,7 +146,7 @@ density   = "comfortable"   # compact | cozy | comfortable
 separators = { status = "powerline" }   # plain | bar | slant | powerline
 speaker   = "gutter"        # prefix | badge | bar | gutter | marker
 markers   = { user = "›", assistant = "•", bullet = "●", connector = "└" }
-follow    = "reply"         # reply | latest: what stays in view as replies arrive
+follow    = "latest"        # latest | reply: what stays in view as replies arrive
 surfaces  = "layered"       # flat | layered
 motion    = "subtle"        # none | subtle | full
 header    = "shown"         # shown | hidden: the header row at the top of the screen
@@ -199,9 +199,11 @@ composer  = { prompt = "❯ ", title = "shown", placeholder = "Ask…", controls
   finished turn: `{verb}` is the turn's activity verb (else `Worked`), `{elapsed}` its duration
   (`7s`, `1m 5s`), and `{time}` the local completion time. Like other process-local notices it
   is not session history.
-* `follow = "reply"` holds a new submission's or reply's first row at the viewport top until it
-  overflows; `latest` keeps the latest content at the bottom instead. Neither pulls a reader who
-  scrolled away from the latest content; a submission returns to it under `latest`.
+* `follow = "latest"` (the default) keeps the latest content at the viewport bottom, so a reply
+  that follows a tool call never pushes earlier content off-screen or leaves blank rows below it.
+  `reply` instead holds a new submission's or reply's first row at the viewport top until it
+  overflows. Neither pulls a reader who scrolled away from the latest content; a submission
+  returns to it under `latest`.
 * A container recipe with `layout = "panel"`, `border = "none"`, and `width = "full"` fills its
   rows edge to edge with its role's background.
 * The `composer.border` and `composer.surface` roles style the composer; unset, the composer

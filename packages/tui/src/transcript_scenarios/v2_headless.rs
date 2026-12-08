@@ -534,6 +534,14 @@ impl TranscriptScenarioDriver for V2HeadlessDriver {
             ScenarioSetting::TranscriptScrollbar(_) => {
                 panic!("V2 headless driver: the scrollbar is painted and hit-tested by the host")
             }
+            ScenarioSetting::Follow(follow) => {
+                Arc::make_mut(&mut self.theme).chrome.follow = *follow;
+                let at = self.now();
+                let update = self
+                    .engine
+                    .set_render_config(RenderConfig::for_theme(Arc::clone(&self.theme)), at);
+                self.record(update);
+            }
         }
     }
 }

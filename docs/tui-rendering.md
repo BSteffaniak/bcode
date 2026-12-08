@@ -302,7 +302,9 @@ distinct newer entry entirely below the viewport, or when the resident window is
 history (C18). Width reflow establishes fresh geometry rather than reporting output activity.
 
 Automatic navigation admits nonempty units once by stable identity. Reordering, revisions, or
-removing the tail cannot re-admit older units. A new assistant unit smoothly reveals its top and
+removing the tail cannot re-admit older units. Under the default `follow = "latest"` chrome policy
+a follower stays at the latest content: new units, including a reply after a tool call, extend the
+bottom without a hold. Under `follow = "reply"` a new assistant unit smoothly reveals its top and
 holds it while that unit grows; a new non-assistant unit releases the hold into overflow following
 without moving fitting content. Only content extending past the viewport bottom triggers bottom
 alignment. Manual navigation consumes arrivals without scheduling movement.

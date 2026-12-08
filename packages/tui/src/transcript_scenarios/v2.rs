@@ -679,6 +679,10 @@ impl TranscriptScenarioDriver for V2Driver {
                 super::model::set_scenario_clipboard_fails(*fails);
                 return;
             }
+            ScenarioSetting::Follow(follow) => {
+                let at = self.origin + self.elapsed;
+                self.model.set_transcript_follow_for_test(*follow, at);
+            }
             ScenarioSetting::Selection {
                 auto_copy_on_release,
                 clear_after_copy,

@@ -338,9 +338,9 @@ impl<'de> Deserialize<'de> for ChromeText {
 pub enum FollowPolicy {
     /// Hold a new reply's (or submission's) first row at the viewport top, then follow the
     /// latest content once it overflows.
-    #[default]
     Reply,
     /// Keep the latest content at the viewport bottom.
+    #[default]
     Latest,
 }
 

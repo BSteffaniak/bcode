@@ -461,6 +461,8 @@ pub enum ScenarioSetting {
     /// Make subsequent clipboard writes fail (`true`) or succeed (`false`). Not a configuration
     /// key: it scripts the environment's clipboard.
     ClipboardFails(bool),
+    /// The theme's `[chrome.tui] follow` policy: what stays in view as replies arrive.
+    Follow(bcode_tui_theme::chrome::FollowPolicy),
 }
 
 /// `[tui] transcript_scrollbar` modes (X6).

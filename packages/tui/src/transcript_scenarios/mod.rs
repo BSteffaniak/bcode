@@ -406,6 +406,7 @@ mod v2_navigation {
         c11_non_assistant_item_releases_hold_into_overflow_follow,
         c12_revealed_item_is_not_readmitted,
         c13_sticky_reveal_hands_off_after_segment_end,
+        default_reply_after_tool_call_stays_on_latest_content,
         c14_manual_scroll_materializes_running_motion,
         c14_manual_scroll_cancels_pending_jump,
         c15_grace_suppresses_stream_top_anchor,

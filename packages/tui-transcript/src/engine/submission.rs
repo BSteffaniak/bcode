@@ -115,6 +115,12 @@ mod tests {
             false,
         );
         let at = Instant::now();
+        let mut theme = bcode_tui_theme::definition::ResolvedThemeDefinition::empty("t", "T");
+        theme.chrome.follow = bcode_tui_theme::chrome::FollowPolicy::Reply;
+        let _ = engine.set_render_config(
+            crate::layout::RenderConfig::for_theme(std::sync::Arc::new(theme)),
+            at,
+        );
         let _ = engine.apply_live(LiveInput::Durable(Box::new(event(session, 7))), at);
         let item = UnitKey::Item(TranscriptViewItemId::event(7));
         let _ = engine.submission_accepted(item.clone(), at);
@@ -123,6 +129,21 @@ mod tests {
             "{:?}",
             engine.nav().mode
         );
+    }
+
+    #[test]
+    fn an_accepted_submission_follows_the_latest_content_by_default() {
+        let session = SessionId::new();
+        let mut engine = engine_with(
+            WindowRequest::Tail,
+            (1..=6).map(|sequence| event(session, sequence)).collect(),
+            false,
+        );
+        let at = Instant::now();
+        let _ = engine.apply_live(LiveInput::Durable(Box::new(event(session, 7))), at);
+        let item = UnitKey::Item(TranscriptViewItemId::event(7));
+        let _ = engine.submission_accepted(item, at);
+        assert_eq!(engine.nav().mode, NavMode::Following);
     }
 
     #[test]

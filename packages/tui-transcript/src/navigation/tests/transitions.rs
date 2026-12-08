@@ -595,6 +595,7 @@ fn t23_reading_anchor_is_unchanged_by_any_content() {
 #[test]
 fn t24_grace_expiry_reveals_only_the_newest_deferred_segment() {
     let mut f = fixture();
+    f.follow = FollowPolicy::Reply;
     f.admit_all();
     let _ = f.scroll(-1, 0);
     let _ = f.scroll(1, 10);
@@ -618,6 +619,37 @@ fn t24_grace_expiry_reveals_only_the_newest_deferred_segment() {
     assert_eq!(f.state.grace_until, None);
     assert_eq!(f.state.mode, holding("b", true));
     assert!(f.state.admitted.contains(&unit("a")));
+}
+
+#[test]
+fn default_policy_keeps_a_reply_after_a_tool_call_at_the_latest_content() {
+    let mut f = fixture();
+    f.follow = FollowPolicy::default();
+    f.admit_all();
+    let height = f.viewport.height;
+    let _ = f.scroll(-1, 0);
+    let _ = f.scroll(1, 10);
+    f.role("a", UnitRole::AssistantSegment);
+    f.role("b", UnitRole::AssistantSegment);
+    f.append("a", 2);
+    let _ = f.content(20);
+    f.append("tool", 1);
+    f.append("b", 2);
+    let _ = f.content(30);
+    let _ = f.timer(NavTimer::GraceExpired, 460);
+    let _ = f.content(1_000);
+    assert_eq!(
+        f.state.mode,
+        NavMode::Following,
+        "no hold at the reply's top"
+    );
+    assert_eq!(
+        f.top(),
+        f.total() - height,
+        "the latest row is the bottom row"
+    );
+    assert_eq!(f.resolved().blank_rows_below(), 0, "no tail space");
+    assert!(f.state.admitted.contains(&unit("b")));
 }
 
 #[test]

@@ -237,9 +237,6 @@ impl TranscriptV2Host {
         changed
     }
 
-    /// Hand the engine a new render configuration when its inputs changed since the last one
-    /// (`<details>` state, plugin visuals, accepted Markdown visuals, theme, Markdown and diff
-    /// options). Returns whether a configuration was applied.
     /// Render pages without an application configuration (tests).
     #[cfg(test)]
     pub(super) fn enable_pages_for_test(&mut self, at: Instant) {
@@ -248,6 +245,28 @@ impl TranscriptV2Host {
         let _ = self.flush_render_config(at);
     }
 
+    /// Override the resolved theme's `chrome.follow` policy, as a theme or profile setting it
+    /// would (tests). The override lasts until the theme selection changes.
+    #[cfg(test)]
+    pub(crate) fn set_follow_for_test(
+        &mut self,
+        app: &mut BmuxApp,
+        follow: bcode_tui_theme::chrome::FollowPolicy,
+        at: Instant,
+    ) {
+        let _ = self.sync_theme(app);
+        let theme = self
+            .render
+            .theme
+            .get_or_insert_with(|| Arc::new(ResolvedThemeDefinition::empty("default", "Default")));
+        Arc::make_mut(theme).chrome.follow = follow;
+        self.render.render_dirty = true;
+        let _ = self.flush_render_config(at);
+    }
+
+    /// Hand the engine a new render configuration when its inputs changed since the last one
+    /// (`<details>` state, plugin visuals, accepted Markdown visuals, theme, Markdown and diff
+    /// options). Returns whether a configuration was applied.
     pub(super) fn flush_render_config(&mut self, at: Instant) -> bool {
         let visuals_changed = self.visuals.take_changed();
         if !std::mem::take(&mut self.render.render_dirty) {

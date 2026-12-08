@@ -175,6 +175,9 @@ Notes:
   with the same text.
 * Focus-edge scenarios read the focused target's rows through the driver's `focused_extent`
   observation, which is relative to the transcript viewport top.
+* The reveal and hold scenarios (`c8_accepted_…`, `c9_…`, `c10_…`, `c11_…`, `c13_…`) select the
+  theme's `follow = "reply"` policy with `ScenarioSetting::Follow`; the default `latest` policy
+  is covered by `default_reply_after_tool_call_stays_on_latest_content`.
 
 | Scenario | Covers | V2 |
 |---|---|---|
@@ -196,6 +199,7 @@ Notes:
 | `c11_non_assistant_item_releases_hold_into_overflow_follow` | C11, T6 | pass |
 | `c12_revealed_item_is_not_readmitted` | C12, N10 | pass |
 | `c13_sticky_reveal_hands_off_after_segment_end` | C13, T5, T6 | pass |
+| `default_reply_after_tool_call_stays_on_latest_content` | `follow = "latest"` | pass |
 | `c14_manual_scroll_materializes_running_motion` | C14, N6, T8 | pass |
 | `c14_manual_scroll_cancels_pending_jump` | C14, T22 | pass |
 | `c15_grace_suppresses_stream_top_anchor` | C15, N5 | pass |

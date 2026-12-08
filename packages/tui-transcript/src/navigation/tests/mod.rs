@@ -80,6 +80,7 @@ impl Fixture {
             window,
             viewport: ViewportGeometry::new(WIDTH, height),
             motion: MotionConfig::INSTANT,
+            // Most transitions exercise the reply hold; tests of the default policy set it.
             follow: FollowPolicy::Reply,
             state: NavState::new(),
             t0: Instant::now(),
