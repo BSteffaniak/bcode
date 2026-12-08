@@ -183,6 +183,7 @@ evaluation = ["dep:bcode_eval"]
 fail-on-warnings = []
 html-pages = [
     "bcode_bundled_plugins?/code-review-html-pages",
+    "bcode_bundled_plugins?/open-html-pages",
     "bcode_cli/html-pages",
     "cli",
 ]
@@ -325,6 +326,12 @@ static-bundled-question-plugin = [
     "cli",
     "bcode_bundled_plugins/static-bundled-question-plugin",
     "bcode_cli/static-bundled-question-plugin",
+]
+static-bundled-open-plugin = [
+    "bundled-plugins",
+    "cli",
+    "bcode_bundled_plugins/static-bundled-open-plugin",
+    "bcode_cli/static-bundled-open-plugin",
 ]
 static-bundled-read-plugin = [
     "bundled-plugins",

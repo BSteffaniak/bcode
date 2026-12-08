@@ -24,6 +24,7 @@ members = [
     "plugins/usage-plugin",
     "plugins/metrics-plugin",
     "plugins/read-plugin",
+    "plugins/open-plugin",
     "plugins/loop-plugin",
     "plugins/github-review-publisher-plugin",
     "plugins/graphite-plugin",
@@ -353,6 +354,7 @@ bcode_question_plugin                   = { version = "0.0.1-alpha.0", default-f
 bcode_ralph                             = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ralph" }
 bcode_ralph_models                      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/ralph/models" }
 bcode_read_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/read-plugin" }
+bcode_open_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/open-plugin" }
 bcode_sdk_session_import_plugin         = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/sdk-session-import-plugin" }
 bcode_server                            = { version = "0.0.1-alpha.0", default-features = false, path = "packages/server" }
 bcode_session                           = { version = "0.0.1-alpha.0", default-features = false, path = "packages/session" }

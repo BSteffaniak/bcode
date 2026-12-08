@@ -112,9 +112,13 @@ pub struct PageConfig {
     pub browser: PageBrowserMode,
     /// Where pages open by default (`inline`, `panel`, `browser` or `file`).
     pub open_default: PageOpenMode,
-    /// External resources fetched into pages when they are written.
+    /// External resources fetched into pages when they are written, and subresources of
+    /// pages opened with `bcode open`.
     #[config_doc(nested)]
     pub sources: PageSourcesConfig,
+    /// Whether a page opened from a URL with `bcode open` may request its own origin at
+    /// runtime (`fetch()`, `XMLHttpRequest`). Never applies to pages agents write.
+    pub open_origin_fetch: bool,
     /// Resource bounds.
     #[config_doc(nested)]
     pub limits: PageLimitsConfig,
@@ -130,6 +134,7 @@ impl Default for PageConfig {
             browser: PageBrowserMode::default(),
             open_default: PageOpenMode::default(),
             sources: PageSourcesConfig::default(),
+            open_origin_fetch: true,
             limits: PageLimitsConfig::default(),
         }
     }

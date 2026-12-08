@@ -154,6 +154,7 @@ static-bundled-plugins = [
     "static-bundled-question-plugin",
     "static-bundled-recap-plugin",
     "static-bundled-read-plugin",
+    "static-bundled-open-plugin",
     "static-bundled-session-derivation-plugin",
     "static-bundled-session-milestones-plugin",
     "static-bundled-shell-plugin",
@@ -167,6 +168,7 @@ static-bundled-question-plugin = [
     "_static-bundled",
     "bcode_hyperchad?/static-bundled-question-plugin",
 ]
+static-bundled-open-plugin = ["_static-bundled"]
 static-bundled-read-plugin = ["_static-bundled"]
 static-bundled-recap-plugin = ["_static-bundled"]
 static-bundled-sdk-session-import-plugin = ["_static-bundled"]

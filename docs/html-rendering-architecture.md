@@ -410,9 +410,15 @@ adapter contract version 6). Deviations from the plan above:
 * **Persisted `localStorage`** is written by the terminal under the session's page store
   (`pages/storage/<page-id>.json`) for pages whose policy asks for it, like clipboard images
   pasted into a session; memory storage lives as long as the document.
-* **No network from the terminal.** External `<script src>`, stylesheets and images with
-  absolute URLs are refused in the terminal (no resolver is installed), whatever the network
-  policy; the browser view loads allowed hosts. Agent guidance says to inline scripts.
+* **No network from the terminal at runtime; resources are fetched at write time.** The
+  terminal installs no network resolver for transcript pages, whatever the network policy.
+  External scripts, stylesheets, images and media a page references by absolute `https` URL are
+  fetched once when `page_create` / `page_update` writes it, after the `[page.sources]` policy
+  and the tool approval allow them (preparation reports them as web operations), and stored as
+  page assets, so the stored page is self-contained everywhere
+  ([Pages](pages.md#external-resources)). `bcode open` ([Opening HTML](open.md)) reuses the same
+  discovery, source policy and fetcher for the pages a user opens directly, and is the only
+  host that lets a page reach its own origin at runtime.
 * **CPU bound per script turn.** `[page.limits] cpu_ms_per_tick` bounds one script turn (one
   script element, timer, animation frame or event's listeners), and evaluating a library is one
   turn, so its default is 10 s (the engine default) rather than 50 ms: Chart.js and D3 take

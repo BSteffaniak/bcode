@@ -209,6 +209,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(static_loop_plugin());
     #[cfg(feature = "static-bundled-read-plugin")]
     plugins.push(read_plugin());
+    #[cfg(feature = "static-bundled-open-plugin")]
+    plugins.push(open_plugin());
     #[cfg(feature = "static-bundled-session-derivation-plugin")]
     plugins.push(session_derivation_plugin());
     #[cfg(feature = "static-bundled-xray-plugin")]
@@ -516,6 +518,15 @@ fn read_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_read_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_read_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-open-plugin")]
+fn open_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/open-plugin/bcode-plugin.toml"),
+        bcode_open_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_open_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-session-derivation-plugin")]
@@ -1652,6 +1663,25 @@ mod tests {
         let matches = (registration.command)()
             .try_get_matches_from(["read"])
             .expect("read defaults parse");
+        assert!(!(registration.requires_daemon)(&matches));
+    }
+
+    #[cfg(feature = "static-bundled-open-plugin")]
+    #[test]
+    fn open_bundle_contributes_local_cli_command() {
+        let static_plugins = super::static_bundled_plugins();
+        let plugin = static_plugins
+            .iter()
+            .find(|plugin| plugin.manifest_toml.contains("id      = \"bcode.open\"\n"))
+            .expect("open plugin is included in the static bundle");
+        let registration = plugin
+            .cli_registration()
+            .expect("open plugin contributes a CLI command");
+
+        assert_eq!((registration.command)().get_name(), "open");
+        let matches = (registration.command)()
+            .try_get_matches_from(["open", "page.html"])
+            .expect("open parses a target");
         assert!(!(registration.requires_daemon)(&matches));
     }
 

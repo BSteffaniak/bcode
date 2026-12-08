@@ -1,0 +1,10 @@
+id      = "bcode.open"
+name    = "Bcode Open Plugin"
+version = "0.0.1"
+
+categories = ["html", "terminal"]
+
+[runtime]
+abi_version = 5
+library     = "libbcode_open_plugin.dylib"
+type        = "native"

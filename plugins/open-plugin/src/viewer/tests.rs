@@ -1,0 +1,239 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use bmux_keyboard::Modifiers as KeyModifiers;
+
+use super::*;
+
+/// Answers from a fixed table; never reaches the network.
+#[derive(Default)]
+struct TableFetcher {
+    responses: BTreeMap<String, (&'static str, Vec<u8>)>,
+    requests: Mutex<Vec<String>>,
+}
+
+impl Fetcher for TableFetcher {
+    fn fetch(
+        &self,
+        url: &url::Url,
+        transport: &bcode_page::resources::Transport,
+        _max_bytes: u64,
+        _timeout: Duration,
+    ) -> Result<bcode_page::resources::Fetched, String> {
+        transport.admits(url)?;
+        self.requests.lock().unwrap().push(url.to_string());
+        let (content_type, body) = self
+            .responses
+            .get(url.as_str())
+            .ok_or_else(|| "the server answered 404 Not Found".to_owned())?;
+        Ok(bcode_page::resources::Fetched {
+            bytes: body.clone(),
+            content_type: Some((*content_type).to_owned()),
+            url: url.clone(),
+        })
+    }
+}
+
+fn viewer_with(fetcher: Arc<dyn Fetcher + Send + Sync>) -> Viewer {
+    let mut viewer = Viewer::new(
+        bmux_html::HtmlEngine::simulator(),
+        EngineSettings::default(),
+        SourceRules::default(),
+        fetcher,
+        false,
+        false,
+    );
+    viewer.resize(60, 20);
+    viewer
+}
+
+fn viewer() -> Viewer {
+    viewer_with(Arc::new(TableFetcher::default()))
+}
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyStroke {
+        key: code,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn write(dir: &Path, name: &str, html: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, html).unwrap();
+    path
+}
+
+fn file_name(viewer: &Viewer) -> String {
+    match viewer.target() {
+        Some(Target::File(path)) => path.file_name().unwrap().to_string_lossy().into_owned(),
+        other => panic!("file target expected, got {other:?}"),
+    }
+}
+
+#[test]
+fn links_navigate_and_history_goes_back_and_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write(
+        dir.path(),
+        "index.html",
+        r#"<h1>Index</h1><p><a href="two.html">to two</a></p>"#,
+    );
+    write(dir.path(), "two.html", "<h1>Two</h1><p>second page</p>");
+    let mut viewer = viewer();
+    viewer.open(&Target::File(first));
+    assert_eq!(file_name(&viewer), "index.html");
+    assert!(!viewer.handle(&key(KeyCode::Tab)));
+    assert!(!viewer.handle(&key(KeyCode::Enter)));
+    assert_eq!(file_name(&viewer), "two.html", "{}", viewer.status());
+    assert!(!viewer.handle(&key(KeyCode::Backspace)));
+    assert_eq!(file_name(&viewer), "index.html");
+    assert!(!viewer.handle(&Event::Key(KeyStroke {
+        key: KeyCode::Right,
+        modifiers: KeyModifiers {
+            alt: true,
+            ..KeyModifiers::NONE
+        },
+    })));
+    assert_eq!(file_name(&viewer), "two.html");
+    assert!(viewer.handle(&key(KeyCode::Char('q'))), "q exits");
+}
+
+#[test]
+fn typing_goes_into_the_focused_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(
+        dir.path(),
+        "form.html",
+        r#"<form><label>Name <input id="name" name="name"></label></form><p id="echo">none</p>
+        <script>document.getElementById('name').addEventListener('input', function (event) {
+          document.getElementById('echo').textContent = 'typed ' + event.target.value;
+        });</script>"#,
+    );
+    let mut viewer = viewer();
+    viewer.open(&Target::File(page));
+    viewer.handle(&key(KeyCode::Tab));
+    for ch in "quiet".chars() {
+        assert!(
+            !viewer.handle(&key(KeyCode::Char(ch))),
+            "q types into a field instead of quitting"
+        );
+    }
+    assert_eq!(
+        viewer
+            .evaluate("document.getElementById('name').value")
+            .unwrap(),
+        "quiet"
+    );
+    assert_eq!(
+        viewer
+            .evaluate("document.getElementById('echo').textContent")
+            .unwrap(),
+        "typed quiet"
+    );
+    assert!(viewer.handle(&key(KeyCode::Escape)), "escape exits");
+}
+
+#[test]
+fn scrolling_moves_through_long_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let body = (0..100).fold(String::new(), |mut body, i| {
+        use std::fmt::Write as _;
+        let _ = write!(body, "<p>line {i}</p>");
+        body
+    });
+    let page = write(dir.path(), "long.html", &body);
+    let mut viewer = viewer();
+    viewer.open(&Target::File(page));
+    viewer.handle(&key(KeyCode::Char('j')));
+    assert_eq!(viewer.scroll_row(), 1);
+    viewer.handle(&key(KeyCode::PageDown));
+    assert!(viewer.scroll_row() > 10);
+    viewer.handle(&key(KeyCode::Char('g')));
+    assert_eq!(viewer.scroll_row(), 0);
+}
+
+#[test]
+fn other_hosts_are_asked_about_before_the_page_shows() {
+    let fetcher = Arc::new(TableFetcher {
+        responses: BTreeMap::from([
+            (
+                "https://site.example/".to_owned(),
+                (
+                    "text/html",
+                    br#"<p id=x>before</p><script src="https://cdn.example/lib.js"></script><script src="/own.js"></script>"#
+                        .to_vec(),
+                ),
+            ),
+            (
+                "https://cdn.example/lib.js".to_owned(),
+                ("text/javascript", b"window.fromCdn = 'cdn';".to_vec()),
+            ),
+            (
+                "https://site.example/own.js".to_owned(),
+                (
+                    "text/javascript",
+                    b"document.getElementById('x').textContent = 'own ' + (window.fromCdn || 'none');"
+                        .to_vec(),
+                ),
+            ),
+        ]),
+        ..TableFetcher::default()
+    });
+    let mut viewer = viewer_with(fetcher.clone());
+    viewer.open(&Target::Url(
+        url::Url::parse("https://site.example/").unwrap(),
+    ));
+    assert!(viewer.prompting());
+    assert_eq!(
+        *fetcher.requests.lock().unwrap(),
+        ["https://site.example/"],
+        "nothing else is requested before the answer"
+    );
+    viewer.handle(&key(KeyCode::Char('y')));
+    assert!(!viewer.prompting());
+    assert_eq!(
+        viewer
+            .evaluate("document.getElementById('x').textContent")
+            .unwrap(),
+        "own cdn"
+    );
+
+    let mut declined = viewer_with(fetcher);
+    declined.open(&Target::Url(
+        url::Url::parse("https://site.example/").unwrap(),
+    ));
+    declined.handle(&key(KeyCode::Char('n')));
+    assert_eq!(
+        declined
+            .evaluate("document.getElementById('x').textContent")
+            .unwrap(),
+        "own none"
+    );
+    assert!(
+        declined.status().contains("cdn.example"),
+        "{}",
+        declined.status()
+    );
+}
+
+#[test]
+fn the_browser_opens_the_current_page() {
+    static OPENED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "a browser opener reports failures"
+    )]
+    fn record(target: &str) -> io::Result<()> {
+        OPENED.lock().unwrap().push(target.to_owned());
+        Ok(())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(dir.path(), "a.html", "<p>a</p>");
+    let mut viewer = viewer().with_browser(record);
+    viewer.open(&Target::File(page));
+    viewer.handle(&key(KeyCode::Char('o')));
+    let opened = OPENED.lock().unwrap().clone();
+    assert_eq!(opened.len(), 1);
+    assert!(opened[0].ends_with("a.html"), "{opened:?}");
+}

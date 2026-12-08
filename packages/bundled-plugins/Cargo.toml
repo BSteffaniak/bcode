@@ -48,6 +48,7 @@ bcode_plugin_sdk                        = { workspace = true, features = ["tui"]
 bcode_prompt_profile_plugin             = { workspace = true, optional = true }
 bcode_question_plugin                   = { workspace = true, optional = true }
 bcode_read_plugin                       = { workspace = true, optional = true }
+bcode_open_plugin                       = { workspace = true, optional = true }
 bcode_sdk_session_import_plugin         = { workspace = true, optional = true }
 bcode_session_derivation_plugin         = { workspace = true, optional = true }
 bcode_session_milestones_plugin         = { workspace = true, optional = true }
@@ -101,6 +102,8 @@ bundled-ocr-tesseract-v5-5-2 = [
 ]
 # Lay HTML guide sections out with the Blitz engine in the bundled review app.
 code-review-html-pages = ["bcode_code_review_plugin?/html-pages"]
+# Lay pages out with the Blitz engine in `bcode open`.
+open-html-pages = ["bcode_open_plugin?/html-pages"]
 default = []
 fail-on-warnings = []
 git-ui = ["static-bundled-git-plugin", "bcode_git_plugin/git-ui"]
@@ -197,6 +200,7 @@ static-bundled-plugins = [
     "static-bundled-question-plugin",
     "static-bundled-loop-plugin",
     "static-bundled-read-plugin",
+    "static-bundled-open-plugin",
     "static-bundled-session-derivation-plugin",
     "static-bundled-session-milestones-plugin",
     "static-bundled-shell-plugin",
@@ -213,6 +217,7 @@ static-bundled-question-plugin = [
     "dep:bcode_question_plugin",
     "bcode_question_plugin/tui",
 ]
+static-bundled-open-plugin = ["dep:bcode_open_plugin", "bcode_open_plugin/tui"]
 static-bundled-read-plugin = ["dep:bcode_read_plugin", "bcode_read_plugin/tui"]
 static-bundled-recap-plugin = ["dep:bcode_recap_plugin"]
 static-bundled-sdk-session-import-plugin = [

@@ -1,6 +1,6 @@
 # Reading Markdown in the Terminal
 
-`bcode read` renders Markdown with Bcode's terminal Markdown renderer. The command is provided by the default-enabled `bcode.read` bundled plugin and does not require the Bcode daemon.
+`bcode read` renders Markdown with Bcode's terminal Markdown renderer. For HTML files and web pages, see [`bcode open`](open.md). The command is provided by the default-enabled `bcode.read` bundled plugin and does not require the Bcode daemon.
 
 ```bash
 bcode read README.md
