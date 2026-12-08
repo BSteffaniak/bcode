@@ -37,7 +37,7 @@ use bcode_session_models::SessionId;
 use bcode_tui_transcript::layout::producers::page::PageRendering;
 use bmux_html::models::{Activation, InputEvent, NodeId};
 use bmux_keyboard::KeyCode;
-use bmux_tui::event::{Event, MouseButton, MouseEventKind};
+use bmux_tui::event::{Event, MouseEventKind};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::{LocalRect, PaintCx};
 
@@ -81,6 +81,8 @@ pub struct PageSurfaceView {
     focus: Option<NodeId>,
     /// Terminal area and first logical row of the last paint.
     painted: Option<(Rect, u32)>,
+    /// A pointer press on the page is held: its drags and release go to the page.
+    pressed: bool,
     dark: bool,
     next_tick: Option<Instant>,
 }
@@ -95,6 +97,7 @@ impl PageSurfaceView {
             mounted: None,
             focus: None,
             painted: None,
+            pressed: false,
             dark: true,
             next_tick: None,
         }
@@ -307,20 +310,28 @@ impl PageSurfaceView {
             }
             Event::Mouse(mouse) => {
                 let (area, row) = self.painted?;
-                if !area.contains(mouse.position) {
+                let inside = area.contains(mouse.position);
+                // A held press follows the pointer wherever it goes until the release.
+                let captured = self.pressed
+                    && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_));
+                // Hovering runs the page synchronously here, so plain moves are not forwarded.
+                if (!inside && !captured) || mouse.kind == MouseEventKind::Move {
                     return None;
                 }
                 match mouse.kind {
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        let point = bmux_html::models::CellPoint::new(
-                            u32::from(mouse.position.x - area.x),
-                            u32::from(mouse.position.y - area.y) + row,
-                        );
-                        Some(self.dispatch(InputEvent::Click { point }, host))
-                    }
-                    MouseEventKind::Up(_) => Some(PluginTuiEventResult::consumed()),
-                    _ => None,
+                    MouseEventKind::Down(_) => self.pressed = true,
+                    MouseEventKind::Up(_) => self.pressed = false,
+                    _ => {}
                 }
+                let point = bmux_html::models::CellPoint::new(
+                    u32::from(mouse.position.x.saturating_sub(area.x)),
+                    u32::from(mouse.position.y.saturating_sub(area.y)) + row,
+                );
+                let event = bmux_html_view::pointer_input(mouse, point)?;
+                let wheel = matches!(event, InputEvent::Wheel { .. });
+                let result = self.dispatch(event, host);
+                // The wheel still scrolls the surface.
+                (!wheel).then_some(result)
             }
             _ => None,
         }

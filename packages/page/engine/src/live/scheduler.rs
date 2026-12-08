@@ -13,6 +13,17 @@ use crate::PageLayoutWorker;
 /// Most remembered script classifications.
 const MAX_SCRIPTED_KEYS: usize = 64;
 
+/// Whether `event` is a pointer move.
+const fn is_move(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Pointer {
+            action: bmux_html::models::PointerAction::Move,
+            ..
+        }
+    )
+}
+
 /// Where a host shows a page now.
 #[derive(Debug, Clone)]
 pub struct LiveSlot {
@@ -86,8 +97,18 @@ impl<K: Clone + Ord + Send + 'static> LiveScheduler<K> {
     }
 
     /// Queue user input for page `key` (the oldest input is dropped beyond
-    /// [`MAX_QUEUED_EVENTS`]). The host then calls [`Self::start`].
+    /// [`MAX_QUEUED_EVENTS`]). A pointer move replaces a move queued last for the same page,
+    /// so hovering and dragging never queue more than the latest position. The host then calls
+    /// [`Self::start`].
     pub fn queue(&mut self, key: K, event: InputEvent) {
+        if is_move(&event)
+            && let Some((last_key, last)) = self.queue.last_mut()
+            && *last_key == key
+            && is_move(last)
+        {
+            *last = event;
+            return;
+        }
         if self.queue.len() >= MAX_QUEUED_EVENTS {
             self.queue.remove(0);
         }
@@ -251,5 +272,48 @@ pub fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bmux_html::models::{CellPoint, InputEvent, Modifiers, PointerAction, PointerButton};
+
+    use super::LiveScheduler;
+
+    fn pointer(action: PointerAction, col: u32) -> InputEvent {
+        InputEvent::Pointer {
+            action,
+            point: CellPoint::new(col, 0),
+            button: PointerButton::Primary,
+            modifiers: Modifiers::default(),
+        }
+    }
+
+    #[test]
+    fn pointer_moves_keep_only_the_latest_position_per_page() {
+        let mut scheduler = LiveScheduler::<u8>::default();
+        scheduler.queue(1, pointer(PointerAction::Down, 0));
+        for col in 1..50 {
+            scheduler.queue(1, pointer(PointerAction::Move, col));
+        }
+        scheduler.queue(2, pointer(PointerAction::Move, 7));
+        scheduler.queue(1, pointer(PointerAction::Move, 60));
+        scheduler.queue(1, pointer(PointerAction::Up, 61));
+        let queued: Vec<_> = scheduler
+            .queue
+            .iter()
+            .map(|(key, event)| (*key, event.clone()))
+            .collect();
+        assert_eq!(
+            queued,
+            vec![
+                (1, pointer(PointerAction::Down, 0)),
+                (1, pointer(PointerAction::Move, 49)),
+                (2, pointer(PointerAction::Move, 7)),
+                (1, pointer(PointerAction::Move, 60)),
+                (1, pointer(PointerAction::Up, 61)),
+            ]
+        );
     }
 }

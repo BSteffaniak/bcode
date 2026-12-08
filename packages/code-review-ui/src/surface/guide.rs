@@ -1551,14 +1551,10 @@ impl ReviewSurface {
                         self.guide_show(entry, Some(cite), host);
                     }
                 }
-                PanelClick::Page { key, point } => {
+                PanelClick::Page { key, event } => {
                     let runner = self.guide_layout_runner();
                     self.guide.html.focus(Some(key.clone()));
-                    self.guide.html.input(
-                        key,
-                        bmux_html_models::InputEvent::Click { point },
-                        &|task| runner.run(task),
-                    );
+                    self.guide.html.input(key, event, &|task| runner.run(task));
                 }
                 PanelClick::File(path, line) => self.guide_open_file(&path, line, host),
                 PanelClick::Web(url) => {

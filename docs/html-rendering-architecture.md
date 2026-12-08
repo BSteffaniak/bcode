@@ -389,7 +389,7 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
 
 Implemented in Bcode: scripts run in terminal pages (`bmux_html` `quickjs` and `vello`), mapped
 from the page policy and `[page]` (`js`, network, `[page.limits]` memory, CPU per turn and island
-pixels); focused pages (inline blocks and the panel) receive clicks, keys, `tab` focus moves and
+pixels); focused pages (inline blocks and the panel) receive pointer input, keys, `tab` focus moves and
 paste; visible scripted pages tick from their `next_wake`; changed documents are laid out again
 and their canvas islands rasterized; the `bcode` bridge, form submissions, script navigation,
 console and `localStorage` are wired; the browser view gets the same `window.bcode.send`; plugin
@@ -423,8 +423,12 @@ adapter contract version 6). Deviations from the plan above:
   script element, timer, animation frame or event's listeners), and evaluating a library is one
   turn, so its default is 10 s (the engine default) rather than 50 ms: Chart.js and D3 take
   longer than 50 ms to evaluate the first time.
-* **Input coverage.** Clicks (press), keys with DOM key values, `tab` focus moves and paste are
-  forwarded; pointer moves, hover and the wheel are not (the wheel scrolls the transcript).
+* **Input coverage.** Pointer presses, drags and releases (`bmux_html_view::pointer_input`), keys
+  with DOM key values, `tab` focus moves and paste are forwarded; a press and release on the same
+  element click it in the engine. Transcript pages also get hover moves and wheel notches (the
+  wheel still scrolls the transcript); plugin surfaces and guide sections forward presses,
+  drags, releases and (surfaces) the wheel. A press on a page's control or link owns its gesture;
+  elsewhere a drag also selects transcript text.
 * **Page surfaces lay out synchronously.** The surface wrapper lays the page out when the region's
   width or the page changes, during measurement, and dispatches input on the input path (each
   bounded by the script turn limit); transcript pages stay asynchronous.

@@ -411,3 +411,66 @@ fn clicking_a_citation_in_an_html_page_goes_to_its_lines() {
         "the citation shown is the one clicked"
     );
 }
+
+/// A press on a live HTML body goes to it, and the release that follows goes to the same body
+/// wherever the pointer is, so the body's document clicks what was pressed.
+#[test]
+fn presses_and_releases_on_a_live_html_body_reach_its_document() {
+    use bmux_html_models::{InputEvent, PointerAction};
+    use bmux_tui::component::EventCx;
+    use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+    use bmux_tui::geometry::Point;
+    let mut live = section(
+        "s1",
+        SectionKind::Topic {
+            key: "page".to_owned(),
+        },
+        "Live",
+        &[],
+    );
+    live.body_format = BodyFormat::Html;
+    live.body = "<p id=out>idle</p><button onclick=\"document.getElementById('out').textContent = 'pressed';\">Press</button>".to_owned();
+    let active = ActiveGuide::new(guide(), version(vec![live], Vec::new()), Vec::new(), None);
+    let model = model_of(&active);
+    let html = GuideHtml::with(Some(bmux_html::HtmlEngine::simulator()));
+    let anchored = RefCell::new(None);
+    let scroll = Cell::new(0);
+    let screen = panel_screen(&model, &html, &anchored, &scroll, 60, 30);
+    let button = screen.find("Press").expect("the button is painted");
+    let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+    let clicks: RefCell<Vec<PanelClick>> = RefCell::new(Vec::new());
+    let split = RefCell::new(panel::split_state());
+    let view = GuidePanelView::new("guide", &model, &theme, false, &scroll, &clicks, &split).html(
+        HtmlLane {
+            cache: &html,
+            runner: LayoutRunner::Now,
+            dark: true,
+            anchored: &anchored,
+        },
+    );
+    let node = view.layout(Constraints::tight(Size::new(60, 30)), &mut LayoutCx::new());
+    for (kind, at) in [
+        (MouseEventKind::Down(MouseButton::Left), button),
+        // Released below the panel: still the body's.
+        (
+            MouseEventKind::Up(MouseButton::Left),
+            Point::new(button.x, 40),
+        ),
+    ] {
+        let mut cx = EventCx::new(&node);
+        let _ = view.event(&Event::Mouse(MouseEvent::new(kind, at)), &node, &mut cx);
+    }
+    let actions: Vec<PointerAction> = clicks
+        .borrow()
+        .iter()
+        .filter_map(|click| match click {
+            PanelClick::Page {
+                event: InputEvent::Pointer { action, .. },
+                ..
+            } => Some(*action),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(actions, [PointerAction::Down, PointerAction::Up]);
+    assert!(html.pressed().is_none(), "the release ended the press");
+}

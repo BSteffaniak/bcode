@@ -121,9 +121,16 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
 * Click a page (or press `tab` on a transcript-focused unit that holds one) to focus it. While
   focused: `tab` / `shift+tab` move through links, `enter` follows the focused link, `o` opens the
   page in a browser, `p` opens the panel, `esc` returns. Transcript scroll keys keep scrolling.
-* **Interactive pages** (pages with scripts, buttons or form fields) take their input: clicks go
-  to the clicked element, `tab` / `shift+tab` move the page's focus through links, buttons and
-  fields, and every other key (letters, `enter`, `backspace`, arrows) and paste go to the page.
+* **Interactive pages** (pages with scripts, buttons or form fields) take their input: mouse
+  presses, drags and releases go to the element under the pointer (hit-tested on the painted
+  layout; a press and release on the same element click it, and a pressed control takes focus),
+  pointer moves hover and wheel notches reach the page (the wheel still scrolls the
+  transcript), `tab` / `shift+tab` move the page's focus through links, buttons and fields, and
+  every other key (letters, `enter`, `backspace`, arrows) and paste go to the page. A press on a
+  control or link owns its gesture; a drag that starts on a page's plain text selects
+  transcript text as usual.
+* Range inputs paint as a track with a thumb; arrows, `home` and `end` step them, and a click or
+  drag sets them, firing `input` and `change`.
   While a text field has focus, `o` and `p` type into it; `esc` always returns to the transcript,
   where `o` and `p` act on the focused unit again. Page up / page down keep scrolling.
 * The panel takes the same input; its arrow and page keys scroll it.
@@ -135,7 +142,9 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
   guide citation id (`<bc-cite ref="c3">`) says it needs its review guide, since the transcript
   has no guide to resolve it against. `<bc-file path line>` elements are file links. Everything
   else is inert.
-* The page follows the active theme's light or dark color scheme (`prefers-color-scheme`).
+* The page follows the active theme's light or dark color scheme (`prefers-color-scheme`). A
+  page that sets a background shows it; a page (or form control) that sets none is transparent
+  and keeps the terminal theme's own colors.
 * Without page rendering (`[page] inline = false`, a build without the `html-pages` feature, or a
   page too large to carry inline) a page shows its title and fallback text.
 
@@ -145,7 +154,8 @@ HTML sections of a guided review ([Guided Review](code-review-guide.md#html-sect
 same page engine as transcript pages, in the review app's guide panel:
 
 * Scripts run under `[page] js` and `[page.limits]`, like transcript pages. A section with
-  scripts, buttons or form fields takes its input once clicked: clicks, keys, `tab` /
+  scripts, buttons or form fields takes its input once clicked: presses, drags and releases,
+  keys, `tab` /
   `shift+tab` focus moves and paste go to it, `esc` gives the keys back to the guide, and the
   section's scroll keys keep scrolling unless a text field has focus. Visible scripted sections
   tick on their own timers.
@@ -244,7 +254,8 @@ when it is written follow `[page.sources]` and the tool approval.
 A plugin surface can mount a page in its region (a panel, dock, overlay or full-screen surface)
 by returning it from `PluginTuiSurface::page_surface` (`bcode.tui.frontend` v5 carries it on the
 projection for dynamic plugins). The host lays the page out at the region's width, paints it
-with `bmux_html_view`, routes clicks, keys and paste to it (`esc` still reaches the surface), and
+with `bmux_html_view`, routes pointer presses, drags, releases and wheel notches, keys and
+paste to it (`esc` still reaches the surface), and
 ticks it while it has timers. What the page sends with `bcode.send` (or a submitted form) made by
 the user's input goes to the surface's `page_message`, which decides what it means. The
 surface's own rendering stays the renderer-neutral fallback: it shows where the host has no page

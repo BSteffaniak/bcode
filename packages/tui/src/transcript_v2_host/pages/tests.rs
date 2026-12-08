@@ -515,3 +515,149 @@ fn enter_activates_the_focused_button_every_time() {
     assert_eq!(messages.len(), 1);
     assert!(messages[0].text.contains("\"red\""), "{}", messages[0].text);
 }
+
+/// Press and release the left button at `from`, dragging through `to` first when given.
+fn drag(host: &mut TranscriptV2Host, from: Point, to: Point, at: Instant) {
+    for (kind, point) in [
+        (MouseEventKind::Down(MouseButton::Left), from),
+        (MouseEventKind::Drag(MouseButton::Left), to),
+        (MouseEventKind::Up(MouseButton::Left), to),
+    ] {
+        let _ = host.handle_mouse(MouseEvent::new(kind, point), 3, None, at);
+    }
+}
+
+/// Run live jobs and paint until no job is left (input waiting for a replaced layout starts
+/// again once the transcript painted it).
+fn settle_live(host: &mut TranscriptV2Host, at: Instant) -> Painted {
+    let mut painted = paint(host, at, GLOW);
+    for _ in 0..4 {
+        let _ = run_live(host, at);
+        painted = paint(host, at, GLOW);
+    }
+    painted
+}
+
+const CONTROLS: &str = "Controls\n\n```page id=controls\n<p id=out>idle</p><button id=b>Go</button><input id=r type=range min=0 max=10 value=2><p id=v>v2</p><script>document.getElementById('b').onclick = function () { document.getElementById('out').textContent = 'clicked'; }; document.getElementById('r').oninput = function (e) { document.getElementById('v').textContent = 'v' + e.target.value; };</script>\n```\n";
+
+/// The first and last cells of the range track painted on `painted`.
+fn track(painted: &Painted) -> (Point, Point) {
+    let thumb = find(painted, "●").expect("a painted range track");
+    let row = painted.row(thumb.y);
+    let cells: Vec<char> = row.chars().collect();
+    let first = cells
+        .iter()
+        .position(|c| matches!(c, '━' | '●' | '─'))
+        .expect("track start");
+    let last = cells
+        .iter()
+        .rposition(|c| matches!(c, '━' | '●' | '─'))
+        .expect("track end");
+    (
+        Point::new(u16::try_from(first).unwrap(), thumb.y),
+        Point::new(u16::try_from(last).unwrap(), thumb.y),
+    )
+}
+
+#[test]
+fn mouse_clicks_reach_handler_properties_and_ranges_follow_the_pointer_and_keys() {
+    let at = Instant::now();
+    let (mut host, painted) = live_page(CONTROLS, at);
+    let button = find(&painted, "Go").expect("button painted");
+    click(&mut host, button, at);
+    assert!(host.page_focused(), "a click on a live page focuses it");
+    assert!(run_live(&mut host, at), "the click changed the page");
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "clicked").is_some(),
+        "the button's onclick ran"
+    );
+    // A click on the track's last cell sets the largest value.
+    let (start, end) = track(&painted);
+    click(&mut host, end, at);
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "v10").is_some(), "click set the range");
+    // The pressed range has focus: arrows adjust it.
+    assert_eq!(
+        press(&mut host, "left", at),
+        TranscriptInputOutcome::Consumed
+    );
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "v9").is_some(),
+        "the arrow stepped the range"
+    );
+    // A drag follows the pointer to the track's first cell.
+    drag(&mut host, end, start, at);
+    let painted = settle_live(&mut host, at);
+    assert!(find(&painted, "v0").is_some(), "the drag set the range");
+    assert!(
+        host.selected_text().is_none(),
+        "a drag on a control selects no transcript text"
+    );
+}
+
+#[test]
+fn clicks_on_a_page_scrolled_partly_out_of_view_reach_the_painted_element() {
+    let at = Instant::now();
+    let rows: String = (1..=16)
+        .map(|n| ["<p>line ", &n.to_string(), "</p>"].concat())
+        .collect();
+    let message = format!(
+        "Tall\n\n```page id=tall\n{rows}<p id=out>idle</p><button onclick=\"document.getElementById('out').textContent = 'pressed';\">Press</button>\n```\n"
+    );
+    let (mut host, painted) = live_page(&message, at);
+    assert!(
+        find(&painted, "line 1 ").is_none() && find(&painted, "line 16").is_some(),
+        "the page's top is scrolled out of view"
+    );
+    let button = find(&painted, "Press").expect("the button shows");
+    // The clipped top of the page takes no clicks.
+    let _ = host.handle_mouse(
+        MouseEvent::new(MouseEventKind::Down(MouseButton::Left), Point::new(2, 0)),
+        3,
+        None,
+        at,
+    );
+    let _ = host.handle_mouse(
+        MouseEvent::new(MouseEventKind::Up(MouseButton::Left), Point::new(2, 0)),
+        3,
+        None,
+        at,
+    );
+    assert!(
+        !host.page_focused(),
+        "a click above the viewport is not the page's"
+    );
+    click(&mut host, button, at);
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "pressed").is_some(),
+        "the click landed on the painted button"
+    );
+}
+
+#[test]
+fn visible_pages_keep_ticking_and_repainting_without_focus() {
+    let at = Instant::now();
+    let timer = "Timer\n\n```page id=timer\n<p id=t>tick 0</p><script>var n = 0; setInterval(function () { n += 1; document.getElementById('t').textContent = 'tick ' + n; }, 20);</script>\n```\n";
+    let (mut host, _) = live_page(timer, at);
+    assert!(!host.page_focused());
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = host.schedule_markdown_visuals(policy(), at);
+        host.page_tick();
+        let _ = run_live(&mut host, at);
+        let painted = paint(&mut host, at, GLOW);
+        let shown = (1..20)
+            .find(|n| find(&painted, &format!("tick {n}")).is_some())
+            .expect("the timer repainted the page");
+        seen.insert(shown);
+    }
+    assert!(seen.len() >= 2, "the page kept changing: {seen:?}");
+    assert!(!host.page_focused());
+}

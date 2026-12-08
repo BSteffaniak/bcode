@@ -241,6 +241,8 @@ struct State {
     live: LiveScheduler<RenderKey>,
     /// The body taking input, and its focused element.
     focus: Option<(RenderKey, Option<NodeId>)>,
+    /// The body a held pointer press went to, and its document row less the panel row.
+    pressed: Option<(RenderKey, i64)>,
     activations: Vec<GuideActivation>,
 }
 
@@ -480,6 +482,23 @@ impl GuideHtml {
         state.focus = key.map(|key| (key, None));
         drop(state);
         self.inner.bump();
+    }
+
+    /// A pointer press went to the body laid out as `key`, whose document row is the panel row
+    /// plus `rows`: the drags and release that follow go there too.
+    pub fn press(&self, key: RenderKey, rows: i64) {
+        self.inner.state().pressed = Some((key, rows));
+    }
+
+    /// The body a held pointer press went to, with its row offset ([`Self::press`]).
+    #[must_use]
+    pub fn pressed(&self) -> Option<(RenderKey, i64)> {
+        self.inner.state().pressed.clone()
+    }
+
+    /// The held pointer press ended.
+    pub fn release(&self) {
+        self.inner.state().pressed = None;
     }
 
     /// Whether the focused element of the focused body is a text field (keys type into it).

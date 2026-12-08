@@ -65,12 +65,13 @@ pub enum PanelClick {
     Section(usize),
     /// Show this citation.
     Citation(String),
-    /// A click on an HTML body that takes input, at this cell of its document.
+    /// Pointer input for an HTML body that takes input (a press, the drags and release that
+    /// follow it), in its document's cells.
     Page {
         /// The body's layout.
         key: RenderKey,
-        /// The clicked document cell.
-        point: CellPoint,
+        /// The document input.
+        event: bmux_html_models::InputEvent,
     },
     /// Go to this file (at this line), from a file link of an HTML body.
     File(String, Option<u32>),
@@ -666,7 +667,7 @@ impl<'a> GuidePanelView<'a> {
                 if self.html.is_some_and(|lane| lane.cache.is_live(key)) {
                     return Some(PanelClick::Page {
                         key: key.clone(),
-                        point,
+                        event: bmux_html_models::InputEvent::Click { point },
                     });
                 }
                 match link_at(&rendering.snapshot, point)? {
@@ -837,6 +838,34 @@ impl<'a> GuidePanelView<'a> {
             .and_then(|row| self.row_click(row, x))
     }
 
+    /// The drags and release of a press on an HTML body follow to it wherever they go (`x`,
+    /// `y` panel-local, possibly outside the panel). `None` when no press is held.
+    fn held_page_pointer(
+        &self,
+        mouse: &bmux_tui::event::MouseEvent,
+        x: i64,
+        y: i64,
+    ) -> Option<EventOutcome> {
+        let lane = self.html?;
+        if !matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_)) {
+            return None;
+        }
+        let (key, rows) = lane.cache.pressed()?;
+        if matches!(mouse.kind, MouseEventKind::Up(_)) {
+            lane.cache.release();
+        }
+        let point = CellPoint::new(
+            u32::try_from(x.max(0)).unwrap_or(u32::MAX),
+            u32::try_from((y + rows).max(0)).unwrap_or(u32::MAX),
+        );
+        if let Some(event) = bmux_html_view::pointer_input(mouse, point) {
+            self.clicks
+                .borrow_mut()
+                .push(PanelClick::Page { key, event });
+        }
+        Some(EventOutcome::Handled)
+    }
+
     fn hit(&self, cx: &mut PaintCx<'_, '_>, name: &str, rect: Rect) {
         if rect.width > 0 && rect.height > 0 {
             cx.push_hit(HitRegion::new(
@@ -997,6 +1026,9 @@ impl Component for GuidePanelView<'_> {
                 _ => {}
             }
         }
+        if let Some(outcome) = self.held_page_pointer(mouse, x, y) {
+            return outcome;
+        }
         let (Ok(x), Ok(y)) = (u16::try_from(x), u16::try_from(y)) else {
             return EventOutcome::Ignored;
         };
@@ -1004,8 +1036,29 @@ impl Component for GuidePanelView<'_> {
             return EventOutcome::Ignored;
         }
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                if let Some(click) = self.click_at(x, y, width, height) {
+            MouseEventKind::Down(button) => {
+                let click = self.click_at(x, y, width, height);
+                if let Some(PanelClick::Page {
+                    key,
+                    event: bmux_html_models::InputEvent::Click { point },
+                }) = click
+                {
+                    // A body takes the press itself; its release completes the click there.
+                    if let Some(lane) = self.html {
+                        lane.cache
+                            .press(key.clone(), i64::from(point.row) - i64::from(y));
+                    }
+                    if let Some(event) = bmux_html_view::pointer_input(mouse, point) {
+                        self.clicks
+                            .borrow_mut()
+                            .push(PanelClick::Page { key, event });
+                    }
+                    return EventOutcome::Handled;
+                }
+                if button != MouseButton::Left {
+                    return EventOutcome::Ignored;
+                }
+                if let Some(click) = click {
                     self.clicks.borrow_mut().push(click);
                     return EventOutcome::Handled;
                 }

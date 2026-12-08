@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use bcode_plugin_sdk::tui::{PluginTask, PluginTuiPageSurface};
 use bmux_tui::buffer::Buffer;
-use bmux_tui::event::MouseEvent;
+use bmux_tui::event::{MouseButton, MouseEvent};
 use bmux_tui::frame::Frame;
 use bmux_tui::geometry::Point;
 
@@ -124,14 +124,14 @@ fn a_mounted_page_replaces_the_surface_rendering_and_its_messages_reach_the_surf
     let rows = paint(&mut view, area);
     assert!(find(&rows, "native fallback").is_none(), "{rows:?}");
     let button = find(&rows, "Choose").expect("button painted");
-    let result = view.handle_event_result(
-        &Event::Mouse(MouseEvent::new(
-            MouseEventKind::Down(MouseButton::Left),
-            button,
-        )),
-        &Host,
-    );
-    assert_ne!(result.outcome, bmux_tui::event::EventOutcome::Ignored);
+    // The press and the release reach the page; together they click the button.
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        let result = view.handle_event_result(&Event::Mouse(MouseEvent::new(kind, button)), &Host);
+        assert_ne!(result.outcome, bmux_tui::event::EventOutcome::Ignored);
+    }
     let messages = messages.lock().unwrap().clone();
     assert_eq!(messages.len(), 1, "one message from the click");
     assert_eq!(messages[0].method, "send");

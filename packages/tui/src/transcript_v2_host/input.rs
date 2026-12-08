@@ -339,6 +339,10 @@ impl TranscriptV2Host {
         if let Some(outcome) = self.scrollbar_mouse(mouse, input.top_hit, at) {
             return outcome;
         }
+        // Live pages take their pointer input (presses on their controls own the gesture).
+        if let Some(outcome) = self.page_pointer(mouse, in_region && presented) {
+            return outcome;
+        }
         // Shell screens take horizontal wheel input and right-button focus (C39).
         if in_region
             && presented
@@ -736,7 +740,7 @@ impl TranscriptV2Host {
         }) = hit
         {
             if bcode_tui_transcript::layout::producers::page::parse_action(&key).is_some() {
-                changed |= self.page_hit(&unit, &key, (column, row));
+                changed |= self.page_hit(&unit, &key);
             } else {
                 changed |= self.activate_markdown_hit(&unit, &key, at);
             }

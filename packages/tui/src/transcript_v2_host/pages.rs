@@ -30,6 +30,7 @@ use bcode_tui_transcript::layout::producers::markdown::{MarkdownVisual, VisualSl
 use bcode_tui_transcript::layout::producers::page::{PageAction, PageRendering, parse_action};
 use bcode_tui_transcript::units::UnitKey;
 use bmux_keyboard::{KeyCode, KeyStroke};
+use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::{LocalRect, PaintCx};
 use bmux_tui::prelude::{Line, Span};
@@ -97,6 +98,28 @@ struct PagePanel {
     area: Option<Rect>,
 }
 
+/// Where a pointer gesture on a live page goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PagePointerTarget {
+    /// A page block in the transcript.
+    Block {
+        unit: UnitKey,
+        contribution_id: String,
+    },
+    /// The page panel.
+    Panel,
+}
+
+/// A pointer gesture a live page received the press of: its drags and release go to the
+/// same page wherever the pointer moves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PagePointer {
+    target: PagePointerTarget,
+    /// The page owns the whole gesture (the press landed on one of its controls or links, or
+    /// was not the primary button), so the transcript does not select text with it.
+    owned: bool,
+}
+
 /// Open a page outside the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageOpenRequest {
@@ -113,6 +136,8 @@ pub struct PageHost {
     notice: Option<String>,
     /// Live pages: input forwarding, ticks and bridge messages ([`live`]).
     live: live::LiveState,
+    /// The pointer gesture a live page received the press of.
+    pointer: Option<PagePointer>,
     /// Destinations handed to the opener (tests record instead of opening).
     #[cfg(test)]
     pub opened: Vec<String>,
@@ -265,15 +290,10 @@ impl TranscriptV2Host {
         self.full_damage = true;
     }
 
-    /// Handle a click at viewport cell `(column, row)` on a page region (block or link).
-    /// A live page receives the click itself; on other pages a link click follows the link.
-    /// Returns whether anything changed.
-    pub(super) fn page_hit(
-        &mut self,
-        unit: &UnitKey,
-        key: &str,
-        (column, row): (u64, u64),
-    ) -> bool {
+    /// Handle a click on a page region (block or link). A live page received the click's
+    /// press and release itself ([`Self::page_pointer`]) and is focused; on other pages a link
+    /// click follows the link. Returns whether anything changed.
+    pub(super) fn page_hit(&mut self, unit: &UnitKey, key: &str) -> bool {
         let Some(action) = parse_action(key) else {
             return false;
         };
@@ -286,34 +306,7 @@ impl TranscriptV2Host {
         };
         let contribution_id = contribution_id.to_owned();
         if self.page_is_live(unit, &contribution_id) {
-            let keep = self.pages.focused.as_ref().is_some_and(|focused| {
-                &focused.unit == unit && focused.contribution_id == contribution_id
-            });
-            if !keep {
-                self.pages.focused = Some(FocusedPage {
-                    unit: unit.clone(),
-                    contribution_id: contribution_id.clone(),
-                    link: None,
-                    node: None,
-                    live: true,
-                });
-                self.page_notice(
-                    "Page focused; keys and clicks go to the page, tab moves focus, esc returns",
-                );
-            }
-            if let Some((left, top)) = self.page_origin(unit, &contribution_id) {
-                let col = i64::try_from(column).unwrap_or(i64::MAX) - left;
-                let row = i64::try_from(row).unwrap_or(i64::MAX) - top;
-                if let (Ok(col), Ok(row)) = (u32::try_from(col), u32::try_from(row)) {
-                    self.queue_page_input(
-                        unit,
-                        &contribution_id,
-                        bmux_html::models::InputEvent::Click {
-                            point: bmux_html::models::CellPoint::new(col, row),
-                        },
-                    );
-                }
-            }
+            self.focus_live_page(unit, &contribution_id);
             self.invalidated = true;
             return true;
         }
@@ -608,11 +601,7 @@ impl TranscriptV2Host {
             u32::from(position.y - area.y - 1) + panel.scroll_row,
         );
         if self.page_is_live(&panel.unit, &panel.contribution_id) {
-            self.queue_page_input(
-                &panel.unit,
-                &panel.contribution_id,
-                bmux_html::models::InputEvent::Click { point },
-            );
+            // The page received the gesture's press and release ([`Self::page_pointer`]).
             return true;
         }
         let href = self
@@ -631,6 +620,227 @@ impl TranscriptV2Host {
             return true;
         }
         false
+    }
+
+    /// The live page under `position` (terminal cells), as a pointer target with the
+    /// document cell there and whether that cell is one of the page's controls or links.
+    /// Geometry comes from the accepted snapshot the page was painted from and the
+    /// transcript's visible hit regions, so a page scrolled partly out of view or clipped
+    /// takes only its painted cells.
+    fn live_page_at(
+        &mut self,
+        position: Point,
+    ) -> Option<(PagePointerTarget, bmux_html::models::CellPoint, bool)> {
+        if self.page_panel_contains(position) {
+            let panel = self.pages.panel.clone()?;
+            let area = panel.area?;
+            if position.y <= area.y || !self.page_is_live(&panel.unit, &panel.contribution_id) {
+                return None;
+            }
+            let point = bmux_html::models::CellPoint::new(
+                u32::from(position.x - area.x),
+                u32::from(position.y - area.y - 1) + panel.scroll_row,
+            );
+            let control = self.page_control_at(&panel.unit, &panel.contribution_id, point);
+            return Some((PagePointerTarget::Panel, point, control));
+        }
+        let viewport = self.regions.viewport?;
+        if !viewport.contains(position)
+            || self
+                .regions
+                .scrollbar
+                .is_some_and(|track| track.contains(position))
+            || self.markdown_overlay_contains(position)
+        {
+            return None;
+        }
+        let column = u64::from(position.x - viewport.x);
+        let row = u64::from(position.y - viewport.y);
+        let hit = self
+            .engine
+            .hit_test(self.last_frame.as_ref()?, column, row)?;
+        let ItemAction::Activate(key) = &hit.action else {
+            return None;
+        };
+        let contribution_id = match parse_action(key)? {
+            PageAction::Block { contribution_id }
+            | PageAction::Link {
+                contribution_id, ..
+            } => contribution_id.to_owned(),
+        };
+        if !self.page_is_live(&hit.unit, &contribution_id) {
+            return None;
+        }
+        let (left, top) = self.page_origin(&hit.unit, &contribution_id)?;
+        let col = u32::try_from(i64::try_from(column).ok()? - left).ok()?;
+        let row = u32::try_from(i64::try_from(row).ok()? - top).ok()?;
+        let point = bmux_html::models::CellPoint::new(col, row);
+        let control = self.page_control_at(&hit.unit, &contribution_id, point);
+        Some((
+            PagePointerTarget::Block {
+                unit: hit.unit,
+                contribution_id,
+            },
+            point,
+            control,
+        ))
+    }
+
+    /// Whether document cell `point` of a page lies on one of its controls or links.
+    fn page_control_at(
+        &self,
+        unit: &UnitKey,
+        contribution_id: &str,
+        point: bmux_html::models::CellPoint,
+    ) -> bool {
+        self.page_parts(unit, contribution_id)
+            .and_then(|(_, rendering)| rendering)
+            .is_some_and(|rendering| {
+                let snapshot = &rendering.snapshot;
+                snapshot
+                    .focusables
+                    .iter()
+                    .any(|focusable| focusable.rect.contains(point))
+                    || snapshot
+                        .links
+                        .iter()
+                        .any(|link| link.rects.iter().any(|rect| rect.contains(point)))
+            })
+    }
+
+    /// The document cell of terminal cell `position` on a pointer target (clamped to the
+    /// document's top-left edge when the pointer left the page).
+    fn page_pointer_point(
+        &self,
+        target: &PagePointerTarget,
+        position: Point,
+    ) -> Option<bmux_html::models::CellPoint> {
+        let clamp = |value: i64| u32::try_from(value.max(0)).unwrap_or(u32::MAX);
+        match target {
+            PagePointerTarget::Panel => {
+                let panel = self.pages.panel.as_ref()?;
+                let area = panel.area?;
+                Some(bmux_html::models::CellPoint::new(
+                    clamp(i64::from(position.x) - i64::from(area.x)),
+                    clamp(
+                        i64::from(position.y) - i64::from(area.y) - 1 + i64::from(panel.scroll_row),
+                    ),
+                ))
+            }
+            PagePointerTarget::Block {
+                unit,
+                contribution_id,
+            } => {
+                let viewport = self.regions.viewport?;
+                let (left, top) = self.page_origin(unit, contribution_id)?;
+                Some(bmux_html::models::CellPoint::new(
+                    clamp(i64::from(position.x) - i64::from(viewport.x) - left),
+                    clamp(i64::from(position.y) - i64::from(viewport.y) - top),
+                ))
+            }
+        }
+    }
+
+    /// Queue document input for a pointer target.
+    fn queue_pointer_input(
+        &mut self,
+        target: &PagePointerTarget,
+        event: bmux_html::models::InputEvent,
+    ) {
+        let (unit, contribution_id) = match target {
+            PagePointerTarget::Panel => {
+                let Some(panel) = self.pages.panel.as_ref() else {
+                    return;
+                };
+                (panel.unit.clone(), panel.contribution_id.clone())
+            }
+            PagePointerTarget::Block {
+                unit,
+                contribution_id,
+            } => (unit.clone(), contribution_id.clone()),
+        };
+        self.queue_page_input(&unit, &contribution_id, event);
+    }
+
+    /// Forward pointer input to live pages: a press on a live page goes to it (focusing the
+    /// page; the document focuses what was pressed) and captures the gesture, whose drags and
+    /// release follow to the same page; moves over a live page hover it and wheel notches
+    /// reach it. `pressable` says the pointer is over the transcript's own presented content
+    /// (not under another painter's overlay). Returns `Some` when the page owns the event;
+    /// `None` lets the transcript handle it too (text selection on a page's plain text, wheel
+    /// scrolling).
+    pub(super) fn page_pointer(
+        &mut self,
+        mouse: MouseEvent,
+        pressable: bool,
+    ) -> Option<TranscriptInputOutcome> {
+        match mouse.kind {
+            MouseEventKind::Down(button) => {
+                self.pages.pointer = None;
+                if !pressable {
+                    return None;
+                }
+                let (target, point, control) = self.live_page_at(mouse.position)?;
+                if let PagePointerTarget::Block {
+                    unit,
+                    contribution_id,
+                } = &target
+                {
+                    self.focus_live_page(unit, contribution_id);
+                }
+                let event = bmux_html_view::pointer_input(&mouse, point)?;
+                self.queue_pointer_input(&target, event);
+                let owned = control || button != MouseButton::Left;
+                self.pages.pointer = Some(PagePointer { target, owned });
+                self.invalidated = true;
+                owned.then_some(TranscriptInputOutcome::Redraw)
+            }
+            MouseEventKind::Drag(_) | MouseEventKind::Up(_) => {
+                let pointer = self.pages.pointer.clone()?;
+                if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                    self.pages.pointer = None;
+                }
+                if let Some(point) = self.page_pointer_point(&pointer.target, mouse.position)
+                    && let Some(event) = bmux_html_view::pointer_input(&mouse, point)
+                {
+                    self.queue_pointer_input(&pointer.target, event);
+                }
+                pointer.owned.then_some(TranscriptInputOutcome::Consumed)
+            }
+            MouseEventKind::Move
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                if !pressable {
+                    return None;
+                }
+                let (target, point, _) = self.live_page_at(mouse.position)?;
+                let event = bmux_html_view::pointer_input(&mouse, point)?;
+                self.queue_pointer_input(&target, event);
+                None
+            }
+        }
+    }
+
+    /// Give a live page block focus (keys and clicks go to it).
+    fn focus_live_page(&mut self, unit: &UnitKey, contribution_id: &str) {
+        let keep = self.pages.focused.as_ref().is_some_and(|focused| {
+            &focused.unit == unit && focused.contribution_id == contribution_id
+        });
+        if keep {
+            return;
+        }
+        self.pages.focused = Some(FocusedPage {
+            unit: unit.clone(),
+            contribution_id: contribution_id.to_owned(),
+            link: None,
+            node: None,
+            live: true,
+        });
+        self.page_notice(
+            "Page focused; keys and clicks go to the page, tab moves focus, esc returns",
+        );
     }
 
     fn step_link(&mut self, backwards: bool) -> bool {
