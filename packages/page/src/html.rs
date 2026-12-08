@@ -747,6 +747,99 @@ pub fn rewrite_bridge(html: &str, rewriter: &mut dyn BridgeRewriter) -> String {
     rewrite(html, &mut bridge)
 }
 
+/// A URL query component: unreserved bytes kept, everything else percent-encoded.
+#[must_use]
+pub fn url_component(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-_.~/".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// The `bcode://` link of a bridge element of a page shown outside a review.
+///
+/// A citation (`<bc-cite ref file lines side>`) becomes `bcode://cite?…` with what it names, a
+/// file (`<bc-file path line>`) becomes `bcode://open?file=…&line=…`. `None` for elements that
+/// name nothing to open.
+#[must_use]
+pub fn bridge_href(element: &BridgeElement) -> Option<String> {
+    let mut query = Vec::new();
+    match element.name.as_str() {
+        "bc-cite" => {
+            for (name, key) in [
+                ("ref", "id"),
+                ("file", "file"),
+                ("lines", "lines"),
+                ("side", "side"),
+            ] {
+                if let Some(value) = element.attribute(name) {
+                    query.push(format!("{key}={}", url_component(value)));
+                }
+            }
+            (!query.is_empty()).then(|| format!("bcode://cite?{}", query.join("&")))
+        }
+        "bc-file" => {
+            let path = element
+                .attribute("path")
+                .or_else(|| element.attribute("file"))?;
+            query.push(format!("file={}", url_component(path)));
+            if let Some(line) = element.attribute("line") {
+                query.push(format!("line={}", url_component(line)));
+            }
+            Some(format!("bcode://open?{}", query.join("&")))
+        }
+        _ => None,
+    }
+}
+
+struct BridgeLinks;
+
+impl BridgeRewriter for BridgeLinks {
+    fn start(&mut self, element: &BridgeElement) -> Option<String> {
+        let mut out = String::new();
+        let href = bridge_href(element);
+        out.push_str(if href.is_some() {
+            "<a class=\""
+        } else {
+            "<span class=\""
+        });
+        escape_attr(&mut out, &element.name);
+        if let Some(href) = href {
+            out.push_str("\" href=\"");
+            escape_attr(&mut out, &href);
+        }
+        out.push_str("\">");
+        Some(out)
+    }
+
+    fn end(&mut self, element: &BridgeElement) -> Option<String> {
+        Some(if bridge_href(element).is_some() {
+            "</a>".to_owned()
+        } else {
+            "</span>".to_owned()
+        })
+    }
+}
+
+/// `html` with its bridge elements (`bc-*`) as plain HTML.
+///
+/// Citations and file references become `bcode://` links ([`bridge_href`]) around their
+/// content and other bridge elements spans, so a page shown outside a review keeps their text
+/// and links.
+#[must_use]
+pub fn link_bridge(html: &str) -> String {
+    if !html.contains("<bc-") && !html.contains("<BC-") {
+        return html.to_owned();
+    }
+    rewrite_bridge(html, &mut BridgeLinks)
+}
+
 /// Text content and title of a document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DocumentText {
@@ -1054,5 +1147,29 @@ mod tests {
                 .text
                 .contains(&(Some("bc-cite".to_owned()), "open".to_owned()))
         );
+    }
+
+    #[test]
+    fn bridge_elements_become_links_outside_a_review() {
+        let html = link_bridge(
+            "<p><bc-cite file=\"src/a b.rs\" lines=\"3-5\">the cap</bc-cite> and \
+             <bc-cite ref=\"c2\">gap</bc-cite> in <bc-file path=\"x.rs\" line=\"4\">x</bc-file> \
+             <bc-diff>d</bc-diff><script>'<bc-cite>'</script></p>",
+        );
+        assert!(
+            html.contains("<a class=\"bc-cite\" href=\"bcode://cite?file=src/a%20b.rs&amp;lines=3-5\">the cap</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("href=\"bcode://cite?id=c2\">gap</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("href=\"bcode://open?file=x.rs&amp;line=4\">x</a>"),
+            "{html}"
+        );
+        assert!(html.contains("<span class=\"bc-diff\">d</span>"), "{html}");
+        assert!(html.contains("'<bc-cite>'"), "script text is kept: {html}");
+        assert_eq!(link_bridge("<p>plain</p>"), "<p>plain</p>");
     }
 }

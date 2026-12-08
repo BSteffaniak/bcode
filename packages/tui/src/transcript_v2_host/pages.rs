@@ -125,6 +125,14 @@ pub enum PageLinkTarget {
     Web(String),
     /// A file under the working directory (`bcode://open?file=<path>[&line=<n>]`).
     File(String),
+    /// A review citation (`bcode://cite?…`): the cited file when it names one, and the
+    /// citation id of a review guide.
+    Cite {
+        /// The cited file.
+        file: Option<String>,
+        /// The citation id.
+        id: Option<String>,
+    },
     /// Nothing (fragments, page-relative and unsupported links).
     Inert,
 }
@@ -136,13 +144,30 @@ pub fn page_link_target(href: &str) -> PageLinkTarget {
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return PageLinkTarget::Web(href.trim().to_owned());
     }
+    if lower.starts_with("bcode://cite?") {
+        let query = &href.trim()["bcode://cite?".len()..];
+        let mut file = None;
+        let mut id = None;
+        for pair in query.split('&') {
+            if let Some(value) = pair.strip_prefix("file=") {
+                file = Some(decode_component(value)).filter(|file| !file.is_empty());
+            } else if let Some(value) = pair.strip_prefix("id=") {
+                id = Some(decode_component(value)).filter(|id| !id.is_empty());
+            }
+        }
+        return if file.is_none() && id.is_none() {
+            PageLinkTarget::Inert
+        } else {
+            PageLinkTarget::Cite { file, id }
+        };
+    }
     if let Some(query) = lower
         .starts_with("bcode://open?")
         .then(|| &href.trim()["bcode://open?".len()..])
     {
         for pair in query.split('&') {
             if let Some(file) = pair.strip_prefix("file=") {
-                let file = file.replace("%2F", "/").replace("%20", " ");
+                let file = decode_component(file);
                 if !file.is_empty() {
                     return PageLinkTarget::File(file);
                 }
@@ -150,6 +175,26 @@ pub fn page_link_target(href: &str) -> PageLinkTarget {
         }
     }
     PageLinkTarget::Inert
+}
+
+/// A percent-encoded URL query component, decoded.
+fn decode_component(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && let Some(hex) = text.get(index + 1..index + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn plain(stroke: KeyStroke, c: char) -> bool {
@@ -635,7 +680,19 @@ impl TranscriptV2Host {
         use bcode_markdown_render::{MarkdownDestination, resolve_markdown_destination};
         let destination = match page_link_target(href) {
             PageLinkTarget::Web(url) => resolve_markdown_destination(&url, None),
-            PageLinkTarget::File(path) => {
+            PageLinkTarget::Cite { file: None, id } => {
+                // A citation id resolves only against its review guide, which the
+                // transcript does not hold.
+                self.page_notice(format!(
+                    "Citation {} needs its review guide",
+                    id.as_deref().unwrap_or_default()
+                ));
+                return;
+            }
+            PageLinkTarget::File(path)
+            | PageLinkTarget::Cite {
+                file: Some(path), ..
+            } => {
                 let context = self.render_base_directory().map(|base| {
                     bcode_markdown_render::MarkdownDocumentContext {
                         base_directory: Some(base),

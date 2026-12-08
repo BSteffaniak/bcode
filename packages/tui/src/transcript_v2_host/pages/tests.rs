@@ -169,6 +169,46 @@ fn clicking_a_link_follows_it_through_the_safe_opener() {
 }
 
 #[test]
+fn citations_open_their_file_or_say_they_need_their_review() {
+    let at = Instant::now();
+    let cited = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    let message = format!(
+        "Look:\n\n```page id=cites\n<p><bc-cite ref=\"c3\">the cap</bc-cite></p><script>var live = 1;</script>\n\
+         <p><bc-cite file=\"{cited}\" lines=\"2\">the lib</bc-cite></p>\n\
+         <p><a href=\"bcode://open?file={cited}\">the file</a></p>\n```\n"
+    );
+    let (mut host, painted) = live_page(&message, at);
+    let cap = find(&painted, "the cap").expect("citation painted as its text");
+    click(&mut host, cap, at);
+    let _ = run_live(&mut host, at);
+    assert!(
+        host.pages.opened.is_empty(),
+        "nothing opens without its review"
+    );
+    assert!(
+        host.pages
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("c3") && notice.contains("review")),
+        "{:?}",
+        host.pages.notice
+    );
+    // A citation naming a file follows the file-link policy, exactly like a file link.
+    let file = find(&painted, "the file").expect("file link painted");
+    click(&mut host, file, at);
+    let _ = run_live(&mut host, at);
+    let by_link = (host.pages.opened.clone(), host.pages.notice.clone());
+    let lib = find(&painted, "the lib").expect("file citation painted");
+    click(&mut host, lib, at);
+    let _ = run_live(&mut host, at);
+    assert_eq!(
+        (host.pages.opened.len(), host.pages.notice.clone()),
+        (by_link.0.len() * 2, by_link.1),
+        "the cited file is opened like a file link"
+    );
+}
+
+#[test]
 fn keys_move_through_links_open_the_panel_and_return() {
     let at = Instant::now();
     let (mut host, painted) = laid_out(at);
@@ -210,7 +250,22 @@ fn page_links_are_classified_before_anything_opens() {
         page_link_target("bcode://open?file=src%2Flib.rs&line=4"),
         PageLinkTarget::File("src/lib.rs".to_owned())
     );
+    assert_eq!(
+        page_link_target("bcode://cite?id=c3&file=src/a%20b.rs&lines=2-4"),
+        PageLinkTarget::Cite {
+            file: Some("src/a b.rs".to_owned()),
+            id: Some("c3".to_owned()),
+        }
+    );
+    assert_eq!(
+        page_link_target("bcode://cite?id=c3"),
+        PageLinkTarget::Cite {
+            file: None,
+            id: Some("c3".to_owned()),
+        }
+    );
     for inert in [
+        "bcode://cite?",
         "javascript:alert(1)",
         "#top",
         "bmux-page://page/x.html",

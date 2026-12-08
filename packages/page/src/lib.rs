@@ -198,7 +198,7 @@ pub fn page_ref(
 ) -> PageRef {
     let text = html::document_text(html);
     let title = title.or(text.title);
-    let export = self_contained_html(html, assets);
+    let export = html::link_bridge(&self_contained_html(html, assets));
     PageRef {
         page_id,
         version,
