@@ -1,6 +1,8 @@
 # HTML Pages: Agent-Authored HTML Everywhere
 
-Status: proposed plan. Phase 1 (guide fixes, no HTML) is implemented; the later phases are not.
+Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX) and 3 (Bcode pages) are
+implemented; phases 4–7 are not. See [Pages](pages.md) for the user and developer guide and
+"Phase 3 status" below for how the implementation differs from this plan.
 
 Agents can produce HTML (structure, CSS, SVG, images, tables, and optionally JavaScript).
 Bcode renders it in the transcript, in review guides, in arbitrary plugin UI regions, and in
@@ -345,6 +347,42 @@ The throwaway spike lives in the session scratchpad, not the repository.
 * **Toolchain:** python3 (Stylo build script), a C compiler (quickjs-ng), MSRV 1.91.
 * **Versions:** blitz 0.3.0-beta.6 pins stylo 0.24 and parley 0.13. Pin exact versions.
 * **The engine stays feature-gated.** Builds that don't enable `page` rendering pay nothing.
+
+## Phase 3 status
+
+Implemented: `bcode_page_models`, `bcode_page` (fences, sanitization, CSP, export, store), the
+bundled `bcode.page` plugin (`page_create`, `page_update`, `page_open`, the browser view and the
+TUI adapter), message segments in session view, page blocks in the transcript, the page panel,
+`bcode page export`, and `[page]` configuration. Deviations from the plan above:
+
+* **Rich rendering of tool artifacts is host-painted.** Native plugin visual adapters return
+  rows, which cannot carry a laid-out page or its images. The adapter contract gained
+  `PluginTuiVisualAdapter::page`: the page plugin's adapter renders the header rows and returns
+  the page, and the host lays it out and paints it with `bmux_html_view` (the same page block as
+  inline fences). The rows stay the renderer-neutral fallback; disabling the plugin leaves the
+  generic artifact fallback (title and fallback text). Serialized (dynamic) adapters cannot embed
+  pages yet.
+* **The browser view is served by the page plugin inside the daemon**, not by the server crate:
+  one loopback listener per page (a per-port origin), a capability token in the path, `Host`
+  checks against DNS rebinding, CSP from the page policy, SSE live update admitted by script
+  hash. The TUI asks the plugin through the `bcode.page/v1` service and falls back to a file
+  export when the plugin is disabled or `[page] browser = "file"`.
+* **Fence promotion runs in the server** when it publishes a completed `AssistantMessage`
+  event: it writes to the session's page store (best effort, idempotent). Promoted fence pages
+  use the default policy; configuration narrows it where pages are rendered or served.
+* **Artifacts carry the renderable page.** `PageRef.html` is the sanitized page with assets
+  inlined, bounded at 1 MiB (a session-content resource bound; the store keeps everything).
+  Larger pages show fallback text and open in the browser.
+* **`bcode page export`** reads the page from the session's recent history (tool artifacts and
+  fences) through the bounded history API rather than from the store, so the CLI uses no
+  private persistence paths.
+* **Panel** shows the inline block's accepted layout (the same width) over the transcript; it
+  does not lay the page out again at the panel width.
+* **`bcode://` links**: `bcode://open?file=<path>` opens the file (confined to the working
+  directory) through the platform opener; line targets and other host actions wait for the
+  bridge (phase 4 and later). Other links are inert.
+* **Not yet:** `[page.limits]` memory and CPU bounds apply only once scripts run (phase 5);
+  `island_max_px` uses the engine default. Pages inside lists or quotes stay code blocks.
 
 ## Risks
 
