@@ -112,7 +112,8 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
 * workflow blocks and templates;
 * event subscriptions;
 * structured visual adapters;
-* renderer-native TUI surfaces.
+* renderer-native TUI surfaces, which may mount an HTML page the host renders in their region
+  (see [Pages](pages.md#pages-in-plugin-surfaces)).
 
 Cross-boundary requests and responses use Bcode-owned serializable contracts. Product hosts own discovery, loading, routing, lifecycle, and contract enforcement; the plugin retains its domain rules.
 
@@ -122,7 +123,7 @@ The [`hello-plugin`](../examples/hello-plugin) example is a native dynamic libra
 
 ## Serialized visual presentation roles
 
-Serialized TUI visual responses are versioned independently from tool/artifact schemas. Contract version 1 remains readable and supports concrete terminal foreground colors. Contract version 2 adds renderer-neutral `role` values for text, muted, accent, info, success, warning, error, and diff states.
+Serialized TUI visual responses are versioned independently from tool/artifact schemas. Contract version 1 remains readable and supports concrete terminal foreground colors. Contract version 2 adds renderer-neutral `role` values for text, muted, accent, info, success, warning, error, and diff states. Contract version 6 adds an optional `page` (a page reference with self-contained HTML) that the host renders after the rows with its native page renderer; the rows stay the renderer-neutral fallback, and older versions may not carry a page.
 
 When both `role` and `foreground` are present, the active renderer theme resolves the semantic role and takes precedence. The concrete color remains a compatibility fallback when no renderer theme is available. Unknown future response versions fail closed and fall through to the normal native or generic presentation path rather than being guessed. A response declaring semantic roles with version 1 is rejected.
 

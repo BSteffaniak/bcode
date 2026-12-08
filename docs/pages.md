@@ -1,9 +1,10 @@
 # Pages
 
-Agents can show HTML pages (HTML, CSS, inline SVG and images) in the transcript, in a panel, in a
-browser or as a self-contained file. In the terminal, text, boxes, tables and colors render as
-native cells and images render as terminal images; the browser view has full fidelity. The design
-and its phases are in [HTML rendering architecture](html-rendering-architecture.md).
+Agents can show HTML pages (HTML, CSS, inline SVG, images and JavaScript) in the transcript, in a
+panel, in a plugin surface, in a browser or as a self-contained file. In the terminal, text,
+boxes, tables and colors render as native cells and images and canvases render as terminal
+images; the browser view has full fidelity. Scripts run in both. The design and its phases are in
+[HTML rendering architecture](html-rendering-architecture.md).
 
 ## Writing pages
 
@@ -31,7 +32,7 @@ A fenced block whose info string starts with `page` renders as a page:
 
 | Tool | Does |
 |---|---|
-| `page_create` | Creates a page: `html`, optional `page_id`, `title`, `assets` (relative path → base64 and media type), `policy` (`js`, `network_hosts`, `open`). |
+| `page_create` | Creates a page: `html`, optional `page_id`, `title`, `assets` (relative path → base64 and media type), `policy` (`js`, `network_hosts`, `storage`, `open`). |
 | `page_update` | Publishes a new version: replace `html`, or `patch` one element by its `id` attribute (the element and its content are replaced). Open browser views update live. |
 | `page_open` | Shows a page `inline`, in a `panel`, in the `browser`, or as an exported `file`. Browser and file ask for permission first. |
 
@@ -40,6 +41,31 @@ Tool results carry a `bcode.page` artifact whose metadata is the renderable page
 fallback text. Creating and updating pages writes only the session's page store and needs no
 permission.
 
+## Scripts and the `bcode` bridge
+
+Pages run JavaScript in the terminal and in the browser unless their policy (`js: off`) or the
+configuration (`[page] js = "off"`) turns scripts off; every page also renders without them.
+In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFrame`, Canvas 2D
+(drawn as a terminal image), `localStorage` and the `bcode` object, within `[page.limits]`.
+
+* **External scripts.** The terminal never fetches: `<script src="https://…">` does not load
+  there (the console logs the refusal). Inline the scripts a page needs; the browser view loads
+  hosts the page's network policy allows.
+* **`window.bcode.send(value)`** hands a value back to the conversation: it arrives as a user
+  message of the session, labelled `[page <id> sent]`, through the normal submission path (it
+  queues behind a running turn). A submitted `<form>` that no script handles arrives the same way
+  as `[page <id> form submitted]` with its field names and values. Only calls made by the user's
+  own input (a click, a key, a submit) are delivered; messages scripts send on their own (timers,
+  on load) and script navigation are dropped with a notice. Messages are bounded (16 KiB each, a
+  few per interaction). Presentation never authorizes anything.
+* **Links and navigation** a user activates follow the link policy below; script navigation
+  (`location.href = …`) is treated as a link only when the user's input caused it.
+* **`localStorage`** lives as long as the page is shown, or, with `policy.storage = "persisted"`,
+  under the session's page store (`pages/storage/<page-id>.json`, bounded by the storage limit).
+* **Console output** goes to the debug log (`bcode_tui::page`), never to the terminal.
+* **Time.** Visible scripted pages tick on their own timers and animation frames, at most about
+  30 times a second; pages scrolled out of view are suspended.
+
 ## Reading pages in the terminal
 
 * A page block reserves rows from its last laid-out height (or three rows before the first
@@ -47,6 +73,12 @@ permission.
 * Click a page (or press `tab` on a transcript-focused unit that holds one) to focus it. While
   focused: `tab` / `shift+tab` move through links, `enter` follows the focused link, `o` opens the
   page in a browser, `p` opens the panel, `esc` returns. Transcript scroll keys keep scrolling.
+* **Interactive pages** (pages with scripts, buttons or form fields) take their input: clicks go
+  to the clicked element, `tab` / `shift+tab` move the page's focus through links, buttons and
+  fields, and every other key (letters, `enter`, `backspace`, arrows) and paste go to the page.
+  While a text field has focus, `o` and `p` type into it; `esc` always returns to the transcript,
+  where `o` and `p` act on the focused unit again. Page up / page down keep scrolling.
+* The panel takes the same input; its arrow and page keys scroll it.
 * The panel shows the page over the transcript; arrow, page and home/end keys scroll it.
 * Links: `http(s)` links open through the same safe opener as Markdown links.
   `bcode://open?file=<path>` opens a file under the working directory. Everything else is inert.
@@ -66,6 +98,11 @@ permission.
   network access is denied unless allowed, no frames, plugins, `<base>` or form submission. The
   host's live-update script is admitted by its hash, so pages update in place over Server-Sent
   Events when a new version is published.
+* Pages that may run scripts get the same `window.bcode.send(value)`: a shim (admitted by its
+  hash) posts to `…/<version>/bridge` on the page's own origin. Posts need the capability token,
+  the loopback `Host`, a matching `Origin` and a bounded JSON body; they queue (at most 32 per
+  page) until the terminal that served the page collects them (once a second) and delivers them
+  like messages from pages in the terminal.
 
 With `[page] browser = "file"`, or when the page plugin is unavailable, `o` writes a
 self-contained export to the temporary directory and opens it.
@@ -91,9 +128,9 @@ browser = "server"       # server | file
 open_default = "inline"  # inline | panel | browser | file
 
 [page.limits]            # resource bounds, not content caps
-memory_mb = 256
-cpu_ms_per_tick = 50
-island_max_px = 4194304
+memory_mb = 256          # script heap of one page
+cpu_ms_per_tick = 10000  # CPU time of one script turn (a script, timer, frame or event)
+island_max_px = 4194304  # pixels one image, SVG or canvas island is drawn with
 ```
 
 Configuration only narrows what a page asks for: a page that allows scripts still runs none when
@@ -109,8 +146,22 @@ Configuration only narrows what a page asks for: a page that allows scripts stil
   with schemes other than `http`, `https`, `mailto`, `tel` and `bcode` (navigation) or `http`,
   `https`, `data` and `blob` (embedding) are dropped, and page-relative URLs are normalized under
   the page origin.
-* The terminal engine never runs scripts yet and installs no network resolver, so pages cannot
-  reach the network from the terminal. Presentation never authorizes anything.
+* The terminal engine installs no network resolver, so pages cannot reach the network from the
+  terminal; scripts run in a sandboxed engine with no filesystem or process access, within the
+  configured memory and CPU bounds. Presentation never authorizes anything.
+
+## Pages in plugin surfaces
+
+A plugin surface can mount a page in its region (a panel, dock, overlay or full-screen surface)
+by returning it from `PluginTuiSurface::page_surface` (`bcode.tui.frontend` v5 carries it on the
+projection for dynamic plugins). The host lays the page out at the region's width, paints it
+with `bmux_html_view`, routes clicks, keys and paste to it (`esc` still reaches the surface), and
+ticks it while it has timers. What the page sends with `bcode.send` (or a submitted form) made by
+the user's input goes to the surface's `page_message`, which decides what it means. The
+surface's own rendering stays the renderer-neutral fallback: it shows where the host has no page
+rendering or the page carries no renderable HTML. Plugin visual adapters embed pages after their
+rows the same way, natively (`PluginTuiVisualAdapter::page`) or serialized (`page` on the visual
+response, contract version 6).
 
 ## Disabling
 
@@ -129,5 +180,7 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
   embeds a page by returning it from `PluginTuiVisualAdapter::page`; the host lays it out and
   paints it with `bmux_html_view`.
 * The TUI page block lives in `bcode_tui_transcript::layout::producers::page`; host layout
-  workers, focus and the panel live in `bcode_tui::transcript_v2_host::pages`. Tests run against
-  the `bmux_html` simulator backend; the `html-pages` feature enables the Blitz engine.
+  workers, focus and the panel live in `bcode_tui::transcript_v2_host::pages`, live pages (input
+  forwarding, ticks, the bridge, storage) in its `live` module, and page surfaces in
+  `bcode_tui::plugin_page_surface`. Tests run against the `bmux_html` simulator backend with
+  QuickJS; the `html-pages` feature enables the Blitz engine and canvases (`vello`).

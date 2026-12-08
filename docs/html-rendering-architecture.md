@@ -1,8 +1,9 @@
 # HTML Pages: Agent-Authored HTML Everywhere
 
-Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX) and 3 (Bcode pages) are
-implemented; phases 4–7 are not. See [Pages](pages.md) for the user and developer guide and
-"Phase 3 status" below for how the implementation differs from this plan.
+Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX), 3 (Bcode pages), 5
+(JavaScript: the engine in BMUX, its wiring in Bcode) and 6 (plugin page surfaces) are
+implemented; phases 4 and 7 are not. See [Pages](pages.md) for the user and developer guide and
+the status sections below for how the implementation differs from this plan.
 
 Agents can produce HTML (structure, CSS, SVG, images, tables, and optionally JavaScript).
 Bcode renders it in the transcript, in review guides, in arbitrary plugin UI regions, and in
@@ -381,8 +382,49 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
 * **`bcode://` links**: `bcode://open?file=<path>` opens the file (confined to the working
   directory) through the platform opener; line targets and other host actions wait for the
   bridge (phase 4 and later). Other links are inert.
-* **Not yet:** `[page.limits]` memory and CPU bounds apply only once scripts run (phase 5);
-  `island_max_px` uses the engine default. Pages inside lists or quotes stay code blocks.
+* **Not yet:** pages inside lists or quotes stay code blocks.
+
+## Phase 5 and 6 status
+
+Implemented in Bcode: scripts run in terminal pages (`bmux_html` `quickjs` and `vello`), mapped
+from the page policy and `[page]` (`js`, network, `[page.limits]` memory, CPU per turn and island
+pixels); focused pages (inline blocks and the panel) receive clicks, keys, `tab` focus moves and
+paste; visible scripted pages tick from their `next_wake`; changed documents are laid out again
+and their canvas islands rasterized; the `bcode` bridge, form submissions, script navigation,
+console and `localStorage` are wired; the browser view gets the same `window.bcode.send`; plugin
+surfaces mount pages (`bcode.tui.frontend` v5); serialized visual adapters embed pages (visual
+adapter contract version 6). Deviations from the plan above:
+
+* **One live job at a time.** Input and ticks for terminal pages run as one bounded job outside
+  drawing (dispatch, tick, drain activations, lay out what changed); the next job starts when it
+  finishes. Ticks are at most about 30 a second and only for visible scripted pages.
+* **Bridge delivery is a user message.** `bcode.send(value)` and unhandled form submissions
+  become a user message of the session (`[page <id> sent]` / `form submitted`), staged through the
+  normal submission path rather than a tool result, so they need no new permission: they carry
+  exactly what the user's own input produced. Only activations caused by the user's input act;
+  activations scripts request on their own are dropped with a notice. In the browser view, the
+  server cannot observe user activation: posts are token- and origin-checked, bounded and
+  queued, and the terminal that served the page polls them (`take_messages` on `bcode.page/v1`)
+  and delivers them the same way.
+* **Persisted `localStorage`** is written by the terminal under the session's page store
+  (`pages/storage/<page-id>.json`) for pages whose policy asks for it, like clipboard images
+  pasted into a session; memory storage lives as long as the document.
+* **No network from the terminal.** External `<script src>`, stylesheets and images with
+  absolute URLs are refused in the terminal (no resolver is installed), whatever the network
+  policy; the browser view loads allowed hosts. Agent guidance says to inline scripts.
+* **CPU bound per script turn.** `[page.limits] cpu_ms_per_tick` bounds one script turn (one
+  script element, timer, animation frame or event's listeners), and evaluating a library is one
+  turn, so its default is 10 s (the engine default) rather than 50 ms: Chart.js and D3 take
+  longer than 50 ms to evaluate the first time.
+* **Input coverage.** Clicks (press), keys with DOM key values, `tab` focus moves and paste are
+  forwarded; pointer moves, hover and the wheel are not (the wheel scrolls the transcript).
+* **Page surfaces lay out synchronously.** The surface wrapper lays the page out when the region's
+  width or the page changes, during measurement, and dispatches input on the input path (each
+  bounded by the script turn limit); transcript pages stay asynchronous.
+* **Frontend contract v5 replaces v4.** Version 5 only adds the optional page on a projection and
+  the `PageMessage` request; every version 4 operation keeps its meaning and a projection without
+  a page is a version 4 projection. As with earlier versions, the contract identity names the
+  version and peers of other versions are rejected explicitly rather than reinterpreted.
 
 ## Risks
 

@@ -207,8 +207,8 @@ merely supplying an empty adapter is not rich frontend support.
 `with_frontend(factory)` automatically installs exactly one B3 portable adapter
 per selected frontend instance using that same factory and `PluginCreateContext`.
 Both serial and concurrent definitions take this path; backend components do not
-install or advertise it. The current contract is **`bcode.tui.frontend/v4`, version
-4**. Frontend-v1's flattened response discriminator collided with event outcomes;
+install or advertise it. The current contract is **`bcode.tui.frontend/v5`, version
+5**. Frontend-v1's flattened response discriminator collided with event outcomes;
 there is no fallback/reinterpretation as an earlier version. Registration and both shared
 invocation paths use B3's `TUI_FRONTEND_CONTRACT` / `TUI_FRONTEND_VERSION` constants.
 
@@ -230,6 +230,11 @@ therefore start from the same declared factory; no `bcode_tui` dependency is req
 in the producer. This source wiring is not proof of rich-resource parity: parent
 serial validation still owns actual selection, cancellation, display commit,
 selection/image replay, and artifact tests.
+
+Version 5 adds page surfaces: a projection may carry the page its surface mounts
+(`PluginTuiSurface::page_surface`), which the host renders natively with the projected
+scene as the renderer-neutral fallback, and `Request::PageMessage` delivers what the page
+sends (`PluginTuiSurface::page_message`). Every version 4 operation keeps its meaning.
 
 ## Retained product host sessions (source-stage contract)
 
