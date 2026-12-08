@@ -111,7 +111,117 @@ impl TesseractEngine {
         if !matches!(self.backend, Backend::Linked) {
             return Err(Error::LinkedRuntimeUnavailable);
         }
-        linked::recognize_detailed(self.handle, image, options)
+        let Some(rect) = options.rectangle else {
+            return linked::recognize_detailed(self.handle, image, options);
+        };
+        // `TessBaseAPISetRectangle` yields correct boxes but garbage text with
+        // the LSTM engine (5.5.x), so recognize a sub-view of the buffer
+        // instead (rows stay contiguous; nothing is copied) and shift boxes back.
+        let Some(sub) = sub_view(image, rect) else {
+            return Ok(DetailedPage::default());
+        };
+        let mut page = linked::recognize_detailed(
+            self.handle,
+            sub.view,
+            &DetailedOptions {
+                rectangle: None,
+                ..options.clone()
+            },
+        )?;
+        for line in &mut page.lines {
+            line.bbox = shift(line.bbox, sub.left, sub.top);
+            for word in &mut line.words {
+                word.bbox = shift(word.bbox, sub.left, sub.top);
+            }
+        }
+        Ok(page)
+    }
+}
+
+struct SubView<'a> {
+    view: ImageView<'a>,
+    left: i32,
+    top: i32,
+}
+
+/// The part of `image` inside `rect` (clamped), as a view into the same buffer.
+fn sub_view(image: ImageView<'_>, rect: BoundingBox) -> Option<SubView<'_>> {
+    let left = rect.left.clamp(0, image.width);
+    let top = rect.top.clamp(0, image.height);
+    let right = rect.right.clamp(left, image.width);
+    let bottom = rect.bottom.clamp(top, image.height);
+    let (width, height) = (right - left, bottom - top);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let start = usize::try_from(top * image.bytes_per_line + left * image.bytes_per_pixel).ok()?;
+    let len = usize::try_from((height - 1) * image.bytes_per_line + width * image.bytes_per_pixel)
+        .ok()?;
+    let bytes = image.bytes.get(start..start + len)?;
+    Some(SubView {
+        view: ImageView {
+            bytes,
+            width,
+            height,
+            bytes_per_pixel: image.bytes_per_pixel,
+            bytes_per_line: image.bytes_per_line,
+        },
+        left,
+        top,
+    })
+}
+
+const fn shift(bbox: BoundingBox, dx: i32, dy: i32) -> BoundingBox {
+    BoundingBox {
+        left: bbox.left + dx,
+        top: bbox.top + dy,
+        right: bbox.right + dx,
+        bottom: bbox.bottom + dy,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_view_selects_and_clamps_rows_and_columns() {
+        let bytes: Vec<u8> = (0..100).collect();
+        let image = ImageView {
+            bytes: &bytes,
+            width: 10,
+            height: 10,
+            bytes_per_pixel: 1,
+            bytes_per_line: 10,
+        };
+        let sub = sub_view(
+            image,
+            BoundingBox {
+                left: 2,
+                top: 3,
+                right: 50,
+                bottom: 5,
+            },
+        )
+        .expect("sub view");
+        assert_eq!(
+            (sub.view.width, sub.view.height, sub.left, sub.top),
+            (8, 2, 2, 3)
+        );
+        assert_eq!(sub.view.bytes[0], 32);
+        assert_eq!(*sub.view.bytes.last().expect("byte"), 49);
+        assert!(
+            sub_view(
+                image,
+                BoundingBox {
+                    left: 4,
+                    top: 4,
+                    right: 4,
+                    bottom: 9
+                }
+            )
+            .is_none()
+        );
     }
 }
 
