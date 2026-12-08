@@ -237,3 +237,41 @@ fn the_browser_opens_the_current_page() {
     assert_eq!(opened.len(), 1);
     assert!(opened[0].ends_with("a.html"), "{opened:?}");
 }
+
+#[test]
+fn mouse_presses_releases_and_drags_reach_the_page() {
+    use bmux_tui::event::{MouseButton, MouseEvent};
+    use bmux_tui::geometry::Point;
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(
+        dir.path(),
+        "controls.html",
+        r#"<p id="out">idle</p><button id="b">Go</button><input id="r" type="range" min="0" max="10" value="2">
+        <script>document.getElementById('b').onclick = function () {
+          document.getElementById('out').textContent = 'clicked';
+        };</script>"#,
+    );
+    let mut viewer = viewer();
+    viewer.open(&Target::File(page));
+    let mouse = |viewer: &mut Viewer, kind, x, y| {
+        assert!(!viewer.handle(&Event::Mouse(MouseEvent::new(kind, Point::new(x, y)))));
+    };
+    // The simulator paints the button on row 2 and the range's track on row 3.
+    mouse(&mut viewer, MouseEventKind::Down(MouseButton::Left), 0, 2);
+    mouse(&mut viewer, MouseEventKind::Up(MouseButton::Left), 0, 2);
+    assert_eq!(
+        viewer
+            .evaluate("document.getElementById('out').textContent")
+            .unwrap(),
+        "clicked"
+    );
+    mouse(&mut viewer, MouseEventKind::Down(MouseButton::Left), 0, 3);
+    mouse(&mut viewer, MouseEventKind::Drag(MouseButton::Left), 11, 3);
+    mouse(&mut viewer, MouseEventKind::Up(MouseButton::Left), 11, 30);
+    assert_eq!(
+        viewer
+            .evaluate("document.getElementById('r').value")
+            .unwrap(),
+        "10"
+    );
+}

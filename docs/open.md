@@ -42,8 +42,9 @@ labelled box. Use `-i` to see graphics.
   and forward. Links to fragments of the same page scroll to them. Forms that submit with
   `GET` navigate to their action with the fields as the query; other methods are not
   submitted.
-* `j`/`k`/arrows, `space`, page up/down, `g`/`G` and the mouse wheel scroll; clicks go to the
-  page.
+* `j`/`k`/arrows, `space`, page up/down, `g`/`G` and the mouse wheel scroll (wheel notches also
+  reach the page); mouse presses, drags and releases go to the page, so clicks activate what was
+  pressed and range inputs follow a drag.
 * `o` opens the current page in the real browser (stdin pages are written to a temporary file
   first). `q` or `esc` exits.
 * Images, SVG and canvases show as terminal images where the terminal supports them (Kitty,

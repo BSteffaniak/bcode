@@ -23,7 +23,7 @@ use bmux_html::models::{
     Activation, CellPoint, FocusRole, InputEvent, IslandId, LayoutSnapshot, Modifiers, RasterImage,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
-use bmux_tui::event::{Event, MouseButton, MouseEventKind};
+use bmux_tui::event::{Event, MouseEventKind};
 use bmux_tui::geometry::Rect;
 use bmux_tui::prelude::{Line, Span, Style};
 use bmux_tui::style::Modifier;
@@ -102,6 +102,8 @@ pub struct Viewer {
     status: String,
     epoch: Instant,
     browser: BrowserOpener,
+    /// A pointer press on the page is held: its drags and release go to the page.
+    pressed: bool,
 }
 
 const fn is_plain(stroke: &KeyStroke) -> bool {
@@ -160,6 +162,7 @@ impl Viewer {
             status: String::new(),
             epoch: Instant::now(),
             browser: open_in_browser,
+            pressed: false,
         }
     }
 
@@ -544,23 +547,39 @@ impl Viewer {
                 }
             }
             Event::Resize(size) => self.resize(size.width, size.height),
-            Event::Mouse(mouse) if self.prompt.is_none() => match mouse.kind {
-                MouseEventKind::ScrollDown => self.scroll_by(WHEEL_ROWS),
-                MouseEventKind::ScrollUp => self.scroll_by(-WHEEL_ROWS),
-                MouseEventKind::Down(MouseButton::Left) if mouse.position.y < self.page_rows() => {
-                    let row = self.scroll_row();
-                    self.dispatch(InputEvent::Click {
-                        point: CellPoint::new(
-                            u32::from(mouse.position.x),
-                            row + u32::from(mouse.position.y),
-                        ),
-                    });
-                }
-                _ => {}
-            },
+            Event::Mouse(mouse) if self.prompt.is_none() => self.mouse(mouse),
             _ => {}
         }
         false
+    }
+
+    /// Pointer input: presses on the page go to it and hold the gesture, whose drags and
+    /// release follow to the page wherever they are; the wheel reaches the page and scrolls it.
+    /// Plain moves are not forwarded (the page runs on this thread).
+    fn mouse(&mut self, mouse: &bmux_tui::event::MouseEvent) {
+        let on_page = mouse.position.y < self.page_rows();
+        match mouse.kind {
+            MouseEventKind::Down(_) if on_page => self.pressed = true,
+            MouseEventKind::Drag(_) | MouseEventKind::Up(_) if self.pressed => {
+                if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                    self.pressed = false;
+                }
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp if on_page => {}
+            _ => return,
+        }
+        let point = CellPoint::new(
+            u32::from(mouse.position.x),
+            self.scroll_row() + u32::from(mouse.position.y.min(self.page_rows().saturating_sub(1))),
+        );
+        if let Some(event) = bmux_html_view::pointer_input(mouse, point) {
+            self.dispatch(event);
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollDown => self.scroll_by(WHEEL_ROWS),
+            MouseEventKind::ScrollUp => self.scroll_by(-WHEEL_ROWS),
+            _ => {}
+        }
     }
 
     /// Run due page timers; true when the page changed.
