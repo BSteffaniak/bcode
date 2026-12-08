@@ -76,6 +76,24 @@ impl Default for PageLimitsConfig {
     }
 }
 
+/// External resources fetched into pages (`[page.sources]`).
+///
+/// Scripts, stylesheets, images and media a page references by absolute URL are fetched into
+/// it when an agent writes it. Entries are hosts (`cdn.jsdelivr.net`,
+/// `*.example.com` for subdomains) or exact URLs; an exact URL outranks a host, and at the
+/// same rank `deny` outranks `ask`, which outranks `allow`. Unlisted URLs are asked about.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "page.sources")]
+#[serde(default, deny_unknown_fields)]
+pub struct PageSourcesConfig {
+    /// Fetched without asking.
+    pub allow: Vec<String>,
+    /// Fetched after the user approves (the tool approval lists each URL).
+    pub ask: Vec<String>,
+    /// Never fetched; the tool result reports them.
+    pub deny: Vec<String>,
+}
+
 /// Agent-authored HTML pages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "page")]
@@ -94,6 +112,9 @@ pub struct PageConfig {
     pub browser: PageBrowserMode,
     /// Where pages open by default (`inline`, `panel`, `browser` or `file`).
     pub open_default: PageOpenMode,
+    /// External resources fetched into pages when they are written.
+    #[config_doc(nested)]
+    pub sources: PageSourcesConfig,
     /// Resource bounds.
     #[config_doc(nested)]
     pub limits: PageLimitsConfig,
@@ -108,6 +129,7 @@ impl Default for PageConfig {
             network_hosts: Vec::new(),
             browser: PageBrowserMode::default(),
             open_default: PageOpenMode::default(),
+            sources: PageSourcesConfig::default(),
             limits: PageLimitsConfig::default(),
         }
     }
@@ -180,11 +202,14 @@ mod tests {
     #[test]
     fn configuration_narrows_page_policies() {
         let config: PageConfig = toml::from_str(
-            "js = \"off\"\nnetwork = \"allow\"\nnetwork_hosts = [\"cdn.example\"]\nbrowser = \"file\"\nopen_default = \"panel\"\n[limits]\nisland_max_px = 1000\n",
+            "js = \"off\"\nnetwork = \"allow\"\nnetwork_hosts = [\"cdn.example\"]\nbrowser = \"file\"\nopen_default = \"panel\"\nsources = { allow = [\"cdn.jsdelivr.net\"], deny = [\"unpkg.com\"] }\n[limits]\nisland_max_px = 1000\n",
         )
         .unwrap();
         assert_eq!(config.browser, PageBrowserMode::File);
         assert_eq!(config.limits.island_max_px, 1000);
+        assert_eq!(config.sources.allow, ["cdn.jsdelivr.net"]);
+        assert_eq!(config.sources.deny, ["unpkg.com"]);
+        assert_eq!(config.sources.ask, Vec::<String>::new());
         let page = PagePolicy {
             network: NetworkPolicy::Allow {
                 hosts: BTreeSet::from(["cdn.example".to_owned(), "evil.example".to_owned()]),

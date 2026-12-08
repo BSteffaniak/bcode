@@ -9,6 +9,10 @@
 //!   store and return a [`bcode_page_models::PAGE_ARTIFACT_SCHEMA`] artifact whose metadata is
 //!   the renderable [`PageRef`]. Model-visible output is a short, bounded confirmation with
 //!   the page's fallback text.
+//! * External resources the HTML references by absolute URL (scripts, stylesheets, images,
+//!   media) are fetched when a page is written, after the `[page] sources` policy and the
+//!   tool approval allow them (preparation reports the URLs as web operations), and stored as
+//!   page assets ([`bcode_page::resources`]). The result reports what was not fetched.
 //! * Service [`PAGE_SERVICE_INTERFACE_ID`] serves a page on its own localhost origin for the
 //!   browser view ([`serve`]).
 //! * The TUI adapter (feature `tui`) renders the artifact's header and embeds the page; the
@@ -24,6 +28,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
+use bcode_page::resources::{
+    FetchLimits, Fetcher, ResourceIssue, SourceDecision, SourceRules, Transport,
+};
 use bcode_page::store::{AssetInput, PageDraft, PageStore};
 use bcode_page_models::{
     NetworkPolicy, OP_SERVE_PAGE, PAGE_ARTIFACT_SCHEMA, PAGE_ARTIFACT_SCHEMA_VERSION,
@@ -48,9 +55,38 @@ pub const PAGE_OPEN: &str = "page_open";
 pub const MAX_OUTPUT_FALLBACK_BYTES: usize = 2048;
 
 /// Page plugin.
-#[derive(Default)]
 pub struct PagePlugin {
     server: Arc<serve::PageServer>,
+    fetcher: Arc<dyn Fetcher + Send + Sync>,
+}
+
+impl Default for PagePlugin {
+    fn default() -> Self {
+        Self {
+            server: Arc::default(),
+            fetcher: Arc::new(bcode_page::fetch::HttpFetcher::new()),
+        }
+    }
+}
+
+impl PagePlugin {
+    /// A plugin that fetches page resources with `fetcher`.
+    #[must_use]
+    pub fn with_fetcher(fetcher: Arc<dyn Fetcher + Send + Sync>) -> Self {
+        Self {
+            server: Arc::default(),
+            fetcher,
+        }
+    }
+}
+
+/// `[page] sources` as delivered to the plugin.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct SourcesConfig {
+    allow: Vec<String>,
+    ask: Vec<String>,
+    deny: Vec<String>,
 }
 
 /// `[page]` configuration as delivered to the plugin (merged by the host from `[page]`).
@@ -62,11 +98,20 @@ struct PluginPageConfig {
     network_hosts: Vec<String>,
     browser: Option<String>,
     open_default: Option<String>,
+    sources: SourcesConfig,
 }
 
 impl PluginPageConfig {
     fn of(context: &NativeServiceContext) -> Self {
         serde_json::from_value(context.config.config.clone()).unwrap_or_default()
+    }
+
+    fn source_rules(&self) -> SourceRules {
+        SourceRules {
+            allow: self.sources.allow.clone(),
+            ask: self.sources.ask.clone(),
+            deny: self.sources.deny.clone(),
+        }
     }
 
     /// `policy` narrowed by configuration (scripts off, network denied or host-limited).
@@ -196,10 +241,88 @@ struct OpenArguments {
     target: Option<PageOpen>,
 }
 
-/// Preparation descriptor: the session's artifact root, when the session has one.
+/// Preparation descriptor: the session's artifact root, when the session has one, and the
+/// external resources the invocation may fetch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PageDescriptor {
     artifact_root: Option<PathBuf>,
+    /// URLs the invocation may fetch: allowed by `[page] sources`, or asked about (they are
+    /// the preparation's web operations, which the approval covers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fetch: Vec<String>,
+    /// URLs not fetched, with the reason (denied by `[page] sources`, not https, over the
+    /// resource count bound).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skipped: Vec<SkippedResource>,
+}
+
+/// A resource preparation decided not to fetch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SkippedResource {
+    url: String,
+    reason: String,
+}
+
+/// The HTML a page tool call writes that may reference new external resources: the page of
+/// `page_create`, the replacement or patch of `page_update`.
+fn written_html(name: &str, arguments: &serde_json::Value) -> Result<Option<String>, String> {
+    Ok(match name {
+        PAGE_CREATE => Some(
+            serde_json::from_value::<CreateArguments>(arguments.clone())
+                .map_err(|error| format!("invalid {PAGE_CREATE} arguments: {error}"))?
+                .html,
+        ),
+        PAGE_UPDATE => {
+            let arguments = serde_json::from_value::<UpdateArguments>(arguments.clone())
+                .map_err(|error| format!("invalid {PAGE_UPDATE} arguments: {error}"))?;
+            arguments
+                .html
+                .or_else(|| arguments.patch.map(|patch| patch.html))
+        }
+        _ => None,
+    })
+}
+
+/// External resources of written HTML, sorted by the source policy: what may be fetched
+/// without asking, what needs the approval, and what is skipped.
+#[derive(Debug, Default)]
+struct ResourcePlan {
+    allowed: Vec<String>,
+    asked: Vec<String>,
+    skipped: Vec<SkippedResource>,
+}
+
+fn resource_plan(html: &str, rules: &SourceRules, transport: &Transport) -> ResourcePlan {
+    let limit = FetchLimits::default().max_resources;
+    let mut plan = ResourcePlan::default();
+    for resource in bcode_page::resources::discover(html, None) {
+        let url = resource.url.to_string();
+        let skip = |reason: String| SkippedResource {
+            url: url.clone(),
+            reason,
+        };
+        if let Err(reason) = transport.admits(&resource.url) {
+            plan.skipped.push(skip(reason));
+            continue;
+        }
+        let decision = rules.decide(&resource.url);
+        if decision == SourceDecision::Deny {
+            plan.skipped
+                .push(skip("denied by [page] sources".to_owned()));
+            continue;
+        }
+        if plan.allowed.len() + plan.asked.len() >= limit {
+            plan.skipped
+                .push(skip(format!("a page fetches at most {limit} resources")));
+            continue;
+        }
+        if decision == SourceDecision::Allow {
+            plan.allowed.push(url);
+        } else {
+            plan.asked.push(url);
+        }
+    }
+    plan
 }
 
 fn artifact_root(request: &bcode_tool::ToolPreparationRequest) -> Result<Option<PathBuf>, String> {
@@ -234,24 +357,49 @@ fn artifact_root(request: &bcode_tool::ToolPreparationRequest) -> Result<Option<
 fn page_policy_operation(
     request: &bcode_tool::ToolPreparationRequest,
     definition: &ToolDefinition,
+    config: &PluginPageConfig,
 ) -> Result<bcode_plugin_sdk::ToolPolicyPreparation, String> {
+    let plan = written_html(&definition.name, &request.invocation.arguments)?
+        .map(|html| {
+            resource_plan(
+                &html,
+                &config.source_rules(),
+                &Transport::from_environment(),
+            )
+        })
+        .unwrap_or_default();
     let descriptor = PageDescriptor {
         artifact_root: artifact_root(request)?,
+        fetch: plan.allowed.iter().chain(&plan.asked).cloned().collect(),
+        skipped: plan.skipped,
     };
-    // Creating and updating pages writes only the session's own page store; opening one in a
-    // browser or as a file is a user-visible side effect and asks first.
+    // Creating and updating pages writes only the session's own page store; fetching the
+    // resources a page references reads the network (web operations the approval lists), and
+    // opening a page in a browser or as a file is a user-visible side effect: both ask first.
     let opens_outside = definition.name == PAGE_OPEN
         && serde_json::from_value::<OpenArguments>(request.invocation.arguments.clone())
             .map_err(|error| format!("invalid {PAGE_OPEN} arguments: {error}"))?
             .target
             .is_some_and(|target| matches!(target, PageOpen::Browser | PageOpen::File));
-    let operation = if opens_outside {
-        bcode_plugin_sdk::ToolPolicyOperation::Mutating
+    let mut web = plan
+        .asked
+        .into_iter()
+        .map(|url| bcode_plugin_sdk::ToolPolicyOperation::Web { url: Some(url) })
+        .collect::<Vec<_>>();
+    let (requires_permission, operation) = if opens_outside {
+        (true, bcode_plugin_sdk::ToolPolicyOperation::Mutating)
+    } else if web.len() > 1 {
+        (
+            true,
+            bcode_plugin_sdk::ToolPolicyOperation::Compound { operations: web },
+        )
+    } else if let Some(operation) = web.pop() {
+        (true, operation)
     } else {
-        bcode_plugin_sdk::ToolPolicyOperation::ReadOnly
+        (false, bcode_plugin_sdk::ToolPolicyOperation::ReadOnly)
     };
     Ok(
-        bcode_plugin_sdk::ToolPolicyPreparation::new(opens_outside, operation)
+        bcode_plugin_sdk::ToolPolicyPreparation::new(requires_permission, operation)
             .with_identity(bcode_plugin_sdk::ToolPolicyIdentity {
                 permission_category: Some("page".to_owned()),
                 ..bcode_plugin_sdk::ToolPolicyIdentity::default()
@@ -326,7 +474,7 @@ fn page_response(
         .map_or_else(String::new, |version| format!(" {version}"));
     let mut output = format!("{verb} page `{}`{version} \"{title}\".", page.page_id);
     if let Some(extra) = extra {
-        output.push(' ');
+        output.push(if extra.contains('\n') { '\n' } else { ' ' });
         output.push_str(&extra);
     }
     if page.html.is_none() {
@@ -375,11 +523,14 @@ impl PagePlugin {
                     |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
                 ))
             }
-            bcode_tool::OP_PREPARE_TOOL => bcode_plugin_sdk::prepare_tool_service_response(
-                request,
-                tool_definitions(),
-                page_policy_operation,
-            ),
+            bcode_tool::OP_PREPARE_TOOL => {
+                let config = PluginPageConfig::of(context);
+                bcode_plugin_sdk::prepare_tool_service_response(
+                    request,
+                    tool_definitions(),
+                    |request, definition| page_policy_operation(request, definition, &config),
+                )
+            }
             OP_INVOKE_TOOL => {
                 let invocation = match request.payload_json::<ToolInvocationRequest>() {
                     Ok(invocation) => invocation,
@@ -416,9 +567,15 @@ impl PagePlugin {
             );
         };
         let store = PageStore::for_artifact_root(&root);
+        let resources = Resources {
+            approved: descriptor.fetch.into_iter().collect(),
+            skipped: descriptor.skipped,
+            rules: config.source_rules(),
+            fetcher: self.fetcher.as_ref(),
+        };
         let result = match invocation.name.as_str() {
-            PAGE_CREATE => create(&store, invocation, config),
-            PAGE_UPDATE => update(&store, invocation),
+            PAGE_CREATE => create(&store, invocation, config, &resources),
+            PAGE_UPDATE => update(&store, invocation, &resources),
             PAGE_OPEN => self.open(&store, &root, invocation, config),
             name => Err(format!("unsupported page tool: {name}")),
         };
@@ -538,10 +695,114 @@ impl PagePlugin {
     }
 }
 
+/// What an invocation may fetch, decided at preparation.
+struct Resources<'a> {
+    approved: std::collections::BTreeSet<String>,
+    skipped: Vec<SkippedResource>,
+    rules: SourceRules,
+    fetcher: &'a (dyn Fetcher + Send + Sync),
+}
+
+/// The page HTML with its approved external resources fetched into assets.
+struct LocalizedPage {
+    html: String,
+    assets: Vec<AssetInput>,
+    report: Option<String>,
+}
+
+/// Most resources the model-visible report names in each of its lists.
+const MAX_REPORTED_RESOURCES: usize = 32;
+
+impl Resources<'_> {
+    fn localize(&self, html: String) -> LocalizedPage {
+        let localized = if self.approved.is_empty() {
+            bcode_page::resources::Localized {
+                html,
+                ..bcode_page::resources::Localized::default()
+            }
+        } else {
+            bcode_page::resources::localize(
+                &html,
+                None,
+                &self.approved,
+                &self.rules,
+                &Transport::from_environment(),
+                self.fetcher,
+                FetchLimits::default(),
+            )
+        };
+        let issues = self
+            .skipped
+            .iter()
+            .map(|skipped| ResourceIssue {
+                url: skipped.url.clone(),
+                reason: skipped.reason.clone(),
+            })
+            .chain(localized.issues)
+            .collect::<Vec<_>>();
+        LocalizedPage {
+            report: resource_report(&localized.fetched, &issues),
+            html: localized.html,
+            assets: localized.assets,
+        }
+    }
+}
+
+/// The model-visible report of fetched and skipped resources.
+fn resource_report(
+    fetched: &[bcode_page::resources::FetchedResource],
+    issues: &[ResourceIssue],
+) -> Option<String> {
+    use std::fmt::Write as _;
+    if fetched.is_empty() && issues.is_empty() {
+        return None;
+    }
+    let mut report = String::new();
+    if !fetched.is_empty() {
+        let bytes: u64 = fetched.iter().map(|resource| resource.bytes).sum();
+        let _ = write!(
+            report,
+            "Fetched {} external resource{} ({} KiB) into the page's assets:",
+            fetched.len(),
+            if fetched.len() == 1 { "" } else { "s" },
+            bytes.div_ceil(1024)
+        );
+        for resource in fetched.iter().take(MAX_REPORTED_RESOURCES) {
+            let _ = write!(report, "\n- {}", bcode_page::bounded(&resource.url, 300));
+        }
+    }
+    if !issues.is_empty() {
+        if !report.is_empty() {
+            report.push('\n');
+        }
+        let _ = write!(
+            report,
+            "Not fetched (they do not load in the terminal; inline them or drop them):"
+        );
+        for issue in issues.iter().take(MAX_REPORTED_RESOURCES) {
+            let _ = write!(
+                report,
+                "\n- {}: {}",
+                bcode_page::bounded(&issue.url, 300),
+                bcode_page::bounded(&issue.reason, 200)
+            );
+        }
+        if issues.len() > MAX_REPORTED_RESOURCES {
+            let _ = write!(
+                report,
+                "\n- and {} more",
+                issues.len() - MAX_REPORTED_RESOURCES
+            );
+        }
+    }
+    Some(report)
+}
+
 fn create(
     store: &PageStore,
     invocation: &ToolInvocationRequest,
     config: &PluginPageConfig,
+    resources: &Resources<'_>,
 ) -> Result<ToolInvocationResponse, String> {
     let arguments: CreateArguments = serde_json::from_value(invocation.arguments.clone())
         .map_err(|error| format!("invalid {PAGE_CREATE} arguments: {error}"))?;
@@ -575,12 +836,15 @@ fn create(
             .unwrap_or_else(|| config.default_open()),
         storage: arguments.policy.storage.unwrap_or_default(),
     };
+    let mut supplied = assets(&arguments.assets)?;
+    let localized = resources.localize(arguments.html);
+    supplied.extend(localized.assets);
     let record = store
         .append(PageDraft {
             page_id,
             title: arguments.title,
-            html: arguments.html,
-            assets: assets(&arguments.assets)?,
+            html: localized.html,
+            assets: supplied,
             policy: config.cap(&policy),
             owner: PageOwner::ToolCall {
                 tool_call_id: invocation.tool_call_id.clone(),
@@ -593,13 +857,14 @@ fn create(
         &invocation.tool_call_id,
         "Created",
         &page,
-        None,
+        localized.report,
     ))
 }
 
 fn update(
     store: &PageStore,
     invocation: &ToolInvocationRequest,
+    resources: &Resources<'_>,
 ) -> Result<ToolInvocationResponse, String> {
     let arguments: UpdateArguments = serde_json::from_value(invocation.arguments.clone())
         .map_err(|error| format!("invalid {PAGE_UPDATE} arguments: {error}"))?;
@@ -624,12 +889,15 @@ fn update(
         }
         _ => return Err("provide exactly one of `html` or `patch`".to_owned()),
     };
+    let mut supplied = assets(&arguments.assets)?;
+    let localized = resources.localize(html);
+    supplied.extend(localized.assets);
     let record = store
         .append(PageDraft {
             page_id,
             title: arguments.title.or_else(|| previous.title.clone()),
-            html,
-            assets: assets(&arguments.assets)?,
+            html: localized.html,
+            assets: supplied,
             policy: previous.policy,
             owner: PageOwner::ToolCall {
                 tool_call_id: invocation.tool_call_id.clone(),
@@ -642,7 +910,7 @@ fn update(
         &invocation.tool_call_id,
         "Updated",
         &page,
-        None,
+        localized.report,
     ))
 }
 
@@ -669,7 +937,7 @@ fn policy_schema() -> serde_json::Value {
         "description": "What the page may do; user configuration can narrow it.",
         "properties": {
             "js": {"type": "string", "enum": ["on", "off"], "description": "Whether scripts may run (default on), in the terminal and in the browser."},
-            "network_hosts": {"type": "array", "items": {"type": "string"}, "description": "Hosts the browser view may load from; omit to deny network access. The terminal never fetches: inline scripts and data the page needs."},
+            "network_hosts": {"type": "array", "items": {"type": "string"}, "description": "Hosts the browser view may reach at runtime (fetch, XHR); omit to deny runtime network access. The terminal never fetches at runtime. Scripts, stylesheets and images referenced by URL do not need this: they are fetched into the page when it is written."},
             "storage": {"type": "string", "enum": ["memory", "persisted"], "description": "Whether localStorage survives reloads (persisted with the session) or lives as long as the page is shown (memory, the default)."},
             "open": {"type": "string", "enum": ["inline", "panel", "browser", "file"], "description": "Where the page opens by default."}
         },
@@ -693,7 +961,7 @@ fn assets_schema() -> serde_json::Value {
     })
 }
 
-const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Inline every script (<script> with its source); external <script src> URLs do not load in the terminal. The user can focus a page and type, click and tab through it. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
+const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Libraries can come from a CDN: external https <script src>, <link rel=stylesheet>, images and media are fetched once when the page is written (after the user approves the listed URLs) and stored with the page, so they work in the terminal, the browser and exports, offline. Use version-pinned CDN URLs (https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js, not @latest), classic (non-module) UMD builds, and add integrity= when you know the hash. The result lists any URL that was not fetched (denied, failed, too large, integrity mismatch); inline that resource or drop it. If the user denies the approval, the call fails: retry without the external URLs. Runtime fetch()/XMLHttpRequest from page scripts does not reach the network in the terminal. The user can focus a page and type, click and tab through it. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
 
 fn tool_definitions() -> Vec<ToolDefinition> {
     vec![
@@ -717,7 +985,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: PAGE_UPDATE.to_owned(),
-            description: "Publish a new version of a page: either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here.".to_owned(),
+            description: "Publish a new version of a page: either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. External https resources the new HTML references are fetched into the page like page_create's (after approval). Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here (fences never fetch external resources).".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

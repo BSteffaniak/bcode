@@ -9,7 +9,10 @@
 //! (`bmux_html_view`), browser serving in the page plugin.
 
 pub mod fence;
+#[cfg(feature = "fetch")]
+pub mod fetch;
 pub mod html;
+pub mod resources;
 pub mod store;
 
 use std::collections::BTreeMap;
@@ -96,7 +99,9 @@ fn hosts(policy: &PagePolicy) -> String {
 /// * Images, media, fonts and styles load from the page origin and `data:` URLs, plus the
 ///   policy's allowed hosts.
 /// * Scripts run only when `policy.js` is on. `host_script_hashes` (`sha256-...`) admit the
-///   host's own scripts (live update) even when page scripts are off.
+///   host's own scripts (live update) even when page scripts are off. Scripts and styles may
+///   also come from `data:` URLs (how a self-contained export carries the page's assets);
+///   inline scripts and styles are already admitted.
 /// * Connections reach the page origin only when a script may run.
 #[must_use]
 pub fn content_security_policy(policy: &PagePolicy, host_script_hashes: &[String]) -> String {
@@ -109,7 +114,7 @@ pub fn content_security_policy(policy: &PagePolicy, host_script_hashes: &[String
         });
     let (script, connect) = match policy.js {
         ScriptPolicy::On => (
-            format!("'self' 'unsafe-inline'{network}{hashes}"),
+            format!("'self' 'unsafe-inline' data:{network}{hashes}"),
             format!("'self'{network}"),
         ),
         ScriptPolicy::Off if hashes.is_empty() => ("'none'".to_owned(), "'none'".to_owned()),
@@ -118,7 +123,7 @@ pub fn content_security_policy(policy: &PagePolicy, host_script_hashes: &[String
     format!(
         "default-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; \
          frame-src 'none'; img-src 'self' data: blob:{network}; media-src 'self' data:{network}; \
-         font-src 'self' data:{network}; style-src 'self' 'unsafe-inline'{network}; \
+         font-src 'self' data:{network}; style-src 'self' 'unsafe-inline' data:{network}; \
          script-src {script}; connect-src {connect}"
     )
 }
@@ -239,7 +244,7 @@ mod tests {
             ..PagePolicy::default()
         };
         let csp = content_security_policy(&on, &[]);
-        assert!(csp.contains("script-src 'self' 'unsafe-inline' https://cdn.example"));
+        assert!(csp.contains("script-src 'self' 'unsafe-inline' data: https://cdn.example"));
         assert!(!csp.contains("bad host"));
     }
 

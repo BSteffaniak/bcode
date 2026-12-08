@@ -160,15 +160,18 @@ fn preparation_asks_before_opening_outside_the_transcript() {
         .into_iter()
         .find(|definition| definition.name == PAGE_OPEN)
         .unwrap();
+    let config = PluginPageConfig::default();
     let browser = page_policy_operation(
         &request(json!({"page_id": "a", "target": "browser"})),
         &definition,
+        &config,
     )
     .unwrap();
     assert!(browser.requires_permission);
     let inline = page_policy_operation(
         &request(json!({"page_id": "a", "target": "inline"})),
         &definition,
+        &config,
     )
     .unwrap();
     assert!(!inline.requires_permission);
@@ -189,4 +192,248 @@ fn the_page_service_serves_client_page_refs() {
     let url = plugin.server.serve("client", "x", None, version).unwrap();
     assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/pages/x/1/"));
     plugin.server.shutdown();
+}
+
+/// Answers from a fixed table and counts requests; never reaches the network.
+#[derive(Default)]
+struct TableFetcher {
+    responses: BTreeMap<String, Vec<u8>>,
+    requests: std::sync::Mutex<Vec<String>>,
+}
+
+impl Fetcher for TableFetcher {
+    fn fetch(
+        &self,
+        url: &url::Url,
+        transport: &Transport,
+        max_bytes: u64,
+        _timeout: std::time::Duration,
+    ) -> Result<bcode_page::resources::Fetched, String> {
+        transport.admits(url)?;
+        self.requests.lock().unwrap().push(url.to_string());
+        let body = self
+            .responses
+            .get(url.as_str())
+            .ok_or_else(|| "the server answered 404 Not Found".to_owned())?;
+        if body.len() as u64 > max_bytes {
+            return Err(format!("it is larger than {max_bytes} bytes"));
+        }
+        Ok(bcode_page::resources::Fetched {
+            bytes: body.clone(),
+            content_type: None,
+            url: url.clone(),
+        })
+    }
+}
+
+const CHART: &str = "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js";
+
+fn prepare(
+    name: &str,
+    arguments: serde_json::Value,
+    config: &PluginPageConfig,
+    root: &Path,
+) -> bcode_plugin_sdk::ToolPolicyPreparation {
+    let request = bcode_tool::ToolPreparationRequest {
+        invocation: bcode_tool::ToolInvocationDescriptor {
+            invocation_id: "c".to_owned(),
+            tool_name: name.to_owned(),
+            arguments,
+        },
+        host_context: vec![bcode_tool::ToolHostContextEntry {
+            schema: bcode_tool::TOOL_ARTIFACT_CONTEXT_SCHEMA.to_owned(),
+            schema_version: bcode_tool::TOOL_ARTIFACT_CONTEXT_SCHEMA_VERSION,
+            payload: json!({"root": root}),
+        }],
+    };
+    let definition = tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name == name)
+        .unwrap();
+    page_policy_operation(&request, &definition, config).unwrap()
+}
+
+fn prepared_invocation(
+    name: &str,
+    arguments: serde_json::Value,
+    preparation: &bcode_plugin_sdk::ToolPolicyPreparation,
+) -> ToolInvocationRequest {
+    ToolInvocationRequest {
+        tool_call_id: format!("call-{name}"),
+        name: name.to_owned(),
+        arguments,
+        preparation_descriptor: preparation.descriptor.clone(),
+    }
+}
+
+#[test]
+fn preparation_asks_for_external_resources_the_source_policy_does_not_decide() {
+    let dir = tempfile::tempdir().unwrap();
+    let html = format!(
+        r#"<script src="{CHART}"></script><img src="https://img.example/a.png"><img src="https://blocked.example/b.png"><img src="http://plain.example/c.png"><img src="local.png">"#
+    );
+    let config = PluginPageConfig {
+        sources: SourcesConfig {
+            allow: vec!["img.example".to_owned()],
+            ask: Vec::new(),
+            deny: vec!["blocked.example".to_owned()],
+        },
+        ..PluginPageConfig::default()
+    };
+    let preparation = prepare(PAGE_CREATE, json!({"html": html}), &config, dir.path());
+    assert!(preparation.requires_permission);
+    assert_eq!(
+        preparation.operation,
+        bcode_plugin_sdk::ToolPolicyOperation::Web {
+            url: Some(CHART.to_owned())
+        },
+        "only the asked URL is a web operation the approval lists"
+    );
+    let descriptor: PageDescriptor = serde_json::from_value(preparation.descriptor).unwrap();
+    assert_eq!(
+        descriptor.fetch,
+        ["https://img.example/a.png".to_owned(), CHART.to_owned()]
+    );
+    assert_eq!(
+        descriptor
+            .skipped
+            .iter()
+            .map(|skipped| (skipped.url.as_str(), skipped.reason.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("https://blocked.example/b.png", "denied by [page] sources"),
+            (
+                "http://plain.example/c.png",
+                "only https resources are fetched"
+            ),
+        ]
+    );
+
+    let several = prepare(
+        PAGE_UPDATE,
+        json!({"page_id": "p", "patch": {"element_id": "x", "html": "<div id=x><script src=\"https://a.example/1.js\"></script><script src=\"https://b.example/2.js\"></script></div>"}}),
+        &PluginPageConfig::default(),
+        dir.path(),
+    );
+    assert!(matches!(
+        several.operation,
+        bcode_plugin_sdk::ToolPolicyOperation::Compound { ref operations } if operations.len() == 2
+    ));
+
+    let plain = prepare(
+        PAGE_CREATE,
+        json!({"html": "<p>no resources</p>"}),
+        &config,
+        dir.path(),
+    );
+    assert!(!plain.requires_permission);
+    assert_eq!(
+        plain.operation,
+        bcode_plugin_sdk::ToolPolicyOperation::ReadOnly
+    );
+}
+
+#[test]
+fn approved_resources_are_fetched_into_assets_and_failures_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(TableFetcher {
+        responses: BTreeMap::from([(CHART.to_owned(), b"window.Chart=1;".to_vec())]),
+        ..TableFetcher::default()
+    });
+    let plugin = PagePlugin::with_fetcher(fetcher.clone());
+    let config = PluginPageConfig {
+        sources: SourcesConfig {
+            deny: vec!["blocked.example".to_owned()],
+            ..SourcesConfig::default()
+        },
+        ..PluginPageConfig::default()
+    };
+    let arguments = json!({"page_id": "chart", "html": format!(
+        r#"<script src="{CHART}"></script><img src="https://missing.example/x.png" alt="x"><img src="https://blocked.example/b.png" alt="b">"#
+    )});
+    let preparation = prepare(PAGE_CREATE, arguments.clone(), &config, dir.path());
+    let response = plugin.invoke_tool(
+        &prepared_invocation(PAGE_CREATE, arguments, &preparation),
+        &config,
+    );
+    let page = artifact_page(&response);
+    let html = page.html.unwrap();
+    assert!(
+        html.contains("<script src=\"data:text/javascript;base64,"),
+        "the rendered page carries the fetched script: {html}"
+    );
+    assert!(!html.contains("cdn.jsdelivr.net"));
+    assert!(
+        response.output.contains("Fetched 1 external resource"),
+        "{}",
+        response.output
+    );
+    assert!(
+        response
+            .output
+            .contains("https://missing.example/x.png: the server answered 404 Not Found"),
+        "{}",
+        response.output
+    );
+    assert!(
+        response
+            .output
+            .contains("https://blocked.example/b.png: denied by [page] sources"),
+        "{}",
+        response.output
+    );
+    assert_eq!(
+        *fetcher.requests.lock().unwrap(),
+        [CHART, "https://missing.example/x.png"],
+        "denied resources are never requested"
+    );
+
+    // The same library in another version of the page is stored once.
+    let arguments =
+        json!({"page_id": "chart", "html": format!(r#"<p>v2</p><script src="{CHART}"></script>"#)});
+    let preparation = prepare(PAGE_UPDATE, arguments.clone(), &config, dir.path());
+    let updated = plugin.invoke_tool(
+        &prepared_invocation(PAGE_UPDATE, arguments, &preparation),
+        &config,
+    );
+    assert!(!updated.is_error, "{}", updated.output);
+    let blobs = std::fs::read_dir(dir.path().join("pages").join("assets"))
+        .unwrap()
+        .count();
+    assert_eq!(blobs, 1, "fetched bytes are stored content-addressed");
+    let store = PageStore::for_artifact_root(dir.path());
+    let latest = store
+        .latest(&PageId::new("chart").unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        latest.source.html.contains("src=\"ext/"),
+        "{}",
+        latest.source.html
+    );
+}
+
+#[test]
+fn unapproved_urls_are_not_fetched_even_when_the_html_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetcher = Arc::new(TableFetcher::default());
+    let plugin = PagePlugin::with_fetcher(fetcher.clone());
+    let config = PluginPageConfig::default();
+    let preparation = prepare(
+        PAGE_CREATE,
+        json!({"html": "<p>x</p>"}),
+        &config,
+        dir.path(),
+    );
+    // An invocation whose arguments differ from what was prepared fetches nothing new.
+    let response = plugin.invoke_tool(
+        &prepared_invocation(
+            PAGE_CREATE,
+            json!({"html": format!(r#"<script src="{CHART}"></script>"#)}),
+            &preparation,
+        ),
+        &config,
+    );
+    assert!(!response.is_error);
+    assert_eq!(*fetcher.requests.lock().unwrap(), Vec::<String>::new());
 }

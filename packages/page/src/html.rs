@@ -176,7 +176,7 @@ fn allowed(element: &str, attribute: &str, kind: &UrlKind<'_>) -> bool {
 }
 
 /// Per-start-tag decision of a rewrite.
-enum Decision {
+pub(crate) enum Decision {
     /// Emit the (possibly modified) tag.
     Keep,
     /// Drop the tag only (content stays).
@@ -187,7 +187,7 @@ enum Decision {
     Markup(String),
 }
 
-trait Visitor {
+pub(crate) trait Visitor {
     fn start_tag(&mut self, tag: &mut Tag) -> Decision;
     fn text(&mut self, _element: Option<&str>, text: &str) -> Option<String> {
         let _ = text;
@@ -388,7 +388,7 @@ fn raw_state_of(name: &str, self_closing: bool) -> TokenSinkResult<()> {
     }
 }
 
-fn rewrite(html: &str, visitor: &mut dyn Visitor) -> String {
+pub(crate) fn rewrite(html: &str, visitor: &mut dyn Visitor) -> String {
     let sink = Sink {
         out: RefCell::new(String::with_capacity(html.len())),
         visitor: RefCell::new(visitor),
@@ -407,7 +407,7 @@ fn rewrite(html: &str, visitor: &mut dyn Visitor) -> String {
     out
 }
 
-fn attribute<'t>(tag: &'t Tag, name: &str) -> Option<&'t str> {
+pub(crate) fn attribute<'t>(tag: &'t Tag, name: &str) -> Option<&'t str> {
     tag.attrs
         .iter()
         .find(|attr| &*attr.name.local == name)

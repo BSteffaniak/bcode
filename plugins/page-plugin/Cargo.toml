@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 base64 = { workspace = true }
-bcode_page = { workspace = true }
+bcode_page = { workspace = true, features = ["fetch"] }
 bcode_page_models = { workspace = true }
 bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_tool = { workspace = true }
@@ -30,6 +30,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+url      = { workspace = true }
 tempfile = { workspace = true }
 
 [features]

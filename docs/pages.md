@@ -38,8 +38,55 @@ A fenced block whose info string starts with `page` renders as a page:
 
 Tool results carry a `bcode.page` artifact whose metadata is the renderable page reference
 (sanitized, assets inlined) and a short, bounded model-visible confirmation with the page's
-fallback text. Creating and updating pages writes only the session's page store and needs no
-permission.
+fallback text. Creating and updating pages writes only the session's page store; it needs
+permission only to fetch external resources (below).
+
+## External resources
+
+`page_create` and `page_update` make pages self-contained: scripts, stylesheets, images and
+media the HTML references by absolute `https` URL are fetched once, when the page is written,
+stored as page assets (`pages/assets/<sha256>`, so a library used by many pages or versions is
+stored once) and the stored HTML points at them (`ext/<hash>-<name>`). The page then renders
+the same in the terminal, the browser view and exported files, and keeps working offline.
+`<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js">` just works
+after approval.
+
+* **What counts.** `<script src>`, `<link rel=stylesheet|icon href>`, `<img src|srcset>`,
+  `<source src|srcset>`, `<video src|poster>`, `<audio src>`, `<track src>`, SVG
+  `<image href>`, and `url()` / `@import` in `<style>` elements and `style` attributes. Links
+  (`<a href>`) and forms are navigation, not resources.
+* **Approval.** Preparation lists the URLs as web operations of the tool call, so the normal
+  tool approval and agent `web` permission rules decide: the approval shows every URL it will
+  fetch and offers *approve once*, *always allow these URLs*, *always allow these hosts* and
+  *deny*. The two *always* choices add `web` allow rules for the agent to the permission state
+  (`https://cdn.jsdelivr.net/*` for a host); later pages that use only those URLs or hosts are
+  written without asking. Denying the approval denies the tool call; the agent can retry
+  without the external URLs. Page writes without external resources never ask.
+* **`[page] sources`.** `allow`, `ask` and `deny` list hosts (`cdn.jsdelivr.net`,
+  `*.example.com` for subdomains, `host:port`) or exact URLs. Allowed URLs are fetched without
+  asking, denied ones are never fetched, everything else is asked about (the default). An
+  exact URL outranks a host; at the same rank `deny` outranks `ask`, which outranks `allow`.
+* **Safety rails.** `https` only (redirects included). At most 24 resources, 6 MiB per
+  resource and 16 MiB per page, 20 seconds per request. A `GET` without cookies or
+  credentials. When an element has an `integrity` attribute, the fetched bytes must match it
+  (the strongest listed algorithm decides); the rewritten element drops `integrity` and
+  `crossorigin`, since its asset was verified when stored.
+* **Stylesheets.** What a fetched stylesheet references with `url()` or `@import` is inlined
+  into it as `data:` URLs when it is on the stylesheet's own origin and `[page] sources` does
+  not deny it, following `@import` two levels deep. References to other hosts (a Google
+  Fonts stylesheet's font files on `fonts.gstatic.com`) are not fetched and are reported.
+* **Reporting.** The tool result lists what was fetched and every URL that was not, with the
+  reason (denied by `[page] sources`, not `https`, a failed request or error status, too
+  large, too many resources, an integrity mismatch), so the agent can inline the resource or
+  drop it.
+* **Limits.** Pages whose self-contained rendering exceeds 1 MiB (large libraries such as
+  Mermaid's 3 MB bundle) are not carried inline in the transcript: they show their fallback
+  text there and render in the browser view and exports. The terminal runs classic scripts,
+  not `type=module` scripts; use UMD builds. Inline ```` ```page ```` fences never fetch: use
+  `page_create` for pages with external resources.
+* **Testing.** Debug builds also admit plain `http` to loopback hosts when
+  `BCODE_PAGE_LOOPBACK_HTTP=1`, so end-to-end tests can serve resources locally. Release
+  builds ignore it.
 
 ## Scripts and the `bcode` bridge
 
@@ -48,9 +95,10 @@ configuration (`[page] js = "off"`) turns scripts off; every page also renders w
 In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFrame`, Canvas 2D
 (drawn as a terminal image), `localStorage` and the `bcode` object, within `[page.limits]`.
 
-* **External scripts.** The terminal never fetches: `<script src="https://…">` does not load
-  there (the console logs the refusal). Inline the scripts a page needs; the browser view loads
-  hosts the page's network policy allows.
+* **External scripts.** Scripts referenced by URL are fetched into the page when it is
+  written ([External resources](#external-resources)); the terminal itself never fetches at
+  runtime. `fetch()` and `XMLHttpRequest` from page scripts are off in the terminal and limited
+  to the page's `network_hosts` in the browser view.
 * **`window.bcode.send(value)`** hands a value back to the conversation: it arrives as a user
   message of the session, labelled `[page <id> sent]`, through the normal submission path (it
   queues behind a running turn). A submitted `<form>` that no script handles arrives the same way
@@ -161,6 +209,11 @@ network_hosts = []       # with network = "allow": allowed hosts (empty allows e
 browser = "server"       # server | file
 open_default = "inline"  # inline | panel | browser | file
 
+[page.sources]           # external resources fetched into pages when they are written
+allow = []               # hosts or exact URLs fetched without asking
+ask = []                 # asked about (also the default for unlisted URLs)
+deny = []                # never fetched
+
 [page.limits]            # resource bounds, not content caps
 memory_mb = 256          # script heap of one page
 cpu_ms_per_tick = 10000  # CPU time of one script turn (a script, timer, frame or event)
@@ -168,7 +221,9 @@ island_max_px = 4194304  # pixels one image, SVG or canvas island is drawn with
 ```
 
 Configuration only narrows what a page asks for: a page that allows scripts still runs none when
-`js = "off"`, and network hosts are intersected with `network_hosts`.
+`js = "off"`, and network hosts are intersected with `network_hosts`. `network` and
+`network_hosts` govern runtime requests from the browser view; resources fetched into a page
+when it is written follow `[page.sources]` and the tool approval.
 
 ## Storage and safety
 
@@ -207,7 +262,9 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
 
 * `bcode_page_models` (leaf): `PageId`, `PageVersion`, `PageSource`, `PagePolicy`, `PageOwner`,
   `PageRef`, the `bcode.page` artifact schema and the `bcode.page/v1` service contract.
-* `bcode_page`: fence parsing, sanitization (html5ever tokenizer), CSP, export, the store.
+* `bcode_page`: fence parsing, sanitization (html5ever tokenizer), CSP, export, the store, and
+  `resources` (discovery, the source policy, bounded fetching, SRI, rewriting to assets; the
+  HTTP fetcher is behind the `fetch` feature).
 * `bcode_session_view::pages::message_segments`: the portable split of a message into Markdown
   and page segments that renderers adapt.
 * `plugins/page-plugin`: tools, the local page server and the TUI adapter. A visual adapter
