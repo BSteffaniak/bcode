@@ -2556,8 +2556,54 @@ impl PluginTuiFocusedTextFieldEditResult {
     }
 }
 
+/// A page a plugin surface mounts in its region.
+///
+/// The host lays it out and paints it with its native page renderer, routes input to it, and
+/// keeps the surface's own rendering as the renderer-neutral fallback (hosts without page
+/// rendering, pages too large to carry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTuiPageSurface {
+    /// The page rendering: identity, policy (scripts, network, storage), fallback text and
+    /// the self-contained HTML.
+    pub page: bcode_session_view_models::pages::PageRef,
+}
+
+/// A message from the page a surface mounts, made by the user's own input.
+///
+/// It is a `window.bcode.<method>(payload)` call, or a submitted form as method `submit`.
+/// Presentation never authorizes anything: the surface decides what the message means.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTuiPageMessage {
+    /// The page.
+    pub page_id: String,
+    /// `send`, or `submit` for a submitted form.
+    pub method: String,
+    /// The argument as JSON (`null` when absent); a form's fields as a JSON array of
+    /// `[name, value]` pairs.
+    pub payload: String,
+}
+
 /// Native Rust plugin surface rendered directly with `bmux_tui`.
 pub trait PluginTuiSurface: Send {
+    /// The page this surface mounts in its region, if any ([`PluginTuiPageSurface`]).
+    ///
+    /// Hosts that render pages paint it instead of [`Self::render`] and route keys, clicks
+    /// and paste to it; `esc` still reaches [`Self::handle_event`] so the surface can close.
+    /// The default mounts none.
+    fn page_surface(&self) -> Option<PluginTuiPageSurface> {
+        None
+    }
+
+    /// Handle a message the mounted page sent ([`PluginTuiPageMessage`]). The default
+    /// ignores it.
+    fn page_message(
+        &mut self,
+        _message: &PluginTuiPageMessage,
+        _host: &dyn PluginTuiHost,
+    ) -> PluginTuiAction {
+        PluginTuiAction::None
+    }
+
     /// Take semantic input queued by an explicitly canonical terminal adapter.
     fn take_canonical_input(&mut self) -> Option<InteractionInput> {
         None

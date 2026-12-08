@@ -82,6 +82,7 @@ pub(crate) mod permission_dialog_render;
 pub(crate) mod permission_present;
 pub(crate) mod picker_mouse;
 pub(crate) mod picker_render;
+pub mod plugin_page_surface;
 pub(crate) mod plugin_surface_host;
 pub mod plugin_surface_launcher;
 pub mod plugin_tui;

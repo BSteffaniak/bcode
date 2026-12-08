@@ -13,6 +13,7 @@ version     = { workspace = true }
 [dependencies]
 bcode_harness_models             = { workspace = true }
 bcode_keymap_models              = { workspace = true }
+bcode_page_models                = { workspace = true }
 bcode_presentation_policy_models = { workspace = true }
 bcode_tool_models                = { workspace = true }
 serde                            = { workspace = true, features = ["derive", "std"] }

@@ -1987,6 +1987,20 @@ impl PluginTuiSurface for SurfaceProxy {
     fn attach_updates(&mut self, updates: PluginTuiSurfaceUpdateReceiver) {
         self.updates = Some(updates);
     }
+    fn page_surface(&self) -> Option<bcode_plugin_sdk::tui::PluginTuiPageSurface> {
+        self.projection.as_ref()?.page.clone()
+    }
+    fn page_message(
+        &mut self,
+        message: &bcode_plugin_sdk::tui::PluginTuiPageMessage,
+        _host: &dyn PluginTuiHost,
+    ) -> PluginTuiAction {
+        let _queued = self.enqueue(wire::Request::PageMessage {
+            resource: self.remote,
+            message: message.clone(),
+        });
+        PluginTuiAction::None
+    }
     fn poll(&mut self, host: &dyn PluginTuiHost) -> PluginTuiAction {
         self.bind_product_host(host);
         for _ in 0..32 {

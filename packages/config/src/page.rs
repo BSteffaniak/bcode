@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PageScriptMode {
-    /// Pages may run scripts where a script engine is available (the browser view today).
+    /// Pages may run scripts, in the terminal and in the browser view.
     #[default]
     On,
     /// No page runs scripts, whatever its own policy says.
@@ -57,10 +57,10 @@ pub enum PageOpenMode {
 #[config_doc(section = "page.limits")]
 #[serde(default, deny_unknown_fields)]
 pub struct PageLimitsConfig {
-    /// Memory bound of one page's script runtime, in MiB (applies once scripts run in the
-    /// terminal).
+    /// Memory bound of one page's script runtime in the terminal, in MiB.
     pub memory_mb: u32,
-    /// CPU time one page script may use per tick, in milliseconds.
+    /// CPU time one script turn of a page may use (one script, timer, animation frame or
+    /// event's listeners), in milliseconds.
     pub cpu_ms_per_tick: u32,
     /// Most pixels one rasterized image island is drawn with; larger islands scale down.
     pub island_max_px: u64,
@@ -70,7 +70,7 @@ impl Default for PageLimitsConfig {
     fn default() -> Self {
         Self {
             memory_mb: 256,
-            cpu_ms_per_tick: 50,
+            cpu_ms_per_tick: 10_000,
             island_max_px: 4_194_304,
         }
     }

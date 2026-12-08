@@ -986,12 +986,14 @@ impl PluginTuiPresentation {
         let registry = self
             .registry(plugin_id)
             .ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.to_owned()))?;
-        registry.open(surface_kind, request).await.map_err(|error| {
-            PluginLoadError::TuiSurfaceOpen {
+        registry
+            .open(surface_kind, request)
+            .await
+            .map(super::plugin_page_surface::PageSurfaceView::boxed)
+            .map_err(|error| PluginLoadError::TuiSurfaceOpen {
                 plugin_id: plugin_id.to_owned(),
                 message: error.to_string(),
-            }
-        })
+            })
     }
 
     /// Open a surface by its declared kind without consulting bundled plugin discovery.
@@ -2141,6 +2143,7 @@ fn serialized_routed_visual(
     let bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
         response,
         presentation,
+        page,
     } = presented;
     RoutedTuiVisual {
         render_mode: serialized_render_mode(&response, route.render_mode),
@@ -2163,7 +2166,7 @@ fn serialized_routed_visual(
                 label: section.label,
             })
             .collect(),
-        page: None,
+        page,
     }
 }
 
@@ -2734,6 +2737,7 @@ library = "libdynamic_visual_test.dylib"
         );
         bcode_plugin_sdk::ServiceResponse::json(
             &bcode_plugin_sdk::tui_visual::RenderTuiVisualPresentedResponse {
+                page: None,
                 response: bcode_plugin_sdk::tui_visual::RenderTuiVisualResponse {
                     version: if request.adapter_id == "presented" {
                         bcode_plugin_sdk::tui_visual::TUI_VISUAL_TOOL_PRESENTATION_VERSION

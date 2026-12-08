@@ -346,6 +346,36 @@ impl PageRef {
     }
 }
 
+/// Service operation: take the messages served pages sent through `window.bcode.send`.
+///
+/// Messages come oldest first; the caller delivers them to the session the same way as
+/// messages from pages in the terminal.
+pub const OP_TAKE_MESSAGES: &str = "take_messages";
+/// Most bytes of one bridge message payload.
+pub const MAX_BRIDGE_PAYLOAD_BYTES: usize = 16 * 1024;
+
+/// A `window.bcode.<method>(payload)` call from a page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageBridgeMessage {
+    /// The page.
+    pub page_id: PageId,
+    /// Page title, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The bridge method (`send`).
+    pub method: String,
+    /// The argument as JSON (`null` when absent), at most [`MAX_BRIDGE_PAYLOAD_BYTES`].
+    pub payload: String,
+}
+
+/// Response of [`OP_TAKE_MESSAGES`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakePageMessagesResponse {
+    /// Messages, oldest first.
+    #[serde(default)]
+    pub messages: Vec<PageBridgeMessage>,
+}
+
 /// Request of [`OP_SERVE_PAGE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServePageRequest {

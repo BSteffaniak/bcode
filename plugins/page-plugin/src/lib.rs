@@ -154,6 +154,7 @@ struct AssetArgument {
 struct PolicyArgument {
     js: Option<ScriptPolicy>,
     network_hosts: Option<Vec<String>>,
+    storage: Option<bcode_page_models::StoragePolicy>,
     open: Option<PageOpen>,
 }
 
@@ -500,6 +501,11 @@ impl PagePlugin {
 
     fn invoke_page_service(&self, context: &NativeServiceContext) -> ServiceResponse {
         let request = &context.request;
+        if request.operation == bcode_page_models::OP_TAKE_MESSAGES {
+            return json_response(&bcode_page_models::TakePageMessagesResponse {
+                messages: self.server.take_messages("client"),
+            });
+        }
         if request.operation != OP_SERVE_PAGE {
             return ServiceResponse::error(
                 "unsupported_operation",
@@ -522,7 +528,11 @@ impl PagePlugin {
             page.version.map(|version| version.0),
             version,
         ) {
-            Ok(url) => json_response(&ServePageResponse { url }),
+            Ok(url) => {
+                self.server
+                    .set_title("client", page.page_id.as_str(), page.title.clone());
+                json_response(&ServePageResponse { url })
+            }
             Err(error) => ServiceResponse::error("serve_failed", error.to_string()),
         }
     }
@@ -563,7 +573,7 @@ fn create(
             .policy
             .open
             .unwrap_or_else(|| config.default_open()),
-        ..PagePolicy::default()
+        storage: arguments.policy.storage.unwrap_or_default(),
     };
     let record = store
         .append(PageDraft {
@@ -658,8 +668,9 @@ fn policy_schema() -> serde_json::Value {
         "type": "object",
         "description": "What the page may do; user configuration can narrow it.",
         "properties": {
-            "js": {"type": "string", "enum": ["on", "off"], "description": "Whether scripts may run (browser view)."},
-            "network_hosts": {"type": "array", "items": {"type": "string"}, "description": "Hosts the page may load from; omit to deny network access."},
+            "js": {"type": "string", "enum": ["on", "off"], "description": "Whether scripts may run (default on), in the terminal and in the browser."},
+            "network_hosts": {"type": "array", "items": {"type": "string"}, "description": "Hosts the browser view may load from; omit to deny network access. The terminal never fetches: inline scripts and data the page needs."},
+            "storage": {"type": "string", "enum": ["memory", "persisted"], "description": "Whether localStorage survives reloads (persisted with the session) or lives as long as the page is shown (memory, the default)."},
             "open": {"type": "string", "enum": ["inline", "panel", "browser", "file"], "description": "Where the page opens by default."}
         },
         "additionalProperties": false
@@ -682,7 +693,7 @@ fn assets_schema() -> serde_json::Value {
     })
 }
 
-const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG and images as terminal images) and in a browser with full fidelity: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG), and give images alt text.";
+const DESIGN_NOTE: &str = "Pages render in the terminal on a cell grid (text, boxes, tables, colors; inline SVG, images and <canvas> as terminal images) and in a browser with full fidelity, so design for both: prefer flex/grid layouts and relative units, keep text in HTML (not only inside SVG or a canvas), and give images alt text. JavaScript runs in both (unless policy.js is off): DOM, events, timers, requestAnimationFrame, Canvas 2D (Chart.js and D3 work) and localStorage. Inline every script (<script> with its source); external <script src> URLs do not load in the terminal. The user can focus a page and type, click and tab through it. To hand an answer back to the conversation, call window.bcode.send(value) from a user action (a click or a form submit): the value arrives as a user message labelled with the page id. A submitted <form> without a script handler arrives the same way, as its field names and values. Messages scripts send on their own (timers, on load) are dropped.";
 
 fn tool_definitions() -> Vec<ToolDefinition> {
     vec![

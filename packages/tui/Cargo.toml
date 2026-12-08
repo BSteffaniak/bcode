@@ -125,15 +125,16 @@ bcode_question_plugin   = { workspace = true, features = ["tui"] }
 bcode_shell_plugin      = { workspace = true, features = ["tui"] }
 bcode_tui_transcript    = { workspace = true, features = ["testing"] }
 bcode_vim_edit_plugin   = { workspace = true, features = ["tui"] }
-bmux_html               = { workspace = true, features = ["simulator"] }
+bmux_html               = { workspace = true, features = ["quickjs", "simulator"] }
 bmux_terminal_protocol  = { workspace = true }
 tempfile                = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
-# Lay agent-authored HTML pages out in the terminal (Blitz engine, SVG and image islands).
-html-pages = ["bmux_html/blitz", "bmux_html/resvg"]
+# Lay agent-authored HTML pages out in the terminal (Blitz engine, SVG and image islands) and
+# run their scripts (QuickJS, canvases drawn with vello).
+html-pages = ["bmux_html/blitz", "bmux_html/resvg", "bmux_html/vello"]
 static-bundled-code-review-plugin = [
     "bcode_bundled_plugins/static-bundled-code-review-plugin",
 ]

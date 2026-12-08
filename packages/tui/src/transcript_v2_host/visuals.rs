@@ -431,6 +431,45 @@ impl MarkdownVisuals {
         self.lanes.get(&lane).and_then(|lane| lane.pending.as_ref())
     }
 
+    /// The page layout worker, once workers are installed.
+    pub(super) fn page_worker(&self) -> Option<&super::pages::PageLayoutWorker> {
+        self.workers.as_ref()?.pages.as_ref()
+    }
+
+    /// The policy of the last schedule.
+    pub(super) fn policy(&self) -> VisualPolicy {
+        self.policy.unwrap_or_default()
+    }
+
+    /// Accept a new rendering of a live page for its current slot (input or a tick changed
+    /// the document). It replaces the cached result too, so a later schedule does not bring
+    /// back an older rendering. Returns whether the accepted state changed.
+    pub(super) fn accept_live_page(
+        &mut self,
+        unit: &UnitKey,
+        contribution_id: &str,
+        source_key: &str,
+        rendering: PageRendering,
+    ) -> bool {
+        self.results.insert(
+            source_key.to_owned(),
+            Ok(VisualOutput::Page(rendering.clone())),
+        );
+        let before = self.next_revision;
+        self.next_revision += 1;
+        self.accepted.accept(
+            contribution_id.to_owned(),
+            AcceptedMarkdownVisual {
+                source_key: source_key.to_owned(),
+                revision: self.next_revision,
+                visual: MarkdownVisual::Page(rendering),
+            },
+        );
+        self.owners.insert(contribution_id.to_owned(), unit.clone());
+        self.changed = true;
+        self.next_revision != before
+    }
+
     fn accept(&mut self, unit: &UnitKey, request: &VisualRequest, visual: MarkdownVisual) {
         if self
             .accepted
@@ -595,6 +634,7 @@ impl TranscriptV2Host {
             // A lane that just started its request plans its next pending one.
             self.plan_visuals(policy, &workers);
         }
+        self.reconcile_live_pages();
         self.flush_render_config(at);
         queued
     }

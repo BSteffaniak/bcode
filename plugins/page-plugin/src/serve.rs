@@ -11,6 +11,11 @@
 //!   by its hash only.
 //! * **Live update.** `/t/<token>/pages/<id>/events` is a Server-Sent Events stream that
 //!   announces each new version; the open document navigates to it.
+//! * **Bridge.** Pages that may run scripts get `window.bcode.send(value)`: a shim (admitted
+//!   by its hash) posts the value to `/t/<token>/pages/<id>/bridge` on the page's own origin.
+//!   Posts need the token, the loopback `Host`, a matching `Origin` when one is sent, and a
+//!   bounded JSON body; they queue (boundedly) until the client takes them
+//!   ([`PageServer::take_messages`]) and delivers them to the session.
 //! * **Bounds.** Request heads are bounded, connections per page are bounded, and the
 //!   number of served pages is bounded (the least recently served page stops first).
 
@@ -30,6 +35,8 @@ pub const MAX_SERVED_VERSIONS: usize = 32;
 /// Most concurrent connections per page.
 pub const MAX_CONNECTIONS_PER_PAGE: usize = 16;
 const MAX_REQUEST_HEAD_BYTES: usize = 8 * 1024;
+/// Most queued bridge messages per page.
+pub const MAX_QUEUED_MESSAGES: usize = 32;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT: Duration = Duration::from_secs(15);
 
@@ -66,8 +73,10 @@ struct Versions {
 
 struct Page {
     id: String,
+    title: Mutex<Option<String>>,
     token: String,
     port: u16,
+    messages: Mutex<std::collections::VecDeque<bcode_page_models::PageBridgeMessage>>,
     versions: Mutex<Versions>,
     changed: Condvar,
     stop: AtomicBool,
@@ -172,6 +181,33 @@ impl PageServer {
         ))
     }
 
+    /// Name the page `page_id` of `scope` (bridge messages carry the title).
+    pub fn set_title(&self, scope: &str, page_id: &str, title: Option<String>) {
+        let key = format!("{scope}\u{0}{page_id}");
+        let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, page)) = pages.iter().find(|(k, _)| *k == key) {
+            *page.title.lock().unwrap_or_else(PoisonError::into_inner) = title;
+        }
+    }
+
+    /// Take the bridge messages pages of `scope` sent, oldest first per page.
+    #[must_use]
+    pub fn take_messages(&self, scope: &str) -> Vec<bcode_page_models::PageBridgeMessage> {
+        let prefix = format!("{scope}\u{0}");
+        let pages = self.pages.lock().unwrap_or_else(PoisonError::into_inner);
+        pages
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .flat_map(|(_, page)| {
+                page.messages
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .drain(..)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     /// Stop every served page.
     pub fn shutdown(&self) {
         let pages = std::mem::take(&mut *self.pages.lock().unwrap_or_else(PoisonError::into_inner));
@@ -202,6 +238,8 @@ fn start(page_id: &str) -> std::io::Result<Arc<Page>> {
     let port = listener.local_addr()?.port();
     let page = Arc::new(Page {
         id: page_id.to_owned(),
+        title: Mutex::new(None),
+        messages: Mutex::new(std::collections::VecDeque::new()),
         token: token()?,
         port,
         versions: Mutex::new(Versions {
@@ -279,6 +317,9 @@ struct Request {
     method: String,
     path: String,
     host: Option<String>,
+    origin: Option<String>,
+    content_length: Option<usize>,
+    body: Vec<u8>,
 }
 
 fn read_request(stream: &TcpStream) -> Option<Request> {
@@ -290,6 +331,8 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
     let mut host = None;
+    let mut origin = None;
+    let mut content_length = None;
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header).ok()? == 0 {
@@ -299,13 +342,142 @@ fn read_request(stream: &TcpStream) -> Option<Request> {
         if header.is_empty() {
             break;
         }
-        if let Some((name, value)) = header.split_once(':')
-            && name.trim().eq_ignore_ascii_case("host")
-        {
-            host = Some(value.trim().to_ascii_lowercase());
+        if let Some((name, value)) = header.split_once(':') {
+            let (name, value) = (name.trim(), value.trim());
+            if name.eq_ignore_ascii_case("host") {
+                host = Some(value.to_ascii_lowercase());
+            } else if name.eq_ignore_ascii_case("origin") {
+                origin = Some(value.to_ascii_lowercase());
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().ok();
+            }
         }
     }
-    Some(Request { method, path, host })
+    let mut body = Vec::new();
+    if method == "POST"
+        && let Some(length) = content_length
+        && length <= bcode_page_models::MAX_BRIDGE_PAYLOAD_BYTES + 256
+    {
+        // The head reader is bounded; the body is read from the stream directly.
+        let buffered = reader.buffer().to_vec();
+        body.extend_from_slice(&buffered[..buffered.len().min(length)]);
+        let mut rest = stream.take((length - body.len()) as u64);
+        rest.read_to_end(&mut body).ok()?;
+    }
+    Some(Request {
+        method,
+        path,
+        host,
+        origin,
+        content_length,
+        body,
+    })
+}
+
+/// The bridge shim of pages that may run scripts (its CSP hash admits it).
+pub const BRIDGE_SHIM: &str = "(function(){if(window.bcode)return;var post=function(m,v){return fetch(\"./bridge\",{method:\"POST\",headers:{\"Content-Type\":\"application/json\"},body:JSON.stringify({method:m,payload:v===undefined?null:v})}).then(function(r){return r.ok;});};window.bcode=Object.freeze({send:function(v){return post(\"send\",v);}});})();";
+
+/// `html` with the bridge shim inserted before the page's own scripts (after a doctype, so
+/// the document keeps its rendering mode).
+fn with_bridge_shim(html: &str) -> String {
+    let shim = format!("<script>{BRIDGE_SHIM}</script>");
+    let trimmed = html.trim_start();
+    if trimmed
+        .get(..9)
+        .is_some_and(|start| start.eq_ignore_ascii_case("<!doctype"))
+        && let Some(end) = trimmed.find('>')
+    {
+        format!("{}{shim}{}", &trimmed[..=end], &trimmed[end + 1..])
+    } else {
+        format!("{shim}{html}")
+    }
+}
+
+/// The body of a bridge post.
+#[derive(serde::Deserialize)]
+struct BridgePost {
+    method: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+/// A `POST` to a page: only bridge posts of versions that may run scripts are accepted.
+fn post(
+    page: &Page,
+    stream: &TcpStream,
+    request: &Request,
+    number: &str,
+    asset: &str,
+) -> std::io::Result<()> {
+    if asset != "bridge" {
+        return respond(
+            stream,
+            405,
+            "text/plain",
+            &[("Allow", "GET".to_owned())],
+            b"",
+        );
+    }
+    let scripted = number.parse::<u32>().is_ok_and(|number| {
+        page.versions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .by_number
+            .get(&number)
+            .is_some_and(|version| version.policy.js == bcode_page_models::ScriptPolicy::On)
+    });
+    if !scripted {
+        return respond(stream, 404, "text/plain", &[], b"not found");
+    }
+    bridge(page, stream, request)
+}
+
+/// Queue a bridge post of `page`.
+fn bridge(page: &Page, stream: &TcpStream, request: &Request) -> std::io::Result<()> {
+    let own_origin = [
+        format!("http://127.0.0.1:{}", page.port),
+        format!("http://localhost:{}", page.port),
+    ];
+    if request
+        .origin
+        .as_ref()
+        .is_some_and(|origin| !own_origin.contains(origin))
+    {
+        return respond(stream, 404, "text/plain", &[], b"not found");
+    }
+    if request
+        .content_length
+        .is_none_or(|length| length > bcode_page_models::MAX_BRIDGE_PAYLOAD_BYTES + 256)
+    {
+        return respond(stream, 400, "text/plain", &[], b"bad request");
+    }
+    let Ok(post) = serde_json::from_slice::<BridgePost>(&request.body) else {
+        return respond(stream, 400, "text/plain", &[], b"bad request");
+    };
+    let payload = post.payload.to_string();
+    let Ok(page_id) = bcode_page_models::PageId::new(page.id.clone()) else {
+        return respond(stream, 400, "text/plain", &[], b"bad request");
+    };
+    if post.method != "send" || payload.len() > bcode_page_models::MAX_BRIDGE_PAYLOAD_BYTES {
+        return respond(stream, 400, "text/plain", &[], b"bad request");
+    }
+    let mut messages = page.messages.lock().unwrap_or_else(PoisonError::into_inner);
+    if messages.len() >= MAX_QUEUED_MESSAGES {
+        drop(messages);
+        return respond(stream, 503, "text/plain", &[], b"busy");
+    }
+    messages.push_back(bcode_page_models::PageBridgeMessage {
+        page_id,
+        title: page
+            .title
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+        method: post.method,
+        payload,
+    });
+    drop(messages);
+    respond(stream, 200, "application/json", &[], b"true")
 }
 
 /// The live-update script of version `number` (its CSP hash admits it).
@@ -331,12 +503,12 @@ fn handle(page: &Page, stream: TcpStream) -> std::io::Result<()> {
     {
         return respond(&stream, 421, "text/plain", &[], b"wrong host");
     }
-    if request.method != "GET" && request.method != "HEAD" {
+    if !matches!(request.method.as_str(), "GET" | "HEAD" | "POST") {
         return respond(
             &stream,
             405,
             "text/plain",
-            &[("Allow", "GET".to_owned())],
+            &[("Allow", "GET, POST".to_owned())],
             b"",
         );
     }
@@ -355,10 +527,13 @@ fn handle(page: &Page, stream: TcpStream) -> std::io::Result<()> {
     else {
         return respond(&stream, 404, "text/plain", &[], b"not found");
     };
+    let (number, asset) = rest.split_once('/').unwrap_or((rest, ""));
+    if request.method == "POST" {
+        return post(page, &stream, &request, number, asset);
+    }
     if rest == "events" {
         return events(page, stream);
     }
-    let (number, asset) = rest.split_once('/').unwrap_or((rest, ""));
     let versions = page.versions.lock().unwrap_or_else(PoisonError::into_inner);
     let number = if number == "latest" {
         versions.latest
@@ -372,9 +547,15 @@ fn handle(page: &Page, stream: TcpStream) -> std::io::Result<()> {
     drop(versions);
     if asset.is_empty() {
         let script = live_script(number);
-        let hash = bcode_page::script_hash(&script);
-        let csp = bcode_page::content_security_policy(&version.policy, &[hash]);
-        let body = format!("{}<script>{script}</script>", version.html);
+        let mut hashes = vec![bcode_page::script_hash(&script)];
+        let html = if version.policy.js == bcode_page_models::ScriptPolicy::On {
+            hashes.push(bcode_page::script_hash(BRIDGE_SHIM));
+            with_bridge_shim(&version.html)
+        } else {
+            version.html.clone()
+        };
+        let csp = bcode_page::content_security_policy(&version.policy, &hashes);
+        let body = format!("{html}<script>{script}</script>");
         let body = if request.method == "HEAD" {
             String::new()
         } else {

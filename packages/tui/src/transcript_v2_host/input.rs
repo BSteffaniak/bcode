@@ -713,13 +713,15 @@ impl TranscriptV2Host {
         else {
             return false;
         };
+        if self.page_panel_contains(position) {
+            return self.page_panel_click(position);
+        }
         if !viewport.contains(position)
             || self
                 .regions
                 .scrollbar
                 .is_some_and(|track| track.contains(position))
             || self.markdown_overlay_contains(position)
-            || self.page_panel_contains(position)
         {
             return false;
         }
@@ -734,7 +736,7 @@ impl TranscriptV2Host {
         }) = hit
         {
             if bcode_tui_transcript::layout::producers::page::parse_action(&key).is_some() {
-                changed |= self.page_hit(&unit, &key);
+                changed |= self.page_hit(&unit, &key, (column, row));
             } else {
                 changed |= self.activate_markdown_hit(&unit, &key, at);
             }

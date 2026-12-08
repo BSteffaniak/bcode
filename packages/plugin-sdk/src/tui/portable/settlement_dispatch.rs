@@ -191,6 +191,7 @@ impl AuthorFrontend {
             | Request::Edit { resource, .. }
             | Request::EditStatus { resource }
             | Request::NavigationFinished { resource, .. }
+            | Request::PageMessage { resource, .. }
             | Request::Effects { resource } => Some(*resource),
             _ => None,
         };
@@ -202,6 +203,7 @@ impl AuthorFrontend {
                 | Request::Edit { .. }
                 | Request::EditStatus { .. }
                 | Request::NavigationFinished { .. }
+                | Request::PageMessage { .. }
         );
         let context = settlement::ResponseContext::new(id);
         let tasks = Arc::new(AuthorTasks {

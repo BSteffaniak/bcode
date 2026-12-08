@@ -59,6 +59,12 @@ pub enum BcodeRuntimeMessage {
     TranscriptV2Visual(Box<super::transcript_v2_host::visuals::VisualCompletion>),
     /// A page open request finished; the text reports through the status row.
     PageOpened(String),
+    /// A live page job (input, ticks) finished.
+    TranscriptV2PageLive(Box<super::transcript_v2_host::pages::live::LiveCompletion>),
+    /// Visible scripted pages are due a tick.
+    TranscriptV2PageTick,
+    /// Messages pages sent from the browser view (polled from the page plugin).
+    PageBridgeMessages(Vec<bcode_page_models::PageBridgeMessage>),
     /// Actual terminal effect result carrying its original frontend completion responsibility.
     /// Progress messages must use ordinary `EffectCompleted`, never this variant.
     FrontendEffectCompleted {
@@ -118,6 +124,9 @@ impl BcodeRuntimeMessage {
             | Self::ModelSwitcher { .. }
             | Self::TranscriptV2Visual(_)
             | Self::PageOpened(_)
+            | Self::TranscriptV2PageLive(_)
+            | Self::TranscriptV2PageTick
+            | Self::PageBridgeMessages(_)
             | Self::FrontendEffectCompleted { .. }
             | Self::InteractiveSurfaceOpened(_)
             | Self::InteractiveSurfaceResolved(_)
@@ -310,7 +319,25 @@ pub struct BcodeRuntimeModel {
     transcript_clipboard: fn(&str) -> Result<(), String>,
     /// The transcript engine host: ingest, input and painting of the transcript.
     transcript_host: Box<super::transcript_v2_host::TranscriptV2Host>,
+    /// Deadline of the scheduled live page tick.
+    page_tick_scheduled: Option<Instant>,
+    /// Polling of messages pages served to a browser send (through the page plugin).
+    page_bridge: PageBridgePoll,
 }
+
+/// Polling of messages from pages served to a browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageBridgePoll {
+    /// No page was served.
+    Off,
+    /// A page was served; the next poll is due.
+    Idle,
+    /// A poll is running.
+    Polling,
+}
+
+/// How often messages pages send from the browser view are collected.
+const PAGE_BRIDGE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 enum RootTimer {
     Invalidations,
@@ -871,7 +898,34 @@ impl BcodeRuntimeModel {
     /// Open a page outside the terminal: through the page plugin's localhost origin when
     /// `[page] browser = "server"` and the plugin serves it, else as an exported file. The
     /// outcome reports through the status row.
-    fn dispatch_page_open(&self, request: super::transcript_v2_host::pages::PageOpenRequest) {
+    /// Deliver a message a page sent (`bcode.send`, a submitted form) to the attached session
+    /// as a user message, through the same submission path as typed messages; the composer
+    /// draft is untouched.
+    fn deliver_page_message(
+        &mut self,
+        message: super::transcript_v2_host::pages::live::PageMessage,
+    ) {
+        if self.chat.attached_session_id().is_none() {
+            self.chat
+                .app
+                .set_status("A page sent a message, but no session is attached".to_owned());
+            return;
+        }
+        self.chat.app.stage_submission_text(message.text);
+        let launch_working_directory = self.settings.launch_working_directory().to_path_buf();
+        if super::composer_flow::stage_session_message(
+            &launch_working_directory,
+            self.settings.launch_options(),
+            &mut self.chat,
+            bcode_ipc::PromptPlacement::FollowUp,
+        ) {
+            self.chat
+                .app
+                .set_status(format!("Sent the message from page {}", message.title));
+        }
+    }
+
+    fn dispatch_page_open(&mut self, request: super::transcript_v2_host::pages::PageOpenRequest) {
         let Some(handle) = self.runtime_handle.clone() else {
             return;
         };
@@ -881,6 +935,9 @@ impl BcodeRuntimeModel {
             .then(|| self.loop_state.foreground_client())
             .flatten();
         let page = request.page;
+        if client.is_some() && self.page_bridge == PageBridgePoll::Off {
+            self.page_bridge = PageBridgePoll::Idle;
+        }
         tokio::spawn(async move {
             let url = match (
                 &client,
@@ -1065,6 +1122,8 @@ impl BcodeRuntimeModel {
         );
         Self {
             transcript_host: Box::default(),
+            page_tick_scheduled: None,
+            page_bridge: PageBridgePoll::Off,
             selection_clear_at: None,
             selection_clear_generation: 0,
             selection_session,
@@ -2212,6 +2271,9 @@ impl BcodeRuntimeModel {
                 }
                 if let Some(damage) = self.type_into_focused_visual(&Event::Paste(text.clone())) {
                     return damage;
+                }
+                if self.transcript_host.page_paste(&text) {
+                    return super::invalidation::UiInvalidation::None;
                 }
                 self.chat.app.reset_input_history_navigation();
                 self.chat.app.paste_composer_text(&text);
@@ -4148,14 +4210,28 @@ impl BcodeRuntimeModel {
         });
         let notice = notice.is_some() || markdown_notice.is_some() || page_notice.is_some();
         let page_opens = host.take_page_open_requests();
+        let page_messages = host.take_page_messages();
         for request in page_opens {
             self.dispatch_page_open(request);
+        }
+        for message in page_messages {
+            self.deliver_page_message(message);
         }
         let host = &mut self.transcript_host;
         for rule in host.take_default_rules() {
             self.chat.app.queue_default_rule(rule);
         }
-        host.set_visual_workers(|| self.loop_state.markdown_visual_workers());
+        let page_engine = super::transcript_v2_host::pages::live::PageEngineConfig::of(
+            self.chat.app.page_config(),
+        );
+        super::plugin_page_surface::set_engine_config(&page_engine);
+        host.set_visual_workers(|| {
+            let mut workers = self.loop_state.markdown_visual_workers();
+            workers.pages = workers
+                .pages
+                .map(|worker| worker.with_config(page_engine.clone()));
+            workers
+        });
         let _queued = host.schedule_markdown_visuals(
             transcript_v2_visual_policy(&self.chat.app, &self.loop_state),
             now,
@@ -4196,23 +4272,92 @@ impl BcodeRuntimeModel {
     fn transcript_visual_commands(
         &mut self,
     ) -> Vec<bmux_tui_runtime::Command<BcodeRuntimeMessage>> {
-        self.transcript_host
-            .drain_visual_work()
+        let mut commands = self.transcript_page_live_commands();
+        commands.extend(
+            self.transcript_host
+                .drain_visual_work()
+                .into_iter()
+                .map(|work| {
+                    bmux_tui_runtime::Command::replace(
+                        bmux_tui_runtime::CommandKey::new(format!(
+                            "bcode.transcript_v2.visual.{}",
+                            work.lane().name()
+                        )),
+                        async move {
+                            Some(BcodeRuntimeMessage::TranscriptV2Visual(Box::new(
+                                work.run().await,
+                            )))
+                        },
+                    )
+                }),
+        );
+        commands
+    }
+
+    /// Runtime commands of live pages: the started job (one at a time, keyed) and the next
+    /// tick of visible scripted pages (a newer deadline replaces the scheduled one).
+    fn transcript_page_live_commands(
+        &mut self,
+    ) -> Vec<bmux_tui_runtime::Command<BcodeRuntimeMessage>> {
+        let mut commands: Vec<_> = self
+            .transcript_host
+            .drain_page_live_work()
             .into_iter()
             .map(|work| {
                 bmux_tui_runtime::Command::replace(
-                    bmux_tui_runtime::CommandKey::new(format!(
-                        "bcode.transcript_v2.visual.{}",
-                        work.lane().name()
-                    )),
+                    bmux_tui_runtime::CommandKey::new("bcode.transcript_v2.page.live"),
                     async move {
-                        Some(BcodeRuntimeMessage::TranscriptV2Visual(Box::new(
+                        Some(BcodeRuntimeMessage::TranscriptV2PageLive(Box::new(
                             work.run().await,
                         )))
                     },
                 )
             })
-            .collect()
+            .collect();
+        if self.page_bridge == PageBridgePoll::Idle
+            && let Some(client) = self.loop_state.foreground_client()
+        {
+            self.page_bridge = PageBridgePoll::Polling;
+            commands.push(bmux_tui_runtime::Command::replace(
+                bmux_tui_runtime::CommandKey::new("bcode.page.bridge_poll"),
+                async move {
+                    tokio::time::sleep(PAGE_BRIDGE_POLL_INTERVAL).await;
+                    let messages = client
+                        .invoke_plugin_service(
+                            bcode_page_models::PAGE_PLUGIN_ID.to_owned(),
+                            bcode_page_models::PAGE_SERVICE_INTERFACE_ID.to_owned(),
+                            bcode_page_models::OP_TAKE_MESSAGES.to_owned(),
+                            b"{}".to_vec(),
+                        )
+                        .await
+                        .ok()
+                        .filter(|response| response.error.is_none())
+                        .and_then(|response| {
+                            serde_json::from_slice::<bcode_page_models::TakePageMessagesResponse>(
+                                &response.payload,
+                            )
+                            .ok()
+                        })
+                        .map(|response| response.messages)
+                        .unwrap_or_default();
+                    Some(BcodeRuntimeMessage::PageBridgeMessages(messages))
+                },
+            ));
+        }
+        let deadline = self.transcript_host.page_tick_deadline();
+        if deadline != self.page_tick_scheduled {
+            self.page_tick_scheduled = deadline;
+            if let Some(deadline) = deadline {
+                commands.push(bmux_tui_runtime::Command::replace(
+                    bmux_tui_runtime::CommandKey::new("bcode.transcript_v2.page.tick"),
+                    async move {
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        Some(BcodeRuntimeMessage::TranscriptV2PageTick)
+                    },
+                ));
+            }
+        }
+        commands
     }
 
     /// The transcript host (scenario and test observation seam).
@@ -4917,6 +5062,41 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageOpened(notice)) => {
                 self.chat.app.set_status(notice);
                 super::invalidation::UiInvalidation::Structural
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2PageLive(
+                completion,
+            )) => {
+                let now = self.transcript_host.now();
+                if self.transcript_host.complete_page_live(*completion, now) {
+                    super::invalidation::UiInvalidation::Structural
+                } else {
+                    super::invalidation::UiInvalidation::None
+                }
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::PageBridgeMessages(
+                messages,
+            )) => {
+                self.page_bridge = PageBridgePoll::Idle;
+                let delivered = !messages.is_empty();
+                for message in messages
+                    .iter()
+                    .filter(|message| message.method == "send")
+                    .take(super::transcript_v2_host::pages::live::MAX_MESSAGES_PER_JOB)
+                {
+                    self.deliver_page_message(
+                        super::transcript_v2_host::pages::live::PageMessage::browser(message),
+                    );
+                }
+                if delivered {
+                    super::invalidation::UiInvalidation::Structural
+                } else {
+                    super::invalidation::UiInvalidation::None
+                }
+            }
+            bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2PageTick) => {
+                self.page_tick_scheduled = None;
+                self.transcript_host.page_tick();
+                super::invalidation::UiInvalidation::None
             }
             bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::TranscriptV2Visual(
                 completion,

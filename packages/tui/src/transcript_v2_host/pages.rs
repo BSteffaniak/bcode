@@ -65,6 +65,11 @@ impl PageCancellation {
 struct WorkerInner {
     engine: bmux_html::HtmlEngine,
     documents: std::sync::Mutex<Vec<(String, Arc<bmux_html::Document>)>>,
+    config: live::PageEngineConfig,
+    storage: Arc<live::PageStorage>,
+    session: std::sync::Mutex<Option<bcode_session_models::SessionId>>,
+    /// Origin of document time (ticks and wakes).
+    epoch: std::time::Instant,
 }
 
 /// Lays pages out with the `bmux_html` engine outside drawing.
@@ -138,13 +143,70 @@ impl PageLayoutWorker {
     /// A worker over `engine` (tests use the simulator backend).
     #[must_use]
     pub fn with_engine(engine: bmux_html::HtmlEngine) -> Self {
+        Self::with_engine_config(engine, live::PageEngineConfig::default())
+    }
+
+    /// A worker over `engine` under `config` (`[page] js` and `[page.limits]`). Every document
+    /// gets the `bcode` bridge object, logs its console to the debug log and persists
+    /// `localStorage` when its policy asks for it ([`live`]).
+    #[must_use]
+    pub fn with_engine_config(
+        engine: bmux_html::HtmlEngine,
+        config: live::PageEngineConfig,
+    ) -> Self {
         install_panic_hook();
+        let storage = Arc::new(live::PageStorage::new(config.limits.storage_bytes));
+        let engine = engine
+            .with_bridge(bmux_html::BridgeConfig::new(
+                live::BRIDGE_GLOBAL,
+                live::BRIDGE_METHODS,
+            ))
+            .with_console(Arc::new(live::LogConsole))
+            .with_storage(Arc::clone(&storage) as Arc<dyn bmux_html::StorageHook>);
         Self {
             inner: Arc::new(WorkerInner {
                 engine,
                 documents: std::sync::Mutex::new(Vec::new()),
+                config,
+                storage,
+                session: std::sync::Mutex::new(None),
+                epoch: std::time::Instant::now(),
             }),
         }
+    }
+
+    /// The same engine under `config`, with no loaded documents.
+    #[must_use]
+    pub fn with_config(self, config: live::PageEngineConfig) -> Self {
+        if self.inner.config == config {
+            return self;
+        }
+        Self::with_engine_config(self.inner.engine.clone(), config)
+    }
+
+    /// Engine configuration.
+    #[must_use]
+    pub fn config(&self) -> &live::PageEngineConfig {
+        &self.inner.config
+    }
+
+    /// The session whose page store keeps persisted page storage.
+    pub fn set_session(&self, session: Option<bcode_session_models::SessionId>) {
+        *self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
+    }
+
+    /// Document time of `at`.
+    fn document_time(&self, at: std::time::Instant) -> std::time::Duration {
+        at.saturating_duration_since(self.inner.epoch)
+    }
+
+    /// Wall time of document time `time`.
+    fn wall_time(&self, time: std::time::Duration) -> std::time::Instant {
+        self.inner.epoch + time
     }
 
     fn documents(&self) -> std::sync::MutexGuard<'_, Vec<(String, Arc<bmux_html::Document>)>> {
@@ -176,13 +238,30 @@ impl PageLayoutWorker {
             .html
             .as_deref()
             .ok_or_else(|| "the page carries no renderable HTML".to_owned())?;
+        let base = live::document_base(page);
+        let session = *self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(file) = live::storage_file(session, page) {
+            self.inner.storage.register(&base, file);
+        }
         let document = Arc::new(
             self.inner
                 .engine
-                .load(html, None, engine_policy(page))
+                .load(html, Some(&base), engine_policy(page, &self.inner.config))
                 .map_err(|error| error.to_string())?,
         );
         let mut documents = self.documents();
+        // Another worker may have loaded the same rendering meanwhile (a layout and a live
+        // job): keep one document per rendering so input and layout see the same state.
+        if let Some((_, existing)) = documents
+            .iter()
+            .find(|(cached, existing)| *cached == key && !existing.crashed())
+        {
+            return Ok(Arc::clone(existing));
+        }
         documents.push((key, Arc::clone(&document)));
         while documents.len() > MAX_CACHED_DOCUMENTS {
             documents.remove(0);
@@ -205,11 +284,28 @@ impl PageLayoutWorker {
         graphics: bool,
         cancellation: &PageCancellation,
     ) -> Result<PageRendering, String> {
-        use bmux_html::models::{CellPixels, ColorScheme, IslandSource, PixelSize, Viewport};
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
         let document = self.document(page)?;
+        let rendering = self.render_document(&document, width, dark, graphics, cancellation);
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        Ok(rendering)
+    }
+
+    /// Lay a loaded document out `width` cells wide and rasterize its islands when `graphics`
+    /// (canvas islands are drawn again whenever their pixels changed).
+    fn render_document(
+        &self,
+        document: &bmux_html::Document,
+        width: u16,
+        dark: bool,
+        graphics: bool,
+        cancellation: &PageCancellation,
+    ) -> PageRendering {
+        use bmux_html::models::{CellPixels, ColorScheme, IslandSource, PixelSize, Viewport};
         let scheme = if dark {
             ColorScheme::Dark
         } else {
@@ -229,37 +325,45 @@ impl PageLayoutWorker {
                 .take(MAX_ISLANDS_PER_LAYOUT)
             {
                 if cancellation.is_cancelled() {
-                    return Err("cancelled".to_owned());
+                    break;
                 }
-                let size = PixelSize::new(
-                    island.rect.width * u32::from(CellPixels::DEFAULT.width),
-                    island.rect.height * u32::from(CellPixels::DEFAULT.height),
+                let size = bmux_html::bound_pixels(
+                    PixelSize::new(
+                        island.rect.width * u32::from(CellPixels::DEFAULT.width),
+                        island.rect.height * u32::from(CellPixels::DEFAULT.height),
+                    ),
+                    self.inner.config.limits.island_max_px,
                 );
                 if let Ok(raster) = document.rasterize(island.id, size) {
                     rasters.insert(island.id, raster);
                 }
             }
         }
-        Ok(PageRendering {
+        PageRendering {
             snapshot,
             rasters: Arc::new(rasters),
-        })
+        }
     }
 }
 
-/// The engine policy of a page: scripts never run in the terminal yet; network access as the
-/// page allows (the host installs no network resolver, so remote assets stay unloaded).
-fn engine_policy(page: &PageRef) -> bmux_html::models::PagePolicy {
-    use bcode_page_models::NetworkPolicy;
+/// The engine policy of a page under `config`: scripts run when the page and `[page] js`
+/// allow them; network access as the page allows (the host installs no network resolver, so
+/// remote assets and external scripts stay unloaded); resource bounds from `[page.limits]`.
+fn engine_policy(page: &PageRef, config: &live::PageEngineConfig) -> bmux_html::models::PagePolicy {
+    use bcode_page_models::{NetworkPolicy, ScriptPolicy};
     bmux_html::models::PagePolicy {
-        script: bmux_html::models::ScriptPolicy::Off,
+        script: if config.scripts && page.policy.js == ScriptPolicy::On {
+            bmux_html::models::ScriptPolicy::On
+        } else {
+            bmux_html::models::ScriptPolicy::Off
+        },
         network: match &page.policy.network {
             NetworkPolicy::Deny => bmux_html::models::NetworkPolicy::Deny,
             NetworkPolicy::Allow { hosts } => bmux_html::models::NetworkPolicy::Allow {
                 hosts: hosts.clone(),
             },
         },
-        limits: bmux_html::models::ResourceLimits::default(),
+        limits: config.limits,
     }
 }
 
@@ -270,6 +374,11 @@ struct FocusedPage {
     contribution_id: String,
     /// Focused link (index into the accepted snapshot's links).
     link: Option<u32>,
+    /// Focused node of a live page (links, buttons and form controls).
+    node: Option<bmux_html::models::NodeId>,
+    /// The page takes its input ([`live::is_live`]); kept while its layout is being
+    /// replaced.
+    live: bool,
 }
 
 /// The open page panel.
@@ -279,6 +388,8 @@ struct PagePanel {
     contribution_id: String,
     scroll_row: u32,
     link: Option<u32>,
+    /// Focused node of a live page.
+    node: Option<bmux_html::models::NodeId>,
     /// Terminal area of the last painted panel.
     area: Option<Rect>,
 }
@@ -297,6 +408,8 @@ pub struct PageHost {
     panel: Option<PagePanel>,
     open_requests: Vec<PageOpenRequest>,
     notice: Option<String>,
+    /// Live pages: input forwarding, ticks and bridge messages ([`live`]).
+    live: live::LiveState,
     /// Destinations handed to the opener (tests record instead of opening).
     #[cfg(test)]
     pub opened: Vec<String>,
@@ -404,8 +517,15 @@ impl TranscriptV2Host {
         self.full_damage = true;
     }
 
-    /// Handle a click on a page region (block or link). Returns whether anything changed.
-    pub(super) fn page_hit(&mut self, unit: &UnitKey, key: &str) -> bool {
+    /// Handle a click at viewport cell `(column, row)` on a page region (block or link).
+    /// A live page receives the click itself; on other pages a link click follows the link.
+    /// Returns whether anything changed.
+    pub(super) fn page_hit(
+        &mut self,
+        unit: &UnitKey,
+        key: &str,
+        (column, row): (u64, u64),
+    ) -> bool {
         let Some(action) = parse_action(key) else {
             return false;
         };
@@ -416,10 +536,45 @@ impl TranscriptV2Host {
                 link,
             } => (contribution_id, Some(link)),
         };
+        let contribution_id = contribution_id.to_owned();
+        if self.page_is_live(unit, &contribution_id) {
+            let keep = self.pages.focused.as_ref().is_some_and(|focused| {
+                &focused.unit == unit && focused.contribution_id == contribution_id
+            });
+            if !keep {
+                self.pages.focused = Some(FocusedPage {
+                    unit: unit.clone(),
+                    contribution_id: contribution_id.clone(),
+                    link: None,
+                    node: None,
+                    live: true,
+                });
+                self.page_notice(
+                    "Page focused; keys and clicks go to the page, tab moves focus, esc returns",
+                );
+            }
+            if let Some((left, top)) = self.page_origin(unit, &contribution_id) {
+                let col = i64::try_from(column).unwrap_or(i64::MAX) - left;
+                let row = i64::try_from(row).unwrap_or(i64::MAX) - top;
+                if let (Ok(col), Ok(row)) = (u32::try_from(col), u32::try_from(row)) {
+                    self.queue_page_input(
+                        unit,
+                        &contribution_id,
+                        bmux_html::models::InputEvent::Click {
+                            point: bmux_html::models::CellPoint::new(col, row),
+                        },
+                    );
+                }
+            }
+            self.invalidated = true;
+            return true;
+        }
         self.pages.focused = Some(FocusedPage {
             unit: unit.clone(),
-            contribution_id: contribution_id.to_owned(),
+            contribution_id,
             link,
+            node: None,
+            live: false,
         });
         self.invalidated = true;
         if link.is_some() {
@@ -458,6 +613,9 @@ impl TranscriptV2Host {
             return Some(self.panel_key(action, stroke));
         }
         if let Some(focused) = self.pages.focused.clone() {
+            if focused.live || self.page_is_live(&focused.unit, &focused.contribution_id) {
+                return Some(self.live_page_key(keymap, &focused, action, stroke));
+            }
             let changed = match action {
                 Some("tui.control.cancel") => {
                     self.pages.focused = None;
@@ -506,16 +664,225 @@ impl TranscriptV2Host {
             return Some(TranscriptInputOutcome::Redraw);
         }
         if action == Some("tui.control.focus_next") {
+            let live = self.page_is_live(&unit, &contribution_id);
             self.pages.focused = Some(FocusedPage {
-                unit,
-                contribution_id,
+                unit: unit.clone(),
+                contribution_id: contribution_id.clone(),
                 link: None,
+                node: None,
+                live,
             });
-            let _ = self.step_link(false);
+            if live {
+                let _ = self.step_page_focus(false);
+            } else {
+                let _ = self.step_link(false);
+            }
             self.invalidated = true;
             return Some(TranscriptInputOutcome::Redraw);
         }
         None
+    }
+
+    /// Route a key to a focused live page: `esc` returns to the transcript, `tab` /
+    /// `shift+tab` move the page's focus, page scroll keys keep scrolling the transcript, `o`
+    /// and `p` open the page unless a text field has focus (then `esc` first, and `o` / `p`
+    /// act on the transcript-focused unit), and every other key goes to the page.
+    fn live_page_key(
+        &mut self,
+        keymap: &BmuxKeyMap,
+        focused: &FocusedPage,
+        action: Option<&str>,
+        stroke: KeyStroke,
+    ) -> TranscriptInputOutcome {
+        let typing = self.page_focus_is_text_field(focused);
+        match action {
+            Some("tui.control.cancel") => {
+                self.pages.focused = None;
+                self.invalidated = true;
+                return TranscriptInputOutcome::Redraw;
+            }
+            Some("tui.control.focus_next") => {
+                let _ = self.step_page_focus(false);
+                return TranscriptInputOutcome::Redraw;
+            }
+            Some("tui.control.focus_previous") => {
+                let _ = self.step_page_focus(true);
+                return TranscriptInputOutcome::Redraw;
+            }
+            _ => {}
+        }
+        if !typing && plain(stroke, 'o') {
+            self.request_open(&focused.unit, &focused.contribution_id);
+            return TranscriptInputOutcome::Consumed;
+        }
+        if !typing && plain(stroke, 'p') {
+            self.open_panel(focused.unit.clone(), focused.contribution_id.clone());
+            return TranscriptInputOutcome::Redraw;
+        }
+        if let Some(event) = live::dom_key(stroke) {
+            self.queue_page_input(&focused.unit, &focused.contribution_id, event);
+            return TranscriptInputOutcome::Consumed;
+        }
+        if super::focus::resolve_key(keymap, stroke, false)
+            .is_some_and(|key| matches!(key, super::focus::TranscriptKey::Scroll(_)))
+        {
+            // Page keys the page has no use for keep scrolling the transcript.
+            return TranscriptInputOutcome::Ignored;
+        }
+        TranscriptInputOutcome::Consumed
+    }
+
+    /// Whether the focused node of a live page is a text field (keys type into it).
+    fn page_focus_is_text_field(&self, focused: &FocusedPage) -> bool {
+        let Some(node) = focused.node else {
+            return false;
+        };
+        self.page_parts(&focused.unit, &focused.contribution_id)
+            .and_then(|(_, rendering)| rendering)
+            .is_some_and(|rendering| {
+                rendering.snapshot.focusables.iter().any(|focusable| {
+                    focusable.node == node && focusable.role == bmux_html::models::FocusRole::Input
+                })
+            })
+    }
+
+    /// Move a focused live page's focus to its next (or previous) focus target and tell the
+    /// document.
+    fn step_page_focus(&mut self, backwards: bool) -> bool {
+        let Some(focused) = self.pages.focused.clone() else {
+            return false;
+        };
+        let Some((_, Some(rendering))) = self.page_parts(&focused.unit, &focused.contribution_id)
+        else {
+            return false;
+        };
+        let mut state = bmux_html_view::HtmlViewState {
+            scroll_row: 0,
+            focus: focused.node,
+        };
+        let node = state.focus_next(
+            &rendering.snapshot,
+            rendering.snapshot.rows.max(1),
+            backwards,
+        );
+        self.mirror_page_focus(&focused.unit, &focused.contribution_id, node);
+        self.queue_page_input(
+            &focused.unit,
+            &focused.contribution_id,
+            bmux_html::models::InputEvent::Focus { node },
+        );
+        self.invalidated = true;
+        true
+    }
+
+    /// Mirror the document focus of a live page into the host's focus highlight.
+    fn mirror_page_focus(
+        &mut self,
+        unit: &UnitKey,
+        contribution_id: &str,
+        node: Option<bmux_html::models::NodeId>,
+    ) {
+        let link = node.and_then(|node| {
+            self.page_parts(unit, contribution_id)
+                .and_then(|(_, rendering)| rendering)
+                .and_then(|rendering| {
+                    rendering
+                        .snapshot
+                        .links
+                        .iter()
+                        .position(|link| link.node == node)
+                        .and_then(|index| u32::try_from(index).ok())
+                })
+        });
+        if let Some(focused) = self.pages.focused.as_mut()
+            && &focused.unit == unit
+            && focused.contribution_id == contribution_id
+        {
+            focused.node = node;
+            focused.link = link;
+            self.invalidated = true;
+        }
+        if let Some(panel) = self.pages.panel.as_mut()
+            && &panel.unit == unit
+            && panel.contribution_id == contribution_id
+        {
+            panel.link = link;
+            panel.node = node;
+            self.full_damage = true;
+            self.invalidated = true;
+        }
+    }
+
+    /// A paste while a live page (or its panel) is focused goes to the page as text.
+    /// Returns whether the page took it.
+    pub fn page_paste(&mut self, text: &str) -> bool {
+        let target = self
+            .pages
+            .panel
+            .as_ref()
+            .map(|panel| (panel.unit.clone(), panel.contribution_id.clone()))
+            .or_else(|| {
+                self.pages
+                    .focused
+                    .as_ref()
+                    .map(|focused| (focused.unit.clone(), focused.contribution_id.clone()))
+            });
+        let Some((unit, contribution_id)) = target else {
+            return false;
+        };
+        if !self.page_is_live(&unit, &contribution_id) {
+            return false;
+        }
+        self.queue_page_input(
+            &unit,
+            &contribution_id,
+            bmux_html::models::InputEvent::Text {
+                text: text.to_owned(),
+            },
+        );
+        true
+    }
+
+    /// A click at `position` (terminal cells) on the page panel: a live page receives it, a
+    /// link of another page is followed. Returns whether anything changed.
+    pub(super) fn page_panel_click(&mut self, position: Point) -> bool {
+        let Some(panel) = self.pages.panel.clone() else {
+            return false;
+        };
+        let Some(area) = panel.area else {
+            return false;
+        };
+        if position.y <= area.y || !area.contains(position) {
+            return false;
+        }
+        let point = bmux_html::models::CellPoint::new(
+            u32::from(position.x - area.x),
+            u32::from(position.y - area.y - 1) + panel.scroll_row,
+        );
+        if self.page_is_live(&panel.unit, &panel.contribution_id) {
+            self.queue_page_input(
+                &panel.unit,
+                &panel.contribution_id,
+                bmux_html::models::InputEvent::Click { point },
+            );
+            return true;
+        }
+        let href = self
+            .page_parts(&panel.unit, &panel.contribution_id)
+            .and_then(|(_, rendering)| rendering)
+            .and_then(|rendering| {
+                rendering
+                    .snapshot
+                    .links
+                    .iter()
+                    .find(|link| link.rects.iter().any(|rect| rect.contains(point)))
+                    .map(|link| link.href.clone())
+            });
+        if let Some(href) = href {
+            self.follow_link(&href);
+            return true;
+        }
+        false
     }
 
     fn step_link(&mut self, backwards: bool) -> bool {
@@ -631,21 +998,73 @@ impl TranscriptV2Host {
 
     fn open_panel(&mut self, unit: UnitKey, contribution_id: String) {
         let link = self.pages.focused.as_ref().and_then(|focused| focused.link);
+        let node = self.pages.focused.as_ref().and_then(|focused| focused.node);
         self.pages.panel = Some(PagePanel {
             unit,
             contribution_id,
             scroll_row: 0,
             link,
+            node,
             area: None,
         });
         self.full_damage = true;
         self.invalidated = true;
     }
 
+    /// Move the panel's focus (links, and on live pages buttons and fields too); returns the
+    /// new scroll row and focused link.
+    fn panel_focus_step(
+        &mut self,
+        panel: &PagePanel,
+        rendering: &PageRendering,
+        rows: u32,
+        backwards: bool,
+        live: bool,
+    ) -> (u32, Option<u32>) {
+        let mut state = bmux_html_view::HtmlViewState {
+            scroll_row: panel.scroll_row,
+            focus: panel.node.or_else(|| {
+                panel
+                    .link
+                    .and_then(|link| rendering.snapshot.links.get(link as usize))
+                    .map(|link| link.node)
+            }),
+        };
+        let node = state.focus_next(&rendering.snapshot, rows, backwards);
+        if live {
+            if let Some(open) = self.pages.panel.as_mut() {
+                open.node = node;
+            }
+            self.queue_page_input(
+                &panel.unit,
+                &panel.contribution_id,
+                bmux_html::models::InputEvent::Focus { node },
+            );
+        }
+        let link = node.and_then(|node| {
+            rendering
+                .snapshot
+                .links
+                .iter()
+                .position(|link| link.node == node)
+                .and_then(|index| u32::try_from(index).ok())
+        });
+        (state.scroll_row, link)
+    }
+
     fn panel_key(&mut self, action: Option<&str>, stroke: KeyStroke) -> TranscriptInputOutcome {
         let Some(panel) = self.pages.panel.clone() else {
             return TranscriptInputOutcome::Ignored;
         };
+        let live = self.page_is_live(&panel.unit, &panel.contribution_id);
+        let typing = live
+            && self.page_focus_is_text_field(&FocusedPage {
+                unit: panel.unit.clone(),
+                contribution_id: panel.contribution_id.clone(),
+                link: None,
+                node: panel.node,
+                live: true,
+            });
         let rendering = self
             .page_parts(&panel.unit, &panel.contribution_id)
             .and_then(|(_, rendering)| rendering);
@@ -676,27 +1095,19 @@ impl TranscriptV2Host {
                 let Some(rendering) = rendering.as_ref() else {
                     return TranscriptInputOutcome::Consumed;
                 };
-                let mut state = bmux_html_view::HtmlViewState {
-                    scroll_row: panel.scroll_row,
-                    focus: panel
-                        .link
-                        .and_then(|link| rendering.snapshot.links.get(link as usize))
-                        .map(|link| link.node),
-                };
-                let node = state.focus_next(
-                    &rendering.snapshot,
+                self.panel_focus_step(
+                    &panel,
+                    rendering,
                     rows,
                     step == "tui.control.focus_previous",
-                );
-                let link = node.and_then(|node| {
-                    rendering
-                        .snapshot
-                        .links
-                        .iter()
-                        .position(|link| link.node == node)
-                        .and_then(|index| u32::try_from(index).ok())
-                });
-                (state.scroll_row, link)
+                    live,
+                )
+            }
+            Some("tui.control.submit") if live && panel.link.is_none() => {
+                if let Some(event) = live::dom_key(stroke) {
+                    self.queue_page_input(&panel.unit, &panel.contribution_id, event);
+                }
+                return TranscriptInputOutcome::Consumed;
             }
             Some("tui.control.submit") => {
                 if let Some(href) = panel.link.and_then(|link| {
@@ -711,11 +1122,16 @@ impl TranscriptV2Host {
                 }
                 return TranscriptInputOutcome::Redraw;
             }
-            _ if plain(stroke, 'o') => {
+            _ if plain(stroke, 'o') && !typing => {
                 self.request_open(&panel.unit, &panel.contribution_id);
                 return TranscriptInputOutcome::Consumed;
             }
-            _ => return TranscriptInputOutcome::Consumed,
+            _ => {
+                if live && let Some(event) = live::dom_key(stroke) {
+                    self.queue_page_input(&panel.unit, &panel.contribution_id, event);
+                }
+                return TranscriptInputOutcome::Consumed;
+            }
         };
         if let Some(open) = self.pages.panel.as_mut() {
             open.scroll_row = scroll_row;
@@ -738,7 +1154,12 @@ impl TranscriptV2Host {
 
     /// Drop page focus and the panel when their page is gone (unit evicted or replaced).
     pub(super) fn reconcile_pages(&mut self) {
-        let alive = |host: &Self, unit: &UnitKey, id: &str| host.page_parts(unit, id).is_some();
+        // A unit whose layout is being replaced (a live page changed) keeps its page.
+        let alive = |host: &Self, unit: &UnitKey, id: &str| {
+            host.page_parts(unit, id).is_some()
+                || (host.engine.units().contains(unit)
+                    && host.engine.layouts().current(unit).is_none())
+        };
         if let Some(focused) = self.pages.focused.clone()
             && !alive(self, &focused.unit, &focused.contribution_id)
         {
@@ -759,6 +1180,37 @@ impl TranscriptV2Host {
         else {
             return;
         };
+        if focused.link.is_none()
+            && let Some(node) = focused.node
+        {
+            // A focused button or form control of a live page: reverse its painted cells.
+            let rect = self
+                .page_parts(&focused.unit, &focused.contribution_id)
+                .and_then(|(_, rendering)| rendering)
+                .and_then(|rendering| {
+                    rendering
+                        .snapshot
+                        .focusables
+                        .iter()
+                        .find(|focusable| focusable.node == node)
+                        .map(|focusable| focusable.rect)
+                });
+            if let (Some(rect), Some((left, top))) = (
+                rect,
+                self.page_origin(&focused.unit, &focused.contribution_id),
+            ) {
+                cx.restyle(
+                    LocalRect::new(
+                        i32::try_from(left + i64::from(rect.col)).unwrap_or(i32::MAX),
+                        top + i64::from(rect.row),
+                        u16::try_from(rect.width).unwrap_or(u16::MAX),
+                        u16::try_from(rect.height).unwrap_or(u16::MAX),
+                    ),
+                    Style::new().add_modifier(Modifier::REVERSED),
+                );
+            }
+            return;
+        }
         let block =
             bcode_tui_transcript::layout::producers::page::block_action(&focused.contribution_id);
         let wanted = focused
@@ -854,10 +1306,12 @@ impl TranscriptV2Host {
         };
         let state = bmux_html_view::HtmlViewState {
             scroll_row: panel.scroll_row,
-            focus: panel
-                .link
-                .and_then(|link| rendering.snapshot.links.get(link as usize))
-                .map(|link| link.node),
+            focus: panel.node.or_else(|| {
+                panel
+                    .link
+                    .and_then(|link| rendering.snapshot.links.get(link as usize))
+                    .map(|link| link.node)
+            }),
         };
         let mut options =
             bmux_html_view::HtmlViewOptions::new(format!("page-panel:{}", page.render_key()));
@@ -900,6 +1354,8 @@ pub fn export_to_temp_file(page: &PageRef) -> Result<std::path::PathBuf, String>
     std::fs::write(&path, export).map_err(|error| error.to_string())?;
     Ok(path)
 }
+
+pub mod live;
 
 #[cfg(test)]
 mod tests;

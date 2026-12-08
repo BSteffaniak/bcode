@@ -22,7 +22,11 @@ pub const OP_DELIVER_TUI_VISUAL_ARTIFACT: &str = "artifact_chunk";
 /// Earliest serialized TUI visual extension contract version accepted by this SDK.
 pub const MIN_TUI_VISUAL_ADAPTER_CONTRACT_VERSION: u32 = 1;
 /// Current serialized TUI visual extension contract version.
-pub const TUI_VISUAL_ADAPTER_CONTRACT_VERSION: u32 = 5;
+pub const TUI_VISUAL_ADAPTER_CONTRACT_VERSION: u32 = 6;
+/// Earliest response version that may embed a page ([`RenderTuiVisualPresentedResponse::page`]).
+pub const TUI_VISUAL_PAGE_VERSION: u32 = 6;
+/// Largest embedded page HTML, in bytes.
+pub const MAX_TUI_VISUAL_PAGE_HTML_BYTES: usize = 1024 * 1024;
 /// Earliest response version that may carry a tool presentation (summary, target, sections).
 pub const TUI_VISUAL_TOOL_PRESENTATION_VERSION: u32 = 5;
 /// Current renderer context version supplied to visual adapters.
@@ -592,6 +596,10 @@ pub struct RenderTuiVisualPresentedResponse {
     /// Producer-supplied structural presentation.
     #[serde(flatten)]
     pub presentation: SerializedTuiToolPresentation,
+    /// A page the visual embeds after its rows (response version 6), rendered by the host's
+    /// native page renderer; the rows stay the renderer-neutral fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<bcode_page_models::PageRef>,
 }
 
 impl From<RenderTuiVisualResponse> for RenderTuiVisualPresentedResponse {
@@ -599,6 +607,7 @@ impl From<RenderTuiVisualResponse> for RenderTuiVisualPresentedResponse {
         Self {
             response,
             presentation: SerializedTuiToolPresentation::default(),
+            page: None,
         }
     }
 }
@@ -613,9 +622,25 @@ impl RenderTuiVisualPresentedResponse {
     /// * a presentation is supplied by a response older than
     ///   [`TUI_VISUAL_TOOL_PRESENTATION_VERSION`];
     /// * the presentation violates [`SerializedTuiToolPresentation::validate`];
-    /// * rows and section rows together exceed the span or text limits.
+    /// * rows and section rows together exceed the span or text limits;
+    /// * a page is embedded by a response older than [`TUI_VISUAL_PAGE_VERSION`], or its HTML
+    ///   exceeds [`MAX_TUI_VISUAL_PAGE_HTML_BYTES`].
     pub fn normalize_and_validate(&mut self) -> Result<(), String> {
         self.response.validate()?;
+        if let Some(page) = &self.page {
+            if self.response.version < TUI_VISUAL_PAGE_VERSION {
+                return Err(format!(
+                    "embedded pages require response version {TUI_VISUAL_PAGE_VERSION}"
+                ));
+            }
+            if page
+                .html
+                .as_ref()
+                .is_some_and(|html| html.len() > MAX_TUI_VISUAL_PAGE_HTML_BYTES)
+            {
+                return Err("embedded page exceeds its size bound".to_owned());
+            }
+        }
         if self.presentation.is_empty() {
             return Ok(());
         }
@@ -860,6 +885,7 @@ mod presentation_tests {
     #[test]
     fn presented_response_normalizes_text_and_requires_version_five() {
         let mut presented = RenderTuiVisualPresentedResponse {
+            page: None,
             response: response(TUI_VISUAL_TOOL_PRESENTATION_VERSION),
             presentation: SerializedTuiToolPresentation {
                 summary: Some(format!("{}\nmore", "s".repeat(300))),
@@ -894,6 +920,7 @@ mod presentation_tests {
     #[test]
     fn presented_response_rejects_invalid_sections_and_shared_budget_overflow() {
         let presented = |sections| RenderTuiVisualPresentedResponse {
+            page: None,
             response: response(TUI_VISUAL_TOOL_PRESENTATION_VERSION),
             presentation: SerializedTuiToolPresentation {
                 sections,
@@ -941,6 +968,7 @@ mod presentation_tests {
         assert_eq!(decoded.response, response(4));
 
         let presented = RenderTuiVisualPresentedResponse {
+            page: None,
             response: response(5),
             presentation: SerializedTuiToolPresentation {
                 summary: Some("read 3 files".to_owned()),
@@ -1118,6 +1146,44 @@ mod presentation_tests {
         assert_eq!(
             TuiVisualPresentation::from(&resolved).header_fields.len(),
             MAX_TUI_VISUAL_PRESENTATION_ENTRIES
+        );
+    }
+
+    #[test]
+    fn embedded_pages_require_version_6_and_stay_bounded() {
+        let page: bcode_page_models::PageRef = serde_json::from_value(serde_json::json!({
+            "page_id": "chart",
+            "fallback_text": "A chart",
+            "html": "<p>chart</p>",
+            "html_digest": "00",
+        }))
+        .unwrap();
+        let presented = |version: u32, page: bcode_page_models::PageRef| {
+            let mut presented = RenderTuiVisualPresentedResponse::from(RenderTuiVisualResponse {
+                version,
+                render_mode: String::new(),
+                title: None,
+                timeout_ms: None,
+                rows: vec![row("fallback")],
+                anchors: Vec::new(),
+            });
+            presented.page = Some(page);
+            presented
+        };
+        assert!(presented(5, page.clone()).normalize_and_validate().is_err());
+        let mut current = presented(TUI_VISUAL_PAGE_VERSION, page.clone());
+        assert!(current.normalize_and_validate().is_ok());
+        // The page travels next to the rows on the wire and decodes back.
+        let wire = serde_json::to_value(&current).unwrap();
+        assert_eq!(wire["page"]["page_id"], "chart");
+        let decoded: RenderTuiVisualPresentedResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.page, Some(page.clone()));
+        let mut big = page;
+        big.html = Some("x".repeat(MAX_TUI_VISUAL_PAGE_HTML_BYTES + 1));
+        assert!(
+            presented(TUI_VISUAL_PAGE_VERSION, big)
+                .normalize_and_validate()
+                .is_err()
         );
     }
 }

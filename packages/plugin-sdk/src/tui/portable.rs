@@ -50,10 +50,16 @@ mod tests;
 ///
 /// Version 4 carries each projection as a BMUX embedded plugin surface
 /// (`bmux.surface.embedded.v1`) instead of the removed portable presentation.
-/// Version 3 is not accepted.
-pub const TUI_FRONTEND_CONTRACT: &str = "bcode.tui.frontend/v4";
+///
+/// Version 5 adds page surfaces: a [`Projection`] may carry the page its surface mounts
+/// ([`super::PluginTuiPageSurface`]), which hosts render natively, keeping the projected
+/// scene as the renderer-neutral fallback; [`Request::PageMessage`] delivers what the page
+/// sends. Every version 4 operation keeps its meaning; a projection without a page is a
+/// version 4 projection. Producers and consumers share this codec, so version 4 peers are
+/// not accepted (the contract identity names the version).
+pub const TUI_FRONTEND_CONTRACT: &str = "bcode.tui.frontend/v5";
 /// Negotiated schema version for terminal surface operations.
-pub const TUI_FRONTEND_VERSION: u32 = 4;
+pub const TUI_FRONTEND_VERSION: u32 = 5;
 /// Owner named by the plugin surfaces a frontend projects. Hosts scope every
 /// identity to the activation they trust, never to this producer-supplied name.
 const FRONTEND_SURFACE_OWNER: &str = "bcode.frontend";
@@ -173,6 +179,11 @@ pub enum Request {
     Effects {
         resource: uuid::Uuid,
     },
+    /// A message the surface's mounted page sent (version 5).
+    PageMessage {
+        resource: uuid::Uuid,
+        message: super::PluginTuiPageMessage,
+    },
     Close {
         resource: uuid::Uuid,
     },
@@ -195,6 +206,9 @@ pub struct Projection {
     pub logical_height: u16,
     pub focused_rows: Option<std::ops::Range<u16>>,
     pub field: Option<FocusedTextFieldSnapshot>,
+    /// The page the surface mounts (version 5); `scene` stays its renderer-neutral fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<super::PluginTuiPageSurface>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -899,6 +913,7 @@ impl AuthorFrontend {
             | Request::Edit { resource, .. }
             | Request::EditStatus { resource }
             | Request::NavigationFinished { resource, .. }
+            | Request::PageMessage { resource, .. }
             | Request::Effects { resource } => *resource,
             _ => return Err(failure("invalid surface operation")),
         };
@@ -952,25 +967,7 @@ impl AuthorFrontend {
                 expected_revision,
                 edit,
                 ..
-            } => {
-                if surface.edit_pending || surface.revision != expected_revision {
-                    return Ok(Response::Edit(
-                        PluginTuiFocusedTextFieldEditResult::rejected(
-                            bcode_plugin_models::composer::ComposerValidationError::Stale,
-                        ),
-                    ));
-                }
-                let result = surface
-                    .implementation
-                    .apply_focused_text_field_edit_result(&edit, &surface.host);
-                surface.edit_pending = matches!(
-                    result.edit_result,
-                    super::FocusedTextFieldEditResult::Pending
-                        | super::FocusedTextFieldEditResult::Unknown
-                );
-                surface.dirty = true;
-                Ok(Response::Edit(result))
-            }
+            } => Ok(Self::edit(surface, expected_revision, &edit)),
             Request::EditStatus { .. } => Self::edit_status(surface),
             Request::NavigationFinished {
                 session_id, result, ..
@@ -981,6 +978,11 @@ impl AuthorFrontend {
                 surface.dirty = true;
                 Ok(Response::Applied)
             }
+            Request::PageMessage { message, .. } => {
+                let action = surface.implementation.page_message(&message, &surface.host);
+                surface.dirty = true;
+                Ok(Response::Action(action))
+            }
             Request::Effects { .. } => {
                 let action = surface.implementation.drain_effects(&surface.host).await;
                 if !matches!(action, PluginTuiAction::None) {
@@ -990,6 +992,28 @@ impl AuthorFrontend {
             }
             _ => Err(failure("invalid surface operation")),
         }
+    }
+
+    /// Apply one focused text field edit against the displayed revision.
+    fn edit(
+        surface: &mut Surface,
+        expected_revision: u64,
+        edit: &FocusedTextFieldEdit,
+    ) -> Response {
+        if surface.edit_pending || surface.revision != expected_revision {
+            return Response::Edit(PluginTuiFocusedTextFieldEditResult::rejected(
+                bcode_plugin_models::composer::ComposerValidationError::Stale,
+            ));
+        }
+        let result = surface
+            .implementation
+            .apply_focused_text_field_edit_result(edit, &surface.host);
+        surface.edit_pending = matches!(
+            result.edit_result,
+            super::FocusedTextFieldEditResult::Pending | super::FocusedTextFieldEditResult::Unknown
+        );
+        surface.dirty = true;
+        Response::Edit(result)
     }
 
     /// Observe the sole admitted edit without repeating its mutation or effects.
@@ -1112,6 +1136,7 @@ impl AuthorFrontend {
             logical_height,
             focused_rows,
             field: surface.implementation.focused_text_field(),
+            page: surface.implementation.page_surface(),
         })))
     }
 }

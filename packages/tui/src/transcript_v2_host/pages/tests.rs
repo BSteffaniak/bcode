@@ -26,7 +26,7 @@ fn keymap() -> BmuxKeyMap {
     BmuxKeyMap::from_config(&bcode_config::TuiConfig::default())
 }
 
-fn attached(at: Instant) -> TranscriptV2Host {
+fn attached_with(message: &str, at: Instant) -> TranscriptV2Host {
     let session = SessionId::new();
     let mut host = TranscriptV2Host::new();
     let update = host
@@ -49,7 +49,7 @@ fn attached(at: Instant) -> TranscriptV2Host {
         session,
         1,
         SessionEventKind::AssistantMessage {
-            text: MESSAGE.to_owned(),
+            text: message.to_owned(),
         },
     )];
     let result = TuiEffectResult::TranscriptV2HistoryLoaded {
@@ -131,7 +131,11 @@ fn press(host: &mut TranscriptV2Host, key: &str, at: Instant) -> TranscriptInput
 
 /// A host whose page has been laid out and painted.
 fn laid_out(at: Instant) -> (TranscriptV2Host, Painted) {
-    let mut host = attached(at);
+    laid_out_with(MESSAGE, at)
+}
+
+fn laid_out_with(message: &str, at: Instant) -> (TranscriptV2Host, Painted) {
+    let mut host = attached_with(message, at);
     let painted = paint(&mut host, at, GLOW);
     assert!(
         find(&painted, "laying out page").is_some(),
@@ -231,4 +235,228 @@ fn engine_failures_report_without_reaching_the_terminal() {
         .expect("layout");
     assert!(rendering.snapshot.error.is_none());
     assert!(rendering.snapshot.rows > 0);
+}
+
+// ---- live pages ------------------------------------------------------------------------------
+
+const LIVE: &str = "Live\n\n```page id=live title=Live\n<p id=out>idle</p>\n<button onclick=\"bcode.send('yes'); document.getElementById('out').textContent = 'clicked';\">Send</button>\n<input id=name>\n```\n";
+
+/// Run every started live job the way the runtime does; returns whether the transcript changed.
+fn run_live(host: &mut TranscriptV2Host, at: Instant) -> bool {
+    let mut changed = false;
+    for _ in 0..8 {
+        let work = host.drain_page_live_work();
+        if work.is_empty() {
+            break;
+        }
+        for work in work {
+            changed |= host.complete_page_live(work.run_blocking(), at);
+        }
+    }
+    changed
+}
+
+fn live_page(message: &str, at: Instant) -> (TranscriptV2Host, Painted) {
+    let (mut host, _) = laid_out_with(message, at);
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    (host, painted)
+}
+
+#[test]
+fn clicks_reach_scripted_pages_and_bcode_send_becomes_a_session_message() {
+    let at = Instant::now();
+    let (mut host, painted) = live_page(LIVE, at);
+    let button = find(&painted, "Send").expect("button painted");
+    click(&mut host, button, at);
+    assert!(host.page_focused());
+    assert!(run_live(&mut host, at), "the click changed the page");
+    let messages = host.take_page_messages();
+    assert_eq!(messages.len(), 1, "one message from the click");
+    assert_eq!(messages[0].page_id, "live");
+    assert_eq!(messages[0].text, "[page live sent]\nyes");
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "clicked").is_some(),
+        "the script changed the page"
+    );
+}
+
+#[test]
+fn keys_reach_focused_live_pages_and_esc_returns() {
+    let at = Instant::now();
+    let keys = "Keys\n\n```page id=keys\n<p id=out>keys:</p><script>document.addEventListener('keydown', function (event) { document.getElementById('out').textContent += event.key; });</script>\n```\n";
+    let (mut host, painted) = live_page(keys, at);
+    let text = find(&painted, "keys:").expect("page painted");
+    click(&mut host, text, at);
+    let _ = run_live(&mut host, at);
+    for key in ["h", "i"] {
+        assert_eq!(press(&mut host, key, at), TranscriptInputOutcome::Consumed);
+    }
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "keys:hi").is_some(), "keys reached the page");
+    // Without a focused text field, `p` still opens the panel; `esc` closes it and returns.
+    assert_eq!(press(&mut host, "p", at), TranscriptInputOutcome::Redraw);
+    let _ = press(&mut host, "escape", at);
+    let _ = press(&mut host, "escape", at);
+    assert!(!host.page_focused());
+}
+
+/// Typing into a form field (focus targets beyond links need the Blitz engine).
+#[cfg(feature = "html-pages")]
+#[test]
+fn keys_type_into_focused_page_fields_and_o_does_not_steal_them() {
+    let at = Instant::now();
+    let (mut host, painted) = live_page(LIVE, at);
+    let text = find(&painted, "idle").expect("page painted");
+    click(&mut host, text, at);
+    // Tab moves the page focus: the button, then the field.
+    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    let _ = run_live(&mut host, at);
+    for key in ["h", "o", "p"] {
+        assert_eq!(press(&mut host, key, at), TranscriptInputOutcome::Consumed);
+    }
+    assert!(
+        host.take_page_open_requests().is_empty(),
+        "o typed, not opened"
+    );
+    let _ = run_live(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "hop").is_some(),
+        "typed text shows in the field"
+    );
+    let _ = press(&mut host, "escape", at);
+    assert!(!host.page_focused());
+}
+
+#[test]
+fn messages_scripts_send_on_their_own_are_dropped_and_ticks_are_bounded() {
+    let at = Instant::now();
+    let auto = "Auto\n\n```page id=auto\n<p>auto</p><script>setTimeout(function () { bcode.send('auto'); }, 0); function frame() { requestAnimationFrame(frame); } requestAnimationFrame(frame);</script>\n```\n";
+    let (mut host, _) = live_page(auto, at);
+    let _ = host.schedule_markdown_visuals(policy(), at);
+    let _ = run_live(&mut host, at);
+    assert!(
+        host.take_page_messages().is_empty(),
+        "no user action: nothing is sent"
+    );
+    let notice = host.take_page_notice().unwrap_or_default();
+    assert!(notice.contains("ignored"), "{notice}");
+    // An animating page asks for its next tick, never sooner than the tick interval.
+    let deadline = host
+        .page_tick_deadline()
+        .expect("an animation frame is pending");
+    assert!(deadline >= at + live::MIN_TICK_INTERVAL);
+    host.page_tick();
+    assert!(
+        host.page_tick_deadline().is_none(),
+        "a running tick schedules the next"
+    );
+    let _ = run_live(&mut host, at);
+    assert!(host.page_tick_deadline().is_some());
+}
+
+#[test]
+fn page_scripts_run_only_when_configuration_allows_them() {
+    let page = bcode_page::fence_page_ref(
+        &bcode_page::fence::page_fences(
+            "```page\n<p id=x>static</p><script>document.getElementById('x').textContent = 'scripted';</script>\n```\n",
+        )[0],
+        &bcode_page_models::PagePolicy::default(),
+    );
+    let text = |scripts: bool| {
+        let worker = PageLayoutWorker::with_engine_config(
+            bmux_html::HtmlEngine::simulator(),
+            live::PageEngineConfig {
+                scripts,
+                ..live::PageEngineConfig::default()
+            },
+        );
+        let rendering = worker
+            .layout(&page, 40, true, false, &PageCancellation::default())
+            .expect("layout");
+        rendering
+            .snapshot
+            .runs
+            .iter()
+            .map(|run| run.text.clone())
+            .collect::<String>()
+    };
+    assert!(text(true).contains("scripted"));
+    assert!(text(false).contains("static"));
+    assert!(!text(false).contains("scripted"));
+}
+
+#[cfg(feature = "html-pages")]
+#[test]
+fn scripted_canvases_rasterize_as_islands_with_the_blitz_engine() {
+    let page = bcode_page::fence_page_ref(
+        &bcode_page::fence::page_fences(
+            "```page\n<h1>Chart</h1><canvas id=c width=80 height=40></canvas><script>var g = document.getElementById('c').getContext('2d'); g.fillStyle = '#3a6'; g.fillRect(0, 0, 80, 40);</script>\n```\n",
+        )[0],
+        &bcode_page_models::PagePolicy::default(),
+    );
+    let worker = PageLayoutWorker::with_engine(bmux_html::HtmlEngine::blitz());
+    let rendering = worker
+        .layout(&page, 60, true, true, &PageCancellation::default())
+        .expect("layout");
+    let island = rendering
+        .snapshot
+        .islands
+        .iter()
+        .find(|island| island.kind == bmux_html::models::IslandKind::Canvas)
+        .expect("a canvas island");
+    let raster = rendering
+        .rasters
+        .get(&island.id)
+        .expect("canvas rasterized");
+    assert!(
+        raster
+            .rgba
+            .chunks(4)
+            .any(|pixel| pixel[1] > 0x50 && pixel[3] > 0),
+        "the drawn fill is in the raster"
+    );
+}
+
+/// Keyboard activation of a focused button, repeatedly (focus targets beyond links need the
+/// Blitz engine).
+#[cfg(feature = "html-pages")]
+#[test]
+fn enter_activates_the_focused_button_every_time() {
+    let at = Instant::now();
+    let counter = "Count\n\n```page id=count\n<h2>Quick question</h2>\n<p>Clicks: <b id=n>0</b> <button onclick=\"var n = document.getElementById('n'); n.textContent = String(Number(n.textContent) + 1);\">Add</button></p>\n<form onsubmit=\"event.preventDefault(); bcode.send({color: document.getElementById('color').value});\"><label>Color <input id=color name=color></label> <button type=submit>Send</button></form>\n```\n";
+    let (mut host, painted) = live_page(counter, at);
+    let text = find(&painted, "Clicks").expect("page painted");
+    click(&mut host, text, at);
+    let _ = run_live(&mut host, at);
+    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    let _ = run_live(&mut host, at);
+    for _ in 0..3 {
+        assert_eq!(
+            press(&mut host, "enter", at),
+            TranscriptInputOutcome::Consumed
+        );
+        let _ = run_live(&mut host, at);
+        let _ = paint(&mut host, at, GLOW);
+        // Ticks between key presses leave the page's focus alone.
+        let _ = host.schedule_markdown_visuals(policy(), at);
+        host.page_tick();
+        let _ = run_live(&mut host, at);
+        let _ = paint(&mut host, at, GLOW);
+    }
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "Clicks: 3").is_some(), "three activations");
+    // The next field takes typing, and enter submits its form through the bridge.
+    assert_eq!(press(&mut host, "tab", at), TranscriptInputOutcome::Redraw);
+    for key in ["r", "e", "d", "enter"] {
+        let _ = press(&mut host, key, at);
+        let _ = run_live(&mut host, at);
+    }
+    let messages = host.take_page_messages();
+    assert_eq!(messages.len(), 1);
+    assert!(messages[0].text.contains("\"red\""), "{}", messages[0].text);
 }
