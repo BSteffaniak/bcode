@@ -266,10 +266,15 @@ impl ReviewSurface {
     }
 }
 
-/// The policy of a guide page: no scripts, no network, opened in a browser.
-const fn guide_page_policy() -> bcode_page::models::PagePolicy {
+/// The policy of a guide page opened in a browser: its sections' scripts run as `[page] js`
+/// allows (the same setting the guide panel follows), and it reaches no network.
+fn guide_page_policy() -> bcode_page::models::PagePolicy {
     bcode_page::models::PagePolicy {
-        js: bcode_page::models::ScriptPolicy::Off,
+        js: if crate::guide::html_body::scripts_enabled() {
+            bcode_page::models::ScriptPolicy::On
+        } else {
+            bcode_page::models::ScriptPolicy::Off
+        },
         network: bcode_page::models::NetworkPolicy::Deny,
         storage: bcode_page::models::StoragePolicy::Memory,
         open: bcode_page::models::PageOpen::Browser,

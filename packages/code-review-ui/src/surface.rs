@@ -2904,6 +2904,11 @@ impl ReviewSurface {
         if let Some(action) = self.timeline_key(stroke, host) {
             return action;
         }
+        if self.focus == Focus::Guide
+            && let Some(action) = self.guide_page_key(stroke, host)
+        {
+            return action;
+        }
         // Panel keys work from the text inputs inside panels too (the file filter, the
         // composer, search), which otherwise take every key.
         if matches!(self.focus, Focus::Composer | Focus::Search | Focus::Filter)
@@ -6280,6 +6285,9 @@ impl View for ReviewSurface {
                 }
                 Action::Redraw
             }
+            Event::Paste(text) if self.focus == Focus::Guide && self.guide_page_paste(text) => {
+                Action::None
+            }
             Event::Paste(text) if self.focus == Focus::Search => {
                 self.search_paste(text);
                 Action::Redraw
@@ -6340,6 +6348,7 @@ impl View for ReviewSurface {
             return Action::Redraw;
         }
         let mut changed = self.drain(host);
+        changed |= self.apply_guide_activations(host);
         changed |= self.check_gutter_room();
         changed |= self.flush_clipboard(host);
         changed |= self.flush_conversations(host);

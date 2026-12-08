@@ -267,7 +267,7 @@ fn an_html_body_waits_for_its_layout_without_blocking_the_draw() {
         panic!("laid out");
     };
     assert!(
-        matches!(html.shown(&body, 30, true, &queue), Shown::Pending { rows } if rows == snapshot.rows),
+        matches!(html.shown(&body, 30, true, &queue), Shown::Pending { rows } if rows == snapshot.snapshot.rows),
         "another width keeps the last height while it lays out"
     );
     let unavailable = GuideHtml::with(None);

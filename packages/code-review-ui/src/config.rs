@@ -126,6 +126,8 @@ pub struct LoadedConfig {
     pub guide: bcode_code_review::guide::config::GuideConfig,
     /// How sessions step into and out of permission bypass (`[permissions]`).
     pub permissions: bcode_config::PermissionsConfig,
+    /// How HTML pages and HTML guide sections run (`[page]`): scripts and resource bounds.
+    pub page: bcode_config::PageConfig,
     /// bcode's diff layout preference (`[tui.diff_viewer]`), when configured.
     pub diff_layout: Option<DiffLayout>,
     /// Configured theme selection (`[tui.theme]`).
@@ -319,6 +321,14 @@ pub fn from_table(bcode: &toml::Table, config_dir: PathBuf) -> LoadedConfig {
             Err(error) => loaded
                 .diagnostics
                 .push(format!("permissions: {}", first_line(&error.to_string()))),
+        }
+    }
+    if let Some(page) = lookup(bcode, &["page"]) {
+        match page.clone().try_into() {
+            Ok(page) => loaded.page = page,
+            Err(error) => loaded
+                .diagnostics
+                .push(format!("page: {}", first_line(&error.to_string()))),
         }
     }
     if let Some(value) = lookup(bcode, &["plugins", "config", PLUGIN_ID]) {

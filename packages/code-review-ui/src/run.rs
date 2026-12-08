@@ -301,6 +301,7 @@ pub fn build_app(options: RunOptions) -> Result<App, RunError> {
         .resolve(TerminalCapabilities::detect().color_depth);
     loaded.view.color_depth = Some(color_depth);
     crate::rows::set_markdown_html(loaded.markdown_html);
+    crate::guide::html_body::configure(&loaded.page);
     let keymap = crate::keymap::registry(loaded.keybindings.clone())
         .map_err(|error| RunError::Keymap(format!("invalid review keybindings: {error}")))?;
     let mut diagnostics = loaded.diagnostics.clone();
@@ -425,7 +426,8 @@ type Commit = fn(&mut App, &HitMap, &FocusTrap);
 /// Presents frames to the terminal: through an output thread over a separate nonblocking
 /// descriptor of the terminal where the platform allows it, so a slow terminal never blocks
 /// input handling (the runtime draws the latest state once the previous frame is delivered,
-/// so frames superseded meanwhile are never written), else directly to stdout.
+/// so frames superseded meanwhile are never written), else directly to stdout. Terminals that
+/// show images present cells and images together directly to stdout.
 ///
 /// Both move rows with terminal scroll regions when the review list scrolls, with left/right
 /// margins on terminals known to support them, so a scroll writes only the rows it reveals.
@@ -433,15 +435,32 @@ enum AppPresenter {
     #[cfg(unix)]
     Async(Box<bmux_tui_runtime::AsyncTerminalPresenter<TtyOutput, Render, Commit>>),
     Blocking(Box<bmux_tui_runtime::TerminalPresenter<std::io::Stdout, Render>>),
+    /// Terminals that show images: cells and images commit through one flush to stdout.
+    Images(Box<bmux_tui_runtime::ImageTerminalPresenter<std::io::Stdout, Render>>),
 }
 
 impl AppPresenter {
-    fn new(area: Rect, depth: TerminalColorDepth) -> Self {
+    fn new(
+        area: Rect,
+        depth: TerminalColorDepth,
+        images: Option<bmux_image::host_caps::HostImageCapabilities>,
+    ) -> Self {
         let acceleration = if TerminalCapabilities::left_right_margins() {
             ScrollRegionAcceleration::AutoWithMargins
         } else {
             ScrollRegionAcceleration::Auto
         };
+        if let Some(capabilities) = images {
+            let mut terminal = Terminal::new(std::io::stdout(), area);
+            terminal.set_scroll_region_acceleration(acceleration);
+            terminal.set_color_depth(depth);
+            return Self::Images(Box::new(bmux_tui_runtime::ImageTerminalPresenter::new(
+                terminal,
+                paint as Render,
+                capabilities,
+                bmux_image::ImageConfig::default(),
+            )));
+        }
         #[cfg(unix)]
         if let Ok(output) = TtyOutput::open() {
             let mut terminal = Terminal::new(Vec::new(), area);
@@ -471,6 +490,19 @@ macro_rules! forward {
             #[cfg(unix)]
             Self::Async($presenter) => $call,
             Self::Blocking($presenter) => $call,
+            Self::Images($presenter) => $call,
+        }
+    };
+}
+
+/// Forward a fallible presenter call, reporting image presentation errors as I/O errors.
+macro_rules! forward_io {
+    ($self:ident, $presenter:ident => $call:expr) => {
+        match $self {
+            #[cfg(unix)]
+            Self::Async($presenter) => $call,
+            Self::Blocking($presenter) => $call,
+            Self::Images($presenter) => $call.map_err(image_error),
         }
     };
 }
@@ -487,14 +519,14 @@ impl bmux_tui_runtime::Presenter<App> for AppPresenter {
     }
 
     fn present(&mut self, program: &mut App) -> std::io::Result<bmux_tui_runtime::PresentReport> {
-        forward!(self, presenter => presenter.present(program))
+        forward_io!(self, presenter => presenter.present(program))
     }
 
     fn start_present(
         &mut self,
         program: &mut App,
     ) -> std::io::Result<Option<bmux_tui_runtime::PresentReport>> {
-        forward!(self, presenter => presenter.start_present(program))
+        forward_io!(self, presenter => presenter.start_present(program))
     }
 
     fn poll_present(
@@ -502,7 +534,14 @@ impl bmux_tui_runtime::Presenter<App> for AppPresenter {
         cx: &mut std::task::Context<'_>,
         program: &mut App,
     ) -> std::task::Poll<std::io::Result<bmux_tui_runtime::PresentReport>> {
-        forward!(self, presenter => presenter.poll_present(cx, program))
+        match self {
+            #[cfg(unix)]
+            Self::Async(presenter) => presenter.poll_present(cx, program),
+            Self::Blocking(presenter) => presenter.poll_present(cx, program),
+            Self::Images(presenter) => presenter
+                .poll_present(cx, program)
+                .map(|result| result.map_err(image_error)),
+        }
     }
 
     fn cancel_present(&mut self) {
@@ -530,7 +569,20 @@ impl bmux_tui_runtime::Presenter<App> for AppPresenter {
             Self::Blocking(presenter) => {
                 bmux_tui_runtime::Presenter::<App>::restore(presenter.as_mut()).await
             }
+            Self::Images(presenter) => {
+                bmux_tui_runtime::Presenter::<App>::restore(presenter.as_mut())
+                    .await
+                    .map_err(image_error)
+            }
         }
+    }
+}
+
+/// An image presentation failure as an I/O error.
+fn image_error(error: bmux_tui_runtime::ImagePresentationError) -> std::io::Error {
+    match error {
+        bmux_tui_runtime::ImagePresentationError::Io(error) => error,
+        error @ bmux_tui_runtime::ImagePresentationError::Image(_) => std::io::Error::other(error),
     }
 }
 
@@ -583,7 +635,16 @@ async fn session(app: App, target: &WakeTarget) -> Result<App, RunError> {
     let terminal_error = |error: std::io::Error| RunError::Terminal(error.to_string());
     let guard = TerminalGuard::enter(std::io::stdout()).map_err(terminal_error)?;
     let size = terminal_size().map_err(terminal_error)?;
-    let presenter = AppPresenter::new(Rect::new(0, 0, size.width, size.height), app.color_depth);
+    // Terminals that show images get the image presenter, and HTML guide sections draw their
+    // images, SVG and canvases there; elsewhere those show their alt text.
+    let images = Some(bmux_image::host_caps::detect_from_env())
+        .filter(bmux_image::host_caps::HostImageCapabilities::any_supported);
+    crate::guide::html_body::set_graphics(images.is_some());
+    let presenter = AppPresenter::new(
+        Rect::new(0, 0, size.width, size.height),
+        app.color_depth,
+        images,
+    );
     app.wake_pending.store(false, Ordering::Release);
     let reporter = app
         .appearance

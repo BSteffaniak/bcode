@@ -25,9 +25,10 @@
 //!
 //! [`PeekView`] shows cited code outside the review read-only in the document's place.
 
-use super::html_body::{BodyLink, GuideHtml, HtmlBody, Shown, anchor_row, link_at};
+use super::html_body::{BodyLink, GuideHtml, HtmlBody, RenderKey, Shown, anchor_row, link_at};
 use crate::theme::ReviewTheme;
-use bmux_html_models::{CellPoint, LayoutSnapshot};
+use bcode_page_engine::PageRendering;
+use bmux_html_models::CellPoint;
 use bmux_html_view::{HtmlView, HtmlViewOptions, HtmlViewState, PageColors};
 use bmux_tui::component::{
     Component, ComponentRevision, Constraints, EventCx, LayoutCx, LayoutId, LayoutNode, LogicalSize,
@@ -43,7 +44,6 @@ use bmux_tui_components::panel_group::{
     PanelGroupPolicy, PanelGroupResizePolicy, PanelGroupState, PanelSize,
 };
 use std::cell::{Cell, RefCell};
-use std::sync::Arc;
 
 /// Narrower than this, the panel shows only the outline's numbers and titles.
 pub const OUTLINE_ONLY_WIDTH: u16 = 24;
@@ -65,6 +65,13 @@ pub enum PanelClick {
     Section(usize),
     /// Show this citation.
     Citation(String),
+    /// A click on an HTML body that takes input, at this cell of its document.
+    Page {
+        /// The body's layout.
+        key: RenderKey,
+        /// The clicked document cell.
+        point: CellPoint,
+    },
     /// Go to this file (at this line), from a file link of an HTML body.
     File(String, Option<u32>),
     /// Open this web address, from a link of an HTML body.
@@ -114,7 +121,8 @@ enum BodyRow {
     Line(Line, Option<PanelClick>),
     /// Row `row` of a laid-out HTML body.
     Html {
-        snapshot: Arc<LayoutSnapshot>,
+        key: RenderKey,
+        rendering: PageRendering,
         row: u32,
     },
 }
@@ -130,10 +138,18 @@ pub enum LayoutRunner<'a> {
 }
 
 impl LayoutRunner<'_> {
-    fn run(self, task: Box<dyn FnOnce() + Send>) {
+    /// Run `task`.
+    pub fn run(self, task: Box<dyn FnOnce() + Send>) {
         match self {
             Self::Host(host) => host.spawn_blocking(task),
             Self::Now => task(),
+        }
+    }
+
+    /// Ask for a frame after `delay` (a scripted body's next tick).
+    fn redraw_after(self, delay: std::time::Duration) {
+        if let Self::Host(host) = self {
+            host.request_redraw_after(delay);
         }
     }
 }
@@ -557,19 +573,25 @@ impl<'a> GuidePanelView<'a> {
             )
         });
         match shown {
-            Shown::Ready(snapshot) => {
+            Shown::Ready(rendering) => {
                 let first = rows.len();
+                let key = RenderKey {
+                    body: body.key.clone(),
+                    width: u16::try_from(width).unwrap_or(u16::MAX),
+                    dark: self.html.is_some_and(|lane| lane.dark),
+                };
                 if let Some(part) = &body.anchor
-                    && let Some(row) = anchor_row(&snapshot, part)
+                    && let Some(row) = anchor_row(&rendering.snapshot, part)
                 {
                     *anchor = Some((
                         format!("{}#{part}", body.key),
                         first + usize::try_from(row).unwrap_or(usize::MAX),
                     ));
                 }
-                for row in 0..snapshot.rows {
+                for row in 0..rendering.snapshot.rows {
                     rows.push(BodyRow::Html {
-                        snapshot: Arc::clone(&snapshot),
+                        key: key.clone(),
+                        rendering: rendering.clone(),
                         row,
                     });
                 }
@@ -630,12 +652,24 @@ impl<'a> GuidePanelView<'a> {
         }
     }
 
-    /// What clicking body row `row` at column `x` does.
-    fn row_click(row: &BodyRow, x: u16) -> Option<PanelClick> {
+    /// What clicking body row `row` at column `x` does: a body that takes input gets the
+    /// click; otherwise its link under the click acts.
+    fn row_click(&self, row: &BodyRow, x: u16) -> Option<PanelClick> {
         match row {
             BodyRow::Line(_, action) => action.clone(),
-            BodyRow::Html { snapshot, row } => {
-                match link_at(snapshot, CellPoint::new(u32::from(x), *row))? {
+            BodyRow::Html {
+                key,
+                rendering,
+                row,
+            } => {
+                let point = CellPoint::new(u32::from(x), *row);
+                if self.html.is_some_and(|lane| lane.cache.is_live(key)) {
+                    return Some(PanelClick::Page {
+                        key: key.clone(),
+                        point,
+                    });
+                }
+                match link_at(&rendering.snapshot, point)? {
                     BodyLink::Citation(id) => Some(PanelClick::Citation(id)),
                     BodyLink::File(path, line) => Some(PanelClick::File(path, line)),
                     BodyLink::Web(url) => Some(PanelClick::Web(url)),
@@ -652,40 +686,119 @@ impl<'a> GuidePanelView<'a> {
         options
     }
 
-    /// Paint row `row` of an HTML body at panel row `y`, with a hit region per citation link
-    /// on it.
-    fn paint_html_row(
+    /// Paint `rows` rows of an HTML body from its row `first` at panel row `y`: one view, so
+    /// its images are placed whole and clipped to what shows, with a hit region per citation
+    /// link on those rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one run of rows: where it is painted and which rows of which rendering"
+    )]
+    fn paint_html_rows(
         &self,
         cx: &mut PaintCx<'_, '_>,
-        snapshot: &LayoutSnapshot,
-        row: u32,
+        key: &RenderKey,
+        rendering: &PageRendering,
+        first: u32,
+        rows: u16,
         y: u16,
         width: u16,
     ) {
+        let focus = self
+            .html
+            .and_then(|lane| lane.cache.focused())
+            .filter(|(focused, _)| focused == key)
+            .and_then(|(_, node)| node);
         let state = HtmlViewState {
-            scroll_row: row,
-            focus: None,
+            scroll_row: first,
+            focus,
         };
-        let options = self.view_options();
+        let mut options = self.view_options();
+        options.graphics = super::html_body::graphics();
+        let snapshot = &rendering.snapshot;
         cx.paint_component(
-            &HtmlView::new(snapshot, &state, &options),
-            Rect::new(0, y, width, 1),
+            &HtmlView::new(snapshot, &state, &options).with_rasters(&rendering.rasters),
+            Rect::new(0, y, width, rows),
         );
+        let shown = first..first.saturating_add(u32::from(rows));
         for link in &snapshot.links {
             let Some(BodyLink::Citation(id)) = super::html_body::link_target(&link.href) else {
                 continue;
             };
-            for rect in link.rects.iter().filter(|rect| rect.rows().contains(&row)) {
-                let start = u16::try_from(rect.col).unwrap_or(u16::MAX).min(width);
-                let end = u16::try_from(rect.right()).unwrap_or(u16::MAX).min(width);
-                if end > start {
-                    self.hit(
-                        cx,
-                        &format!("cite.{id}"),
-                        Rect::new(start, y, end - start, 1),
-                    );
+            for rect in &link.rects {
+                for row in rect.rows().filter(|row| shown.contains(row)) {
+                    let start = u16::try_from(rect.col).unwrap_or(u16::MAX).min(width);
+                    let end = u16::try_from(rect.right()).unwrap_or(u16::MAX).min(width);
+                    let at = y + u16::try_from(row - first).unwrap_or(u16::MAX);
+                    if end > start {
+                        self.hit(
+                            cx,
+                            &format!("cite.{id}"),
+                            Rect::new(start, at, end - start, 1),
+                        );
+                    }
                 }
             }
+        }
+    }
+
+    /// Paint body rows `scroll..` into `rows` panel rows from panel row `top`: lines with
+    /// their citation hit regions, and each visible run of an HTML body's rows as one view;
+    /// then pump the visible bodies' live work.
+    fn paint_body_rows(
+        &self,
+        cx: &mut PaintCx<'_, '_>,
+        body: &[BodyRow],
+        scroll: usize,
+        (top, rows): (u16, u16),
+        width: u16,
+    ) {
+        let row_rect = |y: u16| LocalRect::new(0, i64::from(y), width, 1);
+        let shown: Vec<&BodyRow> = body.iter().skip(scroll).take(usize::from(rows)).collect();
+        let mut visible: Vec<RenderKey> = Vec::new();
+        let mut offset = 0;
+        while let Some(row) = shown.get(offset) {
+            let y = top + u16::try_from(offset).unwrap_or(u16::MAX);
+            match row {
+                BodyRow::Line(line, action) => {
+                    cx.write_line(row_rect(y), line);
+                    if let Some(PanelClick::Citation(id)) = action {
+                        self.hit(cx, &format!("cite.{id}"), Rect::new(0, y, width, 1));
+                    }
+                    offset += 1;
+                }
+                BodyRow::Html {
+                    key,
+                    rendering,
+                    row,
+                } => {
+                    // The run of this body's rows that shows.
+                    let run = shown[offset..]
+                        .iter()
+                        .take_while(
+                            |next| matches!(next, BodyRow::Html { key: other, .. } if other == key),
+                        )
+                        .count();
+                    self.paint_html_rows(
+                        cx,
+                        key,
+                        rendering,
+                        *row,
+                        u16::try_from(run).unwrap_or(u16::MAX),
+                        y,
+                        width,
+                    );
+                    if !visible.contains(key) {
+                        visible.push(key.clone());
+                    }
+                    offset += run.max(1);
+                }
+            }
+        }
+        if let Some(lane) = self.html {
+            lane.cache
+                .pump(&visible, &|task| lane.runner.run(task), &|delay| {
+                    lane.runner.redraw_after(delay);
+                });
         }
     }
 
@@ -721,7 +834,7 @@ impl<'a> GuidePanelView<'a> {
         let (body, _) = self.section_rows(usize::from(width));
         let scroll = self.clamped_scroll(body.len(), rows.saturating_sub(1));
         body.get(scroll + usize::from(y - top - 1))
-            .and_then(|row| Self::row_click(row, x))
+            .and_then(|row| self.row_click(row, x))
     }
 
     fn hit(&self, cx: &mut PaintCx<'_, '_>, name: &str, rect: Rect) {
@@ -847,25 +960,7 @@ impl Component for GuidePanelView<'_> {
             let (body, anchor) = self.section_rows(cells);
             self.follow_anchor(anchor.as_ref(), body.len(), body_rows);
             let scroll = self.clamped_scroll(body.len(), body_rows);
-            for (offset, row) in body
-                .iter()
-                .skip(scroll)
-                .take(usize::from(body_rows))
-                .enumerate()
-            {
-                let y = top + 1 + u16::try_from(offset).unwrap_or(u16::MAX);
-                match row {
-                    BodyRow::Line(line, action) => {
-                        cx.write_line(row_rect(y), line);
-                        if let Some(PanelClick::Citation(id)) = action {
-                            self.hit(cx, &format!("cite.{id}"), Rect::new(0, y, width, 1));
-                        }
-                    }
-                    BodyRow::Html { snapshot, row } => {
-                        self.paint_html_row(cx, snapshot, *row, y, width);
-                    }
-                }
-            }
+            self.paint_body_rows(cx, &body, scroll, (top + 1, body_rows), width);
         }
         cx.push_damage(LocalRect::new(0, 0, width, height));
     }

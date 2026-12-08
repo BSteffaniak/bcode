@@ -24,6 +24,8 @@ bcode_keymap = { workspace = true }
 bcode_markdown_render = { workspace = true }
 bcode_model = { workspace = true }
 bcode_page = { workspace = true }
+bcode_page_engine = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }
 bcode_session_view_models = { workspace = true }
@@ -35,6 +37,7 @@ bmux_color = { workspace = true }
 bmux_html = { workspace = true }
 bmux_html_models = { workspace = true }
 bmux_html_view = { workspace = true }
+bmux_image = { workspace = true }
 bmux_keyboard = { workspace = true }
 bmux_text_edit = { workspace = true }
 bmux_tui = { workspace = true, features = ["terminal-io"] }
@@ -66,7 +69,7 @@ bmux_tui_components = { workspace = true, features = [
     "tree-view",
     "virtual-list",
 ] }
-bmux_tui_runtime = { workspace = true, features = ["terminal-io"] }
+bmux_tui_runtime = { workspace = true, features = ["all-protocols", "terminal-io"] }
 clap = { workspace = true, features = ["derive", "std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true }
@@ -78,16 +81,23 @@ tokio = { workspace = true, features = [
     "time",
 ] }
 toml = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 bcode_agent_policy          = { workspace = true }
 bcode_code_review           = { workspace = true, features = ["testing"] }
 bcode_default_agents_plugin = { workspace = true }
-bmux_html                   = { workspace = true, features = ["simulator"] }
+bmux_html                   = { workspace = true, features = ["quickjs", "simulator"] }
 tempfile                    = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
-# Lay HTML guide sections out with the Blitz engine (without it they show their text).
-html-pages = ["bmux_html/blitz", "bmux_html/resvg"]
+# Lay HTML guide sections out and run their scripts with the built-in page engine (without it
+# they show their text).
+html-pages = [
+    "bcode_page_engine/html-pages",
+    "bmux_html/blitz",
+    "bmux_html/resvg",
+    "bmux_html/vello",
+]

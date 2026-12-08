@@ -15,6 +15,7 @@
 use super::{Focus, ReviewSurface, annotate};
 use crate::action::Action;
 use crate::context::UiContext;
+use crate::guide::html_body::{BodyLink, GuideActivation};
 use crate::guide::panel::{self, PanelClick, PanelModel, Peek, Placement};
 use crate::guide::{CiteTarget, GuideLoad, GuideLoaded, GuideMarks};
 use crate::loader::Message;
@@ -29,7 +30,7 @@ use bcode_code_review_models::{
     ListGuideVersionsRequest, ListReviewGuidesRequest, ListReviewGuidesResponse, ResolvedSource,
     ReviewLineInterval, ReviewLineSide, RevisionRef,
 };
-use bmux_keyboard::KeyStroke;
+use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::geometry::Rect;
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::pane::PaneState;
@@ -1416,6 +1417,102 @@ impl ReviewSurface {
         }
     }
 
+    /// Keys of an HTML body that takes input: `esc` gives the keys back to the guide, `tab` /
+    /// `shift+tab` move the body's focus, and keys a page understands go to it. `None` when no
+    /// body has the keys, or for keys the body leaves to the guide.
+    pub(super) fn guide_page_key(&self, stroke: KeyStroke, host: &UiContext) -> Option<Action> {
+        let (key, _) = self.guide.html.focused()?;
+        let runner = self.guide_layout_runner();
+        let spawn = |task| runner.run(task);
+        let plain = stroke.modifiers.is_empty();
+        match stroke.key {
+            KeyCode::Escape => {
+                self.guide.html.focus(None);
+                return Some(Action::Redraw);
+            }
+            KeyCode::Tab if plain => {
+                self.guide.html.step_focus(false, &spawn);
+                return Some(Action::Redraw);
+            }
+            KeyCode::Tab if stroke.modifiers.shift => {
+                self.guide.html.step_focus(true, &spawn);
+                return Some(Action::Redraw);
+            }
+            _ => {}
+        }
+        // Scrolling the section keeps working unless a text field takes the keys.
+        if !self.guide.html.typing()
+            && host
+                .keymap_action(GUIDE_SCOPE, stroke)
+                .is_some_and(|action| action.contains("page") || action.contains("scroll"))
+        {
+            return None;
+        }
+        let event = bcode_page_engine::live::dom_key(stroke)?;
+        self.guide.html.input(key, event, &spawn);
+        Some(Action::None)
+    }
+
+    /// A paste while an HTML body takes input goes to it as text. Returns whether it did.
+    pub(super) fn guide_page_paste(&self, text: &str) -> bool {
+        let Some((key, _)) = self.guide.html.focused() else {
+            return false;
+        };
+        let runner = self.guide_layout_runner();
+        self.guide.html.input(
+            key,
+            bmux_html_models::InputEvent::Text {
+                text: text.to_owned(),
+            },
+            &|task| runner.run(task),
+        );
+        true
+    }
+
+    /// Act on what the user's input activated in HTML bodies: citations drive the diff, files
+    /// open, web links open in the browser, and messages go to the review assistant. Returns
+    /// whether anything happened.
+    pub(super) fn apply_guide_activations(&mut self, host: &UiContext) -> bool {
+        let activations = self.guide.html.take_activations();
+        if activations.is_empty() {
+            return false;
+        }
+        for activation in activations {
+            match activation {
+                GuideActivation::Link(BodyLink::Citation(id)) => {
+                    self.guide
+                        .clicks
+                        .borrow_mut()
+                        .push(PanelClick::Citation(id));
+                }
+                GuideActivation::Link(BodyLink::File(path, line)) => {
+                    self.guide
+                        .clicks
+                        .borrow_mut()
+                        .push(PanelClick::File(path, line));
+                }
+                GuideActivation::Link(BodyLink::Web(url)) => {
+                    self.guide.clicks.borrow_mut().push(PanelClick::Web(url));
+                }
+                GuideActivation::Message(message) => {
+                    self.link
+                        .requests
+                        .push(crate::assistant::LinkRequest::Message {
+                            text: message.text,
+                            send: true,
+                        });
+                    self.set_status(
+                        format!("{} sent a message to the assistant", message.title),
+                        StatusSeverity::Info,
+                    );
+                }
+                GuideActivation::Notice(text) => self.set_status(text, StatusSeverity::Info),
+            }
+        }
+        self.after_guide_event(host);
+        true
+    }
+
     /// Apply the clicks the panel collected.
     pub(super) fn after_guide_event(&mut self, host: &UiContext) -> bool {
         self.keep_guide_split();
@@ -1423,6 +1520,13 @@ impl ReviewSurface {
         let changed = !clicks.is_empty();
         for click in clicks {
             self.focus = Focus::Guide;
+            if matches!(
+                click,
+                PanelClick::Section(_) | PanelClick::Previous | PanelClick::Next
+            ) {
+                // Moving to another section gives the keys back to the guide.
+                self.guide.html.focus(None);
+            }
             match click {
                 PanelClick::Section(entry) => {
                     let cite = self.guide.state.active.as_ref().and_then(|active| {
@@ -1446,6 +1550,15 @@ impl ReviewSurface {
                     if let Some((entry, cite)) = found {
                         self.guide_show(entry, Some(cite), host);
                     }
+                }
+                PanelClick::Page { key, point } => {
+                    let runner = self.guide_layout_runner();
+                    self.guide.html.focus(Some(key.clone()));
+                    self.guide.html.input(
+                        key,
+                        bmux_html_models::InputEvent::Click { point },
+                        &|task| runner.run(task),
+                    );
                 }
                 PanelClick::File(path, line) => self.guide_open_file(&path, line, host),
                 PanelClick::Web(url) => {
