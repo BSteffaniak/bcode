@@ -87,3 +87,50 @@ cargo xtask smoke-test-tesseract --binary target/debug/bcode
 ```
 
 Packaging writes `bcode-runtimes/tesseract/manifest.json` next to the binary. The smoke test loads bundled runtimes, initializes Tesseract with bundled tessdata, checks invalid-version errors, and OCRs an in-memory `TEST` fixture. Without a runtime tree beside the binary, `smoke-test-tesseract` instead OCRs a fixture through the binary's statically bundled OCR plugin.
+
+## Structured recognition
+
+Linked builds (static bundled, system, vendored) also expose words and lines with bounding boxes
+and confidences, and can restrict recognition to a rectangle:
+
+```rust
+use bcode_tesseract_ocr::{BoundingBox, DetailedOptions, PageSegMode};
+
+let page = engine.recognize_detailed(image, &DetailedOptions {
+    page_seg_mode: Some(PageSegMode::Auto),
+    source_ppi: Some(300),
+    rectangle: Some(BoundingBox { left: 0, top: 0, right: width, bottom: height / 10 }),
+    ..DetailedOptions::default()
+})?;
+for line in &page.lines {
+    println!("{:?} {:.0}% {}", line.bbox, line.confidence, line.text());
+}
+```
+
+## Leptonica document cleanup
+
+`bcode_tesseract_ocr::leptonica` wraps the Leptonica image operations that matter before OCR of
+photographed pages, on owned 8-bit grayscale buffers (`GrayImage`): `background_normalize`,
+`contrast_normalize`, `sauvola_binarize`, `deskew`, and `dewarp` (text-line page-curl model).
+
+## Android
+
+Static bundled builds cross-compile for Android `arm64-v8a` and `x86_64` with
+[cargo-ndk](https://github.com/bbqsrc/cargo-ndk):
+
+```sh
+export ANDROID_NDK_HOME=/path/to/ndk
+cargo ndk -t arm64-v8a -P 29 build -p bcode_tesseract_ocr --features bundled-tesseract
+```
+
+* The CMake builds use the NDK's `android.toolchain.cmake` with `ANDROID_ABI` derived from the
+  Rust target and `ANDROID_PLATFORM` from `ANDROID_PLATFORM` or cargo-ndk's `-P` (default 24).
+* `BCODE_ANDROID_STL` selects `c++_shared` (default; ship the NDK's `libc++_shared.so` in the
+  APK's `jniLibs/<abi>/`) or `c++_static`.
+* 32-bit ARM is unsupported: Tesseract needs the NDK `cpu_features` library there.
+* Set `BCODE_TESSDATA_PREFIX` to skip embedding tessdata and load traineddata from an app
+  directory via `InitOptions::datapath`.
+* If a host build dependency fails to compile with the NDK's clang, point the host compiler at
+  the system one (`CC_x86_64_unknown_linux_gnu=cc`).
+* `artifact-resources` (enabled by `bundled-tesseract-dynamic`) is the only feature that pulls in
+  `bcode_plugin_sdk`; mobile builds leave it off.

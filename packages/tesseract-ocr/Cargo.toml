@@ -11,7 +11,7 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
-bcode_plugin_sdk    = { workspace = true }
+bcode_plugin_sdk    = { workspace = true, optional = true }
 bcode_tesseract_sys = { workspace = true, default-features = false }
 dunce               = { workspace = true }
 libloading          = { workspace = true, features = ["std"] }
@@ -22,6 +22,9 @@ toml                = { workspace = true }
 tempfile = { workspace = true }
 
 [features]
+# Resolve bundled dynamic runtimes from the bcode artifact's resources
+# (pulls in bcode_plugin_sdk; not needed for statically linked or mobile builds).
+artifact-resources = ["dep:bcode_plugin_sdk"]
 bundled-tesseract = ["bundled-tesseract-default"]
 bundled-tesseract-all = [
     "bundled-tesseract-dynamic",
@@ -30,11 +33,11 @@ bundled-tesseract-all = [
     "bundled-tesseract-v5-5-2",
 ]
 bundled-tesseract-default = ["bundled-tesseract-v5-5-2"]
-bundled-tesseract-dynamic = ["bcode_tesseract_sys/bundled-tesseract-dynamic"]
+bundled-tesseract-dynamic = ["artifact-resources", "bcode_tesseract_sys/bundled-tesseract-dynamic"]
 bundled-tesseract-latest = ["bundled-tesseract-v5-5-2"]
 bundled-tesseract-v5-3-4 = ["bcode_tesseract_sys/bundled-tesseract-v5-3-4"]
 bundled-tesseract-v5-5-1 = ["bcode_tesseract_sys/bundled-tesseract-v5-5-1"]
 bundled-tesseract-v5-5-2 = ["bcode_tesseract_sys/bundled-tesseract-v5-5-2"]
 default = []
-fail-on-warnings = ["bcode_tesseract_sys/fail-on-warnings"]
+fail-on-warnings = ["bcode_plugin_sdk?/fail-on-warnings", "bcode_tesseract_sys/fail-on-warnings"]
 system-tesseract = ["bcode_tesseract_sys/system-tesseract"]

@@ -2,7 +2,7 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-use bcode_plugin_sdk::path::display_from_current_dir;
+use bcode_tesseract_ocr::display_from_current_dir;
 use bcode_tesseract_ocr::{
     ImageView, PageSegMode, RuntimeSelection, TesseractEngine, TesseractRuntime,
     available_bundled_versions, embedded_languages,
@@ -18,7 +18,7 @@ fn main() -> bcode_tesseract_ocr::Result<()> {
     let default_runtime = TesseractRuntime::load_default()?;
     let tessdata = default_runtime.tessdata_dir().map_or_else(
         || format!("embedded tessdata: {}", embedded_languages().join(", ")),
-        |path| display_from_current_dir(path).to_string(),
+        display_from_current_dir,
     );
     println!(
         "default bundled runtime: {} ({}; library {})",
@@ -68,7 +68,55 @@ fn main() -> bcode_tesseract_ocr::Result<()> {
             actual: text,
         });
     }
+    if default_runtime.is_static() {
+        detailed_smoke(&fixture)?;
+    }
     Ok(())
+}
+
+/// Exercises structured recognition and Leptonica cleanup (linked builds only).
+fn detailed_smoke(fixture: &FixtureImage) -> bcode_tesseract_ocr::Result<()> {
+    use bcode_tesseract_ocr::leptonica::{self, GrayImage};
+    use bcode_tesseract_ocr::{DetailedOptions, InitOptions};
+
+    let gray = GrayImage::new(
+        u32::try_from(fixture.width).unwrap_or(0),
+        u32::try_from(fixture.height).unwrap_or(0),
+        fixture.bytes.clone(),
+    );
+    let cleaned = leptonica::background_normalize(&gray)?;
+    let binary = leptonica::sauvola_binarize(&cleaned, 15, 0.34)?;
+    let engine = TesseractEngine::new()?;
+    engine.init(&InitOptions {
+        datapath: None,
+        language: "eng".to_string(),
+        engine_mode: None,
+    })?;
+    let page = engine.recognize_detailed(
+        binary.view(),
+        &DetailedOptions {
+            page_seg_mode: Some(PageSegMode::SingleLine),
+            source_ppi: Some(300),
+            ..DetailedOptions::default()
+        },
+    )?;
+    let word = page
+        .lines
+        .iter()
+        .flat_map(|line| &line.words)
+        .find(|word| word.text.to_ascii_uppercase().contains("TEST"));
+    println!(
+        "detailed OCR: mean confidence {}, {} line(s), word {word:?}",
+        page.mean_confidence,
+        page.lines.len()
+    );
+    match word {
+        Some(word) if word.bbox.width() > 0 && word.confidence > 0.0 => Ok(()),
+        _ => Err(bcode_tesseract_ocr::Error::UnexpectedText {
+            expected: "TEST word with bounds".to_string(),
+            actual: page.text,
+        }),
+    }
 }
 
 struct FixtureImage {

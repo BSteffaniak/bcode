@@ -1,0 +1,49 @@
+name: Android Tesseract
+
+on:
+  pull_request:
+    paths:
+      - packages/tesseract-sys/**
+      - packages/tesseract-ocr/**
+      - .github/workflows/android-tesseract.yml
+  push:
+    branches: [master]
+    paths:
+      - packages/tesseract-sys/**
+      - packages/tesseract-ocr/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-tesseract-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  BCODE_TESSDATA_PREFIX: /nonexistent
+
+jobs:
+  cross-compile:
+    name: cargo ndk (${{ matrix.abi }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+          components: clippy
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Clippy (bundled static Tesseract for Android)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: >-
+          cargo ndk -t ${{ matrix.abi }} -P 29
+          clippy -p bcode_tesseract_ocr --features bundled-tesseract,fail-on-warnings --lib
+          -- -D warnings

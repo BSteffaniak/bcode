@@ -74,6 +74,190 @@ unsafe extern "C" {
 
     /// Frees text allocated by Tesseract.
     pub fn TessDeleteText(text: *mut c_char);
+
+    /// Sets a Leptonica image for recognition. Tesseract copies what it needs;
+    /// the caller keeps ownership of `pix`.
+    pub fn TessBaseAPISetImage2(handle: *mut c_void, pix: *mut Pix);
+
+    /// Sets the source resolution in pixels per inch.
+    pub fn TessBaseAPISetSourceResolution(handle: *mut c_void, ppi: c_int);
+
+    /// Restricts recognition to a rectangle of the current image.
+    pub fn TessBaseAPISetRectangle(
+        handle: *mut c_void,
+        left: c_int,
+        top: c_int,
+        width: c_int,
+        height: c_int,
+    );
+
+    /// Returns the mean word confidence (0-100) of the last recognition.
+    pub fn TessBaseAPIMeanTextConf(handle: *mut c_void) -> c_int;
+
+    /// Frees the current image and recognition results, keeping the language model.
+    pub fn TessBaseAPIClear(handle: *mut c_void);
+
+    /// Returns an iterator over the last recognition's results, or null.
+    /// The caller must free it with `TessResultIteratorDelete`.
+    pub fn TessBaseAPIGetIterator(handle: *mut c_void) -> *mut TessResultIterator;
+
+    /// Frees a result iterator.
+    pub fn TessResultIteratorDelete(handle: *mut TessResultIterator);
+
+    /// Advances to the next element at `level`; returns 0 at the end of the page.
+    pub fn TessResultIteratorNext(handle: *mut TessResultIterator, level: c_int) -> c_int;
+
+    /// Returns the UTF-8 text of the current element at `level`. Free with `TessDeleteText`.
+    pub fn TessResultIteratorGetUTF8Text(
+        handle: *const TessResultIterator,
+        level: c_int,
+    ) -> *mut c_char;
+
+    /// Returns the confidence (0-100) of the current element at `level`.
+    pub fn TessResultIteratorConfidence(handle: *const TessResultIterator, level: c_int) -> f32;
+
+    /// Returns the page iterator view of a result iterator (borrowed).
+    pub fn TessResultIteratorGetPageIteratorConst(
+        handle: *const TessResultIterator,
+    ) -> *const TessPageIterator;
+
+    /// Writes the bounding box of the current element at `level`; returns 0 if empty.
+    pub fn TessPageIteratorBoundingBox(
+        handle: *const TessPageIterator,
+        level: c_int,
+        left: *mut c_int,
+        top: *mut c_int,
+        right: *mut c_int,
+        bottom: *mut c_int,
+    ) -> c_int;
+
+    /// Returns non-zero when the iterator is at the start of an element at `level`.
+    pub fn TessPageIteratorIsAtBeginningOf(handle: *const TessPageIterator, level: c_int) -> c_int;
+
+    /// Returns non-zero when the iterator is at the last `element` within `level`.
+    pub fn TessPageIteratorIsAtFinalElement(
+        handle: *const TessPageIterator,
+        level: c_int,
+        element: c_int,
+    ) -> c_int;
+}
+
+/// Leptonica image (opaque).
+#[repr(C)]
+pub struct Pix {
+    _private: [u8; 0],
+}
+
+/// Leptonica dewarp model array (opaque).
+#[repr(C)]
+pub struct LDewarpa {
+    _private: [u8; 0],
+}
+
+/// Tesseract result iterator (opaque).
+#[repr(C)]
+pub struct TessResultIterator {
+    _private: [u8; 0],
+}
+
+/// Tesseract page iterator (opaque).
+#[repr(C)]
+pub struct TessPageIterator {
+    _private: [u8; 0],
+}
+
+/// Iterator level: block.
+pub const RIL_BLOCK: c_int = 0;
+/// Iterator level: paragraph.
+pub const RIL_PARA: c_int = 1;
+/// Iterator level: text line.
+pub const RIL_TEXTLINE: c_int = 2;
+/// Iterator level: word.
+pub const RIL_WORD: c_int = 3;
+/// Iterator level: symbol.
+pub const RIL_SYMBOL: c_int = 4;
+
+// Leptonica image processing used for document cleanup before recognition.
+// Linked together with Tesseract by every mode that links Tesseract.
+unsafe extern "C" {
+    /// Creates a zeroed image of `depth` bits per pixel.
+    pub fn pixCreate(width: c_int, height: c_int, depth: c_int) -> *mut Pix;
+
+    /// Releases an image reference and nulls the pointer.
+    pub fn pixDestroy(ppix: *mut *mut Pix);
+
+    /// Returns the image width.
+    pub fn pixGetWidth(pix: *const Pix) -> c_int;
+
+    /// Returns the image height.
+    pub fn pixGetHeight(pix: *const Pix) -> c_int;
+
+    /// Returns the bits per pixel.
+    pub fn pixGetDepth(pix: *const Pix) -> c_int;
+
+    /// Returns the number of 32-bit words per line.
+    pub fn pixGetWpl(pix: *const Pix) -> c_int;
+
+    /// Returns the raster data (32-bit words, big-endian pixel order within a word).
+    pub fn pixGetData(pix: *mut Pix) -> *mut u32;
+
+    /// Sets the resolution in pixels per inch.
+    pub fn pixSetResolution(pix: *mut Pix, xres: c_int, yres: c_int) -> c_int;
+
+    /// Converts any depth to 8 bpp grayscale.
+    pub fn pixConvertTo8(pixs: *mut Pix, cmapflag: c_int) -> *mut Pix;
+
+    /// Scales an image.
+    pub fn pixScale(pixs: *mut Pix, scalex: f32, scaley: f32) -> *mut Pix;
+
+    /// Normalizes uneven background illumination with default parameters.
+    pub fn pixBackgroundNormSimple(pixs: *mut Pix, pixim: *mut Pix, pixg: *mut Pix) -> *mut Pix;
+
+    /// Adaptive local contrast normalization.
+    pub fn pixContrastNorm(
+        pixd: *mut Pix,
+        pixs: *mut Pix,
+        sx: c_int,
+        sy: c_int,
+        mindiff: c_int,
+        smoothx: c_int,
+        smoothy: c_int,
+    ) -> *mut Pix;
+
+    /// Sauvola local binarization over `nx` x `ny` tiles. Returns 0 on success.
+    pub fn pixSauvolaBinarizeTiled(
+        pixs: *mut Pix,
+        whsize: c_int,
+        factor: f32,
+        nx: c_int,
+        ny: c_int,
+        ppixth: *mut *mut Pix,
+        ppixd: *mut *mut Pix,
+    ) -> c_int;
+
+    /// Finds the skew angle and returns a deskewed copy (or a clone when no skew is found).
+    pub fn pixFindSkewAndDeskew(
+        pixs: *mut Pix,
+        redsearch: c_int,
+        pangle: *mut f32,
+        pconf: *mut f32,
+    ) -> *mut Pix;
+
+    /// Builds a text-line page model and dewarps a single page. Returns 0 on
+    /// success; when no model can be built `ppixd` is a copy of the input.
+    pub fn dewarpSinglePage(
+        pixs: *mut Pix,
+        thresh: c_int,
+        adaptive: c_int,
+        useboth: c_int,
+        check_columns: c_int,
+        ppixd: *mut *mut Pix,
+        pdewa: *mut *mut LDewarpa,
+        debug: c_int,
+    ) -> c_int;
+
+    /// Frees a dewarp model array and nulls the pointer.
+    pub fn dewarpaDestroy(pdewa: *mut *mut LDewarpa);
 }
 
 mod embedded {

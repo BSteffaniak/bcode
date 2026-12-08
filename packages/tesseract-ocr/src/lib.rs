@@ -7,7 +7,6 @@
 //! The wrapper owns API handles, text allocation cleanup, runtime tessdata
 //! resolution, and conversion from idiomatic Rust inputs to Tesseract's C API.
 
-use bcode_plugin_sdk::path::display_from_current_dir;
 use std::env;
 use std::ffi::{CStr, CString, NulError};
 use std::fs;
@@ -16,6 +15,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::Arc;
 use thiserror::Error;
+
+mod detailed;
+pub mod leptonica;
+
+pub use detailed::{BoundingBox, DetailedOptions, DetailedPage, RecognizedLine, RecognizedWord};
 
 /// Errors returned by the Tesseract OCR wrapper.
 #[derive(Debug, Error)]
@@ -67,6 +71,10 @@ pub enum Error {
     /// A bundled runtime root override was relative, missing, or could not be canonicalized.
     #[error("bundled tesseract runtime root is invalid or unavailable")]
     BundledRuntimePathUnavailable,
+
+    /// A Leptonica image operation failed.
+    #[error("leptonica operation {operation} failed")]
+    Leptonica { operation: &'static str },
 }
 
 /// Convenient result alias for Tesseract OCR operations.
@@ -462,6 +470,13 @@ fn bundled_runtime_root() -> Result<PathBuf> {
 }
 
 /// Returns `bcode-runtimes/tesseract` from this artifact's resources, confined to them.
+#[cfg(not(feature = "artifact-resources"))]
+const fn artifact_runtime_root() -> Option<PathBuf> {
+    None
+}
+
+/// Returns `bcode-runtimes/tesseract` from this artifact's resources, confined to them.
+#[cfg(feature = "artifact-resources")]
 fn artifact_runtime_root() -> Option<PathBuf> {
     let resources = bcode_plugin_sdk::artifact_resources::artifact_resource_root()?
         .canonicalize()
@@ -519,6 +534,22 @@ fn runtime_load_diagnostics(library_path: &Path, loader_error: &str) -> String {
         loader_error,
         platform_loader_hint(library_path)
     )
+}
+
+/// Formats `path` for diagnostics, relative to the current directory when
+/// the `artifact-resources` feature provides bcode's path helpers.
+#[cfg(feature = "artifact-resources")]
+#[must_use]
+pub fn display_from_current_dir(path: &Path) -> String {
+    bcode_plugin_sdk::path::display_from_current_dir(path).to_string()
+}
+
+/// Formats `path` for diagnostics, relative to the current directory when
+/// the `artifact-resources` feature provides bcode's path helpers.
+#[cfg(not(feature = "artifact-resources"))]
+#[must_use]
+pub fn display_from_current_dir(path: &Path) -> String {
+    path.display().to_string()
 }
 
 fn platform_loader_hint(library_path: &Path) -> String {

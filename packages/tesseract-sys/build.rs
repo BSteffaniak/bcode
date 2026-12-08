@@ -203,6 +203,115 @@ fn selected_bundled_versions() -> Vec<String> {
     versions
 }
 
+/// Android NDK cross-compilation for the CMake builds.
+///
+/// The `cmake` crate only switches to the NDK's own toolchain file (which
+/// selects the right clang, sysroot, ABI flags and STL) when both
+/// `CMAKE_TOOLCHAIN_FILE` and `ANDROID_ABI` are defined.
+mod android {
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn configure(config: &mut cmake::Config) -> &mut cmake::Config {
+        if !super::target_os_is("android") {
+            return config;
+        }
+        println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
+        println!("cargo:rerun-if-env-changed=ANDROID_NDK_ROOT");
+        println!("cargo:rerun-if-env-changed=NDK_HOME");
+        println!("cargo:rerun-if-env-changed=ANDROID_PLATFORM");
+        println!("cargo:rerun-if-env-changed=CARGO_NDK_ANDROID_PLATFORM");
+        println!("cargo:rerun-if-env-changed=BCODE_ANDROID_STL");
+        let toolchain = ndk_root().join("build/cmake/android.toolchain.cmake");
+        assert!(
+            toolchain.is_file(),
+            "Android NDK toolchain file not found at {}; set ANDROID_NDK_HOME",
+            toolchain.display()
+        );
+        config
+            .define("CMAKE_TOOLCHAIN_FILE", &toolchain)
+            .define("ANDROID_ABI", abi())
+            .define("ANDROID_PLATFORM", format!("android-{}", platform()))
+            .define("ANDROID_STL", stl())
+            // The NDK toolchain restricts package lookup to its sysroot; the
+            // freshly built Leptonica lives outside it.
+            .define("CMAKE_FIND_ROOT_PATH_MODE_PACKAGE", "BOTH")
+            .define("CMAKE_FIND_ROOT_PATH_MODE_LIBRARY", "BOTH")
+            .define("CMAKE_FIND_ROOT_PATH_MODE_INCLUDE", "BOTH")
+    }
+
+    /// Android-only Tesseract configuration on top of [`configure`].
+    ///
+    /// * Tesseract's CMake requires the NDK `cpu_features` compat package on
+    ///   Android, but only 32-bit ARM uses it (runtime NEON detection);
+    ///   64-bit ABIs always have NEON/SSE detection without it. A stub package
+    ///   satisfies the lookup without downloading `cpu_features`.
+    /// * The Leptonica TIFF probe is a `try_run`, which cannot run when cross
+    ///   compiling; Leptonica is built without TIFF, so answer "unsupported".
+    pub(super) fn configure_tesseract(config: &mut cmake::Config, build_root: &Path) {
+        configure(config);
+        if !super::target_os_is("android") {
+            return;
+        }
+        assert!(
+            matches!(abi(), "arm64-v8a" | "x86_64"),
+            "Android {} needs the cpu_features library, which is not bundled; build arm64-v8a or x86_64",
+            abi()
+        );
+        let stub_root = build_root.join("android-stubs");
+        let package_dir = stub_root.join("lib/cmake/CpuFeaturesNdkCompat");
+        fs::create_dir_all(&package_dir).expect("failed to create cpu_features stub directory");
+        fs::create_dir_all(stub_root.join("include/ndk_compat"))
+            .expect("failed to create cpu_features stub include directory");
+        fs::write(
+            package_dir.join("CpuFeaturesNdkCompatConfig.cmake"),
+            "if(NOT TARGET CpuFeatures::ndk_compat)\n  add_library(CpuFeatures::ndk_compat INTERFACE IMPORTED)\nendif()\n",
+        )
+        .expect("failed to write cpu_features stub package");
+        config
+            .define("CpuFeaturesNdkCompat_DIR", &package_dir)
+            .define("LEPT_TIFF_RESULT", "1")
+            .define("LEPT_TIFF_RESULT__TRYRUN_OUTPUT", "");
+    }
+
+    fn ndk_root() -> PathBuf {
+        ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
+            .into_iter()
+            .find_map(env::var_os)
+            .map(PathBuf::from)
+            .expect("building for Android requires ANDROID_NDK_HOME (or ANDROID_NDK_ROOT/NDK_HOME)")
+    }
+
+    fn abi() -> &'static str {
+        match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("aarch64") => "arm64-v8a",
+            Ok("arm") => "armeabi-v7a",
+            Ok("x86_64") => "x86_64",
+            Ok("x86") => "x86",
+            other => panic!("unsupported Android target architecture: {other:?}"),
+        }
+    }
+
+    /// The minimum API level: `ANDROID_PLATFORM`, else cargo-ndk's `-P`, else 24.
+    fn platform() -> String {
+        env::var("ANDROID_PLATFORM")
+            .or_else(|_| env::var("CARGO_NDK_ANDROID_PLATFORM"))
+            .map(|value| value.trim_start_matches("android-").to_string())
+            .unwrap_or_else(|_| "24".to_string())
+    }
+
+    /// The NDK C++ runtime: `c++_shared` (default) or `c++_static`.
+    pub(super) fn stl() -> String {
+        let stl = env::var("BCODE_ANDROID_STL").unwrap_or_else(|_| "c++_shared".to_string());
+        assert!(
+            stl == "c++_shared" || stl == "c++_static",
+            "BCODE_ANDROID_STL must be c++_shared or c++_static, got {stl}"
+        );
+        stl
+    }
+}
+
 mod system {
     pub(super) fn link() {
         if let Ok(library) = pkg_config::Config::new()
@@ -257,34 +366,37 @@ mod vendored {
         tesseract_source: &Path,
         build_root: &Path,
     ) {
-        let leptonica_install = cmake::Config::new(leptonica_source)
-            .out_dir(build_root.join("leptonica"))
-            .profile("Release")
-            // Leptonica reads this as a preprocessor define (there is no CMake
-            // option); it silences diagnostics such as missing optional codecs.
-            .cflag("-DNO_CONSOLE_IO")
-            .define("leptonica_INSTALL_CMAKE_DIR", "lib/cmake/leptonica")
-            .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
-            .define("CMAKE_INSTALL_LIBDIR", "lib")
-            .define("CMAKE_BUILD_TYPE", "Release")
-            .define("BUILD_PROG", "OFF")
-            .define("BUILD_SHARED_LIBS", "OFF")
-            .define("ENABLE_ZLIB", "OFF")
-            .define("ENABLE_PNG", "OFF")
-            .define("ENABLE_JPEG", "OFF")
-            .define("ENABLE_TIFF", "OFF")
-            .define("ENABLE_WEBP", "OFF")
-            .define("ENABLE_OPENJPEG", "OFF")
-            .define("ENABLE_GIF", "OFF")
-            .define("SW_BUILD", "OFF")
-            .define("HAVE_LIBZ", "0")
-            .build();
+        let leptonica_install =
+            super::android::configure(&mut cmake::Config::new(leptonica_source))
+                .out_dir(build_root.join("leptonica"))
+                .profile("Release")
+                // Leptonica reads this as a preprocessor define (there is no CMake
+                // option); it silences diagnostics such as missing optional codecs.
+                .cflag("-DNO_CONSOLE_IO")
+                .define("leptonica_INSTALL_CMAKE_DIR", "lib/cmake/leptonica")
+                .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
+                .define("CMAKE_INSTALL_LIBDIR", "lib")
+                .define("CMAKE_BUILD_TYPE", "Release")
+                .define("BUILD_PROG", "OFF")
+                .define("BUILD_SHARED_LIBS", "OFF")
+                .define("ENABLE_ZLIB", "OFF")
+                .define("ENABLE_PNG", "OFF")
+                .define("ENABLE_JPEG", "OFF")
+                .define("ENABLE_TIFF", "OFF")
+                .define("ENABLE_WEBP", "OFF")
+                .define("ENABLE_OPENJPEG", "OFF")
+                .define("ENABLE_GIF", "OFF")
+                .define("SW_BUILD", "OFF")
+                .define("HAVE_LIBZ", "0")
+                .build();
 
         let leptonica_include = leptonica_install.join("include");
         let leptonica_lib_dir = leptonica_install.join("lib");
         let leptonica_library = find_static_library(&leptonica_lib_dir, "leptonica");
 
-        let tesseract_install = cmake::Config::new(tesseract_source)
+        let mut tesseract_config = cmake::Config::new(tesseract_source);
+        super::android::configure_tesseract(&mut tesseract_config, build_root);
+        let tesseract_install = tesseract_config
             .out_dir(build_root.join("tesseract"))
             .profile("Release")
             .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
@@ -384,7 +496,11 @@ mod vendored {
     }
 
     fn link_cpp_runtime() {
-        if super::target_os_is("macos") || super::target_os_is("ios") {
+        if super::target_os_is("android") {
+            // Matches the ANDROID_STL the archives were compiled against; a
+            // shared STL must ship as `libc++_shared.so` beside the app's library.
+            println!("cargo:rustc-link-lib={}", super::android::stl());
+        } else if super::target_os_is("macos") || super::target_os_is("ios") {
             println!("cargo:rustc-link-lib=c++");
         } else if super::target_env_is("msvc") {
             // MSVC links the C++ runtime through compiler defaults.
@@ -647,29 +763,30 @@ mod bundled {
             find_dynamic_library(&leptonica_lib, "leptonica")
         };
 
-        let tesseract_install = cmake::Config::new(tesseract_source)
-            .out_dir(out_dir().join(format!("tesseract-build-{}", tesseract.version)))
-            .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
-            .define("CMAKE_INSTALL_LIBDIR", "lib")
-            .define("CMAKE_BUILD_TYPE", "Release")
-            .define("BUILD_SHARED_LIBS", "ON")
-            .define("BUILD_TRAINING_TOOLS", "OFF")
-            .define("BUILD_TESTS", "OFF")
-            .define("BUILD_PROG", "OFF")
-            .define("DISABLED_LEGACY_ENGINE", "OFF")
-            .define("USE_OPENCL", "OFF")
-            .define("OPENMP_BUILD", "OFF")
-            .define("SW_BUILD", "OFF")
-            .define("CMAKE_INSTALL_RPATH", runtime_rpath())
-            .define(
-                "Leptonica_DIR",
-                leptonica_install.join("lib/cmake/leptonica"),
-            )
-            // Clear a cached pkg-config failure when reconfiguring after discovery.
-            .configure_arg("-ULeptonica_FOUND")
-            .define("Leptonica_INCLUDE_DIRS", &leptonica_include)
-            .define("Leptonica_LIBRARIES", &leptonica_library)
-            .build();
+        let tesseract_install =
+            super::android::configure(&mut cmake::Config::new(tesseract_source))
+                .out_dir(out_dir().join(format!("tesseract-build-{}", tesseract.version)))
+                .define("CMAKE_POLICY_VERSION_MINIMUM", "3.5")
+                .define("CMAKE_INSTALL_LIBDIR", "lib")
+                .define("CMAKE_BUILD_TYPE", "Release")
+                .define("BUILD_SHARED_LIBS", "ON")
+                .define("BUILD_TRAINING_TOOLS", "OFF")
+                .define("BUILD_TESTS", "OFF")
+                .define("BUILD_PROG", "OFF")
+                .define("DISABLED_LEGACY_ENGINE", "OFF")
+                .define("USE_OPENCL", "OFF")
+                .define("OPENMP_BUILD", "OFF")
+                .define("SW_BUILD", "OFF")
+                .define("CMAKE_INSTALL_RPATH", runtime_rpath())
+                .define(
+                    "Leptonica_DIR",
+                    leptonica_install.join("lib/cmake/leptonica"),
+                )
+                // Clear a cached pkg-config failure when reconfiguring after discovery.
+                .configure_arg("-ULeptonica_FOUND")
+                .define("Leptonica_INCLUDE_DIRS", &leptonica_include)
+                .define("Leptonica_LIBRARIES", &leptonica_library)
+                .build();
 
         copy_runtime_libraries(&leptonica_lib, &runtime_lib, "leptonica");
         copy_runtime_libraries(&tesseract_install.join("lib"), &runtime_lib, "tesseract");
