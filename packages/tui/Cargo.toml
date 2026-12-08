@@ -25,6 +25,7 @@ bcode_metrics = { workspace = true }
 bcode_model = { workspace = true }
 bcode_model_catalog = { workspace = true }
 bcode_page = { workspace = true }
+bcode_page_engine = { workspace = true }
 bcode_page_models = { workspace = true }
 bcode_plugin = { workspace = true }
 bcode_plugin_config = { workspace = true }
@@ -134,7 +135,12 @@ default          = []
 fail-on-warnings = []
 # Lay agent-authored HTML pages out in the terminal (Blitz engine, SVG and image islands) and
 # run their scripts (QuickJS, canvases drawn with vello).
-html-pages = ["bmux_html/blitz", "bmux_html/resvg", "bmux_html/vello"]
+html-pages = [
+    "bcode_page_engine/html-pages",
+    "bmux_html/blitz",
+    "bmux_html/resvg",
+    "bmux_html/vello",
+]
 static-bundled-code-review-plugin = [
     "bcode_bundled_plugins/static-bundled-code-review-plugin",
 ]

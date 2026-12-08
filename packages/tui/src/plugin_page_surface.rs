@@ -66,12 +66,6 @@ pub fn set_engine_config(config: &live::PageEngineConfig) {
     }
 }
 
-/// Live work of a surface names no transcript unit; this placeholder fills the field.
-const SURFACE_UNIT: bcode_tui_transcript::units::UnitKey =
-    bcode_tui_transcript::units::UnitKey::Boundary(
-        bcode_tui_transcript::units::BoundaryEdge::Older,
-    );
-
 /// The laid-out page of a surface.
 struct Mounted {
     key: String,
@@ -116,7 +110,8 @@ impl PageSurfaceView {
             .clone();
         Box::new(Self::new(
             inner,
-            PageLayoutWorker::new().map(|worker| worker.with_config(config)),
+            crate::transcript_v2_host::pages::builtin_worker()
+                .map(|worker| worker.with_config(config)),
         ))
     }
 
@@ -183,9 +178,8 @@ impl PageSurfaceView {
             return;
         };
         let outcome = worker.live(
-            live::LiveTarget {
-                unit: SURFACE_UNIT,
-                contribution_id: mounted.key.clone(),
+            bcode_page_engine::live::LiveTarget {
+                key: (),
                 source_key: mounted.key.clone(),
                 page: Arc::new(surface.page),
                 width: mounted.width,
@@ -201,7 +195,7 @@ impl PageSurfaceView {
     /// Install a live outcome; returns the surface's action for the user's activations.
     fn apply(
         &mut self,
-        outcome: live::LiveOutcome,
+        outcome: bcode_page_engine::live::LiveOutcome<()>,
         user: bool,
         host: Option<&dyn PluginTuiHost>,
     ) -> PluginTuiAction {
@@ -264,9 +258,8 @@ impl PageSurfaceView {
             return PluginTuiEventResult::from_legacy(PluginTuiAction::None);
         };
         let outcome = worker.live(
-            live::LiveTarget {
-                unit: SURFACE_UNIT,
-                contribution_id: mounted.key.clone(),
+            bcode_page_engine::live::LiveTarget {
+                key: (),
                 source_key: mounted.key.clone(),
                 page: Arc::new(surface.page),
                 width: mounted.width,

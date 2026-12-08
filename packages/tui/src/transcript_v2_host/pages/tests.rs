@@ -69,7 +69,7 @@ fn attached_with(message: &str, at: Instant) -> TranscriptV2Host {
     host.set_visual_workers(|| VisualWorkers {
         images: None,
         mermaid: None,
-        pages: PageLayoutWorker::new(),
+        pages: crate::transcript_v2_host::pages::builtin_worker(),
     });
     host
 }
@@ -93,7 +93,7 @@ fn complete_layout(host: &mut TranscriptV2Host, at: Instant) {
     let VisualSlotRequest::Page { page, width } = &request.request else {
         panic!("page request");
     };
-    let rendering = PageLayoutWorker::new()
+    let rendering = crate::transcript_v2_host::pages::builtin_worker()
         .expect("worker")
         .layout(page, *width, true, false, &PageCancellation::default())
         .expect("layout");
@@ -222,7 +222,7 @@ fn page_links_are_classified_before_anything_opens() {
 
 #[test]
 fn engine_failures_report_without_reaching_the_terminal() {
-    let worker = PageLayoutWorker::new().expect("worker");
+    let worker = crate::transcript_v2_host::pages::builtin_worker().expect("worker");
     let page = bcode_page::fence_page_ref(
         &bcode_page::fence::page_fences("```page\n<p>x</p>\n```\n")[0],
         &bcode_page_models::PagePolicy::default(),

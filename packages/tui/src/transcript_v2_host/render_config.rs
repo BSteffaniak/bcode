@@ -219,7 +219,7 @@ impl TranscriptV2Host {
             app.working_directory().map(std::path::Path::to_path_buf),
             markdown_html_mode(app.tui_config().markdown.html),
             (
-                app.page_config().inline && super::pages::PageLayoutWorker::available(),
+                app.page_config().inline && super::pages::pages_available(),
                 app.page_config().default_policy(),
             ),
         );

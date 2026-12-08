@@ -23,7 +23,6 @@
 //!   "server"`), or a self-contained export is written to a temporary file and opened.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use bcode_session_view_models::pages::PageRef;
 use bcode_tui_transcript::layout::geometry::ItemAction;
@@ -40,331 +39,35 @@ use super::TranscriptV2Host;
 use super::input::TranscriptInputOutcome;
 use crate::keymap::BmuxKeyMap;
 
-/// Most loaded page documents kept for re-layout at other widths.
-pub const MAX_CACHED_DOCUMENTS: usize = 8;
-/// Most image islands rasterized for one layout.
-pub const MAX_ISLANDS_PER_LAYOUT: usize = 32;
+pub use bcode_page_engine::{PageCancellation, PageLayoutWorker};
 
-/// Cancellation of one page layout request.
-#[derive(Debug, Clone, Default)]
-pub struct PageCancellation(Arc<AtomicBool>);
-
-impl PageCancellation {
-    /// Cancel the request.
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+/// The page engine of this build: the built-in engine with the `html-pages` feature (tests
+/// use the simulator backend), none otherwise.
+#[must_use]
+#[cfg_attr(
+    all(test, not(feature = "html-pages")),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "builds without a test engine have no worker"
+    )
+)]
+pub fn builtin_worker() -> Option<PageLayoutWorker> {
+    #[cfg(all(test, not(feature = "html-pages")))]
+    {
+        Some(PageLayoutWorker::with_engine(
+            bmux_html::HtmlEngine::simulator(),
+        ))
     }
-
-    /// Whether the request was cancelled.
-    #[must_use]
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-struct WorkerInner {
-    engine: bmux_html::HtmlEngine,
-    documents: std::sync::Mutex<Vec<(String, Arc<bmux_html::Document>)>>,
-    config: live::PageEngineConfig,
-    storage: Arc<live::PageStorage>,
-    session: std::sync::Mutex<Option<bcode_session_models::SessionId>>,
-    /// Origin of document time (ticks and wakes).
-    epoch: std::time::Instant,
-}
-
-/// Lays pages out with the `bmux_html` engine outside drawing.
-#[derive(Clone)]
-pub struct PageLayoutWorker {
-    inner: Arc<WorkerInner>,
-}
-
-impl std::fmt::Debug for PageLayoutWorker {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PageLayoutWorker").finish_non_exhaustive()
+    #[cfg(not(all(test, not(feature = "html-pages"))))]
+    {
+        PageLayoutWorker::builtin()
     }
 }
 
-/// Keep engine worker panics (caught and reported as error snapshots) out of the terminal.
-fn install_panic_hook() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let previous = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let html_worker = std::thread::current()
-                .name()
-                .is_some_and(|name| name.starts_with("bmux-html-"));
-            if html_worker {
-                tracing::warn!("HTML page engine panicked: {info}");
-            } else {
-                previous(info);
-            }
-        }));
-    });
-}
-
-impl PageLayoutWorker {
-    /// The built-in page engine, when this build includes page rendering.
-    #[must_use]
-    #[cfg_attr(
-        any(feature = "html-pages", test),
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "builds without the html-pages feature have no engine"
-        )
-    )]
-    #[cfg_attr(
-        not(any(feature = "html-pages", test)),
-        expect(
-            clippy::missing_const_for_fn,
-            reason = "builds with the html-pages feature construct an engine"
-        )
-    )]
-    pub fn new() -> Option<Self> {
-        #[cfg(feature = "html-pages")]
-        {
-            Some(Self::with_engine(bmux_html::HtmlEngine::blitz()))
-        }
-        #[cfg(all(test, not(feature = "html-pages")))]
-        {
-            Some(Self::with_engine(bmux_html::HtmlEngine::simulator()))
-        }
-        #[cfg(not(any(feature = "html-pages", test)))]
-        {
-            None
-        }
-    }
-
-    /// Whether this build includes page rendering.
-    #[must_use]
-    pub const fn available() -> bool {
-        cfg!(any(feature = "html-pages", test))
-    }
-
-    /// A worker over `engine` (tests use the simulator backend).
-    #[must_use]
-    pub fn with_engine(engine: bmux_html::HtmlEngine) -> Self {
-        Self::with_engine_config(engine, live::PageEngineConfig::default())
-    }
-
-    /// A worker over `engine` under `config` (`[page] js` and `[page.limits]`). Every document
-    /// gets the `bcode` bridge object, logs its console to the debug log and persists
-    /// `localStorage` when its policy asks for it ([`live`]).
-    #[must_use]
-    pub fn with_engine_config(
-        engine: bmux_html::HtmlEngine,
-        config: live::PageEngineConfig,
-    ) -> Self {
-        install_panic_hook();
-        let storage = Arc::new(live::PageStorage::new(config.limits.storage_bytes));
-        let engine = engine
-            .with_bridge(bmux_html::BridgeConfig::new(
-                live::BRIDGE_GLOBAL,
-                live::BRIDGE_METHODS,
-            ))
-            .with_console(Arc::new(live::LogConsole))
-            .with_storage(Arc::clone(&storage) as Arc<dyn bmux_html::StorageHook>);
-        Self {
-            inner: Arc::new(WorkerInner {
-                engine,
-                documents: std::sync::Mutex::new(Vec::new()),
-                config,
-                storage,
-                session: std::sync::Mutex::new(None),
-                epoch: std::time::Instant::now(),
-            }),
-        }
-    }
-
-    /// The same engine under `config`, with no loaded documents.
-    #[must_use]
-    pub fn with_config(self, config: live::PageEngineConfig) -> Self {
-        if self.inner.config == config {
-            return self;
-        }
-        Self::with_engine_config(self.inner.engine.clone(), config)
-    }
-
-    /// Engine configuration.
-    #[must_use]
-    pub fn config(&self) -> &live::PageEngineConfig {
-        &self.inner.config
-    }
-
-    /// The session whose page store keeps persisted page storage.
-    pub fn set_session(&self, session: Option<bcode_session_models::SessionId>) {
-        *self
-            .inner
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = session;
-    }
-
-    /// Document time of `at`.
-    fn document_time(&self, at: std::time::Instant) -> std::time::Duration {
-        at.saturating_duration_since(self.inner.epoch)
-    }
-
-    /// Wall time of document time `time`.
-    fn wall_time(&self, time: std::time::Duration) -> std::time::Instant {
-        self.inner.epoch + time
-    }
-
-    fn documents(&self) -> std::sync::MutexGuard<'_, Vec<(String, Arc<bmux_html::Document>)>> {
-        self.inner
-            .documents
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn cached(&self, key: &str) -> Option<Arc<bmux_html::Document>> {
-        let mut documents = self.documents();
-        let index = documents.iter().position(|(cached, _)| cached == key)?;
-        let entry = documents.remove(index);
-        if entry.1.crashed() {
-            return None;
-        }
-        let document = Arc::clone(&entry.1);
-        documents.push(entry);
-        drop(documents);
-        Some(document)
-    }
-
-    fn document(&self, page: &PageRef) -> Result<Arc<bmux_html::Document>, String> {
-        let key = page.render_key();
-        if let Some(document) = self.cached(&key) {
-            return Ok(document);
-        }
-        let html = page
-            .html
-            .as_deref()
-            .ok_or_else(|| "the page carries no renderable HTML".to_owned())?;
-        let base = live::document_base(page);
-        let session = *self
-            .inner
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(file) = live::storage_file(session, page) {
-            self.inner.storage.register(&base, file);
-        }
-        let document = Arc::new(
-            self.inner
-                .engine
-                .load(html, Some(&base), engine_policy(page, &self.inner.config))
-                .map_err(|error| error.to_string())?,
-        );
-        let mut documents = self.documents();
-        // Another worker may have loaded the same rendering meanwhile (a layout and a live
-        // job): keep one document per rendering so input and layout see the same state.
-        if let Some((_, existing)) = documents
-            .iter()
-            .find(|(cached, existing)| *cached == key && !existing.crashed())
-        {
-            return Ok(Arc::clone(existing));
-        }
-        documents.push((key, Arc::clone(&document)));
-        while documents.len() > MAX_CACHED_DOCUMENTS {
-            documents.remove(0);
-        }
-        drop(documents);
-        Ok(document)
-    }
-
-    /// Lay `page` out `width` cells wide and rasterize its islands when `graphics`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the request was cancelled or the page cannot be loaded.
-    /// Layout failures and engine crashes return an error snapshot instead.
-    pub fn layout(
-        &self,
-        page: &PageRef,
-        width: u16,
-        dark: bool,
-        graphics: bool,
-        cancellation: &PageCancellation,
-    ) -> Result<PageRendering, String> {
-        if cancellation.is_cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        let document = self.document(page)?;
-        let rendering = self.render_document(&document, width, dark, graphics, cancellation);
-        if cancellation.is_cancelled() {
-            return Err("cancelled".to_owned());
-        }
-        Ok(rendering)
-    }
-
-    /// Lay a loaded document out `width` cells wide and rasterize its islands when `graphics`
-    /// (canvas islands are drawn again whenever their pixels changed).
-    fn render_document(
-        &self,
-        document: &bmux_html::Document,
-        width: u16,
-        dark: bool,
-        graphics: bool,
-        cancellation: &PageCancellation,
-    ) -> PageRendering {
-        use bmux_html::models::{CellPixels, ColorScheme, IslandSource, PixelSize, Viewport};
-        let scheme = if dark {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        };
-        let snapshot = document.layout(
-            Viewport::new(width, 48)
-                .with_color_scheme(scheme)
-                .with_cell_px(CellPixels::DEFAULT),
-        );
-        let mut rasters = std::collections::BTreeMap::new();
-        if graphics {
-            for island in snapshot
-                .islands
-                .iter()
-                .filter(|island| island.source == IslandSource::Lazy && !island.rect.is_empty())
-                .take(MAX_ISLANDS_PER_LAYOUT)
-            {
-                if cancellation.is_cancelled() {
-                    break;
-                }
-                let size = bmux_html::bound_pixels(
-                    PixelSize::new(
-                        island.rect.width * u32::from(CellPixels::DEFAULT.width),
-                        island.rect.height * u32::from(CellPixels::DEFAULT.height),
-                    ),
-                    self.inner.config.limits.island_max_px,
-                );
-                if let Ok(raster) = document.rasterize(island.id, size) {
-                    rasters.insert(island.id, raster);
-                }
-            }
-        }
-        PageRendering {
-            snapshot,
-            rasters: Arc::new(rasters),
-        }
-    }
-}
-
-/// The engine policy of a page under `config`: scripts run when the page and `[page] js`
-/// allow them; network access as the page allows (the host installs no network resolver, so
-/// remote assets and external scripts stay unloaded); resource bounds from `[page.limits]`.
-fn engine_policy(page: &PageRef, config: &live::PageEngineConfig) -> bmux_html::models::PagePolicy {
-    use bcode_page_models::{NetworkPolicy, ScriptPolicy};
-    bmux_html::models::PagePolicy {
-        script: if config.scripts && page.policy.js == ScriptPolicy::On {
-            bmux_html::models::ScriptPolicy::On
-        } else {
-            bmux_html::models::ScriptPolicy::Off
-        },
-        network: match &page.policy.network {
-            NetworkPolicy::Deny => bmux_html::models::NetworkPolicy::Deny,
-            NetworkPolicy::Allow { hosts } => bmux_html::models::NetworkPolicy::Allow {
-                hosts: hosts.clone(),
-            },
-        },
-        limits: config.limits,
-    }
+/// Whether this build lays pages out.
+#[must_use]
+pub const fn pages_available() -> bool {
+    cfg!(test) || PageLayoutWorker::builtin_available()
 }
 
 /// A page focused in the transcript.

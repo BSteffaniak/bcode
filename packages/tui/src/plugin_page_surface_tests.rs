@@ -108,7 +108,10 @@ fn view(
         messages: Arc::clone(&messages),
     };
     (
-        PageSurfaceView::new(Box::new(stub), PageLayoutWorker::new()),
+        PageSurfaceView::new(
+            Box::new(stub),
+            crate::transcript_v2_host::pages::builtin_worker(),
+        ),
         messages,
     )
 }

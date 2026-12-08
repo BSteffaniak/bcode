@@ -3297,7 +3297,7 @@ impl ChatLoopState {
         super::transcript_v2_host::visuals::VisualWorkers {
             images: self.markdown_image_loader.clone(),
             mermaid: self.mermaid_renderer.clone(),
-            pages: super::transcript_v2_host::pages::PageLayoutWorker::new(),
+            pages: super::transcript_v2_host::pages::builtin_worker(),
         }
     }
 

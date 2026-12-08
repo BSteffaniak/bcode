@@ -1,0 +1,354 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! Runs agent-authored HTML pages for Bcode's terminal hosts: the transcript, the guide panel
+//! of a review and plugin page surfaces all lay pages out, run their scripts and take their
+//! input through this crate, so every place a page shows behaves the same.
+//!
+//! * **Layout.** [`PageLayoutWorker`] loads a page into a `bmux_html` document (cached per
+//!   page rendering, bounded), lays it out at a width with a light or dark color scheme and
+//!   rasterizes its image islands when the terminal shows images. Hosts call it off the draw
+//!   path. Engine panics are caught by the engine and reported as error snapshots; the worker
+//!   keeps their messages out of the terminal.
+//! * **Policy.** A page's own policy and `[page]` configuration decide whether its scripts run
+//!   ([`PageEngineConfig`]); the terminal installs no network resolver.
+//! * **Live pages.** [`live`] holds the engine hooks (the `bcode` bridge, console, storage),
+//!   live jobs (input, ticks, activations, re-layout) and a [`live::LiveScheduler`] that keeps
+//!   one bounded job running at a time for a host.
+//!
+//! Hosts own where a page is shown, which page has focus and what an activation means there;
+//! this crate owns how pages run.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use bcode_page_models::PageRef;
+
+pub mod live;
+
+pub use live::PageEngineConfig;
+
+/// Most loaded page documents kept for re-layout at other widths.
+pub const MAX_CACHED_DOCUMENTS: usize = 8;
+/// Most image islands rasterized for one layout.
+pub const MAX_ISLANDS_PER_LAYOUT: usize = 32;
+/// Rows the engine is told the viewport has (a layout's height is the document's own).
+pub const VIEWPORT_ROWS: u16 = 48;
+
+/// A laid-out page: its layout snapshot and rasterized islands.
+pub use bmux_html_models::Rendering as PageRendering;
+
+/// Cancellation of one page layout request.
+#[derive(Debug, Clone, Default)]
+pub struct PageCancellation(Arc<AtomicBool>);
+
+impl PageCancellation {
+    /// Cancel the request.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the request was cancelled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct WorkerInner {
+    engine: bmux_html::HtmlEngine,
+    documents: Mutex<Vec<(String, Arc<bmux_html::Document>)>>,
+    config: PageEngineConfig,
+    storage: Arc<live::PageStorage>,
+    session: Mutex<Option<bcode_session_models::SessionId>>,
+    /// Origin of document time (ticks and wakes).
+    epoch: Instant,
+}
+
+/// Lays pages out and runs them with the `bmux_html` engine, outside drawing.
+#[derive(Clone)]
+pub struct PageLayoutWorker {
+    inner: Arc<WorkerInner>,
+}
+
+impl std::fmt::Debug for PageLayoutWorker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageLayoutWorker").finish_non_exhaustive()
+    }
+}
+
+/// Keep engine worker panics (caught and reported as error snapshots) out of the terminal.
+fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let html_worker = std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("bmux-html-"));
+            if html_worker {
+                tracing::warn!("HTML page engine panicked: {info}");
+            } else {
+                previous(info);
+            }
+        }));
+    });
+}
+
+impl PageLayoutWorker {
+    /// The built-in engine (Blitz, with scripts and canvases), when this build includes it
+    /// (the `html-pages` feature).
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "html-pages"),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "builds with the html-pages feature construct an engine"
+        )
+    )]
+    pub fn builtin() -> Option<Self> {
+        #[cfg(feature = "html-pages")]
+        {
+            Some(Self::with_engine(bmux_html::HtmlEngine::blitz()))
+        }
+        #[cfg(not(feature = "html-pages"))]
+        {
+            None
+        }
+    }
+
+    /// Whether this build includes the built-in engine.
+    #[must_use]
+    pub const fn builtin_available() -> bool {
+        cfg!(feature = "html-pages")
+    }
+
+    /// A worker over `engine` (tests use the simulator backend).
+    #[must_use]
+    pub fn with_engine(engine: bmux_html::HtmlEngine) -> Self {
+        Self::with_engine_config(engine, PageEngineConfig::default())
+    }
+
+    /// A worker over `engine` under `config` (`[page] js` and `[page.limits]`). Every document
+    /// gets the `bcode` bridge object, logs its console to the debug log and persists
+    /// `localStorage` when its policy asks for it ([`live`]).
+    #[must_use]
+    pub fn with_engine_config(engine: bmux_html::HtmlEngine, config: PageEngineConfig) -> Self {
+        install_panic_hook();
+        let storage = Arc::new(live::PageStorage::new(config.limits.storage_bytes));
+        let engine = engine
+            .with_bridge(bmux_html::BridgeConfig::new(
+                live::BRIDGE_GLOBAL,
+                live::BRIDGE_METHODS,
+            ))
+            .with_console(Arc::new(live::LogConsole))
+            .with_storage(Arc::clone(&storage) as Arc<dyn bmux_html::StorageHook>);
+        Self {
+            inner: Arc::new(WorkerInner {
+                engine,
+                documents: Mutex::new(Vec::new()),
+                config,
+                storage,
+                session: Mutex::new(None),
+                epoch: Instant::now(),
+            }),
+        }
+    }
+
+    /// The same engine under `config`, with no loaded documents.
+    #[must_use]
+    pub fn with_config(self, config: PageEngineConfig) -> Self {
+        if self.inner.config == config {
+            return self;
+        }
+        Self::with_engine_config(self.inner.engine.clone(), config)
+    }
+
+    /// Engine configuration.
+    #[must_use]
+    pub fn config(&self) -> &PageEngineConfig {
+        &self.inner.config
+    }
+
+    /// The session whose page store keeps persisted page storage.
+    pub fn set_session(&self, session: Option<bcode_session_models::SessionId>) {
+        *self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = session;
+    }
+
+    /// Document time of `at`.
+    fn document_time(&self, at: Instant) -> Duration {
+        at.saturating_duration_since(self.inner.epoch)
+    }
+
+    /// Wall time of document time `time`.
+    fn wall_time(&self, time: Duration) -> Instant {
+        self.inner.epoch + time
+    }
+
+    fn documents(&self) -> MutexGuard<'_, Vec<(String, Arc<bmux_html::Document>)>> {
+        self.inner
+            .documents
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn cached(&self, key: &str) -> Option<Arc<bmux_html::Document>> {
+        let mut documents = self.documents();
+        let index = documents.iter().position(|(cached, _)| cached == key)?;
+        let entry = documents.remove(index);
+        if entry.1.crashed() {
+            return None;
+        }
+        let document = Arc::clone(&entry.1);
+        documents.push(entry);
+        drop(documents);
+        Some(document)
+    }
+
+    fn document(&self, page: &PageRef) -> Result<Arc<bmux_html::Document>, String> {
+        let key = page.render_key();
+        if let Some(document) = self.cached(&key) {
+            return Ok(document);
+        }
+        let html = page
+            .html
+            .as_deref()
+            .ok_or_else(|| "the page carries no renderable HTML".to_owned())?;
+        let base = live::document_base(page);
+        let session = *self
+            .inner
+            .session
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(file) = live::storage_file(session, page) {
+            self.inner.storage.register(&base, file);
+        }
+        let document = Arc::new(
+            self.inner
+                .engine
+                .load(html, Some(&base), engine_policy(page, &self.inner.config))
+                .map_err(|error| error.to_string())?,
+        );
+        let mut documents = self.documents();
+        // Another worker may have loaded the same rendering meanwhile (a layout and a live
+        // job): keep one document per rendering so input and layout see the same state.
+        if let Some((_, existing)) = documents
+            .iter()
+            .find(|(cached, existing)| *cached == key && !existing.crashed())
+        {
+            return Ok(Arc::clone(existing));
+        }
+        documents.push((key, Arc::clone(&document)));
+        while documents.len() > MAX_CACHED_DOCUMENTS {
+            documents.remove(0);
+        }
+        drop(documents);
+        Ok(document)
+    }
+
+    /// Lay `page` out `width` cells wide and rasterize its islands when `graphics`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request was cancelled or the page cannot be loaded.
+    /// Layout failures and engine crashes return an error snapshot instead.
+    pub fn layout(
+        &self,
+        page: &PageRef,
+        width: u16,
+        dark: bool,
+        graphics: bool,
+        cancellation: &PageCancellation,
+    ) -> Result<PageRendering, String> {
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let document = self.document(page)?;
+        let rendering = self.render_document(&document, width, dark, graphics, cancellation);
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        Ok(rendering)
+    }
+
+    /// Lay a loaded document out `width` cells wide and rasterize its islands when `graphics`
+    /// (canvas islands are drawn again whenever their pixels changed).
+    fn render_document(
+        &self,
+        document: &bmux_html::Document,
+        width: u16,
+        dark: bool,
+        graphics: bool,
+        cancellation: &PageCancellation,
+    ) -> PageRendering {
+        use bmux_html::models::{CellPixels, ColorScheme, IslandSource, PixelSize, Viewport};
+        let scheme = if dark {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        };
+        let snapshot = document.layout(
+            Viewport::new(width.max(1), VIEWPORT_ROWS)
+                .with_color_scheme(scheme)
+                .with_cell_px(CellPixels::DEFAULT),
+        );
+        let mut rasters = BTreeMap::new();
+        if graphics {
+            for island in snapshot
+                .islands
+                .iter()
+                .filter(|island| island.source == IslandSource::Lazy && !island.rect.is_empty())
+                .take(MAX_ISLANDS_PER_LAYOUT)
+            {
+                if cancellation.is_cancelled() {
+                    break;
+                }
+                let size = bmux_html::bound_pixels(
+                    PixelSize::new(
+                        island.rect.width * u32::from(CellPixels::DEFAULT.width),
+                        island.rect.height * u32::from(CellPixels::DEFAULT.height),
+                    ),
+                    self.inner.config.limits.island_max_px,
+                );
+                if let Ok(raster) = document.rasterize(island.id, size) {
+                    rasters.insert(island.id, raster);
+                }
+            }
+        }
+        PageRendering {
+            snapshot,
+            rasters: Arc::new(rasters),
+        }
+    }
+}
+
+/// The engine policy of a page under `config`.
+///
+/// Scripts run when the page and `[page] js` allow them; network access is as the page allows
+/// (the host installs no network resolver, so remote assets and external scripts stay
+/// unloaded); resource bounds come from `[page.limits]`.
+#[must_use]
+pub fn engine_policy(page: &PageRef, config: &PageEngineConfig) -> bmux_html::models::PagePolicy {
+    use bcode_page_models::{NetworkPolicy, ScriptPolicy};
+    bmux_html::models::PagePolicy {
+        script: if config.scripts && page.policy.js == ScriptPolicy::On {
+            bmux_html::models::ScriptPolicy::On
+        } else {
+            bmux_html::models::ScriptPolicy::Off
+        },
+        network: match &page.policy.network {
+            NetworkPolicy::Deny => bmux_html::models::NetworkPolicy::Deny,
+            NetworkPolicy::Allow { hosts } => bmux_html::models::NetworkPolicy::Allow {
+                hosts: hosts.clone(),
+            },
+        },
+        limits: config.limits,
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Runs agent-authored HTML pages for bcode's terminal hosts: layout, scripts, input and the bcode bridge"
+edition     = { workspace = true }
+keywords    = ["bcode", "html", "page"]
+license     = { workspace = true }
+name        = "bcode_page_engine"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_config         = { workspace = true }
+bcode_page_models    = { workspace = true }
+bcode_session_models = { workspace = true }
+bmux_html            = { workspace = true }
+bmux_html_models     = { workspace = true }
+bmux_keyboard        = { workspace = true }
+serde_json           = { workspace = true, features = ["std"] }
+tokio                = { workspace = true, features = ["rt"] }
+tracing              = { workspace = true }
+
+[dev-dependencies]
+bcode_page = { workspace = true }
+bmux_html  = { workspace = true, features = ["quickjs", "simulator"] }
+tempfile   = { workspace = true }
+
+[features]
+default = []
+fail-on-warnings = [
+    "bcode_config/fail-on-warnings",
+    "bcode_page_models/fail-on-warnings",
+    "bcode_session_models/fail-on-warnings",
+]
+# The built-in engine: Blitz layout, SVG and image islands, and scripts on QuickJS with
+# canvases drawn by vello.
+html-pages = ["bmux_html/blitz", "bmux_html/resvg", "bmux_html/vello"]

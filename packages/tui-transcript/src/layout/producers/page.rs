@@ -18,11 +18,10 @@
 //!   the block. The host resolves them against the accepted snapshot: clicking focuses the
 //!   page, links follow the host's link policy.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bcode_session_view_models::pages::PageRef;
-use bmux_html_models::{IslandId, LayoutSnapshot, RasterImage};
+
 use bmux_html_view::{HtmlView, HtmlViewOptions, HtmlViewState, PageColors};
 use bmux_tui::component::{
     Component, ComponentRevision, Constraints, LayoutCx, LayoutId, LayoutNode, LogicalRect,
@@ -45,21 +44,7 @@ pub const PLACEHOLDER_ROWS: u64 = 3;
 pub const PAGE_ACTION_PREFIX: &str = "page:";
 
 /// A laid-out page accepted for one slot.
-#[derive(Debug, Clone)]
-pub struct PageRendering {
-    /// Layout snapshot at the slot's width.
-    pub snapshot: Arc<LayoutSnapshot>,
-    /// Rasterized islands (empty without terminal images).
-    pub rasters: Arc<BTreeMap<IslandId, RasterImage>>,
-}
-
-impl PartialEq for PageRendering {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.snapshot, &other.snapshot) && Arc::ptr_eq(&self.rasters, &other.rasters)
-    }
-}
-
-impl Eq for PageRendering {}
+pub use bmux_html_models::Rendering as PageRendering;
 
 /// The action key of a page block's own region.
 #[must_use]

@@ -31,6 +31,7 @@ members = [
     "plugins/page-plugin",
     "packages/page",
     "packages/page/models",
+    "packages/page/engine",
     "plugins/ocr-plugin",
     "plugins/question-plugin",
     "plugins/bedrock-provider-plugin",
@@ -330,6 +331,7 @@ bcode_openai_compatible_provider_plugin = { version = "0.0.1-alpha.0", default-f
 bcode_openai_responses                  = { version = "0.0.1-alpha.0", default-features = false, path = "packages/openai-responses" }
 bcode_opencode_session_import_plugin    = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/opencode-session-import-plugin" }
 bcode_page                              = { version = "0.0.1-alpha.0", default-features = false, path = "packages/page" }
+bcode_page_engine                       = { version = "0.0.1-alpha.0", default-features = false, path = "packages/page/engine" }
 bcode_page_models                       = { version = "0.0.1-alpha.0", default-features = false, path = "packages/page/models" }
 bcode_page_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/page-plugin" }
 bcode_path_display                      = { version = "0.0.1-alpha.0", default-features = false, path = "packages/path-display" }
