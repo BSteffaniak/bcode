@@ -522,7 +522,8 @@ which render in the review panel. When a section is visual (a structured before/
 layer map, an SVG diagram), write it as HTML with body_format html: cite with <bc-cite \
 ref=\"c3\">words</bc-cite> or inline <bc-cite file lines side quote>, link files with <bc-file \
 path line>, and design for both the terminal and a browser (semantic elements, tables, \
-flex/grid, SVG with alt text, readable without scripts); the guide's template says more in `writing`. Cite every claim with exact lines and a short `quote` copied \
+flex/grid, SVG with alt text, readable without scripts, no forced light background, \
+controls usable by mouse and keyboard); the guide's template says more in `writing`. Cite every claim with exact lines and a short `quote` copied \
 from them. For an area, send exactly one code_review.guide.write with a single area_result \
 operation (area_id as given) holding your sections as the message describes; it may be sent \
 again to correct it. For a layer, write that layer's own guide as the message says \

@@ -42,10 +42,13 @@ unverified one is kept and marked. Link a file with <bc-file path=\"path\" line=
 The page renders in the terminal (text, borders, tables and colors as cells; SVG and images as \
 terminal images where the terminal can show them) and in a browser: prefer semantic elements, \
 tables, flex and grid with relative units, give every SVG and image alt text or a figcaption, \
-and do not rely on fixed pixel widths or hover. Inline scripts may make a diagram interactive \
-(buttons, toggles, a canvas); they run in the terminal and the browser when the reviewer allows \
-page scripts, so the section must read completely without them, and nothing loads from the \
-network.";
+and do not rely on fixed pixel widths or hover. Style for the reader's theme: leave the root \
+background unset (the page then takes the terminal's own colors) or choose colors under \
+@media (prefers-color-scheme: dark) and light; never force a light page background. Inline \
+scripts may make a diagram interactive (buttons, toggles, a range, a canvas); they run in the \
+terminal and the browser when the reviewer allows page scripts, every control must work by mouse \
+and by keyboard (use real buttons and inputs), the section must read completely without them, \
+and nothing loads from the network.";
 
 /// How a guide written as one HTML page is written.
 pub const PAGE_GUIDANCE: &str = "Write the whole guide as one page section: put_section with \
