@@ -81,10 +81,44 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
 * The panel takes the same input; its arrow and page keys scroll it.
 * The panel shows the page over the transcript; arrow, page and home/end keys scroll it.
 * Links: `http(s)` links open through the same safe opener as Markdown links.
-  `bcode://open?file=<path>` opens a file under the working directory. Everything else is inert.
+  `bcode://open?file=<path>` opens a file under the working directory. A citation
+  (`bcode://cite?…`, or a `<bc-cite file="…" lines="…">` element, which a page shown outside a
+  review renders as that link) opens the cited file the same way; a citation that names only a
+  guide citation id (`<bc-cite ref="c3">`) says it needs its review guide, since the transcript
+  has no guide to resolve it against. `<bc-file path line>` elements are file links. Everything
+  else is inert.
 * The page follows the active theme's light or dark color scheme (`prefers-color-scheme`).
 * Without page rendering (`[page] inline = false`, a build without the `html-pages` feature, or a
   page too large to carry inline) a page shows its title and fallback text.
+
+## Guide sections
+
+HTML sections of a guided review ([Guided Review](code-review-guide.md#html-sections)) run on the
+same page engine as transcript pages, in the review app's guide panel:
+
+* Scripts run under `[page] js` and `[page.limits]`, like transcript pages. A section with
+  scripts, buttons or form fields takes its input once clicked: clicks, keys, `tab` /
+  `shift+tab` focus moves and paste go to it, `esc` gives the keys back to the guide, and the
+  section's scroll keys keep scrolling unless a text field has focus. Visible scripted sections
+  tick on their own timers.
+* Images, SVG and canvases draw as terminal images where the terminal shows them (the review app
+  presents with the image presenter there); elsewhere they show their alt text or caption.
+* What the reviewer's input activates acts like the panel: a citation shows its lines in the
+  diff, a file link goes to the file, web links open in the browser, and `bcode.send` or a
+  submitted form becomes a message to the review assistant. Activations a script requests on its
+  own are dropped with a notice.
+* `Guide: Open in browser` serves the whole guide with its scripts allowed as `[page] js` says.
+
+## `bcode web`
+
+`bcode web` has no terminal page engine. A page block reserves rows in the transcript and the
+browser places a sandboxed `<iframe>` (scripts only as the page policy allows, no same-origin
+access, no network beyond the policy) exactly over those rows, from the presented frame's
+geometry, clipped to the transcript viewport. The frame reports its document height (a reporter
+script admitted by its hash) and the block reserves that many rows (at most 400), re-anchoring
+like any other visual. `bcode.send` in a frame needs the user's activation; its message fills the
+empty composer and is submitted through the normal path (a draft in the composer is never
+replaced).
 
 ## Browser view
 
@@ -179,8 +213,13 @@ Inline `page` fences are Markdown content and keep rendering unless `[page] inli
 * `plugins/page-plugin`: tools, the local page server and the TUI adapter. A visual adapter
   embeds a page by returning it from `PluginTuiVisualAdapter::page`; the host lays it out and
   paints it with `bmux_html_view`.
-* The TUI page block lives in `bcode_tui_transcript::layout::producers::page`; host layout
-  workers, focus and the panel live in `bcode_tui::transcript_v2_host::pages`, live pages (input
-  forwarding, ticks, the bridge, storage) in its `live` module, and page surfaces in
-  `bcode_tui::plugin_page_surface`. Tests run against the `bmux_html` simulator backend with
+* `bcode_page_engine`: how pages run in terminal hosts, shared by the transcript, guide
+  sections and plugin page surfaces. `PageLayoutWorker` loads, lays out and rasterizes pages;
+  its `live` module holds the engine hooks (bridge, console, storage), live jobs and the
+  `LiveScheduler` that runs one bounded job at a time for a host, keyed by the host's own names
+  for its pages.
+* The TUI page block lives in `bcode_tui_transcript::layout::producers::page`; focus and the
+  panel live in `bcode_tui::transcript_v2_host::pages`, its live state in the `live` module, and
+  page surfaces in `bcode_tui::plugin_page_surface`. Guide sections run in
+  `bcode_code_review_ui::guide::html_body`; `bcode web` frames in `bcode_tui_web::pages`. Tests run against the `bmux_html` simulator backend with
   QuickJS; the `html-pages` feature enables the Blitz engine and canvases (`vello`).

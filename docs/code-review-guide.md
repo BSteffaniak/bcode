@@ -68,8 +68,9 @@ visual: a before/after table with structure markdown cannot hold, a layer map, a
 comparison, or an inline SVG diagram; prose stays markdown. Every template's `writing` (in the
 `guide.start` and `guide.plan` answers) says when to choose HTML, which elements to use, and to
 design for both the terminal and a browser: semantic elements, tables, flex and grid with
-relative units, alt text or a caption for every SVG and image, no scripts, no fixed pixel widths
-or hover.
+relative units, alt text or a caption for every SVG and image, no fixed pixel widths or hover.
+Inline scripts may make a diagram interactive; they run in the panel and the browser when `[page]
+js` allows, so a section must read completely without them.
 
 HTML bodies use bridge elements:
 
@@ -579,16 +580,21 @@ written through the plugin tools.
     until dragged.
   * Under the document, the current section shows alone; its header says where it is (`3.1/9`).
   * Narrower than 24 columns, only the outline's numbers and titles show.
-  * An HTML body (see [HTML sections](#html-sections)) is laid out with the `bmux_html` engine
-    on a blocking task, never while drawing, at the panel's width and the theme's light or dark
-    color scheme, and cached per section content, width and scheme (bounded); until it lands the
-    body keeps the rows of its last layout and says `laying out…`. It is painted from the snapshot
-    with `bmux_html_view`: citations are links carrying their badges (`[3]◈`), and clicking one
-    shows it in the diff exactly as clicking its citation row does; a file link goes to the file
-    in the review; web links open through the safe opener. Hit regions and clicks come from the
-    snapshot's link regions. A part entry scrolls the page to its part once. Builds without page
-    rendering (the `html-pages` feature of `bcode`, which enables the review app's) show the
-    body's text.
+  * An HTML body (see [HTML sections](#html-sections)) runs on the page engine transcript pages
+    use (`bcode_page_engine`, see [Pages](pages.md#guide-sections)): it is laid out on a
+    blocking task, never while drawing, at the panel's width and the theme's light or dark color
+    scheme, with its images, SVG and canvases rasterized when the terminal shows images, and
+    cached per section content, width and scheme (bounded); until it lands the body keeps the
+    rows of its last layout and says `laying out…`. It is painted from the rendering with
+    `bmux_html_view` as one view per visible run of rows, so images are placed whole and
+    clipped: citations are links carrying their badges (`[3]◈`), and clicking one shows it in the
+    diff exactly as clicking its citation row does; a file link goes to the file in the review;
+    web links open through the safe opener. A body with scripts, buttons or form fields takes the
+    click (and then keys, `tab` focus moves and paste until `esc`), and what the click activates
+    acts the same way; `bcode.send` and submitted forms become a message to the review assistant.
+    Hit regions and clicks come from the rendering's snapshot. A part entry scrolls the page to
+    its part once. Builds without page rendering (the `html-pages` feature of `bcode`, which
+    enables the review app's) show the body's text.
   * The current section shows its body as rendered markdown (citation tokens as badges, written
     as the badges' text so they are measured and wrapped with the prose), its citations (path, lines,
     and how they relate to the review: changed, context, unchanged, or outside the review), and
@@ -849,7 +855,7 @@ On the review screen:
   and listed at the end with where they are (permalinks as in markdown), how they relate and
   verified, and their excerpt; each citation's badge links to its entry. The page plugin serves
   it on its own loopback origin (`bcode.page/v1` `serve`) with the same capability token, `Host`
-  checks and content security policy as any page, scripts and network off. Without the plugin
+  checks and content security policy as any page: network off, scripts as `[page] js` allows. Without the plugin
   the page is written as a self-contained file to the temporary directory and opened.
 * **Templates.** `Guide: walk me through this review, with a template…` (also in the AI menu)
   lists the built-in and configured templates with the sections each requires; choosing one puts

@@ -1,8 +1,8 @@
 # HTML Pages: Agent-Authored HTML Everywhere
 
 Status: phases 1 (guide fixes), 2 (`bmux_html` engine and view, in BMUX), 3 (Bcode pages), 4
-(HTML guides), 5 (JavaScript: the engine in BMUX, its wiring in Bcode) and 6 (plugin page
-surfaces) are implemented; phase 7 is not. See [Pages](pages.md) for the user and developer guide,
+(HTML guides), 5 (JavaScript: the engine in BMUX, its wiring in Bcode), 6 (plugin page
+surfaces) and 7 (`bcode web` frames and guide parity) are implemented. See [Pages](pages.md) for the user and developer guide,
 [Guided Review](code-review-guide.md#html-sections) for HTML guide sections, and the status
 sections below for how the implementation differs from this plan.
 
@@ -442,14 +442,40 @@ sections in markdown export, and "Guide: Open in browser". Deviations and notes:
 * **Parts are stored, not parsed on read.** `<bc-section>` elements become `Section.parts` (id,
   title, citations) at write time, so the outline, stale detection (`s1#part` entries),
   coverage and reviewed fingerprints never parse HTML.
-* **The panel lays out with its own bounded worker**, not `PageLayoutWorker`: the review app
-  does not depend on the TUI host crate. Layouts run on the review host's blocking tasks and
-  are cached per section content, width and color scheme. Image islands show their alt text or
-  caption in the panel (no terminal images there yet); the browser view has full fidelity.
+* **The panel runs bodies on the shared page engine.** `bcode_page_engine` holds the page
+  worker, the engine hooks and live scheduling that the transcript, guide sections and plugin
+  page surfaces all use, so the review app shares them without depending on the TUI host
+  crate. Layouts and live jobs run on the review host's blocking tasks and renderings are
+  cached per section content, width and color scheme.
 * **Engine selection.** The review app's `html-pages` feature enables the Blitz engine;
   `bcode`'s `html-pages` feature turns it on through the bundled review plugin.
-* **Not yet:** scripts in guide sections (phase 5) and `bc-diff` / `bc-thread` elements (they
-  render as their content).
+* **Not yet:** `bc-diff` / `bc-thread` elements (they render as their content).
+
+## Phase 7 status
+
+Implemented: guide sections with the transcript's page behavior (scripts under `[page]`,
+input, ticks, terminal images where the terminal shows them, activations), citations in
+transcript pages, the `bcode web` frames, and "Guide: Open in browser" honoring `[page] js`.
+Deviations from the plan above:
+
+* **One engine crate for every terminal host.** The page worker and live work moved from the
+  TUI host into `bcode_page_engine`; hosts name their pages with their own keys (transcript
+  unit and block, guide body layout, a plugin surface) instead of transcript units.
+* **The review app presents images itself.** On terminals that show images it presents with
+  BMUX's image presenter (directly to stdout, cells and images in one flush); elsewhere it keeps
+  the asynchronous cell presenter and images show their alt text.
+* **Guide activations.** A citation a section's script or link activates drives the diff, file
+  and web links act like the panel's, and `bcode.send` / form submissions become a message to
+  the review assistant (the guide's writer), not a tool result.
+* **Citations outside a review.** Pages shown outside a review render `bc-cite` and `bc-file`
+  as `bcode://` links. In the transcript, a citation naming a file opens that file through the
+  file-link opener; a citation naming only a guide citation id says it belongs to a review
+  guide (the transcript holds no guide to resolve it against).
+* **`bcode web` frames are measured by the browser.** A page block reserves the height its
+  frame reports (at most 400 rows) and paints nothing under the frame; frames are sandboxed
+  without same-origin access and their documents carry the page's Content Security Policy plus
+  the height reporter and bridge admitted by hash. `bcode.send` there needs the user's
+  activation and fills the empty composer, which is then submitted; a draft is never replaced.
 
 ## Risks
 
