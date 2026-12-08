@@ -310,6 +310,51 @@ impl BrowserSession {
         self.surface()?.settle_submission(json).map_err(error)
     }
 
+    /// Page frames to place over the canvas after the last presentation (JSON array of
+    /// `{key, source, x, y, width, height, clipped_top, rows, title}` in cells).
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn page_overlays(&mut self) -> Result<String, JsValue> {
+        Ok(self.surface()?.page_overlays())
+    }
+
+    /// The sandboxed document of a page frame; `None` when its block changed.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn page_document(&mut self, key: &str, source: &str) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.page_document(key, source))
+    }
+
+    /// A page frame's measured height in rows; returns whether the transcript must be
+    /// presented again.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn accept_page_rows(
+        &mut self,
+        key: &str,
+        source: &str,
+        rows: u32,
+    ) -> Result<bool, JsValue> {
+        Ok(self.surface()?.accept_page_rows(key, source, rows))
+    }
+
+    /// A page frame's `bcode.send` payload: the message staged in the empty composer, or
+    /// `None` when a draft is in the way or the frame is stale.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn stage_page_message(
+        &mut self,
+        key: &str,
+        source: &str,
+        payload: &str,
+    ) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.stage_page_message(key, source, payload))
+    }
+
     /// Prepare a canonical artifact image, retaining only an async generation token.
     ///
     /// # Errors

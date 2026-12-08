@@ -38,6 +38,7 @@ use bcode_tui_transcript::viewport::ViewportGeometry;
 use bcode_tui_transcript::window::{
     HistoryLoadError, HistoryLoaded, LIVE_BUFFER_EVENTS, LiveInput, SessionId, WindowMode,
 };
+use bmux_tui::geometry::Rect;
 use bmux_tui_components::theme::ComponentTheme;
 use web_time::Instant;
 
@@ -64,6 +65,8 @@ pub struct BrowserTranscript {
     engine: TranscriptEngine,
     session_id: SessionId,
     pub(crate) visuals: BrowserVisuals,
+    /// Page frames placed over the canvas and the heights they reserve ([`crate::pages`]).
+    pages: crate::pages::PageFrames,
     pump: HistoryPump,
     retries: HistoryRetries,
     /// Engine requests not yet started as loader jobs.
@@ -113,6 +116,7 @@ impl BrowserTranscript {
             engine,
             session_id,
             visuals: BrowserVisuals::default(),
+            pages: crate::pages::PageFrames::default(),
             pump: HistoryPump::new(session_id),
             retries: HistoryRetries::default(),
             requests: Vec::new(),
@@ -571,6 +575,8 @@ impl BrowserTranscript {
             markdown: MarkdownOptions {
                 details_open: self.details_open.clone(),
                 html: self.markdown_html,
+                pages: true,
+                visuals: self.pages.accepted().clone(),
                 ..MarkdownOptions::default()
             },
             plugin_visuals: self.visuals.accepted().clone(),
@@ -584,6 +590,34 @@ impl BrowserTranscript {
     #[must_use]
     pub const fn visuals_pending(&self) -> bool {
         self.visuals.pending()
+    }
+
+    // ---- pages ----------------------------------------------------------------------------
+
+    /// Page frames of the last prepared frame inside `viewport` (canvas cells).
+    pub fn page_overlays(&mut self, viewport: Rect) -> Vec<crate::pages::PageOverlay> {
+        let Some(frame) = self.last_frame.as_ref() else {
+            return Vec::new();
+        };
+        self.pages.overlays(&self.engine, frame, viewport)
+    }
+
+    /// The page a frame shows, when `source` is still what its block shows.
+    #[must_use]
+    pub fn page(
+        &self,
+        key: &str,
+        source: &str,
+    ) -> Option<Arc<bcode_session_view_models::pages::PageRef>> {
+        self.pages.page(key, source)
+    }
+
+    /// A page frame measured its document: its block reserves `rows` rows from the next sync.
+    /// Returns whether anything changed.
+    pub fn accept_page_rows(&mut self, key: &str, source: &str, rows: u32) -> bool {
+        let changed = self.pages.accept_rows(key, source, rows);
+        self.render_dirty |= changed;
+        changed
     }
 
     // ---- frames ---------------------------------------------------------------------------

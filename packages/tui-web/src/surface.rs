@@ -1094,6 +1094,56 @@ impl SessionSurface {
         accepted
     }
 
+    /// Page frames to place over the canvas for the last painted frame, as JSON
+    /// ([`crate::pages::PageOverlay`]).
+    #[must_use]
+    pub fn page_overlays(&mut self) -> String {
+        let overlays = self
+            .inner
+            .regions
+            .viewport
+            .map_or_else(Vec::new, |viewport| {
+                self.inner.transcript.page_overlays(viewport)
+            });
+        serde_json::to_string(&overlays).unwrap_or_else(|_| "[]".to_owned())
+    }
+
+    /// The document of the page frame `key` showing `source` ([`crate::pages::frame_document`]);
+    /// `None` when the block no longer shows that source.
+    #[must_use]
+    pub fn page_document(&self, key: &str, source: &str) -> Option<String> {
+        let page = self.inner.transcript.page(key, source)?;
+        crate::pages::frame_document(&page)
+    }
+
+    /// The page frame `key` showing `source` measured `rows` rows. Returns whether the
+    /// transcript changed (it is prepared again).
+    #[must_use]
+    pub fn accept_page_rows(&mut self, key: &str, source: &str, rows: u32) -> bool {
+        let changed = self.inner.transcript.accept_page_rows(key, source, rows);
+        if changed {
+            self.prepare();
+        }
+        changed
+    }
+
+    /// The page frame `key` showing `source` sent `payload` (JSON) with `bcode.send`: the
+    /// labelled message fills the empty composer so it is submitted through the normal
+    /// submission path. Returns the message, or `None` when the composer holds a draft (the
+    /// draft is never replaced) or the frame is stale.
+    #[must_use]
+    pub fn stage_page_message(&mut self, key: &str, source: &str, payload: &str) -> Option<String> {
+        let page = self.inner.transcript.page(key, source)?;
+        if !self.inner.composer.buffer().text().trim().is_empty() {
+            return None;
+        }
+        let message = crate::pages::send_message(&page, payload);
+        TextInputControl::new(&session_ui::composer_policy())
+            .handle_paste(&mut self.inner.composer, &message);
+        self.prepare();
+        Some(message)
+    }
+
     /// Copy the logical source of the current transcript selection.
     #[must_use]
     pub fn selected_text(&self) -> Option<String> {

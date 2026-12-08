@@ -371,6 +371,85 @@ export async function mountBrowserSession({
   function clearSemantics() {
     try { onSemantics([]); } catch { /* observer */ }
   }
+  // Pages render as sandboxed frames over the rows their blocks reserve. Rust owns the
+  // geometry (from the presented frame), the documents and the reserved heights; a frame only
+  // reports its height and its `bcode.send` calls, and a stale report is ignored by Rust.
+  const pageFrames = new Map();
+  function removePageFrames() {
+    for (const frame of pageFrames.values()) frame.wrap.remove();
+    pageFrames.clear();
+  }
+  function updatePageFrames() {
+    if (typeof rust.page_overlays !== 'function') return;
+    const json = rust.page_overlays();
+    if (typeof json !== 'string' || json.length > 65536) return;
+    const overlays = JSON.parse(json);
+    if (!Array.isArray(overlays)) return;
+    const seen = new Set();
+    for (const overlay of overlays.slice(0, 32)) {
+      if (typeof overlay.key !== 'string' || typeof overlay.source !== 'string') continue;
+      seen.add(overlay.key);
+      let frame = pageFrames.get(overlay.key);
+      if (!frame || frame.source !== overlay.source) {
+        frame?.wrap.remove();
+        const html = rust.page_document(overlay.key, overlay.source);
+        if (typeof html !== 'string') { pageFrames.delete(overlay.key); continue; }
+        const document = container.ownerDocument;
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'position:absolute;overflow:hidden;background:transparent;';
+        const iframe = document.createElement('iframe');
+        // Scripts run only as the page's Content Security Policy allows; no same-origin access.
+        iframe.setAttribute('sandbox', 'allow-scripts');
+        iframe.setAttribute('referrerpolicy', 'no-referrer');
+        iframe.title = typeof overlay.title === 'string' ? overlay.title : 'Page';
+        iframe.style.cssText = 'display:block;border:0;width:100%;background:#fff;';
+        iframe.srcdoc = html;
+        wrap.append(iframe);
+        container.append(wrap);
+        frame = { wrap, iframe, key: overlay.key, source: overlay.source };
+        pageFrames.set(overlay.key, frame);
+      }
+      frame.wrap.style.left = `${overlay.x * cellWidth}px`;
+      frame.wrap.style.top = `${overlay.y * cellHeight}px`;
+      frame.wrap.style.width = `${overlay.width * cellWidth}px`;
+      frame.wrap.style.height = `${overlay.height * cellHeight}px`;
+      frame.iframe.style.height = `${overlay.rows * cellHeight}px`;
+      frame.iframe.style.marginTop = `${-overlay.clipped_top * cellHeight}px`;
+    }
+    for (const [key, frame] of pageFrames) {
+      if (!seen.has(key)) { frame.wrap.remove(); pageFrames.delete(key); }
+    }
+  }
+  function pageMessage(event) {
+    if (disposed || !event.data || typeof event.data !== 'object') return;
+    let frame;
+    for (const candidate of pageFrames.values()) {
+      if (candidate.iframe.contentWindow === event.source) frame = candidate;
+    }
+    if (!frame) return;
+    const { key, source } = frame;
+    if (event.data.bcodePage === 'height' && Number.isFinite(event.data.height)) {
+      const reserved = Math.max(1, Math.min(400, Math.ceil(event.data.height / cellHeight)));
+      void enqueue(async () => {
+        if (!disposed && rust.accept_page_rows(key, source, reserved) === true) await present();
+      }).catch(() => {});
+    } else if (event.data.bcodePage === 'send' && typeof event.data.payload === 'string'
+        && event.data.payload.length <= 16384) {
+      void enqueue(async () => {
+        if (disposed) return;
+        const message = rust.stage_page_message(key, source, event.data.payload);
+        if (message == null) {
+          onError('A page sent a message, but the composer holds a draft; send or clear it first.');
+          return;
+        }
+        await present();
+        await submit();
+      }).catch(() => {});
+    }
+  }
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('message', pageMessage, { signal: controller.signal });
+  }
   async function present(visualContinuation = false) {
     if (!visualContinuation) visualBurst = 0;
     painted = false;
@@ -397,6 +476,7 @@ export async function mountBrowserSession({
         bridge.setAccessibility({ label: metadata.label, description: metadata.description });
       }
       painted = true;
+      updatePageFrames();
       try { onSemantics(regions); } catch { /* observer */ }
       publishState();
       scheduleVisualArtifact();
@@ -825,6 +905,7 @@ export async function mountBrowserSession({
     disposed = true;
     painted = false;
     clearSemantics();
+    removePageFrames();
     const retiringVisualWork = visualWork;
     controller.abort();
     signal?.removeEventListener('abort', externalAbort);

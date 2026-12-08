@@ -11,6 +11,7 @@ mod bindings;
 pub mod feed;
 mod history;
 mod image;
+pub mod pages;
 mod policy;
 mod question;
 mod snapshot;

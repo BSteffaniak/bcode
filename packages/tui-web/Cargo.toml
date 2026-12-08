@@ -18,6 +18,8 @@ bcode_filesystem_plugin = { workspace = true, default-features = false, features
     "presentation",
 ] }
 bcode_markdown_render = { workspace = true }
+bcode_page = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_question_plugin = { workspace = true, default-features = false, features = [
     "presentation",
 ] }
@@ -33,6 +35,7 @@ bcode_tui_components = { workspace = true, features = [
     "plugin-visual",
     "session-ui",
 ] }
+bmux_html_models = { workspace = true }
 bmux_keyboard = { workspace = true }
 bmux_text_edit = { workspace = true }
 bmux_tui = { workspace = true }
