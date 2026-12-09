@@ -60,6 +60,8 @@ fn paged() -> (Setup, crate::testing::fixture::GitFixture) {
                 &review,
                 &AttachPage {
                     session_id: SESSION.to_owned(),
+                    conversation: None,
+                    turn: None,
                     page: page(id, html),
                     model: None,
                     effort: None,

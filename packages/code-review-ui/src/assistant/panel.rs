@@ -445,8 +445,15 @@ pub struct Assistant {
     finished: Vec<(String, String)>,
     /// Page tool calls already handed out, by session (tool call id and page version).
     pages_seen: BTreeMap<String, BTreeSet<(String, u32)>>,
-    /// Pages finished page tool calls wrote, not handed out yet: (session, page).
-    finished_pages: Vec<(String, Arc<bcode_page_models::PageRef>)>,
+    /// Pages finished page tool calls wrote, not handed out yet.
+    finished_pages: Vec<super::delegates::FinishedPage>,
+    /// The sub-agents the active conversation delegated to (transitively), followed for the
+    /// pages they write.
+    delegates: AgentStreams,
+    /// Those sub-agents, with the conversation turn each belongs to.
+    children: BTreeMap<String, super::delegates::ChildLink>,
+    /// The conversation [`Self::children`] are of.
+    children_of: Option<String>,
     /// A message to send again with a fresh snapshot (its request-only context was lost).
     resend: Option<(String, TurnRequest)>,
     /// The connection providing the app's tools and agent profile, once asked for.
@@ -547,6 +554,9 @@ impl Assistant {
             finished: Vec::new(),
             pages_seen: BTreeMap::new(),
             finished_pages: Vec::new(),
+            delegates: AgentStreams::default(),
+            children: BTreeMap::new(),
+            children_of: None,
             resend: None,
             tools: None,
             tools_asked: false,
@@ -1855,6 +1865,7 @@ impl Assistant {
             .agents
             .ensure(ui, self.session.iter().map(String::as_str));
         changed |= self.agents.drain();
+        self.follow_delegates(ui);
         let held = self.held.len();
         self.settle(ui);
         changed |= self.held.len() != held;
@@ -2143,21 +2154,42 @@ impl Assistant {
             })
             .collect();
         // Pages are handed out even when the session is first followed: attaching them is
-        // idempotent, and pages written while the app was closed attach this way.
-        let seen = self.pages_seen.entry(session.clone()).or_default();
-        for item in state.feed.turns.iter().flat_map(|turn| &turn.items) {
-            if let crate::agent::feed::FeedItem::Tool(tool) = item
-                && tool.state == crate::agent::feed::ToolState::Done
-                && let Some(page) = &tool.page
-            {
-                let key = (tool.id.clone(), page.version.map_or(0, |version| version.0));
-                if seen.insert(key) {
-                    self.finished_pages
-                        .push((session.clone(), Arc::clone(page)));
+        // idempotent, and pages written while the app was closed attach this way. Pages of the
+        // conversation's sub-agents join the turn that started them.
+        let mut writers: Vec<(String, &crate::agent::feed::Feed, Option<Option<String>>)> =
+            vec![(session.clone(), &state.feed, None)];
+        for (child, link) in &self.children {
+            if let Some(child_state) = self.delegates.state(child) {
+                writers.push((child.clone(), &child_state.feed, Some(link.turn.clone())));
+            }
+        }
+        for (writer, feed, child_turn) in writers {
+            let seen = self.pages_seen.entry(writer.clone()).or_default();
+            for turn in &feed.turns {
+                let turn_key = child_turn
+                    .clone()
+                    .unwrap_or_else(|| turn.message.as_ref().map(|id| id.get().to_owned()));
+                for item in &turn.items {
+                    if let crate::agent::feed::FeedItem::Tool(tool) = item
+                        && tool.state == crate::agent::feed::ToolState::Done
+                        && let Some(page) = &tool.page
+                    {
+                        let key = (tool.id.clone(), page.version.map_or(0, |version| version.0));
+                        if seen.insert(key) {
+                            self.finished_pages.push(super::delegates::FinishedPage {
+                                writer: writer.clone(),
+                                conversation: session.clone(),
+                                turn: turn_key.clone(),
+                                page: Arc::clone(page),
+                            });
+                        }
+                    }
                 }
             }
         }
-        self.pages_seen.retain(|known, _| *known == session);
+        let children = &self.children;
+        self.pages_seen
+            .retain(|known, _| *known == session || children.contains_key(known));
         let first = !self.applied.contains_key(&session);
         let applied = self.applied.entry(session.clone()).or_default();
         let mut kept = BTreeSet::new();
@@ -2173,10 +2205,40 @@ impl Assistant {
         self.applied.retain(|known, _| *known == session);
     }
 
-    /// Pages finished page tool calls of the active session wrote, not handed out yet, oldest
-    /// first, with the session.
-    pub fn take_finished_pages(&mut self) -> Vec<(String, Arc<bcode_page_models::PageRef>)> {
+    /// Pages finished page tool calls of the active conversation and its sub-agents wrote,
+    /// not handed out yet, oldest first per session.
+    pub fn take_finished_pages(&mut self) -> Vec<super::delegates::FinishedPage> {
         std::mem::take(&mut self.finished_pages)
+    }
+
+    /// Follow the sub-agents the active conversation delegated to, so the pages they write
+    /// join its guide.
+    fn follow_delegates(&mut self, ui: &UiContext) {
+        let Some(session) = self.session.clone() else {
+            self.children.clear();
+            self.delegates.ensure(ui, std::iter::empty());
+            return;
+        };
+        if self.children_of.as_deref() != Some(session.as_str()) {
+            self.children.clear();
+            self.children_of = Some(session.clone());
+        }
+        let agents = &self.agents;
+        let delegates = &self.delegates;
+        super::delegates::gather(
+            &session,
+            |id| {
+                if id == session {
+                    agents.state(id).map(|state| &state.feed)
+                } else {
+                    delegates.state(id).map(|state| &state.feed)
+                }
+            },
+            &mut self.children,
+        );
+        self.delegates
+            .ensure(ui, self.children.keys().map(String::as_str));
+        self.delegates.drain();
     }
 
     /// Finished `code_review.*` calls (name, JSON arguments) not handed out yet, oldest first.

@@ -2325,7 +2325,7 @@ impl ReviewSurface {
             Message::Guide { generation, result } => self.apply_guide(generation, result),
             Message::Peek { citation, result } => self.apply_peek(&citation, result),
             Message::GuideStopped(result) => self.guide_stop_written(result),
-            Message::PagesAttached(done) => self.pages_attached(done),
+            Message::PagesAttached(done) => self.pages_attached(done, host),
             Message::PagesCompleted => self.reload_guide(),
             Message::GuideReview(done) => self.guide_review_done(*done),
             Message::GuideLifecycle(done) => self.apply_guide_lifecycle(*done),

@@ -287,6 +287,11 @@ pub struct GuideOrigin {
     /// Digest of the context the writer was given, so a refresh can tell when it changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_digest: Option<String>,
+    /// The turn of the writing session that wrote a pages version (the transcript id of the
+    /// user message that started it), so every page of that turn, including pages its
+    /// sub-agents write, joins the same version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
 }
 
 /// How writing a version was split.

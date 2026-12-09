@@ -129,6 +129,8 @@ pub(super) struct GuideUi {
     pub(super) anchored: RefCell<Option<String>>,
     /// The UI host the panel's HTML layouts run on (the one the surface is polled with).
     pub(super) layout_host: Option<LayoutHost>,
+    /// Pages handed over to be attached.
+    pub(super) attach: super::guide_pages::PageAttachments,
 }
 
 /// The UI host HTML layouts run on.
@@ -185,6 +187,7 @@ impl GuideUi {
             grant_epoch: 0,
             html: crate::guide::html_body::GuideHtml::new(),
             anchored: RefCell::new(None),
+            attach: super::guide_pages::PageAttachments::default(),
             layout_host: None,
         }
     }

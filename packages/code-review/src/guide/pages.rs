@@ -596,6 +596,42 @@ fn oversized_notice(page: &PageInput, bytes: usize) -> String {
     )
 }
 
+/// The `<meta>` name a page states its place in the guide with
+/// (`<meta name="guide-order" content="2">`).
+pub const ORDER_META: &str = "guide-order";
+
+/// The place `html` states for its page in the guide ([`ORDER_META`]), when it states one.
+#[must_use]
+pub fn page_order(html: &str) -> Option<i64> {
+    struct Order(Option<i64>);
+    impl ElementRewriter for Order {
+        fn wants(&self, name: &str) -> bool {
+            name == "meta"
+        }
+        fn start(&mut self, element: &ElementStart) -> Option<String> {
+            if self.0.is_none()
+                && element
+                    .attribute("name")
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case(ORDER_META))
+            {
+                self.0 = element
+                    .attribute("content")
+                    .and_then(|content| content.trim().parse().ok());
+            }
+            None
+        }
+    }
+    let mut order = Order(None);
+    let _ = rewrite_elements(html, &mut order);
+    order.0
+}
+
+/// Put `pages` (in attachment order) in reading order: pages stating a place
+/// ([`page_order`]) by it, then the others in attachment order.
+pub fn order_pages(pages: &mut [PageInput]) {
+    pages.sort_by_cached_key(|page| page_order(&page.html).map_or((1, 0), |order| (0, order)));
+}
+
 /// Build `pages` (in order) into one section each, resolving their links against the review
 /// `reader` reads.
 #[must_use]

@@ -40,6 +40,8 @@ fn attach(harness: &Harness, page: PageRef) -> AttachOutcome {
             &review,
             &AttachPage {
                 session_id: SESSION.to_owned(),
+                conversation: None,
+                turn: None,
                 page,
                 model: Some("model-a".to_owned()),
                 effort: Some("high".to_owned()),
@@ -164,4 +166,173 @@ fn pages_a_session_writes_become_versions_of_the_reviews_pages_guide() {
         .collect();
     assert_eq!(titles, ["Guide overview", "Guide detail"]);
     assert!(second.outline[1].body.contains("Details"));
+}
+
+/// Attach `page` written by `writer` in `turn` of the conversation, on its own store handle (as
+/// another thread or app would).
+fn attach_in_turn(
+    root: &std::path::Path,
+    store: &bcode_code_review::ReviewStore,
+    writer: &str,
+    turn: &str,
+    page: PageRef,
+) -> AttachOutcome {
+    let data = ReviewData::default();
+    let mut tools = ReviewTools::new(&data, store);
+    let review = tools
+        .open(root, &ReviewRef::Session(SESSION.to_owned()))
+        .expect("open");
+    tools
+        .attach_page(
+            &review,
+            &AttachPage {
+                session_id: writer.to_owned(),
+                conversation: Some(SESSION.to_owned()),
+                turn: Some(turn.to_owned()),
+                page,
+                model: None,
+                effort: None,
+            },
+        )
+        .expect("attach")
+}
+
+fn guides_of(harness: &mut Harness) -> Vec<String> {
+    let got = harness.json("code_review.guide.get", &json!({}), SESSION);
+    if let Some(id) = got["guide"]["guide_id"].as_str() {
+        return vec![id.to_owned()];
+    }
+    got["guides"]
+        .as_array()
+        .map(|guides| {
+            guides
+                .iter()
+                .filter_map(|guide| guide["guide_id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The section titles of the current version of `guide_id` (version 1 expected), sorted.
+fn section_titles(
+    store: &bcode_code_review::ReviewStore,
+    root: &std::path::Path,
+    guide_id: &str,
+) -> Vec<String> {
+    let version = store
+        .guide_version(&GetGuideVersionRequest {
+            repo_path: root.to_path_buf(),
+            guide_id: guide_id.to_owned(),
+            version: None,
+        })
+        .expect("version")
+        .version
+        .expect("exists")
+        .version;
+    assert_eq!(version.version, 1);
+    let mut titles: Vec<String> = version
+        .outline
+        .iter()
+        .map(|section| section.title.clone())
+        .collect();
+    titles.sort();
+    titles
+}
+
+#[test]
+fn pages_written_at_once_in_one_turn_land_in_one_guide_version() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let root = harness.fixture.root().to_path_buf();
+    let store = harness.store();
+    // Every write starts before any is joined, as parallel tool calls finish together.
+    let mut threads = Vec::new();
+    for n in 1..=5 {
+        let (root, store) = (root.clone(), store.clone());
+        threads.push(std::thread::spawn(move || {
+            attach_in_turn(
+                &root,
+                &store,
+                SESSION,
+                "event:7",
+                page(&format!("p{n}"), 1, format!("<h1>Page {n}</h1>")),
+            )
+        }));
+    }
+    let outcomes: Vec<AttachOutcome> = threads
+        .into_iter()
+        .map(|thread| thread.join().expect("thread"))
+        .collect();
+    let started = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, AttachOutcome::Attached { started: true, .. }))
+        .count();
+    assert_eq!(started, 1, "{outcomes:?}");
+    let guides = guides_of(&mut harness);
+    assert_eq!(guides.len(), 1, "{guides:?}");
+    let titles = section_titles(&store, &root, &guides[0]);
+    assert_eq!(
+        titles,
+        ["Guide p1", "Guide p2", "Guide p3", "Guide p4", "Guide p5"]
+    );
+
+    // The turn ended and the app restarted (the version completed): a page of the same turn
+    // observed later still joins it, a sub-agent's page of that turn too, and a page of the next
+    // turn starts the next version carrying them.
+    assert_eq!(complete(&harness), Some(1));
+    let late = attach_in_turn(
+        &root,
+        &store,
+        SESSION,
+        "event:7",
+        page("p6", 1, "<h1>Six</h1>".to_owned()),
+    );
+    assert!(
+        matches!(
+            late,
+            AttachOutcome::Attached {
+                version: 1,
+                started: false,
+                ..
+            }
+        ),
+        "{late:?}"
+    );
+    let child = attach_in_turn(
+        &root,
+        &store,
+        "child-session",
+        "event:7",
+        page("c1", 1, "<h1>Child</h1>".to_owned()),
+    );
+    assert!(
+        matches!(
+            child,
+            AttachOutcome::Attached {
+                version: 1,
+                started: false,
+                ..
+            }
+        ),
+        "{child:?}"
+    );
+    let next = attach_in_turn(
+        &root,
+        &store,
+        SESSION,
+        "event:20",
+        page("p1", 2, "<h1>Page one again</h1>".to_owned()),
+    );
+    assert!(
+        matches!(
+            next,
+            AttachOutcome::Attached {
+                version: 2,
+                started: true,
+                ..
+            }
+        ),
+        "{next:?}"
+    );
+    assert_eq!(guides_of(&mut harness).len(), 1);
 }

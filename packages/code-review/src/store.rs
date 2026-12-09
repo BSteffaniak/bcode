@@ -34,11 +34,11 @@ use guides::{
 use history::{list_layer_versions_for_request, record_layer_versions_for_request};
 use looks::{list_layer_looks_for_request, record_layer_looks_for_request};
 
-pub(crate) use db::with_database;
 use db::{
     CodeReviewDb, now_ms, review_key, review_key_for_scope, surface_id, target_kind, workspace_id,
     workspace_review_key,
 };
+pub(crate) use db::{state_paths, with_database};
 
 use bcode_code_review_models::{
     ArchiveReviewWorkspaceRequest, ArchiveReviewWorkspaceResponse, BindReviewAssistantRequest,
@@ -2587,7 +2587,7 @@ fn rendered_hunk_lines(hunk: &ReviewHunk) -> Vec<String> {
     lines
 }
 
-fn resolve_repo_root(repo_path: &Path) -> Result<PathBuf, StoreError> {
+pub(crate) fn resolve_repo_root(repo_path: &Path) -> Result<PathBuf, StoreError> {
     if !repo_path.is_absolute() {
         return Err(StoreError::InvalidRequest(format!(
             "repo_path must be absolute, but received: {}",

@@ -1,20 +1,29 @@
 //! Agent-authored pages as the review's guide (see `docs/agent-authored-guides.md`).
 //!
-//! * **Attaching.** Pages the review assistant's session writes (finished `page_create` /
-//!   `page_update` calls, handed over by the assistant panel) are attached to the review's pages
-//!   guide on the host's blocking tasks; the guide is then read again and shown.
+//! * **Attaching.** Pages the review assistant's conversation and its sub-agents write
+//!   (finished `page_create` / `page_update` calls, handed over by the assistant panel) are
+//!   attached to the review's pages guide on the host's blocking tasks, one batch at a time;
+//!   the guide is then read again and shown.
 //! * **Completing.** When the session's turn ends, the pages guide version it was writing is
 //!   completed.
 
 use super::ReviewSurface;
 use super::guide::Prefer;
+use crate::assistant::delegates::FinishedPage;
 use crate::context::UiContext;
 use crate::loader::Message;
 use bcode_code_review::assistant::guide_pages::{AttachOutcome, AttachPage};
 use bcode_code_review::assistant::{ReviewRef, ReviewTools};
-use bcode_page_models::PageRef;
 use bmux_tui_components::status_bar::StatusSeverity;
-use std::sync::Arc;
+
+/// Pages handed over to be attached: they are attached one batch at a time, in order.
+#[derive(Debug, Default)]
+pub struct PageAttachments {
+    /// Pages waiting while an attachment runs, oldest first.
+    pub(super) queue: Vec<FinishedPage>,
+    /// Whether an attachment runs.
+    pub(super) running: bool,
+}
 
 /// What attaching pages did, for [`Message::PagesAttached`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,11 +37,19 @@ pub struct PagesAttached {
 }
 
 impl ReviewSurface {
-    /// Attach pages the assistant's session wrote to the review's pages guide.
-    pub fn attach_pages(&mut self, pages: Vec<(String, Arc<PageRef>)>, host: &UiContext) {
-        if pages.is_empty() || self.review.is_none() {
+    /// Attach pages the assistant's conversation and its sub-agents wrote to the review's pages
+    /// guide. Batches are attached one at a time, in the order they were written; pages handed
+    /// over while one runs wait for it.
+    pub fn attach_pages(&mut self, pages: Vec<FinishedPage>, host: &UiContext) {
+        if self.review.is_none() {
             return;
         }
+        self.guide.attach.queue.extend(pages);
+        if self.guide.attach.running || self.guide.attach.queue.is_empty() {
+            return;
+        }
+        self.guide.attach.running = true;
+        let pages = std::mem::take(&mut self.guide.attach.queue);
         let repo = self.note_scope().repo_path;
         let services = self.services.clone();
         let inbox = self.inbox.clone();
@@ -47,15 +64,17 @@ impl ReviewSurface {
                         errors: Vec::new(),
                     };
                     let mut tools = ReviewTools::new(&data, &store);
-                    for (session, page) in pages {
+                    for page in pages {
                         let outcome = tools
-                            .open(&repo, &ReviewRef::Session(session.clone()))
+                            .open(&repo, &ReviewRef::Session(page.conversation.clone()))
                             .and_then(|review| {
                                 tools.attach_page(
                                     &review,
                                     &AttachPage {
-                                        session_id: session,
-                                        page: (*page).clone(),
+                                        session_id: page.writer,
+                                        conversation: Some(page.conversation),
+                                        turn: page.turn,
+                                        page: (*page.page).clone(),
                                         model: None,
                                         effort: None,
                                     },
@@ -84,8 +103,10 @@ impl ReviewSurface {
         }));
     }
 
-    /// Pages were attached: show the pages guide.
-    pub(super) fn pages_attached(&mut self, done: PagesAttached) {
+    /// Pages were attached: show the pages guide, and attach what waited.
+    pub(super) fn pages_attached(&mut self, done: PagesAttached, host: &UiContext) {
+        self.guide.attach.running = false;
+        self.attach_pages(Vec::new(), host);
         if let Some(error) = done.errors.first() {
             self.set_status(
                 format!("could not attach a page to the guide: {error}"),

@@ -591,6 +591,7 @@ impl ReviewTools<'_> {
                 .filter(|directions| !directions.is_empty())
                 .map(|directions| crate::guide::config::cut(directions, MAX_DIRECTIONS_BYTES)),
             context_digest: Some(context.digest.clone()),
+            turn: None,
         };
         let (guide, record, note) = match (mode, existing) {
             (StartMode::Resume, Some(guide)) => {

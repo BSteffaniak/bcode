@@ -348,3 +348,23 @@ fn browser_views_link_layers_to_pull_requests_and_pages_to_anchors() {
     let unknown = browser_links(&document.outline[0].body, &BTreeMap::new());
     assert!(unknown.contains("href=\"#pr-101\""), "{unknown}");
 }
+
+#[test]
+fn pages_stating_a_place_come_first_in_that_order_and_the_rest_keep_theirs() {
+    let page = |id: &str, head: &str| PageInput {
+        page_id: id.to_owned(),
+        section_id: id.to_owned(),
+        title: None,
+        html: format!("<html><head>{head}</head><body><h1>{id}</h1></body></html>"),
+    };
+    let mut pages = vec![
+        page("layer-2", "<meta name=\"guide-order\" content=\"2\">"),
+        page("notes", ""),
+        page("layer-1", "<meta name=\"guide-order\" content=\"1\">"),
+        page("overview", "<meta name=\"Guide-Order\" content=\" 0 \">"),
+        page("appendix", "<meta name=\"guide-order\" content=\"soon\">"),
+    ];
+    order_pages(&mut pages);
+    let ids: Vec<&str> = pages.iter().map(|page| page.page_id.as_str()).collect();
+    assert_eq!(ids, ["overview", "layer-1", "layer-2", "notes", "appendix"]);
+}

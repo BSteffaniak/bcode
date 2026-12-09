@@ -15,6 +15,7 @@ pub mod actions;
 pub mod button;
 pub mod chips;
 pub mod context;
+pub mod delegates;
 pub mod history;
 pub mod models;
 pub mod panel;
