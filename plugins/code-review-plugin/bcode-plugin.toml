@@ -35,7 +35,7 @@ interface_id = "bcode.review_discovery/v1"
 name         = "Git Review Discovery"
 
 [concurrency]
-max  = 2
+max  = 16
 type = "limited"
 
 [runtime]

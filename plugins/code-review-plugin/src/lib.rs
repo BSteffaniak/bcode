@@ -81,17 +81,30 @@ impl RustPlugin for CodeReviewPlugin {
     }
 
     fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        self.register_commands_concurrent(registrar)
+    }
+
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        self.invoke_service_concurrent(context)
+    }
+}
+
+/// Calls run side by side: the repository read state synchronizes itself, and stored state is
+/// opened per call and written with compare-and-swap, so one session's slow read never waits
+/// on another's (a fan-out's children each read the review at once).
+impl ConcurrentRustPlugin for CodeReviewPlugin {
+    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
         registrar
             .register(&diff_toggle_command())
             .map_err(|error| PluginError::failed(error.to_string()))
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         if context.request.interface_id == COMMAND_INTERFACE_ID {
             return invoke_command_service(&context.request);
         }
         if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
-            return tools::invoke_service(&mut self.data, &context);
+            return tools::invoke_service(&self.data, &context);
         }
         if context.request.interface_id == bcode_code_review_models::REVIEW_DISCOVERY_INTERFACE_ID {
             return service::dispatch_discovery(&context.request);
@@ -186,7 +199,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
 }
 
 bcode_plugin_sdk::define_plugin!(
-    serial CodeReviewPlugin, include_str!("../bcode-plugin.toml"),
+    concurrent CodeReviewPlugin, include_str!("../bcode-plugin.toml"),
     registrations = product_registrations(),
 );
 /// Bind host-authorized invocation capabilities to the shared definition.
@@ -199,7 +212,7 @@ pub fn plugin_definition_with_host(
     + Sync
     + 'static,
 ) -> bcode_plugin_sdk::definition::PluginDefinition {
-    bcode_plugin_sdk::definition::rust_plugin_definition_with_registrations::<CodeReviewPlugin>(
+    bcode_plugin_sdk::definition::concurrent_plugin_definition_with_registrations::<CodeReviewPlugin>(
         plugin_definition().metadata,
         product_registrations(),
         host,
