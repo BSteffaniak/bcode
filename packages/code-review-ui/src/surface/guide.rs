@@ -783,6 +783,10 @@ impl ReviewSurface {
                     .get("guide_fan_out")
                     .cloned()
                     .filter(|key| !key.is_empty() && !self.guide.fan_out_confirming())
+                    .filter(|_| {
+                        self.services.guide_config().mode
+                            == bcode_code_review::guide::config::GuideMode::Pipeline
+                    })
                 {
                     lines.push(Line::from_spans(vec![
                         Span::styled(key, theme.accent),

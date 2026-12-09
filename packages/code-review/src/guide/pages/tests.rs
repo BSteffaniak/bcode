@@ -8,8 +8,11 @@ use bcode_code_review_models::{Freshness, SectionKind, Verification};
 const OVERVIEW: &str = r##"<!DOCTYPE html><html><head><title>Retry overview</title>
 <style>h1 { margin: 0 }</style></head><body>
 <h1>Retry overview</h1>
-<p>The loop lives in <a href="src/retry.rs#L3-L4" title="the loop">the retry loop</a>,
-checked: <a href="src/retry.rs#L25"><code>retry c 25</code></a>,
+<p>The loop lives in <a href="src/retry.rs#L3-L4" title="the loop">the retry loop</a>
+(<a href="src/retry.rs#L2-L9">the loop <code>retry c 6 retry c 7</code> and on</a>,
+<a href="src/retry.rs#L2-L9">the <code>retry</code> mention</a>),
+checked: <a href="src/retry.rs#L25-L26"><code>retry c 25
+retry c 26</code></a>,
 mismatched: <a href="src/retry.rs#L5"><code>nothing like this line</code></a>.</p>
 <h2 id="old-side">Before the change</h2>
 <p><a href="src/retry.rs@base#L2">old loop</a> and <a href="src/retry.rs#L2-L3?side=old">old too</a>,
@@ -26,7 +29,7 @@ pinned <a href="src/retry.rs@bbbbbbb#L7">at #101's head</a>,
 
 const LAYERS: &str = r#"<h1 id="top">Layers</h1>
 <h2 id="l102">#102 adds the parser</h2>
-<p><a href="lib.rs#L3"><code>lib c 3</code></a> and back to <a href="page:overview#old-side">the overview</a>.</p>
+<p><a href="lib.rs#L3-L5"><code>lib c 3 lib c 4 lib c 5</code></a> and back to <a href="page:overview#old-side">the overview</a>.</p>
 <bc-callout kind="note" title="Compat">Still <bc-cite file="README.md" lines="1" quote="readme x 1">cited</bc-cite>.</bc-callout>"#;
 
 fn context() -> LinkContext {
@@ -105,7 +108,7 @@ fn every_page_becomes_a_titled_html_section_with_heading_parts() {
     assert!(body.contains("<h1 id=\"retry-overview\">"), "{body}");
     assert!(body.contains("<h2 id=\"old-side\">"), "{body}");
     // Each part cites what lies under its heading.
-    assert_eq!(document.outline[0].parts[0].citations.len(), 3);
+    assert_eq!(document.outline[0].parts[0].citations.len(), 5);
     assert_eq!(document.outline[0].parts[1].citations.len(), 4);
 }
 
@@ -126,20 +129,27 @@ fn file_links_become_checked_citations_of_the_right_source_and_side() {
     assert_eq!(first.excerpt, "retry c 3\nretry c 4");
     assert_eq!(first.verification, Verification::Unverified);
     // A link wrapping code is checked: matching text verifies it, other text is a problem.
+    // Only the code inside a link is its excerpt.
     assert!(cited(&document, 0, 1).verification.is_verified());
-    assert!(matches!(
+    // A short code mention is not an excerpt: the link is checked as a range.
+    assert_eq!(
         cited(&document, 0, 2).verification,
+        Verification::Unverified
+    );
+    assert!(cited(&document, 0, 3).verification.is_verified());
+    assert!(matches!(
+        cited(&document, 0, 4).verification,
         Verification::Problem { .. }
     ));
-    let old = cited(&document, 0, 3);
+    let old = cited(&document, 0, 5);
     assert_eq!(
         (old.side, old.source_id.as_deref()),
         (ReviewLineSide::Old, Some("l101"))
     );
     assert_eq!(old.excerpt, "retry a 2");
-    let pinned = cited(&document, 0, 5);
+    let pinned = cited(&document, 0, 7);
     assert_eq!(pinned.revision.commit_oid(), Some(B));
-    let permalink = cited(&document, 0, 6);
+    let permalink = cited(&document, 0, 8);
     assert_eq!(
         (permalink.path.as_str(), permalink.source_id.as_deref()),
         ("src/parse/lib.rs", Some("l102"))

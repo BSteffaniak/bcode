@@ -128,7 +128,9 @@ https://github.com/<owner>/<repo>/blob/<sha-or-ref>/<path>#L40-L58
 
 A link whose content is code, `<a href="…"><code>retry_after()</code></a>`, or which sits inside
 code, `<pre><a href="…">fn parse(…)</a></pre>`, carries an excerpt: its text is checked against
-the file at the resolved side and revision exactly as a citation quote is
+the file at the resolved side and revision (when the code has at least 12 non-whitespace
+characters; a shorter mention such as `<code>fetch</code>` names something rather than quoting
+it, and the link is checked as a range) exactly as a citation quote is
 ([citation checks](code-review-guide.md#citation-checks)): found within the range it verifies the
 link; found exactly once elsewhere it moves the range (reported as adjusted); close but different,
 or not found, the link is shown with the problem. `data-quote="…"` gives an excerpt explicitly.

@@ -579,7 +579,8 @@ remove or reorder content: checks are the only thing you may write.";
 const GUIDES_SLOT: &str = "{guides}";
 
 /// The guide paragraph of the assistant's instructions when guides are agent-authored pages.
-pub const PAGES_GUIDES: &str = "Guides (\"walk me through this review\", \"guide me through it\", \"make a guide\"): a \
+pub const PAGES_GUIDES: &str =
+    "Guides (\"walk me through this review\", \"guide me through it\", \"make a guide\"): a \
 guide is one or more HTML pages you research and write yourself; the app attaches every page you \
 write with page_create or page_update in this conversation to the review, shows it beside the \
 diff with an outline from its h1-h3 headings, and turns the links in it into jumps to the diff, \
@@ -610,8 +611,9 @@ old side (before the change); ?layer=69203 picks the layer when several change t
 * page:<page-id>#<heading-id>: another page of the guide (give pages ids with page_id); \
 #<heading-id> for the same page.
 * Put the code inside the link to have it checked: <a href=\"src/retry.rs#L40-L42\"><code>fn \
-retry_after(&amp;self)</code></a> is verified against the file, and a link whose lines do not exist \
-is shown as broken. Link the claims that matter with exact lines.
+retry_after(&amp;self)</code></a> is verified against the file (copy at least a line of code; a \
+bare name such as <code>fetch</code> is only a mention), and a link whose lines do not exist is \
+shown as broken. Link the claims that matter with exact lines.
 
 Pictures teach: Bcode styles pages for the terminal and the browser (no colors or fonts needed), \
 draws <pre class=\"mermaid\"> diagrams, and expands these components: <bc-flow><bc-node \

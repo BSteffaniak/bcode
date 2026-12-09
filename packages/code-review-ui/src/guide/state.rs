@@ -281,12 +281,12 @@ impl ActiveGuide {
         let mut trust = LinkTrust::default();
         for (id, citation) in &self.version.citations {
             trust.links += 1;
-            if self.freshness(id).is_some_and(Freshness::is_stale) {
-                trust.changed += 1;
-            } else if matches!(citation.verification, Verification::Problem { .. })
+            if matches!(citation.verification, Verification::Problem { .. })
                 || matches!(self.freshness(id), Some(Freshness::Gone))
             {
                 trust.broken += 1;
+            } else if self.freshness(id).is_some_and(Freshness::is_stale) {
+                trust.changed += 1;
             } else {
                 trust.ok += 1;
                 if citation.verification.is_verified() {

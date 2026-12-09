@@ -31,6 +31,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const BROKEN_CLASS: &str = "bc-broken";
 /// The attribute naming what kind of review link an `<a>` became (`layer`, `page`).
 pub const LINK_KIND_ATTRIBUTE: &str = "data-bc-link";
+/// Non-whitespace characters code inside a link needs to be checked as its excerpt.
+pub const MIN_EXCERPT_CHARS: usize = 12;
 /// Longest heading id kept as a part id, in bytes.
 const MAX_PART_ID_BYTES: usize = 64;
 /// Share of the document bound the page bodies of one version may take.
@@ -187,8 +189,9 @@ fn is_heading(name: &str) -> bool {
 #[derive(Debug, Clone, Default)]
 struct Anchor {
     href: Option<String>,
-    text: String,
-    code: bool,
+    /// The text of the link that is code (inside `<code>` or `<pre>`, within the link or
+    /// around it): its excerpt.
+    code: String,
     quote: Option<String>,
 }
 
@@ -222,20 +225,14 @@ impl ElementRewriter for Scan {
                 let index = self.anchors.len();
                 self.anchors.push(Anchor {
                     href: element.attribute("href").map(str::to_owned),
-                    code: self.code_depth > 0,
+                    code: String::new(),
                     quote: element.attribute("data-quote").map(str::to_owned),
-                    text: String::new(),
                 });
                 if !element.self_closing {
                     self.open_anchors.push(index);
                 }
             }
-            "code" | "pre" if !element.self_closing => {
-                self.code_depth += 1;
-                if let Some(&open) = self.open_anchors.last() {
-                    self.anchors[open].code = true;
-                }
-            }
+            "code" | "pre" if !element.self_closing => self.code_depth += 1,
             "title" => self.in_title = true,
             name if is_heading(name) => {
                 self.open_heading = Some(self.headings.len());
@@ -263,8 +260,10 @@ impl ElementRewriter for Scan {
     }
 
     fn text(&mut self, text: &str) {
-        for &open in &self.open_anchors {
-            self.anchors[open].text.push_str(text);
+        if self.code_depth > 0 {
+            for &open in &self.open_anchors {
+                self.anchors[open].code.push_str(text);
+            }
         }
         if let Some(heading) = self.open_heading {
             self.headings[heading].text.push_str(text);
@@ -415,11 +414,13 @@ impl Links<'_> {
                     return Rewrite::Keep;
                 }
                 *self.cite_budget -= 1;
-                request.quote = anchor
-                    .quote
-                    .clone()
-                    .or_else(|| anchor.code.then(|| anchor.text.trim().to_owned()))
-                    .filter(|quote| !quote.is_empty());
+                // A short code mention (`fetch`) names something; it is not an excerpt.
+                request.quote = anchor.quote.clone().or_else(|| {
+                    let code = anchor.code.trim();
+                    (code.chars().filter(|c| !c.is_whitespace()).count() >= MIN_EXCERPT_CHARS)
+                        .then(|| code.to_owned())
+                });
+                request.quote = request.quote.filter(|quote| !quote.trim().is_empty());
                 let mut cite = vec![
                     ("file".to_owned(), request.path),
                     (
