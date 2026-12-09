@@ -25,11 +25,11 @@ use conversation::{conversation_for_request, save_conversation_for_request};
 use guides::{
     clear_guide_section_mark_for_request, create_guide_for_request, delete_guide_for_request,
     delete_guide_thread_for_request, fork_guide_version_for_request, get_guide_for_request,
-    get_guide_version_for_request, list_guide_areas_for_request,
+    get_guide_version_for_request, list_guide_areas_for_request, list_guide_pages_for_request,
     list_guide_section_marks_for_request, list_guide_threads_for_request,
     list_guide_versions_for_request, list_guides_for_request, rekey_guides_for_request,
-    save_guide_area_for_request, save_guide_thread_for_request, save_guide_version_for_request,
-    set_guide_section_mark_for_request, update_guide_for_request,
+    save_guide_area_for_request, save_guide_page_for_request, save_guide_thread_for_request,
+    save_guide_version_for_request, set_guide_section_mark_for_request, update_guide_for_request,
 };
 use history::{list_layer_versions_for_request, record_layer_versions_for_request};
 use looks::{list_layer_looks_for_request, record_layer_looks_for_request};
@@ -420,6 +420,14 @@ store_operations! {
     list_guide_section_marks(&bcode_code_review_models::ListGuideSectionMarksRequest)
         -> bcode_code_review_models::ListGuideSectionMarksResponse
         => list_guide_section_marks_for_request;
+    /// Attach a page to a pages guide version.
+    save_guide_page(bcode_code_review_models::SaveGuidePageRequest)
+        -> bcode_code_review_models::SaveGuidePageResponse
+        => save_guide_page_for_request;
+    /// The pages attached to a guide.
+    list_guide_pages(&bcode_code_review_models::ListGuidePagesRequest)
+        -> bcode_code_review_models::ListGuidePagesResponse
+        => list_guide_pages_for_request;
     /// Summary of a review target with its draft counts.
     review_context(ReviewContextRequest) -> ReviewContextResponse => review_context_for_request;
     /// Draft threads of a review target.

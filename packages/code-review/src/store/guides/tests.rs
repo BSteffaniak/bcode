@@ -574,3 +574,108 @@ fn guide_tables_are_added_to_databases_that_predate_them() {
     assert_eq!(fixture.list(None), ["g1"]);
     assert!(fixture.version("g1", None).is_some());
 }
+
+fn attached(page_id: &str, version: u32, page_version: u32, review_key: &str) -> GuidePage {
+    GuidePage {
+        guide_id: "g1".to_owned(),
+        version,
+        page_id: page_id.to_owned(),
+        page_version,
+        review_key: review_key.to_owned(),
+        session_id: Some("session-1".to_owned()),
+        section_id: format!("s-{page_id}"),
+        page: bcode_page_models::PageRef {
+            page_id: bcode_page_models::PageId::new(page_id).expect("page id"),
+            version: Some(bcode_page_models::PageVersion(page_version)),
+            title: Some(format!("Page {page_id}")),
+            policy: bcode_page_models::PagePolicy::default(),
+            fallback_text: String::new(),
+            html: Some(format!("<h1>{page_id} v{page_version}</h1>")),
+            html_digest: format!("digest-{page_id}-{page_version}"),
+            libraries: Vec::new(),
+            library_artifact: None,
+        },
+        heads: BTreeMap::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+    }
+}
+
+#[test]
+fn pages_attach_per_version_replace_in_place_and_follow_their_guide() {
+    let fixture = fixture();
+    let transient = ReviewScope::Target {
+        target: ReviewTarget::Repository,
+    };
+    let created = fixture.create("g1", Some(transient.clone()));
+    let key = created.guide.guide.review_key.clone();
+    let save = |page: GuidePage| {
+        fixture
+            .store
+            .save_guide_page(SaveGuidePageRequest {
+                repo_path: fixture.repo.clone(),
+                page,
+            })
+            .expect("save page")
+            .page
+    };
+    let pages = |version| {
+        fixture
+            .store
+            .list_guide_pages(&ListGuidePagesRequest {
+                repo_path: fixture.repo.clone(),
+                guide_id: "g1".to_owned(),
+                version,
+            })
+            .expect("pages")
+            .pages
+    };
+    let first = save(attached("overview", 1, 1, &key));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    save(attached("layers", 1, 1, &key));
+    let revised = save(attached("overview", 1, 2, &key));
+    // Re-attaching a page replaces its row in the version and keeps its first attachment.
+    assert_eq!(revised.created_at_ms, first.created_at_ms);
+    let listed = pages(Some(1));
+    assert_eq!(
+        listed
+            .iter()
+            .map(|page| (page.page_id.as_str(), page.page_version))
+            .collect::<Vec<_>>(),
+        [("overview", 2), ("layers", 1)]
+    );
+    save(attached("overview", 2, 2, &key));
+    assert_eq!(pages(None).len(), 3);
+    assert_eq!(pages(Some(2)).len(), 1);
+
+    fixture
+        .store
+        .rekey_guides(&RekeyReviewGuidesRequest {
+            repo_path: fixture.repo.clone(),
+            from: transient,
+            to: workspace_scope("rv-1"),
+        })
+        .expect("rekey");
+    let moved_key = fixture
+        .store
+        .get_guide(&GetReviewGuideRequest {
+            repo_path: fixture.repo.clone(),
+            guide_id: "g1".to_owned(),
+        })
+        .expect("guide")
+        .guide
+        .expect("exists")
+        .guide
+        .review_key;
+    assert_ne!(moved_key, key);
+    assert!(pages(None).iter().all(|page| page.review_key == moved_key));
+
+    fixture
+        .store
+        .delete_guide(&DeleteReviewGuideRequest {
+            repo_path: fixture.repo.clone(),
+            guide_id: "g1".to_owned(),
+        })
+        .expect("delete");
+    assert_eq!(pages(None), []);
+}

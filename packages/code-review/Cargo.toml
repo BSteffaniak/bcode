@@ -18,6 +18,7 @@ bcode_config = { workspace = true }
 bcode_forge_models = { workspace = true }
 bcode_git = { workspace = true }
 bcode_page = { workspace = true }
+bcode_page_models = { workspace = true }
 bcode_path_display = { workspace = true }
 globset = { workspace = true }
 hex = { workspace = true }

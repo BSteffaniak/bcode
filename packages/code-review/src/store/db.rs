@@ -1717,6 +1717,7 @@ fn add_later_migrations(source: &mut CodeMigrationSource<'static>) {
         )),
         None,
     ));
+    source.add_migration(super::guides::review_guide_pages_table_migration());
 }
 
 /// The thread an AI exchange was asked from (see `ReviewAiExchange::thread_id`); older rows

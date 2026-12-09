@@ -1649,6 +1649,80 @@ pub struct ListGuideSectionMarksResponse {
     pub marks: Vec<GuideSectionMark>,
 }
 
+/// Template a pages guide records in its versions' origin: its sections are agent-authored
+/// pages attached to the review (see `docs/agent-authored-guides.md`).
+pub const GUIDE_PAGES_TEMPLATE: &str = "pages";
+
+/// Largest serialized [`GuidePage`] stored, in bytes.
+pub const MAX_GUIDE_PAGE_RECORD_BYTES: usize = 3 * 1024 * 1024;
+
+/// A page attached to a review's pages guide: one per guide version and page.
+///
+/// The page itself lives in its session's page store; this is the durable record that it
+/// belongs to the review, what it was written against, and the rendering it was attached with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidePage {
+    /// The pages guide.
+    pub guide_id: String,
+    /// The guide version it belongs to.
+    pub version: u32,
+    /// The page's identity in its session.
+    pub page_id: String,
+    /// The page version attached.
+    pub page_version: u32,
+    /// The review it belongs to.
+    pub review_key: String,
+    /// The session that wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The guide section it became (`s2`).
+    pub section_id: String,
+    /// The rendering attached: title, policy, libraries and self-contained sanitized HTML.
+    pub page: bcode_page_models::PageRef,
+    /// The heads the review's sources resolved to when it was attached.
+    #[serde(default)]
+    pub heads: BTreeMap<String, GuideHead>,
+    /// When first attached to this version, in milliseconds since the Unix epoch.
+    pub created_at_ms: u64,
+    /// When last attached, in milliseconds since the Unix epoch.
+    pub updated_at_ms: u64,
+}
+
+/// Request payload to attach (or re-attach) a page to a guide version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveGuidePageRequest {
+    /// Absolute repository path.
+    pub repo_path: PathBuf,
+    /// The page.
+    pub page: GuidePage,
+}
+
+/// Response payload for [`SaveGuidePageRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveGuidePageResponse {
+    /// The page as stored.
+    pub page: GuidePage,
+}
+
+/// Request payload to list the pages attached to a guide (to one version, when given).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListGuidePagesRequest {
+    /// Absolute repository path.
+    pub repo_path: PathBuf,
+    /// The guide.
+    pub guide_id: String,
+    /// The version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+}
+
+/// Response payload for [`ListGuidePagesRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListGuidePagesResponse {
+    /// The pages, by version and then first attachment.
+    pub pages: Vec<GuidePage>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

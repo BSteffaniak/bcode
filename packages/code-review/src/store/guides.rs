@@ -21,15 +21,17 @@ use bcode_code_review_models::{
     DeleteReviewGuideRequest, DeleteReviewGuideResponse, ForkGuideVersionRequest,
     ForkGuideVersionResponse, GetGuideVersionRequest, GetGuideVersionResponse,
     GetReviewGuideRequest, GetReviewGuideResponse, GuideArea, GuideAreaRecord, GuideAreaStatus,
-    GuideDocument, GuideRecord, GuideSectionMark, GuideStatus, GuideThread, GuideThreadStatus,
-    GuideVersion, GuideVersionRecord, GuideVersionSummary, ListGuideAreasRequest,
-    ListGuideAreasResponse, ListGuideSectionMarksRequest, ListGuideSectionMarksResponse,
-    ListGuideThreadsRequest, ListGuideThreadsResponse, ListGuideVersionsRequest,
-    ListGuideVersionsResponse, ListReviewGuidesRequest, ListReviewGuidesResponse,
+    GuideDocument, GuidePage, GuideRecord, GuideSectionMark, GuideStatus, GuideThread,
+    GuideThreadStatus, GuideVersion, GuideVersionRecord, GuideVersionSummary,
+    ListGuideAreasRequest, ListGuideAreasResponse, ListGuidePagesRequest, ListGuidePagesResponse,
+    ListGuideSectionMarksRequest, ListGuideSectionMarksResponse, ListGuideThreadsRequest,
+    ListGuideThreadsResponse, ListGuideVersionsRequest, ListGuideVersionsResponse,
+    ListReviewGuidesRequest, ListReviewGuidesResponse, MAX_GUIDE_PAGE_RECORD_BYTES,
     REVIEW_GUIDE_SCHEMA_VERSION, RekeyReviewGuidesRequest, RekeyReviewGuidesResponse, ReviewGuide,
-    SaveGuideAreaRequest, SaveGuideAreaResponse, SaveGuideThreadRequest, SaveGuideThreadResponse,
-    SaveGuideVersionRequest, SaveGuideVersionResponse, SetGuideSectionMarkRequest,
-    SetGuideSectionMarkResponse, UpdateReviewGuideRequest, UpdateReviewGuideResponse,
+    SaveGuideAreaRequest, SaveGuideAreaResponse, SaveGuidePageRequest, SaveGuidePageResponse,
+    SaveGuideThreadRequest, SaveGuideThreadResponse, SaveGuideVersionRequest,
+    SaveGuideVersionResponse, SetGuideSectionMarkRequest, SetGuideSectionMarkResponse,
+    UpdateReviewGuideRequest, UpdateReviewGuideResponse,
 };
 use std::path::Path;
 use switchy::database::query::{FilterableQuery as _, where_eq};
@@ -42,6 +44,7 @@ const VERSIONS: &str = "review_guide_versions";
 const AREAS: &str = "review_guide_areas";
 const THREADS: &str = "review_guide_threads";
 const MARKS: &str = "review_guide_marks";
+const PAGES: &str = "review_guide_pages";
 
 /// The table of guides.
 pub fn review_guides_table_migration() -> CodeMigration<'static> {
@@ -152,6 +155,46 @@ pub fn review_guide_marks_table_migration() -> CodeMigration<'static> {
         ),
         None,
     )
+}
+
+/// The table of pages attached to pages guides (see `docs/agent-authored-guides.md`).
+pub fn review_guide_pages_table_migration() -> CodeMigration<'static> {
+    CodeMigration::new(
+        "039_review_guide_pages_table".to_string(),
+        Box::new(
+            create_table(PAGES)
+                .if_not_exists(true)
+                .column(text_column("guide_id"))
+                .column(int_column("version"))
+                .column(text_column("page_id"))
+                .column(int_column("page_version"))
+                .column(text_column("review_key"))
+                .column(nullable_text_column("session_id"))
+                .column(text_column("section_id"))
+                .column(text_column("page_json"))
+                .column(text_column("heads_json"))
+                .column(int_column("created_at_ms"))
+                .column(int_column("updated_at_ms"))
+                .primary_key_columns(["guide_id", "version", "page_id"]),
+        ),
+        None,
+    )
+}
+
+fn page_from_row(row: &Row) -> Result<GuidePage, StoreError> {
+    Ok(GuidePage {
+        guide_id: required_text(row, "guide_id")?,
+        version: u32_of(row, "version")?,
+        page_id: required_text(row, "page_id")?,
+        page_version: u32_of(row, "page_version")?,
+        review_key: required_text(row, "review_key")?,
+        session_id: optional_text(row, "session_id"),
+        section_id: required_text(row, "section_id")?,
+        page: serde_json::from_str(&required_text(row, "page_json")?)?,
+        heads: serde_json::from_str(&required_text(row, "heads_json")?)?,
+        created_at_ms: i64_to_u64(required_i64(row, "created_at_ms")?),
+        updated_at_ms: i64_to_u64(required_i64(row, "updated_at_ms")?),
+    })
 }
 
 fn optional_string(value: Option<&String>) -> DatabaseValue {
@@ -454,7 +497,7 @@ impl CodeReviewDb<'_> {
     /// Delete the guide `guide_id` with its versions, areas, threads, and marks. Returns
     /// whether it existed.
     pub async fn delete_guide(&self, guide_id: &str) -> Result<bool, StoreError> {
-        for table in [VERSIONS, AREAS, THREADS, MARKS] {
+        for table in [VERSIONS, AREAS, THREADS, MARKS, PAGES] {
             self.db()
                 .delete(table)
                 .filter(Box::new(where_eq("guide_id", guide_id)))
@@ -489,6 +532,15 @@ impl CodeReviewDb<'_> {
                     .execute(self.db())
                     .await?;
                 if !updated.is_empty() {
+                    self.db()
+                        .update(PAGES)
+                        .value("review_key", to.to_owned())
+                        .filter(Box::new(where_eq(
+                            "guide_id",
+                            record.guide.guide_id.clone(),
+                        )))
+                        .execute(self.db())
+                        .await?;
                     moved += 1;
                     break;
                 }
@@ -982,6 +1034,98 @@ impl CodeReviewDb<'_> {
         marks.sort_by(|a, b| a.section_id.cmp(&b.section_id));
         Ok(marks)
     }
+}
+
+impl CodeReviewDb<'_> {
+    /// Attach `page` to its guide version, replacing the row of the same page there. The first
+    /// attachment time of the row is kept.
+    pub async fn save_guide_page(&self, page: &GuidePage) -> Result<GuidePage, StoreError> {
+        if page.guide_id.trim().is_empty() || page.page_id.trim().is_empty() {
+            return Err(StoreError::InvalidRequest(
+                "a guide page needs a guide id and a page id".to_owned(),
+            ));
+        }
+        let page_json = serde_json::to_string(&page.page)?;
+        if page_json.len() > MAX_GUIDE_PAGE_RECORD_BYTES {
+            return Err(StoreError::InvalidRequest(format!(
+                "page `{}` is {} bytes; a guide page holds at most {MAX_GUIDE_PAGE_RECORD_BYTES}",
+                page.page_id,
+                page_json.len()
+            )));
+        }
+        let mut page = page.clone();
+        let now = now_ms();
+        let existing = self
+            .list_guide_pages(&page.guide_id, Some(page.version))
+            .await?
+            .into_iter()
+            .find(|known| known.page_id == page.page_id);
+        page.created_at_ms = existing.map_or(now, |known| known.created_at_ms);
+        page.updated_at_ms = now;
+        self.db()
+            .upsert(PAGES)
+            .unique(&["guide_id", "version", "page_id"])
+            .value("guide_id", page.guide_id.clone())
+            .value("version", i64::from(page.version))
+            .value("page_id", page.page_id.clone())
+            .value("page_version", i64::from(page.page_version))
+            .value("review_key", page.review_key.clone())
+            .value("session_id", optional_string(page.session_id.as_ref()))
+            .value("section_id", page.section_id.clone())
+            .value("page_json", page_json)
+            .value("heads_json", serde_json::to_string(&page.heads)?)
+            .value("created_at_ms", u64_to_i64(page.created_at_ms))
+            .value("updated_at_ms", u64_to_i64(page.updated_at_ms))
+            .execute(self.db())
+            .await?;
+        Ok(page)
+    }
+
+    /// The pages attached to a guide (to one version, when given), by version and then first
+    /// attachment.
+    pub async fn list_guide_pages(
+        &self,
+        guide_id: &str,
+        version: Option<u32>,
+    ) -> Result<Vec<GuidePage>, StoreError> {
+        let mut query = self
+            .db()
+            .select(PAGES)
+            .filter(Box::new(where_eq("guide_id", guide_id)));
+        if let Some(version) = version {
+            query = query.filter(Box::new(where_eq("version", i64::from(version))));
+        }
+        let rows = query.execute(self.db()).await?;
+        let mut pages = rows
+            .iter()
+            .map(page_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        pages.sort_by(|a, b| {
+            (a.version, a.created_at_ms, &a.page_id).cmp(&(b.version, b.created_at_ms, &b.page_id))
+        });
+        Ok(pages)
+    }
+}
+
+pub fn save_guide_page_for_request(
+    request: SaveGuidePageRequest,
+    config: &CodeReviewConfig,
+) -> Result<SaveGuidePageResponse, StoreError> {
+    let page = on_store(&request.repo_path, config, move |db| {
+        Box::pin(async move { db.save_guide_page(&request.page).await })
+    })?;
+    Ok(SaveGuidePageResponse { page })
+}
+
+pub fn list_guide_pages_for_request(
+    request: &ListGuidePagesRequest,
+    config: &CodeReviewConfig,
+) -> Result<ListGuidePagesResponse, StoreError> {
+    let (guide_id, version) = (request.guide_id.clone(), request.version);
+    let pages = on_store(&request.repo_path, config, move |db| {
+        Box::pin(async move { db.list_guide_pages(&guide_id, version).await })
+    })?;
+    Ok(ListGuidePagesResponse { pages })
 }
 
 /// Run `operation` on the store of the repository at `repo_path`.

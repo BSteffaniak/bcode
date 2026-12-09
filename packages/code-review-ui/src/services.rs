@@ -264,6 +264,10 @@ store_operations! {
         "guide.version.save", |store, request| store.save_guide_version(request);
     models::ForkGuideVersionRequest => models::ForkGuideVersionResponse,
         "guide.version.fork", |store, request| store.fork_guide_version(request);
+    models::SaveGuidePageRequest => models::SaveGuidePageResponse,
+        "guide.pages.save", |store, request| store.save_guide_page(request);
+    models::ListGuidePagesRequest => models::ListGuidePagesResponse,
+        "guide.pages.list", |store, request| store.list_guide_pages(&request);
     models::ListGuideSectionMarksRequest => models::ListGuideSectionMarksResponse,
         "guide.marks.list", |store, request| store.list_guide_section_marks(&request);
     models::SetGuideSectionMarkRequest => models::SetGuideSectionMarkResponse,
