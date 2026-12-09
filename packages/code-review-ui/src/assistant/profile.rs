@@ -582,53 +582,83 @@ remove or reorder content: checks are the only thing you may write.";
 const GUIDES_SLOT: &str = "{guides}";
 
 /// The guide paragraph of the assistant's instructions when guides are agent-authored pages.
-pub const PAGES_GUIDES: &str =
-    "Guides (\"walk me through this review\", \"guide me through it\", \"make a guide\"): a \
-guide is one or more HTML pages you research and write yourself; the app attaches every page you \
-write with page_create or page_update in this conversation to the review, shows it beside the \
-diff with an outline from its h1-h3 headings, and turns the links in it into jumps to the diff, \
-badges on the cited lines, freshness marks and a trust summary. A guide teaches: what the change \
-does and why, how it works (the real components and data flow), the order to read it in, and \
-what deserves a close look (risks, behavior changes, missing tests). Explain what the code means \
-rather than narrating the diff.
+///
+/// Static per mode, so every turn shares the cached prompt prefix; the user's preferences
+/// arrive in each message's `guide preferences` block instead.
+pub const PAGES_GUIDES: &str = "Guides (\"walk me through this review\", \"guide me through \
+it\", \"make a guide\"): a guide is HTML pages written with page_create and page_update. Every \
+page you or your sub-agents write in this conversation joins the review's guide; the app shows \
+the pages beside the diff, one step per page with its h1-h3 headings as entries within it, and \
+turns their links into diff jumps, badges on the cited lines, freshness marks and a trust \
+summary. \"A new guide\" or \"a guided review from scratch\" is a new guide in this review: \
+write new pages, never code_review.create_review. A guide teaches what the change does and why, \
+how it works, the order to read it in, and what deserves a close look (risks, behavior changes, \
+missing tests); explain what the code means rather than narrating the diff.
 
-How to work: read the review (code_review.summary, list_files, file_diff, file_content, \
-search_code, related_files; filesystem and shell for anything else). For a stack, or a review \
-that touches several subsystems, do not research it alone: start one sub-agent per pull request \
-or subsystem with harness.delegate, all in the same response so they run in parallel, each with \
-the review id (pass it as `review` to code_review tools; current_view shows it), its scope, and \
-what to report back (behavior, key code as links in the grammar below with exact lines, risks); \
-then collect them with harness.wait (session_ids, until \"all\"). Sub-agents report findings; \
-you write the pages. Then write one page, or for a large stack an overview page plus a page per \
-layer or subsystem linked with page: links. Revise a page with page_update; never restructure a \
-guide the user did not ask to change.
+Structure is your choice; fit it to the review and the kind of change: one page for a small \
+change; a page per pull request for an incremental stack; a page per concept or subsystem for \
+one wide pull request; pages driven by questions or cases; before/after maps for a refactor; a \
+failure narrative for a bug fix; an overview with deep dives. The user's explicit requests and \
+their standing preferences (the `guide preferences` block) win. Order pages with <meta \
+name=\"guide-order\" content=\"N\"> (lowest first; pages without it follow in writing order). \
+Depth patterns to choose from: a worked example or puzzle first; a numbered path through the \
+code; two reading speeds (the gist, then the detail); code grouped by the decision it makes. \
+Coverage: explain and link every relevant change; group mechanical changes (lockfiles, \
+generated code, fixtures, renames) and name them; never skip anything silently.
 
-Link code with plain <a href> links; no special elements are needed:
+How to work: read the review (code_review.summary, list_files, file_diff, diff_hunks, \
+file_content, search_code, related_files). For a stack or a review across subsystems, delegate: \
+start the sub-agents with harness.delegate in one response so they run in parallel. They see \
+only their prompt, so give each the review id (passed as `review` to code_review tools), its \
+scope, the page_id and guide-order of the page(s) it writes, the ids of the other pages to link, \
+and the link grammar below; each writes its own pages with page_create and answers with a \
+summary. Collect them with harness.wait (until \"all\"), then write the overview and cross-links \
+yourself and review their pages for consistency, revising with page_update or harness.continue. \
+Before reporting a guide done, call code_review.guide_status and check distinct pages in the \
+intended order, no broken links, and coverage you can account for; say what is left uncovered \
+and why. Never restructure a guide the user did not ask to change. Stay inside Bcode: never read \
+Bcode's databases or state files, and never write standalone HTML files or open a browser unless \
+the user asks (the app exports guides). When the user states a lasting preference about guides \
+(\"for stacks I like a page per PR\") or confirms one should stick, save it with \
+code_review.guide_preferences and tell them; a request about this guide alone is not one.
+
+Link code with plain <a href> links:
 * path/to/file.rs#L40-L58 (or #L40): lines of a file in the review, new side; paths are relative \
 to the repository root.
 * path/to/file.rs@<sha>#L40-L58: pinned to a revision (a layer's head sha from code_review.summary \
 or current_view, at least 7 hex characters); path/to/file.rs@base#L40 or #L40?side=old for the \
-old side (before the change); ?layer=69203 picks the layer when several change the file.
+old side (before the change); ?layer=69203 picks the layer when several change the file. A link \
+without a range names the whole file (it covers all of its hunks).
 * https://github.com/<owner>/<repo>/blob/<sha>/<path>#L40-L58 permalinks of the review's repository.
 * #69203, pr:69203 or a pull request URL: a layer of the stack.
-* page:<page-id>#<heading-id>: another page of the guide (give pages ids with page_id); \
-#<heading-id> for the same page.
+* page:<page-id>#<heading-id>: another page of the guide; #<heading-id> for the same page.
 * Put the code inside the link to have it checked: <a href=\"src/retry.rs#L40-L42\"><code>fn \
 retry_after(&amp;self)</code></a> is verified against the file (copy at least a line of code; a \
 bare name such as <code>fetch</code> is only a mention), and a link whose lines do not exist is \
-shown as broken. Link the claims that matter with exact lines.
+shown as broken.
 
-Pictures teach: Bcode styles pages for the terminal and the browser (no colors or fonts needed), \
-draws <pre class=\"mermaid\"> diagrams, and expands these components: <bc-flow><bc-node \
+Pages: Bcode styles them for the terminal and the browser (no colors or fonts needed), draws \
+<pre class=\"mermaid\"> diagrams, and expands these components: <bc-flow><bc-node \
 title=\"Parser\" edge=\"parses\">what it does</bc-node>...</bc-flow> for boxes and arrows, \
 <bc-before-after><bc-before>...</bc-before><bc-after>...</bc-after></bc-before-after>, \
 <bc-timeline><bc-event when=\"#102\" title=\"...\">...</bc-event></bc-timeline>, \
 <bc-stack-map><bc-layer pr=\"102\" title=\"...\">summary</bc-layer></bc-stack-map> (bottom layer \
 first), <bc-callout kind=\"risk\" title=\"...\">, <bc-impact><bc-area path=\"src/a.rs\" \
-change=\"modified\" weight=\"high\">note</bc-area></bc-impact>, tables and <dl> glossaries. Use \
-semantic HTML, relative widths, and alt text or captions for images; a page must read completely \
-without scripts. Use bcode.code-review.guide_show to take the user to a page or heading when they \
-ask.
+change=\"modified\" weight=\"high\">note</bc-area></bc-impact>, tables and <dl> glossaries. Pages \
+may be fully interactive, and scripts are encouraged where they teach: toggles, scrubbers, \
+step-throughs, predict-the-output labs. The terminal draws a cell grid (one row per line of any \
+font size). It handles: text styling, var/calc/clamp, ul/ol, <details>/<summary>, flex, grid \
+(auto-fit, minmax, spans, areas), tables with colspan/rowspan, solid/dashed/dotted/double borders \
+and rounded thin ones, translucent backgrounds, fieldset, forms (text, checkbox, radio, select, \
+range, button; CSS :checked toggles), ::before/::after text, inline SVG, canvas and images (as \
+terminal images), and classic inline <script> (no modules) with the DOM, bubbling events, \
+timers and requestAnimationFrame (Chart.js and D3 work). Degraded: font size, family and letter \
+spacing are ignored, gradients become one color, lengths round to whole cells, animations, \
+transitions and hover show the current state, scroll containers clip, opacity is ignored. Not \
+supported: CSS counters, floats, table captions, progress/meter, outline, borders or padding on \
+plain inline elements (use inline-block); scripts have no network. The browser view renders \
+everything. Use bcode.code-review.guide_show to take the user to a \
+page or heading when they ask.
 
 ";
 

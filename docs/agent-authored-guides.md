@@ -2,7 +2,7 @@
 
 A guided review ("walk me through this review") is an ordinary agent task. The agent researches
 the change however it sees fit, splits the work across sub-agents, and writes the result as one
-or more HTML pages with the page tools. It links to code with plain hyperlinks. Bcode attaches
+or more HTML pages with the page tools (sub-agents write their own pages into the same guide). It links to code with plain hyperlinks. Bcode attaches
 the pages to the review, finds those links, and turns them into diff jumps, gutter backlinks, an
 outline, freshness marks and a trust summary.
 
@@ -36,22 +36,25 @@ the guide data model, panel and lifecycle both modes share; [Pages](pages.md) de
    a large review, the instructions tell it to delegate in parallel: start every sub-agent in one
    response (one per pull request or subsystem), then collect them. Sub-agents are child sessions
    with the conversation's model and reasoning effort; they read the review (passing the review id their
-   brief names to `code_review.*` tools) and answer with findings and the links they found, not
-   with pages. Starting and following up sub-agents does not ask: the default agents' policy
+   brief names to `code_review.*` tools) and write their own pages with `page_create` (the brief
+   names each page's id and `guide-order`), answering with a summary. Starting and following up sub-agents does not ask: the default agents' policy
    preauthorizes `harness.delegate` and `harness.continue` for the review assistant's profile
    (see [Profile preauthorizations](permissions.md#profile-preauthorizations)), and the waiting
    and reading tools are read-only. Sub-agents' own tool calls keep their permission checks.
-3. **Writing.** The assistant writes the guide with `page_create` (and `page_update` to revise),
-   as one page or several linked pages, using the base stylesheet, the `bc-*` components and
-   Mermaid (see [Writing guidance](#writing-guidance)). It links code with the
-   [link grammar](#link-grammar).
-4. **Attaching.** The review app sees each finished `page_create` / `page_update` of a session
-   bound to the review and attaches the page to the review's pages guide
-   ([Attachment](#attachment)). Attached pages appear in the guide panel as soon as they are
-   written; the guide's version completes when the turn that wrote it ends.
-5. **Reading.** The panel shows each page with an outline from its headings, links that move the
-   diff, badges on the cited diff lines that point back to the page, "changed since" and "broken
-   link" marks, and a trust summary. "Open in browser" and export keep working.
+3. **Writing.** Sub-agents write the pages of their scope; the assistant writes the overview and
+   cross-links, reviews the sub-agents' pages for consistency, and revises with `page_update`. The
+   structure is the agent's choice (see [Writing guidance](#writing-guidance)). Pages use the base
+   stylesheet, the `bc-*` components, Mermaid and scripts, and link code with the
+   [link grammar](#link-grammar). Before reporting done the assistant checks the guide with
+   [`code_review.guide_status`](#guide-status).
+4. **Attaching.** The review app sees each finished `page_create` / `page_update` of the session
+   bound to the review and of the sub-agents it delegated to, and attaches the page to the
+   review's pages guide ([Attachment](#attachment)). Attached pages appear in the guide panel as
+   soon as they are written; the guide's version completes when the turn that wrote it ends.
+5. **Reading.** The panel steps through the pages, with each page's headings as entries within it,
+   links that move the diff, badges on the cited diff lines that point back to the page, "changed
+   since" and "broken link" marks, and a trust summary with coverage. "Open in browser" and export
+   keep working.
 
 How long a guide takes depends on what the agent chooses to do: how many sub-agents, how deep it
 reads, how large a page it writes. Speed comes from parallel sub-agents (child sessions start
@@ -204,8 +207,13 @@ suggestions), so every rule is tested without a repository.
 * **Outline.** Every `h1`, `h2` and `h3` becomes a part of the section (an outline entry
   `s2#retry-policy`), titled by its text, with the citations up to the next such heading. A
   heading without an `id` gets one from its text (`retry-policy`, made unique). This replaces
-  `<bc-section>`; a page that uses `<bc-section>` keeps those parts instead.
+  `<bc-section>`; a page that uses `<bc-section>` keeps those parts instead. A leading heading
+  that repeats the page's title is the page's own entry, not a separate one.
 * The page's `<title>` (or first `h1`, else the page id) titles the section.
+* **Order.** Pages are sections in reading order: pages that state a place with
+  `<meta name="guide-order" content="N">` first, lowest first, then the others in the order they
+  were first attached. The parent gives each sub-agent its pages' ids and order, so the overview
+  can come first however the pages finish.
 
 ## Attachment
 
@@ -230,18 +238,31 @@ suggestions), so every rule is tested without a repository.
 
 ### Rules
 
-* **What attaches.** A finished `page_create` or `page_update` of a session bound to the review
-  (the review assistant's conversation, or another session bound to it), observed by the review
-  app from the session's tool results (the `bcode.page` artifact's `PageRef`). Pages of other
-  sessions, including sub-agents, are not attached; the instructions have sub-agents return
-  findings instead. Attaching is idempotent per page version, so a session's history re-observed
-  after the app restarts attaches nothing twice.
-* **Which version.** The pages guide is created with the first attached page. A page attaches to
-  the guide's current version while that version is being written by the same session
-  (`generating`); otherwise it starts the next version: pinned to the heads now, `based_on` the
-  previous one, and carrying the previous version's pages (re-resolved at the new heads), so a
-  revision of one page keeps the others. `page_update` of an attached page replaces its section
-  in place; a new page adds a section after the others.
+* **What attaches.** A finished `page_create` or `page_update` of the session bound to the review
+  (the review assistant's conversation) or of a sub-agent it delegated to, observed by the review
+  app from the sessions' tool results (the `bcode.page` artifact's `PageRef`). The app follows
+  every child the conversation names (`harness.delegate` results and the `session_id` /
+  `session_ids` of `harness.continue`, `harness.wait` and `harness.result`), and transitively the
+  children those children delegate to (at most 64). Sub-agents' links resolve exactly like the
+  conversation's: against the review, with `page:` links naming any page of the guide. Attaching
+  is idempotent per page version and writer, so history re-observed after the app restarts
+  attaches nothing twice. Sub-agents get the page tools with the default agent (`build`), which
+  offers them.
+* **Which version.** Every page belongs to a turn of the conversation: the conversation's own
+  pages to the turn that wrote them, a sub-agent's pages to the conversation turn that last
+  started or continued it. The version records that turn (`origin.turn`, the transcript id of the
+  message that started it). The pages guide is created with the first attached page. A page
+  attaches to the guide's current version when that version is the same conversation's and the
+  same turn's (when a turn is unknown, while the version is still `generating`), even after the
+  version completed or the app restarted; otherwise it starts the next version: pinned to the
+  heads now, `based_on` the previous one, and carrying the previous version's pages (re-resolved
+  at the new heads), so a revision of one page keeps the others. `page_update` of an attached
+  page replaces its section in place; a new page adds a section.
+* **Concurrency.** Attaching (and completing) takes a turn at a lock file beside the review
+  store's database (`guide-pages.lock`), shared by every app and thread using that store, so pages
+  written at once (the parallel `page_create` calls of one response, sub-agents finishing
+  together) are attached one after another into one version. The app also attaches one batch at
+  a time, in the order the pages were written.
 * **Completion.** When the writing session's turn ends the version is `complete`; when the
   reviewer stops the turn it is `cancelled` with what was written kept (the existing stop rule).
   A version left `generating` by a session that is no longer working (the app was closed) is
@@ -254,8 +275,11 @@ suggestions), so every rule is tested without a repository.
 * **Choosing the guide.** In `pages` mode the review shows its pages guide when it has one, else
   the guide the existing rules choose; `V` lists its versions.
 * **Panel.** Each page is a section rendered by the guide panel's page engine with the page's own
-  policy and libraries. The outline shows the pages (`1`, `2`) and their headings (`1.1`, `1.2`);
-  selecting an entry scrolls the page to the heading.
+  policy and libraries. The outline shows the pages (`1`, `2`) and their headings (`1.1`, `1.2`)
+  as entries within them. Stepping (`alt+down` / `alt+up`, the header's arrows) moves between
+  pages, and the header counts pages (`2 of 4`); stepping back from a heading shows the top of its
+  page. Selecting a heading entry scrolls the page so the heading is at the top of the panel,
+  with blank rows after the page when it ends too soon to scroll that far.
 * **Click → diff jump.** A resolved file link moves the diff to the file, range, side and layer,
   exactly as a citation does (revealing a hidden range, waiting for a loading file, or opening a
   read-only peek for a file outside the review); `backspace` jumps back. Layer links show the
@@ -273,58 +297,115 @@ suggestions), so every rule is tested without a repository.
 * **Broken links** are never dropped: a broken file link keeps its badge with `⚠` and the problem
   as its title, other broken links get the visible `⚠` mark.
 * **Trust summary.** A row under the panel's banner for a pages guide reads
-  `links 41 · 38 ok · 2 changed · 1 broken` (`ok` counts resolved and verified links; verified
-  excerpts are also counted as `◈ 12`), replacing the citation counts of pipeline guides.
+  `links 41 · 38 ok · ◈12 · 2 changed · 1 broken · covers 57/64 hunks` (`ok` counts resolved and
+  verified links; verified excerpts are also counted as `◈ 12`; coverage as in
+  [Coverage](#coverage)), replacing the citation counts of pipeline guides.
 * **Browser view and export.** `Guide: Open in browser` and export serve the guide as one
   document: file links become links to the excerpt shown under the guide (and to the GitHub
   permalink when the review has a remote), layer links become the pull request's URL, and page
   links become in-document anchors.
 
+## Guide status
+
+`code_review.guide_status` (read-only, allowed like the other reads) reports a pages guide for its
+author: the pages in reading order (position, page id, section, title, `guide-order`, writer,
+page version, size in bytes, headings), per page and in total how the links resolved (`links`,
+`resolved`, `excerpt_checked`, `excerpt_verified`, `changed`, `broken`, and each broken link with
+its reason), the coverage below, and notes (pages sharing a title). The instructions have the
+assistant call it before reporting a guide done.
+
+### Coverage
+
+A changed hunk is covered when a resolved file range link of the same source and path overlaps
+the lines the hunk spans on the link's side, or when a page links the file as a whole. Coverage
+lists the uncovered hunks by layer (in review order) and file, with each file's hunk count, and
+marks mechanical files (`lockfile`, `generated`, `fixture`, `snapshot`, `vendored`) so the agent
+can group and name them rather than explain them line by line. It is informational: nothing
+requires full coverage. Bounds: 20,000 hunks examined, 200 files and 12 hunks per file listed.
+The panel's trust row shows the same count.
+
+## Preferences
+
+* **Configured.** `guide.instructions` (user configuration, or a repository's own `bcode.toml`
+  layered over it) holds the user's standing preferences for guides.
+* **Saved.** When the user states a lasting preference ("for stacks I like a page per PR") or
+  confirms that a request should stick, the assistant saves it with
+  `code_review.guide_preferences` (`add`, for every repository or this repository; `get`;
+  `remove` by number or text) and tells the user what it saved. A request about the current guide
+  alone is not saved. Saved preferences live in `guide-preferences.json` beside the review store's
+  database instead of rewriting declarative configuration. `guide.learn_preferences = false`
+  turns saving off.
+* **Delivery.** Each message to the assistant in pages mode carries a request-only
+  `guide preferences` context block with both, so the instructions stay the same for every turn
+  (one cached prompt prefix) and the stored history does not repeat them. An explicit request in
+  the conversation overrides them.
+
 ## Writing guidance
 
 The assistant's instructions (pages mode) and the page tool descriptions teach:
 
-* **The task.** Research the review end to end, then write one or more pages that teach: what
-  the change does, how it works, the order to read it in, and what to look at closely.
-* **Parallel delegation.** For a stack or a review touching several subsystems, start one
-  sub-agent per pull request or subsystem in the same response, each with the review id, its
-  scope and what to report (behaviour, key code with links, risks); then collect them with
-  `harness.wait` (`until: "all"`). Do not research a large stack alone.
+* **The task.** Research the review end to end, then write pages that teach: what the change does
+  and why, how it works, the order to read it in, and what to look at closely. "A new guide" is a
+  new guide in the current review, never a new review.
+* **Structure is the agent's choice.** A menu, not a template: one page for a small change, a page
+  per pull request for an incremental stack, a page per concept or subsystem for one wide pull
+  request, question- or case-driven pages, before/after maps for refactors, a failure narrative
+  for bug fixes, an overview with deep dives. Explicit requests and saved preferences win.
+* **Depth patterns.** A worked example or puzzle first, a numbered path through the code, two
+  reading speeds, code grouped by the decision it makes.
+* **Coverage.** Every relevant change explained and linked; mechanical changes grouped and named,
+  never silently skipped; checked with `code_review.guide_status`.
+* **Delegation.** For a stack or a review across subsystems, start the sub-agents in one response,
+  each with the review id, its scope, its pages' ids and `guide-order`, the other pages to link and
+  the link grammar; they write their own pages. The parent writes the overview and cross-links and
+  reviews the pages for consistency.
+* **Staying inside Bcode.** Never read Bcode's databases or state files, never write standalone
+  HTML files or open a browser unless the user asks; exports go through the app.
 * **Link patterns.** The grammar above, with examples of each shape, and that an excerpt in
   `<code>` makes a link checked.
-* **Visuals.** The base stylesheet (no colors needed), the components (`<bc-flow>`,
-  `<bc-before-after>`, `<bc-timeline>`, `<bc-stack-map>`, `<bc-callout>`, `<bc-impact>`,
-  `<bc-diagram>`) and Mermaid (`<pre class="mermaid">`), with short examples.
-* **Multiple pages.** Split very large guides into an overview page and one page per layer or
-  subsystem, linked with `page:` links.
+* **Pages.** The base stylesheet (no colors needed), the components, Mermaid, and fully
+  interactive pages: scripts are encouraged for toggles, scrubbers, step-throughs and
+  predict-the-output labs. The instructions summarize what the terminal engine draws, degrades
+  and does not support, following [Pages](pages.md) ("What renders in the terminal"): scripts on
+  QuickJS with the DOM, events, timers and animation frames, forms including range sliders,
+  `<details>`, flex, grid and tables, SVG, canvas and images; font sizes, gradients, animations
+  and opacity degrade; counters, floats and captions do not render. The browser view renders
+  everything.
 
 ## Configuration
 
 ```toml
 [plugins.config."bcode.code_review".guide]
-mode = "pages"      # pages (default): agent-authored pages; pipeline: the structured guide tools
+mode = "pages"             # pages (default): agent-authored pages; pipeline: the structured guide tools
+instructions = """
+For stacks, write a page per pull request.
+"""                        # the user's standing guide preferences (pages mode)
+learn_preferences = true   # the assistant may save lasting preferences the user states (default)
 ```
 
 * `pages`: the assistant's guide instructions and tools are the ones above (`page_create`,
-  `page_update`, `page_open`, the harness delegation tools, and the review and file reads); the
-  pipeline's write tools and `guide_fan_out` are not offered.
+  `page_update`, `page_open`, `code_review.guide_preferences`, the harness delegation tools, and
+  the review and file reads including `code_review.guide_status`); the pipeline's write tools and
+  `guide_fan_out` are not offered.
 * `pipeline`: today's behaviour (`guide.plan`, `guide.start`, `guide.write`, fan-out).
 * In both modes existing guides keep rendering, page attachment stays on, and the read tools
   (`code_review.guide.get`, `export`) work on both kinds of guide.
 
 ## Trade-offs
 
-* **Less guaranteed structure.** There is no required outline; the outline is whatever headings
-  the agent writes. The instructions ask for an overview, how it works and a reading order, but
-  nothing enforces them.
+* **Less guaranteed structure.** There is no required outline; the outline is the pages and the
+  headings the agent writes. The instructions offer structures and ask for coverage, which
+  `guide_status` reports, but nothing enforces them.
 * **Range checks instead of quote checks.** A link without an excerpt is checked for existence
   (file, side, revision, range), not for meaning; only links with excerpts are verified. The
   instructions push excerpts for the claims that matter.
 * **Time depends on the agent.** Parallel delegation is encouraged, not orchestrated, so a guide's
   wall time and cost follow the agent's choices.
 * **Attachment happens in the app.** Pages are attached when the review app observes them (live,
-  or from the session's history when it next opens); a page written by a session not bound to the
-  review is not attached.
+  or from the sessions' history when it next opens); a page written by a session that is neither
+  bound to the review nor delegated to by its conversation is not attached. The app observes a
+  bounded window of each session's recent turns, so a sub-agent named only by calls that left
+  that window before the app opened is not followed.
 * **Bounds.** A page section holds at most 512 KiB of HTML and a version 1 MiB of document; a
   page over the bound is attached with a notice and stays readable in the browser view from its
   session.
@@ -377,8 +458,16 @@ All phases are implemented:
   linked pages, the outline, click → diff jump, gutter backlinks, page links, broken links and
   "changed since" after an amended head.
 
+Since then:
+
+* Pages written at once (parallel tool calls, sub-agents) land in one version: attachment is
+  serialized by a store lock and keyed by the conversation turn.
+* Sub-agents write their own pages into the guide; pages state their order with `guide-order`.
+* `code_review.guide_status` with coverage, and coverage in the trust row.
+* Stepping moves between pages; heading entries scroll their heading to the top of the panel.
+* `guide.instructions`, saved preferences and `code_review.guide_preferences`.
+
 Known limits:
 
-* A heading entry scrolls the page only as far as the panel can scroll; in a panel taller than
-  the page the heading is already visible and nothing moves.
-* Pages written by sub-agents are not attached (the instructions have them report findings).
+* Coverage matches links by source and path: in a stack, a link resolved to the topmost layer
+  covers that layer's hunks of the file, not a lower layer's (link with `?layer=` to cover those).
