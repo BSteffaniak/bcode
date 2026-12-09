@@ -356,6 +356,11 @@ impl ReviewTools<'_> {
         heads: &BTreeMap<String, GuideHead>,
     ) -> Result<(), AssistantError> {
         let document = self.pages_document(review, guide_id, version, heads)?;
+        let titles: Vec<String> = document
+            .outline
+            .iter()
+            .map(|section| section.title.clone())
+            .collect();
         let updated = self.store.update_guide_version(
             &review.repo_root,
             guide_id.to_owned(),
@@ -367,7 +372,50 @@ impl ReviewTools<'_> {
                 Ok(())
             },
         )?;
-        updated.map(|_| ()).map_err(AssistantError::Invalid)
+        updated.map(|_| ()).map_err(AssistantError::Invalid)?;
+        self.retitle(review, guide_id, &titles);
+        Ok(())
+    }
+
+    /// Title the pages guide `guide_id` after the first of its pages (`titles`, in reading
+    /// order), as long as it carries a title it was given from its pages or its review: pages
+    /// finish in any order, and the overview usually comes first however late it is written.
+    /// Best effort.
+    fn retitle(&self, review: &OpenReview, guide_id: &str, titles: &[String]) {
+        let Some(first) = titles
+            .first()
+            .map(|title| title.trim())
+            .filter(|t| !t.is_empty())
+        else {
+            return;
+        };
+        let Ok(Some(record)) = self
+            .store
+            .get_guide(&bcode_code_review_models::GetReviewGuideRequest {
+                repo_path: review.repo_root.clone(),
+                guide_id: guide_id.to_owned(),
+            })
+            .map(|response| response.guide)
+        else {
+            return;
+        };
+        let wanted = crate::guide::config::cut(first, MAX_GUIDE_TITLE_BYTES);
+        let current = record.guide.title.trim();
+        let derived = current == review.workspace.title.trim()
+            || titles.iter().any(|title| title.trim() == current);
+        if current == wanted || !derived {
+            return;
+        }
+        let mut renamed = record.guide;
+        renamed.title = wanted;
+        renamed.updated_at_ms = now_ms();
+        let _ = self
+            .store
+            .update_guide(bcode_code_review_models::UpdateReviewGuideRequest {
+                repo_path: review.repo_root.clone(),
+                guide: renamed,
+                expected_revision: record.revision,
+            });
     }
 
     fn create_pages_guide(

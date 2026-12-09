@@ -355,6 +355,8 @@ fn guide_status_lists_pages_link_results_and_the_hunks_no_page_links() {
     );
     attach(&harness, page("overview", 1, overview));
     let status = harness.json("code_review.guide_status", &json!({}), SESSION);
+    // Titled after the page that comes first, though it was attached last.
+    assert_eq!(status["title"], "Guide overview", "{status}");
     let pages = status["pages"].as_array().expect("pages");
     let ids: Vec<&str> = pages
         .iter()
