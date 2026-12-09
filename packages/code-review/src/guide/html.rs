@@ -551,6 +551,7 @@ pub struct CiteBadge {
 struct Renderer<'f> {
     badge: &'f dyn Fn(&str) -> Option<CiteBadge>,
     links: CiteLinks,
+    components: bcode_page::components::Components,
     /// Per open citation element: the badge markup its end appends, and whether it had text.
     open_cites: Vec<(String, bool)>,
     /// Per open file element: the default text its end writes when it had none.
@@ -559,6 +560,9 @@ struct Renderer<'f> {
 
 impl BridgeRewriter for Renderer<'_> {
     fn start(&mut self, element: &BridgeElement) -> Option<String> {
+        if let Some(markup) = self.components.start(element) {
+            return Some(markup);
+        }
         match element.name.as_str() {
             CITE => {
                 let id = element
@@ -615,6 +619,9 @@ impl BridgeRewriter for Renderer<'_> {
     }
 
     fn end(&mut self, element: &BridgeElement) -> Option<String> {
+        if let Some(markup) = self.components.end(element) {
+            return Some(markup);
+        }
         match element.name.as_str() {
             CITE => {
                 let (badge, had_text) = self.open_cites.pop().unwrap_or_default();
@@ -668,12 +675,18 @@ impl BridgeRewriter for Renderer<'_> {
 ///
 /// A citation `badge` knows becomes a link (see [`CiteLinks`]) holding its text and badge; one
 /// it does not know shows its text. A file link becomes a `bcode://open` link (its text, or
-/// `path:line`); in a page served whole it names its place instead. A part becomes `<section id="<part id>">`, so renderers can scroll to it.
+/// `path:line`); in a page served whole it names its place instead. A part becomes `<section
+/// id="<part id>">`, so renderers can scroll to it. Visual components (`<bc-flow>`,
+/// `<bc-before-after>`, ...) expand to plain HTML ([`bcode_page::components`]).
 #[must_use]
 pub fn render(body: &str, badge: &dyn Fn(&str) -> Option<CiteBadge>, links: CiteLinks) -> String {
     let mut renderer = Renderer {
         badge,
         links,
+        components: bcode_page::components::Components::new(match links {
+            CiteLinks::Bcode => bcode_page::components::ComponentLinks::Bcode,
+            CiteLinks::Anchor => bcode_page::components::ComponentLinks::None,
+        }),
         open_cites: Vec::new(),
         open_files: Vec::new(),
     };

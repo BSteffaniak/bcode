@@ -357,13 +357,24 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// Styles of a guide page: readable in light and dark color schemes.
+/// Layout of a guide page read in a browser; colors, tables, code, components and diagrams come
+/// from the base stylesheet ([`bcode_page::style::browser_stylesheet`]).
 const PAGE_STYLE: &str = "body{font-family:system-ui,sans-serif;max-width:60rem;margin:2rem auto;\
-padding:0 1rem;line-height:1.5}pre{overflow:auto;padding:.5rem;border:1px solid #8884}\
-code,pre{font-family:ui-monospace,monospace}table{border-collapse:collapse}\
-td,th{border:1px solid #8886;padding:.2rem .5rem}.bc-cite{text-decoration:none}\
-.bc-unverified,.bc-problem{opacity:.75}.meta{opacity:.7}.citations li{margin-bottom:1rem}\
-@media (prefers-color-scheme:dark){body{background:#111;color:#ddd}a{color:#8cf}}";
+padding:0 1rem;line-height:1.5}code,pre,kbd,samp{font-family:ui-monospace,monospace}\
+pre{overflow:auto;padding:.5rem}td,th{padding:.2rem .5rem}.bc-cite{text-decoration:none}\
+.meta{opacity:.7}.citations li{margin-bottom:1rem}.bc-node,.bc-ba-side,.bc-area,.bc-callout{border-radius:4px}\
+.bc-flow{gap:.25rem}.bc-ba,.bc-impact{gap:.5rem}";
+
+/// The stylesheet of a guide page: the base look in both color schemes, then its layout.
+fn page_style() -> String {
+    format!(
+        "{}{PAGE_STYLE}",
+        bcode_page::style::browser_stylesheet(
+            &bcode_page::style::PagePalette::light(),
+            &bcode_page::style::PagePalette::dark(),
+        )
+    )
+}
 
 /// The verification glyph of a citation's badge.
 const fn badge_glyph(verification: &Verification) -> (&'static str, &'static str) {
@@ -376,7 +387,9 @@ const fn badge_glyph(verification: &Verification) -> (&'static str, &'static str
 
 /// `version` as one HTML page.
 ///
-/// Every section in outline order (markdown bodies rendered, HTML bodies kept), their findings,
+/// Every section in outline order (markdown bodies rendered, HTML bodies kept with their
+/// components expanded, Mermaid fences as `<pre class="mermaid">` blocks a renderer draws),
+/// their findings,
 /// and the citations with where they are and their excerpts. Citations link to their entry in the page (`#cite-<id>`); badges are numbered by first use
 /// as in markdown. The page is sanitized like any page.
 #[must_use]
@@ -402,8 +415,9 @@ pub fn render_html(version: &GuideVersion, options: &ExportOptions<'_>) -> Strin
     let title = format!("{} · v{}", options.title, version.version);
     let _ = write!(
         out,
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{PAGE_STYLE}</style></head><body><h1>{}</h1>",
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{}</style></head><body><h1>{}</h1>",
         escape(&title),
+        page_style(),
         escape(&title)
     );
     let roots: Vec<(Vec<usize>, &Section)> = if options.sections.is_empty() {
@@ -451,11 +465,22 @@ fn page_section(
             ));
         }
         BodyFormat::Markdown => {
-            let markdown = markdown_with_links(&section.body, &badge);
-            pulldown_cmark::html::push_html(
-                out,
-                pulldown_cmark::Parser::new_ext(&markdown, pulldown_cmark::Options::all()),
-            );
+            use bcode_page::diagrams::{MarkdownRun, block_html, markdown_fences};
+            for run in markdown_fences(&section.body) {
+                match run {
+                    MarkdownRun::Markdown(text) => {
+                        let markdown = markdown_with_links(&text, &badge);
+                        pulldown_cmark::html::push_html(
+                            out,
+                            pulldown_cmark::Parser::new_ext(
+                                &markdown,
+                                pulldown_cmark::Options::all(),
+                            ),
+                        );
+                    }
+                    MarkdownRun::Mermaid(source) => out.push_str(&block_html(&source)),
+                }
+            }
         }
         BodyFormat::Unknown(_) => {
             let _ = write!(out, "<pre>{}</pre>", escape(&section.body));

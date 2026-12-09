@@ -169,7 +169,13 @@ fn panel_screen(
 
 fn model_of(active: &ActiveGuide) -> PanelModel {
     let theme = ReviewTheme::derive(None, IconStyle::Unicode);
-    panel::build_model(active, &BTreeSet::new(), &theme, Placement::Under, 1)
+    panel::build_model(
+        active,
+        &BTreeSet::new(),
+        &theme,
+        (Placement::Under, &std::collections::BTreeMap::new()),
+        1,
+    )
 }
 
 #[test]

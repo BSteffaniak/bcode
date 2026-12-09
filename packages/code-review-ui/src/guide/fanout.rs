@@ -6,6 +6,7 @@
 //! version records. Everything here is pure; the review surface runs it (see
 //! `surface/guide_fanout.rs`).
 
+use bcode_code_review::guide::template::{PAGE, ResolvedTemplate};
 use bcode_code_review_models::{
     AreaTokens, ClaimStatus, GenerationArea, GenerationState, GuideAreaStatus, GuideStatus,
     GuideStrategy, GuideVersion, Section, all_sections,
@@ -387,29 +388,83 @@ pub fn cancel(generation: &mut GenerationState) {
     }
 }
 
-/// What a child is asked: write `area` of version `version` of `guide_id`.
+/// Whether `template` writes the guide as one HTML page.
+fn is_page(template: &ResolvedTemplate) -> bool {
+    template.required_sections.iter().any(|key| key == PAGE)
+}
+
+/// The sections a guide written with `template` has, as a writer is told them: each key, its
+/// title and what it should say, in order.
+fn template_sections(template: &ResolvedTemplate) -> String {
+    template
+        .required_sections
+        .iter()
+        .map(|key| {
+            let section = template.sections.iter().find(|section| section.key == *key);
+            let title = section.map_or_else(
+                || {
+                    match key.as_str() {
+                        "purpose" => "What this does",
+                        "scope" => "Scope",
+                        "reading_order" => "Reading order",
+                        other => other,
+                    }
+                    .to_owned()
+                },
+                |section| section.title.clone(),
+            );
+            section
+                .map(|section| section.prompt.as_str())
+                .filter(|prompt| !prompt.is_empty())
+                .map_or_else(
+                    || format!("{key} (\"{title}\")"),
+                    |prompt| format!("{key} (\"{title}\": {prompt})"),
+                )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// How the writer is told to write sections: the template's `writing`.
+fn push_writing(prompt: &mut String, template: &ResolvedTemplate) {
+    let _ = write!(
+        prompt,
+        "\n\nHow to write the sections (template {}):\n{}",
+        template.name, template.writing
+    );
+}
+
+/// What a child is asked: write `area` of version `version` of `guide_id` with `template`.
 #[must_use]
 pub fn area_prompt(
     guide_id: &str,
     version: u32,
     area: &GenerationArea,
-    directions: Option<&str>,
-    depth: &str,
+    (directions, depth): (Option<&str>, &str),
+    template: &ResolvedTemplate,
 ) -> String {
+    let sections = if is_page(template) {
+        "one page section (kind page, body_format html) teaching this area: what it does, \
+         before → after as <bc-before-after> cards, how it works as a <bc-flow> or \
+         <bc-diagram type=\"mermaid\">, key concepts as a <dl>, then <bc-section> parts \
+         walking through the evidence in the order that builds understanding"
+            .to_owned()
+    } else {
+        "a purpose section (body_format html) saying what this area of the change does and \
+         how it works, with a <bc-flow> or <bc-diagram type=\"mermaid\"> of its components and \
+         data flow; a key_concepts topic section with a <dl> of the new types and terms it \
+         introduces; then step sections in the order that builds understanding, each \
+         explaining one idea and citing the lines that show it with exact quotes"
+            .to_owned()
+    };
     let mut prompt = format!(
         "Write the area {area_id} ({title}) of guide {guide_id}, version {version}, at {depth} \
          depth. It covers: {paths}.\n\nRead the area's changes (code_review.list_files, \
          code_review.file_diff, code_review.diff_hunks) until you understand what they do, then \
          send one code_review.guide.write with guide_id {guide_id}, version {version} and a \
-         single area_result operation (area_id {area_id}) holding: a purpose section saying \
-         what this area of the change does and how it works (a ```mermaid diagram of its \
-         components and data flow where one helps); a key_concepts topic section naming the \
-         new types and terms it introduces; then step sections in the order that builds \
-         understanding, each explaining one idea and citing the lines that show it with exact \
-         quotes. Explain what the code means, not each line it changes. A visual section (a \
-         structured table, an SVG diagram) may be HTML with body_format html, citing with \
-         <bc-cite ref=\"c3\">words</bc-cite> or inline <bc-cite file lines quote>. Keep \
-         section ids unique to the area (start them with a1, a2, ...).",
+         single area_result operation (area_id {area_id}) holding {sections}. Explain what the \
+         code means, not each line it changes. Keep section ids unique to the area (start them \
+         with a1, a2, ...).",
         area_id = area.area_id,
         title = area.title,
         paths = if area.paths.is_empty() {
@@ -419,37 +474,46 @@ pub fn area_prompt(
         },
     );
     push_directions(&mut prompt, directions);
+    push_writing(&mut prompt, template);
     prompt
 }
 
-/// What a child is asked: write the layer guide `layer_guide` of `area`'s stack layer.
+/// What a child is asked: write the layer guide `layer_guide` of `area`'s stack layer with
+/// `template`.
 #[must_use]
 pub fn layer_prompt(
     layer_guide: &str,
     area: &GenerationArea,
-    directions: Option<&str>,
-    depth: &str,
+    (directions, depth): (Option<&str>, &str),
+    template: &ResolvedTemplate,
 ) -> String {
+    let outline = if is_page(template) {
+        "Write the layer's guide as one HTML page: set_outline with one page section (kind \
+         page, body_format html), then put_section with the page as its body: <bc-section> \
+         parts that teach the layer first (what it does, before → after, how it works, key \
+         concepts, each with its visual) and then walk through the evidence, every part citing \
+         exact lines with quotes; then set_status complete."
+            .to_owned()
+    } else {
+        format!(
+            "Teach the layer: set_outline with the template's sections in this order: {}; then \
+             put_section per section (the teaching sections as HTML with their visuals), every \
+             one citing exact lines with quotes, and set_status complete.",
+            template_sections(template)
+        )
+    };
     let mut prompt = format!(
         "Write the guide of the stack layer {title} (source {source}): guide {layer_guide}, \
          its current version, at {depth} depth. It covers only this layer's own changes.\n\n\
          Read the layer's changes (code_review.list_files and code_review.file_diff with source \
          {source}) until you understand what they do, then write the guide with \
          code_review.guide.write (guide_id {layer_guide}, without `version`: this \
-         conversation writes the guide's current version). Teach the layer: set_outline with \
-         purpose (\"What this does\": the user-visible behavior), the topics before_after (a \
-         markdown table or mermaid diagram of behavior before and after), how_it_works (a \
-         ```mermaid flowchart or sequence diagram of the real components and data flow) and \
-         key_concepts (a glossary of new types and terms), then scope and reading_order (steps \
-         in the order that builds understanding, each one idea with the lines that show it); \
-         then put_section per section, every one citing exact lines with quotes, and \
-         set_status complete. A visual section (a structured before/after table, an SVG \
-         diagram) may be HTML with body_format html, citing with <bc-cite> elements as the \
-         guide's template `writing` says.",
+         conversation writes the guide's current version). {outline}",
         title = area.title,
         source = area.layer.as_deref().unwrap_or(&area.area_id),
     );
     push_directions(&mut prompt, directions);
+    push_writing(&mut prompt, template);
     prompt
 }
 
@@ -626,12 +690,13 @@ fn push_directions(prompt: &mut String, directions: Option<&str>) {
     }
 }
 
-/// What the parent is asked once every area is done: synthesize the guide from them.
+/// What the parent is asked once every area is done: synthesize the guide from them with
+/// `template`.
 #[must_use]
 pub fn synthesis_prompt(
     guide_id: &str,
     version: u32,
-    strategy: GuideStrategy,
+    (strategy, template): (GuideStrategy, &ResolvedTemplate),
     generation: &GenerationState,
 ) -> String {
     let finished: Vec<String> = generation
@@ -648,12 +713,6 @@ pub fn synthesis_prompt(
             )
         })
         .unwrap_or_default();
-    let teach = "Teach the change: a mental model first, evidence second. Write, each \
-                 cited: purpose (\"What this does\": the user-visible behavior), the topics \
-                 before_after (a markdown table or ```mermaid diagram of behavior before and \
-                 after), how_it_works (a ```mermaid flowchart or sequence diagram of the real \
-                 components and data flow; a visual section may be HTML with body_format \
-                 html, citing with <bc-cite> elements)";
     let layer_guides: Vec<String> = generation
         .areas
         .iter()
@@ -666,34 +725,65 @@ pub fn synthesis_prompt(
         .iter()
         .find_map(|area| area.guide_id.as_deref())
         .unwrap_or("g1");
-    match strategy {
-        GuideStrategy::PerLayer => format!(
+    let stack = strategy == GuideStrategy::PerLayer;
+    let teach = if is_page(template) {
+        format!(
+            "Write it as one HTML page (template {}): put_section of the page section (kind \
+             page, body_format html) whose <bc-section> parts teach first, each with its \
+             visual (what it does; before → after as <bc-before-after> cards; how it works as \
+             a <bc-flow> or <bc-diagram type=\"mermaid\">;{} key concepts as a <dl>), then walk \
+             through the evidence in the order that builds understanding",
+            template.name,
+            if stack {
+                " a <bc-stack-map> with every layer;"
+            } else {
+                ""
+            }
+        )
+    } else {
+        format!(
+            "Teach the change: a mental model first, evidence second. Write the template's \
+             sections ({}), each cited, the teaching ones as HTML with their visuals: \
+             before_after as <bc-before-after> cards (or a table), how_it_works as a <bc-flow> \
+             or <bc-diagram type=\"mermaid\"> of the real components and data flow,{} \
+             key_concepts as a <dl>",
+            template.required_sections.join(", "),
+            if stack {
+                " layer_map as a <bc-stack-map> (bottom layer first, a <bc-layer pr title> per \
+                 layer saying what it adds and builds on),"
+            } else {
+                ""
+            }
+        )
+    };
+    let mut prompt = if stack {
+        format!(
             "The layer guides are written: {finished}. Write the stack guide {guide_id} \
              (version {version}) across every layer: read the layer guides in one call, \
              code_review.guide.get {{\"guide_ids\": [{ids}]}} (and the ones it names as \
              `remaining` in one more), then write it with code_review.guide.write, citing the \
              layers' citations by id as <layer guide id>.<citation id> (such as \
-             \"{example}.c1\") instead of citing the same lines again. {teach}, \
-             layer_map (a table or mermaid diagram of what each layer adds and what it builds \
-             on, with a row for every layer), key_concepts (a glossary of the new types and \
-             terms across the stack), then scope and a reading order across the layers that \
-             builds understanding (the Layers section linking each layer guide is already \
-             there; do not remove it), and set_status complete.{missing}",
+             \"{example}.c1\") instead of citing the same lines again. {teach}; then scope and \
+             a reading order across the layers that builds understanding (the Layers section \
+             linking each layer guide is already there; do not remove it), and set_status \
+             complete.{missing}",
             finished = finished.join(", "),
             ids = layer_guides.join(", "),
-        ),
-        _ => format!(
+        )
+    } else {
+        format!(
             "Areas finished: {finished}. Synthesize guide {guide_id} (version {version}) from \
              them: read them with code_review.guide.get (guide_id {guide_id}, include \
              [\"outline\", \"bodies\", \"citations\", \"areas\"]), then write the guide with \
-             code_review.guide.write. {teach}, key_concepts (a glossary of the new types and \
-             terms), then scope and one reading order across the areas that builds \
-             understanding. Cite the areas' citations by their ids (such as \
+             code_review.guide.write. {teach}; then scope and one reading order across the areas \
+             that builds understanding. Cite the areas' citations by their ids (such as \
              \"crates-net-1f0c4a2e.c1\") instead of citing again, and set_status \
              complete.{missing}",
             finished = finished.join(", "),
-        ),
-    }
+        )
+    };
+    push_writing(&mut prompt, template);
+    prompt
 }
 
 /// What the verifier child is asked.
@@ -920,6 +1010,27 @@ pub fn progress_rows(
         )];
     }
     let mut rows = Vec::new();
+    // A fan-out whose every area finished collapses to its summary.
+    let finished = view.total > 0
+        && view.done == view.total
+        && view.permission.is_none()
+        && view
+            .areas
+            .iter()
+            .all(|area| area.status == GuideAreaStatus::Complete);
+    if finished {
+        rows.push((
+            row(icons.viewed, theme.muted, view.summary()),
+            Line::default(),
+        ));
+        if let Some(resume) = &view.resume {
+            rows.push((
+                row(icons.guide_marker, theme.accent, resume.clone()),
+                Line::default(),
+            ));
+        }
+        return rows;
+    }
     if view.total > 0 {
         rows.push((
             row(icons.running, theme.muted, view.summary()),
@@ -991,10 +1102,56 @@ mod tests {
     fn a_layer_child_is_asked_for_the_current_version_of_its_guide() {
         let mut layer = area("layer-2", GuideAreaStatus::Queued);
         layer.layer = Some("layer-2".to_owned());
-        let prompt = layer_prompt("guide-9", &layer, None, "standard");
+        let prompt = layer_prompt("guide-9", &layer, (None, "standard"), &template(None));
         assert!(prompt.contains("guide-9, its current version"), "{prompt}");
         assert!(prompt.contains("without `version`"), "{prompt}");
         assert!(!prompt.contains("version 1"), "{prompt}");
+    }
+
+    fn template(name: Option<&str>) -> ResolvedTemplate {
+        bcode_code_review::guide::template::resolve_template(
+            &bcode_code_review::guide::config::GuideConfig::default(),
+            name,
+            false,
+        )
+        .expect("template")
+    }
+
+    #[test]
+    fn the_chosen_template_reaches_every_child_and_the_synthesis() {
+        let mut layer = area("layer-2", GuideAreaStatus::Queued);
+        layer.layer = Some("layer-2".to_owned());
+        let page = template(Some("page"));
+        let layer_page = layer_prompt("guide-9", &layer, (None, "standard"), &page);
+        assert!(layer_page.contains("one HTML page"), "{layer_page}");
+        assert!(layer_page.contains("template page"), "{layer_page}");
+        assert!(layer_page.contains("<bc-section"), "{layer_page}");
+        assert!(!layer_page.contains("before_after (\""), "{layer_page}");
+        let area_page = area_prompt(
+            "g",
+            1,
+            &area("a1", GuideAreaStatus::Queued),
+            (None, "brief"),
+            &page,
+        );
+        assert!(area_page.contains("one page section"), "{area_page}");
+        let state = generation(&[GuideAreaStatus::Complete], 1);
+        let synthesis = synthesis_prompt("g", 1, (GuideStrategy::PerLayer, &page), &state);
+        assert!(
+            synthesis.contains("one HTML page (template page)"),
+            "{synthesis}"
+        );
+        assert!(synthesis.contains("<bc-stack-map>"), "{synthesis}");
+        let default = layer_prompt("guide-9", &layer, (None, "standard"), &template(None));
+        assert!(
+            default.contains("how_it_works (\"How it works\""),
+            "{default}"
+        );
+        assert!(
+            default.contains("<bc-flow>"),
+            "the writing shows the components: {default}"
+        );
+        assert!(!default.contains("one HTML page"), "{default}");
     }
 
     fn area(id: &str, status: GuideAreaStatus) -> GenerationArea {
@@ -1172,7 +1329,7 @@ mod tests {
         assert_eq!(to_start(&state), Vec::<String>::new());
         let missing = state.missing_message().expect("missing");
         assert!(missing.starts_with("3 of 4 areas not written"), "{missing}");
-        let prompt = synthesis_prompt("g", 1, GuideStrategy::PerLayer, &state);
+        let prompt = synthesis_prompt("g", 1, (GuideStrategy::PerLayer, &template(None)), &state);
         assert!(prompt.contains("continue without the rest"), "{prompt}");
         assert!(prompt.contains("every layer"), "{prompt}");
     }

@@ -77,6 +77,8 @@ pub enum PanelClick {
     File(String, Option<u32>),
     /// Open this web address, from a link of an HTML body.
     Web(String),
+    /// Show this guide, from a stack map's layer.
+    Guide(bcode_page::components::GuideTarget),
     /// The previous section.
     Previous,
     /// The next section.
@@ -674,6 +676,7 @@ impl<'a> GuidePanelView<'a> {
                     BodyLink::Citation(id) => Some(PanelClick::Citation(id)),
                     BodyLink::File(path, line) => Some(PanelClick::File(path, line)),
                     BodyLink::Web(url) => Some(PanelClick::Web(url)),
+                    BodyLink::Guide(target) => Some(PanelClick::Guide(target)),
                 }
             }
         }
@@ -1243,7 +1246,7 @@ pub fn build_model(
     active: &super::state::ActiveGuide,
     folded: &std::collections::BTreeSet<String>,
     theme: &ReviewTheme,
-    placement: Placement,
+    (placement, layers): (Placement, &super::state::LayerLabels),
     revision: u64,
 ) -> PanelModel {
     use super::state::BannerKind;
@@ -1279,7 +1282,7 @@ pub fn build_model(
             label: Line::from_spans(vec![
                 Span::styled(entry.number.clone(), theme.muted),
                 Span::raw(" "),
-                Span::styled(entry.title.clone(), theme.text),
+                Span::styled(entry_title(entry, layers), theme.text),
             ]),
             trailing: outline_trailing(active, entry, theme),
             current: index == active.selected,
@@ -1292,7 +1295,7 @@ pub fn build_model(
             title: Line::from_spans(vec![
                 Span::styled(entry.number.clone(), theme.muted),
                 Span::raw(" "),
-                Span::styled(entry.title.clone(), theme.title),
+                Span::styled(entry_title(entry, layers), theme.title),
             ]),
             position: match placement {
                 Placement::Beside => format!("{} of {total}", active.selected + 1),
@@ -1307,8 +1310,19 @@ pub fn build_model(
         progress: Vec::new(),
         outline,
         header,
-        detail: detail_lines(active, theme),
+        detail: detail_lines(active, theme, layers),
         revision,
+    }
+}
+
+/// How an outline entry is titled: a layer link by its pull request number and title when the
+/// review knows the layer, every other entry by its own title.
+fn entry_title(entry: &super::state::SectionEntry, layers: &super::state::LayerLabels) -> String {
+    match &entry.kind {
+        bcode_code_review_models::SectionKind::LayerLink { source_id, .. } => layers
+            .get(source_id)
+            .map_or_else(|| entry.title.clone(), super::state::LayerLabel::display),
+        _ => entry.title.clone(),
     }
 }
 
@@ -1395,7 +1409,11 @@ fn outline_trailing(
 
 /// The current section's lines: its body with citation badges, its citations, and its
 /// findings.
-fn detail_lines(active: &super::state::ActiveGuide, theme: &ReviewTheme) -> Vec<DetailLine> {
+fn detail_lines(
+    active: &super::state::ActiveGuide,
+    theme: &ReviewTheme,
+    layers: &super::state::LayerLabels,
+) -> Vec<DetailLine> {
     use bcode_code_review_models::SectionState;
     let mut lines = Vec::new();
     let Some(entry) = active.current() else {
@@ -1427,15 +1445,31 @@ fn detail_lines(active: &super::state::ActiveGuide, theme: &ReviewTheme) -> Vec<
             Span::styled(" not written yet", theme.muted),
         ])));
     }
-    if !section.body.trim().is_empty() {
+    let palette = super::html_body::palette(theme, theme_is_dark(theme));
+    if let Some(map) = stack_map(active, section, layers) {
+        lines.push(DetailLine {
+            html: Some(HtmlBody::new(
+                &section.id,
+                &map,
+                &|_: &str| None,
+                None,
+                &palette,
+            )),
+            ..prose(Line::default())
+        });
+    } else if !section.body.trim().is_empty() {
         match &section.body_format {
-            bcode_code_review_models::BodyFormat::Markdown => lines.push(DetailLine {
-                markdown: Some(markdown_body(active, &section.body, theme)),
-                html: None,
-                ..prose(Line::default())
-            }),
+            bcode_code_review_models::BodyFormat::Markdown => {
+                lines.extend(markdown_lines(active, section, theme, &palette));
+            }
             bcode_code_review_models::BodyFormat::Html => lines.push(DetailLine {
-                html: Some(html_body(active, section, entry.part.clone(), theme)),
+                html: Some(html_body(
+                    active,
+                    section,
+                    entry.part.clone(),
+                    theme,
+                    &palette,
+                )),
                 ..prose(Line::default())
             }),
             bcode_code_review_models::BodyFormat::Unknown(name) => {
@@ -1616,6 +1650,7 @@ fn html_body(
     section: &bcode_code_review_models::Section,
     part: Option<String>,
     theme: &ReviewTheme,
+    palette: &bcode_page::style::PagePalette,
 ) -> HtmlBody {
     use super::state::CitationLook;
     use bcode_code_review::guide::html::CiteBadge;
@@ -1631,7 +1666,113 @@ fn html_body(
             class,
         })
     };
-    HtmlBody::new(&section.id, &section.body, &badge, part)
+    HtmlBody::new(&section.id, &section.body, &badge, part, palette)
+}
+
+/// A markdown section body as the panel shows it: its markdown with citation badges, and each
+/// ```` ```mermaid ```` fence as a diagram laid out like an HTML body (drawn as an image where
+/// the terminal shows images, its source otherwise).
+fn markdown_lines(
+    active: &super::state::ActiveGuide,
+    section: &bcode_code_review_models::Section,
+    theme: &ReviewTheme,
+    palette: &bcode_page::style::PagePalette,
+) -> Vec<DetailLine> {
+    use bcode_page::diagrams::{MarkdownRun, block_html, markdown_fences};
+    let runs = markdown_fences(&section.body);
+    let mut diagrams = 0;
+    runs.into_iter()
+        .map(|run| match run {
+            MarkdownRun::Markdown(text) => DetailLine {
+                line: Line::default(),
+                wrap: true,
+                action: None,
+                markdown: Some(markdown_body(active, &text, theme)),
+                html: None,
+            },
+            MarkdownRun::Mermaid(source) => {
+                diagrams += 1;
+                DetailLine {
+                    line: Line::default(),
+                    wrap: true,
+                    action: None,
+                    markdown: None,
+                    html: Some(HtmlBody::new(
+                        &format!("{}-diagram-{diagrams}", section.id),
+                        &block_html(&source),
+                        &|_: &str| None,
+                        None,
+                        palette,
+                    )),
+                }
+            }
+        })
+        .collect()
+}
+
+/// The visual overview of a stack guide's Layers section: its layer guides as a stack map,
+/// top layer first, each named by its pull request and linking to its guide. `None` for other
+/// sections and for a Layers section whose writer gave it its own HTML.
+fn stack_map(
+    active: &super::state::ActiveGuide,
+    section: &bcode_code_review_models::Section,
+    layers: &super::state::LayerLabels,
+) -> Option<String> {
+    use bcode_code_review_models::{BodyFormat, SectionKind};
+    use std::fmt::Write as _;
+    if section.body_format == BodyFormat::Html {
+        return None;
+    }
+    let links: Vec<(&bcode_code_review_models::Section, &str, &str)> = section
+        .children
+        .iter()
+        .filter_map(|child| match &child.kind {
+            SectionKind::LayerLink {
+                guide_id,
+                source_id,
+            } => Some((child, guide_id.as_str(), source_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    if links.is_empty() {
+        return None;
+    }
+    let escape = |text: &str| {
+        text.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let mut html = format!(
+        "<p>{} layers, bottom first. Select a layer to open its own guide.</p><bc-stack-map>",
+        links.len()
+    );
+    for (child, guide_id, source_id) in links {
+        let label = layers.get(source_id);
+        let _ = write!(html, "<bc-layer guide=\"{}\"", escape(guide_id));
+        match label {
+            Some(label) => {
+                let _ = write!(
+                    html,
+                    " pr=\"{}\" title=\"{}\"",
+                    label.number,
+                    escape(&label.title)
+                );
+            }
+            None => {
+                let _ = write!(html, " title=\"{}\"", escape(&child.title));
+            }
+        }
+        if active.reviewed(&child.id) {
+            html.push_str(" status=\"reviewed\"");
+        }
+        html.push_str("></bc-layer>");
+    }
+    html.push_str("</bc-stack-map>");
+    if !section.body.trim().is_empty() {
+        let _ = write!(html, "<p>{}</p>", escape(section.body.trim()));
+    }
+    Some(html)
 }
 
 /// Whether `theme` is dark: HTML bodies lay out with `prefers-color-scheme: dark` then.

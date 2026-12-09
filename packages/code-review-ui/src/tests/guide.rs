@@ -676,7 +676,7 @@ fn the_panel_fits_every_width_and_registers_hits_only_for_painted_rows() {
             &guide,
             &std::collections::BTreeSet::new(),
             &theme,
-            placement,
+            (placement, &std::collections::BTreeMap::new()),
             1,
         );
         for width in [0_u16, 1, 2, 5, 11, 12, 23, 24, 30, 36, 60] {
@@ -710,7 +710,7 @@ fn the_panel_fits_every_width_and_registers_hits_only_for_painted_rows() {
         &guide,
         &std::collections::BTreeSet::new(),
         &theme,
-        Placement::Beside,
+        (Placement::Beside, &std::collections::BTreeMap::new()),
         1,
     );
     let tall = panel_screen(&model, true, 60, 40);
@@ -734,7 +734,7 @@ fn the_panel_fits_every_width_and_registers_hits_only_for_painted_rows() {
         &wide,
         &std::collections::BTreeSet::new(),
         &theme,
-        Placement::Beside,
+        (Placement::Beside, &std::collections::BTreeMap::new()),
         2,
     );
     for width in 24..60_u16 {
@@ -780,7 +780,7 @@ fn fan_out_rows_fit_every_size_drop_before_the_outline_and_keep_hits_on_painted_
         &guide,
         &std::collections::BTreeSet::new(),
         &theme,
-        Placement::Beside,
+        (Placement::Beside, &std::collections::BTreeMap::new()),
         1,
     );
     model.progress = progress_rows(&view, &theme, "y/a/n/d");
@@ -990,7 +990,7 @@ fn a_section_body_shows_as_markdown_with_its_badges() {
         &guide,
         &std::collections::BTreeSet::new(),
         &theme,
-        Placement::Under,
+        (Placement::Under, &std::collections::BTreeMap::new()),
         1,
     );
     let screen = panel_screen(&model, false, 60, 20);

@@ -178,7 +178,9 @@ impl ReviewSurface {
         ))
     }
 
-    /// Open the whole guide in a browser: served by the page plugin, else as a file.
+    /// Open the whole guide in a browser: served by the page plugin, else as a file. Its
+    /// diagrams are drawn first (off the screen's thread) in both color schemes, so the page
+    /// shows them without scripts.
     fn guide_open_browser(&mut self, host: &UiContext) {
         let Some(page) = self.guide_page() else {
             self.no_guide();
@@ -186,8 +188,25 @@ impl ReviewSurface {
         };
         let services = self.services.clone();
         let inbox = self.inbox.clone();
+        let worker = self.guide.html.worker();
+        // The palettes of the page's own stylesheet (`export::render_html`).
+        let (light, dark) = (
+            bcode_page::style::PagePalette::light(),
+            bcode_page::style::PagePalette::dark(),
+        );
         self.set_status("opening the guide in a browser…", StatusSeverity::Info);
         host.spawn(Box::pin(async move {
+            let page = match worker {
+                Some(worker) => {
+                    let original = page.clone();
+                    tokio::task::spawn_blocking(move || {
+                        worker.diagrams().expand_schemes(&page, &light, &dark)
+                    })
+                    .await
+                    .unwrap_or(original)
+                }
+                None => page,
+            };
             let result = open_page(&services, page).await;
             inbox.push(Message::GuideOpened(result));
         }));

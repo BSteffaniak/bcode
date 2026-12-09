@@ -29,35 +29,60 @@ pub const KEY_CONCEPTS: &str = "key_concepts";
 /// Section key of the single section of a guide written as one HTML page.
 pub const PAGE: &str = bcode_code_review_models::GUIDE_PAGE_SECTION_KEY;
 
-/// How any section may be written as HTML: when to choose it, the bridge elements, and designing
-/// for the terminal and the browser.
-pub const HTML_BODY_GUIDANCE: &str = "A section body is markdown by default. Write it as HTML \
-(body_format html) when the explanation is visual: before/after tables with structure markdown \
-cannot hold, layer maps, side-by-side comparisons, or inline SVG diagrams. Keep prose-only \
-sections markdown. In HTML, cite with <bc-cite ref=\"c3\">the claim's words</bc-cite> (an \
-existing citation id, or ref=\"2\" for the second entry of the operation's citations) or inline \
-with <bc-cite file=\"path\" lines=\"10-20\" side=\"new\" quote=\"text at those lines\">the claim's \
-words</bc-cite>; inline citations are checked and stored like the citations list, and an \
-unverified one is kept and marked. Link a file with <bc-file path=\"path\" line=\"10\">text</bc-file>. \
-The page renders in the terminal (text, borders, tables and colors as cells; SVG and images as \
-terminal images where the terminal can show them) and in a browser: prefer semantic elements, \
-tables, flex and grid with relative units, give every SVG and image alt text or a figcaption, \
-and do not rely on fixed pixel widths or hover. Style for the reader's theme: leave the root \
-background unset (the page then takes the terminal's own colors) or choose colors under \
-@media (prefers-color-scheme: dark) and light; never force a light page background. Inline \
-scripts may make a diagram interactive (buttons, toggles, a range, a canvas); they run in the \
-terminal and the browser when the reviewer allows page scripts, every control must work by mouse \
-and by keyboard (use real buttons and inputs), the section must read completely without them, \
-and nothing loads from the network.";
+/// How sections are written: HTML first with visual components, citations and file links,
+/// and designing for the terminal and the browser.
+pub const HTML_BODY_GUIDANCE: &str = "Write teaching sections as HTML (body_format html). \
+They render in the review panel, the browser view and exports in the reviewer's theme: tables, \
+links, code, lists, quotes and headings are styled for you, so add no colors, fonts or page \
+background. Teach with pictures: how_it_works must contain a diagram, before_after a \
+comparison (cards, a table or a diagram), layer_map a stack map and key_concepts a structured \
+glossary; a write tells you when a section is missing its visual. Bcode draws these components \
+itself (no CSS or script needed; keep their text short):\n\
+* Flow, boxes and arrows: <bc-flow><bc-node title=\"Filing\">raw rows</bc-node><bc-node \
+title=\"Parser\" edge=\"parses\">typed rows</bc-node><bc-node title=\"Gold\" \
+edge=\"selects\">complete evidence</bc-node></bc-flow> (direction=\"down\" stacks it).\n\
+* Before/after cards: <bc-before-after title=\"Texas cover sheet\"><bc-before>one class per \
+row</bc-before><bc-after>a class per branch <bc-cite ref=\"c2\">…</bc-cite></bc-after>\
+</bc-before-after>, one per behavior that changes.\n\
+* Timeline: <bc-timeline><bc-event when=\"#102\" title=\"Parser\">what happens</bc-event>\
+</bc-timeline>.\n\
+* Stack map, bottom layer first: <bc-stack-map><bc-layer pr=\"102\" title=\"Add the parser\">what \
+it adds</bc-layer></bc-stack-map>; each layer links to its own guide.\n\
+* Callout: <bc-callout kind=\"warning\" title=\"Data loss\">…</bc-callout> (kind note, tip, \
+important, warning, risk or question).\n\
+* Impact grid: <bc-impact><bc-area path=\"src/a.rs\" change=\"modified\" weight=\"high\">what \
+changes</bc-area></bc-impact>.\n\
+* Diagram: <bc-diagram type=\"mermaid\" caption=\"Request path\">sequenceDiagram\n\
+A->>B: request</bc-diagram> for graphs a flow cannot hold (sequences, states, branching). \
+Bcode draws Mermaid itself, offline: as an image in the panel where the terminal shows images \
+(its source text otherwise) and as SVG in the browser view and exports. A ```mermaid fence in \
+a markdown body is drawn the same way.\n\
+Use <table> (a header row, one row per item) for comparisons with several columns and \
+<dl><dt>Term</dt><dd>meaning</dd></dl> for glossaries. Markdown (the default body_format) suits \
+short prose sections such as scope and reading-order steps. In HTML, cite with <bc-cite \
+ref=\"c3\">the claim's words</bc-cite> (an existing citation id, or ref=\"2\" for the second \
+entry of the operation's citations) or inline with <bc-cite file=\"path\" lines=\"10-20\" \
+side=\"new\" quote=\"text at those lines\">the claim's words</bc-cite>; inline citations are \
+checked and stored like the citations list, and an unverified one is kept and marked. Link a \
+file with <bc-file path=\"path\" line=\"10\">text</bc-file>. Design for the terminal (text, \
+borders, tables and colors as cells; SVG and images as terminal images) and a browser: \
+semantic elements, tables, flex and grid with relative units, alt text or a figcaption for \
+every SVG and image, no fixed pixel widths and nothing that needs hover. Inline scripts may make \
+a diagram interactive (buttons, toggles, a range, a canvas); they run in the terminal and the \
+browser when the reviewer allows page scripts, every control must work by mouse and by \
+keyboard (use real buttons and inputs), the section must read completely without them, and \
+nothing loads from the network.";
 
 /// How a guide written as one HTML page is written.
 pub const PAGE_GUIDANCE: &str = "Write the whole guide as one page section: put_section with \
 kind page, body_format html and the page as the body. Structure it with <bc-section \
 id=\"overview\" title=\"Overview\">...</bc-section> elements: each becomes an entry of the \
 guide's outline that the reviewer steps through, and its citations are the ones inside it, so a \
-stale citation marks its part stale. Write each part's visible heading yourself. Teach first \
-(what the change does, before → after, how it works, a layer map for stacks, key concepts), \
-then walk through the evidence in the order that builds understanding, citing every claim.";
+stale citation marks its part stale. Write each part's visible heading yourself. Teach first, \
+with a visual in every teaching part (what the change does; before → after as \
+<bc-before-after> cards; how it works as a <bc-flow> or <bc-diagram type=\"mermaid\">; a \
+<bc-stack-map> for stacks; key concepts as a <dl>), then walk through the evidence in the \
+order that builds understanding, citing every claim.";
 
 /// Sections the `default` template explains the change with before its walkthrough: key,
 /// title, what it should say, and when it applies (empty for always).
@@ -65,29 +90,31 @@ pub const EXPLAINER_SECTIONS: [(&str, &str, &str, &str); 4] = [
     (
         BEFORE_AFTER,
         "Before → after",
-        "The behavior before and after the change as a table (markdown, or HTML for richer \
-         structure) or a mermaid diagram, each row cited.",
+        "The behavior before and after the change, in HTML: <bc-before-after> cards, one per \
+         behavior that changes (or a <table> with a row per behavior), each cited.",
         "",
     ),
     (
         HOW_IT_WORKS,
         "How it works",
-        "A ```mermaid flowchart or sequence diagram of the real components and the data flow \
-         the change adds or alters, named as in the code, then a short explanation citing \
-         where each part lives.",
+        "A diagram of the real components and data flow the change adds or alters, named as \
+         in the code: a <bc-flow> for a pipeline, a <bc-diagram type=\"mermaid\"> for \
+         sequences, states or branching; then a short explanation citing where each part \
+         lives.",
         "",
     ),
     (
         LAYER_MAP,
         "Layer map",
-        "Stack guides only: what each layer (pull request) adds and what it builds on, as a \
-         table, an HTML layer map or a mermaid diagram, covering every layer.",
+        "Stack guides only: a <bc-stack-map>, bottom layer first, each <bc-layer pr title> \
+         saying what the layer adds and what it builds on, covering every layer.",
         "stack",
     ),
     (
         KEY_CONCEPTS,
         "Key concepts",
-        "A glossary of the new types, terms and states a reviewer needs, one cited line each.",
+        "A glossary as a <dl> (or a <table>): each new type, term and state a reviewer needs, \
+         one cited line each.",
         "",
     ),
 ];

@@ -10,6 +10,9 @@
 //! * `uncited_section`: a written step, topic, findings section or expansion cites nothing.
 //! * `boilerplate`: an adaptive section says only that there is nothing to say ("No risks
 //!   found"); adaptive sections belong in a guide only with cited evidence.
+//! * `missing_visual`: a section that teaches with a picture has none: how it works and a
+//!   guide page need a diagram, before → after a comparison (cards, a table or a diagram), a
+//!   layer map a stack map, table or diagram, and key concepts a structured glossary.
 
 use super::template::{ResolvedTemplate, is_adaptive, section_key};
 use super::write::section_body_ids;
@@ -121,6 +124,7 @@ pub fn lint_section(section: &Section, citations: &BTreeMap<String, Citation>) -
     if section.state == SectionState::Planned {
         return items;
     }
+    items.extend(lint_visual(section));
     let needs_citations = matches!(
         section.kind,
         SectionKind::Step
@@ -157,6 +161,80 @@ pub fn lint_section(section: &Section, citations: &BTreeMap<String, Citation>) -
         }
     }
     items
+}
+
+/// Markers of a diagram in a body: a Mermaid fence or block, a flow or timeline component,
+/// or inline SVG, canvas or an image.
+const DIAGRAMS: [&str; 10] = [
+    "```mermaid",
+    "~~~mermaid",
+    "class=\"mermaid",
+    "<bc-diagram",
+    "<bc-flow",
+    "<bc-steps",
+    "<bc-timeline",
+    "<svg",
+    "<canvas",
+    "<img",
+];
+
+/// Markers of a comparison: before/after cards or a table.
+const COMPARISONS: [&str; 3] = ["<bc-before-after", "<table", "|---"];
+
+/// Markers of structured terms: a definition list, a table, a component, or a list of bold
+/// terms.
+const STRUCTURES: [&str; 9] = [
+    "<dl",
+    "<table",
+    "|---",
+    "<bc-",
+    "- **",
+    "* **",
+    "<li><strong",
+    "<li><b>",
+    "<dt",
+];
+
+fn mentions(body: &str, markers: &[&str]) -> bool {
+    let lower = body
+        .to_ascii_lowercase()
+        .replace("| ---", "|---")
+        .replace("|:--", "|---");
+    markers.iter().any(|marker| lower.contains(marker))
+}
+
+/// The visual a teaching section is missing, if any.
+fn lint_visual(section: &Section) -> Option<LintItem> {
+    use super::template::{BEFORE_AFTER, HOW_IT_WORKS, KEY_CONCEPTS, LAYER_MAP, PAGE};
+    const FLOW: &str = "<bc-flow><bc-node title=\"Request\">…</bc-node><bc-node title=\"Parser\" edge=\"parses\">…</bc-node></bc-flow>";
+    let key = section_key(&section.kind)?;
+    let body = &section.body;
+    let (missing, fix) = match key {
+        HOW_IT_WORKS | PAGE => (
+            !mentions(body, &DIAGRAMS),
+            format!(
+                "add a diagram of the real components and data flow: {FLOW}, or <bc-diagram type=\"mermaid\">flowchart LR …</bc-diagram> (a ```mermaid fence in markdown)"
+            ),
+        ),
+        BEFORE_AFTER => (
+            !mentions(body, &DIAGRAMS) && !mentions(body, &COMPARISONS),
+            "add before/after cards: <bc-before-after title=\"…\"><bc-before>…</bc-before><bc-after>…</bc-after></bc-before-after> (or a table with a row per behavior)".to_owned(),
+        ),
+        LAYER_MAP => (
+            !mentions(body, &DIAGRAMS) && !mentions(body, &COMPARISONS) && !mentions(body, &["<bc-stack-map"]),
+            "add a stack map: <bc-stack-map><bc-layer pr=\"102\" title=\"…\">what it adds</bc-layer>…</bc-stack-map>, bottom layer first".to_owned(),
+        ),
+        KEY_CONCEPTS => (
+            !mentions(body, &STRUCTURES) && !mentions(body, &DIAGRAMS),
+            "structure the glossary: <dl><dt>Term</dt><dd>meaning <bc-cite …>…</bc-cite></dd></dl> or a table".to_owned(),
+        ),
+        _ => return None,
+    };
+    missing.then(|| LintItem {
+        code: "missing_visual",
+        section: Some(section.id.clone()),
+        message: format!("{} ({key}) has no visual; {fix}", section.id),
+    })
 }
 
 #[cfg(test)]
@@ -224,6 +302,67 @@ mod tests {
         assert!(
             !codes.contains(&("uncited_section", Some("s1"))),
             "purpose may cite nothing"
+        );
+    }
+
+    #[test]
+    fn teaching_sections_without_a_visual_are_told_what_to_add() {
+        let topic = |id: &str, key: &str, body: &str| {
+            section(
+                id,
+                SectionKind::Topic {
+                    key: key.to_owned(),
+                },
+                body,
+                &["c1"],
+            )
+        };
+        let missing = |section: &Section| {
+            lint_section(section, &BTreeMap::new())
+                .into_iter()
+                .find(|item| item.code == "missing_visual")
+        };
+        let prose =
+            missing(&topic("s3", "how_it_works", "The parser reads rows.")).expect("prose only");
+        assert!(prose.message.contains("<bc-flow>"), "{}", prose.message);
+        for body in [
+            "```mermaid\nflowchart LR\nA-->B\n```",
+            "<bc-flow><bc-node>a</bc-node></bc-flow>",
+            "<pre class=\"mermaid\">graph TD</pre>",
+        ] {
+            assert!(
+                missing(&topic("s3", "how_it_works", body)).is_none(),
+                "{body}"
+            );
+        }
+        assert!(missing(&topic("s2", "before_after", "It used to fail.")).is_some());
+        assert!(
+            missing(&topic(
+                "s2",
+                "before_after",
+                "| a | b |\n|---|---|\n| x | y |"
+            ))
+            .is_none()
+        );
+        assert!(missing(&topic("s4", "layer_map", "<bc-stack-map></bc-stack-map>")).is_none());
+        assert!(missing(&topic("s5", "key_concepts", "Words.")).is_some());
+        assert!(
+            missing(&topic(
+                "s5",
+                "key_concepts",
+                "<dl><dt>A</dt><dd>b</dd></dl>"
+            ))
+            .is_none()
+        );
+        assert!(
+            missing(&topic("s9", "risks", "Prose.")).is_none(),
+            "only teaching sections"
+        );
+        let mut planned = topic("s3", "how_it_works", "");
+        planned.state = SectionState::Planned;
+        assert!(
+            missing(&planned).is_none(),
+            "planned sections are not linted yet"
         );
     }
 }

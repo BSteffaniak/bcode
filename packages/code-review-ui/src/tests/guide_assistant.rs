@@ -120,8 +120,8 @@ impl Turn {
         setup.deliver(&self.session, running);
     }
 
-    /// One `guide.write` of `ops`: run and delivered.
-    fn write(&mut self, setup: &mut Setup, id: &str, ops: &serde_json::Value) {
+    /// One `guide.write` of `ops`: run and delivered. Returns what the write answered.
+    fn write(&mut self, setup: &mut Setup, id: &str, ops: &serde_json::Value) -> serde_json::Value {
         let guide_id = self.guide_id.clone().expect("started");
         let services = setup.backend.services();
         let data = bcode_code_review::ReviewData::default();
@@ -144,13 +144,10 @@ impl Turn {
                 &GuideConfig::default(),
             )
             .expect("write ran");
-        assert!(
-            matches!(
-                outcome,
-                bcode_code_review::assistant::guide::GuideWriteOutcome::Written(_)
-            ),
-            "{outcome:?}"
-        );
+        let bcode_code_review::assistant::guide::GuideWriteOutcome::Written(answer) = outcome
+        else {
+            panic!("refused: {outcome:?}");
+        };
         self.items.push(tool(
             id,
             "code_review.guide.write",
@@ -158,6 +155,7 @@ impl Turn {
         ));
         let running = self.running();
         setup.deliver(&self.session, running);
+        answer
     }
 }
 
@@ -844,4 +842,49 @@ fn expand_binds_the_conversation_to_the_section_for_that_message_only() {
             .and_then(|binding| binding.guide_grant),
         None
     );
+}
+
+#[test]
+fn a_teaching_section_without_a_visual_is_written_and_the_writer_is_told_what_to_add() {
+    let mut setup = setup(170, 50, true);
+    setup.scenario.key("alt+g");
+    setup.settle();
+    setup.scenario.key("enter");
+    setup.settle();
+    let (session, _) = setup
+        .backend
+        .host()
+        .turns()
+        .last()
+        .cloned()
+        .expect("the walkthrough was sent");
+    let mut turn = Turn::new(&session, crate::surface::WALKTHROUGH);
+    turn.plan_and_start(&mut setup);
+    let (path, line) = shown_line(&setup);
+    let citation =
+        serde_json::json!([{"path": path, "side": "new", "start_line": line, "end_line": line}]);
+    let prose = turn.write(
+        &mut setup,
+        "write-prose",
+        &serde_json::json!([{"op": "put_section", "id": "s4", "kind": "topic",
+            "key": "how_it_works", "title": "How it works",
+            "body": "Retries wait longer each time [[1]].", "citations": citation}]),
+    );
+    assert_eq!(
+        prose["written"], true,
+        "the write is never refused: {prose}"
+    );
+    let told = prose["add_visuals"]["sections"].to_string();
+    assert!(
+        told.contains("s4 (how_it_works) has no visual") && told.contains("<bc-flow>"),
+        "{prose}"
+    );
+    let drawn = turn.write(
+        &mut setup,
+        "write-visual",
+        &serde_json::json!([{"op": "put_section", "id": "s4", "body_format": "html",
+            "body": "<bc-flow><bc-node title=\"Call\">fails</bc-node><bc-node title=\"Backoff\" edge=\"waits\">doubles</bc-node></bc-flow><p><bc-cite ref=\"1\">Retries wait</bc-cite></p>",
+            "citations": citation}]),
+    );
+    assert!(drawn.get("add_visuals").is_none(), "{drawn}");
 }

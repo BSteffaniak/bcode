@@ -83,6 +83,30 @@ pub struct SectionEntry {
     pub part: Option<String>,
 }
 
+/// How a stack layer is named: its pull request number and title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerLabel {
+    /// Pull request number.
+    pub number: u64,
+    /// Pull request title (empty when unknown).
+    pub title: String,
+}
+
+impl LayerLabel {
+    /// `#102 Add the parser`, or `#102` without a title.
+    #[must_use]
+    pub fn display(&self) -> String {
+        if self.title.trim().is_empty() {
+            format!("#{}", self.number)
+        } else {
+            format!("#{} {}", self.number, self.title.trim())
+        }
+    }
+}
+
+/// Stack layers by source id.
+pub type LayerLabels = BTreeMap<String, LayerLabel>;
+
 /// A cited range the screen moves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiteTarget {

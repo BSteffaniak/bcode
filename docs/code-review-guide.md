@@ -38,13 +38,14 @@ template is *explainer first, then walk*:
 
 * **Explainer sections**, each cited:
   * *What this does* (the `purpose` section): the user-visible behavior, in a paragraph;
-  * *Before → after* (`before_after`): the behavior before and after, as a markdown table or a
-    Mermaid diagram;
-  * *How it works* (`how_it_works`): a Mermaid flowchart or sequence diagram of the real
-    components and data flow, with where each part lives;
-  * *Layer map* (`layer_map`, stack guides): what each layer adds and what it builds on, as a
-    table or diagram covering every layer;
-  * *Key concepts* (`key_concepts`): a glossary of the new types, terms and states.
+  * *Before → after* (`before_after`): the behavior before and after, as `<bc-before-after>`
+    cards (or a table with a row per behavior);
+  * *How it works* (`how_it_works`): a diagram of the real components and data flow (a
+    `<bc-flow>`, or a Mermaid `<bc-diagram>` for sequences, states and branching), with where
+    each part lives;
+  * *Layer map* (`layer_map`, stack guides): a `<bc-stack-map>` of what each layer adds and what
+    it builds on, covering every layer;
+  * *Key concepts* (`key_concepts`): a glossary of the new types, terms and states, as a `<dl>`.
 * **Core sections**: *scope*, and *reading order* (the walkthrough steps, each one idea with the
   lines that show it, in the order that builds understanding).
 * **Adaptive sections**, included only with cited evidence: risks, behavior changes, API and
@@ -56,21 +57,61 @@ template is *explainer first, then walk*:
   only purpose; `page` writes the whole guide as one HTML page (see
   [HTML sections](#html-sections)).
 
-Markdown tables and fenced ```` ```mermaid ```` blocks render in the review panel, and the
-prompts ask for them. The explainer sections are topic sections (`SectionKind::Topic` with
-their keys), so no new section kind is stored.
+Teaching sections are visual by default: the writing guidance is HTML first, and each write
+lints a teaching section without its visual (`missing_visual`): how it works and a guide page
+need a diagram, before → after a comparison, a layer map a stack map, table or diagram, and key
+concepts a structured glossary. The write is never refused; its result names the sections and
+the markup to add (`add_visuals`). The explainer sections are topic sections
+(`SectionKind::Topic` with their keys), so no new section kind is stored.
 
 ### HTML sections
 
 Any section body may be HTML instead of markdown (`body_format: html` in `put_section`,
-`add_expansion` or an area result's sections). Writers choose HTML when the explanation is
-visual: a before/after table with structure markdown cannot hold, a layer map, a side-by-side
-comparison, or an inline SVG diagram; prose stays markdown. Every template's `writing` (in the
-`guide.start` and `guide.plan` answers) says when to choose HTML, which elements to use, and to
-design for both the terminal and a browser: semantic elements, tables, flex and grid with
-relative units, alt text or a caption for every SVG and image, no fixed pixel widths or hover.
-Inline scripts may make a diagram interactive; they run in the panel and the browser when `[page]
-js` allows, so a section must read completely without them.
+`add_expansion` or an area result's sections). Teaching sections are written as HTML; short
+prose sections (scope, reading-order steps) may stay markdown. Every template's `writing` (in
+the `guide.start` and `guide.plan` answers, and in every fan-out child's message) shows the
+components with short examples and says to design for both the terminal and a browser:
+semantic elements, tables, flex and grid with relative units, alt text or a caption for every
+SVG and image, no fixed pixel widths or hover. Inline scripts may make a diagram interactive;
+they run in the panel and the browser when `[page] js` allows, so a section must read completely
+without them.
+
+**Base stylesheet.** Section bodies are fragments; Bcode styles them with a stylesheet built from
+the terminal theme (`bcode_page::style`): tables get a header band, column rules, striped rows
+and top-aligned cells; links and citations take the theme's accent and file links its second
+hue; code and code blocks sit on a raised surface; headings, definition lists, lists, quotes,
+callouts and the components below are styled, with spacing in whole cells. Every rule is wrapped
+in `:where(...)`, so any rule or inline style the writer adds wins, and unstyled text keeps the
+terminal's foreground. The browser view and exports use the same rules with light and dark
+palettes chosen by `prefers-color-scheme`. Transcript pages that bring no styles of their own get
+the same sheet in the transcript theme's markdown colors.
+
+**Components.** Bcode expands these elements to plain HTML the stylesheet draws, so they need
+no CSS or script and look the same in the panel, the browser view and exports
+(`bcode_page::components`):
+
+| Element | Draws |
+|---|---|
+| `<bc-flow>` with `<bc-node title="Parser" edge="parses">detail</bc-node>` children | Boxes joined by arrows (labelled by `edge`); `direction="down"` stacks them. |
+| `<bc-before-after title="...">` with `<bc-before>` and `<bc-after>` (optional `label`) | Side-by-side cards, stacked when narrow. |
+| `<bc-timeline>` with `<bc-event when="#102" title="...">body</bc-event>` | An ordered sequence of steps, commits or layers. |
+| `<bc-stack-map>` with `<bc-layer pr="102" title="..." guide="g1">summary</bc-layer>`, bottom first | The stack, top layer first; each layer links to its guide (`bcode://guide?id=` or `?pr=`). |
+| `<bc-callout kind="note\|tip\|important\|warning\|risk\|question" title="...">` | A titled callout in the kind's color. |
+| `<bc-impact>` with `<bc-area path="src/a.rs" change="modified" weight="high">note</bc-area>` | A grid of the files or areas a change touches. |
+| `<bc-diagram type="mermaid" caption="...">source</bc-diagram>` | A Mermaid diagram (below). |
+
+**Diagrams.** Bcode ships Mermaid 10.9.1 (MIT, `packages/page/libraries`) and draws ```` ```mermaid
+```` fences of markdown bodies, `<pre class="mermaid">` blocks and `<bc-diagram>` itself: offline,
+with no fetch or approval. The page engine keeps one document with the bundle loaded per worker,
+draws each source to SVG in the theme's palette off the draw path and caches drawings by the
+digest of their source and theme (`bcode_page_engine::diagrams`). In the panel a diagram shows as
+an image where the terminal shows images and as its source text otherwise; a diagram Mermaid
+cannot draw keeps its source with the reason. The browser view draws every diagram in both
+palettes before it opens and shows the reader's.
+
+A stack guide's Layers section shows its layer guides as a stack map, each layer named by its
+pull request number and title and opening its guide when selected; the outline and the guide
+title name layer guides the same way.
 
 HTML bodies use bridge elements:
 

@@ -516,14 +516,15 @@ the guide, the version and your part: an area of the change (its paths) or one s
 Your job is to teach: the reviewer should come away with a mental model of what your part does \
 and how it works, then the evidence for it. Read what your part needs with the code_review read \
 tools until you understand it. Explain what the code means and how its pieces fit together \
-rather than narrating it line by line; use ```mermaid flowcharts or sequence diagrams of the \
-real components and data flow, and markdown tables (before → after, what each piece adds), \
-which render in the review panel. When a section is visual (a structured before/after table, a \
-layer map, an SVG diagram), write it as HTML with body_format html: cite with <bc-cite \
-ref=\"c3\">words</bc-cite> or inline <bc-cite file lines side quote>, link files with <bc-file \
-path line>, and design for both the terminal and a browser (semantic elements, tables, \
-flex/grid, SVG with alt text, readable without scripts, no forced light background, \
-controls usable by mouse and keyboard); the guide's template says more in `writing`. Cite every claim with exact lines and a short `quote` copied \
+rather than narrating it line by line, and teach with pictures: write the teaching sections \
+as HTML (body_format html) with the components Bcode draws for you: <bc-flow> boxes and arrows \
+or a <bc-diagram type=\"mermaid\"> for how it works, <bc-before-after> cards for before → \
+after, a <bc-stack-map> for stacks, <bc-callout>, <bc-timeline>, <bc-impact>, tables and <dl> \
+glossaries. They render in the review panel (diagrams as images where the terminal shows \
+images), the browser view and exports, in the reviewer's theme, so add no colors. Cite with \
+<bc-cite ref=\"c3\">words</bc-cite> or inline <bc-cite file lines side quote> and link files \
+with <bc-file path line>; the guide's template shows each component in `writing`, and a write \
+tells you when a teaching section is missing its visual. Cite every claim with exact lines and a short `quote` copied \
 from them. For an area, send exactly one code_review.guide.write with a single area_result \
 operation (area_id as given) holding your sections as the message describes; it may be sent \
 again to correct it. For a layer, write that layer's own guide as the message says \
@@ -594,19 +595,21 @@ the order that builds understanding; then only the adaptive sections the change 
 for), the user's directions in `directions` (what to focus on or skip), and the template the \
 user names (\"using the security template\") in `template` for plan and start; then one \
 code_review.guide.write per section (put_section with its body and citations), so the reviewer \
-sees sections fill in; finally set_status complete. Use ```mermaid flowcharts or sequence \
-diagrams of the real components and data flow, and markdown tables for before → after and \
-for what each layer adds: both render in the review panel. A section may instead be HTML \
-(body_format html) when it is visual, such as a structured before/after table, a layer map or \
-an SVG diagram; follow the template's `writing` (the start answer has it) for the bc-cite, \
-bc-file and bc-section elements and for designing for both the terminal and a browser. With \
+sees sections fill in; finally set_status complete. Teach with pictures: write teaching \
+sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
+type=\"mermaid\"> for how it works, <bc-before-after> for before → after, <bc-stack-map> for a \
+stack's layers, <dl> for key concepts, <bc-callout>, <bc-timeline>, <bc-impact>); they render \
+in the review panel (diagrams as images where the terminal shows images), the browser view \
+and exports. Follow the template's `writing` (the start answer has it) for each component and \
+for the bc-cite, bc-file and bc-section elements. With \
 the page template (\"as one page\", \"as a web page\") the whole guide is one HTML page section \
 whose <bc-section> parts are its outline. Explain what the code means rather \
 than narrating the diff line by line. Cite every claim with exact lines and a short `quote` \
 copied from them; when a write reports citation problems, fix the citation with the \
 suggestion given instead of dropping it. Never restructure a written guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \
-per_layer or areas, call bcode.code-review.guide_fan_out instead of writing it alone: the app \
-runs child agents and later asks you to synthesize their results. Use \
+per_layer or areas, call bcode.code-review.guide_fan_out instead of writing it alone (with the \
+template you planned with, such as \"page\"): the app runs child agents that write with that \
+template and later asks you to synthesize their results. Use \
 bcode.code-review.guide_show to show a section or citation, or to step through the guide, when \
 the user asks to be taken somewhere in it.
 

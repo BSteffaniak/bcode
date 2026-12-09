@@ -598,6 +598,14 @@ impl ReviewSurface {
         found
     }
 
+    /// The layer one-layer view shows (not the whole-stack diff).
+    pub(super) fn shown_layer_source(&self) -> Option<String> {
+        let entries = self.rail_entries();
+        self.current_layer(&entries)
+            .filter(|index| !entries[*index].whole)
+            .map(|index| entries[index].source_id.clone())
+    }
+
     /// The source the cursor is in, else the layer last entered.
     pub(super) fn cursor_source(&self) -> Option<String> {
         let review = self.review.as_ref()?;

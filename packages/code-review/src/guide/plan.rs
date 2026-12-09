@@ -54,7 +54,7 @@ pub struct PlanFile {
 pub struct PlanLayer {
     /// Its source id.
     pub source_id: String,
-    /// Its label (`#102`).
+    /// Its label: the pull request number and title (`#102 Add the parser`).
     pub label: String,
 }
 
@@ -399,7 +399,7 @@ fn guidance(depth: GuideDepth, without_diff: bool) -> Vec<String> {
                 .to_owned(),
         );
         lines.push(
-            "Use visuals where they explain: a ```mermaid flowchart or sequence diagram of the real components and data flow, and markdown tables for before → after and for what each layer adds; both render in the review panel."
+            "Teach with pictures, written as HTML (body_format html) with the components the template's `writing` shows: how it works as a <bc-flow> or <bc-diagram type=\"mermaid\"> of the real components and data flow, before → after as <bc-before-after> cards or a table, a <bc-stack-map> for stacks, key concepts as a <dl>. Bcode draws them in the review panel (diagrams as images where the terminal shows images), the browser view and exports; a write says when a teaching section has no visual."
                 .to_owned(),
         );
     }
@@ -431,7 +431,7 @@ fn layer_areas(input: &PlanInput) -> Vec<PlanArea> {
                 .collect();
             PlanArea {
                 area_id: format!("layer-{}", slug(&layer.label, &layer.source_id)),
-                title: format!("Layer {}", layer.label),
+                title: layer.label.clone(),
                 kind: "layer",
                 layer: Some(layer.source_id.clone()),
                 paths: Vec::new(),

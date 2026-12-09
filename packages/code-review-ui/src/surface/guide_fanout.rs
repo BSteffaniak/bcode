@@ -72,6 +72,9 @@ pub struct FanOutRequest {
     pub directions: Option<String>,
     /// The guide's title.
     pub title: Option<String>,
+    /// The template the guide, its layer guides and areas are written with (the configured
+    /// one when `None`).
+    pub template: Option<String>,
     /// Whether the reviewer started it (from the panel or the palette).
     pub user_started: bool,
 }
@@ -119,6 +122,8 @@ pub struct FanOutRun {
     strategy: GuideStrategy,
     depth: GuideDepth,
     directions: Option<String>,
+    /// The template every child and the synthesis write with.
+    template: Option<String>,
     generation: GenerationState,
     status: GuideStatus,
     synthesis: Synthesis,
@@ -360,6 +365,12 @@ impl ReviewSurface {
                 depth: arguments.depth,
                 directions: arguments.directions.clone(),
                 title: arguments.title.clone(),
+                template: arguments
+                    .template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
                 user_started: false,
             },
             Some(reply),
@@ -1094,20 +1105,46 @@ impl ReviewSurface {
         binding
     }
 
-    /// Create the child of `area_id` and record it running.
-    fn spawn_area(&mut self, run: &FanOutRun, area_id: &str, host: &UiContext) {
-        let Some(area) = run.generation.area(area_id).cloned() else {
-            return;
-        };
+    /// The template `run` writes with, resolved (the built-in default when it no longer
+    /// resolves).
+    fn fan_out_template(
+        &self,
+        run: &FanOutRun,
+    ) -> bcode_code_review::guide::template::ResolvedTemplate {
+        let config = self.services.guide_config();
+        bcode_code_review::guide::template::resolve_template(
+            &config,
+            run.template.as_deref(),
+            false,
+        )
+        .or_else(|_| {
+            bcode_code_review::guide::template::resolve_template(
+                &bcode_code_review::guide::config::GuideConfig::default(),
+                Some("default"),
+                false,
+            )
+        })
+        .unwrap_or_else(|_| unreachable!("the default template always resolves"))
+    }
+
+    /// What the child of `area` may write and is asked: its own layer guide, or its area of
+    /// the fan-out's version, written with the fan-out's template.
+    fn area_assignment(&self, run: &FanOutRun, area: &GenerationArea) -> (GuideGrant, String) {
         let depth = depth_name(run.depth);
-        let (grant, prompt) = match (&area.guide_id, run.strategy) {
+        let template = self.fan_out_template(run);
+        match (&area.guide_id, run.strategy) {
             (Some(layer_guide), GuideStrategy::PerLayer) => (
                 GuideGrant {
                     guide_id: layer_guide.clone(),
                     version: None,
                     mode: GrantMode::Generate,
                 },
-                fanout::layer_prompt(layer_guide, &area, run.directions.as_deref(), depth),
+                fanout::layer_prompt(
+                    layer_guide,
+                    area,
+                    (run.directions.as_deref(), depth),
+                    &template,
+                ),
             ),
             _ => (
                 GuideGrant {
@@ -1120,12 +1157,20 @@ impl ReviewSurface {
                 fanout::area_prompt(
                     &run.guide_id,
                     run.version,
-                    &area,
-                    run.directions.as_deref(),
-                    depth,
+                    area,
+                    (run.directions.as_deref(), depth),
+                    &template,
                 ),
             ),
+        }
+    }
+
+    /// Create the child of `area_id` and record it running.
+    fn spawn_area(&mut self, run: &FanOutRun, area_id: &str, host: &UiContext) {
+        let Some(area) = run.generation.area(area_id).cloned() else {
+            return;
         };
+        let (grant, prompt) = self.area_assignment(run, &area);
         let binding = self.child_binding(grant);
         let neighbours = neighbours(&run.generation, &area.area_id);
         self.guide.fan_out.busy += 1;
@@ -1232,7 +1277,7 @@ impl ReviewSurface {
             text: fanout::synthesis_prompt(
                 &run.guide_id,
                 run.version,
-                run.strategy,
+                (run.strategy, &self.fan_out_template(run)),
                 &run.generation,
             ),
             grant: Some(grant),
@@ -1553,6 +1598,7 @@ impl ReviewSurface {
             strategy,
             depth: version.origin.depth,
             directions: version.origin.directions.clone(),
+            template: version.origin.template.clone(),
             generation: generation.clone(),
             status: GuideStatus::Generating,
             synthesis: Synthesis::Waiting,
@@ -1619,8 +1665,18 @@ impl ReviewSurface {
                 })
                 .collect::<BTreeMap<_, _>>()
         };
+        let labels = self.layer_labels();
+        let labelled = |generation: &GenerationState| {
+            let mut generation = generation.clone();
+            for area in &mut generation.areas {
+                if let Some(label) = area.layer.as_ref().and_then(|layer| labels.get(layer)) {
+                    area.title = label.display();
+                }
+            }
+            generation
+        };
         if let Some(run) = &fan.run {
-            let mut view = FanOutView::of(&run.generation, &live(&run.generation));
+            let mut view = FanOutView::of(&labelled(&run.generation), &live(&run.generation));
             view.phase = match (&run.synthesis, &run.verifier) {
                 (_, Verifier::Running(_)) => Some("checking claims".to_owned()),
                 (Synthesis::Asked { .. }, _) => Some("combining areas".to_owned()),
@@ -1647,7 +1703,7 @@ impl ReviewSurface {
         }
         let active = self.guide.state.active.as_ref()?;
         let generation = active.version.generation.as_ref()?;
-        let mut view = FanOutView::of(generation, &BTreeMap::new());
+        let mut view = FanOutView::of(&labelled(generation), &BTreeMap::new());
         if self.fan_out_resumable() {
             view.resume = Some(fanout::resume_label(
                 generation,
@@ -1832,6 +1888,66 @@ fn failure(message: &str) -> bcode_code_review::provider::ProviderCallError {
     )
 }
 
+/// The planned outline of a guide written from areas with `template`: the default template's
+/// explainer sections ([`core_outline`]), or another template's required sections in order (a
+/// guide written as one page has its one page section).
+fn template_outline(
+    template: &bcode_code_review::guide::template::ResolvedTemplate,
+    stack: bool,
+) -> Vec<OutlineInput> {
+    use bcode_code_review::guide::template::{
+        HOW_IT_WORKS, LAYER_MAP, PURPOSE, READING_ORDER, SCOPE,
+    };
+    if template.name == "default" {
+        return core_outline(stack);
+    }
+    let mut keys: Vec<&str> = template
+        .required_sections
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let maps_layers = template
+        .sections
+        .iter()
+        .any(|section| section.key == LAYER_MAP);
+    if stack && maps_layers && !keys.contains(&LAYER_MAP) {
+        let at = keys
+            .iter()
+            .position(|key| *key == HOW_IT_WORKS)
+            .map_or_else(|| keys.len().min(1), |index| index + 1);
+        keys.insert(at, LAYER_MAP);
+    }
+    keys.into_iter()
+        .enumerate()
+        .map(|(index, key)| {
+            let core = matches!(key, PURPOSE | SCOPE | READING_ORDER);
+            let title = template
+                .sections
+                .iter()
+                .find(|section| section.key == key)
+                .map_or_else(
+                    || {
+                        match key {
+                            PURPOSE => "What this does",
+                            SCOPE => "Scope",
+                            READING_ORDER => "Reading order",
+                            other => other,
+                        }
+                        .to_owned()
+                    },
+                    |section| section.title.clone(),
+                );
+            OutlineInput {
+                id: format!("s{}", index + 1),
+                kind: Some(if core { key } else { "topic" }.to_owned()),
+                key: (!core).then(|| key.to_owned()),
+                title: Some(title),
+                children: Vec::new(),
+            }
+        })
+        .collect()
+}
+
 /// The planned outline of a guide written from areas: the explainer sections (a layer map for
 /// a stack guide), then scope and the reading order.
 fn core_outline(stack: bool) -> Vec<OutlineInput> {
@@ -1898,6 +2014,7 @@ async fn begin(
     let verify = plan.verifier;
     let written_in = repo.clone();
     let title = request.title.clone();
+    let template = request.template.clone();
     let (guide_id, version, areas) = services
         .blocking(move || {
             start_versions(
@@ -1906,7 +2023,7 @@ async fn begin(
                 &config,
                 (&repo, &session),
                 (title, directions, depth, strategy),
-                (&plan, &stack_layers),
+                (&plan, &stack_layers, template.as_deref()),
             )
         })
         .await
@@ -1940,6 +2057,7 @@ async fn begin(
         strategy,
         depth,
         directions: request.directions,
+        template: request.template,
         generation,
         status,
         synthesis: Synthesis::Waiting,
@@ -1962,9 +2080,11 @@ fn start_versions(
         GuideDepth,
         GuideStrategy,
     ),
-    (plan, stack_layers): (&GuidePlan, &[ResolvedSource]),
+    (plan, stack_layers, template): (&GuidePlan, &[ResolvedSource], Option<&str>),
 ) -> Result<(String, u32, Vec<GenerationArea>), bcode_code_review::provider::ProviderCallError> {
     let fail = |error: bcode_code_review::assistant::AssistantError| failure(&error.to_string());
+    let resolved = bcode_code_review::guide::template::resolve_template(config, template, false)
+        .map_err(|error| failure(&error))?;
     let mut tools = ReviewTools::new(data, store);
     let mut review = tools
         .open(repo, &ReviewRef::Session(session.to_owned()))
@@ -1984,6 +2104,7 @@ fn start_versions(
         directions: directions.clone(),
         outline,
         parent_guide_id,
+        template: Some(resolved.name.clone()),
         ..GuideStart::default()
     };
     let per_layer = strategy == GuideStrategy::PerLayer;
@@ -1998,7 +2119,7 @@ fn start_versions(
                     baseline: None,
                 }),
                 title,
-                core_outline(per_layer),
+                template_outline(&resolved, per_layer),
                 None,
             ),
             config,
@@ -2468,41 +2589,79 @@ impl ReviewSurface {
         true
     }
 
-    /// While stepping through a stack's layers (`guide.follow_layer`), show the guide of the
-    /// layer stepped to when it has one, and its stack guide when it has none.
+    /// While stepping through a stack (`guide.follow_layer`), show the guide of what is on
+    /// screen: in one-layer view the shown layer's guide (its stack guide when it has none),
+    /// and with the whole stack on screen the stack guide.
+    ///
+    /// The view followed is only remembered once a guide shows, so a guide still loading when
+    /// the view changes is followed once it is in. A fan-out's guide stays while it is written.
     pub(super) fn follow_layer_guide(&mut self) {
-        if !self.services.guide_config().follow_layer
-            || self.shown_stack_view() != Some(super::stack::StackView::OneLayer)
-        {
+        use bcode_code_review_models::GuideScope;
+        if !self.services.guide_config().follow_layer {
             return;
         }
-        let Some(source) = self.cursor_source() else {
+        let Some(view) = self.shown_stack_view() else {
             return;
         };
-        if self.guide.followed_layer.as_deref() == Some(source.as_str()) {
+        let shown = if view == super::stack::StackView::OneLayer {
+            let Some(source) = self.shown_layer_source() else {
+                return;
+            };
+            Some(source)
+        } else {
+            None
+        };
+        let followed = shown.clone().unwrap_or_default();
+        if self.guide.followed_layer.as_deref() == Some(followed.as_str()) {
             return;
         }
-        self.guide.followed_layer = Some(source.clone());
         let Some(active) = self.guide.state.active.as_ref() else {
             return;
         };
-        let layer_guide = self.guide.state.guides.iter().find(|record| {
-            record.guide.archived_at_ms.is_none()
-                && matches!(&record.guide.scope,
-                    bcode_code_review_models::GuideScope::Layer { source_id } if *source_id == source)
-        });
-        // Off a layer guide onto a layer without one: back to its stack guide.
-        let target = layer_guide.map_or_else(
-            || {
-                active.guide.parent_guide_id.clone().filter(|_| {
-                    matches!(
-                        active.guide.scope,
-                        bcode_code_review_models::GuideScope::Layer { .. }
-                    )
+        self.guide.followed_layer = Some(followed);
+        // While child agents write the guide, it stays on screen; later steps follow again.
+        if self.guide.fan_out.run.is_some() {
+            return;
+        }
+        let live =
+            |record: &&bcode_code_review_models::GuideRecord| record.guide.archived_at_ms.is_none();
+        let stack_guide = || {
+            active
+                .guide
+                .parent_guide_id
+                .clone()
+                .filter(|_| matches!(active.guide.scope, GuideScope::Layer { .. }))
+                .or_else(|| {
+                    self.guide
+                        .state
+                        .guides
+                        .iter()
+                        .filter(live)
+                        .find(|record| matches!(record.guide.scope, GuideScope::Stack { .. }))
+                        .map(|record| record.guide.guide_id.clone())
                 })
-            },
-            |record| Some(record.guide.guide_id.clone()),
-        );
+        };
+        let target = match &shown {
+            Some(source) => self
+                .guide
+                .state
+                .guides
+                .iter()
+                .filter(live)
+                .find(|record| {
+                    matches!(&record.guide.scope, GuideScope::Layer { source_id } if source_id == source)
+                })
+                .map(|record| record.guide.guide_id.clone())
+                .or_else(|| {
+                    // Off a layer guide onto a layer without one: back to its stack guide.
+                    matches!(active.guide.scope, GuideScope::Layer { .. })
+                        .then(stack_guide)
+                        .flatten()
+                }),
+            None => matches!(active.guide.scope, GuideScope::Layer { .. })
+                .then(stack_guide)
+                .flatten(),
+        };
         if let Some(target) = target
             && target != active.guide.guide_id
         {
@@ -2510,5 +2669,61 @@ impl ReviewSurface {
             self.guide.view = None;
             self.reload_guide();
         }
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    fn template(name: &str) -> bcode_code_review::guide::template::ResolvedTemplate {
+        bcode_code_review::guide::template::resolve_template(
+            &bcode_code_review::guide::config::GuideConfig::default(),
+            Some(name),
+            false,
+        )
+        .expect("template")
+    }
+
+    fn keys(outline: &[OutlineInput]) -> Vec<String> {
+        outline
+            .iter()
+            .map(|section| {
+                section
+                    .key
+                    .clone()
+                    .or_else(|| section.kind.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_fan_out_plans_the_outline_of_its_template() {
+        assert_eq!(
+            keys(&template_outline(&template("page"), true)),
+            ["page"],
+            "a guide written as a page has its one page section"
+        );
+        let stack = keys(&template_outline(&template("default"), true));
+        assert_eq!(
+            stack,
+            [
+                "purpose",
+                "before_after",
+                "how_it_works",
+                "layer_map",
+                "key_concepts",
+                "scope",
+                "reading_order"
+            ]
+        );
+        assert!(
+            !keys(&template_outline(&template("default"), false)).contains(&"layer_map".to_owned())
+        );
+        assert_eq!(
+            keys(&template_outline(&template("freeform"), false)),
+            ["purpose"]
+        );
     }
 }

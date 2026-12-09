@@ -41,6 +41,7 @@ fn parts_start_at_their_anchor_and_links_are_found_by_cell() {
             })
         },
         Some("later".to_owned()),
+        &bcode_page::style::PagePalette::dark(),
     );
     assert!(body.text.contains("See this [1]"), "{}", body.text);
     let Shown::Ready(rendering) = html.shown(&body, 40, false, &|task| task()) else {
@@ -60,7 +61,13 @@ fn parts_start_at_their_anchor_and_links_are_found_by_cell() {
 }
 
 fn body(html: &str) -> HtmlBody {
-    HtmlBody::new("s1", html, &|_: &str| None, None)
+    HtmlBody::new(
+        "s1",
+        html,
+        &|_: &str| None,
+        None,
+        &bcode_page::style::PagePalette::dark(),
+    )
 }
 
 fn laid_out(html: &GuideHtml, body: &HtmlBody) -> (RenderKey, PageRendering) {
@@ -141,4 +148,196 @@ fn a_body_without_scripts_or_controls_follows_links_without_taking_input() {
     let body = body("<p><a href=\"bcode://cite?id=c1\">the cap</a></p>");
     let (key, _) = laid_out(&html, &body);
     assert!(!html.is_live(&key));
+}
+
+#[test]
+fn stack_map_layers_link_to_their_guides() {
+    use bcode_page::components::GuideTarget;
+    assert_eq!(
+        link_target("bcode://guide?id=g7"),
+        Some(BodyLink::Guide(GuideTarget::Guide("g7".to_owned())))
+    );
+    assert_eq!(
+        link_target("bcode://guide?pr=102"),
+        Some(BodyLink::Guide(GuideTarget::PullRequest(102)))
+    );
+}
+
+/// The built-in engine lays `html` out `width` cells wide (with graphics) in `palette`.
+#[cfg(feature = "html-pages")]
+fn styled(html: &str, width: u16, palette: &bcode_page::style::PagePalette) -> PageRendering {
+    let guide = GuideHtml::with(Some(bmux_html::HtmlEngine::blitz()));
+    let body = HtmlBody::new("s1", html, &|_: &str| None, None, palette);
+    match guide.shown(&body, width, palette.dark, &|task| task()) {
+        Shown::Ready(rendering) => rendering,
+        other => panic!("not laid out: {other:?}"),
+    }
+}
+
+#[cfg(feature = "html-pages")]
+fn run_color(rendering: &PageRendering, text: &str) -> Option<[u8; 3]> {
+    rendering
+        .snapshot
+        .runs
+        .iter()
+        .find(|run| run.text.contains(text))
+        .unwrap_or_else(|| panic!("no run {text:?}: {}", text_of(rendering)))
+        .style
+        .color
+        .map(|color| [color.r, color.g, color.b])
+}
+
+#[cfg(feature = "html-pages")]
+#[test]
+fn the_base_stylesheet_draws_tables_links_and_code_and_the_author_wins() {
+    let palette = bcode_page::style::PagePalette::dark();
+    let rendering = styled(
+        "<style>a.mine { color: #00ff00 }</style>\
+         <table><thead><tr><th>Report</th><th>After</th></tr></thead>\
+         <tbody><tr><td>first<br>row</td><td>x</td></tr><tr><td>second</td><td>y</td></tr></tbody></table>\
+         <p><a href=\"https://example.com\">theme link</a> and <code>code()</code></p>\
+         <p><a class=\"mine\" href=\"https://example.com\">author link</a></p>\
+         <p style=\"color: #ff0000\">inline style</p>",
+        80,
+        &palette,
+    );
+    let snapshot = &rendering.snapshot;
+    let surface = palette.surface;
+    let rgb = |color: &bmux_html_models::Rgba| [color.r, color.g, color.b];
+    assert!(
+        snapshot
+            .boxes
+            .iter()
+            .any(|found| found.style.background.as_ref().map(rgb) == Some(surface)),
+        "the header row is a band in the palette's surface"
+    );
+    let header = snapshot
+        .runs
+        .iter()
+        .find(|run| run.text.contains("Report"))
+        .expect("header");
+    assert!(header.style.bold, "header cells are bold");
+    let first = snapshot
+        .runs
+        .iter()
+        .find(|run| run.text.contains("first"))
+        .unwrap();
+    let x = snapshot.runs.iter().find(|run| run.text == "x").unwrap();
+    assert_eq!(
+        first.origin.row, x.origin.row,
+        "cells align to the top of their row"
+    );
+    assert_eq!(run_color(&rendering, "theme link"), Some(palette.accent));
+    assert_eq!(run_color(&rendering, "code()"), Some(palette.accent_alt));
+    assert_eq!(
+        run_color(&rendering, "author link"),
+        Some([0, 255, 0]),
+        "an author rule wins over the base sheet"
+    );
+    assert_eq!(
+        run_color(&rendering, "inline style"),
+        Some([255, 0, 0]),
+        "an inline style wins"
+    );
+    let plain = snapshot
+        .runs
+        .iter()
+        .find(|run| run.text.contains("second"))
+        .unwrap();
+    assert_eq!(
+        plain.style.color, None,
+        "unstyled text keeps the terminal's foreground"
+    );
+}
+
+#[cfg(feature = "html-pages")]
+#[test]
+fn components_lay_out_side_by_side_when_wide_and_stacked_when_narrow() {
+    let palette = bcode_page::style::PagePalette::light();
+    let html = bcode_code_review::guide::html::render(
+        "<bc-before-after title=\"Texas\"><bc-before>one class</bc-before><bc-after>two classes</bc-after></bc-before-after>\
+         <bc-flow><bc-node title=\"Filing\">rows</bc-node><bc-node title=\"Parser\" edge=\"parses\">typed</bc-node><bc-node title=\"Gold\">kept</bc-node></bc-flow>\
+         <bc-callout kind=\"risk\" title=\"Loss\">data</bc-callout>\
+         <bc-stack-map><bc-layer pr=\"1\" title=\"Bottom\">base</bc-layer><bc-layer pr=\"2\" title=\"Top\">more</bc-layer></bc-stack-map>\
+         <bc-impact><bc-area path=\"src/a.rs\" change=\"modified\">note</bc-area><bc-area path=\"src/b.rs\" change=\"added\">new</bc-area></bc-impact>\
+         <bc-timeline><bc-event when=\"#1\" title=\"Start\">go</bc-event></bc-timeline>",
+        &|_: &str| None,
+        bcode_code_review::guide::html::CiteLinks::Bcode,
+    );
+    let row_of = |rendering: &PageRendering, text: &str| {
+        rendering
+            .snapshot
+            .runs
+            .iter()
+            .find(|run| run.text.contains(text))
+            .unwrap_or_else(|| panic!("no {text:?}: {}", text_of(rendering)))
+            .origin
+    };
+    for width in [100_u16, 30, 12, 1] {
+        let rendering = styled(&html, width, &palette);
+        for run in &rendering.snapshot.runs {
+            let right = run.origin.col
+                + run
+                    .clusters
+                    .iter()
+                    .map(|cluster| cluster.offset + u32::from(cluster.width))
+                    .max()
+                    .unwrap_or(0);
+            assert!(
+                right <= u32::from(width).max(rendering.snapshot.cols),
+                "{:?} overflows {width} columns",
+                run.text
+            );
+        }
+        let before = row_of(&rendering, "Before");
+        let after = row_of(&rendering, "After");
+        let top = row_of(&rendering, "Top");
+        let bottom = row_of(&rendering, "Bottom");
+        assert!(
+            top.row < bottom.row,
+            "the top layer is drawn first ({width})"
+        );
+        if width >= 100 {
+            assert_eq!(before.row, after.row, "cards side by side when wide");
+            assert_eq!(
+                row_of(&rendering, "Filing").row,
+                row_of(&rendering, "Gold").row,
+                "a flow fits on one row when wide"
+            );
+            assert!(text_of(&rendering).contains("parses"));
+        } else if width >= 12 {
+            assert!(after.row > before.row, "cards stack when narrow ({width})");
+        }
+    }
+}
+
+#[cfg(feature = "html-pages")]
+#[test]
+fn a_mermaid_block_is_drawn_as_an_image_from_the_bundled_library() {
+    set_graphics(true);
+    let palette = bcode_page::style::PagePalette::dark();
+    let rendering = styled(
+        &bcode_page::diagrams::block_html("flowchart LR\n  A[Filing] --> B[Parser]"),
+        80,
+        &palette,
+    );
+    let island = rendering
+        .snapshot
+        .islands
+        .iter()
+        .find(|island| island.kind == bmux_html_models::IslandKind::Svg)
+        .expect("the diagram is an SVG island");
+    let raster = rendering.rasters.get(&island.id).expect("rasterized");
+    let accent = raster
+        .rgba
+        .chunks(4)
+        .filter(|pixel| {
+            pixel[3] > 200
+                && pixel[..3]
+                    .iter()
+                    .zip(palette.accent)
+                    .all(|(have, want)| have.abs_diff(want) < 40)
+        })
+        .count();
+    assert!(accent > 50, "drawn in the theme's accent: {accent} pixels");
 }

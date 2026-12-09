@@ -416,9 +416,37 @@ impl ReviewTools<'_> {
             .filter(|(_, source)| seen.insert(source.source_id.clone()))
             .map(|(index, source)| PlanLayer {
                 source_id: source.source_id.clone(),
-                label: label_of(review, index),
+                label: Self::layer_label(review, &source.source_id)
+                    .unwrap_or_else(|| label_of(review, index)),
             })
             .collect()
+    }
+
+    /// A stack layer named by its pull request: `#102 Add the parser`, from the stacks the
+    /// review resolved. `None` when the source is not a stack layer the review knows.
+    fn layer_label(review: &OpenReview, source_id: &str) -> Option<String> {
+        let number =
+            review
+                .workspace
+                .sources
+                .iter()
+                .find_map(|candidate| match &candidate.kind {
+                    ReviewSourceKind::StackLayer { number, .. } if candidate.id == source_id => {
+                        Some(*number)
+                    }
+                    _ => None,
+                })?;
+        let title = review
+            .stacks
+            .iter()
+            .flat_map(|stack| &stack.layers)
+            .find(|layer| layer.number == number)
+            .map(|layer| layer.title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        Some(title.map_or_else(
+            || format!("#{number}"),
+            |title| format!("#{number} {title}"),
+        ))
     }
 
     /// The mode `session` may write `version` of `guide` with, or why it may not.
@@ -891,7 +919,7 @@ impl ReviewTools<'_> {
             .as_ref()
             .map(|template| lint(&record.version, template))
             .unwrap_or_default();
-        let mut answer = json!({
+        let mut written = json!({
             "written": true,
             "guide_id": record.version.guide_id,
             "version": record.version.version,
@@ -902,9 +930,10 @@ impl ReviewTools<'_> {
             "lint": lint,
         });
         if let Some(fix) = recite_hint(&outcome.citations) {
-            answer["fix"] = json!(fix);
+            written["fix"] = json!(fix);
         }
-        Ok(GuideWriteOutcome::Written(answer))
+        add_visual_hints(&mut written, &lint);
+        Ok(GuideWriteOutcome::Written(written))
     }
 
     /// The refusal of a since guide's write citing lines not new since its baseline, checked
@@ -1975,6 +2004,22 @@ fn plan_outline(
                 .join("; ")
         ))
     })
+}
+
+/// Name the sections that teach without a picture in a write's answer: the write stands, and
+/// the writer is told exactly what to add.
+fn add_visual_hints(written: &mut Value, lint: &[crate::guide::lint::LintItem]) {
+    let visuals: Vec<&str> = lint
+        .iter()
+        .filter(|item| item.code == "missing_visual")
+        .map(|item| item.message.as_str())
+        .collect();
+    if !visuals.is_empty() {
+        written["add_visuals"] = json!({
+            "message": "written; these sections teach without a visual: add one with put_section (keep the text and citations)",
+            "sections": visuals,
+        });
+    }
 }
 
 fn new_guide_id(review: &OpenReview, session: Option<&str>, now: u64) -> String {

@@ -625,7 +625,20 @@ impl CodeReviewDb<'_> {
                 current,
             ));
         }
+        self.touch_guide(&version.guide_id).await?;
         Ok(expected.wrapping_add(1))
+    }
+
+    /// Mark guide `guide_id` changed now (a version of it was written), so lists order it as
+    /// most recently changed. Its revision is unchanged: nothing of the guide row itself is.
+    async fn touch_guide(&self, guide_id: &str) -> Result<(), StoreError> {
+        self.db()
+            .update(GUIDES)
+            .value("updated_at_ms", u64_to_i64(now_ms()))
+            .filter(Box::new(where_eq("guide_id", guide_id)))
+            .execute(self.db())
+            .await?;
+        Ok(())
     }
 
     async fn get_version_revision(

@@ -226,7 +226,8 @@ pub fn descriptors() -> Vec<ClientToolDescriptor> {
                 "strategy": {"type": "string", "enum": ["auto", "per_layer", "areas"], "description": "auto (default) follows the plan; per_layer and areas force that split."},
                 "depth": {"type": "string", "enum": ["brief", "standard", "deep"], "description": "How deep (the configured depth by default); deep adds a verifier pass."},
                 "directions": {"type": "string", "description": "The user's directions, given to every child."},
-                "title": {"type": "string", "description": "The guide's title."}
+                "title": {"type": "string", "description": "The guide's title."},
+                "template": {"type": "string", "description": "The guide template every child and the synthesis write with (\"page\" for a guide written as HTML pages); the template given to code_review.guide.plan. Default: the configured template."}
             }),
         ),
     ]
@@ -244,6 +245,8 @@ pub struct GuideFanOutArguments {
     pub directions: Option<String>,
     /// The guide's title.
     pub title: Option<String>,
+    /// The template every child and the synthesis write with.
+    pub template: Option<String>,
 }
 
 /// What `guide_show` takes.

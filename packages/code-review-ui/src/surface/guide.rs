@@ -28,7 +28,7 @@ use bcode_code_review_models::{
     CitationRelation, GetGuideVersionRequest, GetGuideVersionResponse, GuideRecord, GuideScope,
     ListGuideSectionMarksRequest, ListGuideSectionMarksResponse, ListGuideThreadsRequest,
     ListGuideVersionsRequest, ListReviewGuidesRequest, ListReviewGuidesResponse, ResolvedSource,
-    ReviewLineInterval, ReviewLineSide, RevisionRef,
+    ReviewLineInterval, ReviewLineSide, ReviewSourceKind, RevisionRef,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::geometry::Rect;
@@ -186,27 +186,49 @@ impl GuideUi {
     }
 }
 
-fn choose_guide(
+/// What the review shows, for choosing the guide that explains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum GuideContext {
+    /// A review that is not a stack.
+    Review,
+    /// A whole stack (every layer, or the combined diff).
+    Stack,
+    /// One layer of a stack, by source id.
+    Layer(String),
+}
+
+/// The guide to show: `preferred` when it still exists, else the most recently changed one
+/// when `newest`, else the guide of what the review shows (`context`: the layer's guide, then
+/// the stack guide, then a whole-review guide), else the most recently changed one.
+pub(super) fn choose_guide(
     guides: &[GuideRecord],
     preferred: Option<&str>,
     newest: bool,
+    context: &GuideContext,
 ) -> Option<GuideRecord> {
+    let scoped = |wanted: &dyn Fn(&GuideScope) -> bool| {
+        guides.iter().find(|record| wanted(&record.guide.scope))
+    };
+    let stack = || scoped(&|scope| matches!(scope, GuideScope::Stack { .. }));
+    let review = || scoped(&|scope| *scope == GuideScope::Review);
     preferred
         .and_then(|id| guides.iter().find(|record| record.guide.guide_id == id))
         .or_else(|| guides.first().filter(|_| newest))
-        .or_else(|| {
-            guides
-                .iter()
-                .find(|record| record.guide.scope == GuideScope::Review)
+        .or_else(|| match context {
+            GuideContext::Layer(source) => scoped(
+                &|scope| matches!(scope, GuideScope::Layer { source_id } if source_id == source),
+            )
+            .or_else(stack)
+            .or_else(review),
+            GuideContext::Stack => stack().or_else(review),
+            GuideContext::Review => review().or_else(stack),
         })
         .or_else(|| guides.first())
         .cloned()
 }
 
-/// Read the review's guide: its guides, the one shown (`preferred` when it still exists, else
-/// the most recently changed guide when `newest`, else the newest whole-review guide, else the
-/// newest), that guide's current version (or the version `view` names for it) and reviewed
-/// sections, its versions, and its citations' freshness against `sources`.
+/// Read the review's guide: its guides, the one shown ([`choose_guide`]), that guide's current
+/// version (or the version `view` names for it) and reviewed sections, its versions, and its citations' freshness against `sources`.
 ///
 /// `canonical` holds the same groups under their workspace source ids and `series` the
 /// commits sources that resolved as series: a group the guide pins but the document does not
@@ -217,7 +239,7 @@ async fn read_guide(
     scope: NoteScope,
     (sources, canonical, series): (Vec<ResolvedSource>, Vec<ResolvedSource>, BTreeSet<String>),
     workspace: Vec<bcode_code_review_models::ReviewSource>,
-    (preferred, newest, view): (Option<String>, bool, Option<(String, u32)>),
+    (preferred, newest, view, context): (Option<String>, bool, Option<(String, u32)>, GuideContext),
 ) -> Result<Box<GuideLoaded>, String> {
     let listed: ListReviewGuidesResponse = services
         .call(ListReviewGuidesRequest {
@@ -229,7 +251,7 @@ async fn read_guide(
         .await
         .map_err(|error| error.message)?;
     let guides = listed.guides;
-    let chosen = choose_guide(&guides, preferred.as_deref(), newest);
+    let chosen = choose_guide(&guides, preferred.as_deref(), newest, &context);
     let Some(chosen) = chosen else {
         return Ok(Box::new(GuideLoaded {
             guides,
@@ -420,13 +442,20 @@ impl ReviewSurface {
         let services = self.services.clone();
         let inbox = self.inbox.clone();
         let view = self.guide.view.clone();
+        let context = match self.shown_stack_view() {
+            Some(super::stack::StackView::OneLayer) => self
+                .shown_layer_source()
+                .map_or(GuideContext::Stack, GuideContext::Layer),
+            Some(_) => GuideContext::Stack,
+            None => GuideContext::Review,
+        };
         host.spawn(Box::pin(async move {
             let result = read_guide(
                 services,
                 scope,
                 (sources, canonical, series),
                 workspace,
-                (preferred, newest, view),
+                (preferred, newest, view, context),
             )
             .await;
             inbox.push(Message::Guide { generation, result });
@@ -595,6 +624,7 @@ impl ReviewSurface {
             return;
         }
         self.guide.model_stamp = Some(stamp);
+        let layers = self.layer_labels();
         let theme = &self.theme;
         self.guide.model =
             self.guide
@@ -606,7 +636,7 @@ impl ReviewSurface {
                         active,
                         &self.guide.folded,
                         theme,
-                        placement,
+                        (placement, &layers),
                         self.guide.state.revision,
                     )
                 });
@@ -716,6 +746,74 @@ impl ReviewSurface {
         }
     }
 
+    /// How `guide` is titled: a layer guide by its pull request number and title when the
+    /// review knows the layer, every other guide by its own title.
+    pub(super) fn guide_display_title(
+        &self,
+        guide: &bcode_code_review_models::ReviewGuide,
+    ) -> String {
+        if let GuideScope::Layer { source_id } = &guide.scope
+            && let Some(label) = self.layer_labels().get(source_id)
+        {
+            return label.display();
+        }
+        guide.title.clone()
+    }
+
+    /// Show the guide a stack map's layer links to: by id, or the guide of the layer whose
+    /// pull request has that number.
+    fn show_linked_guide(&mut self, target: &bcode_page::components::GuideTarget) {
+        use bcode_page::components::GuideTarget;
+        let labels = self.layer_labels();
+        let found = self.guide.state.guides.iter().find(|record| {
+            record.guide.archived_at_ms.is_none()
+                && match target {
+                    GuideTarget::Guide(id) => record.guide.guide_id == *id,
+                    GuideTarget::PullRequest(number) => matches!(
+                        &record.guide.scope,
+                        GuideScope::Layer { source_id }
+                            if labels.get(source_id).is_some_and(|label| label.number == *number)
+                    ),
+                }
+        });
+        let Some(guide_id) = found.map(|record| record.guide.guide_id.clone()) else {
+            self.set_status("that layer has no guide yet", StatusSeverity::Info);
+            return;
+        };
+        self.guide.prefer = Some(Prefer::Guide(guide_id));
+        self.guide.view = None;
+        self.reload_guide();
+        self.set_status("showing the layer's guide", StatusSeverity::Info);
+    }
+
+    /// The review's stack layers by source id: pull request number and title.
+    pub(super) fn layer_labels(&self) -> crate::guide::state::LayerLabels {
+        let mut labels = crate::guide::state::LayerLabels::new();
+        if let Some(review) = self.review.as_ref() {
+            for group in review.doc.groups() {
+                if let Some(top) = group.stack.and_then(|stack| stack.stack.layers.last()) {
+                    labels
+                        .entry(group.source.source_id.clone())
+                        .or_insert_with(|| crate::guide::state::LayerLabel {
+                            number: top.number,
+                            title: top.title.clone(),
+                        });
+                }
+            }
+        }
+        for source in &self.sources {
+            if let ReviewSourceKind::StackLayer { number, .. } = &source.kind {
+                labels.entry(source.id.clone()).or_insert_with(|| {
+                    crate::guide::state::LayerLabel {
+                        number: *number,
+                        title: String::new(),
+                    }
+                });
+            }
+        }
+        labels
+    }
+
     /// The guide panel's title and status.
     pub(super) fn guide_titles(&self) -> (String, String) {
         let Some(active) = self.guide.state.active.as_ref() else {
@@ -738,7 +836,8 @@ impl ReviewSurface {
         (
             format!(
                 "Guide · v{} · {}",
-                active.version.version, active.guide.title
+                active.version.version,
+                self.guide_display_title(&active.guide)
             ),
             status,
         )
@@ -1494,6 +1593,12 @@ impl ReviewSurface {
                 GuideActivation::Link(BodyLink::Web(url)) => {
                     self.guide.clicks.borrow_mut().push(PanelClick::Web(url));
                 }
+                GuideActivation::Link(BodyLink::Guide(target)) => {
+                    self.guide
+                        .clicks
+                        .borrow_mut()
+                        .push(PanelClick::Guide(target));
+                }
                 GuideActivation::Message(message) => {
                     self.link
                         .requests
@@ -1557,6 +1662,7 @@ impl ReviewSurface {
                     self.guide.html.input(key, event, &|task| runner.run(task));
                 }
                 PanelClick::File(path, line) => self.guide_open_file(&path, line, host),
+                PanelClick::Guide(target) => self.show_linked_guide(&target),
                 PanelClick::Web(url) => {
                     if let Err(error) = host.host().open_external(&url) {
                         self.set_status(
@@ -1583,5 +1689,85 @@ impl ReviewSurface {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod choose_tests {
+    use super::*;
+
+    fn record(id: &str, scope: GuideScope) -> GuideRecord {
+        GuideRecord {
+            guide: bcode_code_review_models::ReviewGuide {
+                guide_id: id.to_owned(),
+                review_key: "r".to_owned(),
+                scope,
+                parent_guide_id: None,
+                title: id.to_owned(),
+                current_version: 1,
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                archived_at_ms: None,
+            },
+            revision: 0,
+        }
+    }
+
+    /// Layer guides were written last, so a list ordered by last change starts with them.
+    fn guides() -> Vec<GuideRecord> {
+        vec![
+            record(
+                "layer-7",
+                GuideScope::Layer {
+                    source_id: "source-7".to_owned(),
+                },
+            ),
+            record(
+                "layer-27",
+                GuideScope::Layer {
+                    source_id: "source-27".to_owned(),
+                },
+            ),
+            record("stack", GuideScope::Stack { layers: Vec::new() }),
+        ]
+    }
+
+    fn chosen(context: &GuideContext, preferred: Option<&str>) -> String {
+        choose_guide(&guides(), preferred, false, context)
+            .expect("a guide")
+            .guide
+            .guide_id
+    }
+
+    #[test]
+    fn the_guide_of_what_the_review_shows_opens() {
+        assert_eq!(
+            chosen(&GuideContext::Stack, None),
+            "stack",
+            "the whole stack opens its stack guide, not the last layer guide written"
+        );
+        assert_eq!(
+            chosen(&GuideContext::Layer("source-7".to_owned()), None),
+            "layer-7"
+        );
+        assert_eq!(
+            chosen(&GuideContext::Layer("source-3".to_owned()), None),
+            "stack",
+            "a layer without a guide shows its stack guide"
+        );
+        assert_eq!(chosen(&GuideContext::Review, None), "stack");
+        assert_eq!(
+            chosen(&GuideContext::Stack, Some("layer-27")),
+            "layer-27",
+            "the guide the reviewer is on stays"
+        );
+        assert_eq!(
+            choose_guide(&guides(), None, true, &GuideContext::Stack)
+                .unwrap()
+                .guide
+                .guide_id,
+            "layer-7",
+            "newest asks for the most recently changed"
+        );
     }
 }

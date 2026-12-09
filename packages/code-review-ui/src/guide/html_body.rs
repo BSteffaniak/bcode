@@ -81,6 +81,53 @@ fn engine_config() -> PageEngineConfig {
         .unwrap_or_default()
 }
 
+/// The colors and roles of `theme` for agent HTML: the guide's base stylesheet and diagram theme.
+///
+/// See [`bcode_page::style`]. Colors the theme leaves to the terminal fall back to a neutral
+/// palette of the same lightness; text keeps the terminal's foreground.
+#[must_use]
+pub fn palette(theme: &crate::theme::ReviewTheme, dark: bool) -> bcode_page::style::PagePalette {
+    use bcode_page::style::{PagePalette, Rgb};
+    use bmux_tui::style::{Color, Style};
+    let fallback = if dark {
+        PagePalette::dark()
+    } else {
+        PagePalette::light()
+    };
+    let rgb = |color: Option<Color>| match color {
+        Some(Color::Rgb(r, g, b)) => Some([r, g, b]),
+        _ => None,
+    };
+    let fg = |style: Style, or: Rgb| rgb(style.fg).unwrap_or(or);
+    let background = rgb(theme.canvas.bg);
+    let text = rgb(theme.text.fg).or_else(|| rgb(theme.canvas.fg));
+    let mix = |ink: Rgb, share: u16| -> Option<Rgb> {
+        let base = background?;
+        Some(std::array::from_fn(|index| {
+            let blended =
+                (u16::from(ink[index]) * share + u16::from(base[index]) * (100 - share)) / 100;
+            u8::try_from(blended).unwrap_or(u8::MAX)
+        }))
+    };
+    let ink = text.unwrap_or(if dark { [0xdd; 3] } else { [0x22; 3] });
+    PagePalette {
+        dark,
+        background: None,
+        text: None,
+        muted: fg(theme.muted, fallback.muted),
+        accent: fg(theme.accent, fallback.accent),
+        accent_alt: fg(theme.tiers.accent_alt, fallback.accent_alt),
+        surface: rgb(theme.tiers.surface_alt.bg)
+            .or_else(|| mix(ink, 10))
+            .unwrap_or(fallback.surface),
+        stripe: mix(ink, 5).unwrap_or(fallback.stripe),
+        border: mix(ink, 30).unwrap_or(fallback.border),
+        added: fg(theme.additions, fallback.added),
+        removed: fg(theme.deletions, fallback.removed),
+        warning: fg(theme.notice, fallback.warning),
+    }
+}
+
 /// An HTML section body as the panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HtmlBody {
@@ -98,15 +145,20 @@ pub struct HtmlBody {
 
 impl HtmlBody {
     /// The panel's rendering of the stored HTML `body` of section `section`, its citations
-    /// shown by `badge`.
+    /// shown by `badge`, styled with the base stylesheet in `palette` (the author's own styles
+    /// win).
     #[must_use]
     pub fn new(
         section: &str,
         body: &str,
         badge: &dyn Fn(&str) -> Option<bcode_code_review::guide::html::CiteBadge>,
         anchor: Option<String>,
+        palette: &bcode_page::style::PagePalette,
     ) -> Self {
-        let html = bcode_code_review::guide::html::render(body, badge, CiteLinks::Bcode);
+        let html = bcode_page::style::apply(
+            &bcode_code_review::guide::html::render(body, badge, CiteLinks::Bcode),
+            palette,
+        );
         let digest = bcode_page::sha256_hex(html.as_bytes());
         let text = bcode_page::html::document_text(&html).text;
         let page = PageRef {
@@ -158,6 +210,8 @@ pub enum BodyLink {
     File(String, Option<u32>),
     /// Open this web address.
     Web(String),
+    /// Show this guide (a stack map's layer).
+    Guide(bcode_page::components::GuideTarget),
 }
 
 /// What the link under document cell `point` of `snapshot` does, if any.
@@ -178,6 +232,9 @@ pub fn link_target(href: &str) -> Option<BodyLink> {
     }
     if let Some((file, line)) = file_of_href(href) {
         return Some(BodyLink::File(file, line));
+    }
+    if let Some(target) = bcode_page::components::guide_of_href(href) {
+        return Some(BodyLink::Guide(target));
     }
     let lower = href.trim().to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))
@@ -365,6 +422,12 @@ impl GuideHtml {
                 generation: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// The page worker bodies lay out on, when this build lays HTML out.
+    #[must_use]
+    pub fn worker(&self) -> Option<PageLayoutWorker> {
+        self.inner.worker.clone()
     }
 
     /// Whether bodies can be laid out.
