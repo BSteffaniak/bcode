@@ -195,6 +195,23 @@ Reference: OpenAI Codex `codex-rs/core/src/client.rs`, `ModelClientSession` docu
 revision `be2684ede0c3aa3e7789c4d83ad6a98ff5fe5b87`: replay the first `x-codex-turn-state`
 response token throughout one turn, never across turns.
 
+## Codex reasoning replay
+
+The Codex surface is stateless (`store = false`), so the OpenAI-compatible plugin replays the
+provider's encrypted reasoning items itself. Automatic-prefix caching only reuses a request's
+prefix while every earlier input item is byte-identical, so each reasoning item must keep the
+position it was produced at. The plugin's opaque `provider_state` records, for every reasoning
+item, the call id of the first function call its response emitted after it, and accumulates
+those anchored items across responses. Each request replays every retained item immediately
+before its anchor call; items whose call is no longer projected (compacted or omitted history)
+are skipped. A response that ends without a function call leaves its items unanchored; they are
+placed before the trailing tool exchange and superseded by the next response.
+
+Retained items are bounded per conversation (`MAX_RETAINED_REASONING_ITEMS`,
+`MAX_RETAINED_REASONING_BYTES`). Exceeding a bound evicts the oldest items down to half of each
+bound at once, so the resulting prefix break happens rarely instead of on every later response.
+The state remains provider-private: the host stores and returns it without interpreting it.
+
 ## Related documents
 
 * `docs/model-provider-contract.md` — conformance and capability truthfulness

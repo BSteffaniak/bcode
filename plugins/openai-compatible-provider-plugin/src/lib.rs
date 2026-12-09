@@ -5524,6 +5524,7 @@ async fn read_responses_stream_events(
         context_format,
         name_map: &name_map,
         suppress_provider_reuse_state,
+        previous_provider_state: OpenAiProviderState::from_request(request),
         uses_previous_response: request
             .conversation_reuse
             .previous_provider_response_id
@@ -5565,6 +5566,8 @@ struct ResponsesStreamProcessor<'a> {
     context_format: ProviderContextFormat,
     name_map: &'a BTreeMap<String, String>,
     suppress_provider_reuse_state: bool,
+    /// Replayable reasoning state the request carried, advanced when the response completes.
+    previous_provider_state: OpenAiProviderState,
     uses_previous_response: bool,
     saw_assistant_text: std::cell::Cell<bool>,
     completed_compaction_items: std::cell::RefCell<BTreeSet<(u32, String)>>,
@@ -5793,7 +5796,7 @@ fn process_responses_stream_line(
                 });
             }
             if !processor.suppress_provider_reuse_state {
-                push_responses_provider_state(&processor.sink, reasoning_items);
+                push_responses_provider_state(processor, reasoning_items, tool_calls);
             }
             return Ok(outcome);
         }
@@ -5812,7 +5815,7 @@ fn process_responses_stream_line(
                     });
                 }
                 if !processor.suppress_provider_reuse_state {
-                    push_responses_provider_state(&processor.sink, reasoning_items);
+                    push_responses_provider_state(processor, reasoning_items, tool_calls);
                 }
                 return Ok(StreamOutcome::MaxTokens);
             }
@@ -5912,27 +5915,45 @@ fn responses_incomplete_error(event: &serde_json::Value) -> ProviderError {
 }
 
 fn push_responses_provider_state(
-    sink: &impl ResponsesEventSink,
+    processor: &ResponsesStreamProcessor<'_>,
     reasoning_items: &BTreeMap<u32, ReasoningItemAccumulator>,
+    tool_calls: &BTreeMap<u32, ToolCallAccumulator>,
 ) {
-    let state = OpenAiProviderState {
-        reasoning_items: reasoning_items
-            .values()
-            .filter_map(|item| {
-                Some(OpenAiReasoningStateItem {
-                    id: item.id.clone()?,
-                    summary: item.summary.values().cloned().collect(),
-                    encrypted_content: item.encrypted_content.clone()?,
-                })
+    let response_items = reasoning_items
+        .iter()
+        .filter_map(|(output_index, item)| {
+            Some(OpenAiReasoningStateItem {
+                id: item.id.clone()?,
+                summary: item.summary.values().cloned().collect(),
+                encrypted_content: item.encrypted_content.clone()?,
+                anchor_call_id: output_index.checked_add(1).and_then(|next| {
+                    tool_calls
+                        .range(next..)
+                        .find_map(|(_, call)| call.id.clone())
+                }),
             })
-            .filter(|item| !item.id.is_empty() && !item.encrypted_content.is_empty())
-            .collect(),
+        })
+        .filter(|item| !item.id.is_empty() && !item.encrypted_content.is_empty())
+        .collect::<Vec<_>>();
+    let state = if processor
+        .dialect
+        .responses_request_capabilities()
+        .replays_provider_reasoning_items
+    {
+        OpenAiProviderState::advanced(&processor.previous_provider_state, response_items)
+    } else {
+        OpenAiProviderState {
+            reasoning_items: response_items,
+        }
     };
-    if state.reasoning_items.is_empty() {
+    // An empty state still replaces a previous one so superseded unanchored items stop replaying.
+    if state.reasoning_items.is_empty()
+        && processor.previous_provider_state.reasoning_items.is_empty()
+    {
         return;
     }
     if let Ok(value) = serde_json::to_string(&state) {
-        sink.push(ProviderTurnEvent::ProviderMetadata {
+        processor.sink.push(ProviderTurnEvent::ProviderMetadata {
             key: "provider_state".to_string(),
             value,
         });
@@ -6289,7 +6310,7 @@ fn build_responses_request_with_representation(
         settings.dialect,
         previous_response_id.as_deref(),
     );
-    prepend_provider_reasoning_state(&mut projection.input, settings.dialect, request);
+    insert_provider_reasoning_state(&mut projection.input, settings.dialect, request);
     let typed_request = ResponsesRequest {
         model: model_id.to_string(),
         instructions: projection.instructions,
@@ -6644,12 +6665,78 @@ struct OpenAiProviderState {
     reasoning_items: Vec<OpenAiReasoningStateItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct OpenAiReasoningStateItem {
     id: String,
     #[serde(default)]
     summary: Vec<String>,
     encrypted_content: String,
+    /// Call id of the first function call the same response emitted after this item.
+    ///
+    /// Anchored items are replayed immediately before that call on every later request, so
+    /// earlier input stays byte-identical as the conversation grows. Items without an anchor
+    /// (a response that ended without a function call) are replayed only until the next
+    /// response replaces them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor_call_id: Option<String>,
+}
+
+/// Most anchored reasoning items one conversation retains for replay.
+const MAX_RETAINED_REASONING_ITEMS: usize = 64;
+/// Most encrypted reasoning bytes one conversation retains for replay.
+const MAX_RETAINED_REASONING_BYTES: usize = 512 * 1024;
+
+impl OpenAiProviderState {
+    fn from_request(request: &ModelTurnRequest) -> Self {
+        request
+            .conversation_reuse
+            .provider_state
+            .as_ref()
+            .and_then(|value| serde_json::from_value::<Self>(value.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// The state after a response: earlier anchored items stay in place, the response's items
+    /// follow them, and unanchored items from the previous response are superseded.
+    ///
+    /// When the retained items exceed the bounds, the oldest are evicted down to half of each
+    /// bound at once. Evicting changes the earliest replayed position, so doing it in bulk keeps
+    /// such prefix breaks rare instead of recurring on every later response.
+    fn advanced(previous: &Self, response_items: Vec<OpenAiReasoningStateItem>) -> Self {
+        let mut retained = previous
+            .reasoning_items
+            .iter()
+            .filter(|item| item.anchor_call_id.is_some())
+            .filter(|item| !response_items.iter().any(|new| new.id == item.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let total_bytes = |items: &[OpenAiReasoningStateItem], extra: usize| {
+            items
+                .iter()
+                .map(|item| item.encrypted_content.len())
+                .sum::<usize>()
+                .saturating_add(extra)
+        };
+        let response_bytes = total_bytes(&response_items, 0);
+        if retained.len() + response_items.len() > MAX_RETAINED_REASONING_ITEMS
+            || total_bytes(&retained, response_bytes) > MAX_RETAINED_REASONING_BYTES
+        {
+            let mut evict = 0;
+            while evict < retained.len()
+                && (retained.len() - evict + response_items.len()
+                    > MAX_RETAINED_REASONING_ITEMS / 2
+                    || total_bytes(&retained[evict..], response_bytes)
+                        > MAX_RETAINED_REASONING_BYTES / 2)
+            {
+                evict += 1;
+            }
+            retained.drain(..evict);
+        }
+        retained.extend(response_items);
+        Self {
+            reasoning_items: retained,
+        }
+    }
 }
 
 fn has_provider_reasoning_state(
@@ -6675,7 +6762,7 @@ fn has_provider_reasoning_state(
         })
 }
 
-fn prepend_provider_reasoning_state(
+fn insert_provider_reasoning_state(
     input: &mut Vec<ResponsesInputItem>,
     dialect: OpenAiCompatibleDialect,
     request: &ModelTurnRequest,
@@ -6686,17 +6773,16 @@ fn prepend_provider_reasoning_state(
     {
         return;
     }
-    let Some(provider_state) = request.conversation_reuse.provider_state.as_ref() else {
-        return;
-    };
-    let Ok(state) = serde_json::from_value::<OpenAiProviderState>(provider_state.clone()) else {
-        return;
-    };
-    let reasoning_items = state
+    let state = OpenAiProviderState::from_request(request);
+    let mut anchored = BTreeMap::<String, Vec<ResponsesInputItem>>::new();
+    let mut unanchored = Vec::new();
+    for item in state
         .reasoning_items
         .into_iter()
         .filter(|item| !item.id.is_empty() && !item.encrypted_content.is_empty())
-        .map(|item| ResponsesInputItem::Reasoning {
+    {
+        let anchor = item.anchor_call_id.clone();
+        let reasoning = ResponsesInputItem::Reasoning {
             id: item.id,
             summary: item
                 .summary
@@ -6705,13 +6791,32 @@ fn prepend_provider_reasoning_state(
                 .map(|text| ResponsesReasoningSummary::SummaryText { text })
                 .collect(),
             encrypted_content: item.encrypted_content,
-        })
-        .collect::<Vec<_>>();
-    if reasoning_items.is_empty() {
+        };
+        match anchor {
+            Some(call_id) => anchored.entry(call_id).or_default().push(reasoning),
+            None => unanchored.push(reasoning),
+        }
+    }
+    if !anchored.is_empty() {
+        // Each item returns to the position it held when the provider produced it: directly
+        // before the function call that followed it. Items whose call is no longer projected
+        // (compacted or omitted history) are not replayed.
+        let mut placed = Vec::with_capacity(input.len() + anchored.len());
+        for item in input.drain(..) {
+            if let ResponsesInputItem::FunctionCall { call_id, .. } = &item
+                && let Some(reasoning) = anchored.remove(call_id)
+            {
+                placed.extend(reasoning);
+            }
+            placed.push(item);
+        }
+        *input = placed;
+    }
+    if unanchored.is_empty() {
         return;
     }
     let insert_index = provider_reasoning_insert_index(input);
-    input.splice(insert_index..insert_index, reasoning_items);
+    input.splice(insert_index..insert_index, unanchored);
 }
 
 fn provider_reasoning_insert_index(input: &[ResponsesInputItem]) -> usize {
@@ -15581,6 +15686,291 @@ mod tests {
         );
     }
 
+    /// Runs one Codex response through the stream processor and returns the provider state it
+    /// reports for the next request.
+    fn codex_response_provider_state(
+        request: &ModelTurnRequest,
+        stream_lines: &[String],
+    ) -> Option<serde_json::Value> {
+        let turn = TurnState::default();
+        let name_map = BTreeMap::new();
+        let processor = ResponsesStreamProcessor {
+            sink: TurnEventSink(&turn),
+            dialect: OpenAiCompatibleDialect::ChatGptCodex,
+            context_format: ProviderContextFormat {
+                version: 1,
+                compatibility_key: "test".to_string(),
+            },
+            name_map: &name_map,
+            suppress_provider_reuse_state: false,
+            previous_provider_state: OpenAiProviderState::from_request(request),
+            uses_previous_response: false,
+            saw_assistant_text: std::cell::Cell::new(false),
+            completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
+        };
+        let mut tool_calls = BTreeMap::new();
+        let mut reasoning_items = BTreeMap::new();
+        let mut saw_tool_call = false;
+        for line in stream_lines {
+            process_responses_stream_line(
+                line,
+                &processor,
+                &mut tool_calls,
+                &mut reasoning_items,
+                &mut saw_tool_call,
+            )
+            .expect("stream line should process");
+        }
+        turn.drain().into_iter().find_map(|event| match event {
+            ProviderTurnEvent::ProviderMetadata { key, value } if key == "provider_state" => {
+                Some(serde_json::from_str(&value).expect("provider state should be JSON"))
+            }
+            _ => None,
+        })
+    }
+
+    fn codex_tool_round_lines(round: usize, call_ids: &[String]) -> Vec<String> {
+        let mut lines = vec![format!(
+            r#"data: {{"type":"response.output_item.done","output_index":0,"item":{{"type":"reasoning","id":"rs_{round}","encrypted_content":"encrypted-{round}","summary":[]}}}}"#
+        )];
+        for (offset, call_id) in call_ids.iter().enumerate() {
+            lines.push(format!(
+                r#"data: {{"type":"response.output_item.done","output_index":{},"item":{{"type":"function_call","call_id":"{call_id}","name":"lookup","arguments":"{{}}"}}}}"#,
+                offset + 1
+            ));
+        }
+        lines.push(r#"data: {"type":"response.completed","response":{"id":"resp"}}"#.to_string());
+        lines
+    }
+
+    fn codex_tool_loop_messages(rounds: &[Vec<String>]) -> Vec<ModelMessage> {
+        let mut messages = vec![
+            text_message(MessageRole::User, "Write the guide"),
+            text_message(MessageRole::System, "Turn environment snapshot"),
+        ];
+        for call_ids in rounds {
+            messages.push(ModelMessage {
+                role: MessageRole::Assistant,
+                content: call_ids
+                    .iter()
+                    .map(|id| ContentBlock::ToolCall {
+                        call: ToolCall {
+                            id: id.clone(),
+                            name: "lookup".into(),
+                            arguments: serde_json::json!({}),
+                        },
+                    })
+                    .collect(),
+            });
+            messages.push(ModelMessage {
+                role: MessageRole::Tool,
+                content: call_ids
+                    .iter()
+                    .map(|id| ContentBlock::ToolResult {
+                        result: bcode_model::ToolResult {
+                            call_id: id.clone(),
+                            output: format!("result of {id}"),
+                            content: Vec::new(),
+                            is_error: false,
+                        },
+                    })
+                    .collect(),
+            });
+        }
+        // Turn-static request context follows the canonical projection.
+        messages.push(text_message(MessageRole::System, "Session identity"));
+        messages
+    }
+
+    #[test]
+    fn codex_tool_loop_requests_extend_the_previous_request_input() {
+        let settings = test_settings(test_chatgpt_auth(), OpenAiCompatibleDialect::ChatGptCodex);
+        let mut completed_rounds: Vec<Vec<String>> = Vec::new();
+        let mut provider_state = None;
+        let mut previous_input: Option<Vec<serde_json::Value>> = None;
+        for round in 0..6 {
+            let mut request = test_request_with_tool(codex_tool_loop_messages(&completed_rounds));
+            request.system_prompt = Some("Application instructions".into());
+            request.conversation_reuse.mode = bcode_model::ConversationReuseMode::Auto;
+            request.conversation_reuse.provider_state = provider_state.clone();
+            let encoded = build_responses_request(&settings, &request, "model").unwrap();
+            let input = encoded["input"].as_array().unwrap().clone();
+
+            // Every reasoning item of the loop is replayed before the calls it preceded.
+            for earlier in 0..round {
+                let position = input
+                    .iter()
+                    .position(|item| item["id"] == format!("rs_{earlier}"))
+                    .unwrap_or_else(|| panic!("round {round} must replay rs_{earlier}"));
+                assert_eq!(input[position + 1]["type"], "function_call");
+                assert_eq!(input[position + 1]["call_id"], format!("call_{earlier}_0"));
+            }
+            if let Some(previous) = &previous_input {
+                // Only the trailing request-only context may differ; the provider's cached
+                // prefix covers everything the previous request sent before it.
+                let stable = &previous[..previous.len() - 1];
+                let first_divergence = stable
+                    .iter()
+                    .zip(&input)
+                    .position(|(before, after)| before != after);
+                assert_eq!(
+                    first_divergence, None,
+                    "round {round} rewrote earlier input at index {first_divergence:?}"
+                );
+                assert!(input.len() > previous.len());
+            }
+
+            let call_ids = (0..=round % 3)
+                .map(|call| format!("call_{round}_{call}"))
+                .collect::<Vec<_>>();
+            provider_state = Some(
+                codex_response_provider_state(&request, &codex_tool_round_lines(round, &call_ids))
+                    .expect("response should report provider state"),
+            );
+            completed_rounds.push(call_ids);
+            previous_input = Some(input);
+        }
+    }
+
+    #[test]
+    fn codex_response_without_reasoning_keeps_earlier_reasoning_in_place() {
+        let first_calls = vec!["call_a".to_string()];
+        let request = test_request_with_tool(codex_tool_loop_messages(&[]));
+        let state =
+            codex_response_provider_state(&request, &codex_tool_round_lines(0, &first_calls))
+                .expect("state");
+        let mut request =
+            test_request_with_tool(codex_tool_loop_messages(std::slice::from_ref(&first_calls)));
+        request.conversation_reuse.provider_state = Some(state);
+        let state = codex_response_provider_state(
+            &request,
+            &[
+                r#"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_b","name":"lookup","arguments":"{}"}}"#.to_string(),
+                r#"data: {"type":"response.completed","response":{"id":"resp"}}"#.to_string(),
+            ],
+        )
+        .expect("state is restated");
+        let mut request = test_request_with_tool(codex_tool_loop_messages(&[
+            first_calls,
+            vec!["call_b".to_string()],
+        ]));
+        request.conversation_reuse.mode = bcode_model::ConversationReuseMode::Auto;
+        request.conversation_reuse.provider_state = Some(state);
+        let settings = test_settings(test_chatgpt_auth(), OpenAiCompatibleDialect::ChatGptCodex);
+        let encoded = build_responses_request(&settings, &request, "model").unwrap();
+        let types = encoded["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                item["type"]
+                    .as_str()
+                    .or_else(|| item["role"].as_str())
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            types,
+            [
+                "message",
+                "message",
+                "reasoning",
+                "function_call",
+                "function_call_output",
+                "function_call",
+                "function_call_output",
+                "message"
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_reasoning_for_unprojected_calls_is_not_replayed() {
+        let mut request =
+            test_request_with_tool(codex_tool_loop_messages(&[vec!["call_kept".to_string()]]));
+        request.conversation_reuse.mode = bcode_model::ConversationReuseMode::Auto;
+        request.conversation_reuse.provider_state = Some(serde_json::json!({
+            "reasoning_items": [
+                {"id": "rs_compacted", "encrypted_content": "a", "anchor_call_id": "call_gone"},
+                {"id": "rs_kept", "encrypted_content": "b", "anchor_call_id": "call_kept"}
+            ]
+        }));
+        let settings = test_settings(test_chatgpt_auth(), OpenAiCompatibleDialect::ChatGptCodex);
+        let encoded = build_responses_request(&settings, &request, "model").unwrap();
+        let input = encoded["input"].as_array().unwrap();
+        assert!(!encoded.to_string().contains("rs_compacted"));
+        let kept = input
+            .iter()
+            .position(|item| item["id"] == "rs_kept")
+            .unwrap();
+        assert_eq!(input[kept + 1]["call_id"], "call_kept");
+    }
+
+    #[test]
+    fn retained_reasoning_evicts_oldest_in_bulk_and_keeps_the_response() {
+        let item = |index: usize| OpenAiReasoningStateItem {
+            id: format!("rs_{index}"),
+            summary: Vec::new(),
+            encrypted_content: "x".into(),
+            anchor_call_id: Some(format!("call_{index}")),
+        };
+        let mut state = OpenAiProviderState::default();
+        for index in 0..MAX_RETAINED_REASONING_ITEMS {
+            state = OpenAiProviderState::advanced(&state, vec![item(index)]);
+        }
+        assert_eq!(state.reasoning_items.len(), MAX_RETAINED_REASONING_ITEMS);
+        let unchanged_prefix = state.reasoning_items.clone();
+
+        state = OpenAiProviderState::advanced(&state, vec![item(MAX_RETAINED_REASONING_ITEMS)]);
+        assert_eq!(
+            state.reasoning_items.len(),
+            MAX_RETAINED_REASONING_ITEMS / 2
+        );
+        assert_eq!(
+            state.reasoning_items.last(),
+            Some(&item(MAX_RETAINED_REASONING_ITEMS))
+        );
+        assert_eq!(
+            state.reasoning_items[..state.reasoning_items.len() - 1],
+            unchanged_prefix[unchanged_prefix.len() + 1 - MAX_RETAINED_REASONING_ITEMS / 2..]
+        );
+
+        // After a bulk eviction, later responses append without disturbing earlier items.
+        let settled = state.reasoning_items.clone();
+        state = OpenAiProviderState::advanced(&state, vec![item(MAX_RETAINED_REASONING_ITEMS + 1)]);
+        assert_eq!(state.reasoning_items[..settled.len()], settled[..]);
+
+        let large = OpenAiReasoningStateItem {
+            encrypted_content: "x".repeat(MAX_RETAINED_REASONING_BYTES),
+            ..item(1_000)
+        };
+        state = OpenAiProviderState::advanced(&state, vec![large.clone()]);
+        assert_eq!(state.reasoning_items, vec![large]);
+    }
+
+    #[test]
+    fn unanchored_reasoning_is_superseded_by_the_next_response() {
+        let previous = OpenAiProviderState {
+            reasoning_items: vec![
+                OpenAiReasoningStateItem {
+                    id: "rs_final".into(),
+                    summary: Vec::new(),
+                    encrypted_content: "a".into(),
+                    anchor_call_id: None,
+                },
+                OpenAiReasoningStateItem {
+                    id: "rs_anchored".into(),
+                    summary: Vec::new(),
+                    encrypted_content: "b".into(),
+                    anchor_call_id: Some("call_1".into()),
+                },
+            ],
+        };
+        let next = OpenAiProviderState::advanced(&previous, Vec::new());
+        assert_eq!(next.reasoning_items, previous.reasoning_items[1..]);
+    }
+
     #[test]
     fn chatgpt_codex_replays_encrypted_reasoning_provider_state() {
         let mut request = test_request(vec![text_message(MessageRole::User, "new")]);
@@ -16311,6 +16701,7 @@ mod tests {
             },
             name_map,
             suppress_provider_reuse_state: false,
+            previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -16593,6 +16984,7 @@ mod tests {
             },
             name_map: &name_map,
             suppress_provider_reuse_state: false,
+            previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
@@ -16670,6 +17062,7 @@ mod tests {
             },
             name_map: &name_map,
             suppress_provider_reuse_state: false,
+            previous_provider_state: OpenAiProviderState::default(),
             uses_previous_response: false,
             saw_assistant_text: std::cell::Cell::new(false),
             completed_compaction_items: std::cell::RefCell::new(BTreeSet::new()),
