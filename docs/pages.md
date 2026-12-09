@@ -222,6 +222,80 @@ In the terminal the QuickJS engine runs DOM, events, timers, `requestAnimationFr
 * Without page rendering (`[page] inline = false`, a build without the `html-pages` feature, or a
   page too large to carry inline) a page shows its title and fallback text.
 
+## What renders in the terminal
+
+The terminal lays pages out on the cell grid (`bmux_html` with Blitz: html5ever, Stylo, Taffy),
+so every font is one row tall and every character one or two cells wide. A browser (`o`) shows a
+page exactly; in the terminal each feature works, works degraded, or does not work, as listed
+here. The entries are covered by behaviour tests in `bmux_html` (`tests/blitz_layout.rs`,
+`tests/conformance.rs`, `tests/scripts.rs`, `tests/libraries.rs`) and `bmux_html_view`.
+
+**Works**
+
+* Text: paragraphs, headings, `strong`/`b`, `em`/`i`, `u`, `s`/`del`, links, `br`,
+  `text-transform`, `font-weight` (600 and up is bold), `font-style`, underline and
+  line-through, `text-align`, colors (with `var()`, `calc()`, `clamp()`, `min()`),
+  `white-space` (`pre`, `nowrap`, `pre-wrap`), `text-overflow: ellipsis` (`…` in the last
+  cell), CJK and emoji at their terminal widths.
+* Lists: `ul`/`ol` markers (disc, circle, square, string markers), nested lists, `start`,
+  `reversed`, `value`, the `type` attribute, and the `decimal`, `decimal-leading-zero`,
+  `lower`/`upper-alpha`, `lower`/`upper-roman` and `lower-greek` styles; `dl`.
+* `<details>`/`<summary>`: the summary behind a `▸`/`▾` marker; a closed card shows only its
+  summary; a click on the summary (or `enter` on a focused one) toggles `open` and fires
+  `toggle`.
+* Boxes: block, flex (`wrap`, `gap`, `justify-content`, `align-items`, `flex-direction`,
+  `flex` ratios), grid (`repeat(auto-fit, minmax(…))`, fractions, spans, line placement,
+  `grid-template-areas`), margins, padding and gaps rounded to whole cells, `position`
+  relative and absolute.
+* Borders: solid, dashed, dotted and double lines with per-edge colors. Edges 4px and thicker
+  (`thick`, `.4em`) draw heavy lines (`━`, `┃`) that join thin edges with mixed corners (`┍`);
+  corners with a radius are rounded (`╭`) where both edges are thin. A `fieldset` edge runs
+  through its `legend`.
+* Backgrounds: colors on boxes and inline text; translucent colors blend with the backgrounds
+  beneath them, or with the terminal theme's background.
+* Tables: header cells, `colspan`, `rowspan`, borders drawn as one joined grid, cell
+  backgrounds and striping.
+* `hr` as one line. A borderless filled box thinner than half a row (a `height: 1px` divider,
+  a `6px` bar) takes a row and draws as a line in its color, heavy from 3px.
+* Forms: text fields, placeholders, `textarea`, checkboxes and radios (`[x]`, `(•)`), range
+  sliders, `select`, buttons. Labels toggle their control and `:checked` selectors follow, so
+  CSS-only tabs and toggles work.
+* `::before`/`::after` with string content and `attr()`.
+* Images (PNG, JPEG, GIF first frame, SVG), inline `<svg>` and `<canvas>` (Canvas 2D) as
+  terminal images; without graphics, alt text, the caption or a labelled box.
+* Scripts: DOM changes, event handlers and listeners, timers, `requestAnimationFrame`,
+  `localStorage`, Chart.js and D3; Mermaid diagrams (`<pre class="mermaid">`).
+* `overflow: hidden`, `auto` and `scroll` clip a box's content, its own text included.
+* `hidden`, `display: none` (form controls included) and `visibility: hidden`.
+
+**Works degraded**
+
+* Font sizes, `small`, `sub`/`sup`, `letter-spacing` and font families: one cell per
+  character in the terminal's font; headings are styled, not larger.
+* Gradient backgrounds: one color, the average of the stops.
+* Faint translucent backgrounds (under half opacity) over an unknown terminal background are
+  left out.
+* A heavy edge's corners are square, even with a radius.
+* Lengths round to whole cells, so nearby lengths (`.4em`, `.6em`) can land the same.
+* Animations, transitions and `:hover`: the current state is painted.
+* Scroll containers (`overflow: auto` with a height) clip without scrolling.
+* `position: sticky` lays out in place; `fixed` is placed against the page's first screen and
+  scrolls with it.
+* `opacity` is ignored.
+
+**Does not work**
+
+* CSS counters (`counter()` in `content`), `quotes` (`open-quote`), and `::marker` content:
+  generated text is limited to strings and `attr()`.
+* Floats: floated boxes stack as blocks.
+* Table `<caption>`.
+* `<progress>` and `<meter>`.
+* `outline`.
+* Alt text of a broken image that has no size.
+* Borders and padding on inline elements (a `span` badge): use `display: inline-block`.
+* An element hidden with `display: none` between inline siblings, in a box that also holds
+  blocks, breaks the line where it sits.
+
 ## Guide sections
 
 HTML sections of a guided review ([Guided Review](code-review-guide.md#html-sections)) run on the
