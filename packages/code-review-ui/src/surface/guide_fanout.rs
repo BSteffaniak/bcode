@@ -223,12 +223,19 @@ pub(super) struct FanOutUi {
 
 impl ReviewSurface {
     /// Tell the screen the assistant's conversation and whether its turn runs.
-    pub fn set_assistant(&mut self, session: Option<&str>, working: bool) {
+    pub fn set_assistant(&mut self, session: Option<&str>, working: bool, host: &UiContext) {
         let fan = &mut self.guide.fan_out;
+        let ended = fan.assistant_working
+            && !working
+            && fan.assistant.as_deref() == session
+            && session.is_some();
         if fan.assistant.as_deref() != session {
             fan.assistant = session.map(str::to_owned);
         }
         fan.assistant_working = working;
+        if ended && let Some(session) = session {
+            self.complete_pages(session, host);
+        }
     }
 
     /// Tell the screen the guide messages (by ticket) whose turn ended.

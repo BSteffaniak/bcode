@@ -443,6 +443,10 @@ pub struct Assistant {
     /// Finished tool calls already applied, per followed session.
     applied: BTreeMap<String, BTreeSet<String>>,
     finished: Vec<(String, String)>,
+    /// Page tool calls already handed out, by session (tool call id and page version).
+    pages_seen: BTreeMap<String, BTreeSet<(String, u32)>>,
+    /// Pages finished page tool calls wrote, not handed out yet: (session, page).
+    finished_pages: Vec<(String, Arc<bcode_page_models::PageRef>)>,
     /// A message to send again with a fresh snapshot (its request-only context was lost).
     resend: Option<(String, TurnRequest)>,
     /// The connection providing the app's tools and agent profile, once asked for.
@@ -541,6 +545,8 @@ impl Assistant {
             shown: Cell::new((0, 0)),
             applied: BTreeMap::new(),
             finished: Vec::new(),
+            pages_seen: BTreeMap::new(),
+            finished_pages: Vec::new(),
             resend: None,
             tools: None,
             tools_asked: false,
@@ -2136,6 +2142,22 @@ impl Assistant {
                 _ => None,
             })
             .collect();
+        // Pages are handed out even when the session is first followed: attaching them is
+        // idempotent, and pages written while the app was closed attach this way.
+        let seen = self.pages_seen.entry(session.clone()).or_default();
+        for item in state.feed.turns.iter().flat_map(|turn| &turn.items) {
+            if let crate::agent::feed::FeedItem::Tool(tool) = item
+                && tool.state == crate::agent::feed::ToolState::Done
+                && let Some(page) = &tool.page
+            {
+                let key = (tool.id.clone(), page.version.map_or(0, |version| version.0));
+                if seen.insert(key) {
+                    self.finished_pages
+                        .push((session.clone(), Arc::clone(page)));
+                }
+            }
+        }
+        self.pages_seen.retain(|known, _| *known == session);
         let first = !self.applied.contains_key(&session);
         let applied = self.applied.entry(session.clone()).or_default();
         let mut kept = BTreeSet::new();
@@ -2149,6 +2171,12 @@ impl Assistant {
         // Calls that left the observed window never come back.
         *applied = kept;
         self.applied.retain(|known, _| *known == session);
+    }
+
+    /// Pages finished page tool calls of the active session wrote, not handed out yet, oldest
+    /// first, with the session.
+    pub fn take_finished_pages(&mut self) -> Vec<(String, Arc<bcode_page_models::PageRef>)> {
+        std::mem::take(&mut self.finished_pages)
     }
 
     /// Finished `code_review.*` calls (name, JSON arguments) not handed out yet, oldest first.

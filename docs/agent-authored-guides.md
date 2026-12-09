@@ -79,7 +79,6 @@ link; links that *look like* code links but do not resolve are marked broken.
 path/to/file.rs                       a file in the review (no range)
 path/to/file.rs#L40                   line 40
 path/to/file.rs#L40-L58               lines 40 to 58 (also #L40-58, #L40:L58, GitHub's #L40C3-L58C9)
-path/to/file.rs:40  path/to/file.rs:40-58   the same, as editors print them
 path/to/file.rs@<rev>#L40-L58         pinned to a revision
 path/to/file.rs@base#L40-L58          the old side (before the change)
 path/to/file.rs@head#L40-L58          the new side (explicitly)
@@ -88,13 +87,18 @@ path/to/file.rs?layer=69203#L40       the file in one layer (also pr=69203, sour
 https://github.com/<owner>/<repo>/blob/<sha-or-ref>/<path>#L40-L58
 ```
 
-* **Path.** Relative to the repository root. A leading `./` or `/` is dropped, `\` becomes `/`,
-  percent-escapes are decoded, `.` segments are removed; a path with a `..` segment, a scheme
+* **Path.** Relative to the repository root. An `@` that starts a path segment
+  (`node_modules/@types/x.d.ts`) is part of the path, not a revision. A leading `./` or `/` is
+  dropped, `\` becomes `/`, percent-escapes are decoded, `.` segments are removed; a path with a `..` segment, a scheme
   other than the GitHub form, or an empty path is not a file link. Matching is exact and
   case-sensitive. When the exact path is not in the review or the repository, a path that is the
   unique suffix of a changed file of the review (`lib.rs` for `src/parse/lib.rs`) is used, and
   the link records that it was completed. Several candidates are ambiguous and the link is
   broken, listing them.
+* **Not file links:** a fragment other than a line range (`guide.html#install`), any URL with a
+  scheme other than the GitHub form, and protocol-relative URLs. `path:40` is not accepted: a
+  path without a directory followed by `:` reads as a URL scheme and is dropped when the page is
+  sanitized.
 * **Query and fragment** may come in either order (`?side=old#L4` and `#L4?side=old`). Unknown
   query parameters are ignored.
 * **Side.** The new side by default. `?side=old` or `@base` is the old side; `?side=new` or
@@ -263,7 +267,7 @@ suggestions), so every rule is tested without a repository.
   broken. A link pinned with `@<sha>` is checked against that revision's content.
 * **Broken links** are never dropped: a broken file link keeps its badge with `⚠` and the problem
   as its title, other broken links get the visible `⚠` mark.
-* **Trust summary.** The pane's status line for a pages guide reads
+* **Trust summary.** A row under the panel's banner for a pages guide reads
   `links 41 · 38 ok · 2 changed · 1 broken` (`ok` counts resolved and verified links; verified
   excerpts are also counted as `◈ 12`), replacing the citation counts of pipeline guides.
 * **Browser view and export.** `Guide: Open in browser` and export serve the guide as one

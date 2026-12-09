@@ -166,6 +166,7 @@ mod guide;
 mod guide_assist;
 mod guide_fanout;
 mod guide_lifecycle;
+mod guide_pages;
 mod guide_review;
 mod guide_share;
 mod history;
@@ -190,6 +191,7 @@ pub use guide::{GUIDE_PANE_ID, GUIDE_SCOPE, PEEK_ID};
 pub use guide_assist::{GUIDE_TAB_VIEW_ID, GuideShowOutcome, WALKTHROUGH, WALKTHROUGH_DIRECTIONS};
 pub use guide_fanout::{FanOutDone, FanOutRequest, FanOutRun, Prepared};
 pub use guide_lifecycle::LifecycleDone;
+pub use guide_pages::PagesAttached;
 pub use guide_review::GuideReviewDone;
 pub use review_tools::{REVIEW_LIST_TOOLS, ToolsResult};
 
@@ -2318,16 +2320,15 @@ impl ReviewSurface {
             Message::Guide { generation, result } => self.apply_guide(generation, result),
             Message::Peek { citation, result } => self.apply_peek(&citation, result),
             Message::GuideStopped(result) => self.guide_stop_written(result),
+            Message::PagesAttached(done) => self.pages_attached(done),
+            Message::PagesCompleted => self.reload_guide(),
             Message::GuideReview(done) => self.guide_review_done(*done),
             Message::GuideLifecycle(done) => self.apply_guide_lifecycle(*done),
             Message::GuideExported(result) => self.guide_exported(result),
             Message::GuideOpened(result) => self.guide_opened(result),
             Message::GuideFanOut(done) => self.fan_out_done(*done, host),
             Message::ExchangeHistory { found, searched } => {
-                self.exchange_threads.found.extend(found);
-                self.exchange_threads.asked.extend(searched);
-                // Recover with what was found at the next poll.
-                self.exchange_threads.at = None;
+                self.exchange_threads.note_history(found, searched);
             }
             Message::History(result) => {
                 self.apply_history(result);

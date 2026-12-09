@@ -155,6 +155,20 @@ impl HtmlBody {
         anchor: Option<String>,
         palette: &bcode_page::style::PagePalette,
     ) -> Self {
+        Self::of_page(section, body, badge, anchor, palette, None)
+    }
+
+    /// [`Self::new`] for a section that is an attached page (`source`): the body runs under
+    /// the page's own policy and loads its libraries.
+    #[must_use]
+    pub fn of_page(
+        section: &str,
+        body: &str,
+        badge: &dyn Fn(&str) -> Option<bcode_code_review::guide::html::CiteBadge>,
+        anchor: Option<String>,
+        palette: &bcode_page::style::PagePalette,
+        source: Option<&PageRef>,
+    ) -> Self {
         let html = bcode_page::style::apply(
             &bcode_code_review::guide::html::render(body, badge, CiteLinks::Bcode),
             palette,
@@ -165,12 +179,12 @@ impl HtmlBody {
             page_id: page_id(section),
             version: None,
             title: Some(format!("Guide section {section}")),
-            policy: PagePolicy::default(),
+            policy: source.map_or_else(PagePolicy::default, |source| source.policy.clone()),
             fallback_text: text.clone(),
             html: Some(html.clone()),
             html_digest: digest.clone(),
-            libraries: Vec::new(),
-            library_artifact: None,
+            libraries: source.map_or_else(Vec::new, |source| source.libraries.clone()),
+            library_artifact: source.and_then(|source| source.library_artifact.clone()),
         };
         Self {
             key: format!("{section}@{}", digest.get(..16).unwrap_or(&digest)),
@@ -212,6 +226,10 @@ pub enum BodyLink {
     Web(String),
     /// Show this guide (a stack map's layer).
     Guide(bcode_page::components::GuideTarget),
+    /// Show this layer of the stack (a page's pull request link): its number and source.
+    Layer(u64, Option<String>),
+    /// Show this section of the guide, at this anchor (a page's link to a page or heading).
+    Section(String, Option<String>),
 }
 
 /// What the link under document cell `point` of `snapshot` does, if any.
@@ -235,6 +253,12 @@ pub fn link_target(href: &str) -> Option<BodyLink> {
     }
     if let Some(target) = bcode_page::components::guide_of_href(href) {
         return Some(BodyLink::Guide(target));
+    }
+    if let Some((number, source)) = bcode_code_review::guide::pages::layer_of_href(href) {
+        return Some(BodyLink::Layer(number, source));
+    }
+    if let Some((section, anchor)) = bcode_code_review::guide::pages::section_of_href(href) {
+        return Some(BodyLink::Section(section, anchor));
     }
     let lower = href.trim().to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://"))

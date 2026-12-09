@@ -86,6 +86,10 @@ pub enum Message {
     },
     /// How many guide versions a stopped turn was writing were marked stopped, or why not.
     GuideStopped(Result<usize, String>),
+    /// Pages the assistant wrote were attached to the review's pages guide.
+    PagesAttached(super::surface::PagesAttached),
+    /// The pages guide version a finished turn wrote was completed.
+    PagesCompleted,
     /// A guide review action (reviewed, comment, expand, ask, promote, discard,
     /// restructure) finished.
     GuideReview(Box<super::surface::GuideReviewDone>),

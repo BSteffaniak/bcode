@@ -77,6 +77,8 @@ pub struct ToolLine {
     pub output: Vec<String>,
     /// Lines of the whole output.
     pub total_lines: usize,
+    /// The page a finished page tool call wrote (its `bcode.page` artifact).
+    pub page: Option<std::sync::Arc<bcode_page_models::PageRef>>,
 }
 
 /// One item of a turn, in session order.
@@ -448,6 +450,7 @@ fn feed_item(item: &TranscriptViewItem) -> Option<FeedItem> {
             state: ToolState::Running,
             output: Vec::new(),
             total_lines: 0,
+            page: None,
         })),
         TranscriptViewItemKind::SystemMessage { message } => (!message.text.trim().is_empty())
             .then(|| FeedItem::Notice(bounded(message.text.trim(), MAX_TEXT_BYTES))),
@@ -502,7 +505,21 @@ fn tool_line(tool: &ToolInvocationView) -> ToolLine {
         state,
         output,
         total_lines,
+        page: page_of(tool),
     }
+}
+
+/// The page a finished tool call's `bcode.page` artifact carries.
+fn page_of(tool: &ToolInvocationView) -> Option<std::sync::Arc<bcode_page_models::PageRef>> {
+    let Some(ToolResultView::Artifact { artifact }) = &tool.result else {
+        return None;
+    };
+    let artifact = &artifact.artifact;
+    (artifact.schema == bcode_page_models::PAGE_ARTIFACT_SCHEMA
+        && artifact.schema_version == bcode_page_models::PAGE_ARTIFACT_SCHEMA_VERSION)
+        .then(|| serde_json::from_value(artifact.metadata.clone()).ok())
+        .flatten()
+        .map(std::sync::Arc::new)
 }
 
 /// The last [`MAX_OUTPUT_LINES`] non-trailing-blank lines of `output`, and the line count.

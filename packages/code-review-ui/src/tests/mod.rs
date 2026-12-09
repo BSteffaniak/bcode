@@ -22,6 +22,7 @@ mod guide_assistant;
 mod guide_fanout;
 mod guide_html;
 mod guide_lifecycle;
+mod guide_pages;
 mod guide_review;
 mod guide_share;
 mod interaction;

@@ -10,8 +10,8 @@ use bcode_code_review::guide::freshness::GuideFreshness;
 use bcode_code_review_models::{
     Citation, CitationRelation, Freshness, GuideRecord, GuideSectionMark, GuideStatus, GuideThread,
     GuideThreadStatus, GuideVersion, GuideVersionRecord, GuideVersionSummary, ReviewGuide,
-    ReviewLineInterval, ReviewLineSide, RevisionRef, Section, SectionKind, SectionState,
-    Verification,
+    ReviewLineInterval, ReviewLineSide, RevisionRef, SECTION_PART_SEPARATOR, Section, SectionKind,
+    SectionState, Verification,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,6 +47,8 @@ pub struct GuideLoaded {
     pub threads: Vec<GuideThread>,
     /// The versions of the guide shown, oldest first.
     pub versions: Vec<GuideVersionSummary>,
+    /// The pages attached to the version shown, for a pages guide.
+    pub pages: Vec<bcode_code_review_models::GuidePage>,
 }
 
 /// Keys the guide's banners name (empty when unbound).
@@ -200,6 +202,23 @@ pub struct ActiveGuide {
     pub viewed: BTreeSet<(String, String)>,
     /// Keys the banners name.
     pub keys: GuideKeys,
+    /// The pages of a pages guide, by section id: their policy and libraries.
+    pub pages: BTreeMap<String, std::sync::Arc<bcode_page_models::PageRef>>,
+}
+
+/// The trust summary of a pages guide: how its links resolved and whether their code changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkTrust {
+    /// Review links of the pages (citations and navigation links).
+    pub links: usize,
+    /// Links that resolved and whose code did not change.
+    pub ok: usize,
+    /// Citations whose excerpt checked out.
+    pub verified: usize,
+    /// Citations whose code changed since the page was written.
+    pub changed: usize,
+    /// Links that name nothing in the review.
+    pub broken: usize,
 }
 
 impl ActiveGuide {
@@ -246,7 +265,42 @@ impl ActiveGuide {
             threads: Vec::new(),
             viewed: BTreeSet::new(),
             keys: GuideKeys::default(),
+            pages: BTreeMap::new(),
         }
+    }
+
+    /// Whether the version shown is a pages guide's.
+    #[must_use]
+    pub fn is_pages(&self) -> bool {
+        bcode_code_review::assistant::guide_pages::is_pages_version(&self.version)
+    }
+
+    /// The trust summary of the pages' links.
+    #[must_use]
+    pub fn link_trust(&self) -> LinkTrust {
+        let mut trust = LinkTrust::default();
+        for (id, citation) in &self.version.citations {
+            trust.links += 1;
+            if self.freshness(id).is_some_and(Freshness::is_stale) {
+                trust.changed += 1;
+            } else if matches!(citation.verification, Verification::Problem { .. })
+                || matches!(self.freshness(id), Some(Freshness::Gone))
+            {
+                trust.broken += 1;
+            } else {
+                trust.ok += 1;
+                if citation.verification.is_verified() {
+                    trust.verified += 1;
+                }
+            }
+        }
+        for section in bcode_code_review_models::all_sections(&self.version.outline) {
+            let other = bcode_code_review::guide::pages::other_links(&section.body);
+            trust.links += other.resolved + other.broken;
+            trust.ok += other.resolved;
+            trust.broken += other.broken;
+        }
+        trust
     }
 
     /// The open ask threads about section `id`, oldest first.
@@ -374,19 +428,28 @@ impl ActiveGuide {
             .count()
     }
 
-    /// The section to show for citation `id`: the selected section when it cites it, else the
-    /// first section in reading order that does.
+    /// The entry to show for citation `id`, the most specific one citing it: the selected
+    /// entry's part that cites it, the selected entry, else the first part entry (a page's
+    /// heading) citing it, else the first entry in reading order that does.
     #[must_use]
     pub fn entry_citing(&self, id: &str) -> Option<usize> {
-        if self
-            .current()
-            .is_some_and(|entry| entry.citations.iter().any(|cited| cited == id))
-        {
-            return Some(self.selected);
+        let cites = |entry: &SectionEntry| entry.citations.iter().any(|cited| cited == id);
+        let is_part = |entry: &SectionEntry| entry.id.contains(SECTION_PART_SEPARATOR);
+        if let Some(current) = self.current().filter(|entry| cites(entry)) {
+            if is_part(current) {
+                return Some(self.selected);
+            }
+            let prefix = format!("{}{SECTION_PART_SEPARATOR}", current.id);
+            return self
+                .entries
+                .iter()
+                .position(|entry| entry.id.starts_with(&prefix) && cites(entry))
+                .or(Some(self.selected));
         }
         self.entries
             .iter()
-            .position(|entry| entry.citations.iter().any(|cited| cited == id))
+            .position(|entry| is_part(entry) && cites(entry))
+            .or_else(|| self.entries.iter().position(cites))
     }
 
     /// Citations covering `line` on `side` of `path` (in source `source_id`), first badge first.
@@ -718,6 +781,11 @@ impl GuideState {
             let mut active =
                 ActiveGuide::new(guide.guide, version.version, loaded.marks, loaded.freshness);
             active.threads = loaded.threads;
+            active.pages = loaded
+                .pages
+                .into_iter()
+                .map(|page| (page.section_id, std::sync::Arc::new(page.page)))
+                .collect();
             active.viewed = viewed;
             active.keys = keys;
             if let Some(index) =

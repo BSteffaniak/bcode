@@ -33,6 +33,18 @@ pub enum StrategyChoice {
     FanOut,
 }
 
+/// How "walk me through this review" writes a guide (`guide.mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuideMode {
+    /// An ordinary agent task writes HTML pages attached to the review, linking code with
+    /// plain hyperlinks (see `docs/agent-authored-guides.md`).
+    #[default]
+    Pages,
+    /// The structured guide tools: `guide.plan`, `guide.start`, `guide.write` and the fan-out.
+    Pipeline,
+}
+
 /// When a verifier pass runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +129,8 @@ pub struct TemplateConfig {
 /// The `guide` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuideConfig {
+    /// How "walk me through this review" writes a guide.
+    pub mode: GuideMode,
     /// How guides are written.
     pub strategy: StrategyChoice,
     /// How deep a guide goes.
@@ -168,6 +182,7 @@ pub struct GuideConfig {
 impl Default for GuideConfig {
     fn default() -> Self {
         Self {
+            mode: GuideMode::default(),
             strategy: StrategyChoice::default(),
             depth: GuideDepth::default(),
             single_max_files: 40,
@@ -195,6 +210,7 @@ impl Default for GuideConfig {
 
 /// Keys of the `guide` table.
 const KEYS: &[&str] = &[
+    "mode",
     "base_agent",
     "strategy",
     "depth",
@@ -241,6 +257,7 @@ impl GuideConfig {
             table,
             problems: &mut problems,
         };
+        read.set("mode", &mut config.mode);
         read.set("strategy", &mut config.strategy);
         read.set("depth", &mut config.depth);
         read.set_bounded("single_max_files", &mut config.single_max_files, 1, 100_000);
@@ -393,6 +410,17 @@ mod tests {
         let (config, problems) = GuideConfig::from_value(None);
         assert_eq!(config, GuideConfig::default());
         assert_eq!(problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn guides_are_pages_unless_the_pipeline_is_chosen() {
+        assert_eq!(GuideConfig::default().mode, GuideMode::Pages);
+        let (config, problems) = GuideConfig::from_value(Some(&json!({"mode": "pipeline"})));
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(config.mode, GuideMode::Pipeline);
+        let (config, problems) = GuideConfig::from_value(Some(&json!({"mode": "slides"})));
+        assert_eq!(config.mode, GuideMode::Pages);
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 
     #[test]

@@ -79,6 +79,10 @@ pub enum PanelClick {
     Web(String),
     /// Show this guide, from a stack map's layer.
     Guide(bcode_page::components::GuideTarget),
+    /// Show this stack layer (number and source), from a page's pull request link.
+    Layer(u64, Option<String>),
+    /// Show this section at this anchor, from a page's link to a page or heading.
+    SectionAnchor(String, Option<String>),
     /// The previous section.
     Previous,
     /// The next section.
@@ -677,6 +681,10 @@ impl<'a> GuidePanelView<'a> {
                     BodyLink::File(path, line) => Some(PanelClick::File(path, line)),
                     BodyLink::Web(url) => Some(PanelClick::Web(url)),
                     BodyLink::Guide(target) => Some(PanelClick::Guide(target)),
+                    BodyLink::Layer(number, source) => Some(PanelClick::Layer(number, source)),
+                    BodyLink::Section(section, anchor) => {
+                        Some(PanelClick::SectionAnchor(section, anchor))
+                    }
                 }
             }
         }
@@ -1666,7 +1674,14 @@ fn html_body(
             class,
         })
     };
-    HtmlBody::new(&section.id, &section.body, &badge, part, palette)
+    HtmlBody::of_page(
+        &section.id,
+        &section.body,
+        &badge,
+        part,
+        palette,
+        active.pages.get(&section.id).map(AsRef::as_ref),
+    )
 }
 
 /// A markdown section body as the panel shows it: its markdown with citation badges, and each

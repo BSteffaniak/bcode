@@ -50,6 +50,16 @@ pub(super) struct ExchangeThreads {
     pub(super) asked: std::collections::BTreeSet<String>,
 }
 
+impl ExchangeThreads {
+    /// Note what a search of the sessions' earlier messages found; the threads are recovered
+    /// with it at the next poll.
+    pub(super) fn note_history(&mut self, found: Vec<(String, String)>, searched: Vec<String>) {
+        self.found.extend(found);
+        self.asked.extend(searched);
+        self.at = None;
+    }
+}
+
 /// History pages of a session searched for the threads of its earlier questions.
 const EXCHANGE_HISTORY_PAGES: usize = 8;
 

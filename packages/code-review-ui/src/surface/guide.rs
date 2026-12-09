@@ -26,9 +26,10 @@ use bcode_code_review::document::{FileLoad, FileRef, ItemKey, ReviewItem};
 use bcode_code_review::guide::config::Markers;
 use bcode_code_review_models::{
     CitationRelation, GetGuideVersionRequest, GetGuideVersionResponse, GuideRecord, GuideScope,
-    ListGuideSectionMarksRequest, ListGuideSectionMarksResponse, ListGuideThreadsRequest,
-    ListGuideVersionsRequest, ListReviewGuidesRequest, ListReviewGuidesResponse, ResolvedSource,
-    ReviewLineInterval, ReviewLineSide, ReviewSourceKind, RevisionRef,
+    ListGuidePagesRequest, ListGuideSectionMarksRequest, ListGuideSectionMarksResponse,
+    ListGuideThreadsRequest, ListGuideVersionsRequest, ListReviewGuidesRequest,
+    ListReviewGuidesResponse, ResolvedSource, ReviewLineInterval, ReviewLineSide, ReviewSourceKind,
+    RevisionRef,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::geometry::Rect;
@@ -251,6 +252,12 @@ async fn read_guide(
         .await
         .map_err(|error| error.message)?;
     let guides = listed.guides;
+    let pages_mode =
+        services.guide_config().mode == bcode_code_review::guide::config::GuideMode::Pages;
+    let preferred = match preferred {
+        None if !newest && pages_mode => pages_guide_id(&services, &scope, &guides).await,
+        preferred => preferred,
+    };
     let chosen = choose_guide(&guides, preferred.as_deref(), newest, &context);
     let Some(chosen) = chosen else {
         return Ok(Box::new(GuideLoaded {
@@ -260,6 +267,7 @@ async fn read_guide(
             freshness: None,
             threads: Vec::new(),
             versions: Vec::new(),
+            pages: Vec::new(),
         }));
     };
     let guide_id = chosen.guide.guide_id.clone();
@@ -283,6 +291,7 @@ async fn read_guide(
             freshness: None,
             threads: Vec::new(),
             versions,
+            pages: Vec::new(),
         }));
     };
     let marks: ListGuideSectionMarksResponse = services
@@ -301,6 +310,7 @@ async fn read_guide(
         .await
         .map_err(|error| error.message)?
         .threads;
+    let pages = read_pages(&services, &scope, &version.version).await?;
     let data = services.data();
     let repo = scope.repo_path.clone();
     let shown = version.version.clone();
@@ -329,6 +339,7 @@ async fn read_guide(
         freshness,
         threads,
         versions,
+        pages,
     }))
 }
 
@@ -358,6 +369,49 @@ fn assessed_groups(
 
 /// Read version `wanted` of `guide_id`, or its current version when `wanted` is absent or
 /// the guide does not have it.
+/// The pages attached to `version`, for a pages guide's version; none otherwise.
+async fn read_pages(
+    services: &ReviewServices,
+    scope: &NoteScope,
+    version: &bcode_code_review_models::GuideVersion,
+) -> Result<Vec<bcode_code_review_models::GuidePage>, String> {
+    if !bcode_code_review::assistant::guide_pages::is_pages_version(version) {
+        return Ok(Vec::new());
+    }
+    Ok(services
+        .call(ListGuidePagesRequest {
+            repo_path: scope.repo_path.clone(),
+            guide_id: version.guide_id.clone(),
+            version: Some(version.version),
+        })
+        .await
+        .map_err(|error| error.message)?
+        .pages)
+}
+
+/// The review's pages guide among `guides`: the most recently changed whole-review guide whose
+/// current version is a pages version.
+async fn pages_guide_id(
+    services: &ReviewServices,
+    scope: &NoteScope,
+    guides: &[GuideRecord],
+) -> Option<String> {
+    for record in guides
+        .iter()
+        .filter(|record| record.guide.scope == GuideScope::Review)
+    {
+        let Ok(found) = read_version(services, scope, &record.guide.guide_id, None).await else {
+            continue;
+        };
+        if found.version.is_some_and(|version| {
+            bcode_code_review::assistant::guide_pages::is_pages_version(&version.version)
+        }) {
+            return Some(record.guide.guide_id.clone());
+        }
+    }
+    None
+}
+
 async fn read_version(
     services: &ReviewServices,
     scope: &NoteScope,
@@ -643,6 +697,9 @@ impl ReviewSurface {
         let extra = self.guide_review_lines();
         self.guide.model.detail.extend(extra);
         self.guide.model.progress = self.fan_out_rows();
+        if let Some(trust) = self.pages_trust_row() {
+            self.guide.model.progress.insert(0, trust);
+        }
         self.guide.model.revision = self
             .guide
             .model
@@ -786,6 +843,84 @@ impl ReviewSurface {
         self.set_status("showing the layer's guide", StatusSeverity::Info);
     }
 
+    /// The trust summary row of a pages guide: how its links resolved and whether their code
+    /// changed since (`links 41 · 38 ok · ◈12 · 2 changed · 1 broken`).
+    fn pages_trust_row(&self) -> Option<(Line, Line)> {
+        let active = self
+            .guide
+            .state
+            .active
+            .as_ref()
+            .filter(|active| active.is_pages())?;
+        let trust = active.link_trust();
+        let theme = &self.theme;
+        let mut spans = vec![
+            Span::styled(format!("links {}", trust.links), theme.muted),
+            Span::styled(format!(" · {} ok", trust.ok), theme.guide.badge),
+            Span::styled(
+                format!(" · {}{}", theme.icons.guide_verified, trust.verified),
+                theme.guide.badge,
+            ),
+        ];
+        let style = |count: usize| {
+            if count > 0 {
+                theme.guide.problem
+            } else {
+                theme.muted
+            }
+        };
+        spans.push(Span::styled(
+            format!(" · {} changed", trust.changed),
+            style(trust.changed),
+        ));
+        spans.push(Span::styled(
+            format!(" · {} broken", trust.broken),
+            style(trust.broken),
+        ));
+        Some((Line::from_spans(spans), Line::default()))
+    }
+
+    /// Show the stack layer a page's pull request link names.
+    fn show_linked_layer(&mut self, number: u64, source: Option<String>) {
+        let labels = self.layer_labels();
+        let found = source
+            .filter(|source| labels.contains_key(source))
+            .or_else(|| {
+                labels
+                    .iter()
+                    .find(|(_, label)| label.number == number)
+                    .map(|(source, _)| source.clone())
+            });
+        let Some(source) = found else {
+            self.set_status(
+                format!("#{number} is not a layer of this review"),
+                StatusSeverity::Info,
+            );
+            return;
+        };
+        self.show_stack_layer(Some(&source));
+        self.set_status(format!("showing #{number}"), StatusSeverity::Info);
+    }
+
+    /// Select the guide entry of `section` at `anchor` (its heading's part), else the section.
+    fn show_section_anchor(&mut self, section: &str, anchor: Option<&str>) {
+        let Some(active) = self.guide.state.active.as_ref() else {
+            return;
+        };
+        let part = anchor.map(|anchor| bcode_code_review_models::part_entry_id(section, anchor));
+        let index = part
+            .and_then(|part| active.entries.iter().position(|entry| entry.id == part))
+            .or_else(|| active.entries.iter().position(|entry| entry.id == section));
+        match index {
+            Some(index) => self
+                .guide
+                .clicks
+                .borrow_mut()
+                .push(PanelClick::Section(index)),
+            None => self.set_status("the guide has no such page", StatusSeverity::Info),
+        }
+    }
+
     /// The review's stack layers by source id: pull request number and title.
     pub(super) fn layer_labels(&self) -> crate::guide::state::LayerLabels {
         let mut labels = crate::guide::state::LayerLabels::new();
@@ -821,6 +956,29 @@ impl ReviewSurface {
         };
         let icons = &self.theme.icons;
         let counts = active.counts();
+        if active.is_pages() {
+            let trust = active.link_trust();
+            let status = format!(
+                "{}{}/{}  links {} · {} ok · {}{} · {} changed · {} broken",
+                icons.viewed,
+                counts.reviewed,
+                counts.sections,
+                trust.links,
+                trust.ok,
+                icons.guide_verified,
+                trust.verified,
+                trust.changed,
+                trust.broken,
+            );
+            return (
+                format!(
+                    "Guide · v{} · {}",
+                    active.version.version,
+                    self.guide_display_title(&active.guide)
+                ),
+                status,
+            );
+        }
         let mut status = format!(
             "{}{}/{}  {}{}/{}",
             icons.viewed,
@@ -1599,6 +1757,18 @@ impl ReviewSurface {
                         .borrow_mut()
                         .push(PanelClick::Guide(target));
                 }
+                GuideActivation::Link(BodyLink::Layer(number, source)) => {
+                    self.guide
+                        .clicks
+                        .borrow_mut()
+                        .push(PanelClick::Layer(number, source));
+                }
+                GuideActivation::Link(BodyLink::Section(section, anchor)) => {
+                    self.guide
+                        .clicks
+                        .borrow_mut()
+                        .push(PanelClick::SectionAnchor(section, anchor));
+                }
                 GuideActivation::Message(message) => {
                     self.link
                         .requests
@@ -1663,6 +1833,10 @@ impl ReviewSurface {
                 }
                 PanelClick::File(path, line) => self.guide_open_file(&path, line, host),
                 PanelClick::Guide(target) => self.show_linked_guide(&target),
+                PanelClick::Layer(number, source) => self.show_linked_layer(number, source),
+                PanelClick::SectionAnchor(section, anchor) => {
+                    self.show_section_anchor(&section, anchor.as_deref());
+                }
                 PanelClick::Web(url) => {
                     if let Err(error) = host.host().open_external(&url) {
                         self.set_status(

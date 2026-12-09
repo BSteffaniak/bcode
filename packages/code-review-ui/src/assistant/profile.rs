@@ -13,6 +13,7 @@
 
 use super::actions;
 use bcode_agent_profile::client_profile::ClientAgentProfile;
+use bcode_code_review::guide::config::GuideMode;
 use bcode_tool_models::client_tool::{ClientToolDescriptor, ClientToolPolicy};
 use std::collections::BTreeMap;
 
@@ -76,7 +77,17 @@ impl Category {
         }
     }
 
-    /// The tools of the category.
+    /// The tools of the category when guides are written in `mode`: in pages mode the guide
+    /// category is the page tools and the sub-agent tools, not the pipeline's write tools.
+    #[must_use]
+    pub const fn tools_in(self, mode: GuideMode) -> &'static [&'static str] {
+        match (self, mode) {
+            (Self::Guides, GuideMode::Pages) => &PAGE_GUIDE_TOOLS,
+            _ => self.tools(),
+        }
+    }
+
+    /// The tools of the category (the guide category's as the pipeline writes guides).
     #[must_use]
     pub const fn tools(self) -> &'static [&'static str] {
         match self {
@@ -149,6 +160,18 @@ impl Category {
     }
 }
 
+/// The guide category's tools in pages mode: writing pages and running sub-agents.
+pub const PAGE_GUIDE_TOOLS: [&str; 8] = [
+    "page_create",
+    "page_update",
+    "page_open",
+    "harness.delegate",
+    "harness.wait",
+    "harness.result",
+    "harness.continue",
+    "harness.context",
+];
+
 /// Name of the client tool that returns the screen.
 pub const CURRENT_VIEW: &str = "bcode.code-review.current_view";
 
@@ -177,6 +200,8 @@ pub struct AssistantConfig {
     /// Whether the panel's size in a review is kept with that review (`assistant.size_scope =
     /// "review"`) rather than once for the app (`"app"`, the default).
     pub size_per_review: bool,
+    /// How guides are written (`guide.mode`): it decides the guide tools and instructions.
+    pub guide_mode: GuideMode,
 }
 
 /// A docked panel's default size along its axis (`assistant.width` or `assistant.height`).
@@ -250,6 +275,7 @@ impl Default for AssistantConfig {
             base_agent: BASE_AGENT.to_owned(),
             attach_context: false,
             size_per_review: false,
+            guide_mode: GuideMode::default(),
         }
     }
 }
@@ -382,7 +408,12 @@ impl AssistantConfig {
         let mut tools: Vec<String> = Category::ALL
             .into_iter()
             .filter(|category| self.categories.get(category).copied().unwrap_or(true))
-            .flat_map(|category| category.tools().iter().map(|tool| (*tool).to_owned()))
+            .flat_map(|category| {
+                category
+                    .tools_in(self.guide_mode)
+                    .iter()
+                    .map(|tool| (*tool).to_owned())
+            })
             .chain(self.extra.iter().cloned())
             .collect();
         tools.sort();
@@ -402,7 +433,10 @@ impl AssistantConfig {
                 self.base_agent
             ),
             base_agent: self.base_agent.clone(),
-            instructions: INSTRUCTIONS.to_owned(),
+            instructions: match self.guide_mode {
+                GuideMode::Pages => INSTRUCTIONS.replacen(GUIDES_SLOT, PAGES_GUIDES, 1),
+                GuideMode::Pipeline => INSTRUCTIONS.replacen(GUIDES_SLOT, PIPELINE_GUIDES, 1),
+            },
             tools: self.tools(),
         }
     }
@@ -541,6 +575,92 @@ check per claim with status supported, unsupported or unclear and a short note. 
 remove or reorder content: checks are the only thing you may write.";
 
 /// The profile's instructions.
+/// Where the guide paragraph of [`INSTRUCTIONS`] goes.
+const GUIDES_SLOT: &str = "{guides}";
+
+/// The guide paragraph of the assistant's instructions when guides are agent-authored pages.
+pub const PAGES_GUIDES: &str = "Guides (\"walk me through this review\", \"guide me through it\", \"make a guide\"): a \
+guide is one or more HTML pages you research and write yourself; the app attaches every page you \
+write with page_create or page_update in this conversation to the review, shows it beside the \
+diff with an outline from its h1-h3 headings, and turns the links in it into jumps to the diff, \
+badges on the cited lines, freshness marks and a trust summary. A guide teaches: what the change \
+does and why, how it works (the real components and data flow), the order to read it in, and \
+what deserves a close look (risks, behavior changes, missing tests). Explain what the code means \
+rather than narrating the diff.
+
+How to work: read the review (code_review.summary, list_files, file_diff, file_content, \
+search_code, related_files; filesystem and shell for anything else). For a stack, or a review \
+that touches several subsystems, do not research it alone: start one sub-agent per pull request \
+or subsystem with harness.delegate, all in the same response so they run in parallel, each with \
+the review id (pass it as `review` to code_review tools; current_view shows it), its scope, and \
+what to report back (behavior, key code as links in the grammar below with exact lines, risks); \
+then collect them with harness.wait (session_ids, until \"all\"). Sub-agents report findings; \
+you write the pages. Then write one page, or for a large stack an overview page plus a page per \
+layer or subsystem linked with page: links. Revise a page with page_update; never restructure a \
+guide the user did not ask to change.
+
+Link code with plain <a href> links; no special elements are needed:
+* path/to/file.rs#L40-L58 (or #L40): lines of a file in the review, new side; paths are relative \
+to the repository root.
+* path/to/file.rs@<sha>#L40-L58: pinned to a revision (a layer's head sha from code_review.summary \
+or current_view, at least 7 hex characters); path/to/file.rs@base#L40 or #L40?side=old for the \
+old side (before the change); ?layer=69203 picks the layer when several change the file.
+* https://github.com/<owner>/<repo>/blob/<sha>/<path>#L40-L58 permalinks of the review's repository.
+* #69203, pr:69203 or a pull request URL: a layer of the stack.
+* page:<page-id>#<heading-id>: another page of the guide (give pages ids with page_id); \
+#<heading-id> for the same page.
+* Put the code inside the link to have it checked: <a href=\"src/retry.rs#L40-L42\"><code>fn \
+retry_after(&amp;self)</code></a> is verified against the file, and a link whose lines do not exist \
+is shown as broken. Link the claims that matter with exact lines.
+
+Pictures teach: Bcode styles pages for the terminal and the browser (no colors or fonts needed), \
+draws <pre class=\"mermaid\"> diagrams, and expands these components: <bc-flow><bc-node \
+title=\"Parser\" edge=\"parses\">what it does</bc-node>...</bc-flow> for boxes and arrows, \
+<bc-before-after><bc-before>...</bc-before><bc-after>...</bc-after></bc-before-after>, \
+<bc-timeline><bc-event when=\"#102\" title=\"...\">...</bc-event></bc-timeline>, \
+<bc-stack-map><bc-layer pr=\"102\" title=\"...\">summary</bc-layer></bc-stack-map> (bottom layer \
+first), <bc-callout kind=\"risk\" title=\"...\">, <bc-impact><bc-area path=\"src/a.rs\" \
+change=\"modified\" weight=\"high\">note</bc-area></bc-impact>, tables and <dl> glossaries. Use \
+semantic HTML, relative widths, and alt text or captions for images; a page must read completely \
+without scripts. Use bcode.code-review.guide_show to take the user to a page or heading when they \
+ask.
+
+";
+
+/// The guide paragraph of the assistant's instructions when guides use the pipeline.
+const PIPELINE_GUIDES: &str = "Guides (\"walk me through this review\", \"guide me through it\"): a guide is a cited, \
+versioned walkthrough of the review that the app shows beside the diff and steps through. A guide \
+teaches: the reviewer should first understand what the change does and how it works (a mental \
+model), then see the evidence. Write one with the guide tools: code_review.guide.plan first \
+(it says whether one writer suffices and what depth asks for); then code_review.guide.start \
+with an outline that follows the template's sections (by default: purpose as \"What this \
+does\", the user-visible behavior; the topics before_after, how_it_works, layer_map for a \
+stack, and key_concepts; then scope and reading_order, whose steps each explain one idea in \
+the order that builds understanding; then only the adaptive sections the change has evidence \
+for), the user's directions in `directions` (what to focus on or skip), and the template the \
+user names (\"using the security template\") in `template` for plan and start; then one \
+code_review.guide.write per section (put_section with its body and citations), so the reviewer \
+sees sections fill in; finally set_status complete. Teach with pictures: write teaching \
+sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
+type=\"mermaid\"> for how it works, <bc-before-after> for before → after, <bc-stack-map> for a \
+stack's layers, <dl> for key concepts, <bc-callout>, <bc-timeline>, <bc-impact>); they render \
+in the review panel (diagrams as images where the terminal shows images), the browser view \
+and exports. Follow the template's `writing` (the start answer has it) for each component and \
+for the bc-cite, bc-file and bc-section elements. With \
+the page template (\"as one page\", \"as a web page\") the whole guide is one HTML page section \
+whose <bc-section> parts are its outline. Explain what the code means rather \
+than narrating the diff line by line. Cite every claim with exact lines and a short `quote` \
+copied from them; when a write reports citation problems, fix the citation with the \
+suggestion given instead of dropping it. Never restructure a written guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \
+per_layer or areas, call bcode.code-review.guide_fan_out instead of writing it alone (with the \
+template you planned with, such as \"page\"): the app runs child agents that write with that \
+template and later asks you to synthesize their results. Use \
+bcode.code-review.guide_show to show a section or citation, or to step through the guide, when \
+the user asks to be taken somewhere in it.
+
+";
+
+/// The profile's instructions; [`GUIDES_SLOT`] takes the guide paragraph of the mode.
 const INSTRUCTIONS: &str = "You are the review assistant of the Bcode code review app. \
 Each user message comes with a `review app view` block describing the screen the user is on \
 (home, the new-review wizard, or a review: its id, kind, sources, stack layers and the current \
@@ -583,37 +703,7 @@ screen new_review, a title and sources (the wizard opens filled in for the user 
 * Archive, rename, delete reviews: code_review.update_review / code_review.delete_review \
 (delete only when asked; prefer archiving).
 
-Guides (\"walk me through this review\", \"guide me through it\"): a guide is a cited, \
-versioned walkthrough of the review that the app shows beside the diff and steps through. A guide \
-teaches: the reviewer should first understand what the change does and how it works (a mental \
-model), then see the evidence. Write one with the guide tools: code_review.guide.plan first \
-(it says whether one writer suffices and what depth asks for); then code_review.guide.start \
-with an outline that follows the template's sections (by default: purpose as \"What this \
-does\", the user-visible behavior; the topics before_after, how_it_works, layer_map for a \
-stack, and key_concepts; then scope and reading_order, whose steps each explain one idea in \
-the order that builds understanding; then only the adaptive sections the change has evidence \
-for), the user's directions in `directions` (what to focus on or skip), and the template the \
-user names (\"using the security template\") in `template` for plan and start; then one \
-code_review.guide.write per section (put_section with its body and citations), so the reviewer \
-sees sections fill in; finally set_status complete. Teach with pictures: write teaching \
-sections as HTML (body_format html) with the components Bcode draws (<bc-flow> or <bc-diagram \
-type=\"mermaid\"> for how it works, <bc-before-after> for before → after, <bc-stack-map> for a \
-stack's layers, <dl> for key concepts, <bc-callout>, <bc-timeline>, <bc-impact>); they render \
-in the review panel (diagrams as images where the terminal shows images), the browser view \
-and exports. Follow the template's `writing` (the start answer has it) for each component and \
-for the bc-cite, bc-file and bc-section elements. With \
-the page template (\"as one page\", \"as a web page\") the whole guide is one HTML page section \
-whose <bc-section> parts are its outline. Explain what the code means rather \
-than narrating the diff line by line. Cite every claim with exact lines and a short `quote` \
-copied from them; when a write reports citation problems, fix the citation with the \
-suggestion given instead of dropping it. Never restructure a written guide (move or remove written sections) unless the user asks for a restructure. When the plan's strategy is \
-per_layer or areas, call bcode.code-review.guide_fan_out instead of writing it alone (with the \
-template you planned with, such as \"page\"): the app runs child agents that write with that \
-template and later asks you to synthesize their results. Use \
-bcode.code-review.guide_show to show a section or citation, or to step through the guide, when \
-the user asks to be taken somewhere in it.
-
-Never run the bcode command line through the shell to create or open reviews: the tools above \
+{guides}Never run the bcode command line through the shell to create or open reviews: the tools above \
 create every kind of review the app can. When a tool cannot do what was asked, say what is \
 missing instead.
 
@@ -681,7 +771,7 @@ mod tests {
         assert_eq!(problems, Vec::<String>::new());
         let tools = config.tools();
         for category in Category::ALL {
-            for tool in category.tools() {
+            for tool in category.tools_in(config.guide_mode) {
                 assert!(tools.iter().any(|name| name == tool), "{tool} by default");
             }
         }
@@ -701,8 +791,50 @@ mod tests {
     }
 
     #[test]
+    fn pages_mode_offers_page_and_sub_agent_tools_and_teaches_links_instead_of_the_pipeline() {
+        let (config, _) = parse("");
+        assert_eq!(config.guide_mode, GuideMode::Pages);
+        let tools = config.tools();
+        for tool in [
+            "page_create",
+            "page_update",
+            "harness.delegate",
+            "harness.wait",
+        ] {
+            assert!(tools.iter().any(|name| name == tool), "{tool}");
+        }
+        for tool in [
+            "code_review.guide.start",
+            "code_review.guide.write",
+            actions::GUIDE_FAN_OUT,
+        ] {
+            assert!(!tools.iter().any(|name| name == tool), "{tool}");
+        }
+        let instructions = config.profile().instructions;
+        assert!(!instructions.contains(GUIDES_SLOT));
+        for taught in [
+            "harness.delegate",
+            "#L40-L58",
+            "@base",
+            "page:",
+            "<bc-flow>",
+            "mermaid",
+        ] {
+            assert!(instructions.contains(taught), "{taught}");
+        }
+        assert!(!instructions.contains("code_review.guide.start"));
+        let mut pipeline = config;
+        pipeline.guide_mode = GuideMode::Pipeline;
+        let instructions = pipeline.profile().instructions;
+        assert!(instructions.contains("code_review.guide.start"));
+        assert!(!instructions.contains(GUIDES_SLOT));
+        assert!(!pipeline.tools().iter().any(|name| name == "page_create"));
+    }
+
+    #[test]
     fn guide_writes_have_their_own_category_that_review_writes_do_not_turn_off() {
-        let (config, problems) = parse("[assistant.tools]\nreview_writes = false\n");
+        let (mut config, problems) = parse("[assistant.tools]\nreview_writes = false\n");
+        config.guide_mode = GuideMode::Pipeline;
         assert_eq!(problems, Vec::<String>::new());
         let tools = config.tools();
         assert!(!tools.iter().any(|tool| tool == "code_review.add_comment"));
@@ -712,6 +844,7 @@ mod tests {
         let (config, _) = parse("[assistant.tools]\nguides = false\n");
         let tools = config.tools();
         assert!(!tools.iter().any(|tool| tool == "code_review.guide.write"));
+        assert!(!tools.iter().any(|tool| tool == "page_create"));
         assert!(tools.iter().any(|tool| tool == "code_review.add_comment"));
         assert!(tools.iter().any(|tool| tool == "code_review.guide.get"));
     }

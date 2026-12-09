@@ -1152,6 +1152,7 @@ mod tests {
             state,
             output: output.lines().map(str::to_owned).collect(),
             total_lines: output.lines().count(),
+            page: None,
         })
     }
 

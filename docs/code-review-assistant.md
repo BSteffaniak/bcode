@@ -541,8 +541,20 @@ review on screen returns home with a toast.
 
 ### Guides
 
-The assistant writes guided reviews ([Guided review](code-review-guide.md)) with the guide
-tools. Its instructions carry a Guides paragraph: plan first (`code_review.guide.plan`), start
+The assistant writes guided reviews ([Guided review](code-review-guide.md)). Its instructions
+carry the Guides paragraph of the configured `guide.mode`:
+
+* **`pages` (default).** The guide is an ordinary agent task ([Agent-Authored
+  Guides](agent-authored-guides.md)): research the review, delegate in parallel with
+  `harness.delegate` / `harness.wait` for stacks and multi-subsystem reviews, and write one or
+  more pages with `page_create` / `page_update`, linking code with plain links (`src/a.rs#L4-L9`,
+  `@<sha>`, `@base`, GitHub permalinks, `#69203`, `page:<id>#<heading>`) and teaching with the
+  stylesheet, components and Mermaid. The guide tool category is then the page and harness tools
+  instead of `guide.start`, `guide.write` and `guide_fan_out`. Pages its session writes are
+  attached to the review as its pages guide.
+* **`pipeline`.** The structured guide tools, as follows.
+
+In pipeline mode the Guides paragraph says: plan first (`code_review.guide.plan`), start
 with the planned outline (purpose, scope, a reading order with one step per stop in the diff,
 then only the adaptive sections the change has evidence for) and the user's directions, write
 one section per `code_review.guide.write`, finish with `set_status complete`, cite every claim

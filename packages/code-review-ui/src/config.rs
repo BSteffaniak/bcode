@@ -260,6 +260,7 @@ fn read_plugin_table(table: &toml::Table, loaded: &mut LoadedConfig) {
         .and_then(|value| serde_json::to_value(value).ok());
     let (guide, problems) =
         bcode_code_review::guide::config::GuideConfig::from_value(guide.as_ref());
+    loaded.assistant.guide_mode = guide.mode;
     loaded.guide = guide;
     loaded.diagnostics.extend(
         problems

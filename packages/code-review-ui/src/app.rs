@@ -546,7 +546,7 @@ impl ReviewApp {
             changed = true;
         }
         if let Route::Review(review) = &mut self.route {
-            review.set_assistant(self.assistant.session(), self.assistant.working());
+            review.set_assistant(self.assistant.session(), self.assistant.working(), host);
             review.guide_messages_settled(self.assistant.take_settled());
             review.guide_messages_failed(self.assistant.take_failed());
         }
@@ -558,6 +558,13 @@ impl ReviewApp {
         for session in self.assistant.take_stopped() {
             if let Route::Review(review) = &mut self.route {
                 review.guide_turn_stopped(&session, host);
+            }
+            changed = true;
+        }
+        let pages = self.assistant.take_finished_pages();
+        if !pages.is_empty() {
+            if let Route::Review(review) = &mut self.route {
+                review.attach_pages(pages, host);
             }
             changed = true;
         }
