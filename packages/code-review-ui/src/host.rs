@@ -597,6 +597,14 @@ pub trait ReviewHost: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
+    /// Whether Bcode observes `session_id` idle: `Some(true)` when no turn runs and nothing is
+    /// queued or waiting for an answer, `Some(false)` when something is, `None` when that cannot
+    /// be verified (never read as idle). Reading never changes or attaches the session.
+    fn session_idle(&self, session_id: String) -> HostFuture<Option<bool>> {
+        let _ = session_id;
+        Box::pin(async { Ok(None) })
+    }
+
     /// User messages in the newest history page of `session_id`.
     fn count_turns(&self, session_id: String) -> HostFuture<TurnCount> {
         let _ = session_id;
@@ -1400,6 +1408,49 @@ impl ReviewHost for StandaloneHost {
         let sent = parse_session(&session_id)
             .and_then(|session| self.tool_session_request(ToolSessionRequest::Release { session }));
         Box::pin(async move { sent })
+    }
+
+    fn session_idle(&self, session_id: String) -> HostFuture<Option<bool>> {
+        let bcode = Arc::clone(&self.bcode);
+        Box::pin(async move {
+            use bcode_session_models::{
+                SessionActivityCoverage, SessionActivityQuery, SessionActivityScope,
+                SessionActivityState,
+            };
+            let id = parse_session(&session_id)?;
+            let page = bcode
+                .client()
+                .await?
+                .session_activity(
+                    id,
+                    SessionActivityQuery {
+                        scope: SessionActivityScope::Own,
+                        after: None,
+                        limit: 1,
+                    },
+                )
+                .await
+                .map_err(|error| bcode.failure(&error))?;
+            let states = &page.own.states;
+            let busy = states.iter().any(|state| {
+                matches!(
+                    state,
+                    SessionActivityState::Running
+                        | SessionActivityState::Queued
+                        | SessionActivityState::PermissionWait
+                        | SessionActivityState::InputWait
+                )
+            });
+            Ok(if busy {
+                Some(false)
+            } else if page.coverage == SessionActivityCoverage::Complete
+                && states.contains(&SessionActivityState::Idle)
+            {
+                Some(true)
+            } else {
+                None
+            })
+        })
     }
 
     fn count_turns(&self, session_id: String) -> HostFuture<TurnCount> {

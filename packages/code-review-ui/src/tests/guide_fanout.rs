@@ -31,7 +31,7 @@ fn backend(config: GuideConfig) -> TestBackend {
 /// A fan-out of one child at a time, never asking to confirm, without a verifier.
 fn serial() -> GuideConfig {
     GuideConfig {
-        max_parallel: 1,
+        max_parallel: Some(1),
         confirm_above_tokens: u64::MAX,
         verify: VerifyMode::Never,
         ..GuideConfig::default()
@@ -166,7 +166,6 @@ fn write_as(setup: &Setup, session: &str, guide_id: &str, ops: &serde_json::Valu
                 guide_id,
                 None,
                 None,
-                false,
                 ops,
                 &GuideConfig::default(),
             )
@@ -367,7 +366,7 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
 #[test]
 fn stopping_stops_every_child_and_reopening_offers_resume_that_writes_the_missing_areas() {
     let config = GuideConfig {
-        max_parallel: 16,
+        max_parallel: None,
         ..serial()
     };
     let mut setup = setup_with(backend(config), 170, 50, true);
@@ -485,7 +484,7 @@ fn a_costly_fan_out_waits_for_confirmation_and_esc_drops_it() {
 #[test]
 fn the_verifier_records_checks_that_render_beside_the_content_and_unsupported_ones_are_refreshed() {
     let config = GuideConfig {
-        max_parallel: 16,
+        max_parallel: None,
         verify: VerifyMode::Always,
         ..serial()
     };
@@ -605,7 +604,6 @@ fn write_in(
                 guide_id,
                 None,
                 None,
-                false,
                 ops,
                 &GuideConfig::default()
             )
@@ -624,7 +622,7 @@ fn a_stack_of_three_layers_gets_one_layer_guide_each_linked_from_the_stack_guide
     let provider = crate::testing::fake_provider::FakeProvider::new(fixture.root());
     let backend = std::sync::Arc::new(
         backend(GuideConfig {
-            max_parallel: 16,
+            max_parallel: None,
             ..serial()
         })
         .with_provider(provider),
@@ -1188,7 +1186,7 @@ fn a_synthesis_message_that_fails_marks_the_run_and_f_retries_it() {
 fn resuming_adopts_children_still_recorded_running_instead_of_starting_new_ones() {
     let mut setup = setup_with(
         backend(GuideConfig {
-            max_parallel: 16,
+            max_parallel: None,
             ..serial()
         }),
         170,
@@ -1576,4 +1574,359 @@ fn a_configured_token_cap_pauses_the_run_without_cancelling_and_resume_carries_o
     let (_, generation) = stored(&setup, &guide_id);
     assert_eq!(generation.paused, None);
     assert_eq!(generation.budget_tokens, Some(22_000));
+}
+
+/// Every child starts at once, and running areas are read from durable state on every pump.
+fn eager() -> GuideConfig {
+    GuideConfig {
+        confirm_above_tokens: u64::MAX,
+        verify: VerifyMode::Never,
+        ..GuideConfig::default()
+    }
+}
+
+fn reconcile_at_once(setup: &mut Setup) {
+    setup
+        .scenario
+        .surface_mut()
+        .review_mut()
+        .expect("review")
+        .set_fan_out_reconcile_every(Some(std::time::Duration::ZERO));
+}
+
+#[test]
+fn every_child_starts_at_once_with_its_files_and_tool_arguments_given() {
+    let mut setup = setup_with(backend(eager()), 170, 50, true);
+    conversation(&mut setup);
+    fan_out(&mut setup);
+    settle_until(&mut setup, "every child runs", |setup| {
+        progress(setup).is_some_and(|(_, _, generation)| {
+            generation
+                .areas
+                .iter()
+                .all(|area| area.status == GuideAreaStatus::Running)
+        })
+    });
+    let (guide_id, version, generation) = progress(&setup).expect("progress");
+    assert!(generation.areas.len() >= 2, "{generation:?}");
+    assert_eq!(generation.max_parallel, None, "no limit unless configured");
+    let host = setup.backend.host();
+    assert_eq!(host.child_sessions().len(), generation.areas.len());
+    for area in &generation.areas {
+        let child = area.session_id.clone().expect("child");
+        let (_, request) = host
+            .turns()
+            .into_iter()
+            .find(|(session, _)| *session == child)
+            .expect("the child's turn");
+        let context = request
+            .context
+            .iter()
+            .find(|block| block.label == crate::guide::fanout::WRITER_CONTEXT_LABEL)
+            .unwrap_or_else(|| panic!("the child starts with its context: {request:?}"));
+        assert!(!context.request_only, "stored, so every round re-sends it");
+        assert!(
+            area.paths
+                .iter()
+                .any(|path| context.text.contains(path.trim_end_matches('/'))),
+            "its files are listed: {}",
+            context.text
+        );
+        assert!(
+            context.text.contains(&format!(
+                "\"guide_id\": \"{guide_id}\", \"version\": {version}, \"ops\": [{{\"op\": \"area_result\", \"area_id\": \"{}\"",
+                area.area_id
+            )),
+            "the exact write arguments: {}",
+            context.text
+        );
+        assert!(context.text.contains("code_review.file_diff {\"path\""));
+    }
+}
+
+#[test]
+fn an_area_whose_finish_the_live_view_missed_is_finished_from_durable_state() {
+    let mut setup = setup_with(backend(eager()), 170, 50, true);
+    conversation(&mut setup);
+    fan_out(&mut setup);
+    settle_until(&mut setup, "every child runs", |setup| {
+        progress(setup).is_some_and(|(_, _, generation)| {
+            generation
+                .areas
+                .iter()
+                .all(|area| area.status == GuideAreaStatus::Running)
+        })
+    });
+    reconcile_at_once(&mut setup);
+    let (guide_id, _, generation) = progress(&setup).expect("progress");
+    let host = setup.backend.host();
+    let (path, line) = cited_line(&setup);
+    for (index, area) in generation.areas.iter().enumerate() {
+        let child = area.session_id.clone().expect("child");
+        if index == 0 {
+            // Bcode reports nothing about this child, and no live update arrives: only its
+            // written area says it is done.
+            assert!(write_as(
+                &setup,
+                &child,
+                &guide_id,
+                &serde_json::json!([{"op": "area_result", "area_id": area.area_id, "sections": [
+                    {"id": "a1", "kind": "step", "title": "Area", "body": "Here [[1]].",
+                     "citations": [{"path": path, "side": "new", "start_line": line, "end_line": line}]}
+                ]}]),
+            ));
+        } else {
+            // These children ended without writing, and the live view never saw them end.
+            host.set_session_idle(&child, true);
+        }
+    }
+    settle_until(&mut setup, "every area is done", |setup| {
+        stored(setup, &guide_id)
+            .1
+            .areas
+            .iter()
+            .all(|area| area.status.is_terminal())
+    });
+    let (status, after) = stored(&setup, &guide_id);
+    assert_eq!(after.areas[0].status, GuideAreaStatus::Complete);
+    for area in after.areas.iter().skip(1) {
+        assert_eq!(area.status, GuideAreaStatus::Failed, "{area:?}");
+    }
+    assert!(
+        matches!(status, GuideStatus::Incomplete { .. }),
+        "the missing areas are named, not synthesized over: {status:?}"
+    );
+}
+
+#[test]
+fn a_child_stopped_by_a_rate_limit_is_queued_again_and_the_run_backs_off() {
+    let mut setup = setup_with(backend(eager()), 170, 50, true);
+    conversation(&mut setup);
+    fan_out(&mut setup);
+    settle_until(&mut setup, "every child runs", |setup| {
+        progress(setup).is_some_and(|(_, _, generation)| {
+            generation
+                .areas
+                .iter()
+                .all(|area| area.status == GuideAreaStatus::Running)
+        })
+    });
+    let (guide_id, _, generation) = progress(&setup).expect("progress");
+    let children = setup.backend.host().child_sessions().len();
+    let child = generation.areas[0].session_id.clone().expect("child");
+    let mut failed = snapshot(vec![user("write your area")]);
+    failed.runtime.last_turn_outcome =
+        Some(bcode_session_models::ModelTurnOutcome::ProviderUnavailable);
+    failed.runtime.last_turn_message =
+        Some("HTTP 429 Too Many Requests: rate limit reached".to_owned());
+    setup.deliver(&child, failed);
+    settle_until(&mut setup, "the area is queued again", |setup| {
+        stored(setup, &guide_id).1.areas[0].status == GuideAreaStatus::Queued
+    });
+    let (_, after) = stored(&setup, &guide_id);
+    assert_eq!(after.areas[0].session_id, None);
+    assert!(
+        after.areas[0]
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("overloaded")),
+        "{:?}",
+        after.areas[0]
+    );
+    for _ in 0..5 {
+        setup.settle();
+    }
+    assert_eq!(
+        setup.backend.host().child_sessions().len(),
+        children,
+        "nothing starts again until the backoff passes"
+    );
+    assert_eq!(
+        stored(&setup, &guide_id).1.areas[0].status,
+        GuideAreaStatus::Queued
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_second_fan_out_reuses_unchanged_layer_guides_and_synthesis_reads_them_in_one_call() {
+    use super::app::{create, fixture, settled};
+    use super::publish::{layer, resume};
+    use bcode_code_review_models::GuideScope;
+    type Shown = crate::testing::harness::Scenario<crate::app::ReviewApp>;
+    let fixture = fixture();
+    let provider = crate::testing::fake_provider::FakeProvider::new(fixture.root());
+    let backend = std::sync::Arc::new(backend(eager()).with_provider(provider));
+    let workspace = create(
+        &backend,
+        &fixture,
+        "Stack",
+        vec![layer(101), layer(102), layer(103)],
+    );
+    let mut scenario = resume(&fixture, &backend, &workspace.id);
+    let host = backend.host();
+    host.set_model_catalog(Ok(crate::host::ModelCatalog::default()));
+    scenario.key("ctrl+k");
+    settled(&mut scenario);
+    scenario.paste("Hello");
+    scenario.key("enter");
+    settled(&mut scenario);
+    let (parent, _) = host.turns().last().cloned().expect("a turn");
+    let deliver = |scenario: &mut Shown, session: &str, snapshot: SessionViewSnapshot| {
+        host.session_view(session)
+            .expect("followed")
+            .try_send(
+                bcode_session_view::follow::SessionViewFollowUpdate::Snapshot(Box::new(snapshot)),
+            )
+            .expect("delivered");
+        settled(scenario);
+    };
+    deliver(
+        &mut scenario,
+        &parent,
+        snapshot(vec![user("Hello"), answer("Hi.")]),
+    );
+    scenario.key("esc");
+    scenario.key("alt+g");
+    settled(&mut scenario);
+    let generation_of = |scenario: &Shown| {
+        scenario
+            .surface()
+            .review()
+            .and_then(|review| review.guide())
+            .filter(|guide| matches!(guide.guide.scope, GuideScope::Stack { .. }))
+            .and_then(|guide| {
+                Some((
+                    guide.guide.guide_id.clone(),
+                    guide.version.version,
+                    guide.version.generation.clone()?,
+                ))
+            })
+    };
+    let synthesis_asks = |host: &crate::testing::harness::ScriptedHost| {
+        host.turns()
+            .iter()
+            .filter(|(session, request)| {
+                *session == parent && request.text.contains("layer guides")
+            })
+            .map(|(_, request)| request.text.clone())
+            .collect::<Vec<_>>()
+    };
+    let until = |scenario: &mut Shown, what: &str, done: &dyn Fn(&Shown) -> bool| {
+        for _ in 0..30 {
+            if done(scenario) {
+                return;
+            }
+            settled(scenario);
+        }
+        assert!(done(scenario), "{what}: {}", scenario.frame().text());
+    };
+
+    scenario.key("f");
+    until(&mut scenario, "every layer's child runs", &|scenario| {
+        generation_of(scenario).is_some_and(|(_, _, generation)| {
+            generation
+                .areas
+                .iter()
+                .all(|area| area.status == GuideAreaStatus::Running)
+        })
+    });
+    let (stack_id, first_version, generation) = generation_of(&scenario).expect("fan-out");
+    let repo = fixture.root().to_path_buf();
+    // Each child writes its layer guide; the live view never sees a turn end.
+    for area in &generation.areas {
+        let child = area.session_id.clone().expect("child");
+        let layer_guide = area.guide_id.clone().expect("layer guide");
+        assert!(write_in(
+            &backend,
+            &repo,
+            &child,
+            &layer_guide,
+            &serde_json::json!([
+                {"op": "put_section", "id": "s1", "kind": "purpose", "title": "Purpose", "body": "What it adds."},
+                {"op": "set_status", "status": "complete"}
+            ]),
+        ));
+    }
+    scenario
+        .surface_mut()
+        .review_mut()
+        .expect("review")
+        .set_fan_out_reconcile_every(Some(std::time::Duration::ZERO));
+    until(
+        &mut scenario,
+        "synthesis is asked from durable state",
+        &|_| !synthesis_asks(&host).is_empty(),
+    );
+    let synthesis = synthesis_asks(&host).remove(0);
+    for area in &generation.areas {
+        let layer_guide = area.guide_id.clone().expect("layer guide");
+        assert!(
+            synthesis.contains(&format!("\"{layer_guide}\"")),
+            "{synthesis}"
+        );
+    }
+    assert!(synthesis.contains("\"guide_ids\""), "{synthesis}");
+    let mut items = vec![user("Hello"), answer("Hi."), user(&synthesis)];
+    let mut running = snapshot(items.clone());
+    running.runtime.active_turn_id = Some("turn-synthesis".to_owned());
+    deliver(&mut scenario, &parent, running);
+    items.push(answer("Synthesized."));
+    deliver(&mut scenario, &parent, snapshot(items.clone()));
+    until(&mut scenario, "the first fan-out ends", &|scenario| {
+        scenario
+            .surface()
+            .review()
+            .is_some_and(|review| !review.fan_out_running())
+    });
+
+    // Nothing changed: a second walkthrough links every layer guide as it is.
+    let children = host.child_sessions().len();
+    scenario.key("esc");
+    settled(&mut scenario);
+    for _ in 0..3 {
+        let screen = settled(&mut scenario);
+        if screen
+            .row_text(screen.height() - 1)
+            .contains("next citation")
+        {
+            break;
+        }
+        scenario.key("alt+g");
+    }
+    scenario.key("f");
+    until(
+        &mut scenario,
+        "a new version reuses every layer",
+        &|scenario| {
+            generation_of(scenario).is_some_and(|(_, version, generation)| {
+                version > first_version && generation.areas.iter().all(|area| area.reused)
+            })
+        },
+    );
+    let (again, _, reused) = generation_of(&scenario).expect("second fan-out");
+    assert_eq!(again, stack_id);
+    assert_eq!(
+        reused
+            .areas
+            .iter()
+            .map(|area| area.guide_id.clone())
+            .collect::<Vec<_>>(),
+        generation
+            .areas
+            .iter()
+            .map(|area| area.guide_id.clone())
+            .collect::<Vec<_>>(),
+        "the same layer guides"
+    );
+    until(&mut scenario, "synthesis is asked again", &|_| {
+        synthesis_asks(&host).len() == 2
+    });
+    assert_eq!(
+        host.child_sessions().len(),
+        children,
+        "no child was started"
+    );
+    let screen = scenario.frame();
+    assert!(screen.contains("reused"), "{}", screen.text());
 }

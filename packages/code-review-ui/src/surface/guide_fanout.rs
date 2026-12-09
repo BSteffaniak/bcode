@@ -149,7 +149,38 @@ pub enum FanOutDone {
     VerifierStarted(Result<String, String>),
     /// The verifier finished: the sections with unsupported claims.
     Verified(Result<Vec<String>, String>),
+    /// Running areas were read from durable state: whether each one's result is written and
+    /// whether its child is idle.
+    Reconciled(Result<Vec<Durable>, String>),
 }
+
+/// What the live view says of running children: their tokens (by session), the areas whose
+/// child was seen ending, and those of them that a rate limit or overload ended.
+type Observed = (
+    BTreeMap<String, fanout::LiveUsage>,
+    Vec<(String, fanout::LiveUsage)>,
+    BTreeSet<String>,
+);
+
+/// What durable state says of one running area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Durable {
+    /// The area.
+    pub area_id: String,
+    /// Its child session.
+    pub session: String,
+    /// Whether its result is written: its area row, or its layer guide, is complete.
+    pub written: bool,
+    /// Whether Bcode observes its child idle (`None` when that cannot be verified).
+    pub idle: Option<bool>,
+}
+
+/// How often running areas are read from durable state, so an area whose child finished is
+/// finished even when the live view of the child missed its turn ending.
+pub const RECONCILE_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// Idle observations in a row after which a child is taken to have ended (one could fall
+/// between a turn being submitted and admitted).
+const IDLE_OBSERVATIONS: u32 = 2;
 
 /// The fan-out state of the review screen.
 #[derive(Debug, Default)]
@@ -173,6 +204,14 @@ pub(super) struct FanOutUi {
     adopted: BTreeSet<String>,
     /// Tickets of guide messages whose turn ended, not looked at yet.
     settled: BTreeSet<u64>,
+    /// When running areas are next read from durable state.
+    reconcile_at: Option<std::time::Instant>,
+    /// How often running areas are read from durable state ([`RECONCILE_EVERY`] unless set).
+    reconcile_every: Option<std::time::Duration>,
+    /// Idle observations in a row, by child session.
+    idle_streak: BTreeMap<String, u32>,
+    /// How the run backs off while the model provider is rate limited or overloaded.
+    backoff: fanout::Backoff,
     /// Changes whenever what the fan-out shows changes.
     pub(super) revision: u64,
 }
@@ -444,6 +483,7 @@ impl ReviewSurface {
                     self.guide.view = None;
                     self.guide.reveal = true;
                     self.guide.state.engaged = true;
+                    self.guide.fan_out.reset_driving();
                     self.guide.fan_out.run = Some(*run);
                     self.reload_guide();
                     if self.panels.guide_fits() && !self.panels.guide_open {
@@ -495,6 +535,7 @@ impl ReviewSurface {
                 self.reload_guide();
             }
             FanOutDone::Verified(result) => self.fan_out_verified(result),
+            FanOutDone::Reconciled(result) => self.fan_out_reconciled(result, host),
         }
         self.bump_fan_out();
     }
@@ -574,6 +615,12 @@ impl ReviewSurface {
         };
         match result {
             Ok((generation, status)) => {
+                let written = generation
+                    .complete()
+                    .saturating_sub(run.generation.complete());
+                for _ in 0..written {
+                    self.guide.fan_out.backoff.written();
+                }
                 run.generation = generation;
                 run.status = status;
             }
@@ -646,31 +693,10 @@ impl ReviewSurface {
         if self.guide.fan_out.busy > 0 {
             return;
         }
-        let Some(run) = self.guide.fan_out.run.as_ref() else {
+        let Some(run) = self.guide.fan_out.run.clone() else {
             return;
         };
-        // Children's tokens and whether they were seen working.
-        let mut live = BTreeMap::new();
-        let mut finished = Vec::new();
-        for area in &run.generation.areas {
-            let (Some(session), GuideAreaStatus::Running) = (&area.session_id, area.status) else {
-                continue;
-            };
-            let Some(state) = self.agents.state(session) else {
-                continue;
-            };
-            live.insert(session.clone(), (state.feed.tokens, state.feed.usage));
-            let adopted_and_ended = self.guide.fan_out.adopted.contains(session)
-                && state.phase == crate::agent::AgentPhase::Answered;
-            if state.working {
-                self.guide.fan_out.seen_working.insert(session.clone());
-            } else if self.guide.fan_out.seen_working.contains(session)
-                || adopted_and_ended
-                || state.phase == crate::agent::AgentPhase::Failed
-            {
-                finished.push((area.area_id.clone(), (state.feed.tokens, state.feed.usage)));
-            }
-        }
+        let (live, finished, throttled) = self.observe_children(&run.generation);
         let tokens_changed = run.generation.areas.iter().any(|area| {
             area.session_id
                 .as_ref()
@@ -699,14 +725,28 @@ impl ReviewSurface {
             return;
         };
         if !finished.is_empty() {
-            self.finish_areas(&run, finished, host);
+            self.finish_areas(&run, finished, &throttled, host);
             return;
         }
         if self.held_at_cap(&run, host) {
             return;
         }
-        if let Some(area_id) = fanout::to_start(&run.generation).into_iter().next() {
-            self.spawn_area(&run, &area_id, host);
+        let now = std::time::Instant::now();
+        let fan = &mut self.guide.fan_out;
+        fan.backoff.settle(run.generation.areas.len());
+        let start = fanout::to_start_with(&run.generation, &fan.backoff, now);
+        if !start.is_empty() {
+            // Every area that may start starts now: writing is bound by the model provider,
+            // not by this app.
+            for area_id in &start {
+                self.spawn_area(&run, area_id, host);
+            }
+            return;
+        }
+        if let Some(wait) = fan.backoff.remaining(now) {
+            host.host().request_redraw_after(wait);
+        }
+        if self.reconcile_due(&run, now, host) {
             return;
         }
         if !run.generation.all_terminal() {
@@ -738,6 +778,150 @@ impl ReviewSurface {
             Synthesis::Failed => {}
             Synthesis::Done => self.after_synthesis(&run, host),
         }
+    }
+
+    /// Read the running areas from durable state when it is time to, so an area whose child
+    /// finished is finished even when the live view missed the child's turn ending. Returns
+    /// whether a read started.
+    fn reconcile_due(
+        &mut self,
+        run: &FanOutRun,
+        now: std::time::Instant,
+        host: &UiContext,
+    ) -> bool {
+        let running: Vec<(String, String, Option<String>)> = run
+            .generation
+            .areas
+            .iter()
+            .filter(|area| area.status == GuideAreaStatus::Running)
+            .filter_map(|area| {
+                Some((
+                    area.area_id.clone(),
+                    area.session_id.clone()?,
+                    area.guide_id.clone(),
+                ))
+            })
+            .collect();
+        if running.is_empty() {
+            self.guide.fan_out.reconcile_at = None;
+            return false;
+        }
+        // Scripted scenarios deliver every turn's end themselves; they read durable state only
+        // when they ask to.
+        let every = self.guide.fan_out.reconcile_every.unwrap_or(if cfg!(test) {
+            std::time::Duration::from_hours(24)
+        } else {
+            RECONCILE_EVERY
+        });
+        let due = *self
+            .guide
+            .fan_out
+            .reconcile_at
+            .get_or_insert_with(|| now + every);
+        if now < due {
+            host.host().request_redraw_after(due - now);
+            return false;
+        }
+        self.guide.fan_out.reconcile_at = Some(now + every);
+        host.host().request_redraw_after(every);
+        self.guide.fan_out.busy += 1;
+        let repo = self.note_scope().repo_path;
+        let services = self.services.clone();
+        let inbox = self.inbox.clone();
+        let (guide_id, version) = (run.guide_id.clone(), run.version);
+        host.spawn(Box::pin(async move {
+            let result = durable_areas(&services, &repo, &guide_id, version, running).await;
+            inbox.push(Message::GuideFanOut(Box::new(FanOutDone::Reconciled(
+                result,
+            ))));
+        }));
+        true
+    }
+
+    /// Running areas read from durable state: finish those whose result is written, and those
+    /// whose child was seen idle [`IDLE_OBSERVATIONS`] times in a row (their result, or its
+    /// absence, decides how they end).
+    fn fan_out_reconciled(&mut self, result: Result<Vec<Durable>, String>, host: &UiContext) {
+        let durable = match result {
+            Ok(durable) => durable,
+            Err(error) => {
+                self.set_status(
+                    format!("could not read the fan-out's progress: {error}"),
+                    StatusSeverity::Warning,
+                );
+                return;
+            }
+        };
+        let Some(run) = self.guide.fan_out.run.clone() else {
+            return;
+        };
+        let mut finished = Vec::new();
+        for area in durable {
+            let Some(recorded) = run.generation.area(&area.area_id) else {
+                continue;
+            };
+            if recorded.status != GuideAreaStatus::Running
+                || recorded.session_id.as_deref() != Some(area.session.as_str())
+            {
+                continue;
+            }
+            let streak = self
+                .guide
+                .fan_out
+                .idle_streak
+                .entry(area.session.clone())
+                .or_default();
+            *streak = if area.idle == Some(true) {
+                streak.saturating_add(1)
+            } else {
+                0
+            };
+            if area.written || *streak >= IDLE_OBSERVATIONS {
+                let usage = self
+                    .agents
+                    .state(&area.session)
+                    .map_or((recorded.tokens, None), |state| {
+                        (state.feed.tokens, state.feed.usage)
+                    });
+                finished.push((area.area_id, usage));
+            }
+        }
+        if !finished.is_empty() {
+            self.finish_areas(&run, finished, &BTreeSet::new(), host);
+        }
+    }
+
+    /// The running children's live tokens, the areas whose child was seen ending, and those
+    /// of them that ended because the model provider was rate limited or overloaded.
+    fn observe_children(&mut self, generation: &GenerationState) -> Observed {
+        let mut live = BTreeMap::new();
+        let mut finished = Vec::new();
+        let mut throttled = BTreeSet::new();
+        for area in &generation.areas {
+            let (Some(session), GuideAreaStatus::Running) = (&area.session_id, area.status) else {
+                continue;
+            };
+            let Some(state) = self.agents.state(session) else {
+                continue;
+            };
+            live.insert(session.clone(), (state.feed.tokens, state.feed.usage));
+            let adopted_and_ended = self.guide.fan_out.adopted.contains(session)
+                && state.phase == crate::agent::AgentPhase::Answered;
+            if state.working {
+                self.guide.fan_out.seen_working.insert(session.clone());
+            } else if self.guide.fan_out.seen_working.contains(session)
+                || adopted_and_ended
+                || state.phase == crate::agent::AgentPhase::Failed
+            {
+                if state.phase == crate::agent::AgentPhase::Failed
+                    && fanout::rate_limited(&state.status)
+                {
+                    throttled.insert(area.area_id.clone());
+                }
+                finished.push((area.area_id.clone(), (state.feed.tokens, state.feed.usage)));
+            }
+        }
+        (live, finished, throttled)
     }
 
     /// Hold the run at a reached token cap: pause it before any new work (children already
@@ -793,10 +977,14 @@ impl ReviewSurface {
     /// Record the areas whose child ended: written (its area row, or its layer guide) or not.
     /// An adopted child's area it did not write is queued for a new child instead, and the
     /// child's turn is stopped in case it still runs.
+    ///
+    /// An area whose child ended because the model provider was rate limited or overloaded
+    /// (`throttled`) and did not write it is queued again, and the run backs off.
     fn finish_areas(
         &mut self,
         run: &FanOutRun,
         finished: Vec<(String, fanout::LiveUsage)>,
+        throttled: &BTreeSet<String>,
         host: &UiContext,
     ) {
         let mut adopted = BTreeMap::new();
@@ -805,11 +993,30 @@ impl ReviewSurface {
                 && let Some(session) = &area.session_id
             {
                 self.guide.fan_out.seen_working.remove(session);
+                self.guide.fan_out.idle_streak.remove(session);
                 if self.guide.fan_out.adopted.remove(session) {
                     adopted.insert(area_id.clone(), session.clone());
                 }
             }
         }
+        if !throttled.is_empty() {
+            let running = run
+                .generation
+                .areas
+                .iter()
+                .filter(|area| area.status == GuideAreaStatus::Running)
+                .count();
+            self.guide
+                .fan_out
+                .backoff
+                .rate_limited(running, std::time::Instant::now());
+            self.set_status(
+                "the model provider is rate limited or overloaded: the fan-out backs off and \
+                 writes those areas again",
+                StatusSeverity::Warning,
+            );
+        }
+        let throttled = throttled.clone();
         self.guide.fan_out.busy += 1;
         let repo = self.note_scope().repo_path;
         let services = self.services.clone();
@@ -833,8 +1040,9 @@ impl ReviewSurface {
                         return;
                     };
                     for (area_id, (status, tokens, message)) in &outcomes {
-                        let rewrite =
-                            adopted.contains_key(area_id) && *status != GuideAreaStatus::Complete;
+                        let unwritten = *status != GuideAreaStatus::Complete;
+                        let rewrite = unwritten
+                            && (adopted.contains_key(area_id) || throttled.contains(area_id));
                         if let Some(area) = generation.area_mut(area_id)
                             && !area.status.is_terminal()
                         {
@@ -843,7 +1051,9 @@ impl ReviewSurface {
                                 // Written again by a new child.
                                 area.status = GuideAreaStatus::Queued;
                                 area.session_id = None;
-                                area.message = None;
+                                area.message = throttled.contains(area_id).then(|| {
+                                    "the model provider was overloaded; written again".to_owned()
+                                });
                             } else {
                                 area.status = *status;
                                 area.message.clone_from(message);
@@ -917,15 +1127,24 @@ impl ReviewSurface {
             ),
         };
         let binding = self.child_binding(grant);
+        let neighbours = neighbours(&run.generation, &area.area_id);
         self.guide.fan_out.busy += 1;
         let repo = self.note_scope().repo_path;
         let services = self.services.clone();
         let inbox = self.inbox.clone();
         let (guide_id, version, parent) = (run.guide_id.clone(), run.version, run.parent.clone());
         let title = format!("Guide: {}", area.title);
-        let area_id = area.area_id;
+        let area_id = area.area_id.clone();
         host.spawn(Box::pin(async move {
             let result = async {
+                let context = writer_context(
+                    &services,
+                    (&repo, &parent),
+                    &area,
+                    neighbours,
+                    (&guide_id, version),
+                )
+                .await;
                 let session = spawn_child(
                     &services,
                     &repo,
@@ -936,6 +1155,7 @@ impl ReviewSurface {
                         prompt,
                         crate::assistant::profile::GUIDE_WRITER_PROFILE_ID,
                     ),
+                    context,
                 )
                 .await;
                 let recorded_area = area_id.clone();
@@ -1129,6 +1349,7 @@ impl ReviewSurface {
                     prompt,
                     crate::assistant::profile::GUIDE_VERIFIER_PROFILE_ID,
                 ),
+                Vec::new(),
             )
             .await;
             if let Ok(session) = &result {
@@ -1323,6 +1544,7 @@ impl ReviewSurface {
         };
         self.guide.fan_out.adopted = adopted.into_iter().collect();
         self.guide.fan_out.seen_working.clear();
+        self.guide.fan_out.reset_driving();
         let strategy = version.origin.strategy.unwrap_or(GuideStrategy::Areas);
         let run = FanOutRun {
             guide_id: active.guide.guide_id.clone(),
@@ -1693,7 +1915,7 @@ async fn begin(
         areas,
         tokens_used: 0,
         budget_tokens: budget,
-        max_parallel: Some(max_parallel),
+        max_parallel,
         verifier_session: None,
         verify,
         note: None,
@@ -1790,11 +2012,28 @@ fn start_versions(
         .unwrap_or(1);
     let mut areas = Vec::new();
     for planned in &plan.areas {
-        let layer_guide = if per_layer {
-            let layer = planned
-                .layer
-                .clone()
-                .unwrap_or_else(|| planned.area_id.clone());
+        let layer = planned
+            .layer
+            .clone()
+            .unwrap_or_else(|| planned.area_id.clone());
+        // A layer whose guide is already written for the heads it has now is linked as it is.
+        let reused = if per_layer {
+            let wanted = start(None, None, Vec::new(), None);
+            tools
+                .reusable_layer_guide(
+                    &review,
+                    (&guide_id, &layer),
+                    depth,
+                    (config, wanted.template.as_deref()),
+                    directions.as_deref(),
+                )
+                .map_err(fail)?
+        } else {
+            None
+        };
+        let layer_guide = if let Some(reused) = &reused {
+            Some(reused.clone())
+        } else if per_layer {
             let started = tools
                 .guide_start(
                     &review,
@@ -1817,22 +2056,37 @@ fn start_versions(
         } else {
             None
         };
-        areas.push(GenerationArea {
-            area_id: planned.area_id.clone(),
-            title: planned.title.clone(),
-            session_id: None,
-            status: GuideAreaStatus::Queued,
-            paths: planned.paths.clone(),
-            layer: planned.layer.clone(),
-            guide_id: layer_guide,
-            tokens: 0,
-            uncached_input_tokens: 0,
-            cached_input_tokens: 0,
-            output_tokens: 0,
-            message: None,
-        });
+        areas.push(planned_area(planned, layer_guide, reused.is_some()));
     }
     Ok((guide_id, version, areas))
+}
+
+/// A planned area as its version records it: queued with its layer guide, or complete when that
+/// guide is `reused` as it is.
+fn planned_area(
+    planned: &bcode_code_review::guide::plan::PlanArea,
+    guide_id: Option<String>,
+    reused: bool,
+) -> GenerationArea {
+    GenerationArea {
+        area_id: planned.area_id.clone(),
+        title: planned.title.clone(),
+        session_id: None,
+        status: if reused {
+            GuideAreaStatus::Complete
+        } else {
+            GuideAreaStatus::Queued
+        },
+        paths: planned.paths.clone(),
+        layer: planned.layer.clone(),
+        guide_id,
+        tokens: 0,
+        uncached_input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        message: None,
+        reused,
+    }
 }
 
 /// Apply `change` to version `version` of `guide_id` in one store turn; the progress and status
@@ -1941,6 +2195,123 @@ async fn area_outcomes(
     Ok(outcomes)
 }
 
+/// The titles of the areas before and after `area_id`, in plan (stack) order.
+fn neighbours(generation: &GenerationState, area_id: &str) -> (Option<String>, Option<String>) {
+    let position = generation
+        .areas
+        .iter()
+        .position(|candidate| candidate.area_id == area_id);
+    let neighbour = |offset: isize| {
+        position
+            .and_then(|position| position.checked_add_signed(offset))
+            .and_then(|index| generation.areas.get(index))
+            .map(|area| area.title.clone())
+    };
+    (neighbour(-1), neighbour(1))
+}
+
+/// The context block a child writing `area` starts with (see [`fanout::writer_context`]),
+/// read from the review as `parent` (the conversation) sees it. Stored with the child's message,
+/// so every round re-sends the same prefix. None when the review cannot be read: the child then
+/// starts from its prompt alone.
+async fn writer_context(
+    services: &ReviewServices,
+    (repo, parent): (&std::path::Path, &str),
+    area: &GenerationArea,
+    (below, above): (Option<String>, Option<String>),
+    (guide_id, version): (&str, u32),
+) -> Vec<ContextBlock> {
+    let data = services.data();
+    let store = services.store().clone();
+    let (repo, parent) = (repo.to_path_buf(), parent.to_owned());
+    let (layer, paths) = (area.layer.clone(), area.paths.clone());
+    let brief = services
+        .blocking(move || {
+            let mut tools = ReviewTools::new(&data, &store);
+            let review = tools
+                .open(&repo, &ReviewRef::Session(parent))
+                .map_err(|error| failure(&error.to_string()))?;
+            tools
+                .group_brief(
+                    &review,
+                    layer.as_deref(),
+                    if layer.is_some() { &[] } else { &paths },
+                    (fanout::MAX_CONTEXT_FILES, fanout::MAX_CONTEXT_HUNKS),
+                )
+                .map_err(|error| failure(&error.to_string()))
+        })
+        .await;
+    let Ok(brief) = brief else {
+        return Vec::new();
+    };
+    let target = area.guide_id.as_deref().map_or(
+        fanout::WriteTarget::Area { guide_id, version },
+        fanout::WriteTarget::LayerGuide,
+    );
+    vec![ContextBlock {
+        label: fanout::WRITER_CONTEXT_LABEL.to_owned(),
+        text: fanout::writer_context(area, &brief, (below.as_deref(), above.as_deref()), target),
+        request_only: false,
+    }]
+}
+
+/// What durable state says of each running area (`(area, child session, layer guide)`):
+/// whether its result is written (its layer guide's current version, or its area row, is
+/// complete) and whether Bcode observes its child idle.
+async fn durable_areas(
+    services: &ReviewServices,
+    repo: &std::path::Path,
+    guide_id: &str,
+    version: u32,
+    running: Vec<(String, String, Option<String>)>,
+) -> Result<Vec<Durable>, String> {
+    let rows = if running.iter().any(|(_, _, layer)| layer.is_none()) {
+        services
+            .call(ListGuideAreasRequest {
+                repo_path: repo.to_path_buf(),
+                guide_id: guide_id.to_owned(),
+                version,
+            })
+            .await
+            .map_err(|error| error.message)?
+            .areas
+    } else {
+        Vec::new()
+    };
+    let mut durable = Vec::with_capacity(running.len());
+    for (area_id, session, layer_guide) in running {
+        let written = match &layer_guide {
+            Some(layer_guide) => services
+                .call(GetGuideVersionRequest {
+                    repo_path: repo.to_path_buf(),
+                    guide_id: layer_guide.clone(),
+                    version: None,
+                })
+                .await
+                .map_err(|error| error.message)?
+                .version
+                .is_some_and(|record| record.version.status == GuideStatus::Complete),
+            None => rows.iter().any(|row| {
+                row.area.area_id == area_id && row.area.status == GuideAreaStatus::Complete
+            }),
+        };
+        // An unknown answer is never read as idle.
+        let idle = services
+            .host()
+            .session_idle(session.clone())
+            .await
+            .ok()
+            .flatten();
+        durable.push(Durable {
+            area_id,
+            session,
+            written,
+            idle,
+        });
+    }
+    Ok(durable)
+}
+
 /// Create a child of `parent` with `parent`'s model and effort, bind it to the review with
 /// `binding`, and send it `prompt` under `profile`; returns the child's id.
 async fn spawn_child(
@@ -1949,6 +2320,7 @@ async fn spawn_child(
     parent: &str,
     binding: ReviewAssistantBinding,
     (title, prompt, profile): (String, String, &str),
+    context: Vec<ContextBlock>,
 ) -> Result<String, String> {
     let host = services.host();
     let model = host.session_model(parent.to_owned()).await.ok();
@@ -1987,6 +2359,7 @@ async fn spawn_child(
         child.clone(),
         TurnRequest {
             text: prompt,
+            context,
             agent: Some(profile.to_owned()),
             ..TurnRequest::default()
         },
@@ -2044,6 +2417,24 @@ fn link_layers(version: &mut GuideVersion, layers: &[GenerationArea]) {
         parts: Vec::new(),
         checks: Vec::new(),
     });
+}
+
+impl FanOutUi {
+    /// Forget how the last run was driven: when its areas were read last, idle observations,
+    /// and backing off.
+    fn reset_driving(&mut self) {
+        self.reconcile_at = None;
+        self.idle_streak.clear();
+        self.backoff = fanout::Backoff::default();
+    }
+}
+
+impl ReviewSurface {
+    /// Read running areas from durable state every `every` (the default when `None`).
+    pub const fn set_fan_out_reconcile_every(&mut self, every: Option<std::time::Duration>) {
+        self.guide.fan_out.reconcile_every = every;
+        self.guide.fan_out.reconcile_at = None;
+    }
 }
 
 impl super::guide::GuideUi {

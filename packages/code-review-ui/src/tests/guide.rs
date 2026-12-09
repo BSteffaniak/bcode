@@ -760,11 +760,13 @@ fn fan_out_rows_fit_every_size_drop_before_the_outline_and_keep_hits_on_painted_
                 title: "crates/変更 🚀 net".to_owned(),
                 status: GuideAreaStatus::Running,
                 tokens: 42_000,
+                reused: false,
             },
             AreaRow {
                 title: "crates/db".to_owned(),
                 status: GuideAreaStatus::Complete,
                 tokens: 7_000,
+                reused: false,
             },
         ],
         more: 3,

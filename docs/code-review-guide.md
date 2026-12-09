@@ -236,9 +236,14 @@ quote, symbol, relation_hint}` against the version's pinned heads:
    file's line count.
 5. **Quote.** Text is normalized (trailing whitespace trimmed, CRLF folded, blank lines around the
    quote dropped; indentation-insensitive as a fallback). A quote found within the cited lines
-   verifies the citation, so a range may be wider than its quote. Otherwise the file is searched: a quote found exactly once
-   elsewhere adjusts the citation to that range and is verified as adjusted; several exact hits
-   are `quote_ambiguous` (with candidate ranges); a close match (line similarity at least 0.8) is
+   verifies the citation, so a range may be wider than its quote; so does a quote that is part
+   of a line, or a phrase running across line ends (whitespace-insensitive, at least 12
+   non-whitespace characters). Otherwise the file is searched, whole lines first and then
+   parts of lines: a quote found exactly once elsewhere adjusts the citation to that range and
+   is verified as adjusted; several hits are `quote_ambiguous` (with candidate ranges). A quote
+   found nowhere whose closest range is at least 0.9 similar, and closer by 0.05 than any other
+   range, moves the citation there (`snapped`, a warning with the similarity): its excerpt is
+   the file's text, not the quote. A close match below that (line similarity at least 0.8) is
    `quote_mismatch` (with the best range and its similarity); nothing is `quote_not_found`, with
    the symbol's definition sites as suggestions when a symbol was given. Without a quote the
    citation is kept unverified with the hint to add a quote. A quote of more than 200 lines is
@@ -249,9 +254,10 @@ quote, symbol, relation_hint}` against the version's pinned heads:
    unchanged.
 7. **Store.** The revision, blob identity, quote hash, and excerpt.
 
-A citation is never dropped. In strict mode a write with any problem is rejected as a whole,
-which suits a model's self-check loop. Every problem has a machine-readable code, one actionable
-sentence, and a structured suggestion.
+A citation is never dropped, and citation problems never refuse a write: the sections are
+written and a citation with a problem is kept as such, shown unverified. Every problem has a
+machine-readable code, one actionable sentence, and a structured suggestion; the write's answer
+lists those citations in full and says how to fix just them with one `recite` operation.
 
 The checks are written against a small read interface, `CitationReader` (sources, diff files,
 hunks, file lines, path suggestions, symbol sites), so they are deterministic and tested without a
@@ -309,8 +315,7 @@ what each call reads.
 
 `code_review.guide.write` (guide write)
 * Arguments: `guide_id`, `version` (default: the version the session's grant names, else the
-  current one), `expected_revision`, `strict`, and `ops` (1 to 50), applied in order, all or
-  none:
+  current one), `expected_revision`, and `ops` (1 to 50), applied in order, all or none:
   * `set_outline {sections}`: the whole tree. New ids become planned sections; existing
     sections keep their content (a planned section's kind and title may change). Sections left
     out are removed and their ids retired.
@@ -327,6 +332,9 @@ what each call reads.
     section's claim checks, recorded with the calling session.
   * `area_result {area_id, sections, status, message}`: writes one fan-out area's row; sent
     alone.
+  * `recite {citations}`: checks citations again and replaces the stored ones their `id`s
+    name, leaving every section as it is (the small follow-up that fixes the citations a
+    write kept unverified). `Generate` and `Restructure` writers only.
   * `set_status {status: generating | complete | failed | cancelled, message}`. `complete` on
     a fan-out version with an area not written stores `incomplete` instead, naming the missing
     areas.
@@ -334,14 +342,17 @@ what each call reads.
   symbol, relation_hint}` (checked at the version's pinned heads and stored under the id
   wanted when it is free or names the same lines, else the next free `c<n>`) or existing ids.
   Finding citations may also be positions (from 1) in the operation's `citations`. Body tokens
-  are `[[c7]]` or `[[2]]` (the operation's second citation, rewritten to its id). Citations
-  nothing uses any more are dropped.
+  are `[[c7]]` or `[[2]]` (the operation's second citation, rewritten to its id). A stack
+  guide's write may name a citation of one of its layer guides as `<layer guide id>.<citation
+  id>`, which copies it into the version as that guide checked it. Citations nothing uses any
+  more are dropped.
 * Returns `{written: true, guide_id, version, revision, status, sections_written, citations:
-  [{id, op_index, status, path, side, lines, relation, problems, warnings}], lint}`. A refusal
-  is an error result with `written: false` and either `errors: [{op_index, code, message}]`
-  (`outside_grant`, `invalid_op`), or `code`: `citation_problems` (strict, with every check),
-  `conflict` (with `current_revision`), or `invalid_document` (a bound or structure the store
-  refused). Nothing is written on a refusal.
+  [{id, op_index, status, path, lines, warnings}], fix, lint}`: a citation with a problem also
+  has its `side`, `relation` and `problems`, and `fix` (present when one has a problem) names
+  them and the `recite` operation that fixes them. A refusal is an error result with
+  `written: false` and either `errors: [{op_index, code, message}]` (`outside_grant`,
+  `invalid_op`), or `code`: `conflict` (with `current_revision`) or `invalid_document` (a
+  bound or structure the store refused). Nothing is written on a refusal.
 * Lint: `missing_required` (template sections), `planned_unwritten` (once complete),
   `unknown_citation_token`, `uncited_section` (written steps, topics, findings sections and
   expansions), `boilerplate` (an adaptive section that says only that there is nothing to say).
@@ -353,6 +364,11 @@ what each call reads.
   `versions`, `marks`).
 * Fits 120 KiB of JSON: the outline is always whole; section bodies and then citations that do
   not fit are left out and named in `cut`, as are large areas, threads, versions or marks.
+* `guide_ids` reads several guides at once instead (such as every layer guide of a stack
+  guide): each one's current version with its outline, bodies and citations listed briefly
+  (`<guide id>.<citation id>`, path, side, lines, verified), as many as fit the same budget,
+  bodies of a guide left out last section first; the guides that do not fit are named in
+  `remaining`.
 
 `code_review.guide.check` (read)
 * Arguments: `guide_id`, `version`, `citations` (at most 100), `section` (as `put_section`
@@ -504,14 +520,34 @@ estimate shown before starting, never a limit; a fan-out whose estimated total p
   (`parent_guide_id` the stack guide). The areas are recorded queued in the version's fan-out
   progress (`generation`: each area's paths or layer, child session, status, tokens and message;
   the budget, `max_parallel`, whether a verifier runs, and a note), which is what survives the app.
-* **Children.** One at a time, up to `max_parallel` running, the app creates a child of the
+* **Reuse.** By layer, a layer whose guide (under the same stack guide) is complete for the
+  heads that layer has now, at the same depth, template and directions, is not written again:
+  its area is recorded complete and `reused`, the version links that guide, and the panel says
+  `reused` on its row and `· N reused` in its summary. Only changed layers get children.
+* **Children.** Every queued area starts at once (writing is bound by the model provider, not
+  the app), at most `max_parallel` when one is configured: the app creates a child of the
   conversation (`ReviewHost::create_child_session`, IPC `CreateChildSession`), gives it the
   conversation's model and effort, binds it to the review with `Area {area_id}` on the version
   (by layer, `Generate` on its layer guide), and submits its prompt under the
-  `bcode.code-review.guide-writer` profile. Children are followed like AI cards: their tokens
+  `bcode.code-review.guide-writer` profile with a stored `guide writer context` block: its pull
+  request and neighbours in the stack, its changed files with their sizes and first hunk
+  headings (80 files, 4 hunks each, 12 KiB at most), and the exact tool arguments for its
+  layer or area (`source`, the citation's `layer`, the write's `guide_id`), so it reads its own
+  code in its first round.
+* **Backing off.** A child whose turn ends because the model provider was rate limited or
+  overloaded (429, 529, "overloaded", a retry-after, as its failure says) does not fail its
+  area: the area is queued again, nothing starts for 15 seconds (doubling with each signal in a
+  row, up to five minutes), and at most half of the children then running run at once; each
+  area written afterwards lets one more run. Children are followed like AI cards: their tokens
   show per area, and a child's permission request shows in the panel and the guide card with the
   feed keys (`y`/`a`/`n`/`d`), which answer it from the guide panel. When a child's turn ends, its
   area is ready when its area row (by layer, its layer guide) is written, else failed.
+* **Durable completion.** The live view of a child can miss its turn ending, so every ten
+  seconds the running areas are also read from durable state: an area whose row (by layer, its
+  layer guide's current version) is complete is finished at once, and one whose child Bcode
+  observes idle twice in a row (`ReviewHost::session_idle`, IPC `SessionActivity`; an unknown
+  answer never counts) is finished as its written result says. Synthesis therefore starts as
+  soon as every area is durably done.
 * **Citations.** An area writer's citation ids carry the area's prefix (`crates-net-1f0c4a2e.c1`:
   the area id's readable part, bounded, then a hash of the whole id), so the ids of every area
   are distinct even for areas whose ids read alike; a version write naming an area citation by id (in a citation
@@ -519,7 +555,8 @@ estimate shown before starting, never a limit; a fan-out whose estimated total p
 * **Synthesis.** When every area is written the version is marked synthesizing and the
   conversation is asked, with a `Generate` grant for that message, to write the explainer
   sections, scope and one reading order across the areas, citing the areas' citations by id (by
-  layer: the stack guide across every layer guide, with a layer map covering every layer; the
+  layer: the stack guide across every layer guide, read with one `guide.get {guide_ids}` and
+  citing their citations as `<layer guide id>.<citation id>`, with a layer map covering every layer; the
   app adds a Layers section of `LayerLink` sections, one per written layer guide, and `enter`
   on one shows that layer's guide). When the conversation's turn ends the version is complete.
 * **Missing areas.** When every area is done but one is not written (its child failed, or it
@@ -781,7 +818,7 @@ depth = "standard"             # brief | standard | deep
 single_max_files = 40
 single_max_lines = 1500
 max_children = 8
-max_parallel = 4
+# max_parallel = 8             # no limit unless set: every child starts at once
 confirm_above_tokens = 250000
 # budget_tokens = 2000000      # no cap unless set: uncached input + output of the children;
                                # reaching it pauses the fan-out until it is resumed

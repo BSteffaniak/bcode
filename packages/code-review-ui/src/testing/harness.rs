@@ -117,6 +117,9 @@ pub struct ScriptedHost {
     session_model_reads: Mutex<BTreeMap<String, usize>>,
     /// Child sessions created: `(parent, child)`, oldest first.
     children: Mutex<Vec<(String, String)>>,
+    /// Whether the fake daemon observes each session idle (no turn, nothing queued or waiting),
+    /// by session id; sessions not named are not known.
+    idle: Mutex<BTreeMap<String, bool>>,
 }
 
 /// A session's model choice in the fake daemon.
@@ -212,6 +215,7 @@ impl ScriptedHost {
             session_model_failure: Mutex::default(),
             session_model_reads: Mutex::default(),
             children: Mutex::default(),
+            idle: Mutex::default(),
         }
     }
 
@@ -736,6 +740,18 @@ impl ScriptedHost {
             .clone()
     }
 
+    /// Let the fake daemon observe `session_id` idle (`true`) or busy (`false`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the lock is poisoned.
+    pub fn set_session_idle(&self, session_id: &str, idle: bool) {
+        self.idle
+            .lock()
+            .expect("idle lock")
+            .insert(session_id.to_owned(), idle);
+    }
+
     /// Sessions whose running turn was stopped, in order.
     ///
     /// # Panics
@@ -1225,6 +1241,16 @@ impl ReviewHost for ScriptedHost {
     fn pending_permissions(&self) -> HostFuture<Vec<crate::host::PendingPermission>> {
         let pending = self.pending.lock().expect("pending lock").clone();
         Box::pin(async move { Ok(pending) })
+    }
+
+    fn session_idle(&self, session_id: String) -> HostFuture<Option<bool>> {
+        let idle = self
+            .idle
+            .lock()
+            .expect("idle lock")
+            .get(&session_id)
+            .copied();
+        Box::pin(async move { Ok(idle) })
     }
 
     fn count_turns(&self, session_id: String) -> HostFuture<crate::host::TurnCount> {

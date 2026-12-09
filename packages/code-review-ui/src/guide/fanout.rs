@@ -13,6 +13,7 @@ use bcode_code_review_models::{
 use bmux_tui::text::{Line, Span};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::time::{Duration, Instant};
 
 /// A child's live tokens and, when known, their split.
 pub type LiveUsage = (u64, Option<bcode_session_models::SessionTokenBreakdown>);
@@ -92,10 +93,17 @@ pub fn cost_of(tokens: u64, price_per_million: &str) -> Option<String> {
     Some(format!("${}.{:02}", cents / 100, cents % 100))
 }
 
-/// The areas to start now: queued ones, in plan order, while fewer than `max_parallel` run.
-/// None while the run is paused or past its token cap.
+/// The areas to start now: queued ones, in plan order, while fewer than `max_parallel` run
+/// (every one at once without it). None while the run is paused or past its token cap.
 #[must_use]
 pub fn to_start(generation: &GenerationState) -> Vec<String> {
+    to_start_with(generation, &Backoff::default(), Instant::now())
+}
+
+/// [`to_start`], also holding back while the model provider asked the fan-out to back off:
+/// at most `backoff`'s limit run, and nothing starts before it allows.
+#[must_use]
+pub fn to_start_with(generation: &GenerationState, backoff: &Backoff, now: Instant) -> Vec<String> {
     if generation.paused.is_some() || over_cap(generation) {
         return Vec::new();
     }
@@ -104,11 +112,14 @@ pub fn to_start(generation: &GenerationState) -> Vec<String> {
         .iter()
         .filter(|area| area.status == GuideAreaStatus::Running)
         .count();
-    let slots = generation
-        .max_parallel
-        .unwrap_or(usize::MAX)
-        .max(1)
-        .saturating_sub(running);
+    let limit = match (generation.max_parallel, backoff.limit()) {
+        (Some(configured), Some(backed_off)) => configured.min(backed_off),
+        (configured, backed_off) => configured.or(backed_off).unwrap_or(usize::MAX),
+    };
+    let slots = limit.max(1).saturating_sub(running);
+    if backoff.waiting(now) {
+        return Vec::new();
+    }
     generation
         .areas
         .iter()
@@ -116,6 +127,97 @@ pub fn to_start(generation: &GenerationState) -> Vec<String> {
         .take(slots)
         .map(|area| area.area_id.clone())
         .collect()
+}
+
+/// How a fan-out backs off when the model provider says it is rate limited or overloaded.
+///
+/// Every child starts at once until a child's turn ends because of such a limit: its area is
+/// queued again, nothing starts until a delay passes (doubling with each signal in a row, up
+/// to [`MAX_BACKOFF`]), and at most half of the children then running run at once. Each area
+/// written afterwards lets one more run, until the limit is gone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Backoff {
+    /// Children allowed to run at once; no limit when `None`.
+    limit: Option<usize>,
+    /// Nothing starts before this.
+    until: Option<Instant>,
+    /// Signals in a row, for the delay.
+    strikes: u32,
+}
+
+/// The first delay after the provider signals a limit.
+pub const FIRST_BACKOFF: Duration = Duration::from_secs(15);
+/// The longest delay between signals.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(300);
+
+impl Backoff {
+    /// The provider signalled a limit while `running` children ran (the one that hit it
+    /// included).
+    pub fn rate_limited(&mut self, running: usize, now: Instant) {
+        self.strikes = self.strikes.saturating_add(1);
+        let delay = FIRST_BACKOFF
+            .saturating_mul(2_u32.saturating_pow(self.strikes - 1))
+            .min(MAX_BACKOFF);
+        self.until = Some(now + delay);
+        let halved = (running / 2).max(1);
+        self.limit = Some(self.limit.map_or(halved, |limit| limit.min(halved)));
+    }
+
+    /// An area was written: one more child may run, and the next signal starts with the first
+    /// delay again.
+    pub fn written(&mut self) {
+        self.strikes = 0;
+        self.limit = self.limit.map(|limit| limit.saturating_add(1));
+    }
+
+    /// Children allowed to run at once; no limit when `None`.
+    #[must_use]
+    pub const fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    /// Whether nothing may start yet.
+    #[must_use]
+    pub fn waiting(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// How long until something may start, while waiting.
+    #[must_use]
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .filter(|until| now < *until)
+            .map(|until| until - now)
+    }
+
+    /// Drop the limit once it lets every area of a run start.
+    pub fn settle(&mut self, areas: usize) {
+        if self.limit.is_some_and(|limit| limit >= areas) {
+            self.limit = None;
+        }
+    }
+}
+
+/// Whether a child's turn ended because the model provider was rate limited or overloaded
+/// (HTTP 429 or 529, "rate limit", "overloaded", "too many requests", a retry-after), as its
+/// failure message says.
+#[must_use]
+pub fn rate_limited(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "429",
+        "529",
+        "rate limit",
+        "rate-limit",
+        "ratelimit",
+        "rate_limit",
+        "too many requests",
+        "overloaded",
+        "retry-after",
+        "retry after",
+    ]
+    .iter()
+    .any(|signal| message.contains(signal))
 }
 
 /// Whether the children reached the run's token cap (uncached input and output; see
@@ -351,6 +453,172 @@ pub fn layer_prompt(
     prompt
 }
 
+/// Label of the context block a child is given with its prompt.
+pub const WRITER_CONTEXT_LABEL: &str = "guide writer context";
+/// Files a writer's context lists at most; the rest are counted.
+pub const MAX_CONTEXT_FILES: usize = 80;
+/// Hunk headings listed per file at most.
+pub const MAX_CONTEXT_HUNKS: usize = 4;
+/// Bytes of a writer's context at most.
+const MAX_CONTEXT_BYTES: usize = 12 * 1024;
+
+/// Where a child writes: its layer guide, or its area of a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteTarget<'a> {
+    /// The layer's own guide (its current version).
+    LayerGuide(&'a str),
+    /// One area of a version.
+    Area {
+        /// The guide.
+        guide_id: &'a str,
+        /// The version.
+        version: u32,
+    },
+}
+
+/// What a child is given with its prompt, so it reads its own code in its first round.
+///
+/// That is its pull request, its neighbours in the stack, its changed files with their sizes
+/// and hunk headings, and the exact tool arguments for its layer or area.
+#[must_use]
+pub fn writer_context(
+    area: &GenerationArea,
+    brief: &bcode_code_review::assistant::GroupBrief,
+    (below, above): (Option<&str>, Option<&str>),
+    target: WriteTarget<'_>,
+) -> String {
+    use bcode_code_review_models::ReviewFileStatus;
+    let selector = if brief.selector.is_empty() {
+        area.layer.clone().unwrap_or_default()
+    } else {
+        brief.selector.clone()
+    };
+    let mut text = String::new();
+    match &area.layer {
+        Some(_) => {
+            let _ = write!(text, "This layer: source `{selector}`");
+            if let Some(number) = brief.number {
+                let _ = write!(text, ", pull request #{number}");
+            }
+            if let Some(title) = &brief.title {
+                let _ = write!(text, " \"{title}\"");
+            }
+            if let Some((head, base)) = &brief.branches {
+                let _ = write!(text, " ({head} into {base})");
+            }
+            text.push('\n');
+            match (below, above) {
+                (None, None) => {}
+                (below, above) => {
+                    let _ = writeln!(
+                        text,
+                        "In the stack: below it {}; above it {}.",
+                        below.unwrap_or("the trunk"),
+                        above.unwrap_or("nothing (it is the top layer)")
+                    );
+                }
+            }
+        }
+        None => {
+            let _ = writeln!(text, "This area: {}", area.title);
+        }
+    }
+    let (additions, deletions) = brief.files.iter().fold((0_u64, 0_u64), |(a, d), file| {
+        (a + u64::from(file.additions), d + u64::from(file.deletions))
+    });
+    let total = brief.files.len() + brief.omitted;
+    let _ = writeln!(
+        text,
+        "Changed files ({total}, +{additions} -{deletions}{}), with the new-side lines of their first hunks:",
+        if brief.omitted > 0 {
+            format!(" in the {} listed", brief.files.len())
+        } else {
+            String::new()
+        }
+    );
+    let mut listed = 0;
+    for file in &brief.files {
+        let status = match file.status {
+            ReviewFileStatus::Added => "A",
+            ReviewFileStatus::Deleted => "D",
+            ReviewFileStatus::Renamed => "R",
+            ReviewFileStatus::Copied => "C",
+            ReviewFileStatus::Modified | ReviewFileStatus::Unknown => "M",
+        };
+        let mut line = format!(
+            "  {status} {} (+{} -{})",
+            file.path, file.additions, file.deletions
+        );
+        if let Some(old) = &file.old_path {
+            let _ = write!(line, " from {old}");
+        }
+        if !file.hunks.is_empty() {
+            line.push_str(": ");
+            line.push_str(&file.hunks.join(" · "));
+            if file.more_hunks > 0 {
+                let _ = write!(line, " · {} more", file.more_hunks);
+            }
+        }
+        if text.len() + line.len() + 1 > MAX_CONTEXT_BYTES {
+            break;
+        }
+        text.push_str(&line);
+        text.push('\n');
+        listed += 1;
+    }
+    let unlisted = total - listed;
+    if unlisted > 0 {
+        let _ = writeln!(
+            text,
+            "  … {unlisted} more (code_review.list_files {{\"source\": \"{selector}\"}} lists them all)"
+        );
+    }
+    push_tool_arguments(&mut text, area, &selector, target);
+    text
+}
+
+/// The exact tool arguments a child writing `area` (in group `selector`) uses.
+fn push_tool_arguments(
+    text: &mut String,
+    area: &GenerationArea,
+    selector: &str,
+    target: WriteTarget<'_>,
+) {
+    text.push_str("\nStart with the files above: you need not list or summarize the review first. Tool arguments that work here:\n");
+    let source = if selector.is_empty() {
+        String::new()
+    } else {
+        format!(", \"source\": \"{selector}\"")
+    };
+    let _ = writeln!(
+        text,
+        "  code_review.file_diff {{\"path\": \"<path>\"{source}}}\n  code_review.file_content {{\"path\": \"<path>\"{source}, \"start_line\": 1, \"count\": 400}}\n  code_review.search_code {{\"query\": \"<text>\"{source}}}"
+    );
+    let cite_source = match &area.layer {
+        Some(_) if !selector.is_empty() => format!("\"layer\": \"{selector}\", "),
+        _ => String::new(),
+    };
+    let _ = writeln!(
+        text,
+        "  a citation: {{{cite_source}\"path\": \"<path>\", \"side\": \"new\", \"start_line\": 10, \"end_line\": 14, \"quote\": \"<text copied exactly from those lines; part of a line is fine>\"}}"
+    );
+    match target {
+        WriteTarget::LayerGuide(guide_id) => {
+            let _ = writeln!(
+                text,
+                "  code_review.guide.write {{\"guide_id\": \"{guide_id}\", \"ops\": [...]}} (no version: you write its current one)"
+            );
+        }
+        WriteTarget::Area { guide_id, version } => {
+            let _ = writeln!(
+                text,
+                "  code_review.guide.write {{\"guide_id\": \"{guide_id}\", \"version\": {version}, \"ops\": [{{\"op\": \"area_result\", \"area_id\": \"{}\", \"sections\": [...]}}]}}",
+                area.area_id
+            );
+        }
+    }
+}
+
 fn push_directions(prompt: &mut String, directions: Option<&str>) {
     if let Some(directions) = directions.map(str::trim).filter(|text| !text.is_empty()) {
         prompt.push_str("\n\nThe reviewer's directions: ");
@@ -386,17 +654,33 @@ pub fn synthesis_prompt(
                  after), how_it_works (a ```mermaid flowchart or sequence diagram of the real \
                  components and data flow; a visual section may be HTML with body_format \
                  html, citing with <bc-cite> elements)";
+    let layer_guides: Vec<String> = generation
+        .areas
+        .iter()
+        .filter(|area| area.status == GuideAreaStatus::Complete)
+        .filter_map(|area| area.guide_id.as_ref())
+        .map(|id| format!("\"{id}\""))
+        .collect();
+    let example = generation
+        .areas
+        .iter()
+        .find_map(|area| area.guide_id.as_deref())
+        .unwrap_or("g1");
     match strategy {
         GuideStrategy::PerLayer => format!(
             "The layer guides are written: {finished}. Write the stack guide {guide_id} \
-             (version {version}) across every layer: read each layer guide with \
-             code_review.guide.get, then write it with code_review.guide.write. {teach}, \
+             (version {version}) across every layer: read the layer guides in one call, \
+             code_review.guide.get {{\"guide_ids\": [{ids}]}} (and the ones it names as \
+             `remaining` in one more), then write it with code_review.guide.write, citing the \
+             layers' citations by id as <layer guide id>.<citation id> (such as \
+             \"{example}.c1\") instead of citing the same lines again. {teach}, \
              layer_map (a table or mermaid diagram of what each layer adds and what it builds \
              on, with a row for every layer), key_concepts (a glossary of the new types and \
              terms across the stack), then scope and a reading order across the layers that \
              builds understanding (the Layers section linking each layer guide is already \
              there; do not remove it), and set_status complete.{missing}",
             finished = finished.join(", "),
+            ids = layer_guides.join(", "),
         ),
         _ => format!(
             "Areas finished: {finished}. Synthesize guide {guide_id} (version {version}) from \
@@ -458,6 +742,8 @@ pub struct AreaRow {
     pub status: GuideAreaStatus,
     /// Tokens its child used.
     pub tokens: u64,
+    /// Whether its guide was reused unchanged rather than written again.
+    pub reused: bool,
 }
 
 /// A fan-out as the panel and the card show it.
@@ -471,6 +757,8 @@ pub struct FanOutView {
     pub done: usize,
     /// Areas in all.
     pub total: usize,
+    /// Areas whose guides were reused unchanged.
+    pub reused: usize,
     /// Tokens used in all.
     pub tokens: u64,
     /// Those tokens split into uncached input, cached input and output, where known.
@@ -517,6 +805,7 @@ impl FanOutView {
                         title: area.title.clone(),
                         status: area.status,
                         tokens: tokens_of(area),
+                        reused: area.reused,
                     },
                 )
             })
@@ -539,6 +828,7 @@ impl FanOutView {
             areas,
             done: generation.terminal(),
             total,
+            reused: generation.areas.iter().filter(|area| area.reused).count(),
             tokens,
             usage,
             phase: generation.note.clone(),
@@ -556,6 +846,9 @@ impl FanOutView {
             self.total,
             short_tokens(self.tokens)
         );
+        if self.reused > 0 {
+            let _ = write!(text, " · {} reused", self.reused);
+        }
         let usage = self.usage;
         if usage.uncached_input + usage.cached_input + usage.output > 0 {
             let _ = write!(
@@ -648,14 +941,15 @@ pub fn progress_rows(
             GuideAreaStatus::Failed => (icons.failed, theme.error),
             GuideAreaStatus::Cancelled => (icons.unviewed, theme.muted),
         };
-        let trailing = if area.tokens > 0 {
-            format!(
-                "{} · {} tok",
-                status_word(area.status),
-                short_tokens(area.tokens)
-            )
+        let word = if area.reused {
+            "reused"
         } else {
-            status_word(area.status).to_owned()
+            status_word(area.status)
+        };
+        let trailing = if area.tokens > 0 {
+            format!("{word} · {} tok", short_tokens(area.tokens))
+        } else {
+            word.to_owned()
         };
         rows.push((
             Line::from_spans(vec![
@@ -717,6 +1011,7 @@ mod tests {
             cached_input_tokens: 0,
             output_tokens: 0,
             message: None,
+            reused: false,
         }
     }
 
@@ -741,6 +1036,51 @@ mod tests {
         assert_eq!(to_start(&state), Vec::<String>::new());
         let state = generation(&[Queued, Queued, Queued], 4);
         assert_eq!(to_start(&state).len(), 3);
+    }
+
+    #[test]
+    fn without_max_parallel_every_queued_area_starts_at_once() {
+        use GuideAreaStatus::Queued;
+        let mut state = generation(&[Queued; 27], 1);
+        state.max_parallel = None;
+        assert_eq!(to_start(&state).len(), 27);
+    }
+
+    #[test]
+    fn a_rate_limit_holds_new_children_then_lets_them_back_one_written_area_at_a_time() {
+        use GuideAreaStatus::{Queued, Running};
+        let mut statuses = vec![Running; 8];
+        statuses.extend([Queued; 4]);
+        let mut state = generation(&statuses, 1);
+        state.max_parallel = None;
+        let now = Instant::now();
+        let mut backoff = Backoff::default();
+        assert_eq!(to_start_with(&state, &backoff, now).len(), 4);
+        backoff.rate_limited(8, now);
+        assert_eq!(to_start_with(&state, &backoff, now), Vec::<String>::new());
+        assert_eq!(backoff.remaining(now), Some(FIRST_BACKOFF));
+        let later = now + FIRST_BACKOFF;
+        // Half of the 8 running may run: none more while 8 do.
+        assert_eq!(to_start_with(&state, &backoff, later), Vec::<String>::new());
+        for area in state.areas.iter_mut().take(6) {
+            area.status = GuideAreaStatus::Complete;
+        }
+        assert_eq!(to_start_with(&state, &backoff, later).len(), 2);
+        backoff.written();
+        assert_eq!(to_start_with(&state, &backoff, later).len(), 3);
+        // A second signal in a row waits twice as long.
+        backoff.rate_limited(2, later);
+        backoff.rate_limited(2, later);
+        assert_eq!(backoff.remaining(later), Some(FIRST_BACKOFF * 2));
+        backoff.settle(12);
+        assert_eq!(backoff.limit(), Some(1));
+        let mut lifted = Backoff::default();
+        lifted.rate_limited(30, now);
+        lifted.settle(12);
+        assert_eq!(lifted.limit(), None, "a limit above the areas is no limit");
+        assert!(rate_limited("HTTP 529 overloaded_error"));
+        assert!(rate_limited("Rate limit reached; retry after 20s"));
+        assert!(!rate_limited("the turn timed out"));
     }
 
     #[test]
