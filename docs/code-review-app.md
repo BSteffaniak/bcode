@@ -834,6 +834,27 @@ frame and writes only the changed cells. Large terminals stay cheap because:
   whose file leaves the screen stops at its next step. Highlights for files off screen land without
   a frame; completions that arrive together are drawn by one frame.
 
+### Notifications
+
+Results and errors show as toasts at the bottom right; each goes away after a few seconds
+(errors stay longer, notices that need the reviewer stay until closed). Every toast of the
+launch, on the home screen and in every review, is kept (the newest 500). Clicking a toast, or
+`alt+n` (also in the command palette), opens the notifications panel, which stays until `esc`, `q`
+or a click outside it: the notifications newest first, and the selected one's whole text below
+(`shift+↑`/`shift+↓`, `space` and the page keys scroll it, `y` copies it).
+
+Warnings and errors are also written to the bcode log (target
+`bcode_code_review_ui::notifications`), and every source that fails to open is logged with its
+label, code and message (`bcode_code_review_ui::loader`), so a failure can be read after its
+toast is gone. `BCODE_LOG` replaces the default filter.
+
+A source that fails to open keeps its place in the file panel: a group row for it (a stack
+layer by its pull request number) with the reason under it, instead of disappearing with its
+files. `r` opens the review again.
+
+GitHub reads that fail transiently (a GraphQL query that timed out, a rate limit, an unavailable
+service) are retried twice, after 0.4 s and 1.5 s, before a source fails.
+
 ### Visual system
 
 Every color comes from the bcode theme through a few semantic tiers (`theme::Tiers`): the
@@ -946,6 +967,7 @@ motion repeats it. While a search is active, `n` moves to the next match.
 | `ctrl+t` | Appearance: the review's palette and profile… |
 | `q` | Quit |
 | `ctrl+k` | Ask AI: open, focus, or close the review assistant |
+| `alt+n` | Notifications: everything shown this session, in full |
 | `:`, `ctrl+p` | Command palette |
 
 ### New-review wizard (`code-review-wizard`)
@@ -1097,6 +1119,8 @@ keys (see [Files, folders and the repository as they are now](#files-folders-and
 | palette only | Pull request: open its web page |
 | palette only | Pull request: read its conversation again |
 | palette only | Stack: approve every fully viewed layer… |
+| palette only | Dismiss notifications |
+| `alt+n` | Notifications: everything shown this session, in full |
 | palette only | Permission bypass: step this review's agents in or out (their tools run without asking) |
 | palette only | Permission bypass: step this review's agents in and don't ask again |
 | palette only | Permission bypass: include guide agents or leave them out |

@@ -563,6 +563,21 @@ impl Streamer<'_> {
                 }
             }
             session::OpenEvent::Failed(diagnostic) => {
+                let label = self
+                    .labels
+                    .iter()
+                    .find(|(id, _, _)| *id == diagnostic.source_id)
+                    .map_or(diagnostic.source_id.as_str(), |(_, label, _)| {
+                        label.as_str()
+                    });
+                tracing::warn!(
+                    repo = %self.repo_path.display(),
+                    source = label,
+                    severity = ?diagnostic.severity,
+                    code = %diagnostic.code,
+                    message = %diagnostic.message,
+                    "review source failed to open",
+                );
                 self.known.forget(&diagnostic.source_id);
                 if live {
                     self.inbox.push(Message::SourceFailed(diagnostic.clone()));

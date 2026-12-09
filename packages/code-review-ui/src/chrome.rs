@@ -12,9 +12,13 @@
 //!   are dropped first, never cut), and a BMUX `status_bar` message on the right that takes at
 //!   most half the row.
 //! * **Toasts.** Async results and errors as a BMUX `toast_stack` at the bottom right of the
-//!   body; each expires after a few seconds (errors stay longer).
+//!   body; each expires after a few seconds (errors stay longer). Every toast is kept in the
+//!   launch's [`NotificationLog`]; clicking one opens the notifications panel on it, with its
+//!   whole text, until it is closed.
 
 use super::theme::ReviewTheme;
+use crate::notifications::{NotificationLog, NotificationPanel, PanelOutcome};
+use bmux_keyboard::KeyStroke;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::event::{Event, MouseEventKind};
 use bmux_tui::geometry::{Rect, Size};
@@ -33,8 +37,8 @@ use bmux_tui_components::status_bar::{
     StatusBarComponent, StatusBarPolicy, StatusSegment, StatusSeverity,
 };
 use bmux_tui_components::toast_stack::{
-    ToastItem, ToastPlacement, ToastSeverity, ToastStack, ToastStackComponent, ToastStackOutcome,
-    ToastStackPolicy, ToastStackState,
+    ToastBody, ToastItem, ToastPlacement, ToastSeverity, ToastStack, ToastStackComponent,
+    ToastStackOutcome, ToastStackPolicy, ToastStackState,
 };
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -605,6 +609,8 @@ struct Toast {
     expires: Option<Instant>,
     /// What the toast is, for a notice whose dismissal the caller remembers.
     tag: Option<&'static str>,
+    /// Its entry in the notification log.
+    notification: u64,
 }
 
 /// Toast notifications. Every toast has a close button; sticky ones stay until it is clicked or
@@ -619,9 +625,62 @@ pub struct Toasts {
     /// Where the stack was last painted and the policy it was painted with, so clicks on its
     /// close buttons resolve against the same geometry.
     painted: Cell<Option<(Rect, ToastStackPolicy)>>,
+    /// Where every toast is kept (shared with the launch's other screens).
+    log: NotificationLog,
+    /// The notifications panel, while it is open.
+    panel: Option<NotificationPanel>,
 }
 
 impl Toasts {
+    /// Toasts kept in `log`.
+    #[must_use]
+    pub fn with_log(log: NotificationLog) -> Self {
+        Self {
+            log,
+            ..Self::default()
+        }
+    }
+
+    /// Open the notifications panel on notification `selected` (else the newest).
+    pub fn open_panel(&mut self, selected: Option<u64>, theme: &ReviewTheme) {
+        self.panel = Some(NotificationPanel::new(self.log.clone(), selected, theme));
+    }
+
+    /// Whether the notifications panel is open.
+    #[must_use]
+    pub const fn panel_open(&self) -> bool {
+        self.panel.is_some()
+    }
+
+    /// Route a key or pointer event to the open notifications panel. `None` when it is closed;
+    /// it closes itself. A [`PanelOutcome::Copy`] is the caller's to carry out.
+    pub fn panel_event(&mut self, event: &Event, theme: &ReviewTheme) -> Option<PanelOutcome> {
+        let panel = self.panel.as_mut()?;
+        let outcome = match event {
+            Event::Key(stroke) => panel.key(*stroke),
+            Event::Mouse(_) => panel.mouse(event, theme),
+            _ => PanelOutcome::Ignored,
+        };
+        Some(if outcome == PanelOutcome::Close {
+            self.panel = None;
+            PanelOutcome::Redraw
+        } else {
+            outcome
+        })
+    }
+
+    /// A key for the open notifications panel (see [`Self::panel_event`]).
+    pub fn panel_key(&mut self, stroke: KeyStroke, theme: &ReviewTheme) -> Option<PanelOutcome> {
+        self.panel_event(&Event::Key(stroke), theme)
+    }
+
+    /// Paint the open notifications panel over `area`.
+    pub fn paint_panel(&mut self, theme: &ReviewTheme, area: Rect, cx: &mut PaintCx<'_, '_>) {
+        if let Some(panel) = self.panel.as_mut() {
+            panel.paint(theme, area, cx);
+        }
+    }
+
     /// Show a toast that goes away by itself.
     pub fn push(
         &mut self,
@@ -687,6 +746,7 @@ impl Toasts {
         tag: Option<&'static str>,
     ) {
         self.next += 1;
+        let notification = self.log.record(severity, &title, body.as_deref());
         self.shown.push(Toast {
             id: format!("toast-{}", self.next),
             title,
@@ -694,6 +754,7 @@ impl Toasts {
             severity,
             expires,
             tag,
+            notification,
         });
         if self.shown.len() > MAX_TOASTS {
             // Make room by dropping the oldest toast that would go away anyway; sticky toasts
@@ -724,10 +785,11 @@ impl Toasts {
         any
     }
 
-    /// Handle a mouse event over the painted stack: hover and press its close buttons, and drop
-    /// a toast whose close button is clicked. Returns whether the event was the stack's (it was
-    /// inside the stack); events elsewhere are left to the caller.
-    pub fn mouse(&mut self, event: &Event) -> bool {
+    /// Handle a mouse event over the painted stack: hover and press its close buttons, drop a
+    /// toast whose close button is clicked, and open the notifications panel on a toast whose
+    /// body is clicked. Returns whether the event was the stack's (it was inside the stack);
+    /// events elsewhere are left to the caller.
+    pub fn mouse(&mut self, event: &Event, theme: &ReviewTheme) -> bool {
         let Event::Mouse(mouse) = event else {
             return false;
         };
@@ -753,7 +815,19 @@ impl Toasts {
             ToastStackOutcome::CloseRequested { id, .. } => Some(id.to_owned()),
             ToastStackOutcome::Ignored | ToastStackOutcome::Redraw => None,
         };
+        let opened = state
+            .take_activated()
+            .and_then(|index| items.get(index))
+            .map(|item| item.id.to_owned());
         self.state.set(state);
+        if let Some(id) = opened {
+            let notification = self
+                .shown
+                .iter()
+                .find(|toast| toast.id == id)
+                .map(|toast| toast.notification);
+            self.open_panel(notification, theme);
+        }
         if let Some(id) = closed {
             self.dismissed.extend(
                 self.shown
@@ -806,6 +880,7 @@ impl Toasts {
             width,
             close_button: true,
             mouse: true,
+            body: ToastBody::Activate,
             ..ToastStackPolicy::cards()
         };
         let stack = ToastStackComponent::new("review.toasts", &items, &self.state)
@@ -851,6 +926,75 @@ mod tests {
         assert!(toasts.dismiss_all());
         assert!(toasts.is_empty());
         assert!(!toasts.dismiss_all());
+    }
+
+    #[test]
+    fn clicking_a_toast_opens_its_whole_text_until_closed_and_every_toast_is_logged() {
+        use bmux_tui::event::{MouseButton, MouseEvent};
+        let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+        let log = NotificationLog::default();
+        let mut toasts = Toasts::with_log(log.clone());
+        let body = "provider error provider_failed: GitHub answered: Something went wrong \
+                    while executing your query. This may be the result of a timeout.";
+        toasts.push(
+            ToastSeverity::Warning,
+            "Stack layer o/r#69212 could not be opened",
+            Some(body.to_owned()),
+        );
+        toasts.push(ToastSeverity::Success, "Saved", None);
+        assert_eq!(log.len(), 2);
+        let screen = Rect::new(0, 0, 100, 30);
+        let paint = |toasts: &mut Toasts| {
+            let mut buffer = bmux_tui::buffer::Buffer::empty(screen);
+            let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+            let mut cx = PaintCx::new(&mut frame);
+            toasts.paint(&theme, screen, &mut cx);
+            toasts.paint_panel(&theme, screen, &mut cx);
+            (0..screen.height)
+                .map(|y| frame.buffer().row_symbols(y).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let painted = paint(&mut toasts);
+        // The warning's body row, clicked well away from its close button.
+        let (row, column) = painted
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| line.find("provider error").map(|at| (row, at)))
+            .expect("toast painted");
+        let at = bmux_tui::geometry::Point::new(
+            u16::try_from(line_cells(&painted, row, column)).unwrap(),
+            u16::try_from(row).unwrap(),
+        );
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            assert!(toasts.mouse(&Event::Mouse(MouseEvent::new(kind, at)), &theme));
+        }
+        assert!(toasts.panel_open());
+        let painted = paint(&mut toasts);
+        assert!(painted.contains("Notifications"), "{painted}");
+        assert!(painted.contains("result of a timeout."), "{painted}");
+        // It stays when the toasts go away.
+        toasts.dismiss_all();
+        assert!(toasts.expire(Instant::now() + ERROR_TOAST_TTL * 2) || toasts.is_empty());
+        assert!(toasts.panel_open());
+        assert_eq!(
+            toasts.panel_key(KeyStroke::simple(bmux_keyboard::KeyCode::Escape), &theme),
+            Some(PanelOutcome::Redraw)
+        );
+        assert!(!toasts.panel_open());
+        assert_eq!(
+            toasts.panel_key(KeyStroke::simple(bmux_keyboard::KeyCode::Escape), &theme),
+            None
+        );
+    }
+
+    /// Terminal column of byte `column` of row `row` of `text`.
+    fn line_cells(text: &str, row: usize, column: usize) -> usize {
+        let line = text.lines().nth(row).unwrap_or_default();
+        bmux_tui::text_width::display_width(&line[..column])
     }
 
     fn model_of(sources: usize) -> HeaderModel {

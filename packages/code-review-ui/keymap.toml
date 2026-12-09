@@ -344,6 +344,9 @@ keymap_actions = [
     ] },
     { id = "bcode.code_review.dismiss_notifications", scope = "code-review", description = "Dismiss notifications", defaults = [
     ] },
+    { id = "bcode.code_review.notifications", scope = "code-review", description = "Notifications: everything shown this session, in full", defaults = [
+        "alt+n",
+    ] },
     { id = "bcode.code_review.permission_bypass", scope = "code-review", description = "Permission bypass: step this review's agents in or out (their tools run without asking)", defaults = [
     ] },
     { id = "bcode.code_review.permission_bypass_always", scope = "code-review", description = "Permission bypass: step this review's agents in and don't ask again", defaults = [
@@ -571,6 +574,9 @@ keymap_actions = [
     ] },
     { id = "bcode.code_review.home_assistant", scope = "code-review-home", description = "Ask AI: open, focus, or close the review assistant", defaults = [
         "ctrl+k",
+    ] },
+    { id = "bcode.code_review.home_notifications", scope = "code-review-home", description = "Notifications: everything shown this session, in full", defaults = [
+        "alt+n",
     ] },
     { id = "bcode.code_review.home_palette", scope = "code-review-home", description = "Command palette", defaults = [
         ":",

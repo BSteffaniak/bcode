@@ -286,6 +286,7 @@ impl Home {
         input_policy.keyboard.shift_enter = None;
         input_policy.viewport.max_rows = Some(1);
         input_policy.edge = EdgePolicy::disabled();
+        let notifications = services.notifications();
         Self {
             services,
             repo,
@@ -325,7 +326,7 @@ impl Home {
             preview: true,
             busy: None,
             status: None,
-            toasts: Toasts::default(),
+            toasts: Toasts::with_log(notifications),
             overlay: None,
             link: crate::assistant::ScreenLink::default(),
             regions: Regions::default(),
@@ -926,6 +927,32 @@ impl Home {
         self.rows_dirty = true;
     }
 
+    /// Carry out what the notifications panel asked.
+    fn notifications_outcome(
+        &mut self,
+        outcome: crate::notifications::PanelOutcome,
+        host: &UiContext,
+    ) -> HomeOutcome {
+        match outcome {
+            crate::notifications::PanelOutcome::Copy(text) => {
+                match host.copy_text(&text) {
+                    Ok(()) => self.set_status(
+                        "copied the notification to the clipboard",
+                        StatusSeverity::Success,
+                    ),
+                    Err(error) => self.set_status(
+                        format!("failed to copy the notification: {error}"),
+                        StatusSeverity::Error,
+                    ),
+                }
+                HomeOutcome::Redraw
+            }
+            crate::notifications::PanelOutcome::Ignored => HomeOutcome::Ignored,
+            crate::notifications::PanelOutcome::Redraw
+            | crate::notifications::PanelOutcome::Close => HomeOutcome::Redraw,
+        }
+    }
+
     fn set_status(&mut self, text: impl Into<String>, severity: StatusSeverity) {
         self.status = Some(Status {
             text: text.into(),
@@ -939,6 +966,9 @@ impl Home {
 
     /// Handle a key.
     pub fn key(&mut self, stroke: KeyStroke, host: &UiContext, theme: &ReviewTheme) -> HomeOutcome {
+        if let Some(outcome) = self.toasts.panel_key(stroke, theme) {
+            return self.notifications_outcome(outcome, host);
+        }
         if let Some(overlay) = self.overlay.as_mut() {
             return match overlay.key(stroke, theme) {
                 OverlayOutcome::Close => {
@@ -1054,6 +1084,7 @@ impl Home {
                     );
                 }
             }
+            "home_notifications" => self.toasts.open_panel(None, theme),
             "home_exit" => return HomeOutcome::Exit,
             "home_assistant" => self.link.requested = true,
             "home_palette" => {
@@ -1388,6 +1419,16 @@ impl Home {
         let Event::Mouse(mouse) = event else {
             return HomeOutcome::Ignored;
         };
+        if let Some(outcome) = self.toasts.panel_event(event, theme) {
+            return match outcome {
+                // Copying needs the host, which pointer events do not carry; `y` copies.
+                crate::notifications::PanelOutcome::Ignored => HomeOutcome::Ignored,
+                _ => HomeOutcome::Redraw,
+            };
+        }
+        if self.overlay.is_none() && self.toasts.mouse(event, theme) {
+            return HomeOutcome::Redraw;
+        }
         if let Some(overlay) = self.overlay.as_mut() {
             return match overlay.mouse(event, theme) {
                 OverlayOutcome::Close => {
@@ -1525,6 +1566,7 @@ impl Home {
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.paint(theme, area, cx);
         }
+        self.toasts.paint_panel(theme, area, cx);
     }
 
     fn paint_header(&self, area: Rect, cx: &mut PaintCx<'_, '_>, theme: &ReviewTheme) {

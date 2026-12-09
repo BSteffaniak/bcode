@@ -161,6 +161,73 @@ enum NodeKind {
     Gone {
         path: String,
     },
+    /// Why a source that could not be opened has no files (inert).
+    Failed {
+        message: String,
+    },
+}
+
+/// Sources that could not be opened. Each keeps a group in the tree that says why, where the
+/// source is in the review, instead of disappearing with its files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedSources {
+    /// Every source id of the review, in review order (where failed groups go).
+    pub order: Vec<String>,
+    /// The failed sources.
+    pub failed: Vec<FailedSource>,
+}
+
+/// One source that could not be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedSource {
+    /// Source id.
+    pub source_id: String,
+    /// What its group is called.
+    pub label: String,
+    /// Why it could not be opened.
+    pub message: String,
+}
+
+/// A group of the tree while it is assembled: a source's files, or a source that failed.
+enum GroupEntry<'a> {
+    Files(GroupRows),
+    Failed(&'a FailedSource),
+}
+
+impl GroupEntry<'_> {
+    fn source(&self) -> &str {
+        match self {
+            Self::Files(rows) => &rows.source,
+            Self::Failed(failed) => &failed.source_id,
+        }
+    }
+}
+
+/// `groups` with every failed source that has no files of its own put in review order.
+fn with_failed<'a>(groups: Vec<GroupRows>, failures: &'a FailedSources) -> Vec<GroupEntry<'a>> {
+    let position = |source: &str| {
+        failures
+            .order
+            .iter()
+            .position(|id| id == source)
+            .unwrap_or(usize::MAX)
+    };
+    let mut entries: Vec<GroupEntry<'a>> = groups.into_iter().map(GroupEntry::Files).collect();
+    for failed in &failures.failed {
+        if entries
+            .iter()
+            .any(|entry| entry.source() == failed.source_id)
+        {
+            continue;
+        }
+        let at = position(&failed.source_id);
+        let index = entries
+            .iter()
+            .position(|entry| position(entry.source()) > at)
+            .unwrap_or(entries.len());
+        entries.insert(index, GroupEntry::Failed(failed));
+    }
+    entries
 }
 
 /// A group while the tree is assembled.
@@ -231,7 +298,20 @@ impl FileTree {
     /// Every file in `doc`, as a tree or a flat list.
     #[must_use]
     pub fn with_layout(doc: &ReviewDocument, theme: &ReviewTheme, layout: FileLayout) -> Self {
+        Self::with_failures(doc, theme, layout, &FailedSources::default())
+    }
+
+    /// Every file in `doc`, as a tree or a flat list, with a group saying why for each of
+    /// `failures` that has no files.
+    #[must_use]
+    pub fn with_failures(
+        doc: &ReviewDocument,
+        theme: &ReviewTheme,
+        layout: FileLayout,
+        failures: &FailedSources,
+    ) -> Self {
         let (groups, hideable_shown) = collect_groups(doc);
+        let groups = with_failed(groups, failures);
         let flat = match layout {
             FileLayout::Flat(flat) => Some(flat),
             FileLayout::Tree => None,
@@ -247,13 +327,19 @@ impl FileTree {
         // A merged flat list: every source's files, then every source's dropped files.
         let mut merged = Vec::new();
         let mut merged_gone = Vec::new();
-        for GroupRows {
-            source,
-            part,
-            mut rows,
-            hidden,
-        } in groups
-        {
+        for entry in groups {
+            let GroupRows {
+                source,
+                part,
+                mut rows,
+                hidden,
+            } = match entry {
+                GroupEntry::Files(rows) => rows,
+                GroupEntry::Failed(failed) => {
+                    tree.push_failed(failed, grouped);
+                    continue;
+                }
+            };
             tree.hidden += hidden;
             tree.total += hidden + rows.len();
             if !tree.sources.contains(&source) {
@@ -316,6 +402,42 @@ impl FileTree {
         tree.item_of = vec![None; tree.nodes.len()];
         tree.rebuild_items(theme);
         tree
+    }
+
+    /// A source that could not be opened: its group (when the tree is grouped) and why.
+    fn push_failed(&mut self, failed: &FailedSource, grouped: bool) {
+        if !self.sources.contains(&failed.source_id) {
+            self.sources.push(failed.source_id.clone());
+        }
+        let message = format!("could not be opened: {}", failed.message);
+        if grouped {
+            self.push(
+                format!("g{SEP}{}{SEP}", failed.source_id),
+                0,
+                None,
+                NodeKind::Group {
+                    label: failed.label.clone(),
+                    totals: Totals::default(),
+                    compare: None,
+                },
+            );
+            let parent = self.nodes.len() - 1;
+            self.push(
+                format!("f{SEP}{}", failed.source_id),
+                1,
+                Some(parent),
+                NodeKind::Failed { message },
+            );
+        } else {
+            self.push(
+                format!("f{SEP}{}", failed.source_id),
+                0,
+                None,
+                NodeKind::Failed {
+                    message: format!("{}: {message}", failed.label),
+                },
+            );
+        }
     }
 
     /// Emit `rows` (one source's files, in document order) as directories and files.
@@ -628,6 +750,16 @@ impl FileTree {
                     &row.file.path
                 }
                 NodeKind::Gone { path } => path,
+                // A failed source says so, with its group, unless a filter is looking for files.
+                NodeKind::Failed { .. } if !filtering => {
+                    keep[index] = true;
+                    let mut parent = node.parent;
+                    while let Some(ancestor) = parent {
+                        keep[ancestor] = true;
+                        parent = self.nodes[ancestor].parent;
+                    }
+                    continue;
+                }
                 // A compared group says what its comparison found even with no file shown.
                 NodeKind::Group {
                     compare: Some(_), ..
@@ -836,6 +968,16 @@ impl FileTree {
                 "dropped since",
                 theme.muted,
             )])])
+            .disabled(true),
+            NodeKind::Failed { message } => TreeViewItem::rich(
+                node.id.clone(),
+                Line::from_spans(vec![
+                    Span::styled(icons.failed, theme.error),
+                    Span::raw(" "),
+                    Span::styled(message.clone(), theme.error),
+                ]),
+                node.depth,
+            )
             .disabled(true),
             NodeKind::Dir { name, totals, .. }
             | NodeKind::Group {
@@ -1695,5 +1837,120 @@ mod tests {
                 tagged("A z/one.rs", "second"),
             ]
         );
+    }
+
+    fn failures(order: &[&str], failed: &[(&str, &str)]) -> FailedSources {
+        FailedSources {
+            order: order.iter().map(|id| (*id).to_owned()).collect(),
+            failed: failed
+                .iter()
+                .map(|(id, message)| FailedSource {
+                    source_id: (*id).to_owned(),
+                    label: format!("#{id}"),
+                    message: (*message).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn failed_sources_keep_their_group_in_review_order_and_say_why() {
+        let fake = Fake::new(vec![SynthFile::added("x.rs", 2)]);
+        // Layers 1 and 3 opened; 0, 2 and 4 failed, so they have no files.
+        let doc = ReviewDocument::new(
+            std::path::PathBuf::from("/repo"),
+            vec![fake.input("l1"), fake.input("l3")],
+            DocumentConfig::default(),
+        );
+        let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+        let failed = failures(
+            &["l0", "l1", "l2", "l3", "l4"],
+            &[
+                ("l0", "GitHub answered: timeout"),
+                ("l2", "fetch failed"),
+                ("l4", "日本語のエラー 🦀"),
+            ],
+        );
+        let tree = FileTree::with_failures(&doc, &theme, FileLayout::Tree, &failed);
+        let rows: Vec<(u16, String)> = tree
+            .items()
+            .iter()
+            .map(|item| (item.depth, item.label.clone()))
+            .collect();
+        let failed_row = |message: &str| (1, format!("✗ could not be opened: {message}"));
+        let groups: Vec<&str> = tree
+            .items()
+            .iter()
+            .filter(|item| item.depth == 0)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(groups.len(), 5, "{rows:?}");
+        assert!(groups[0].starts_with("#l0"), "{groups:?}");
+        assert!(groups[2].starts_with("#l2"), "{groups:?}");
+        assert!(groups[4].starts_with("#l4"), "{groups:?}");
+        for message in [
+            "GitHub answered: timeout",
+            "fetch failed",
+            "日本語のエラー 🦀",
+        ] {
+            assert!(rows.contains(&failed_row(message)), "{rows:?}");
+        }
+        assert_eq!(tree.sources(), ["l0", "l1", "l2", "l3", "l4"]);
+        assert_eq!(tree.file_count(), 2);
+        // The reason is not a file: inert, and left out while a filter looks for files.
+        let reason = tree
+            .items()
+            .iter()
+            .find(|item| item.label.contains("fetch failed"))
+            .unwrap();
+        assert!(reason.disabled);
+        let mut filtered = FileTree::with_failures(&doc, &theme, FileLayout::Tree, &failed);
+        filtered.set_filter("x.rs", &theme);
+        assert!(
+            filtered
+                .items()
+                .iter()
+                .all(|item| !item.label.contains("could not be opened")),
+        );
+    }
+
+    #[test]
+    fn a_failed_source_that_has_files_is_not_listed_twice_and_a_lone_one_still_shows() {
+        let fake = Fake::new(vec![SynthFile::added("x.rs", 2)]);
+        let theme = ReviewTheme::derive(None, IconStyle::Unicode);
+        let doc = ReviewDocument::new(
+            std::path::PathBuf::from("/repo"),
+            vec![fake.input("a"), fake.input("b")],
+            DocumentConfig::default(),
+        );
+        let tree = FileTree::with_failures(
+            &doc,
+            &theme,
+            FileLayout::Tree,
+            &failures(&["a", "b"], &[("b", "stale")]),
+        );
+        assert!(
+            tree.items()
+                .iter()
+                .all(|item| !item.label.contains("could not be opened")),
+        );
+        // The review's only source failed: no group row, the reason alone.
+        let empty = ReviewDocument::new(
+            std::path::PathBuf::from("/repo"),
+            Vec::new(),
+            DocumentConfig::default(),
+        );
+        let tree = FileTree::with_failures(
+            &empty,
+            &theme,
+            FileLayout::Tree,
+            &failures(&["a"], &[("a", "unavailable")]),
+        );
+        let labels: Vec<&str> = tree
+            .items()
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect();
+        assert_eq!(labels, ["✗ #a: could not be opened: unavailable"]);
     }
 }

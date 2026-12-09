@@ -313,6 +313,8 @@ pub struct ReviewServices {
     bypass: Arc<Mutex<crate::bypass::BypassPolicy>>,
     /// Whether stepping into bypass was confirmed during this launch.
     bypass_confirmation: Arc<Mutex<crate::bypass::Confirmation>>,
+    /// Every notification shown during this launch, on any screen.
+    notifications: crate::notifications::NotificationLog,
     /// Providers and contributors: built-in ones, plus plugin-backed ones once found.
     providers: Arc<Mutex<ProviderRegistry>>,
     /// Whether plugin-backed providers were looked for (once, in the background).
@@ -350,6 +352,7 @@ impl ReviewServices {
             permissions: bcode_config::PermissionsConfig::default(),
             bypass: Arc::default(),
             bypass_confirmation: Arc::default(),
+            notifications: crate::notifications::NotificationLog::default(),
             providers: Arc::default(),
             plugins_sought: Arc::default(),
             #[cfg(test)]
@@ -485,6 +488,12 @@ impl ReviewServices {
     #[must_use]
     pub fn data(&self) -> Arc<ReviewData> {
         Arc::clone(&self.data)
+    }
+
+    /// Every notification shown during this launch (clones share it).
+    #[must_use]
+    pub fn notifications(&self) -> crate::notifications::NotificationLog {
+        self.notifications.clone()
     }
 
     /// The configured stack layer limit.

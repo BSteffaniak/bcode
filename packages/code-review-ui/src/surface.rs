@@ -400,6 +400,8 @@ struct Review {
     prepared_ahead: Option<[u64; 5]>,
     totals: (u64, u64),
     files: FileTree,
+    /// Sources that could not be opened, kept in the file panel as groups that say why.
+    failed: crate::files::FailedSources,
     tree: RefCell<TreeViewState>,
     /// Directories and groups the reviewer closed, kept while a flat list has no directories
     /// so they are closed again when the tree comes back.
@@ -487,6 +489,7 @@ impl Review {
             prepared_ahead: None,
             totals,
             files,
+            failed: crate::files::FailedSources::default(),
             tree: RefCell::new(tree),
             closed_dirs: BTreeSet::new(),
             dirty_files: BTreeSet::new(),
@@ -512,7 +515,7 @@ impl Review {
                 }
             }
         }
-        self.files = FileTree::with_layout(&self.doc, theme, view.layout);
+        self.files = FileTree::with_failures(&self.doc, theme, view.layout, &self.failed);
         self.files.set_hide_viewed(view.hide_viewed, theme);
         let closed = &self.closed_dirs;
         self.tree.borrow_mut().set_expanded_ids(
@@ -892,6 +895,8 @@ impl ReviewSurface {
     ) -> Self {
         let icons = config.icons.unwrap_or_default();
         Self {
+            // Before `services` moves in.
+            toasts: Toasts::with_log(services.notifications()),
             services,
             repo_path,
             sources,
@@ -935,7 +940,6 @@ impl ReviewSurface {
             synced_file: None,
             filter: RefCell::new(TextInputState::new(bmux_text_edit::TextEditBuffer::new())),
             filter_policy: filter_policy(),
-            toasts: Toasts::default(),
             publish: SplitButtonState::new(),
             header: None,
             screen: Rect::default(),
@@ -2540,6 +2544,8 @@ impl ReviewSurface {
         }
         self.pass_revisions.clone_from(&review.revisions);
         self.note_failed_sources(&review.diagnostics, opened_complete);
+        review.failed = failed_sources(&self.sources, &review.diagnostics);
+        review.rebuild_files(&self.theme, self.file_view);
         self.note_truncated(truncated);
         if first_open {
             self.warn_about_stack_size(deepest_stack);
@@ -2619,6 +2625,11 @@ impl ReviewSurface {
             |series| series.selector(&arrived.input.source),
         );
         self.source_notes.failed.remove(&selector);
+        // A source that opened after failing is no longer failed.
+        review
+            .diagnostics
+            .retain(|diagnostic| diagnostic.source_id != id);
+        review.failed.failed.retain(|failed| failed.source_id != id);
         if !review
             .doc
             .upsert_group(arrived.input, arrived.group_position)
@@ -2815,10 +2826,10 @@ impl ReviewSurface {
                 )
             });
         review.diagnostics.push(diagnostic);
-        if let Some((input, at)) = failed
-            && review.doc.upsert_group(input, at)
-        {
-            review.rebuild_files(&self.theme, self.file_view);
+        let upserted = failed.is_some_and(|(input, at)| review.doc.upsert_group(input, at));
+        review.failed = failed_sources(&self.sources, &review.diagnostics);
+        review.rebuild_files(&self.theme, self.file_view);
+        if upserted {
             review.note_splices();
         }
     }
@@ -3254,6 +3265,10 @@ impl ReviewSurface {
             "permission_bypass_always" => self.toggle_review_bypass(true, host),
             "permission_bypass_guides" => self.toggle_guides_bypass(host),
             "permission_bypass_card" => self.toggle_card_bypass(),
+            "notifications" => {
+                let theme = self.theme;
+                self.toasts.open_panel(None, &theme);
+            }
             "dismiss_notifications" => {
                 if !self.toasts.dismiss_all() {
                     self.set_status("No notifications", StatusSeverity::Info);
@@ -4030,8 +4045,24 @@ impl ReviewSurface {
     /// Route a mouse event to the toasts, which are painted over the body (under a modal or an
     /// overlay). `None` when they do not take it.
     fn toast_mouse(&mut self, event: &Event) -> Option<Action> {
-        (self.modal.is_none() && self.overlay.is_none() && self.toasts.mouse(event))
+        let theme = self.theme;
+        (self.modal.is_none() && self.overlay.is_none() && self.toasts.mouse(event, &theme))
             .then_some(Action::Redraw)
+    }
+
+    /// Route input to the notifications panel, which is above everything while it is open.
+    /// `None` when it is closed.
+    fn notifications_event(&mut self, event: &Event) -> Option<Action> {
+        let theme = self.theme;
+        Some(match self.toasts.panel_event(event, &theme)? {
+            crate::notifications::PanelOutcome::Copy(text) => {
+                self.clipboard = Some((text, "notification"));
+                Action::Redraw
+            }
+            crate::notifications::PanelOutcome::Ignored => Action::None,
+            crate::notifications::PanelOutcome::Redraw
+            | crate::notifications::PanelOutcome::Close => Action::Redraw,
+        })
     }
 
     /// A pointer event: the hovered panel's window controls follow the pointer (a change
@@ -4602,6 +4633,7 @@ impl ReviewSurface {
                 cx,
             );
         }
+        self.toasts.paint_panel(&theme, area, cx);
     }
 
     fn paint_loading(&self, area: Rect, cx: &mut PaintCx<'_, '_>) {
@@ -6252,7 +6284,11 @@ impl View for ReviewSurface {
     }
 
     fn handle_event(&mut self, event: &Event, host: &UiContext) -> EventResult {
+        let panel = matches!(event, Event::Key(_) | Event::Mouse(_) | Event::Paste(_))
+            .then(|| self.notifications_event(event))
+            .flatten();
         let action = match event {
+            _ if panel.is_some() => panel.unwrap_or(Action::None),
             Event::Key(stroke) => {
                 let before = self.status.clone();
                 let action = self.handle_key(*stroke, host);
@@ -6488,4 +6524,42 @@ async fn save_record(
                 viewed_sync::SaveFailure::Failed(error.message)
             }
         })
+}
+
+/// The failed sources of `diagnostics` (about `sources`) for the file panel: every failure except
+/// stack layers that left the stack, pull requests named by number.
+fn failed_sources(
+    sources: &[ReviewSource],
+    diagnostics: &[ReviewSourceDiagnostic],
+) -> crate::files::FailedSources {
+    let failed = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.code != bcode_code_review_models::REVIEW_DIAGNOSTIC_PULL_GONE
+        })
+        .map(|diagnostic| {
+            let source = sources
+                .iter()
+                .find(|source| source.id == diagnostic.source_id);
+            let label = match source.map(|source| &source.kind) {
+                Some(
+                    bcode_code_review_models::ReviewSourceKind::StackLayer { number, .. }
+                    | bcode_code_review_models::ReviewSourceKind::PullRequest { number, .. },
+                ) => format!("#{number}"),
+                _ => source.map_or_else(
+                    || diagnostic.source_id.clone(),
+                    |source| source.label.clone(),
+                ),
+            };
+            crate::files::FailedSource {
+                source_id: diagnostic.source_id.clone(),
+                label,
+                message: diagnostic.message.clone(),
+            }
+        })
+        .collect();
+    crate::files::FailedSources {
+        order: sources.iter().map(|source| source.id.clone()).collect(),
+        failed,
+    }
 }

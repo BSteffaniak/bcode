@@ -61,6 +61,7 @@ pub mod keymap;
 pub mod loader;
 pub mod modal;
 pub mod notes;
+pub mod notifications;
 pub mod options_form;
 pub mod palette;
 pub mod panel_controls;

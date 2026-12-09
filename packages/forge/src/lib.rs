@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(feature = "http")]
 use std::sync::{Arc, Mutex, PoisonError};
-#[cfg(feature = "http")]
 use std::time::Duration;
 
 pub use bcode_forge_models as models;
@@ -35,6 +34,9 @@ pub const GITHUB_HOST: &str = "github.com";
 /// How long one HTTPS request may take.
 #[cfg(feature = "http")]
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Pauses before retrying a read GitHub answered as transiently failed (timed out, rate limited,
+/// unavailable): one retry per entry.
+const READ_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1500)];
 
 /// The fields of a pull request every query asks for: enough for lists, stacks, and
 /// [`parse_pull_request`].
@@ -736,7 +738,23 @@ impl GitHub {
 
     /// Run `query` against `repository` (its `owner` and `name` are passed as variables) with the
     /// configured transport, returning the response and the transport that answered.
+    /// Run read `query`, retrying (after [`READ_RETRY_DELAYS`]) while GitHub answers it without
+    /// data because the query timed out or was rate limited ([`transient_response`]). A request
+    /// that does not reach GitHub is not retried (the transports already fall back to each
+    /// other), so an unreachable GitHub fails at once. The last answer is returned as it came, for
+    /// the caller to interpret.
     fn query(
+        &self,
+        repository: &RepositoryRef,
+        query: &str,
+        variables: &[(&str, Variable<'_>)],
+    ) -> Result<(Value, Transport), ForgeError> {
+        retry_transient(&READ_RETRY_DELAYS, std::thread::sleep, || {
+            self.query_once(repository, query, variables)
+        })
+    }
+
+    fn query_once(
         &self,
         repository: &RepositoryRef,
         query: &str,
@@ -1050,6 +1068,54 @@ fn gh_failure(stderr: String) -> ForgeError {
     }
 }
 
+/// Run `attempt`, again after each of `delays` (passed to `sleep`) while it answers with what
+/// [`transient_response`] calls transient. The last outcome is returned.
+fn retry_transient<A>(
+    delays: &[Duration],
+    sleep: impl Fn(Duration),
+    mut attempt: impl FnMut() -> Result<(Value, A), ForgeError>,
+) -> Result<(Value, A), ForgeError> {
+    let mut outcome = attempt();
+    for delay in delays {
+        if !outcome
+            .as_ref()
+            .is_ok_and(|(value, _)| transient_response(value))
+        {
+            break;
+        }
+        sleep(*delay);
+        outcome = attempt();
+    }
+    outcome
+}
+
+/// Whether GitHub answered a GraphQL request without its data for a reason worth retrying.
+///
+/// That is: the query timed out ("Something went wrong while executing your query. This may be
+/// the result of a timeout…"), was rate limited, or the service was unavailable.
+#[must_use]
+pub fn transient_response(value: &Value) -> bool {
+    let Some(errors) = response_errors(value) else {
+        return false;
+    };
+    let missing_data = value["data"].is_null() || value["data"]["repository"].is_null();
+    missing_data && errors.iter().any(|error| transient_error(error))
+}
+
+/// Whether one GraphQL error is transient (see [`transient_response`]).
+fn transient_error(error: &Value) -> bool {
+    let kind = error["type"].as_str().unwrap_or_default();
+    let message = error["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(kind, "RATE_LIMITED" | "SERVICE_UNAVAILABLE")
+        || message.contains("timeout")
+        || message.contains("timed out")
+        || message.contains("something went wrong while executing your query")
+        || message.contains("rate limit")
+}
+
 /// The messages of a GraphQL response's errors, when it reports any.
 fn response_errors(value: &Value) -> Option<Vec<&Value>> {
     value["errors"]
@@ -1071,7 +1137,7 @@ fn answered_with(errors: &[&Value]) -> ForgeError {
     };
     if typed("FORBIDDEN") {
         ForgeError::Forbidden(message)
-    } else if typed("RATE_LIMITED") || typed("SERVICE_UNAVAILABLE") {
+    } else if errors.iter().any(|error| transient_error(error)) {
         ForgeError::Unavailable(message)
     } else {
         ForgeError::Failed(message)
@@ -1433,6 +1499,84 @@ mod tests {
             }
         });
         assert!(failed.is_err());
+    }
+
+    #[test]
+    fn timed_out_and_rate_limited_answers_are_transient_and_unavailable() {
+        let timed_out = json!({ "data": null, "errors": [{ "message":
+            "Something went wrong while executing your query. This may be the result of a timeout, or it could be a GitHub bug." }] });
+        let limited = json!({ "data": { "repository": null },
+            "errors": [{ "type": "RATE_LIMITED", "message": "API rate limit exceeded" }] });
+        let not_found = json!({ "data": { "repository": null },
+            "errors": [{ "type": "NOT_FOUND", "message": "Could not resolve to a Repository" }] });
+        let partial = json!({ "data": { "repository": { "p0": null } },
+            "errors": [{ "type": "NOT_FOUND", "message": "gone" }] });
+        assert!(transient_response(&timed_out));
+        assert!(transient_response(&limited));
+        assert!(!transient_response(&not_found));
+        assert!(!transient_response(&partial));
+        assert!(!transient_response(
+            &json!({ "data": { "repository": {} } })
+        ));
+        for value in [&timed_out, &limited] {
+            let error = parse_pull_requests(value).unwrap_err();
+            assert!(matches!(error, ForgeError::Unavailable(_)), "{error:?}");
+        }
+        assert!(matches!(
+            parse_pull_requests(&not_found).unwrap_err(),
+            ForgeError::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn transient_failures_are_retried_after_each_delay_then_returned() {
+        let delays = [Duration::from_millis(1), Duration::from_millis(2)];
+        let timed_out = json!({ "data": null, "errors": [{ "message": "timeout" }] });
+        let good = json!({ "data": { "repository": {} } });
+        // Succeeds on the third attempt, after both pauses.
+        let slept = std::cell::RefCell::new(Vec::new());
+        let mut answers = vec![
+            Ok((timed_out.clone(), ())),
+            Ok((timed_out.clone(), ())),
+            Ok((good.clone(), ())),
+        ]
+        .into_iter();
+        let outcome = retry_transient(
+            &delays,
+            |delay| slept.borrow_mut().push(delay),
+            || answers.next().unwrap(),
+        );
+        assert_eq!(outcome.unwrap().0, good);
+        assert_eq!(*slept.borrow(), delays);
+        // Still failing after the last delay: that last answer is returned.
+        let mut calls = 0;
+        let outcome = retry_transient(
+            &delays,
+            |_| {},
+            || {
+                calls += 1;
+                Ok((timed_out.clone(), ()))
+            },
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(outcome.unwrap().0, timed_out);
+        // A failure to reach GitHub, or a lasting failure, is not retried.
+        for error in [
+            ForgeError::Unavailable("connection refused".into()),
+            ForgeError::Failed("bad query".into()),
+        ] {
+            let mut calls = 0;
+            let outcome: Result<(Value, ()), _> = retry_transient(
+                &delays,
+                |_| {},
+                || {
+                    calls += 1;
+                    Err(error.clone())
+                },
+            );
+            assert!(outcome.is_err());
+            assert_eq!(calls, 1);
+        }
     }
 
     #[test]
