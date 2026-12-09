@@ -4877,6 +4877,8 @@ fn permission_summary_view(
         can_remember: permission.can_remember_policy,
         resources: permission.resources,
         remember_options: permission.remember_options,
+        owner: permission.owner,
+        settlement: None,
     }
 }
 
@@ -9181,6 +9183,8 @@ mod scheduler_tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         };
         let first = permission("first");
         let second = permission("second");

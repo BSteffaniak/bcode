@@ -44,9 +44,14 @@ A fenced block whose info string starts with `page` renders as a page:
     reopening the session neither asks nor fetches again. A daemon restart raises nothing on
     its own: the card keeps its line, and activating it (a click, or `a` on the message) asks
     again.
-  * Fence pages carry their resources inline, so a fence whose resources exceed the 1 MiB
-    inline bound shows its fallback text in the transcript. Prefer `page_create` for large or
-    long-lived pages (it shares libraries by digest and keeps a page id the agent can update).
+  * Fence pages get resources exactly as `page_create` pages do: fetched scripts and
+    stylesheets are libraries stored once by digest and shared with every other page of the
+    session (a later fence or page using the same URL renders without fetching or asking),
+    bounded by `[page.limits] library_mb`, and large ones such as Mermaid render inline.
+  * A request a newer one replaces (the card asked again) reads `superseded`, and one whose
+    resources were decided another way reads `no longer needed`, in every frontend and after
+    reopening. Fence requests are worded for the page (`This page wants to load 1 external
+    resource from cdn.jsdelivr.net`), not as a tool request.
 
 ### Page tools (`bcode.page` plugin)
 

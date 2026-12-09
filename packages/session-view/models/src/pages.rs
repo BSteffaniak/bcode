@@ -58,20 +58,7 @@ impl PageResourcesView {
     /// Hosts of the waiting URLs, in order, without repeats.
     #[must_use]
     pub fn pending_hosts(&self) -> Vec<String> {
-        let mut hosts: Vec<String> = Vec::new();
-        for url in &self.pending {
-            let host = url
-                .split_once("://")
-                .map_or(url.as_str(), |(_, rest)| rest)
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            if !host.is_empty() && !hosts.contains(&host) {
-                hosts.push(host);
-            }
-        }
-        hosts
+        bcode_session_models::url_hosts(&self.pending)
     }
 
     /// The one-line state a page card shows while resources wait for approval

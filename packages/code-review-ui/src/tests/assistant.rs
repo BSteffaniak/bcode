@@ -485,6 +485,8 @@ fn the_permission_prompt_is_answered_in_the_panel_and_never_remembers_publishing
         can_remember: true,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     };
     let mut asking = snapshot(vec![user("Draft a comment here.")]);
     asking.runtime.active_turn_id = Some("turn-1".to_owned());

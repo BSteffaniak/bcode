@@ -786,6 +786,48 @@ fn stale_latest_bar_hit_cannot_navigate_after_output_failure() {
 }
 
 #[test]
+fn page_permission_is_worded_for_the_page() {
+    let mut snapshot = empty_snapshot();
+    snapshot
+        .permissions
+        .push(bcode_session_view_models::PermissionView {
+            permission_id: "page-1".into(),
+            session_id: snapshot.session_id,
+            tool_call_id: String::new(),
+            tool_name: "page".into(),
+            producer_plugin_id: Some("bcode.page".into()),
+            arguments_json: "{}".into(),
+            batch: None,
+            agent_id: "build".into(),
+            title: Some("Permission requested: page".into()),
+            policy_source: None,
+            detail: None,
+            resolved: false,
+            approved: None,
+            can_remember: true,
+            resources: vec!["https://cdn.jsdelivr.net/npm/chart.js".into()],
+            remember_options: Vec::new(),
+            owner: Some(bcode_session_models::PermissionOwner::Page {
+                page_id: "chart".into(),
+                source_digest: "digest".into(),
+                message_sequence: 1,
+            }),
+            settlement: None,
+        });
+    let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
+    surface
+        .accept_snapshot(&envelope(1, &snapshot, None))
+        .unwrap();
+    let text = present(&mut surface).text();
+    assert!(
+        text.contains("This page wants to load 1 external resource from cdn.jsdelivr.net"),
+        "{text}"
+    );
+    assert!(text.contains("page chart reaches:"), "{text}");
+    assert!(!text.contains("Permission requested: page"), "{text}");
+}
+
+#[test]
 fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
     let mut snapshot = empty_snapshot();
     let permission = bcode_session_view_models::PermissionView {
@@ -809,6 +851,8 @@ fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
         can_remember: false,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     };
     snapshot.permissions.push(permission);
     let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
@@ -910,6 +954,8 @@ fn web_approvals_offer_and_send_the_policy_remember_choices() {
                     rules: vec![rule("https://cdn.example/*")],
                 },
             ],
+            owner: None,
+            settlement: None,
         });
     let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
     surface

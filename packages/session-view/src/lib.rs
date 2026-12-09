@@ -3062,6 +3062,168 @@ mod text_update_retention_tests {
     }
 
     #[test]
+    fn fence_requests_settle_as_superseded_or_no_longer_needed_in_both_projections() {
+        let session_id = SessionId::new();
+        let event = |sequence: u64, kind| SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            session_id,
+            sequence,
+            timestamp_ms: sequence,
+            provenance: None,
+            kind,
+        };
+        let owner = |page: &str| bcode_session_models::PermissionOwner::Page {
+            page_id: page.into(),
+            source_digest: "digest".into(),
+            message_sequence: 1,
+        };
+        let request = |id: &str, page: &str| SessionEventKind::PermissionRequested {
+            permission_id: id.into(),
+            tool_call_id: String::new(),
+            producer_plugin_id: Some("bcode.page".into()),
+            tool_name: "page".into(),
+            arguments_json: r#"{"page_id":"chart","urls":["https://cdn.jsdelivr.net/npm/x.js"]}"#
+                .into(),
+            batch: None,
+            policy_source: None,
+            policy_reason: None,
+            owner: Some(owner(page)),
+        };
+        let resolved = |pending: Vec<String>| SessionEventKind::PageResourcesResolved {
+            page_id: "chart".into(),
+            source_digest: "digest".into(),
+            message_sequence: 1,
+            page: None,
+            pending,
+            not_fetched: Vec::new(),
+        };
+        let events = [
+            event(2, request("first", "chart")),
+            event(3, request("other", "table")),
+            // The card asked again (after a daemon restart): the first request is replaced.
+            event(4, request("second", "chart")),
+            // Its resources were decided: nothing waits for the second request any more.
+            event(5, resolved(Vec::new())),
+        ];
+        let mut view = SessionView::default();
+        let mut bounded = view.clone();
+        let roomy = ObservationRetentionLimits {
+            scalar_capacity_bytes: 1 << 20,
+            collection_entries: 1 << 10,
+            value_nodes: 1 << 12,
+            ..limits()
+        };
+        let mut retained = bounded.observation_retention_usage(roomy).unwrap();
+        for event in &events {
+            view.apply_event(event);
+            bounded
+                .apply_event_bounded(event, &mut retained, roomy)
+                .unwrap();
+            let actual = bounded.observation_retention_usage(roomy).unwrap();
+            assert_eq!(retained.scalar_capacity_bytes, actual.scalar_capacity_bytes);
+            assert_eq!(retained.collection_entries, actual.collection_entries);
+        }
+        for view in [&view, &bounded] {
+            let rows = view
+                .snapshot()
+                .transcript
+                .items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    TranscriptViewItemKind::Permission { permission } => {
+                        Some((permission.permission_id.as_str(), permission.state_label()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                rows,
+                [
+                    ("first", "superseded"),
+                    ("other", "awaiting decision"),
+                    ("second", "no longer needed"),
+                ]
+            );
+            let waiting = view
+                .snapshot()
+                .permissions
+                .iter()
+                .map(|permission| permission.permission_id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                waiting,
+                ["other"],
+                "only another fence's request still waits"
+            );
+        }
+    }
+
+    #[test]
+    fn a_decided_fence_request_keeps_its_decision_when_its_resources_resolve() {
+        let session_id = SessionId::new();
+        let event = |sequence: u64, kind| SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            session_id,
+            sequence,
+            timestamp_ms: sequence,
+            provenance: None,
+            kind,
+        };
+        let mut decided = SessionView::default();
+        for (sequence, kind) in [
+            (
+                10,
+                SessionEventKind::PermissionRequested {
+                    permission_id: "asked".into(),
+                    tool_call_id: String::new(),
+                    producer_plugin_id: Some("bcode.page".into()),
+                    tool_name: "page".into(),
+                    arguments_json: r#"{"urls":["https://cdn.jsdelivr.net/npm/x.js"]}"#.into(),
+                    batch: None,
+                    policy_source: None,
+                    policy_reason: None,
+                    owner: Some(bcode_session_models::PermissionOwner::Page {
+                        page_id: "chart".into(),
+                        source_digest: "digest".into(),
+                        message_sequence: 1,
+                    }),
+                },
+            ),
+            (
+                11,
+                SessionEventKind::PermissionResolved {
+                    permission_id: "asked".into(),
+                    approved: true,
+                },
+            ),
+            (
+                12,
+                SessionEventKind::PageResourcesResolved {
+                    page_id: "chart".into(),
+                    source_digest: "digest".into(),
+                    message_sequence: 1,
+                    page: None,
+                    pending: Vec::new(),
+                    not_fetched: Vec::new(),
+                },
+            ),
+        ] {
+            decided.apply_event(&event(sequence, kind));
+        }
+        let TranscriptViewItemKind::Permission { permission } =
+            &decided.snapshot().transcript.items[0].kind
+        else {
+            panic!("permission row");
+        };
+        assert_eq!(permission.state_label(), "approved");
+        // History rows word the request from its recorded URLs.
+        assert_eq!(
+            permission.owner_headline().as_deref(),
+            Some("This page wants to load 1 external resource from cdn.jsdelivr.net")
+        );
+    }
+
+    #[test]
     fn bounded_permission_request_and_resolution_move_owners_with_peak_parity() {
         let mut view = SessionView::default();
         let mut ordinary = view.clone();
@@ -9018,6 +9180,35 @@ impl SessionView {
         self.permission_producer(tool_call_id, producer_plugin_id.as_deref())
     }
 
+    /// A retained copy of a permission request's owner, charged as `inspect_permission` counts it.
+    fn stage_permission_owner(
+        owner: &bcode_session_models::PermissionOwner,
+        retained: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<
+        bcode_session_models::PermissionOwner,
+        bcode_session_view_models::retention::ObservationRetentionExceeded,
+    > {
+        let bcode_session_models::PermissionOwner::Page {
+            page_id,
+            source_digest,
+            message_sequence,
+        } = owner;
+        retained.try_add(
+            bcode_session_view_models::retention::ObservationRetentionUsage {
+                value_nodes: 2,
+                depth: 3,
+                ..bcode_session_view_models::retention::ObservationRetentionUsage::default()
+            },
+            limits,
+        )?;
+        Ok(bcode_session_models::PermissionOwner::Page {
+            page_id: retained.try_clone_string(page_id, 3, limits)?,
+            source_digest: retained.try_clone_string(source_digest, 3, limits)?,
+            message_sequence: *message_sequence,
+        })
+    }
+
     fn stage_permission_bounded(
         event: &SessionEvent,
         producer_plugin_id: Option<&str>,
@@ -9038,11 +9229,16 @@ impl SessionView {
             policy_source,
             batch,
             policy_reason,
+            owner,
             ..
         } = &event.kind
         else {
             return Err(ObservationRetentionExceeded);
         };
+        let owner = owner
+            .as_ref()
+            .map(|owner| Self::stage_permission_owner(owner, retained, limits))
+            .transpose()?;
         retained.try_add(
             ObservationRetentionUsage {
                 value_nodes: 11,
@@ -9106,7 +9302,179 @@ impl SessionView {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner,
+            settlement: None,
         })
+    }
+
+    /// Ids of the waiting requests of `owner` other than `except`: a later request of the same
+    /// owner supersedes them.
+    fn waiting_for_owner(
+        &self,
+        matches: impl Fn(&bcode_session_models::PermissionOwner) -> bool,
+        except: Option<&str>,
+    ) -> Vec<String> {
+        self.snapshot
+            .permissions
+            .iter()
+            .filter(|permission| {
+                Some(permission.permission_id.as_str()) != except
+                    && permission.owner.as_ref().is_some_and(&matches)
+            })
+            .map(|permission| permission.permission_id.clone())
+            .collect()
+    }
+
+    /// Owner predicate of the fence `page_id` of digest `source_digest`.
+    fn fence_owner<'a>(
+        page_id: &'a str,
+        source_digest: &'a str,
+    ) -> impl Fn(&bcode_session_models::PermissionOwner) -> bool + 'a {
+        move |owner| match owner {
+            bcode_session_models::PermissionOwner::Page {
+                page_id: owner_page,
+                source_digest: owner_digest,
+                ..
+            } => owner_page == page_id && owner_digest == source_digest,
+        }
+    }
+
+    /// The requests a newly requested or settled permission event settles without a decision
+    /// of their own: older waiting requests of the same owner are superseded by a new request,
+    /// and a fence's waiting requests are no longer needed once its resources wait for nothing.
+    fn settled_by(
+        &self,
+        event: &SessionEvent,
+    ) -> Vec<(String, bcode_session_view_models::PermissionSettlement)> {
+        use bcode_session_view_models::PermissionSettlement;
+        match &event.kind {
+            SessionEventKind::PermissionRequested {
+                permission_id,
+                owner:
+                    Some(bcode_session_models::PermissionOwner::Page {
+                        page_id,
+                        source_digest,
+                        ..
+                    }),
+                ..
+            } => self
+                .waiting_for_owner(
+                    Self::fence_owner(page_id, source_digest),
+                    Some(permission_id),
+                )
+                .into_iter()
+                .map(|id| (id, PermissionSettlement::Superseded))
+                .collect(),
+            SessionEventKind::PageResourcesResolved {
+                page_id,
+                source_digest,
+                pending,
+                ..
+            } if pending.is_empty() => self
+                .waiting_for_owner(Self::fence_owner(page_id, source_digest), None)
+                .into_iter()
+                .map(|id| (id, PermissionSettlement::NoLongerNeeded))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Settle a waiting request: it leaves the waiting list and its transcript row records
+    /// `approved` (a decision) or `settlement` (none). Returns whether it was waiting.
+    fn settle_permission(
+        &mut self,
+        permission_id: &str,
+        approved: Option<bool>,
+        settlement: Option<bcode_session_view_models::PermissionSettlement>,
+    ) -> bool {
+        let Some(index) = self
+            .snapshot
+            .permissions
+            .iter()
+            .position(|permission| permission.permission_id == permission_id)
+        else {
+            return false;
+        };
+        let mut permission = self.snapshot.permissions.remove(index);
+        permission.resolved = true;
+        permission.approved = approved;
+        permission.settlement = settlement;
+        if let Some(item) = self.snapshot.transcript.items.iter_mut().find(|item| {
+            matches!(&item.kind, TranscriptViewItemKind::Permission { permission }
+                if permission.permission_id == permission_id)
+        }) {
+            item.kind = TranscriptViewItemKind::Permission { permission };
+            item.revision = item.revision.saturating_add(1);
+            self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
+        }
+        true
+    }
+
+    /// [`Self::settle_permission`] with bounded accounting: the waiting copy's (or the row's)
+    /// usage is released, nothing grows.
+    fn settle_permission_bounded(
+        &mut self,
+        permission_id: &str,
+        approved: Option<bool>,
+        settlement: Option<bcode_session_view_models::PermissionSettlement>,
+        next: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<bool, bcode_session_view_models::retention::ObservationRetentionExceeded> {
+        let Some(index) = self
+            .snapshot
+            .permissions
+            .iter()
+            .position(|value| value.permission_id == permission_id)
+        else {
+            return Ok(false);
+        };
+        let transcript_index = self.snapshot.transcript.items.iter().position(|item| matches!(
+            &item.kind, TranscriptViewItemKind::Permission { permission } if permission.permission_id == permission_id));
+        // Removal transfers the pending owner to its existing transcript slot.
+        if let Some(transcript_index) = transcript_index {
+            if let TranscriptViewItemKind::Permission { permission } =
+                &self.snapshot.transcript.items[transcript_index].kind
+            {
+                next.try_release(bcode_session_view_models::retention::inspect_permission(
+                    permission, limits,
+                )?)?;
+            }
+        } else {
+            next.try_release(bcode_session_view_models::retention::inspect_permission(
+                &self.snapshot.permissions[index],
+                limits,
+            )?)?;
+        }
+        let mut permission = self.snapshot.permissions.remove(index);
+        permission.resolved = true;
+        permission.approved = approved;
+        permission.settlement = settlement;
+        if let Some(index) = transcript_index {
+            let old = std::mem::replace(
+                &mut self.snapshot.transcript.items[index].kind,
+                TranscriptViewItemKind::Permission { permission },
+            );
+            drop(old);
+            self.snapshot.transcript.items[index].revision = self.snapshot.transcript.items[index]
+                .revision
+                .saturating_add(1);
+            self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
+        }
+        Ok(true)
+    }
+
+    /// Settle what `event` settles without a decision of its own ([`Self::settled_by`]),
+    /// accounting into `next`.
+    fn settle_superseded_bounded(
+        &mut self,
+        event: &SessionEvent,
+        next: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
+        for (id, settlement) in self.settled_by(event) {
+            self.settle_permission_bounded(&id, None, Some(settlement), next, limits)?;
+        }
+        Ok(())
     }
 
     /// The fence resource state an event carries, by its key.
@@ -9180,6 +9548,7 @@ impl SessionView {
         if let Some(old) = self.snapshot.page_resources.get(&key) {
             next.try_release(inspect_page_resource(old)?)?;
         }
+        self.settle_superseded_bounded(event, &mut next, limits)?;
         self.snapshot.page_resources.insert(key, view);
         *retained = next;
         self.bump_revision();
@@ -9285,6 +9654,7 @@ impl SessionView {
             self.snapshot.transcript.items.push(item);
         }
         self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
+        self.settle_superseded_bounded(event, &mut next, limits)?;
         self.finish_admitted_event(event);
         *retained = next;
         Ok(())
@@ -9491,50 +9861,19 @@ impl SessionView {
         retained: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
         limits: bcode_session_view_models::retention::ObservationRetentionLimits,
     ) -> Result<(), bcode_session_view_models::retention::ObservationRetentionExceeded> {
-        let Some(index) = self
-            .snapshot
-            .permissions
-            .iter()
-            .position(|value| value.permission_id == permission_id)
-        else {
+        let mut next = *retained;
+        if !self.settle_permission_bounded(
+            permission_id,
+            Some(approved),
+            None,
+            &mut next,
+            limits,
+        )? {
             self.snapshot.session_id = Some(event.session_id);
             if event.sequence != 0 {
                 self.snapshot.latest_sequence = Some(event.sequence);
             }
             return Ok(());
-        };
-        let transcript_index = self.snapshot.transcript.items.iter().position(|item| matches!(
-            &item.kind, TranscriptViewItemKind::Permission { permission } if permission.permission_id == permission_id));
-        let mut next = *retained;
-        // Removal transfers the pending owner to its existing transcript slot.
-        // No clone, parser, format, or collection growth is needed.
-        if let Some(transcript_index) = transcript_index {
-            if let TranscriptViewItemKind::Permission { permission } =
-                &self.snapshot.transcript.items[transcript_index].kind
-            {
-                next.try_release(bcode_session_view_models::retention::inspect_permission(
-                    permission, limits,
-                )?)?;
-            }
-        } else {
-            next.try_release(bcode_session_view_models::retention::inspect_permission(
-                &self.snapshot.permissions[index],
-                limits,
-            )?)?;
-        }
-        let mut permission = self.snapshot.permissions.remove(index);
-        permission.resolved = true;
-        permission.approved = Some(approved);
-        if let Some(index) = transcript_index {
-            let old = std::mem::replace(
-                &mut self.snapshot.transcript.items[index].kind,
-                TranscriptViewItemKind::Permission { permission },
-            );
-            drop(old);
-            self.snapshot.transcript.items[index].revision = self.snapshot.transcript.items[index]
-                .revision
-                .saturating_add(1);
-            self.snapshot.transcript.revision = self.snapshot.transcript.revision.saturating_add(1);
         }
         self.finish_admitted_event(event);
         *retained = next;
@@ -11524,6 +11863,7 @@ impl SessionView {
                 policy_source,
                 batch,
                 policy_reason,
+                owner,
                 ..
             } => {
                 let permission = bcode_session_view_models::PermissionView {
@@ -11551,7 +11891,12 @@ impl SessionView {
                     can_remember: false,
                     resources: Vec::new(),
                     remember_options: Vec::new(),
+                    owner: owner.clone(),
+                    settlement: None,
                 };
+                for (id, settlement) in self.settled_by(event) {
+                    self.settle_permission(&id, None, Some(settlement));
+                }
                 upsert_by(
                     &mut self.snapshot.permissions,
                     permission.clone(),
@@ -11566,6 +11911,9 @@ impl SessionView {
                 );
             }
             SessionEventKind::PageResourcesResolved { .. } => {
+                for (id, settlement) in self.settled_by(event) {
+                    self.settle_permission(&id, None, Some(settlement));
+                }
                 if let Some((key, view)) = Self::page_resources_view(event)
                     && self.page_resources_newer(&key, &view)
                 {
@@ -24919,6 +25267,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         }]);
         assert_eq!(view.snapshot().permissions.len(), 1);
 

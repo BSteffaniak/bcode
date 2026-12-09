@@ -112,6 +112,8 @@ fn permission(id: &str) -> PermissionView {
         can_remember: true,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     }
 }
 
@@ -236,6 +238,31 @@ fn asking_streams_reasoning_tools_and_the_answer_into_the_card() {
         "{}",
         screen.text()
     );
+}
+
+#[test]
+fn page_requests_ask_in_the_page_words_on_the_card() {
+    let fixture = fixture();
+    let mut setup = setup(&fixture, 120, 60);
+    let (session, prompt) = ask(&mut setup, "Chart it?");
+    let mut asking = snapshot(vec![user(&prompt)], true);
+    let mut page = permission("perm-page");
+    page.tool_name = "page".to_owned();
+    page.tool_call_id = String::new();
+    page.resources = vec!["https://cdn.jsdelivr.net/npm/chart.js".to_owned()];
+    page.owner = Some(bcode_session_models::PermissionOwner::Page {
+        page_id: "chart".to_owned(),
+        source_digest: "digest".to_owned(),
+        message_sequence: 1,
+    });
+    asking.permissions.push(page);
+    let screen = send(&mut setup, &session, asking);
+    let text = screen.text();
+    assert!(
+        screen.contains("? This page wants to load 1 external resource from cdn.jsdelivr.net"),
+        "{text}"
+    );
+    assert!(!screen.contains("Use page?"), "{text}");
 }
 
 #[test]

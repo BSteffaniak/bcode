@@ -115,6 +115,8 @@ mod tests {
             can_remember: can_remember_policy,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         }
     }
 

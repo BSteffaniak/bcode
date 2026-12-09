@@ -160,6 +160,9 @@ pub struct PendingPermission {
     pub permission_id: String,
     /// Requested tool.
     pub tool: String,
+    /// What the request asks in its owner's words, for a request that is not a tool call
+    /// (`This page wants to load …`).
+    pub headline: Option<String>,
     /// One-line summary of the tool's arguments.
     pub summary: String,
     /// Why the policy asks, when it says.
@@ -320,6 +323,7 @@ impl Feed {
             .map(|permission| PendingPermission {
                 permission_id: permission.permission_id.clone(),
                 tool: permission.tool_name.clone(),
+                headline: permission.owner_headline(),
                 summary: arguments_summary(Some(&permission.arguments_json)),
                 detail: permission
                     .detail

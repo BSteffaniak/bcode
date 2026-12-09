@@ -38,6 +38,8 @@ fn view(permission: &PermissionSummary) -> PermissionView {
         can_remember: permission.can_remember_policy,
         resources: permission.resources.clone(),
         remember_options: permission.remember_options.clone(),
+        owner: permission.owner.clone(),
+        settlement: None,
     }
 }
 

@@ -1756,12 +1756,14 @@ impl SurfaceState {
             let theme = ModalTheme::new(style, style, style, style, style, style);
             let permission = dialog.permission();
             let mut content = Column::new().child(
-                SizeBox::new(TextBlock::new(
-                    permission
-                        .title
-                        .clone()
-                        .unwrap_or_else(|| "Permission requested".to_owned()),
-                ))
+                SizeBox::new(TextBlock::new(permission.owner_headline().unwrap_or_else(
+                    || {
+                        permission
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| "Permission requested".to_owned())
+                    },
+                )))
                 .height(1),
             );
             for index in 0..dialog.action_count() {
@@ -1789,7 +1791,10 @@ impl SurfaceState {
                 } else {
                     format!(
                         "{} reaches:\n{}",
-                        permission.tool_name,
+                        permission.owner.as_ref().map_or_else(
+                            || permission.tool_name.clone(),
+                            bcode_session_models::PermissionOwner::subject
+                        ),
                         permission.resources.join("\n")
                     )
                 }),

@@ -379,8 +379,14 @@ TUI adapter), message segments in session view, page blocks in the transcript, t
   agent's policy decides first; a decision goes back to the plugin
   (`resolve_fence_resources`), which stores a new version. Session-view projects the events
   into `SessionViewSnapshot::page_resources`, and fence segments show the fetched version.
-  Promoted fence pages use the default policy; configuration narrows it where pages are
-  rendered or served.
+  Fence pages reference their libraries by digest like `page_create` pages; with no tool
+  artifact to serve them, their `library_artifact` is the session's page store
+  (`bcode.page.store`), whose artifact range reads the server routes to the plugin
+  (`read_library_range`). A newer request of the same fence settles older waiting ones as
+  superseded, and a `page_resources_resolved` event with nothing waiting settles them as no
+  longer needed (`PermissionView::settlement`), so replay alone gives every frontend the same
+  truthful row. Promoted fence pages use the default policy; configuration narrows it where
+  pages are rendered or served.
 * **Artifacts carry the renderable page.** `PageRef.html` is the sanitized page with assets
   inlined, bounded at 1 MiB (a session-content resource bound; the store keeps everything).
   Larger pages show fallback text and open in the browser. Libraries (fetched scripts and

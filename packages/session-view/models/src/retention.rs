@@ -505,8 +505,27 @@ pub fn inspect_permission(
         can_remember: _,
         resources,
         remember_options,
+        owner,
+        settlement: _,
     } = value;
     let mut walker = Walker::new(limits, 5)?;
+    if let Some(bcode_session_models::PermissionOwner::Page {
+        page_id,
+        source_digest,
+        ..
+    }) = owner
+    {
+        walker.usage.try_add(
+            ObservationRetentionUsage {
+                value_nodes: 2,
+                depth: 3,
+                ..ObservationRetentionUsage::default()
+            },
+            limits,
+        )?;
+        walker.text(page_id, 3)?;
+        walker.text(source_digest, 3)?;
+    }
     for text in [
         permission_id,
         tool_call_id,
@@ -1716,6 +1735,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         };
         assert_eq!(
             inspect_permission(&permission, limits())

@@ -732,11 +732,7 @@ fn permission_anatomy(permission: &PermissionView, facts: Option<&UnitFacts>) ->
     let status = facts
         .and_then(|facts| facts.status)
         .unwrap_or_else(|| permission_status(permission));
-    let decision = match (permission.resolved, permission.approved) {
-        (false, _) => "awaiting decision",
-        (true, Some(true)) => "approved",
-        (true, _) => "denied",
-    };
+    let decision = permission.state_label();
     let (mut sections, _) = argument_sections(Some(&permission.arguments_json));
     sections.extend(metadata_section(&[
         permission

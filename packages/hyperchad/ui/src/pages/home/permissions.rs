@@ -9,11 +9,10 @@ use super::components::{StatusTone, permission_card};
 use super::semantic_dom_id;
 
 pub(super) fn permission_history(permission: &PermissionView) -> Containers {
-    let outcome = match permission.approved {
-        Some(true) => "approved",
-        Some(false) => "denied",
-        None if permission.resolved => "resolved",
-        None => "requested",
+    let outcome = if permission.resolved {
+        permission.state_label()
+    } else {
+        "requested"
     };
     let tone = match permission.approved {
         Some(true) => StatusTone::Success,
@@ -25,7 +24,15 @@ pub(super) fn permission_history(permission: &PermissionView) -> Containers {
             div color=(color::MUTED) font-size=((typeface::LABEL)) { (detail) }
         }
     };
-    permission_card(&permission.tool_name, outcome, tone, &content, false)
+    permission_card(&requester(permission), outcome, tone, &content, false)
+}
+
+/// Who asks: the tool, or the owner of a request that is not a tool call (`page builds`).
+fn requester(permission: &PermissionView) -> String {
+    permission.owner.as_ref().map_or_else(
+        || permission.tool_name.clone(),
+        bcode_session_models::PermissionOwner::subject,
+    )
 }
 
 pub(super) fn permission_request(
@@ -38,12 +45,18 @@ pub(super) fn permission_request(
         .as_ref()
         .is_some_and(|batch| batch.call_count > 1);
     let item_id = semantic_dom_id("permission", &permission.permission_id);
+    let headline = permission.owner_headline().unwrap_or_else(|| {
+        permission
+            .title
+            .clone()
+            .unwrap_or_else(|| "Permission requested".to_owned())
+    });
     container! {
         div id=(item_id) border=((1, color::WARNING)) border-radius=((radius::CARD)) padding=((space::MD)) margin-bottom=((space::S10)) {
             div justify-content=space-between gap=((space::MD)) margin-bottom=((space::S6)) {
                 div {
-                    div color=(color::WARNING) { (permission.title.as_deref().unwrap_or("Permission requested")) }
-                    div color=(color::STRONG) font-size=((typeface::LABEL)) margin-top=((space::S3)) { (permission.tool_name) }
+                    div color=(color::WARNING) { (headline) }
+                    div color=(color::STRONG) font-size=((typeface::LABEL)) margin-top=((space::S3)) { (requester(permission)) }
                 }
                 @if let Some(batch) = &permission.batch {
                     div color=(color::MUTED) font-size=((typeface::LABEL)) {

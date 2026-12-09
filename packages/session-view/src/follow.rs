@@ -339,6 +339,8 @@ pub fn permission_views(
             can_remember: permission.can_remember_policy,
             resources: permission.resources,
             remember_options: permission.remember_options,
+            owner: permission.owner,
+            settlement: None,
         })
         .collect()
 }

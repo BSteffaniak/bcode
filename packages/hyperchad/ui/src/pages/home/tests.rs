@@ -274,6 +274,8 @@ fn non_tool_permission_fixture_items(
         can_remember: true,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     };
     [
         ("requested", false, None),
@@ -564,6 +566,8 @@ fn repeated_domain_components_use_stable_semantic_identities() {
         can_remember: false,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     });
     snapshot.interactions.push(InteractionViewSummary {
         producer_id: None,
@@ -1139,6 +1143,68 @@ fn hyperchad_shell_renders_all_primary_regions_including_runtime_state() {
 }
 
 #[test]
+fn page_requests_are_worded_for_the_page_and_settle_truthfully() {
+    let session_id = bcode_session_models::SessionId::new();
+    let permission = |resolved, settlement| PermissionView {
+        permission_id: "permission-page".to_owned(),
+        session_id: Some(session_id),
+        tool_call_id: String::new(),
+        tool_name: "page".to_owned(),
+        producer_plugin_id: Some("bcode.page".to_owned()),
+        arguments_json: r#"{"page_id":"chart","urls":["https://cdn.jsdelivr.net/npm/x.js"]}"#
+            .to_owned(),
+        batch: None,
+        agent_id: "build".to_owned(),
+        title: Some("Permission requested: page".to_owned()),
+        policy_source: None,
+        detail: None,
+        resolved,
+        approved: None,
+        can_remember: true,
+        resources: Vec::new(),
+        remember_options: Vec::new(),
+        owner: Some(bcode_session_models::PermissionOwner::Page {
+            page_id: "chart".to_owned(),
+            source_digest: "digest".to_owned(),
+            message_sequence: 1,
+        }),
+        settlement,
+    };
+    let text = |containers: &[hyperchad::template::Container]| {
+        let mut out = String::new();
+        for container in containers {
+            container_text(container, &mut out);
+        }
+        out
+    };
+    let asking = text(&permission_request(
+        &permission(false, None),
+        Some(session_id),
+        &crate::context::tests::GuardedTestContext,
+    ));
+    assert!(
+        asking.contains("This page wants to load 1 external resource from cdn.jsdelivr.net"),
+        "{asking}"
+    );
+    assert!(asking.contains("page chart"), "{asking}");
+    assert!(!asking.contains("Permission requested"), "{asking}");
+    for (settlement, label) in [
+        (
+            bcode_session_view_models::PermissionSettlement::Superseded,
+            "superseded",
+        ),
+        (
+            bcode_session_view_models::PermissionSettlement::NoLongerNeeded,
+            "no longer needed",
+        ),
+    ] {
+        let settled = text(&permission_history(&permission(true, Some(settlement))));
+        assert!(settled.contains(label), "{settled}");
+        assert!(!settled.contains("denied"), "{settled}");
+    }
+}
+
+#[test]
 fn permission_controls_distinguish_single_batch_and_resolved_history() {
     let session_id = bcode_session_models::SessionId::new();
     let permission = |call_count, resolved, approved| PermissionView {
@@ -1162,6 +1228,8 @@ fn permission_controls_distinguish_single_batch_and_resolved_history() {
         can_remember: true,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     };
 
     let single_containers = permission_request(
@@ -1231,6 +1299,8 @@ fn grouped_permission_renders_per_call_and_apply_to_all_actions() {
         can_remember: true,
         resources: Vec::new(),
         remember_options: Vec::new(),
+        owner: None,
+        settlement: None,
     });
 
     let rendered = format!(
@@ -3862,6 +3932,8 @@ fn permission_requests_offer_the_policy_remember_choices() {
                 rules: vec![rule("https://cdn.example/*")],
             },
         ],
+        owner: None,
+        settlement: None,
     };
     let rendered = format!(
         "{:?}",

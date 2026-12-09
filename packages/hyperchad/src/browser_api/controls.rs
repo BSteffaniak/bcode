@@ -640,6 +640,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         };
         let mut observed = SessionViewSnapshot {
             session_id: Some(session_id),

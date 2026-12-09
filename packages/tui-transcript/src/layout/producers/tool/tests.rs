@@ -776,3 +776,30 @@ fn hidden_units_without_a_marker_leave_no_row() {
         marked.keys()
     );
 }
+
+#[test]
+fn settled_requests_read_as_superseded_or_no_longer_needed_not_waiting() {
+    use bcode_session_view_models::PermissionSettlement;
+    let settled = |name: &str, settlement| {
+        let mut item = permission(name);
+        if let TranscriptViewItemKind::Permission { permission } = &mut item.kind {
+            permission.resolved = true;
+            permission.settlement = Some(settlement);
+        }
+        item
+    };
+    let fixture = Fixture::new(
+        config(json!([])),
+        vec![
+            user("u"),
+            settled("old", PermissionSettlement::Superseded),
+            settled("done", PermissionSettlement::NoLongerNeeded),
+        ],
+    );
+    for (name, label) in [("old", "superseded"), ("done", "no longer needed")] {
+        let text = fixture.render_item(name, 60).text();
+        assert!(text.contains(label), "{text}");
+        assert!(!text.contains("awaiting decision"), "{text}");
+        assert!(!text.contains("denied"), "{text}");
+    }
+}

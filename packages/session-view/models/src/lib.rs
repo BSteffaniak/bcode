@@ -1579,6 +1579,61 @@ pub struct PermissionView {
     /// Choices that approve the request and remember it as permission rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remember_options: Vec<bcode_session_models::PermissionRememberOption>,
+    /// What asks, when it is not a tool call (a page fence's resources).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<bcode_session_models::PermissionOwner>,
+    /// How a request settled without a decision of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<PermissionSettlement>,
+}
+
+/// How a permission request settled without its own decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionSettlement {
+    /// A later request of the same owner replaced it.
+    Superseded,
+    /// Its owner no longer needs it (what it asked for was decided another way).
+    NoLongerNeeded,
+}
+
+impl PermissionView {
+    /// The request's state as approval surfaces name it: `awaiting decision`, `approved`,
+    /// `denied`, `superseded` or `no longer needed`.
+    #[must_use]
+    pub const fn state_label(&self) -> &'static str {
+        match (self.resolved, self.approved, self.settlement) {
+            (false, _, _) => "awaiting decision",
+            (true, Some(true), _) => "approved",
+            (true, _, Some(PermissionSettlement::Superseded)) => "superseded",
+            (true, _, Some(PermissionSettlement::NoLongerNeeded)) => "no longer needed",
+            (true, _, None) => "denied",
+        }
+    }
+
+    /// What the request asks, in its owner's words (`This page wants to load …`), or `None`
+    /// for a tool call, which keeps the tool wording.
+    #[must_use]
+    pub fn owner_headline(&self) -> Option<String> {
+        let owner = self.owner.as_ref()?;
+        if !self.resources.is_empty() {
+            return Some(owner.headline(&self.resources));
+        }
+        // Projected history carries the URLs in the request's arguments.
+        let urls = serde_json::from_str::<serde_json::Value>(&self.arguments_json)
+            .ok()
+            .and_then(|arguments| {
+                arguments.get("urls").and_then(|urls| {
+                    urls.as_array().map(|urls| {
+                        urls.iter()
+                            .filter_map(|url| url.as_str().map(ToOwned::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                })
+            })
+            .unwrap_or_default();
+        Some(owner.headline(&urls))
+    }
 }
 
 /// Latest plugin-owned status note visible to renderers.

@@ -643,6 +643,56 @@ pub enum PermissionOwner {
 
 pub use bcode_page_models::PageResourceIssue;
 
+/// Hosts (with ports) of `urls`, in order, without repeats.
+#[must_use]
+pub fn url_hosts(urls: &[String]) -> Vec<String> {
+    let mut hosts: Vec<String> = Vec::new();
+    for url in urls {
+        let host = url
+            .split_once("://")
+            .map_or(url.as_str(), |(_, rest)| rest)
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if !host.is_empty() && !hosts.iter().any(|known| known == host) {
+            hosts.push(host.to_owned());
+        }
+    }
+    hosts
+}
+
+impl PermissionOwner {
+    /// What the request asks, in the owner's words, for approval surfaces
+    /// (`This page wants to load 1 external resource from cdn.jsdelivr.net`). `resources` are
+    /// the URLs the request reaches.
+    #[must_use]
+    pub fn headline(&self, resources: &[String]) -> String {
+        match self {
+            Self::Page { .. } => {
+                let count = resources.len();
+                let hosts = url_hosts(resources);
+                let mut text = format!(
+                    "This page wants to load {count} external resource{}",
+                    if count == 1 { "" } else { "s" }
+                );
+                if !hosts.is_empty() {
+                    text.push_str(" from ");
+                    text.push_str(&hosts.join(", "));
+                }
+                text
+            }
+        }
+    }
+
+    /// Short name of what asks (`page builds`), where a surface names the requester.
+    #[must_use]
+    pub fn subject(&self) -> String {
+        match self {
+            Self::Page { page_id, .. } => format!("page {page_id}"),
+        }
+    }
+}
+
 /// What a remembered permission choice covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

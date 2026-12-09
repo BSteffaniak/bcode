@@ -10655,6 +10655,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         };
         let mut active = bcode_session_view_models::SessionViewSnapshot::empty();
         active.session_id = Some(session_id.parse().expect("session id"));

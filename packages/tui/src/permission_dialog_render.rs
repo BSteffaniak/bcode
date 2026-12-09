@@ -36,6 +36,11 @@ pub fn render_permission_dialog(
         batch: permission.batch.as_ref(),
         agent_id: &permission.agent_id,
         risk: &presentation.risk,
+        headline: permission.owner_headline(),
+        owner_subject: permission
+            .owner
+            .as_ref()
+            .map(bcode_session_models::PermissionOwner::subject),
         policy_source: permission.policy_source.as_deref(),
         policy_reason: permission.detail.as_deref(),
         resources: &permission.resources,
@@ -104,10 +109,12 @@ impl DockedDialog {
         let mut rows = vec![
             rule("─", theme.focused),
             indented(
-                permission
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| presentation.title.clone()),
+                permission.owner_headline().unwrap_or_else(|| {
+                    permission
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| presentation.title.clone())
+                }),
                 theme.focused.add_modifier(Modifier::BOLD),
             ),
             rule("╌", theme.border),
@@ -249,13 +256,17 @@ pub fn action_areas(state: &PermissionDialogState, dialog: Rect) -> Vec<Rect> {
         .action_areas(Rect::new(content.x, y, content.width, 1))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PermissionRowsInput<'a> {
     state: &'a PermissionDialogState,
     tool_name: &'a str,
     batch: Option<&'a bcode_session_view_models::PermissionBatchView>,
     agent_id: &'a str,
     risk: &'a str,
+    /// What a non-tool owner asks, replacing the tool wording.
+    headline: Option<String>,
+    /// The non-tool owner, named in place of the tool.
+    owner_subject: Option<String>,
     policy_source: Option<&'a str>,
     policy_reason: Option<&'a str>,
     resources: &'a [String],
@@ -265,20 +276,27 @@ struct PermissionRowsInput<'a> {
     theme: TuiTheme,
 }
 
-fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
-    let mut rows = Vec::new();
+/// The request's opening rows: what it asks (the owner's words, or the tool wording) and who
+/// asks.
+fn push_request_heading(rows: &mut Vec<Line>, input: &PermissionRowsInput<'_>) {
     rows.push(Line::from_spans(vec![Span::styled(
-        "Review this tool request before it runs.",
+        input
+            .headline
+            .clone()
+            .unwrap_or_else(|| "Review this tool request before it runs.".to_owned()),
         input.theme.text,
     )]));
     rows.push(Line::default());
-    push_metadata_row(
-        &mut rows,
-        "tool",
-        input.tool_name,
-        input.width,
-        &input.theme,
-    );
+    if let Some(subject) = &input.owner_subject {
+        push_metadata_row(rows, "from", subject, input.width, &input.theme);
+    } else {
+        push_metadata_row(rows, "tool", input.tool_name, input.width, &input.theme);
+    }
+}
+
+fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
+    let mut rows = Vec::new();
+    push_request_heading(&mut rows, input);
     if let Some(batch) = input.batch {
         push_metadata_row(
             &mut rows,
@@ -299,7 +317,9 @@ fn permission_rows(input: &PermissionRowsInput<'_>) -> Vec<Line> {
         input.width,
         &input.theme,
     );
-    push_metadata_row(&mut rows, "risk", input.risk, input.width, &input.theme);
+    if input.owner_subject.is_none() {
+        push_metadata_row(&mut rows, "risk", input.risk, input.width, &input.theme);
+    }
     if let Some(source) = input
         .policy_source
         .filter(|source| !source.trim().is_empty())
@@ -621,6 +641,8 @@ mod tests {
             can_remember: true,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 120, 35));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -673,6 +695,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 100, 30));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -714,6 +738,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         });
         let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 100, 30));
         let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
@@ -731,6 +757,76 @@ mod tests {
         assert!(rendered.contains("2 of 3"));
         assert!(rendered.contains("Approve batch"));
         assert!(rendered.contains("Deny batch"));
+    }
+
+    fn page_state(owned: bool) -> PermissionDialogState {
+        PermissionDialogState::new(PermissionView {
+            permission_id: "perm-page".to_owned(),
+            session_id: Some(SessionId(Uuid::nil())),
+            tool_call_id: String::new(),
+            tool_name: "page".to_owned(),
+            producer_plugin_id: Some("bcode.page".to_owned()),
+            arguments_json:
+                r#"{"page_id":"chart","urls":["https://cdn.jsdelivr.net/npm/chart.js"]}"#.to_owned(),
+            batch: None,
+            agent_id: "build".to_owned(),
+            title: Some("Permission requested: page".to_owned()),
+            policy_source: None,
+            detail: None,
+            resolved: false,
+            approved: None,
+            can_remember: true,
+            resources: vec!["https://cdn.jsdelivr.net/npm/chart.js".to_owned()],
+            remember_options: Vec::new(),
+            owner: owned.then(|| bcode_session_models::PermissionOwner::Page {
+                page_id: "chart".to_owned(),
+                source_digest: "digest".to_owned(),
+                message_sequence: 1,
+            }),
+            settlement: None,
+        })
+    }
+
+    #[test]
+    fn page_requests_are_worded_for_the_page_and_tool_requests_keep_their_wording() {
+        let theme = TuiTheme::for_agent("test", None, false);
+        let modal = |state: &PermissionDialogState| {
+            let mut buffer = Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 110, 32));
+            let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+            render_permission_dialog(
+                state,
+                &mut bmux_tui::paint::PaintCx::new(&mut frame),
+                &theme,
+            );
+            (0..32)
+                .filter_map(|row| frame.buffer().row_symbols(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let docked = |state: &PermissionDialogState| {
+            super::DockedDialog::new(state, 90, &theme, true)
+                .rows
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.clone())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let headline = "This page wants to load 1 external resource from cdn.jsdelivr.net";
+        let page = page_state(true);
+        for rendered in [modal(&page), docked(&page)] {
+            assert!(rendered.contains(headline), "{rendered}");
+            assert!(!rendered.contains("tool request"), "{rendered}");
+        }
+        assert!(modal(&page).contains("page chart"));
+        let tool = page_state(false);
+        assert!(modal(&tool).contains("Review this tool request before it runs."));
+        assert!(!modal(&tool).contains(headline));
+        assert!(docked(&tool).contains("Permission requested: page"));
     }
 
     fn shell_state() -> PermissionDialogState {
@@ -751,6 +847,8 @@ mod tests {
             can_remember: false,
             resources: Vec::new(),
             remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
         })
     }
 

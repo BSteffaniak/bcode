@@ -751,7 +751,10 @@ impl Card<'_> {
         let theme = self.theme;
         let warning = theme.component.warning.add_modifier(Modifier::BOLD);
         self.push(vec![Span::styled(
-            format!("? Use {}?", permission.tool),
+            permission.headline.as_ref().map_or_else(
+                || format!("? Use {}?", permission.tool),
+                |headline| format!("? {headline}"),
+            ),
             warning,
         )]);
         if !permission.summary.is_empty() {
