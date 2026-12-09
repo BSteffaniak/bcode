@@ -1324,6 +1324,9 @@ impl ReviewSurface {
             self.no_guide();
             return Action::Redraw;
         };
+        if active.is_pages() {
+            return self.guide_step_page(forward, host);
+        }
         let count = active.current().map_or(0, |entry| entry.citations.len());
         let within = match (forward, active.cite) {
             (true, None) if count > 0 && self.guide.state.engaged => Some(0),
@@ -1355,6 +1358,51 @@ impl ReviewSurface {
         };
         let cite = (!entry.citations.is_empty()).then_some(0);
         self.guide_show(next, cite, host);
+        Action::Redraw
+    }
+
+    /// `guide_next` / `guide_previous` in a pages guide: the next (previous) page. Headings
+    /// are entries within their page, selected from the outline; stepping back from one shows
+    /// the top of its page.
+    fn guide_step_page(&mut self, forward: bool, host: &UiContext) -> Action {
+        let Some(active) = self.guide.state.active.as_ref() else {
+            return Action::Redraw;
+        };
+        let selected = active.selected.min(active.entries.len().saturating_sub(1));
+        let page_of = |index: usize| {
+            active.entries[..=index]
+                .iter()
+                .rposition(|entry| entry.part.is_none())
+                .unwrap_or(0)
+        };
+        if active.entries.is_empty() {
+            return Action::Redraw;
+        }
+        let current = page_of(selected);
+        let target = if !self.guide.state.engaged && forward {
+            // The first step shows where the guide starts.
+            Some(current)
+        } else if forward {
+            active.entries[current + 1..]
+                .iter()
+                .position(|entry| entry.part.is_none())
+                .map(|offset| current + 1 + offset)
+        } else if selected != current {
+            Some(current)
+        } else {
+            current.checked_sub(1).map(page_of)
+        };
+        match target {
+            Some(index) => self.guide_show(index, None, host),
+            None => self.set_status(
+                if forward {
+                    "end of the guide"
+                } else {
+                    "start of the guide"
+                },
+                StatusSeverity::Info,
+            ),
+        }
         Action::Redraw
     }
 
@@ -1904,6 +1952,17 @@ impl ReviewSurface {
                             StatusSeverity::Warning,
                         );
                     }
+                }
+                PanelClick::Previous | PanelClick::Next
+                    if self
+                        .guide
+                        .state
+                        .active
+                        .as_ref()
+                        .is_some_and(crate::guide::ActiveGuide::is_pages) =>
+                {
+                    self.guide.state.engaged = true;
+                    self.guide_step_page(click == PanelClick::Next, host);
                 }
                 PanelClick::Previous | PanelClick::Next => {
                     let forward = click == PanelClick::Next;

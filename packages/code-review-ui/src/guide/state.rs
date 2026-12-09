@@ -679,6 +679,16 @@ fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<Sec
         } else {
             format!("{prefix}.{}", index + 1)
         };
+        // A page's heading that repeats its title (its leading `h1`) is the page entry itself.
+        let is_page = matches!(&section.kind, SectionKind::Topic { key }
+            if key == bcode_code_review_models::GUIDE_PAGE_SECTION_KEY);
+        let skip = usize::from(
+            is_page
+                && section
+                    .parts
+                    .first()
+                    .is_some_and(|part| part.title.trim() == section.title.trim()),
+        );
         entries.push(SectionEntry {
             id: section.id.clone(),
             number: number.clone(),
@@ -687,10 +697,10 @@ fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<Sec
             kind: section.kind.clone(),
             state: section.state.clone(),
             citations: section.cited_ids().into_iter().map(str::to_owned).collect(),
-            has_children: !section.children.is_empty() || !section.parts.is_empty(),
+            has_children: !section.children.is_empty() || section.parts.len() > skip,
             part: None,
         });
-        for (offset, part) in section.parts.iter().enumerate() {
+        for (offset, part) in section.parts.iter().skip(skip).enumerate() {
             entries.push(SectionEntry {
                 id: bcode_code_review_models::part_entry_id(&section.id, &part.id),
                 number: format!("{number}.{}", offset + 1),
@@ -711,7 +721,7 @@ fn flatten(sections: &[Section], prefix: &str, depth: u16, entries: &mut Vec<Sec
             depth.saturating_add(1),
             &mut children,
         );
-        let parts = section.parts.len();
+        let parts = section.parts.len() - skip;
         if parts > 0 {
             // Child sections are numbered after the parts.
             for child in &mut children {

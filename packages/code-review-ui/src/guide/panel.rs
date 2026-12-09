@@ -564,8 +564,9 @@ impl<'a> GuidePanelView<'a> {
 
     /// The current section's rows below its header at `width`: wrapped prose, the rows of a
     /// laid-out HTML body, one row per citation and header line; and the row an HTML body's
-    /// part anchor starts at.
-    fn section_rows(&self, width: usize) -> (Vec<BodyRow>, Option<(String, usize)>) {
+    /// part anchor starts at. With an anchor, blank rows follow the body so the anchor can be
+    /// scrolled to the top of a `height`-row view however little follows it.
+    fn section_rows(&self, width: usize, height: u16) -> (Vec<BodyRow>, Option<(String, usize)>) {
         let mut rows = Vec::new();
         let mut anchor = None;
         for detail in &self.model.detail {
@@ -595,6 +596,12 @@ impl<'a> GuidePanelView<'a> {
                     fit(&detail.line, &Line::default(), width),
                     detail.action.clone(),
                 ));
+            }
+        }
+        if let Some((_, row)) = &anchor {
+            let wanted = row.saturating_add(usize::from(height));
+            if rows.len() < wanted {
+                rows.resize_with(wanted, || BodyRow::Line(Line::default(), None));
             }
         }
         (rows, anchor)
@@ -904,7 +911,7 @@ impl<'a> GuidePanelView<'a> {
             }
             return None;
         }
-        let (body, _) = self.section_rows(usize::from(width));
+        let (body, _) = self.section_rows(usize::from(width), rows.saturating_sub(1));
         let scroll = self.clamped_scroll(body.len(), rows.saturating_sub(1));
         body.get(scroll + usize::from(y - top - 1))
             .and_then(|row| self.row_click(row, x))
@@ -1059,7 +1066,7 @@ impl Component for GuidePanelView<'_> {
                 }
             }
             let body_rows = rows.saturating_sub(1);
-            let (body, anchor) = self.section_rows(cells);
+            let (body, anchor) = self.section_rows(cells, body_rows);
             self.follow_anchor(anchor.as_ref(), body.len(), body_rows);
             let scroll = self.clamped_scroll(body.len(), body_rows);
             self.paint_body_rows(cx, &body, scroll, (top + 1, body_rows), width);
@@ -1145,8 +1152,8 @@ impl Component for GuidePanelView<'_> {
                 if y < top {
                     return EventOutcome::Ignored;
                 }
-                let body = self.section_rows(usize::from(width)).0.len();
                 let body_rows = rows.saturating_sub(1);
+                let body = self.section_rows(usize::from(width), body_rows).0.len();
                 let current = self.clamped_scroll(body, body_rows);
                 let max = body.saturating_sub(usize::from(body_rows));
                 let next = if mouse.kind == MouseEventKind::ScrollDown {
@@ -1358,7 +1365,23 @@ pub fn build_model(
             current: index == active.selected,
         });
     }
-    let total = active.entries.len();
+    // A pages guide steps by page: its position counts pages, headings are within them.
+    let (position, total, at_part) = if active.is_pages() {
+        let pages = active.entries.iter().filter(|entry| entry.part.is_none());
+        let before = active
+            .entries
+            .iter()
+            .take(active.selected + 1)
+            .filter(|entry| entry.part.is_none())
+            .count();
+        (
+            before.max(1) - 1,
+            pages.count(),
+            active.current().is_some_and(|entry| entry.part.is_some()),
+        )
+    } else {
+        (active.selected, active.entries.len(), false)
+    };
     let header = active
         .current()
         .map_or_else(SectionHeader::default, |entry| SectionHeader {
@@ -1368,12 +1391,13 @@ pub fn build_model(
                 Span::styled(entry_title(entry, layers), theme.title),
             ]),
             position: match placement {
-                Placement::Beside => format!("{} of {total}", active.selected + 1),
+                Placement::Beside => format!("{} of {total}", position + 1),
+                Placement::Under if active.is_pages() => format!("{}/{total}", position + 1),
                 Placement::Under => format!("{}/{total}", entry.number),
             },
             reviewed: reviewed_glyph(active.reviewed(&entry.id), theme),
-            previous: active.selected > 0,
-            next: active.selected + 1 < total,
+            previous: position > 0 || at_part,
+            next: position + 1 < total,
         });
     PanelModel {
         banner,

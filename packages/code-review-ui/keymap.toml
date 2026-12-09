@@ -398,10 +398,10 @@ keymap_actions = [
     { id = "bcode.code_review.guide_toggle", scope = "code-review", description = "Guide: open, focus, or close the guide panel", defaults = [
         "alt+g",
     ] },
-    { id = "bcode.code_review.guide_next", scope = "code-review", description = "Guide: next citation, then the next section", defaults = [
+    { id = "bcode.code_review.guide_next", scope = "code-review", description = "Guide: next citation, then the next section (the next page of a pages guide)", defaults = [
         "alt+down",
     ] },
-    { id = "bcode.code_review.guide_previous", scope = "code-review", description = "Guide: previous citation, then the previous section", defaults = [
+    { id = "bcode.code_review.guide_previous", scope = "code-review", description = "Guide: previous citation, then the previous section (the previous page of a pages guide)", defaults = [
         "alt+up",
     ] },
     { id = "bcode.code_review.guide_next_unreviewed", scope = "code-review", description = "Guide: next section not reviewed", defaults = [

@@ -94,15 +94,7 @@ fn attached_pages_are_the_guide_with_their_headings_as_the_outline_and_a_trust_s
         .collect();
     assert_eq!(
         entries,
-        [
-            "s1",
-            "s1#overview",
-            "s1#change",
-            "s1#loose-ends",
-            "s2",
-            "s2#details",
-            "s2#risks"
-        ]
+        ["s1", "s1#change", "s1#loose-ends", "s2", "s2#risks"]
     );
     let trust = guide.link_trust();
     assert_eq!(
@@ -179,4 +171,76 @@ fn a_page_link_selects_the_other_pages_heading() {
     stable(&mut setup.scenario);
     stable(&mut setup.scenario);
     assert_eq!(selected(&setup.scenario), "s2#risks");
+}
+
+#[test]
+fn stepping_moves_between_pages_and_headings_are_entries_within_them() {
+    let (mut setup, _fixture) = paged();
+    setup.scenario.key("alt+g");
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s1");
+    setup.scenario.key("alt+down");
+    let screen = stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s2", "{}", screen.text());
+    assert!(screen.text().contains("2 of 2"), "{}", screen.text());
+    setup.scenario.key("alt+down");
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s2", "the last page stays");
+    setup.scenario.key("alt+up");
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s1");
+    // Forward from a heading goes to the next page; back from one shows its page's top.
+    let screen = stable(&mut setup.scenario);
+    let at = screen
+        .find("Loose ends")
+        .unwrap_or_else(|| panic!("the outline lists the heading:\n{}", screen.text()));
+    setup.scenario.click(at.x, at.y);
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s1#loose-ends");
+    setup.scenario.key("alt+up");
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s1");
+    setup.scenario.click(at.x, at.y);
+    stable(&mut setup.scenario);
+    setup.scenario.key("alt+down");
+    stable(&mut setup.scenario);
+    assert_eq!(selected(&setup.scenario), "s2");
+}
+
+#[test]
+fn a_heading_entry_brings_its_heading_to_the_top_of_a_tall_panel() {
+    let (mut setup, _fixture) = paged();
+    setup.scenario.key("alt+g");
+    let screen = stable(&mut setup.scenario);
+    let index = setup
+        .scenario
+        .surface()
+        .guide()
+        .expect("guide")
+        .entries
+        .iter()
+        .position(|entry| entry.id == "s1#loose-ends")
+        .expect("the heading is an entry");
+    let row = screen
+        .find("Loose ends")
+        .unwrap_or_else(|| panic!("the outline lists the heading:\n{}", screen.text()));
+    setup.scenario.click(row.x, row.y);
+    let screen = stable(&mut setup.scenario);
+    let screen = if selected(&setup.scenario) == "s1#loose-ends" {
+        screen
+    } else {
+        panic!("entry {index} not selected:\n{}", screen.text())
+    };
+    let text = screen.text();
+    // The page's start scrolled out of the tall panel: its heading is at the top.
+    assert!(!text.contains("Read this first."), "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    let heading = lines
+        .iter()
+        .rposition(|line| line.contains("Loose ends"))
+        .expect("the heading shows");
+    assert!(
+        lines[..heading].iter().any(|line| line.contains("1.2")),
+        "the section header names the heading entry above it:\n{text}"
+    );
 }
