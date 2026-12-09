@@ -311,6 +311,11 @@ impl TranscriptV2Host {
     }
 
     /// Whether the active theme is dark (pages lay out with `prefers-color-scheme: dark`).
+    /// The base stylesheet's palette for agent pages in the render theme.
+    pub(super) fn page_palette(&self, dark: bool) -> bcode_page::style::PagePalette {
+        super::pages::page_palette(self.render.theme.as_deref(), dark)
+    }
+
     pub(super) fn render_theme_dark(&self) -> bool {
         self.render.theme.as_ref().is_none_or(|theme| {
             theme.appearance() != bcode_tui_theme::definition::ResolvedThemeVariant::Light

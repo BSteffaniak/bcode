@@ -1,4 +1,8 @@
 //! Mermaid diagram rendering to bounded pixels for the transcript's Markdown visuals.
+//!
+//! Builds with the page engine draw diagrams with its built-in Mermaid
+//! ([`render_mermaid_with_engine`]), in the theme's palette; others use the WASM-isolated
+//! renderer ([`render_mermaid_image`]).
 
 use bmux_mermaid_render::{MermaidCancellationToken, MermaidRenderedOutput};
 use bmux_tui::image::{ImagePayload, ImagePixelFormat};
@@ -58,6 +62,62 @@ pub fn render_mermaid_image(
         .output;
     let MermaidRenderedOutput::Svg(svg) = output;
     rasterize_mermaid_svg(&svg).map_err(|error| error.to_string())
+}
+
+/// Cells across the page a diagram is laid out in: wide enough that a diagram keeps its own
+/// size (Mermaid caps its width at its natural width).
+const ENGINE_DIAGRAM_COLUMNS: u16 = 160;
+
+/// Render one Mermaid diagram with the built-in Mermaid of the page engine
+/// ([`bcode_page_engine::diagrams`]) on the calling thread: the source is drawn to SVG in the
+/// theme's `palette`, laid out as a page and rasterized as the page's SVG island. Callers run
+/// it on a blocking task outside the frame renderer.
+///
+/// # Errors
+///
+/// Returns a readable diagnostic when:
+///
+/// * the request was cancelled through `cancellation`,
+/// * Mermaid cannot draw the source (its reason),
+/// * the drawing could not be rasterized.
+pub fn render_mermaid_with_engine(
+    worker: &bcode_page_engine::PageLayoutWorker,
+    source: &str,
+    (palette, dark): (&bcode_page::style::PagePalette, bool),
+    cancellation: &bcode_page_engine::PageCancellation,
+) -> Result<DecodedMermaidImage, String> {
+    use bcode_page::diagrams::Drawn;
+    match worker.diagrams().draw(source, &palette.mermaid_config()) {
+        Drawn::Svg(_) => {}
+        Drawn::Failed(reason) => return Err(reason),
+    }
+    let html = bcode_page::style::apply(&bcode_page::diagrams::block_html(source), palette);
+    let digest = bcode_page::sha256_hex(html.as_bytes());
+    let page = bcode_page::page_ref(
+        bcode_page::models::PageId::new(format!("mermaid-{}", &digest[..16]))
+            .map_err(|error| error.to_string())?,
+        None,
+        None,
+        bcode_page::models::PagePolicy::default(),
+        &html,
+        &std::collections::BTreeMap::new(),
+    );
+    let rendering = worker.layout(&page, ENGINE_DIAGRAM_COLUMNS, dark, true, cancellation)?;
+    let island = rendering
+        .snapshot
+        .islands
+        .iter()
+        .find(|island| island.kind == bmux_html::models::IslandKind::Svg)
+        .ok_or_else(|| "the diagram was not drawn".to_owned())?;
+    let raster = rendering
+        .rasters
+        .get(&island.id)
+        .ok_or_else(|| "the diagram could not be rasterized".to_owned())?;
+    Ok(DecodedMermaidImage {
+        width: raster.size.width,
+        height: raster.size.height,
+        rgba: raster.rgba.to_vec(),
+    })
 }
 
 /// SVG rasterization failure.

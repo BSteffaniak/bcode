@@ -67,6 +67,49 @@ pub fn builtin_worker() -> Option<PageLayoutWorker> {
 
 pub use bcode_page_engine::libraries::ClientLibraryReader;
 
+/// The base stylesheet's palette ([`bcode_page::style`]) of the transcript theme: the
+/// markdown roles agent pages should match (links, inline code, table borders, code blocks,
+/// callouts). Text keeps the terminal's foreground and the page background stays unset; roles
+/// the theme leaves to the terminal fall back to a neutral palette of the same lightness.
+#[must_use]
+pub fn page_palette(
+    theme: Option<&bcode_tui_theme::definition::ResolvedThemeDefinition>,
+    dark: bool,
+) -> bcode_page::style::PagePalette {
+    use bmux_tui::style::Color;
+    let mut palette = if dark {
+        bcode_page::style::PagePalette::dark()
+    } else {
+        bcode_page::style::PagePalette::light()
+    };
+    let Some(theme) = theme else {
+        return palette;
+    };
+    let rgb = |color: Option<Color>| match color {
+        Some(Color::Rgb(r, g, b)) => Some([r, g, b]),
+        _ => None,
+    };
+    let fg = |role: &str| rgb(theme.style(role).and_then(|style| style.fg));
+    let bg = |role: &str| rgb(theme.style(role).and_then(|style| style.bg));
+    let set = |slot: &mut bcode_page::style::Rgb, color: Option<bcode_page::style::Rgb>| {
+        if let Some(color) = color {
+            *slot = color;
+        }
+    };
+    set(&mut palette.muted, fg("text.muted"));
+    set(
+        &mut palette.accent,
+        fg("markdown.link").or_else(|| fg("accent")),
+    );
+    set(&mut palette.accent_alt, fg("markdown.inline_code"));
+    set(&mut palette.surface, bg("markdown.code_block_text"));
+    set(&mut palette.border, fg("markdown.table_border"));
+    set(&mut palette.added, fg("markdown.alert_tip"));
+    set(&mut palette.removed, fg("markdown.alert_caution"));
+    set(&mut palette.warning, fg("markdown.alert_warning"));
+    palette
+}
+
 /// Whether this build lays pages out.
 #[must_use]
 pub const fn pages_available() -> bool {

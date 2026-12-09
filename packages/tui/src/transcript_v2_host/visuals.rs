@@ -13,8 +13,11 @@
 //!   replaceable pending request. A newer candidate replaces the pending one; the pending
 //!   request starts when the active one completes. An active request whose unit leaves the
 //!   resident window, or whose slot no longer exists, is cancelled.
-//! * Workers are the host's: [`render_mermaid_image`] (WASM-isolated render plus bounded
-//!   rasterization) on a blocking task, and [`MarkdownImageLoader::load_cancellable`] (bounded,
+//! * Workers are the host's: Mermaid draws with the page engine's built-in Mermaid in the
+//!   theme's palette when the build has the engine
+//!   ([`crate::markdown_mermaid::render_mermaid_with_engine`]), else with
+//!   [`render_mermaid_image`] (WASM-isolated render plus bounded rasterization), on a blocking
+//!   task, and [`MarkdownImageLoader::load_cancellable`] (bounded,
 //!   redirect-validating, decode-limited). The host only shares their handles.
 //! * A completion is installed only on an exact match ([`TranscriptV2Host::complete_markdown_visual`]):
 //!   it must be the lane's active request, its unit must still be resident at the same layout
@@ -179,6 +182,13 @@ enum Job {
         renderer: WasmMermaidRenderer,
         cancellation: MermaidCancellationToken,
     },
+    /// A Mermaid diagram drawn by the page engine's built-in Mermaid.
+    EngineMermaid {
+        worker: super::pages::PageLayoutWorker,
+        cancellation: super::pages::PageCancellation,
+        palette: bcode_page::style::PagePalette,
+        dark: bool,
+    },
     Image {
         loader: MarkdownImageLoader,
         cancellation: MarkdownImageCancellationToken,
@@ -228,6 +238,29 @@ impl VisualWork {
                 tokio::task::spawn_blocking(move || {
                     render_mermaid_image(&renderer, source, &cache_key, &cancellation)
                         .map(DecodedMermaidImage::into_payload)
+                })
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+                .map(|payload| VisualOutput::Image(Arc::new(payload)))
+            }
+            (
+                Job::EngineMermaid {
+                    worker,
+                    cancellation,
+                    palette,
+                    dark,
+                },
+                VisualSlotRequest::Mermaid { source, .. },
+            ) => {
+                let source = source.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::markdown_mermaid::render_mermaid_with_engine(
+                        &worker,
+                        &source,
+                        (&palette, dark),
+                        &cancellation,
+                    )
+                    .map(DecodedMermaidImage::into_payload)
                 })
                 .await
                 .unwrap_or_else(|error| Err(error.to_string()))
@@ -558,7 +591,7 @@ fn plan(policy: VisualPolicy, workers: &VisualWorkers, request: &VisualSlotReque
             }
         }
         VisualSlotRequest::Mermaid { .. } => {
-            if policy.terminal_images && workers.mermaid.is_some() {
+            if policy.terminal_images && (workers.mermaid.is_some() || workers.pages.is_some()) {
                 Plan::Request
             } else {
                 Plan::Skip
@@ -647,6 +680,9 @@ impl TranscriptV2Host {
         }
         self.reconcile_visual_residency();
         let workers = self.visuals.workers.clone().unwrap_or_default();
+        if let Some(worker) = &workers.pages {
+            worker.set_palette(Some(self.page_palette(policy.dark)));
+        }
         self.plan_visuals(policy, &workers);
         let queued = self.promote_visual_requests(&workers);
         if queued {
@@ -879,6 +915,7 @@ impl TranscriptV2Host {
     fn promote_visual_requests(&mut self, workers: &VisualWorkers) -> bool {
         let mut queued = false;
         let policy = self.visuals.policy.unwrap_or_default();
+        let palette = self.page_palette(policy.dark);
         for (lane, state) in &mut self.visuals.lanes {
             if state.active.is_some() {
                 continue;
@@ -887,6 +924,24 @@ impl TranscriptV2Host {
                 continue;
             };
             let (job, cancellation) = match (lane, workers) {
+                (
+                    VisualLane::Mermaid,
+                    VisualWorkers {
+                        pages: Some(worker),
+                        ..
+                    },
+                ) => {
+                    let token = super::pages::PageCancellation::default();
+                    (
+                        Job::EngineMermaid {
+                            worker: worker.clone(),
+                            cancellation: token.clone(),
+                            palette: palette.clone(),
+                            dark: policy.dark,
+                        },
+                        Cancellation::Page(token),
+                    )
+                }
                 (
                     VisualLane::Mermaid,
                     VisualWorkers {
