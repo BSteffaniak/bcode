@@ -51,6 +51,16 @@ pub async fn read_range(
     if length == 0 || length > super::MAX_ARTIFACT_RANGE_BYTES {
         return Err(ReadArtifactError::InvalidLength);
     }
+    if artifact_id == bcode_page_models::PAGE_STORE_ARTIFACT_ID {
+        return super::page_resources::read_library_range(
+            state,
+            session_id,
+            reference_key,
+            offset,
+            length,
+        )
+        .await;
+    }
     super::read_session_artifact_range(
         state,
         session_id,

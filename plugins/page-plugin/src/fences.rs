@@ -13,9 +13,9 @@
 //!   version ([`FenceResources`]), so reopening a session neither asks nor fetches again.
 //!   [`resolve`] applies the user's decision; [`pending`] reports what still waits.
 //!
-//! Fence pages carry their assets inline (no tool artifact serves their libraries): a page
-//! whose resources exceed the inline bound shows its fallback text in the transcript and
-//! renders in the browser view. `page_create` suits large or long-lived pages.
+//! Fence pages reference their libraries by digest like `page_create` pages; the page store
+//! serves them to renderers under [`bcode_page_models::PAGE_STORE_ARTIFACT_ID`] (the host routes
+//! those artifact reads to [`library_range`]).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -42,7 +42,10 @@ fn store_of(root: &str) -> Result<PageStore, String> {
     Ok(PageStore::for_artifact_root(root))
 }
 
-/// The page a fence version shows: every asset inlined, when anything was fetched.
+/// The page a fence version shows, when anything was fetched: libraries (fetched scripts and
+/// stylesheets) referenced by digest and served by the page store
+/// ([`bcode_page_models::PAGE_STORE_ARTIFACT_ID`]), like a `page_create` page's; other assets
+/// inlined.
 fn shown_page(
     store: &PageStore,
     record: &PageVersionRecord,
@@ -54,10 +57,28 @@ fn shown_page(
     if !fetched {
         return Ok(None);
     }
-    store
-        .inlined_page_ref(record)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    let mut page = store.page_ref(record).map_err(|error| error.to_string())?;
+    if !page.libraries.is_empty() {
+        page.library_artifact = Some(bcode_page_models::PAGE_STORE_ARTIFACT_ID.to_owned());
+    }
+    Ok(Some(page))
+}
+
+/// One bounded range of a library in a session's page store.
+///
+/// # Errors
+///
+/// Returns an error when the artifact root or digest is invalid, the library is not stored, or
+/// it cannot be read.
+pub fn library_range(
+    request: &bcode_page_models::ReadLibraryRangeRequest,
+) -> Result<bcode_page_models::LibraryRange, String> {
+    let store = store_of(&request.artifact_root)?;
+    let (total_bytes, bytes) = store
+        .asset_range(&request.digest, request.offset, request.length)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "the library is not stored".to_owned())?;
+    Ok(bcode_page_models::LibraryRange { total_bytes, bytes })
 }
 
 fn update_of(

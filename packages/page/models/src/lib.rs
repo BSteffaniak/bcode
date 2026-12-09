@@ -424,6 +424,39 @@ pub const OP_RESOLVE_FENCE_RESOURCES: &str = "resolve_fence_resources";
 /// [`PendingFenceResources`]).
 pub const OP_PENDING_FENCE_RESOURCES: &str = "pending_fence_resources";
 
+/// Session artifact identity under which the page store serves its libraries.
+///
+/// Libraries are keyed by digest ([`library_reference_key`]). Pages no tool artifact carries (promoted `page` fences) name it
+/// as their [`PageRef::library_artifact`]; the host routes reads of it to the page owner
+/// ([`OP_READ_LIBRARY_RANGE`]).
+pub const PAGE_STORE_ARTIFACT_ID: &str = "bcode.page.store";
+
+/// Service operation: one bounded range of a library in a session's page store
+/// ([`ReadLibraryRangeRequest`] → [`LibraryRange`]).
+pub const OP_READ_LIBRARY_RANGE: &str = "read_library_range";
+
+/// Request of [`OP_READ_LIBRARY_RANGE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadLibraryRangeRequest {
+    /// The session's artifact directory (absolute).
+    pub artifact_root: String,
+    /// The library.
+    pub digest: AssetDigest,
+    /// First byte.
+    pub offset: u64,
+    /// Most bytes.
+    pub length: u32,
+}
+
+/// Response of [`OP_READ_LIBRARY_RANGE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryRange {
+    /// The library's size.
+    pub total_bytes: u64,
+    /// The bytes from the requested offset (at most the requested length).
+    pub bytes: Vec<u8>,
+}
+
 /// Request of [`OP_OBSERVE_MESSAGE`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObserveMessageRequest {

@@ -292,6 +292,46 @@ impl PageStore {
         Ok(Some(fs::read(path)?))
     }
 
+    /// One bounded range of a stored asset: its size and at most `length` bytes from
+    /// `offset`, or `None` when it is not stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the digest is malformed, the asset exceeds the stored-asset bound or
+    /// cannot be read.
+    pub fn asset_range(
+        &self,
+        digest: &AssetDigest,
+        offset: u64,
+        length: u32,
+    ) -> Result<Option<(u64, Vec<u8>)>, PageStoreError> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        if !digest.is_valid() {
+            return Err(PageStoreError::InvalidAsset(format!(
+                "digest {:?}",
+                digest.0
+            )));
+        }
+        let mut file = match fs::File::open(self.asset_path(digest)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let total = file.metadata()?.len();
+        if total > MAX_ASSET_BYTES as u64 {
+            return Err(PageStoreError::TooLarge(format!(
+                "asset {} exceeds {MAX_ASSET_BYTES} bytes",
+                digest.0
+            )));
+        }
+        let start = offset.min(total);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        file.take(u64::from(length).min(total - start))
+            .read_to_end(&mut bytes)?;
+        Ok(Some((total, bytes)))
+    }
+
     /// Resolved assets of a record by path: media type and bytes. Missing blobs are skipped.
     ///
     /// # Errors

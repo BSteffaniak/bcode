@@ -83,8 +83,28 @@ fn allowed_resources_are_fetched_when_the_message_completes() {
     assert_eq!(update.page_id.as_str(), "chart");
     assert_eq!(update.message_sequence, 7);
     assert_eq!(update.pending.len(), 0);
-    let html = update.page.as_ref().unwrap().html.clone().unwrap();
-    assert!(html.contains("data:text/javascript;base64,"), "{html}");
+    let page = update.page.as_ref().unwrap();
+    let html = page.html.clone().unwrap();
+    assert!(
+        html.contains("src=\"ext/"),
+        "a library is referenced, not inlined: {html}"
+    );
+    assert_eq!(page.libraries.len(), 1);
+    assert_eq!(
+        page.library_artifact.as_deref(),
+        Some(bcode_page_models::PAGE_STORE_ARTIFACT_ID)
+    );
+    // The page store serves the library by digest in bounded ranges.
+    let digest = page.libraries[0].asset.digest.clone();
+    let range = library_range(&bcode_page_models::ReadLibraryRangeRequest {
+        artifact_root: dir.path().display().to_string(),
+        digest,
+        offset: 7,
+        length: 4,
+    })
+    .unwrap();
+    assert_eq!(range.total_bytes, b"window.Chart=1;".len() as u64);
+    assert_eq!(range.bytes, b"Char");
     assert_eq!(*fetcher.requests.lock().unwrap(), [CHART]);
     // The same message again (a reopened or replayed session) writes and fetches nothing.
     let again = observe_message(
@@ -141,7 +161,7 @@ fn asked_resources_wait_durably_until_the_user_decides() {
             .page
             .as_ref()
             .and_then(|page| page.html.as_deref())
-            .is_some_and(|html| html.contains("data:text/javascript;base64,"))
+            .is_some_and(|html| html.contains("src=\"ext/"))
     );
     assert_eq!(pending(&fence).unwrap().urls.len(), 0);
     // A repeated decision changes nothing.
@@ -214,4 +234,66 @@ fn fences_without_resources_are_promoted_as_before() {
         .unwrap()
         .unwrap();
     assert_eq!(record.owner, PageOwner::Message { sequence: 7 });
+}
+
+#[test]
+fn a_second_fence_reuses_the_stored_library_without_fetching_or_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let fetcher = fetcher();
+    let config = config(&[], &[]);
+    let first = observe_message(&fetcher, &config, &message(dir.path())).unwrap();
+    let fence = FenceResourcesRequest {
+        artifact_root: dir.path().display().to_string(),
+        page_id: PageId::new("chart").unwrap(),
+        source_digest: first.updates[0].source_digest.clone(),
+    };
+    resolve(
+        &fetcher,
+        &config,
+        &ResolveFenceResourcesRequest {
+            fence,
+            approved: true,
+            urls: vec![CHART.to_owned()],
+        },
+    )
+    .unwrap();
+    let mut second = message(dir.path());
+    second.message_sequence = 9;
+    second.text = second.text.replace("id=chart", "id=again");
+    let response = observe_message(&fetcher, &config, &second).unwrap();
+    let update = &response.updates[0];
+    assert_eq!(
+        update.pending.len(),
+        0,
+        "a stored library is not asked about"
+    );
+    let page = update.page.as_ref().expect("the reused library renders");
+    assert_eq!(page.libraries.len(), 1);
+    assert_eq!(fetcher.requests.lock().unwrap().len(), 1, "fetched once");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("pages/assets"))
+            .unwrap()
+            .count(),
+        1,
+        "stored once"
+    );
+}
+
+#[test]
+fn library_ranges_refuse_unknown_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = library_range(&bcode_page_models::ReadLibraryRangeRequest {
+        artifact_root: dir.path().display().to_string(),
+        digest: bcode_page_models::AssetDigest("a".repeat(64)),
+        offset: 0,
+        length: 8,
+    });
+    assert!(missing.is_err());
+    let invalid = library_range(&bcode_page_models::ReadLibraryRangeRequest {
+        artifact_root: dir.path().display().to_string(),
+        digest: bcode_page_models::AssetDigest("../x".to_owned()),
+        offset: 0,
+        length: 8,
+    });
+    assert!(invalid.is_err());
 }

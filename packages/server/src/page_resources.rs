@@ -23,6 +23,7 @@ use bcode_session_models::SessionId;
 use bcode_session_models::{PermissionOwner, PermissionSummary, SessionEvent, SessionEventKind};
 use tokio::sync::{Mutex, Notify};
 
+use crate::artifact_operations::ReadArtifactError;
 use crate::interaction_operations;
 use crate::{PendingPermission, ServerState};
 
@@ -355,4 +356,63 @@ pub async fn request_fence_approval(
     };
     route_approval(state, session_id, owner.clone(), pending.urls, agent).await;
     interaction_operations::pending_permission_for_owner(state, &owner).await
+}
+
+/// One bounded range of a library the session's page store serves
+/// ([`bcode_page_models::PAGE_STORE_ARTIFACT_ID`]): the page plugin reads it by digest from the
+/// session's own store.
+///
+/// # Errors
+///
+/// Returns [`ReadArtifactError::NotFound`] for a key that names no library, and
+/// [`ReadArtifactError::Unavailable`] when the plugin cannot read it.
+pub async fn read_library_range(
+    state: &ServerState,
+    session_id: SessionId,
+    reference_key: &str,
+    offset: u64,
+    length: u32,
+) -> Result<bcode_session_models::SessionArtifactRange, ReadArtifactError> {
+    let digest = reference_key
+        .strip_prefix(bcode_page_models::LIBRARY_REFERENCE_PREFIX)
+        .map(|digest| bcode_page_models::AssetDigest(digest.to_owned()))
+        .filter(bcode_page_models::AssetDigest::is_valid)
+        .ok_or(ReadArtifactError::NotFound)?;
+    let root = crate::session_artifact_dir(state, session_id)
+        .map_err(|_| ReadArtifactError::Unavailable)?;
+    let range = state
+        .plugins
+        .invoke_service_json::<_, bcode_page_models::LibraryRange>(
+            PAGE_PLUGIN_ID,
+            PAGE_SERVICE_INTERFACE_ID,
+            bcode_page_models::OP_READ_LIBRARY_RANGE,
+            &bcode_page_models::ReadLibraryRangeRequest {
+                artifact_root: root.display().to_string(),
+                digest: digest.clone(),
+                offset,
+                length,
+            },
+        )
+        .await
+        .map_err(|_| ReadArtifactError::Unavailable)?;
+    if range.bytes.len() > length as usize
+        || offset.saturating_add(range.bytes.len() as u64) > range.total_bytes
+    {
+        return Err(ReadArtifactError::Failed);
+    }
+    Ok(bcode_session_models::SessionArtifactRange {
+        artifact_id: bcode_page_models::PAGE_STORE_ARTIFACT_ID.to_owned(),
+        reference_key: reference_key.to_owned(),
+        content_type: None,
+        offset,
+        total_bytes: range.total_bytes,
+        reference_bytes: Some(range.total_bytes),
+        reference_revision: 0,
+        finalized: true,
+        finalized_event_seq: None,
+        availability: None,
+        complete: Some(true),
+        checksum_sha256: Some(digest.0),
+        bytes: range.bytes,
+    })
 }
