@@ -19,6 +19,7 @@ pub mod code;
 pub mod create;
 pub mod fit;
 pub mod guide;
+pub mod guide_pages;
 pub mod manage;
 pub mod offline;
 pub mod pull_threads;

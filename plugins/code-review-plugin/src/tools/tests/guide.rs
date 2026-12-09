@@ -25,7 +25,7 @@ const CODE_TOOLS: [&str; 3] = [
 ];
 
 /// A quote of `path` at `line` of the review's head (the last commit).
-fn line_text(harness: &Harness, path: &str, line: u32) -> String {
+pub(super) fn line_text(harness: &Harness, path: &str, line: u32) -> String {
     harness
         .fixture
         .git(&["show", &format!("HEAD:{path}")])

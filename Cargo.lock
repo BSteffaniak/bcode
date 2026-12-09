@@ -2047,6 +2047,7 @@ dependencies = [
  "bcode_default_agents_plugin",
  "bcode_forge",
  "bcode_forge_models",
+ "bcode_page_models",
  "bcode_plugin_sdk",
  "bcode_tool",
  "clap",

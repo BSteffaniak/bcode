@@ -279,7 +279,7 @@ impl ReviewTools<'_> {
     /// The review's groups as the guide addresses them: pinned to `heads` when given (with
     /// the pins of groups the view leaves out restored), else as resolved now. Every group
     /// the review can address takes part, whichever of them the view shows.
-    fn guide_groups(
+    pub(super) fn guide_groups(
         review: &OpenReview,
         heads: Option<&BTreeMap<String, GuideHead>>,
     ) -> crate::guide::sources::GuideSources {
@@ -314,7 +314,7 @@ impl ReviewTools<'_> {
         Ok(check_citations(&reader, requests, now_ms()))
     }
 
-    fn heads(review: &OpenReview) -> BTreeMap<String, GuideHead> {
+    pub(super) fn heads(review: &OpenReview) -> BTreeMap<String, GuideHead> {
         let groups = Self::guide_groups(review, None);
         crate::guide::lifecycle::heads_of(&groups.sources, &groups.labels)
     }
@@ -2022,7 +2022,7 @@ fn add_visual_hints(written: &mut Value, lint: &[crate::guide::lint::LintItem]) 
     }
 }
 
-fn new_guide_id(review: &OpenReview, session: Option<&str>, now: u64) -> String {
+pub(super) fn new_guide_id(review: &OpenReview, session: Option<&str>, now: u64) -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut hasher = Sha256::new();
     hasher.update(crate::scope::annotation_workspace_id(&review.workspace).as_bytes());
