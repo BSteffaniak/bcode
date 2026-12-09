@@ -99,6 +99,65 @@ where
     found
 }
 
+/// Non-whitespace characters a quote needs for it to be found as part of a line: shorter
+/// fragments say too little to identify where they are.
+pub const MIN_FRAGMENT_CHARS: usize = 12;
+
+/// `text` with every run of whitespace made one space, trimmed.
+pub fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where `quote` occurs within `lines` as text, whitespace-insensitively and possibly starting
+/// or ending inside a line: each occurrence's first and last zero-based line. Lines are joined
+/// with a space, so a quote may run across line ends. A quote of fewer than
+/// [`MIN_FRAGMENT_CHARS`] non-whitespace characters is never found. At most `limit`
+/// occurrences are returned.
+pub fn find_fragment<H: AsRef<str>, Q: AsRef<str>>(
+    lines: &[H],
+    quote: &[Q],
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    let needle = collapse_whitespace(
+        &quote
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    if needle.chars().filter(|c| !c.is_whitespace()).count() < MIN_FRAGMENT_CHARS {
+        return Vec::new();
+    }
+    // The collapsed text, and the line each of its bytes came from.
+    let mut text = String::new();
+    let mut owner: Vec<usize> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let line = collapse_whitespace(line.as_ref());
+        if line.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+            owner.push(index);
+        }
+        text.push_str(&line);
+        owner.resize(text.len(), index);
+    }
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = text.get(from..).and_then(|rest| rest.find(&needle)) {
+        let start = from + at;
+        let end = start + needle.len() - 1;
+        found.push((owner[start], owner[end]));
+        if found.len() >= limit {
+            break;
+        }
+        // Overlapping occurrences count once each: move past this one's first character.
+        from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    found
+}
+
 /// Exact comparison of normalized lines.
 pub fn same_exact(have: &str, want: &str) -> bool {
     normalized(have) == normalized(want)

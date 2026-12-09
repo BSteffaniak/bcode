@@ -55,8 +55,6 @@ const MAX_MANIFESTS: usize = 5_000;
 pub const GUIDE_CONFLICT: &str = "conflict";
 /// Refusal code: a since guide cited lines not new since its baseline.
 pub const GUIDE_OUTSIDE_DELTA: &str = "outside_delta";
-/// Refusal code: a strict write had citation problems.
-pub const GUIDE_CITATION_PROBLEMS: &str = "citation_problems";
 /// Refusal code: the document the batch would write is over a bound or inconsistent.
 pub const GUIDE_INVALID_DOCUMENT: &str = "invalid_document";
 /// Refusal code: another conversation is writing the version.
@@ -161,6 +159,9 @@ pub struct GuideGet {
     pub sections: Vec<String>,
     /// What to include; outline, bodies and citations when empty.
     pub include: Vec<GuideInclude>,
+    /// Several guides to read at once (each one's current version: outline, bodies and its
+    /// citations listed briefly), instead of `guide_id`.
+    pub guide_ids: Vec<String>,
 }
 
 /// A `guide.export` request.
@@ -457,6 +458,57 @@ impl ReviewTools<'_> {
         )
     }
 
+    /// The layer guide of `layer` under the stack guide `parent` whose current version is
+    /// complete and was written for the heads the review shows for that layer now, at `depth`,
+    /// with `template` and `directions`: a fan-out by layer links it as it is instead of
+    /// writing it again. The most recently changed such guide; `None` when the layer has none.
+    ///
+    /// # Errors
+    ///
+    /// * [`AssistantError::Store`] when the guides cannot be read.
+    /// * [`AssistantError::Invalid`] when `template` names no template.
+    pub fn reusable_layer_guide(
+        &self,
+        review: &OpenReview,
+        (parent, layer): (&str, &str),
+        depth: GuideDepth,
+        (config, template): (&GuideConfig, Option<&str>),
+        directions: Option<&str>,
+    ) -> Result<Option<String>, AssistantError> {
+        let Some(now) = Self::heads(review).remove(layer) else {
+            return Ok(None);
+        };
+        // Versions record the template their start resolved, so the same name is compared.
+        let template = Self::template(review, config, template)?.name;
+        let directions = directions.map(str::trim).filter(|text| !text.is_empty());
+        for record in self.guides(review)? {
+            let fits = record.guide.archived_at_ms.is_none()
+                && record.guide.parent_guide_id.as_deref() == Some(parent)
+                && matches!(&record.guide.scope, GuideScope::Layer { source_id } if source_id == layer);
+            if !fits {
+                continue;
+            }
+            let version = self
+                .version_record(review, &record.guide.guide_id, None)?
+                .version;
+            let origin = &version.origin;
+            if version.status == GuideStatus::Complete
+                && version.heads.get(layer) == Some(&now)
+                && origin.depth == depth
+                && origin.template.as_deref() == Some(template.as_str())
+                && origin
+                    .directions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    == directions
+            {
+                return Ok(Some(record.guide.guide_id));
+            }
+        }
+        Ok(None)
+    }
+
     /// Start a guide, a new version of one, or resume writing a version.
     ///
     /// # Errors
@@ -749,8 +801,9 @@ impl ReviewTools<'_> {
     /// * [`AssistantError::Invalid`] / [`AssistantError::NotFound`] for a batch that is empty or
     ///   too long, or a guide or version the review does not have.
     /// * [`AssistantError::Store`] / [`AssistantError::Data`] when state or the repository
-    ///   cannot be read or written. Refusals (grant, conflicts, strict citation problems,
-    ///   invalid documents) are returned as [`GuideWriteOutcome::Refused`].
+    ///   cannot be read or written. Refusals (grant, conflicts, invalid documents) are
+    ///   returned as [`GuideWriteOutcome::Refused`]. Citation problems never refuse a write:
+    ///   such citations are kept unverified and the answer says how to fix just those.
     #[allow(clippy::too_many_arguments)]
     pub fn guide_write(
         &self,
@@ -759,7 +812,6 @@ impl ReviewTools<'_> {
         guide_id: &str,
         version: Option<u32>,
         expected_revision: Option<u64>,
-        strict: bool,
         ops: Vec<GuideOp>,
         config: &GuideConfig,
     ) -> Result<GuideWriteOutcome, AssistantError> {
@@ -787,18 +839,6 @@ impl ReviewTools<'_> {
         }
         let requests = batch_citations(&ops);
         let checks = self.check(review, Some(&current.version.heads), &requests)?;
-        if strict
-            && checks
-                .iter()
-                .any(|check| check.status == CitationCheckStatus::Problem)
-        {
-            return Ok(GuideWriteOutcome::Refused(json!({
-                "written": false,
-                "code": GUIDE_CITATION_PROBLEMS,
-                "message": "strict: citations have problems, so nothing was written; fix them (see each problem's message and suggestion) and write again",
-                "citations": numbered_checks(&checks),
-            })));
-        }
         if let Some(refused) =
             self.since_refusal(review, &guide, &current.version.heads, &ops, &checks)?
         {
@@ -851,7 +891,7 @@ impl ReviewTools<'_> {
             .as_ref()
             .map(|template| lint(&record.version, template))
             .unwrap_or_default();
-        Ok(GuideWriteOutcome::Written(json!({
+        let mut answer = json!({
             "written": true,
             "guide_id": record.version.guide_id,
             "version": record.version.version,
@@ -860,7 +900,11 @@ impl ReviewTools<'_> {
             "sections_written": outcome.sections_written,
             "citations": outcome.citations.iter().map(citation_view).collect::<Vec<_>>(),
             "lint": lint,
-        })))
+        });
+        if let Some(fix) = recite_hint(&outcome.citations) {
+            answer["fix"] = json!(fix);
+        }
+        Ok(GuideWriteOutcome::Written(answer))
     }
 
     /// The refusal of a since guide's write citing lines not new since its baseline, checked
@@ -931,8 +975,10 @@ impl ReviewTools<'_> {
         Ok(errors)
     }
 
-    /// The citations of `version`'s fan-out areas that `ops` name by id and the version does
-    /// not have yet: synthesis reuses the areas' checked citations as they are.
+    /// The citations that `ops` name by id and `version` does not have yet, from its fan-out
+    /// areas (by their area-prefixed ids) and from its layer guides (as
+    /// `<layer guide id>.<citation id>`): synthesis reuses the citations its children checked,
+    /// as they are, instead of citing the same lines again.
     fn area_citations(
         &self,
         review: &OpenReview,
@@ -943,26 +989,65 @@ impl ReviewTools<'_> {
             .into_iter()
             .filter(|id| !version.citations.contains_key(id))
             .collect();
-        if missing.is_empty() || version.generation.is_none() {
+        if missing.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let areas = self
-            .store
-            .list_guide_areas(&ListGuideAreasRequest {
-                repo_path: review.repo_root.clone(),
-                guide_id: version.guide_id.clone(),
-                version: version.version,
-            })?
-            .areas;
-        Ok(missing
-            .into_iter()
-            .filter_map(|id| {
-                areas
+        let mut found = BTreeMap::new();
+        if version.generation.is_some() {
+            let areas = self
+                .store
+                .list_guide_areas(&ListGuideAreasRequest {
+                    repo_path: review.repo_root.clone(),
+                    guide_id: version.guide_id.clone(),
+                    version: version.version,
+                })?
+                .areas;
+            for id in &missing {
+                if let Some(citation) = areas
                     .iter()
-                    .find_map(|record| record.area.citations.get(&id))
-                    .map(|citation| (id, citation.clone()))
-            })
-            .collect())
+                    .find_map(|record| record.area.citations.get(id))
+                {
+                    found.insert(id.clone(), citation.clone());
+                }
+            }
+        }
+        let mut layers: BTreeMap<String, Option<GuideVersion>> = BTreeMap::new();
+        let mut children: Option<Vec<GuideRecord>> = None;
+        for id in &missing {
+            if found.contains_key(id) {
+                continue;
+            }
+            let Some((guide_id, local)) = id.split_once('.') else {
+                continue;
+            };
+            if !layers.contains_key(guide_id) {
+                if children.is_none() {
+                    children = Some(self.guides(review)?);
+                }
+                let layer = children
+                    .iter()
+                    .flatten()
+                    .find(|record| {
+                        record.guide.guide_id == guide_id
+                            && record.guide.parent_guide_id.as_deref()
+                                == Some(version.guide_id.as_str())
+                    })
+                    .map(|record| {
+                        self.version_record(review, &record.guide.guide_id, None)
+                            .map(|record| record.version)
+                    })
+                    .transpose()?;
+                layers.insert(guide_id.to_owned(), layer);
+            }
+            if let Some(Some(layer)) = layers.get(guide_id)
+                && let Some(citation) = layer.citations.get(local)
+            {
+                let mut citation = citation.clone();
+                citation.id.clone_from(id);
+                found.insert(id.clone(), citation);
+            }
+        }
+        Ok(found)
     }
 
     fn write_area(
@@ -1092,6 +1177,9 @@ impl ReviewTools<'_> {
     /// * [`AssistantError::NotFound`] when the review has no such guide or version.
     /// * [`AssistantError::Store`] when state cannot be read.
     pub fn guide_get(&self, review: &OpenReview, get: &GuideGet) -> Result<Value, AssistantError> {
+        if !get.guide_ids.is_empty() {
+            return self.guide_get_many(review, &get.guide_ids);
+        }
         if get.guide_id.is_none()
             && let Some(listing) = self.guide_listing(review)?
         {
@@ -1134,6 +1222,51 @@ impl ReviewTools<'_> {
             answer["cut"] = json!(cut);
         }
         Ok(within_budget(answer))
+    }
+
+    /// Several guides at once, in the order named, as many as fit the answer's budget; the
+    /// rest are named in `remaining`. Each guide's citations are listed briefly under the ids
+    /// another guide of the review cites them by (`<guide id>.<citation id>`).
+    fn guide_get_many(
+        &self,
+        review: &OpenReview,
+        guide_ids: &[String],
+    ) -> Result<Value, AssistantError> {
+        let guides = self.guides(review)?;
+        let mut read = Vec::new();
+        let mut remaining: Vec<String> = Vec::new();
+        let mut used = CUT_NOTE_ROOM;
+        for id in guide_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            if !remaining.is_empty() {
+                remaining.push(id.to_owned());
+                continue;
+            }
+            let Some(record) = guides.iter().find(|record| record.guide.guide_id == id) else {
+                read.push(json!({"guide_id": id, "error": "this review has no such guide"}));
+                continue;
+            };
+            let version = self.version_record(review, id, None)?.version;
+            let room = GUIDE_GET_BUDGET.saturating_sub(used);
+            let Some(entry) = brief_guide(record, &version, room, read.is_empty()) else {
+                remaining.push(id.to_owned());
+                continue;
+            };
+            used += entry.to_string().len();
+            read.push(entry);
+        }
+        let mut answer = json!({
+            "guides": read,
+            "cite_as": "cite another guide's citation by its id here (\"<guide id>.<citation id>\") in a citation list or as a body token; it is reused exactly as that guide checked it",
+        });
+        if !remaining.is_empty() {
+            answer["remaining"] = json!(remaining);
+            answer["next"] = json!("ask for the remaining guides with guide_ids in another call");
+        }
+        Ok(answer)
     }
 
     /// The review's guides, unless it has exactly one unarchived guide.
@@ -1868,6 +2001,95 @@ fn new_guide_id(review: &OpenReview, session: Option<&str>, now: u64) -> String 
 }
 
 /// Every section with its depth and parent, depth first.
+/// One guide of a several-guide read: its outline with bodies, and its citations briefly
+/// (qualified ids, path, side, lines and whether verified), within `room` bytes. Bodies are left
+/// out last section first until it fits; `None` when even the outline does not fit, unless
+/// `first` (the first guide of an answer always shows, cut as far as needed).
+fn brief_guide(
+    record: &GuideRecord,
+    version: &GuideVersion,
+    room: usize,
+    first: bool,
+) -> Option<Value> {
+    let guide_id = &record.guide.guide_id;
+    let sections: Vec<(Value, Option<Value>)> = flatten(&version.outline)
+        .into_iter()
+        .map(|(depth, parent, section)| {
+            let item = json!({
+                "id": section.id,
+                "depth": depth,
+                "parent": parent,
+                "kind": section.kind,
+                "title": section.title,
+                "citations": section.citations,
+            });
+            let body = (!section.body.is_empty()).then(|| {
+                if section.body_format.is_markdown() {
+                    json!({"body": section.body})
+                } else {
+                    json!({"body": section.body, "body_format": section.body_format.as_str()})
+                }
+            });
+            (item, body)
+        })
+        .collect();
+    let citations: Vec<Value> = version
+        .citations
+        .values()
+        .map(|citation| {
+            json!({
+                "id": format!("{guide_id}.{}", citation.id),
+                "path": citation.path,
+                "side": citation.side,
+                "lines": format!("{}-{}", citation.lines.start, citation.lines.end),
+                "verified": citation.verification.is_verified(),
+            })
+        })
+        .collect();
+    let build = |bodies: usize| {
+        let sections: Vec<Value> = sections
+            .iter()
+            .enumerate()
+            .map(|(index, (item, body))| {
+                let mut item = item.clone();
+                if index < bodies
+                    && let (Some(map), Some(Value::Object(body))) = (item.as_object_mut(), body)
+                {
+                    map.extend(body.clone());
+                }
+                item
+            })
+            .collect();
+        let mut entry = json!({
+            "guide_id": guide_id,
+            "title": record.guide.title,
+            "scope": record.guide.scope,
+            "version": version.version,
+            "status": version.status.as_str(),
+            "sections": sections,
+            "citations": citations,
+        });
+        if bodies < sections.len() {
+            entry["bodies_cut"] = json!(format!(
+                "bodies of {} sections left out to fit; read them with guide_id {guide_id} and `sections`",
+                sections.len() - bodies
+            ));
+        }
+        entry
+    };
+    let mut bodies = sections.len();
+    loop {
+        let entry = build(bodies);
+        if entry.to_string().len() <= room {
+            return Some(entry);
+        }
+        if bodies == 0 {
+            return first.then_some(entry);
+        }
+        bodies -= 1;
+    }
+}
+
 fn flatten(
     outline: &[bcode_code_review_models::Section],
 ) -> Vec<(usize, Option<&str>, &bcode_code_review_models::Section)> {
@@ -1908,19 +2130,52 @@ fn outline_view(outline: &[bcode_code_review_models::Section]) -> Vec<Value> {
         .collect()
 }
 
+/// How a written citation is reported: briefly when it checked out, in full (with what was
+/// wrong and what to quote instead) when it did not.
 fn citation_view(outcome: &crate::guide::write::CitationOutcome) -> Value {
     let citation = &outcome.check.citation;
-    json!({
+    let mut view = json!({
         "id": outcome.id,
         "op_index": outcome.op_index,
         "status": outcome.check.status,
         "path": citation.path,
-        "side": citation.side,
         "lines": citation.lines,
         "relation": citation.relation,
-        "problems": outcome.check.problems,
-        "warnings": outcome.check.warnings,
-    })
+    });
+    if outcome.check.status == CitationCheckStatus::Problem {
+        view["side"] = json!(citation.side);
+        view["problems"] = json!(outcome.check.problems);
+    }
+    if !outcome.check.warnings.is_empty() {
+        view["warnings"] = json!(outcome.check.warnings);
+    }
+    view
+}
+
+/// What to do about the citations a write kept unverified: one `recite` operation naming
+/// just those, by id. `None` when every citation checked out.
+fn recite_hint(outcomes: &[crate::guide::write::CitationOutcome]) -> Option<String> {
+    let unverified: Vec<&str> = outcomes
+        .iter()
+        .filter(|outcome| outcome.check.status == CitationCheckStatus::Problem)
+        .map(|outcome| outcome.id.as_str())
+        .collect();
+    if unverified.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Everything was written. {count} of {total} citations are kept unverified and show as \
+         unverified to the reviewer: {ids}. To fix only those, send one code_review.guide.write \
+         with a single recite operation: {{\"op\": \"recite\", \"citations\": [{{\"id\": \
+         \"{first}\", \"path\": ..., \"side\": ..., \"start_line\": ..., \"end_line\": ..., \
+         \"quote\": \"text exactly as it is in the file\"}}]}}. Each problem's suggestion gives \
+         the closest lines and their text; quote part of a line when that is what you mean. \
+         Sections stay as they are.",
+        count = unverified.len(),
+        total = outcomes.len(),
+        ids = unverified.join(", "),
+        first = unverified[0],
+    ))
 }
 
 fn numbered_checks(checks: &[CitationCheck]) -> Vec<Value> {

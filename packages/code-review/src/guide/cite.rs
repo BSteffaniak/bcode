@@ -9,7 +9,8 @@
 //! repository; [`ReviewDataReader`] reads a repository through [`ReviewData`].
 
 use super::text::{
-    excerpt, find_runs, interval_at, line_similarity, quote_hash, same_exact, same_loose, slice,
+    excerpt, find_fragment, find_runs, interval_at, line_similarity, quote_hash, same_exact,
+    same_loose, slice,
 };
 use crate::data::grep;
 use crate::data::search::fuzzy_score;
@@ -21,10 +22,11 @@ use bcode_code_review_models::{
     GUIDE_CITE_NO_SOURCES, GUIDE_CITE_NOT_IN_DIFF, GUIDE_CITE_PATH_NOT_FOUND,
     GUIDE_CITE_QUOTE_AMBIGUOUS, GUIDE_CITE_QUOTE_MISMATCH, GUIDE_CITE_QUOTE_NOT_FOUND,
     GUIDE_CITE_QUOTE_TOO_LONG, GUIDE_CITE_RANGE_OUT_OF_BOUNDS, GUIDE_CITE_RENAMED,
-    GUIDE_CITE_UNKNOWN_LAYER, GUIDE_CITE_UNREADABLE, REVIEW_BLOB_LINES_MAX_COUNT, ResolvedSource,
-    ResolvedSourceMode, ReviewBlobLinesRequest, ReviewBlobSelector, ReviewFileHunksRequest,
-    ReviewFileStatus, ReviewFilesSearchRequest, ReviewHunk, ReviewIndexRequest, ReviewLineInterval,
-    ReviewLineKind, ReviewLineSide, RevisionRef, Verification,
+    GUIDE_CITE_SNAPPED, GUIDE_CITE_UNKNOWN_LAYER, GUIDE_CITE_UNREADABLE,
+    REVIEW_BLOB_LINES_MAX_COUNT, ResolvedSource, ResolvedSourceMode, ReviewBlobLinesRequest,
+    ReviewBlobSelector, ReviewFileHunksRequest, ReviewFileStatus, ReviewFilesSearchRequest,
+    ReviewHunk, ReviewIndexRequest, ReviewLineInterval, ReviewLineKind, ReviewLineSide,
+    RevisionRef, Verification,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -33,6 +35,13 @@ use std::sync::Mutex;
 
 /// Similarity from which a near quote is offered as the best candidate.
 pub const QUOTE_SIMILARITY_THRESHOLD: f64 = 0.8;
+/// Similarity from which a citation whose quote is nowhere exactly moves to its closest range.
+///
+/// Its excerpt is then that range's text: a quote this close differs from the file only in
+/// punctuation or a word, so the lines it means are not in doubt.
+pub const QUOTE_SNAP_THRESHOLD: f64 = 0.9;
+/// How much closer than every other range a range must be for a citation to be moved to it.
+const SNAP_MARGIN: f64 = 0.05;
 /// Most candidate ranges a problem lists.
 const MAX_CANDIDATES: usize = 10;
 /// Most quote lines compared; a longer quote is compared by its first lines.
@@ -514,6 +523,7 @@ impl<'a> Check<'a> {
         let range = slice(lines, requested).unwrap_or_default();
         if !find_runs(range, quote, same_exact, 1).is_empty()
             || !find_runs(range, quote, same_loose, 1).is_empty()
+            || !find_fragment(range, quote, 1).is_empty()
         {
             self.citation.verification = Verification::Verified {
                 at_ms: now_ms,
@@ -521,13 +531,27 @@ impl<'a> Check<'a> {
             };
             return;
         }
-        let mut hits = find_runs(lines, quote, same_exact, MAX_CANDIDATES + 1);
+        let mut hits: Vec<ReviewLineInterval> =
+            find_runs(lines, quote, same_exact, MAX_CANDIDATES + 1)
+                .into_iter()
+                .map(|start| interval_at(start, quote.len()))
+                .collect();
         if hits.is_empty() {
-            hits = find_runs(lines, quote, same_loose, MAX_CANDIDATES + 1);
+            hits = find_runs(lines, quote, same_loose, MAX_CANDIDATES + 1)
+                .into_iter()
+                .map(|start| interval_at(start, quote.len()))
+                .collect();
+        }
+        if hits.is_empty() {
+            // Part of a line (or a phrase running across line ends) is found where it is.
+            hits = find_fragment(lines, quote, MAX_CANDIDATES + 1)
+                .into_iter()
+                .map(|(first, last)| interval_at(first, last - first + 1))
+                .collect();
         }
         match hits.as_slice() {
             [only] => {
-                self.citation.lines = interval_at(*only, quote.len());
+                self.citation.lines = *only;
                 self.citation.verification = Verification::Verified {
                     at_ms: now_ms,
                     adjusted_from: Some(requested),
@@ -545,13 +569,10 @@ impl<'a> Check<'a> {
                     json!({ "from": requested, "to": self.citation.lines }),
                 );
             }
-            [] => self.near_quote(reader, lines, quote),
+            [] => self.near_quote(reader, lines, quote, now_ms),
             many => {
-                let candidates: Vec<ReviewLineInterval> = many
-                    .iter()
-                    .take(MAX_CANDIDATES)
-                    .map(|start| interval_at(*start, quote.len()))
-                    .collect();
+                let candidates: Vec<ReviewLineInterval> =
+                    many.iter().take(MAX_CANDIDATES).copied().collect();
                 self.problem(
                     GUIDE_CITE_QUOTE_AMBIGUOUS,
                     format!(
@@ -577,12 +598,39 @@ impl<'a> Check<'a> {
         );
     }
 
-    /// The quote is nowhere exactly: offer the closest range, or the symbol's definitions.
-    fn near_quote(&mut self, reader: &dyn CitationReader, lines: &[String], quote: &[String]) {
-        if let Some((start, similarity)) = closest(lines, quote, self.citation.lines) {
+    /// The quote is nowhere exactly: move the citation to a range that matches it closely, or
+    /// offer the closest range, or the symbol's definitions.
+    fn near_quote(
+        &mut self,
+        reader: &dyn CitationReader,
+        lines: &[String],
+        quote: &[String],
+        now_ms: u64,
+    ) {
+        if let Some((start, similarity, unique)) = closest(lines, quote, self.citation.lines) {
             let best = interval_at(start, quote.len());
             let text = excerpt(slice(lines, best).unwrap_or_default());
+            let snaps = unique && similarity >= QUOTE_SNAP_THRESHOLD;
             let similarity = (similarity * 100.0).round() / 100.0;
+            if snaps {
+                let requested = self.citation.lines;
+                self.citation.lines = best;
+                self.citation.verification = Verification::Verified {
+                    at_ms: now_ms,
+                    adjusted_from: Some(requested),
+                };
+                self.adjusted = true;
+                self.warn(
+                    GUIDE_CITE_SNAPPED,
+                    format!(
+                        "the quote is not in {} as written; lines {}-{} match it ({similarity} \
+                         similar), so the citation was moved there and shows the file's text",
+                        self.citation.path, best.start, best.end
+                    ),
+                    json!({ "from": requested, "to": best, "similarity": similarity, "text": text }),
+                );
+                return;
+            }
             self.problem(
                 GUIDE_CITE_QUOTE_MISMATCH,
                 format!(
@@ -722,8 +770,14 @@ fn quote_lines(quote: &str) -> Vec<String> {
 }
 
 /// The start and similarity of the window of `lines` most like `quote`, when at least
-/// [`QUOTE_SIMILARITY_THRESHOLD`] similar. Large files are searched near `near` only.
-fn closest(lines: &[String], quote: &[String], near: ReviewLineInterval) -> Option<(usize, f64)> {
+/// [`QUOTE_SIMILARITY_THRESHOLD`] similar, and whether it is the only window that close (no
+/// window that does not overlap it is within [`SNAP_MARGIN`] of it). Large files are searched
+/// near `near` only.
+fn closest(
+    lines: &[String],
+    quote: &[String],
+    near: ReviewLineInterval,
+) -> Option<(usize, f64, bool)> {
     if quote.len() > lines.len() {
         return None;
     }
@@ -737,20 +791,29 @@ fn closest(lines: &[String], quote: &[String], near: ReviewLineInterval) -> Opti
             center.saturating_add(SIMILARITY_NEIGHBORHOOD).min(windows),
         )
     };
+    let scores: Vec<(usize, f64)> = (from..to)
+        .map(|start| {
+            let total: f64 = quote
+                .iter()
+                .zip(&lines[start..])
+                .map(|(want, have)| line_similarity(have, want))
+                .sum();
+            #[allow(clippy::cast_precision_loss)]
+            let score = total / quote.len() as f64;
+            (start, score)
+        })
+        .collect();
     let mut best: Option<(usize, f64)> = None;
-    for start in from..to {
-        let total: f64 = quote
-            .iter()
-            .zip(&lines[start..])
-            .map(|(want, have)| line_similarity(have, want))
-            .sum();
-        #[allow(clippy::cast_precision_loss)]
-        let score = total / quote.len() as f64;
+    for &(start, score) in &scores {
         if best.is_none_or(|(_, top)| score > top) {
             best = Some((start, score));
         }
     }
-    best.filter(|(_, score)| *score >= QUOTE_SIMILARITY_THRESHOLD)
+    let (start, score) = best.filter(|(_, score)| *score >= QUOTE_SIMILARITY_THRESHOLD)?;
+    let unique = !scores.iter().any(|&(other, other_score)| {
+        other.abs_diff(start) >= quote.len() && other_score + SNAP_MARGIN > score
+    });
+    Some((start, score, unique))
 }
 
 /// How `lines` on `side` relate to `hunks`: changed when a changed line is in them, hunk context

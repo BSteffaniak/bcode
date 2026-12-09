@@ -78,6 +78,9 @@ pub const GUIDE_CITE_NOT_IN_DIFF: &str = "not_in_diff";
 pub const GUIDE_CITE_ADD_QUOTE: &str = "add_quote";
 /// Citation note: the quote was found once elsewhere and the range moved to it.
 pub const GUIDE_CITE_ADJUSTED: &str = "adjusted";
+/// Citation note: the quote was not in the file as written, but one range matched it closely
+/// enough that the citation was moved there; its excerpt is the file's text, not the quote.
+pub const GUIDE_CITE_SNAPPED: &str = "snapped";
 
 /// A guide: one per review and scope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +575,10 @@ pub struct GenerationArea {
     /// Why the area failed or was stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Whether the area was not written again: its layer guide was already complete at the
+    /// heads the version is pinned to, so the version links that guide as it is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reused: bool,
 }
 
 impl GenerationArea {

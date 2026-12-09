@@ -175,8 +175,15 @@ const SPECS: &[Spec] = &[
         name: "code_review.list_files",
         access: Access::Read,
         series: true,
-        description: "List the review's changed files with status, added and removed lines, and whether the reviewer marked each viewed. `truncated` says which folder, glob or repository sources were cut to their file limit (files.max_files) and how many files they select in all.",
-        schema: || with_review(json!({}), &[]),
+        description: "List the review's changed files with status, added and removed lines, and whether the reviewer marked each viewed; with `source`, only that group's files (one stack layer, say). `truncated` says which folder, glob or repository sources were cut to their file limit (files.max_files) and how many files they select in all.",
+        schema: || {
+            with_review(
+                json!({
+                    "source": {"type": "string", "description": "Only this group's files: a group selector from summary, or a source id such as a stack layer's (shown on screen or not)."},
+                }),
+                &[],
+            )
+        },
     },
     Spec {
         name: "code_review.file_diff",
@@ -569,7 +576,7 @@ pub fn access(name: &str) -> Option<Access> {
 }
 
 /// Serve a `bcode.tool/v1` request.
-pub fn invoke_service(data: &mut ReviewData, context: &NativeServiceContext) -> ServiceResponse {
+pub fn invoke_service(data: &ReviewData, context: &NativeServiceContext) -> ServiceResponse {
     let request = &context.request;
     match request.operation.as_str() {
         OP_LIST_TOOLS => {
@@ -953,6 +960,23 @@ fn review_ids(arguments: &Arguments) -> Result<Vec<String>, AssistantError> {
 }
 
 impl Arguments {
+    /// A session attached to a review reads it in the on-screen grouping, so one member of a
+    /// series (`series_view` `one_member`, with `member` or `series`) is read as the group it
+    /// names (`source`) rather than refused.
+    fn member_as_source(&mut self) {
+        if self.series_view != Some(bcode_code_review_models::ReviewSeriesView::OneMember) {
+            return;
+        }
+        let Some(member) = self.member.take().or_else(|| self.series.take()) else {
+            return;
+        };
+        if self.source.is_none() {
+            self.source = Some(member);
+        }
+        self.series = None;
+        self.series_view = None;
+    }
+
     fn series_selection(
         &self,
     ) -> Result<Option<(&str, bcode_code_review_models::ReviewSeriesPresentation)>, AssistantError>
@@ -1093,10 +1117,15 @@ fn run(
         return result;
     }
     let reference = review_ref(arguments, descriptor)?;
+    if matches!(reference, ReviewRef::Session(_)) {
+        arguments.member_as_source();
+    }
     let review = tools.open_with_series(repo, &reference, arguments.series_selection()?)?;
     match name {
         "code_review.summary" => encode(&tools.summary(&review, reset)?),
-        "code_review.list_files" => encode(&tools.files(&review, reset)?),
+        "code_review.list_files" => {
+            encode(&tools.files_in(&review, arguments.source.as_deref(), reset)?)
+        }
         "code_review.file_diff" => tools.file_diff(
             &review,
             Arguments::required(arguments.path.as_ref(), "path")?,

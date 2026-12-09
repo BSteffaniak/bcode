@@ -705,3 +705,71 @@ fn a_quote_longer_than_is_compared_is_kept_unverified_not_verified_by_its_start(
         "the citation is kept as asked"
     );
 }
+
+#[test]
+fn part_of_a_cited_line_verifies_the_citation_where_it_is() {
+    let fake = fake();
+    let check = check_citation(
+        &fake,
+        &cite("net/budget.rs", 14, 20, Some("if self.tokens == 0")),
+        3,
+    );
+    assert_eq!(check.status, CitationCheckStatus::Verified, "{check:?}");
+    assert_eq!(check.citation.lines, interval(14, 20));
+    assert_eq!(check.problems, []);
+}
+
+#[test]
+fn part_of_a_line_found_once_elsewhere_moves_the_citation_to_its_lines() {
+    let fake = fake();
+    // A phrase running across a line end, cited at the wrong lines.
+    let check = check_citation(
+        &fake,
+        &cite("net/budget.rs", 1, 2, Some("self.tokens -= 1; true")),
+        3,
+    );
+    assert_eq!(check.status, CitationCheckStatus::Adjusted, "{check:?}");
+    assert_eq!(check.citation.lines, interval(18, 19));
+    assert_eq!(codes(&check.warnings), [GUIDE_CITE_ADJUSTED]);
+}
+
+#[test]
+fn a_short_fragment_proves_nothing_and_is_not_matched_as_part_of_a_line() {
+    let fake = fake();
+    let check = check_citation(&fake, &cite("net/budget.rs", 1, 1, Some("max }")), 3);
+    assert_eq!(check.status, CitationCheckStatus::Problem, "{check:?}");
+}
+
+#[test]
+fn a_quote_close_to_exactly_one_range_snaps_to_it_and_shows_the_files_text() {
+    let fake = fake();
+    let check = check_citation(
+        &fake,
+        &cite("net/budget.rs", 3, 3, Some("pub fn refil(&mut self) {")),
+        5,
+    );
+    assert_eq!(check.status, CitationCheckStatus::Adjusted, "{check:?}");
+    assert_eq!(check.citation.lines, interval(22, 22));
+    assert_eq!(codes(&check.warnings), [GUIDE_CITE_SNAPPED]);
+    assert_eq!(check.citation.excerpt, "    pub fn refill(&mut self) {");
+    assert_eq!(
+        check.citation.verification,
+        Verification::Verified {
+            at_ms: 5,
+            adjusted_from: Some(interval(3, 3))
+        }
+    );
+}
+
+#[test]
+fn a_quote_close_to_several_ranges_is_not_snapped_and_stays_unverified() {
+    let fake = fake();
+    let check = check_citation(
+        &fake,
+        &cite("net/budget.rs", 1, 1, Some("budget.refil();")),
+        5,
+    );
+    assert_eq!(check.status, CitationCheckStatus::Problem, "{check:?}");
+    assert_eq!(codes(&check.problems), [GUIDE_CITE_QUOTE_MISMATCH]);
+    assert_eq!(check.citation.lines, interval(1, 1));
+}

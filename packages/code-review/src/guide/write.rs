@@ -95,6 +95,12 @@ pub enum GuideOp {
         #[serde(default)]
         message: Option<String>,
     },
+    /// Check stored citations again and replace them by id: the small follow-up that fixes the
+    /// citations a write kept unverified, leaving every section as it is.
+    Recite {
+        /// The citations, each with the id of the stored citation it replaces.
+        citations: Vec<InlineCitation>,
+    },
     /// Set the version's status.
     SetStatus {
         /// The status.
@@ -119,6 +125,7 @@ impl GuideOp {
             Self::MoveSection { .. } => "move_section",
             Self::RecordChecks { .. } => "record_checks",
             Self::AreaResult { .. } => "area_result",
+            Self::Recite { .. } => "recite",
             Self::SetStatus { .. } => "set_status",
         }
     }
@@ -419,6 +426,9 @@ pub fn inline_citations(op: &GuideOp) -> Vec<CitationRequest> {
                     &mut out,
                 );
             }
+        }
+        GuideOp::Recite { citations } => {
+            out.extend(citations.iter().map(|inline| inline.request.clone()));
         }
         _ => {}
     }
@@ -811,6 +821,7 @@ fn apply_one(
                 "area_result writes an area, not the version; send it alone in its own write",
             ));
         }
+        GuideOp::Recite { citations } => recite(&mut doc, citations, checks, index, outcome)?,
         GuideOp::SetStatus { status, message } => {
             version.status = match status {
                 StatusInput::Generating => GuideStatus::Generating,
@@ -831,6 +842,45 @@ fn apply_one(
                 },
             };
         }
+    }
+    Ok(())
+}
+
+/// Replace stored citations by id with `citations`, checked as `checks`.
+fn recite(
+    doc: &mut Doc<'_>,
+    citations: &[InlineCitation],
+    checks: &[CitationCheck],
+    index: usize,
+    outcome: &mut ApplyOutcome,
+) -> OpResult {
+    if citations.is_empty() {
+        return Err(invalid("recite needs at least one citation"));
+    }
+    for (inline, check) in citations.iter().zip(checks) {
+        let Some(id) = inline
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return Err(invalid(
+                "each recited citation names the id of the stored citation it replaces",
+            ));
+        };
+        if !doc.citations.contains_key(id) {
+            return Err(invalid(format!(
+                "no citation {id} to recite; cite new lines with put_section instead"
+            )));
+        }
+        let mut citation = check.citation.clone();
+        id.clone_into(&mut citation.id);
+        doc.citations.insert(id.to_owned(), citation);
+        outcome.citations.push(CitationOutcome {
+            id: id.to_owned(),
+            op_index: index,
+            check: check.clone(),
+        });
     }
     Ok(())
 }

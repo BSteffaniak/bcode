@@ -448,6 +448,7 @@ fn a_version_missing_fan_out_areas_is_incomplete_not_complete() {
         cached_input_tokens: 0,
         output_tokens: 0,
         message: None,
+        reused: false,
     };
     version.generation = Some(bcode_code_review_models::GenerationState {
         areas: vec![

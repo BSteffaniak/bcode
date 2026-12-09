@@ -127,8 +127,10 @@ pub struct GuideConfig {
     pub single_max_lines: u64,
     /// Child agents of one fan-out at most.
     pub max_children: usize,
-    /// Child agents running at once at most.
-    pub max_parallel: usize,
+    /// Child agents running at once at most; `None` (the default) starts every child at once,
+    /// since writing is bound by the model provider, which signals when it is overloaded (the
+    /// fan-out then backs off on its own).
+    pub max_parallel: Option<usize>,
     /// Estimated tokens above which a fan-out asks first.
     pub confirm_above_tokens: u64,
     /// Token cap of a fan-out, counting the children's uncached input and output; `None` (the
@@ -171,7 +173,7 @@ impl Default for GuideConfig {
             single_max_files: 40,
             single_max_lines: 1_500,
             max_children: 8,
-            max_parallel: 4,
+            max_parallel: None,
             confirm_above_tokens: 250_000,
             budget_tokens: None,
             verify: VerifyMode::default(),
@@ -249,7 +251,7 @@ impl GuideConfig {
             10_000_000,
         );
         read.set_bounded("max_children", &mut config.max_children, 1, 32);
-        read.set_bounded("max_parallel", &mut config.max_parallel, 1, 16);
+        config.max_parallel = read.limit("max_parallel");
         read.set("confirm_above_tokens", &mut config.confirm_above_tokens);
         read.set("budget_tokens", &mut config.budget_tokens);
         // Zero reads as no cap, like leaving it out.
@@ -328,6 +330,19 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// An optional limit of at least one; leaving it out (or 0, which is reported) is no limit.
+    fn limit(&mut self, key: &str) -> Option<usize> {
+        let mut limit: Option<usize> = None;
+        self.set(key, &mut limit);
+        if limit == Some(0) {
+            self.problems.push(format!(
+                "guide.{key}: 0 allows nothing; leave it out for no limit"
+            ));
+            return None;
+        }
+        limit
+    }
+
     fn set<T: DeserializeOwned>(&mut self, key: &str, target: &mut T) {
         let Some(value) = self.table.get(key) else {
             return;

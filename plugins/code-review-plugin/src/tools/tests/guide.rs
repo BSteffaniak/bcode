@@ -257,11 +257,6 @@ fn blank_arguments_never_hide_the_paths_a_call_reads() {
     for (tool, arguments) in [
         (
             "code_review.guide.write",
-            json!({"guide_id": "g", "strict": "yes", "ops": [{"op": "put_section", "id": "s1",
-            "citations": [{"path": "src/.env", "start_line": 1, "end_line": 1}]}]}),
-        ),
-        (
-            "code_review.guide.write",
             json!({"guide_id": "g", "ops": [{"op": "no_such_op"}]}),
         ),
         (
@@ -515,51 +510,70 @@ fn an_operation_outside_the_grant_is_refused_and_nothing_is_written() {
 }
 
 #[test]
-fn strict_writes_reject_the_whole_batch_when_a_citation_has_a_problem() {
+fn citation_problems_never_refuse_a_write_and_a_recite_fixes_just_those_citations() {
     let mut harness = Harness::new();
     harness.bind(SESSION);
     let (guide, path, line) = started(&mut harness);
-    let refused = harness.call(
+    let text = line_text(&harness, &path, line);
+    // `strict` is no longer honored as a refusal: the sections are written either way.
+    let written = harness.json(
         "code_review.guide.write",
         &json!({"guide_id": guide, "strict": true, "ops": [
             {"op": "put_section", "id": "s2", "body": "Fine."},
-            {"op": "put_section", "id": "s3.1", "citations": [
-                {"path": path, "start_line": line, "end_line": line, "quote": "not at these lines anywhere"}
+            {"op": "put_section", "id": "s3.1", "body": "Here [[1]], and there [[2]].", "citations": [
+                {"path": path, "start_line": line, "end_line": line, "quote": text},
+                {"id": "bad", "path": path, "start_line": line, "end_line": line, "quote": "not at these lines anywhere"}
             ]}
         ]}),
         SESSION,
     );
-    assert!(refused.is_error, "{}", refused.output);
-    let body: Value = serde_json::from_str(&refused.output).expect("json");
-    assert_eq!(body["code"], "citation_problems");
-    let read = harness.json(
-        "code_review.guide.get",
-        &json!({"sections": ["s2"]}),
-        SESSION,
-    );
-    let scope = read["sections"]
-        .as_array()
-        .expect("sections")
-        .iter()
-        .find(|section| section["id"] == "s2")
-        .expect("scope");
+    assert_eq!(written["written"], true, "{written}");
     assert_eq!(
-        scope["state"]["kind"], "planned",
-        "nothing was written: {scope}"
+        written["sections_written"],
+        json!(["s2", "s3.1"]),
+        "{written}"
     );
+    let citations = written["citations"].as_array().expect("citations");
+    assert_eq!(citations[0]["status"], "verified");
+    assert!(
+        citations[0].get("problems").is_none(),
+        "verified ones are brief"
+    );
+    assert_eq!(citations[1]["id"], "bad");
+    assert_eq!(citations[1]["status"], "problem");
+    assert!(citations[1]["problems"].is_array(), "{written}");
+    let fix = written["fix"].as_str().expect("fix");
+    assert!(fix.contains("bad") && fix.contains("recite"), "{fix}");
 
-    let kept = harness.json(
+    // The follow-up rechecks only that citation, by id; the section keeps citing it.
+    let recited = harness.json(
         "code_review.guide.write",
         &json!({"guide_id": guide, "ops": [
-            {"op": "put_section", "id": "s3.1", "citations": [
-                {"path": path, "start_line": line, "end_line": line, "quote": "not at these lines anywhere"}
+            {"op": "recite", "citations": [
+                {"id": "bad", "path": path, "start_line": line, "end_line": line, "quote": text}
             ]}
         ]}),
         SESSION,
     );
+    assert_eq!(recited["citations"][0]["id"], "bad", "{recited}");
+    assert_eq!(recited["citations"][0]["status"], "verified", "{recited}");
+    assert!(recited.get("fix").is_none(), "{recited}");
+    let version = harness
+        .store()
+        .guide_version(&GetGuideVersionRequest {
+            repo_path: harness.fixture.root().to_path_buf(),
+            guide_id: guide,
+            version: None,
+        })
+        .expect("read")
+        .version
+        .expect("version")
+        .version;
+    assert!(version.citations["bad"].verification.is_verified());
     assert_eq!(
-        kept["citations"][0]["status"], "problem",
-        "without strict the citation is kept: {kept}"
+        version.section("s3.1").expect("s3.1").citations.len(),
+        2,
+        "sections stay as they are"
     );
 }
 
@@ -1206,4 +1220,149 @@ fn a_citation_in_a_series_member_the_view_leaves_out_is_assessed_not_gone() {
         read["freshness"]["citations"]["c1"]["kind"], "fresh",
         "{read}"
     );
+}
+
+#[test]
+fn several_guides_read_in_one_call_and_their_citations_are_reused_by_id() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let (parent, path, line) = started(&mut harness);
+    // A guide under it (as a stack guide's layer guide is), written by the same session.
+    let summary = harness.json("code_review.summary", &json!({}), SESSION);
+    let layer = summary["sources"][0]["id"]
+        .as_str()
+        .expect("source")
+        .to_owned();
+    let store = harness.store();
+    let data = bcode_code_review::ReviewData::default();
+    let mut tools = bcode_code_review::assistant::ReviewTools::new(&data, &store);
+    let review = tools
+        .open(
+            harness.fixture.root(),
+            &bcode_code_review::assistant::ReviewRef::Session(SESSION.to_owned()),
+        )
+        .expect("bound review");
+    let child = tools
+        .guide_start(
+            &review,
+            Some(SESSION),
+            &bcode_code_review::assistant::guide::GuideStart {
+                scope: Some(bcode_code_review::assistant::guide::ScopeInput {
+                    kind: Some("layer".to_owned()),
+                    layer: Some(layer),
+                    baseline: None,
+                }),
+                title: Some("Layer".to_owned()),
+                parent_guide_id: Some(parent.clone()),
+                ..bcode_code_review::assistant::guide::GuideStart::default()
+            },
+            &bcode_code_review::guide::config::GuideConfig::default(),
+            &bcode_code_review::assistant::guide::DeclaredContext::default(),
+        )
+        .expect("child guide")["guide_id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+    let quote = line_text(&harness, &path, line);
+    harness.json(
+        "code_review.guide.write",
+        &json!({"guide_id": child, "ops": [
+            {"op": "put_section", "id": "s1", "kind": "purpose", "title": "Purpose", "body": "Adds it [[1]].",
+             "citations": [{"path": path, "start_line": line, "end_line": line, "quote": quote}]}
+        ]}),
+        SESSION,
+    );
+
+    let read = harness.json(
+        "code_review.guide.get",
+        &json!({"guide_ids": [parent, child, "g-missing"]}),
+        SESSION,
+    );
+    let guides = read["guides"].as_array().expect("guides");
+    assert_eq!(guides.len(), 3, "{read}");
+    assert_eq!(guides[1]["guide_id"], child.as_str());
+    assert_eq!(guides[1]["sections"][0]["body"], "Adds it [[c1]].");
+    let qualified = format!("{child}.c1");
+    assert_eq!(
+        guides[1]["citations"][0]["id"],
+        qualified.as_str(),
+        "{read}"
+    );
+    assert_eq!(guides[1]["citations"][0]["verified"], true);
+    assert!(guides[2]["error"].is_string());
+
+    // The parent cites the child's citation by its qualified id; it is copied as checked.
+    let written = harness.json(
+        "code_review.guide.write",
+        &json!({"guide_id": parent, "ops": [
+            {"op": "put_section", "id": "s2", "body": format!("See [[{qualified}]]."), "citations": [qualified]}
+        ]}),
+        SESSION,
+    );
+    assert_eq!(written["written"], true, "{written}");
+    let version = harness
+        .store()
+        .guide_version(&GetGuideVersionRequest {
+            repo_path: harness.fixture.root().to_path_buf(),
+            guide_id: parent,
+            version: None,
+        })
+        .expect("read")
+        .version
+        .expect("version")
+        .version;
+    let copied = &version.citations[&qualified];
+    assert!(copied.verification.is_verified());
+    assert_eq!(copied.lines.start, line);
+}
+
+#[test]
+fn a_layers_files_are_listed_with_source_and_member_reads_as_source_when_attached() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let all = harness.json("code_review.list_files", &json!({}), SESSION);
+    let files = all["files"].as_array().expect("files");
+    let source = files
+        .iter()
+        .find_map(|file| file["source"].as_str())
+        .map(str::to_owned);
+    let Some(source) = source else {
+        // A review of one group: the filter names it all the same.
+        let summary = harness.json("code_review.summary", &json!({}), SESSION);
+        let selector = summary["sources"][0]["selector"]
+            .as_str()
+            .expect("selector");
+        let one = harness.json(
+            "code_review.list_files",
+            &json!({"source": selector}),
+            SESSION,
+        );
+        assert_eq!(one["files"], all["files"]);
+        let member = harness.json(
+            "code_review.list_files",
+            &json!({"series_view": "one_member", "member": selector}),
+            SESSION,
+        );
+        assert_eq!(member["files"], all["files"], "{member}");
+        return;
+    };
+    let one = harness.json(
+        "code_review.list_files",
+        &json!({"source": source}),
+        SESSION,
+    );
+    assert!(
+        one["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .all(|file| file["source"].as_str().is_none_or(|s| s == source)),
+        "{one}"
+    );
+    let unknown = harness.call(
+        "code_review.list_files",
+        &json!({"source": "no-such-group"}),
+        SESSION,
+    );
+    assert!(unknown.is_error, "{}", unknown.output);
 }

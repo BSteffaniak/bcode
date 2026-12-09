@@ -52,7 +52,7 @@ fn citation_schema() -> Value {
             "side": {"type": "string", "enum": ["new", "old"], "description": "new (default) or old (removed lines, at the base)."},
             "start_line": {"type": "integer", "minimum": 1},
             "end_line": {"type": "integer", "minimum": 1},
-            "quote": {"type": "string", "description": "Text expected within the lines; verifies the citation and moves it when the text is found once elsewhere."},
+            "quote": {"type": "string", "description": "Text expected within the lines, copied exactly (whole lines, or part of a line); verifies the citation and moves it when the text is found once elsewhere."},
             "symbol": {"type": "string", "description": "Identifier the citation is about; its definitions are suggested when the quote is not found."},
             "relation_hint": {"type": "string", "enum": ["diff", "context"], "description": "Whether you believe the lines are changed lines (diff) or code around or outside the change (context)."},
         },
@@ -144,7 +144,7 @@ pub fn start_schema() -> Value {
 /// Schema of `code_review.guide.write`.
 pub fn write_schema() -> Value {
     let mut op = section_properties();
-    op.insert("op".to_owned(), json!({"type": "string", "enum": ["set_outline", "put_section", "add_expansion", "promote", "discard", "remove_section", "move_section", "record_checks", "area_result", "set_status"]}));
+    op.insert("op".to_owned(), json!({"type": "string", "enum": ["set_outline", "put_section", "add_expansion", "promote", "discard", "remove_section", "move_section", "record_checks", "area_result", "recite", "set_status"]}));
     op.insert("sections".to_owned(), json!({"type": "array", "items": outline_item_schema(), "description": "set_outline: the whole tree; area_result: the area's sections."}));
     op.insert(
         "under".to_owned(),
@@ -182,13 +182,12 @@ pub fn write_schema() -> Value {
             "guide_id": {"type": "string"},
             "version": {"type": "integer", "minimum": 1, "description": "Default: the version this conversation's grant names, else the current one."},
             "expected_revision": {"type": "integer", "minimum": 0, "description": "Write only if the version is still at this revision (from the last write or get); otherwise a conflict is returned."},
-            "strict": {"type": "boolean", "description": "Write nothing when any citation has a problem (default false: problems are kept and reported)."},
             "ops": {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_OPS,
                 "items": {"type": "object", "properties": op, "required": ["op"], "additionalProperties": false},
-                "description": "Applied in order, all or none. set_outline {sections}; put_section {id, parent?, after?, kind?, key?, title?, body?, body_format?, citations?, findings?} creates (kind and title required) or changes a section; add_expansion {under, id?, title, body, body_format?, citations?, findings?}; promote {section}; discard {section}; remove_section {id}; move_section {id, parent?, after?}; record_checks {section, checks}; area_result {area_id, sections, status?, message?} (alone); set_status {status, message?}.",
+                "description": "Applied in order, all or none. set_outline {sections}; put_section {id, parent?, after?, kind?, key?, title?, body?, body_format?, citations?, findings?} creates (kind and title required) or changes a section; add_expansion {under, id?, title, body, body_format?, citations?, findings?}; promote {section}; discard {section}; remove_section {id}; move_section {id, parent?, after?}; record_checks {section, checks}; area_result {area_id, sections, status?, message?} (alone); recite {citations: [{id, path, side, start_line, end_line, quote}]} checks stored citations again and replaces them by id, leaving sections as they are (the follow-up that fixes citations a write kept unverified); set_status {status, message?}. Citation problems never refuse a write: such citations are kept unverified and `fix` says how to recite just those.",
             },
         }),
         &["guide_id", "ops"],
@@ -200,6 +199,7 @@ pub fn get_schema() -> Value {
     super::with_review(
         json!({
             "guide_id": {"type": "string", "description": "The guide; omit to use the review's only guide, or to list its guides."},
+            "guide_ids": {"type": "array", "items": {"type": "string"}, "description": "Read several guides at once instead of guide_id (such as every layer guide of a stack guide): each one's current outline, bodies and citations listed briefly under ids other guides cite them by (<guide id>.<citation id>). Guides that do not fit are named in `remaining`."},
             "version": {"type": "integer", "minimum": 1, "description": "Default the current version."},
             "sections": {"type": "array", "items": {"type": "string"}, "description": "Only these sections' bodies (default all)."},
             "include": {"type": "array", "items": {"type": "string", "enum": ["outline", "bodies", "citations", "freshness", "areas", "threads", "versions", "marks"]}, "description": "Default outline, bodies, citations."},
@@ -312,10 +312,10 @@ struct GuideArguments {
     directions: Option<String>,
     outline: Vec<OutlineInput>,
     expected_revision: Option<u64>,
-    strict: Option<bool>,
     ops: Vec<Value>,
     sections: Vec<String>,
     include: Vec<GuideInclude>,
+    guide_ids: Vec<String>,
     citations: Vec<CitationRequest>,
     section: Option<SectionWrite>,
     format: Option<String>,
@@ -692,7 +692,6 @@ impl Call<'_> {
                     &required(arguments.guide_id.as_ref(), "guide_id")?,
                     arguments.version,
                     arguments.expected_revision,
-                    arguments.strict.unwrap_or(false),
                     ops,
                     config,
                 )?;
@@ -712,6 +711,7 @@ impl Call<'_> {
                     version: arguments.version,
                     sections: arguments.sections,
                     include: arguments.include,
+                    guide_ids: arguments.guide_ids,
                 },
             )?)?)),
             "code_review.guide.check" => Ok(Answer::ok(encode(&tools.guide_check(

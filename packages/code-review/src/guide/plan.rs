@@ -213,8 +213,8 @@ pub struct GuidePlan {
     /// Fan-out areas; empty for one agent.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub areas: Vec<PlanArea>,
-    /// Concurrency of a fan-out.
-    pub max_parallel: usize,
+    /// Children of a fan-out running at once at most; every child at once when `None`.
+    pub max_parallel: Option<usize>,
     /// Cost estimate inputs.
     pub estimate: PlanEstimate,
     /// What the depth asks of the guide.

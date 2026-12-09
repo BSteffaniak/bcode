@@ -330,6 +330,48 @@ pub struct FilesView {
     pub omitted: usize,
 }
 
+/// One group of a review in brief, for a writer to start reading it at once: its pull request
+/// (for a stack layer) and its changed files with their sizes and where their hunks are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupBrief {
+    /// The selector the review tools take as `source` for this group.
+    pub selector: String,
+    /// The layer's pull request number, for a stack layer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<u64>,
+    /// The pull request's title, when the stack knows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The branch the changes come from, and the one they go into, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branches: Option<(String, String)>,
+    /// Changed files in review order, at most the limit asked for.
+    pub files: Vec<BriefFile>,
+    /// Files left out by the limit.
+    pub omitted: usize,
+}
+
+/// One changed file of a [`GroupBrief`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefFile {
+    /// Path.
+    pub path: String,
+    /// The path it was renamed from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    /// Status.
+    pub status: ReviewFileStatus,
+    /// Added lines.
+    pub additions: u32,
+    /// Removed lines.
+    pub deletions: u32,
+    /// The first hunks as `+start,count heading` (new-side lines and the enclosing
+    /// definition git names), at most the limit asked for.
+    pub hunks: Vec<String>,
+    /// Hunks left out by the limit.
+    pub more_hunks: usize,
+}
+
 /// Which side of a diff a line number is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1008,7 +1050,39 @@ impl<'a> ReviewTools<'a> {
         review: &OpenReview,
         reset: ViewedReset,
     ) -> Result<FilesView, AssistantError> {
-        let (entries, truncated) = self.listed(review)?;
+        self.files_in(review, None, reset)
+    }
+
+    /// Files of `review` (only the group `source` names, shown or not, when given) with their
+    /// status and viewed state.
+    ///
+    /// # Errors
+    ///
+    /// * [`AssistantError::NotFound`] when `source` names no group of the review.
+    /// * [`AssistantError::Data`] when the repository cannot be read.
+    pub fn files_in(
+        &mut self,
+        review: &OpenReview,
+        source: Option<&str>,
+        reset: ViewedReset,
+    ) -> Result<FilesView, AssistantError> {
+        let (entries, truncated) = match source.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => {
+                let groups = review.narrow(
+                    (0..review.resolved.len())
+                        .filter(|&index| review.matches_selector(&review.resolved[index], name))
+                        .collect(),
+                    name,
+                );
+                if groups.is_empty() {
+                    return Err(AssistantError::NotFound(format!(
+                        "no group of this review is {name:?}; code_review.summary lists the sources and their selectors"
+                    )));
+                }
+                self.listed_where(review, |index| groups.contains(&index))?
+            }
+            None => self.listed(review)?,
+        };
         let several = (0..review.resolved.len())
             .filter(|&index| review.is_active(index))
             .nth(1)
@@ -1037,6 +1111,147 @@ impl<'a> ReviewTools<'a> {
             files,
             omitted,
         })
+    }
+
+    /// The group `source` names (or the files `paths` names, in every active group, without
+    /// one) in brief: at most `max_files` files, each with at most `max_hunks` hunk headings.
+    ///
+    /// # Errors
+    ///
+    /// * [`AssistantError::NotFound`] when `source` names no group of the review.
+    /// * [`AssistantError::Data`] when the repository cannot be read.
+    pub fn group_brief(
+        &self,
+        review: &OpenReview,
+        source: Option<&str>,
+        paths: &[String],
+        (max_files, max_hunks): (usize, usize),
+    ) -> Result<GroupBrief, AssistantError> {
+        let name = source.map(str::trim).filter(|name| !name.is_empty());
+        let groups: Vec<usize> = name.map_or_else(
+            || {
+                (0..review.resolved.len())
+                    .filter(|&index| review.is_active(index))
+                    .collect()
+            },
+            |name| {
+                review.narrow(
+                    (0..review.resolved.len())
+                        .filter(|&index| review.matches_selector(&review.resolved[index], name))
+                        .collect(),
+                    name,
+                )
+            },
+        );
+        if let (Some(name), true) = (name, groups.is_empty()) {
+            return Err(AssistantError::NotFound(format!(
+                "no group of this review is {name:?}"
+            )));
+        }
+        let mut entries = self.entries_where(review, |index| groups.contains(&index))?;
+        if !paths.is_empty() {
+            entries.retain(|(_, entry)| {
+                paths.iter().any(|path| {
+                    entry.path == *path
+                        || entry
+                            .path
+                            .strip_prefix(path.trim_end_matches('/'))
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+            });
+        }
+        let mut brief = GroupBrief {
+            selector: groups
+                .first()
+                .map(|&index| review.group_key(&review.resolved[index]).selector())
+                .unwrap_or_default(),
+            omitted: entries.len().saturating_sub(max_files),
+            ..GroupBrief::default()
+        };
+        if let (Some(&index), true) = (groups.first(), groups.len() == 1) {
+            let source_id = &review.resolved[index].source_id;
+            let number = review
+                .workspace
+                .sources
+                .iter()
+                .find(|candidate| candidate.id == *source_id)
+                .and_then(|candidate| match &candidate.kind {
+                    ReviewSourceKind::StackLayer { number, .. } => Some(*number),
+                    _ => None,
+                });
+            if let Some(number) = number {
+                brief.number = Some(number);
+                if let Some(layer) = review
+                    .stacks
+                    .iter()
+                    .flat_map(|stack| &stack.layers)
+                    .find(|layer| layer.number == number)
+                {
+                    brief.title = Some(layer.title.clone());
+                    brief.branches = Some((layer.head_branch.clone(), layer.base_branch.clone()));
+                }
+            }
+        }
+        for (index, entry) in entries.into_iter().take(max_files) {
+            let resolved = &review.resolved[index];
+            let mut file = BriefFile {
+                path: entry.path.clone(),
+                old_path: entry.old_path.clone().filter(|old| *old != entry.path),
+                status: entry.status,
+                additions: entry.additions,
+                deletions: entry.deletions,
+                hunks: Vec::new(),
+                more_hunks: 0,
+            };
+            if max_hunks > 0 && resolved.mode != ResolvedSourceMode::Browse {
+                (file.hunks, file.more_hunks) =
+                    self.hunk_headings(review, resolved, &entry, max_hunks);
+            }
+            brief.files.push(file);
+        }
+        Ok(brief)
+    }
+
+    /// The first `max` hunks of `entry` as `+start,count heading`, and how many more it has;
+    /// none when its hunks cannot be read (a brief does without them).
+    fn hunk_headings(
+        &self,
+        review: &OpenReview,
+        resolved: &ResolvedSource,
+        entry: &ReviewIndexEntry,
+        max: usize,
+    ) -> (Vec<String>, usize) {
+        // Headings only matter here; a hunk is listed whatever its size.
+        let Ok(hunks) = self.data.file_hunks_get(&ReviewFileHunksRequest {
+            repo_path: review.repo_root.clone(),
+            source: resolved.clone(),
+            path: entry.path.clone(),
+            old_path: entry.old_path.clone(),
+            context_lines: Some(0),
+            ignore_whitespace: false,
+            max_lines: None,
+        }) else {
+            return (Vec::new(), 0);
+        };
+        let headings = hunks
+            .hunks
+            .iter()
+            .take(max)
+            .map(|hunk| {
+                let mut text = format!("+{},{}", hunk.new_start, hunk.new_count);
+                if let Some(heading) = hunk
+                    .heading
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|heading| !heading.is_empty())
+                {
+                    text.push(' ');
+                    text.push_str(heading);
+                }
+                text
+            })
+            .collect();
+        (headings, hunks.hunks.len().saturating_sub(max))
     }
 
     /// Whether each of `entries` shows viewed in its group, with the same identities (and
