@@ -355,3 +355,27 @@ the writer and verifier profiles) is removed in a later change once:
    individual sections) that pages mode lacks, or each such capability has a pages equivalent.
 
 Stored pipeline guides keep rendering after the removal: the data model and panel are shared.
+
+## Status
+
+All phases are implemented:
+
+* `GuidePage` and `review_guide_pages` (`bcode_code_review_models`, `store/guides.rs`);
+  `ReviewTools::attach_page` / `complete_pages` (`assistant/guide_pages.rs`).
+* `guide::links` (grammar and resolution) and `guide::pages` (sections, outline, browser links),
+  tested against an in-memory two-layer stack.
+* The review app attaches pages from the assistant's finished page tool calls
+  (`surface/guide_pages.rs`), prefers the pages guide in pages mode, runs page sections under
+  their own policy and libraries, routes layer and page links, picks the heading entry for
+  backlinks, and shows the trust summary row.
+* `guide.mode` with pages as the default, the pages-mode instructions and guide tools; the
+  harness plugin runs concurrently and delegated children inherit the parent's effort.
+* A PTY run of the real binary with the fake provider covers delegation to two sub-agents, two
+  linked pages, the outline, click → diff jump, gutter backlinks, page links, broken links and
+  "changed since" after an amended head.
+
+Known limits:
+
+* A heading entry scrolls the page only as far as the panel can scroll; in a panel taller than
+  the page the heading is already visible and nothing moves.
+* Pages written by sub-agents are not attached (the instructions have them report findings).
