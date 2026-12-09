@@ -801,6 +801,7 @@ impl Bridge {
                 policy: match tool.policy {
                     ToolPolicy::ReadOnly => ClientToolPolicy::ReadOnly,
                     ToolPolicy::Mutating => ClientToolPolicy::Mutating,
+                    ToolPolicy::HostConfirmed => ClientToolPolicy::HostConfirmed,
                 },
                 max_duration_ms: tool.max_duration_ms,
             })

@@ -354,6 +354,19 @@ impl ClientToolRegistry {
         offered
     }
 
+    /// The declared policy of a tool a provider registered for `session_id`.
+    pub fn policy_of(&self, session_id: SessionId, tool_name: &str) -> Option<ClientToolPolicy> {
+        let registry = self.lock();
+        let policy = registry
+            .claims
+            .iter()
+            .filter(|((claimed, _), _)| *claimed == session_id)
+            .filter_map(|(_, client_id)| registry.providers.get(client_id))
+            .find_map(|provider| provider.tools.get(tool_name).map(|tool| tool.policy));
+        drop(registry);
+        policy
+    }
+
     /// Record a client's answer.
     ///
     /// A late answer to an invocation that already ended is accepted and dropped. A repeated
@@ -537,15 +550,17 @@ fn bounded_client_text(text: String) -> String {
 pub fn preparation(
     request: &bcode_tool::ToolPreparationRequest,
     definition: &bcode_tool::ToolDefinition,
-    read_only: bool,
+    policy: ClientToolPolicy,
 ) -> Result<bcode_tool::ToolPreparationResponse, String> {
-    let preparation = if read_only {
-        bcode_agent_profile::ToolPolicyPreparation::read_only()
-    } else {
-        bcode_agent_profile::ToolPolicyPreparation::new(
-            true,
-            bcode_agent_profile::ToolPolicyOperation::Mutating,
-        )
+    let preparation = match policy {
+        ClientToolPolicy::ReadOnly => bcode_agent_profile::ToolPolicyPreparation::read_only(),
+        // A write either way; the application confirms host-confirmed calls itself.
+        ClientToolPolicy::Mutating | ClientToolPolicy::HostConfirmed => {
+            bcode_agent_profile::ToolPolicyPreparation::new(
+                policy == ClientToolPolicy::Mutating,
+                bcode_agent_profile::ToolPolicyOperation::Mutating,
+            )
+        }
     };
     bcode_agent_profile::prepare_tool_policy(request, definition, preparation)
 }
@@ -771,6 +786,7 @@ mod tests {
         for (policy, requires_permission) in [
             (ClientToolPolicy::Mutating, true),
             (ClientToolPolicy::ReadOnly, false),
+            (ClientToolPolicy::HostConfirmed, false),
         ] {
             let tool = tool("app.write", policy);
             let definition = bcode_tool::ToolDefinition {
@@ -778,8 +794,7 @@ mod tests {
                 description: tool.description,
                 input_schema: tool.input_schema,
             };
-            let prepared =
-                preparation(&request, &definition, policy == ClientToolPolicy::ReadOnly).unwrap();
+            let prepared = preparation(&request, &definition, policy).unwrap();
             let metadata = bcode_agent_profile::tool_policy_authorization_metadata(
                 &prepared.authorization,
                 "app.write",

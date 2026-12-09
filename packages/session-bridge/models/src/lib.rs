@@ -24,7 +24,7 @@ pub use bcode_feedback_models;
 use serde::{Deserialize, Serialize};
 
 /// Bridge protocol version this build speaks natively.
-pub const BRIDGE_PROTOCOL_VERSION: u32 = 5;
+pub const BRIDGE_PROTOCOL_VERSION: u32 = 6;
 
 /// First protocol version with the `feedback_*` requests.
 pub const FEEDBACK_PROTOCOL_VERSION: u32 = 2;
@@ -44,8 +44,12 @@ pub const FEEDBACK_AGENT_PROTOCOL_VERSION: u32 = 4;
 /// version never receive merged items or statuses they do not know.
 pub const FEEDBACK_REPORT_PROTOCOL_VERSION: u32 = 5;
 
+/// First protocol version with [`ToolPolicy::HostConfirmed`]; an application must not
+/// declare it to a bridge that negotiated an earlier version.
+pub const HOST_CONFIRMED_PROTOCOL_VERSION: u32 = 6;
+
 /// How many earlier protocol versions a bridge keeps accepting.
-pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 2;
+pub const BRIDGE_COMPATIBILITY_WINDOW: u32 = 3;
 
 /// Inclusive range of protocol versions one side supports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +730,9 @@ pub enum ToolPolicy {
     ReadOnly,
     /// Calls may change state.
     Mutating,
+    /// Changes state, but the application confirms every call with the user itself, so
+    /// Bcode does not ask again. Since [`HOST_CONFIRMED_PROTOCOL_VERSION`].
+    HostConfirmed,
 }
 
 /// An agent profile the application contributes. It narrows `base_agent` and never grants.

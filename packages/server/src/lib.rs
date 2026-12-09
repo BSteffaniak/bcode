@@ -34645,8 +34645,17 @@ impl<'a> ServerToolInvoker<'a> {
             return Err(RuntimeError::Cancelled);
         }
         let tool_name = &request.invocation.tool_name;
+        let policy = self
+            .state
+            .client_tools
+            .policy_of(self.session_id, tool_name)
+            .unwrap_or(if read_only {
+                bcode_tool::client_tool::ClientToolPolicy::ReadOnly
+            } else {
+                bcode_tool::client_tool::ClientToolPolicy::Mutating
+            });
         let preparation =
-            client_tools::preparation(request, &tool.definition, read_only).map_err(|message| {
+            client_tools::preparation(request, &tool.definition, policy).map_err(|message| {
                 RuntimeError::ToolPreparation {
                     tool_name: tool_name.clone(),
                     message,

@@ -41,6 +41,10 @@ pub enum ClientToolPolicy {
     /// Changes state or has effects outside the conversation; asks unless a rule allows it.
     #[default]
     Mutating,
+    /// Changes state, but only after the application asks the user to confirm each
+    /// invocation in its own interface, so the daemon does not ask again. It is still a write:
+    /// agents that may only read refuse it, and the user's exact-name rules still apply.
+    HostConfirmed,
 }
 
 /// One tool a client application implements.

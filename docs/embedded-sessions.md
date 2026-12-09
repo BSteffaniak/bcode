@@ -53,7 +53,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
 ### App-provided tools
 
 * `bcode_tool::client_tool` defines `ClientToolDescriptor` (name, description, JSON Schema input,
-  `ClientToolPolicy::ReadOnly | Mutating`, deadline), `ClientToolInvocation` and
+  `ClientToolPolicy::ReadOnly | Mutating | HostConfirmed`, deadline), `ClientToolInvocation` and
   `ClientToolOutcome`. Registrations are checked whole: names must be `<provider_id>.<tool>`, at
   most 128 tools, 4 KiB descriptions, 64 KiB schemas, deadlines up to ten minutes, and no name may
   collide with a plugin tool.
@@ -75,7 +75,11 @@ Related contracts: [session persistence](session-persistence-architecture.md),
 * The agent-profile contract carries claimed tools as `claimed_tools` (with the mutating subset
   in `claimed_mutating_tools`) and `claimed`; the default agents plugin treats a claim as
   exposure, like its default build tools, so a read-only tool runs and a mutating tool asks.
-  The plan agent is never shown a claimed mutating tool, and such a call is denied there.
+  A host-confirmed tool is a mutating tool whose application confirms every call with the
+  person in its own interface, so it does not ask again; it is still in
+  `claimed_mutating_tools` and the person's exact-name rules still apply.
+  The plan agent is never shown a claimed mutating or host-confirmed tool, and such a call is
+  denied there.
   `[tools] disabled`, an agent tool map entry of `false`, and the `none` tool default still hide
   a claimed tool. A claim never grants permission.
 * Calls go through the ordinary authorization coordinator, so exact-name rules and remembered
@@ -133,7 +137,7 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   (`{"id": n, "request": {"op": ...}}`); the bridge writes `BridgeFrame`s: `response` frames
   carrying `ok` (a `kind`-tagged response) or `error` (`code`, `message`), and `event` frames.
   Requests run concurrently; responses are matched by id.
-* Versions: `BRIDGE_PROTOCOL_VERSION` is 5 and the window is the current version and up to two
+* Versions: `BRIDGE_PROTOCOL_VERSION` is 6 and the window is the current version and up to three
   earlier ones (`VersionRange::supported()`). `hello` must come first (`hello_required`
   otherwise); it returns the highest shared version, the bridge's window and the Bcode version,
   or `version_mismatch` with a message naming both ranges and whether to update the application
@@ -173,6 +177,10 @@ Related contracts: [session persistence](session-persistence-architecture.md),
   `merged_into` and recent `occurrences`, and may have the `merged` status. A connection that
   negotiated protocol 4 or earlier never receives merged items in lists, and reading one alone
   fails with `feedback_status_unsupported`; protocol 2 now falls outside the window.
+  Protocol 6 adds the `host_confirmed` tool policy for an application that confirms each call
+  itself; an application must not declare it on a connection that negotiated an earlier
+  version (`HOST_CONFIRMED_PROTOCOL_VERSION`). The window grew to three earlier versions with
+  it, so protocol 3 stays inside.
   Events: `observation`, `observation_ended`, `tool_invoke`, `tool_cancel`, `claim_lost`,
   `tools_lost`.
 * Every operation is an adapter over an existing daemon application operation through an
