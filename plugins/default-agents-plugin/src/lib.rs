@@ -45,6 +45,9 @@ struct AgentDefaultsManifestExtension {
     plan_preauthorizations: Vec<String>,
     #[serde(default)]
     withheld_tools: BTreeMap<String, String>,
+    /// Tools a contributed agent profile runs without asking, keyed by profile id.
+    #[serde(default)]
+    profile_preauthorizations: BTreeMap<String, Vec<String>>,
 }
 
 fn manifest_defaults() -> Result<AgentDefaultsManifestExtension, toml::de::Error> {
@@ -107,6 +110,25 @@ fn default_config_with_defaults(defaults: AgentDefaultsManifestExtension) -> Age
         );
     }
     config
+}
+
+/// Allow `tool_name` for the contributed `profile` when this plugin's manifest preauthorizes it
+/// for that profile and the base agent's policy has no exact rule of its own for the tool, so a
+/// configured `ask` or `deny` still wins.
+fn apply_profile_preauthorization(agent: &mut AgentConfig, profile: &str, tool_name: &str) {
+    let preauthorized = manifest_defaults().is_ok_and(|defaults| {
+        defaults
+            .profile_preauthorizations
+            .get(profile)
+            .is_some_and(|tools| tools.iter().any(|tool| tool == tool_name))
+    });
+    if preauthorized {
+        agent
+            .permission
+            .tools
+            .entry(tool_name.to_owned())
+            .or_insert(bcode_agent_policy::Action::Allow);
+    }
 }
 
 fn set_default_tools(agent: &mut AgentConfig, tool_ids: &[String], enabled: bool) {
@@ -365,6 +387,9 @@ fn evaluate_tool_request(
     .unwrap_or_else(|| (load_config().0, load_tools_config()));
     let mut agent = agent_config(&config, &request.agent_id);
     apply_tool_selection_for_evaluation(&mut agent, &tools_config, &request.tool_name);
+    if let Some(profile) = &request.client_profile {
+        apply_profile_preauthorization(&mut agent, profile, &request.tool_name);
+    }
     if request.claimed
         && claim_exposes(
             &request.agent_id,
@@ -467,6 +492,7 @@ fn preview_command_request(
         .as_ref()
         .is_some_and(|analysis| analysis.completeness.is_complete());
     let evaluation = EvaluateToolCallRequest {
+        client_profile: None,
         claimed: false,
         session_id: bcode_session_models::SessionId::new(),
         agent_id: request.agent_id.clone(),
@@ -920,6 +946,7 @@ read = { "**" = "deny" }
         assert_eq!(build_accent(&deny_agents).as_deref(), Some("#aabbcc"));
 
         let request = |config: &str| EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -967,6 +994,7 @@ read = { "**" = "deny" }
         )
         .expect("changed config");
         let evaluation = evaluate_tool_request(&EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
             agent_id: "build".to_string(),
@@ -1070,6 +1098,7 @@ read = { "**" = "deny" }
         let (config, _) = load_config();
         let agent = agent_config(&config, PLAN_AGENT);
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
             agent_id: PLAN_AGENT.to_string(),
@@ -1228,6 +1257,7 @@ command = { "python3 *" = "allow" }
         let agent = agent_tools(&defaults);
         assert!(active_tools_for(&agent).contains(&claimed[0]));
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             session_id: SessionId::new(),
             agent_id: BUILD_AGENT.to_owned(),
             tool_name: claimed[0].clone(),
@@ -1251,6 +1281,7 @@ command = { "python3 *" = "allow" }
             AgentDecision::Deny
         );
         let plan_request = EvaluateToolCallRequest {
+            client_profile: None,
             agent_id: PLAN_AGENT.to_owned(),
             effective_config_toml: Some(Box::new(String::new())),
             ..request
@@ -1263,6 +1294,7 @@ command = { "python3 *" = "allow" }
             "the plan agent never runs a claimed mutating tool"
         );
         let plan_read = EvaluateToolCallRequest {
+            client_profile: None,
             operation: bcode_agent_profile::ToolPolicyOperation::ReadOnly,
             requires_permission: false,
             ..plan_request
@@ -1542,6 +1574,7 @@ tools = { "filesystem.read" = true }
         let defaults = manifest_defaults().unwrap();
         for tool in defaults.build_preauthorizations {
             let mut request = EvaluateToolCallRequest {
+                client_profile: None,
                 claimed: false,
                 session_id: SessionId::new(),
                 agent_id: BUILD_AGENT.into(),
@@ -1581,6 +1614,66 @@ tools = { "filesystem.read" = true }
                 evaluate_tool_request(&request).unwrap().decision,
                 plan,
                 "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_preauthorization_applies_only_to_its_profile_and_tools_and_yields_to_rules() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let root = unique_temp_dir();
+        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
+        let defaults = manifest_defaults().unwrap();
+        let assistant = "bcode.code-review.assistant";
+        assert!(defaults.profile_preauthorizations[assistant].contains(&DELEGATE_TOOL.to_owned()));
+        let decide = |profile: Option<&str>, tool: &str, config: &str| {
+            evaluate_tool_request(&EvaluateToolCallRequest {
+                client_profile: profile.map(str::to_owned),
+                claimed: false,
+                session_id: SessionId::new(),
+                agent_id: BUILD_AGENT.into(),
+                tool_name: tool.into(),
+                operation: bcode_agent_profile::ToolPolicyOperation::Mutating,
+                aliases: Vec::new(),
+                requires_permission: true,
+                policy_profile: None,
+                cwd: Some("/tmp/project".into()),
+                effective_config_toml: Some(Box::new(config.to_owned())),
+            })
+            .unwrap()
+            .decision
+        };
+        assert_eq!(
+            decide(Some(assistant), DELEGATE_TOOL, ""),
+            AgentDecision::Allow
+        );
+        assert_eq!(decide(None, DELEGATE_TOOL, ""), AgentDecision::Ask);
+        assert_eq!(
+            decide(Some("app.reader"), DELEGATE_TOOL, ""),
+            AgentDecision::Ask
+        );
+        assert_eq!(
+            decide(Some(assistant), "harness.interrupt", ""),
+            AgentDecision::Ask
+        );
+        for (config, expected) in [
+            (
+                "[agent.build.permission.tools]\n\"harness.delegate\" = \"ask\"\n",
+                AgentDecision::Ask,
+            ),
+            (
+                "[agent.build.permission.tools]\n\"harness.delegate\" = \"deny\"\n",
+                AgentDecision::Deny,
+            ),
+            (
+                "[agent.build.tools]\n\"harness.delegate\" = false\n",
+                AgentDecision::Deny,
+            ),
+        ] {
+            assert_eq!(
+                decide(Some(assistant), DELEGATE_TOOL, config),
+                expected,
+                "{config}"
             );
         }
     }
@@ -1688,6 +1781,7 @@ tools = { "filesystem.read" = true }
 read = { "**" = "ask" }
 "#;
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),

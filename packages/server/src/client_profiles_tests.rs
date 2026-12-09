@@ -285,3 +285,126 @@ async fn profiles_outside_the_providers_namespace_are_rejected_whole() {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn the_review_assistant_starts_sub_agents_without_asking_while_build_still_asks() {
+    const ASSISTANT: &str = "bcode.code-review.assistant";
+    let fixture = crate::client_tools_tests::fixture_with_agents(true, "");
+    let mut provider = fixture
+        .client
+        .client_tool_provider(
+            "bcode.code-review",
+            vec![tool(
+                "bcode.code-review.current_view",
+                ClientToolPolicy::ReadOnly,
+            )],
+        )
+        .await
+        .expect("register tools");
+    let mut assistant = profile();
+    assistant.id = ASSISTANT.to_owned();
+    assistant.tools = ["harness.delegate", "harness.continue", "harness.interrupt"]
+        .map(str::to_owned)
+        .to_vec();
+    provider
+        .register_agent_profiles(vec![assistant])
+        .await
+        .expect("register profile");
+    let session_id = provider
+        .create_session(
+            None,
+            fixture.workspace.path().to_path_buf(),
+            Some(SessionOrigin::new("bcode.code-review")),
+        )
+        .await
+        .expect("create session")
+        .id;
+    let evaluate = |agent: &'static str, name: &'static str| {
+        let state = std::sync::Arc::clone(&fixture.state);
+        async move {
+            crate::evaluate_agent_tool_policy_with_metadata(
+                &state,
+                session_id,
+                agent,
+                &call(name),
+                &metadata(ToolPolicyOperation::Mutating, true),
+                None,
+            )
+            .await
+            .decision
+        }
+    };
+    // The guide-writing assistant delegates and follows up its sub-agents without a prompt.
+    assert_eq!(
+        evaluate(ASSISTANT, "harness.delegate").await,
+        AgentDecision::Allow
+    );
+    assert_eq!(
+        evaluate(ASSISTANT, "harness.continue").await,
+        AgentDecision::Allow
+    );
+    // Other harness changes still ask, and so does an ordinary build session delegating.
+    assert_eq!(
+        evaluate(ASSISTANT, "harness.interrupt").await,
+        AgentDecision::Ask
+    );
+    assert_eq!(
+        evaluate("build", "harness.delegate").await,
+        AgentDecision::Ask
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_rule_for_the_base_agent_still_decides_the_assistant_delegating() {
+    const ASSISTANT: &str = "bcode.code-review.assistant";
+    for (config, expected) in [
+        (
+            "[agent.build.permission.tools]\n\"harness.delegate\" = \"ask\"\n",
+            AgentDecision::Ask,
+        ),
+        (
+            "[agent.build.permission.tools]\n\"harness.delegate\" = \"deny\"\n",
+            AgentDecision::Deny,
+        ),
+    ] {
+        let fixture = crate::client_tools_tests::fixture_with_agents(true, config);
+        let mut provider = fixture
+            .client
+            .client_tool_provider(
+                "bcode.code-review",
+                vec![tool(
+                    "bcode.code-review.current_view",
+                    ClientToolPolicy::ReadOnly,
+                )],
+            )
+            .await
+            .expect("register tools");
+        let mut assistant = profile();
+        assistant.id = ASSISTANT.to_owned();
+        assistant.tools = vec!["harness.delegate".to_owned()];
+        provider
+            .register_agent_profiles(vec![assistant])
+            .await
+            .expect("register profile");
+        let session_id = provider
+            .create_session(
+                None,
+                fixture.workspace.path().to_path_buf(),
+                Some(SessionOrigin::new("bcode.code-review")),
+            )
+            .await
+            .expect("create session")
+            .id;
+        let decision = crate::evaluate_agent_tool_policy_with_metadata(
+            &fixture.state,
+            session_id,
+            ASSISTANT,
+            &call("harness.delegate"),
+            &metadata(ToolPolicyOperation::Mutating, true),
+            None,
+        )
+        .await
+        .decision;
+        assert_eq!(decision, expected, "{config}");
+    }
+}

@@ -551,7 +551,12 @@ carry the Guides paragraph of the configured `guide.mode`:
   `@<sha>`, `@base`, GitHub permalinks, `#69203`, `page:<id>#<heading>`) and teaching with the
   stylesheet, components and Mermaid. The guide tool category is then the page and harness tools
   instead of `guide.start`, `guide.write` and `guide_fan_out`. Pages its session writes are
-  attached to the review as its pages guide.
+  attached to the review as its pages guide. The assistant starts and follows up sub-agents
+  (`harness.delegate`, `harness.continue`) without asking: the bundled default agents' policy
+  preauthorizes them for the `bcode.code-review.assistant` profile (see
+  [Profile preauthorizations](permissions.md#profile-preauthorizations)), and `harness.wait`,
+  `harness.result` and `harness.context` are read-only. Each sub-agent's own tool calls keep
+  their checks; its prompts appear in the assistant's conversation.
 * **`pipeline`.** The structured guide tools, as follows.
 
 In pipeline mode the Guides paragraph says: plan first (`code_review.guide.plan`), start
@@ -654,13 +659,15 @@ restrict-only, serve guide fan-out children (see
 Neither includes the app's own tools.
 
 The profile's tool selection is the union of the enabled categories. Restrict-only means
-the base agent's policy decides every exposed call, and a category can only remove tools.
+the base agent's policy decides every exposed call, and a category can only remove tools. The
+profile itself grants nothing; the bundled default agents' policy names the one allowance it
+gives this profile (starting and following up sub-agents, below).
 
 | Category | Tools | Default | Decided by default as |
 | --- | --- | --- | --- |
 | `review_reads` | read plugin tools (`find_paths`, the code reads and the guide reads among them), `current_view`, `find_pull_requests` | on | allowed (read-only); `code_review.pull_request` declares the repository's web address, so it asks unless a web rule allows it |
 | `review_writes` | write plugin tools and `complete_pass` | on | asks (mutating) |
-| `guides` | the guide writes (`guide.start`, `guide.write`) and `guide_fan_out` | on | guide writes allowed unless a `code_review.guide` rule says otherwise; `guide_fan_out` asks (mutating) unless a rule allows it or the reviewer started the fan-out; turning `review_writes` off leaves them |
+| `guides` | pipeline mode: the guide writes (`guide.start`, `guide.write`) and `guide_fan_out`; pages mode: `page_create`, `page_update`, `page_open` and the harness tools | on | guide writes allowed unless a `code_review.guide` rule says otherwise; `guide_fan_out` asks (mutating) unless a rule allows it or the reviewer started the fan-out; in pages mode `harness.delegate` and `harness.continue` are allowed unless an exact `[agent.<base>.permission.tools]` rule says otherwise; turning `review_writes` off leaves them |
 | `publish` | `code_review.publish`, `bcode.code-review.publish`, `pull_request_review` | on | asks every time in the panel (Always is not offered) |
 | `navigation` | `go_to`, `set_comparison`, `set_view`, `refresh`, `open_review`, `guide_show` | on | allowed; `open_review` asks (it changes the screen) |
 | `file_reads` | `filesystem.read`, `list`, `find`, `grep`, `stat`, `exists` | on | Bcode `read` rules (allowed) |

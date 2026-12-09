@@ -12,6 +12,7 @@ use std::path::Path;
 
 fn request(source: &str) -> EvaluateToolCallRequest {
     EvaluateToolCallRequest {
+        client_profile: None,
         claimed: false,
         session_id: bcode_session_models::SessionId::new(),
         agent_id: "property".to_owned(),

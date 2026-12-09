@@ -263,6 +263,7 @@ fn evaluate(case: &Case) -> AgentDecision {
         },
     };
     let request = EvaluateToolCallRequest {
+        client_profile: None,
         claimed: false,
         session_id: bcode_session_models::SessionId::new(),
         agent_id: "corpus".to_owned(),

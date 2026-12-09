@@ -37,7 +37,10 @@ the guide data model, panel and lifecycle both modes share; [Pages](pages.md) de
    response (one per pull request or subsystem), then collect them. Sub-agents are child sessions
    with the conversation's model and reasoning effort; they read the review (passing the review id their
    brief names to `code_review.*` tools) and answer with findings and the links they found, not
-   with pages.
+   with pages. Starting and following up sub-agents does not ask: the default agents' policy
+   preauthorizes `harness.delegate` and `harness.continue` for the review assistant's profile
+   (see [Profile preauthorizations](permissions.md#profile-preauthorizations)), and the waiting
+   and reading tools are read-only. Sub-agents' own tool calls keep their permission checks.
 3. **Writing.** The assistant writes the guide with `page_create` (and `page_update` to revise),
    as one page or several linked pages, using the base stylesheet, the `bc-*` components and
    Mermaid (see [Writing guidance](#writing-guidance)). It links code with the

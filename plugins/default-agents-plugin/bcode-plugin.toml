@@ -190,6 +190,15 @@ plan_disabled_tools = [
 "recap.refine"     = "Opt-in: runs model inference over a recap; users run /recap-refine or enable it."
 "recap.resume"     = "Opt-in: may repeat media and inference work; users run /recap-resume or enable it."
 
+# Contributed agent profiles (`<provider_id>.<name>`) that run these tools without asking. The
+# allowance is this policy's, never the contributing application's: a profile still only narrows
+# its base agent, and an explicit rule for the base agent (`ask`, `deny`, or the tool turned off)
+# still wins. The code review assistant writes guides ("walk me through this review") by starting
+# sub-agents in parallel and following them up; it is offered the harness tools only while guides
+# are agent-authored pages. Each sub-agent's own tool calls keep their permission checks.
+[agent_defaults.profile_preauthorizations]
+"bcode.code-review.assistant" = ["harness.delegate", "harness.continue"]
+
 [runtime]
 abi_version = 5
 library     = "libbcode_default_agents_plugin.dylib"

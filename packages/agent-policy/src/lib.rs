@@ -2354,6 +2354,7 @@ mod tests {
 
     fn request(agent_id: &str, command: &str) -> EvaluateToolCallRequest {
         EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: agent_id.to_string(),
@@ -3079,6 +3080,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3101,6 +3103,7 @@ mod tests {
 
     fn path_request(tool_name: &str, path: &str) -> EvaluateToolCallRequest {
         EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3269,6 +3272,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3301,6 +3305,7 @@ mod tests {
         let url = "https://cdn.example/npm/lib@1.0.0/lib.min.js?v=1";
         let request = |config: &AgentConfig| {
             let request = EvaluateToolCallRequest {
+                client_profile: None,
                 claimed: false,
                 session_id: bcode_session_models::SessionId::new(),
                 agent_id: BUILD_AGENT.to_string(),
@@ -3382,6 +3387,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: PLAN_AGENT.to_string(),
@@ -3416,6 +3422,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3462,6 +3469,7 @@ mod tests {
             (vec!["src/a", "unmatched/b"], AgentDecision::Deny),
         ] {
             let request = EvaluateToolCallRequest {
+                client_profile: None,
                 claimed: false,
                 session_id: bcode_session_models::SessionId::new(),
                 agent_id: BUILD_AGENT.to_owned(),
@@ -3533,6 +3541,7 @@ mod tests {
             ] {
                 let paths = paths.into_iter().map(str::to_owned).collect();
                 let request = EvaluateToolCallRequest {
+                    client_profile: None,
                     claimed: false,
                     session_id: bcode_session_models::SessionId::new(),
                     agent_id: BUILD_AGENT.to_owned(),
@@ -3573,6 +3582,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3605,6 +3615,7 @@ mod tests {
             },
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3633,6 +3644,7 @@ mod tests {
             permission: PermissionConfig::default(),
         };
         let request = EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),
@@ -3653,6 +3665,7 @@ mod tests {
     #[test]
     fn exact_tool_rules_can_ask_or_deny_read_only_tools() {
         let request = |tool: &str| EvaluateToolCallRequest {
+            client_profile: None,
             claimed: false,
             session_id: bcode_session_models::SessionId::new(),
             agent_id: BUILD_AGENT.to_string(),

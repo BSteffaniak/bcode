@@ -137,6 +137,26 @@ refused:
 "code_review.file_content" = "ask"    # a review read that is allowed by default
 ```
 
+## Profile preauthorizations
+
+A contributed agent profile (see `bcode_agent_profile::client_profile`) only narrows its base
+agent and carries no permission rules. The bundled default agents' policy may still name tools a
+specific profile runs without asking, under `[agent_defaults.profile_preauthorizations]` in its
+manifest; the host tells the policy which profile a call runs under. The allowance belongs to the
+policy, not to the application contributing the profile, and applies only when the base agent
+has no exact `permission.tools` rule for the tool, so a configured `ask` or `deny`, or the tool
+turned off, still decides:
+
+```toml
+[agent.build.permission.tools]
+"harness.delegate" = "ask"   # ask the review assistant before each sub-agent again
+```
+
+The one bundled entry lets the code review assistant (`bcode.code-review.assistant`) start and
+follow up sub-agents (`harness.delegate`, `harness.continue`) while it writes a guide; other
+sessions of the base agent still ask. Delegated children's tool calls keep their own permission
+checks, `always_ask` turns ignore the allowance, and `harness.interrupt` still asks.
+
 ## Reviewing pending requests
 
 The TUI's `/permissions` command refreshes requests addressed to the viewed session and opens the normal approval/denial dialog. Requests are also available through the supported application CLI:

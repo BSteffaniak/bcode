@@ -245,6 +245,7 @@ async fn agent_decision(
         .ok()
         .map(|summary| summary.working_directory.to_string_lossy().into_owned());
     let request = bcode_agent_profile::EvaluateToolCallRequest {
+        client_profile: None,
         session_id,
         agent_id: agent_id.clone(),
         tool_name: tool_name.to_owned(),

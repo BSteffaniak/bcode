@@ -472,6 +472,12 @@ pub struct EvaluateToolCallRequest {
     pub session_id: SessionId,
     /// Active agent profile ID.
     pub agent_id: String,
+    /// Contributed profile the session runs under, when its active agent is one a connected
+    /// application contributes (`<provider_id>.<name>`); `agent_id` is then that profile's base
+    /// agent. The profile itself grants nothing: a provider may apply only allowances its own
+    /// policy names for the profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_profile: Option<String>,
     /// Tool name requested by the model.
     pub tool_name: String,
     /// Tool-owner-produced operation and resources.

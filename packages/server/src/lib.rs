@@ -40353,7 +40353,8 @@ async fn evaluate_agent_tool_policy_with_metadata(
         .iter()
         .any(|tool| tool.definition.name == call.name);
     // A contributed profile only removes tools; every remaining call is decided by its base
-    // agent's policy, so the profile can never grant a permission.
+    // agent's policy, so the profile can never grant a permission. The provider is told which
+    // profile it is, so its own policy may name allowances for that profile.
     let profile = state.client_tools.agent_profile(agent_id);
     if let Some(profile) = &profile
         && !profile.tools.contains(&call.name)
@@ -40372,6 +40373,7 @@ async fn evaluate_agent_tool_policy_with_metadata(
     }
     let request = EvaluateToolCallRequest {
         session_id,
+        client_profile: profile.as_ref().map(|profile| profile.id.clone()),
         agent_id: profile.map_or_else(|| agent_id.to_string(), |profile| profile.base_agent),
         tool_name: call.name.clone(),
         operation: metadata.operation.clone(),
