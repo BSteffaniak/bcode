@@ -274,6 +274,7 @@ async fn read_guide(
             threads: Vec::new(),
             versions: Vec::new(),
             pages: Vec::new(),
+            coverage: None,
         }));
     };
     let guide_id = chosen.guide.guide_id.clone();
@@ -298,6 +299,7 @@ async fn read_guide(
             threads: Vec::new(),
             versions,
             pages: Vec::new(),
+            coverage: None,
         }));
     };
     let marks: ListGuideSectionMarksResponse = services
@@ -320,24 +322,20 @@ async fn read_guide(
     let data = services.data();
     let repo = scope.repo_path.clone();
     let shown = version.version.clone();
-    // Freshness is best effort: a guide whose citations cannot be compared still shows.
-    let freshness = services
+    // Freshness and coverage are best effort: a guide whose citations cannot be compared
+    // still shows.
+    let (freshness, coverage) = services
         .blocking(move || {
-            let sources = assessed_groups(sources, &canonical, &series, &workspace, &shown.heads);
-            Ok(bcode_code_review::guide::sources::restore_objects(
+            Ok(assess(
                 &data,
                 &repo,
                 &workspace,
-                &shown.heads,
-            )
-            .and_then(|()| {
-                bcode_code_review::guide::freshness::assess_version(&data, &repo, &shown, &sources)
-            })
-            .ok())
+                &shown,
+                (sources, &canonical, &series),
+            ))
         })
         .await
-        .ok()
-        .flatten();
+        .unwrap_or((None, None));
     Ok(Box::new(GuideLoaded {
         guides,
         active: Some((chosen, version)),
@@ -346,7 +344,49 @@ async fn read_guide(
         threads,
         versions,
         pages,
+        coverage,
     }))
+}
+
+/// The freshness of `shown`'s citations against the review's groups as they resolve now, and
+/// for a pages guide the changed hunks its links cover and the hunks examined. Both are best
+/// effort (`None` when they cannot be told).
+fn assess(
+    data: &bcode_code_review::ReviewData,
+    repo: &std::path::Path,
+    workspace: &[bcode_code_review_models::ReviewSource],
+    shown: &bcode_code_review_models::GuideVersion,
+    (sources, canonical, series): (Vec<ResolvedSource>, &[ResolvedSource], &BTreeSet<String>),
+) -> (
+    Option<bcode_code_review::guide::freshness::GuideFreshness>,
+    Option<(usize, usize)>,
+) {
+    let restored =
+        bcode_code_review::guide::sources::restore_objects(data, repo, workspace, &shown.heads);
+    let coverage = (restored.is_ok()
+        && bcode_code_review::assistant::guide_pages::is_pages_version(shown))
+    .then(|| {
+        let groups = bcode_code_review::guide::sources::GuideSources::project(
+            workspace,
+            canonical,
+            series,
+            Some(&shown.heads),
+        );
+        let reader = bcode_code_review::guide::cite::ReviewDataReader::grouped(
+            data,
+            repo.to_path_buf(),
+            &groups,
+        );
+        let coverage = bcode_code_review::guide::link_coverage::hunk_coverage(&reader, shown);
+        (coverage.covered, coverage.hunks)
+    });
+    let sources = assessed_groups(sources, canonical, series, workspace, &shown.heads);
+    let freshness = restored
+        .and_then(|()| {
+            bcode_code_review::guide::freshness::assess_version(data, repo, shown, &sources)
+        })
+        .ok();
+    (freshness, coverage)
 }
 
 /// The groups a guide version's freshness is assessed against: the document's groups as
@@ -887,6 +927,12 @@ impl ReviewSurface {
             format!(" · {} broken", trust.broken),
             style(trust.broken),
         ));
+        if let Some((covered, hunks)) = active.coverage.filter(|(_, hunks)| *hunks > 0) {
+            spans.push(Span::styled(
+                format!(" · covers {covered}/{hunks} hunks"),
+                theme.muted,
+            ));
+        }
         Some((Line::from_spans(spans), Line::default()))
     }
 

@@ -108,6 +108,7 @@ impl Category {
                 "code_review.guide.check",
                 "code_review.guide.plan",
                 "code_review.guide.export",
+                "code_review.guide_status",
                 CURRENT_VIEW,
                 actions::FIND_PULL_REQUESTS,
             ],

@@ -35,6 +35,7 @@ pub const TOOLS: &[&str] = &[
     "code_review.guide.check",
     "code_review.guide.plan",
     "code_review.guide.export",
+    "code_review.guide_status",
 ];
 
 /// Paths a call declares as reads at most.
@@ -251,6 +252,17 @@ pub fn export_schema() -> Value {
     )
 }
 
+/// Schema of `code_review.guide_status`.
+pub fn status_schema() -> Value {
+    super::with_review(
+        json!({
+            "guide_id": {"type": "string", "description": "The pages guide; the review's current pages guide when omitted."},
+            "version": {"type": "integer", "minimum": 1, "description": "Its version; the current one when omitted."},
+        }),
+        &[],
+    )
+}
+
 /// Schema of `code_review.search_code`.
 pub fn search_schema() -> Value {
     super::with_review(
@@ -389,6 +401,10 @@ pub fn declared(
     arguments: &Value,
     config: &GuideConfig,
 ) -> Result<(Vec<ToolPolicyOperation>, Option<DeclaredContextPaths>), String> {
+    if name == "code_review.guide_status" {
+        // It reads no repository files by path.
+        return Ok((Vec::new(), None));
+    }
     let parsed: GuideArguments = serde_json::from_value(arguments.clone())
         .map_err(|error| format!("invalid arguments: {error}"))?;
     let mut paths: Vec<String> = Vec::new();
@@ -741,6 +757,11 @@ impl Call<'_> {
                     &self.declared,
                 )?)?))
             }
+            "code_review.guide_status" => Ok(Answer::ok(compact(&tools.guide_status(
+                review,
+                arguments.guide_id.as_deref(),
+                arguments.version,
+            )?)?)),
             "code_review.guide.export" => Ok(Answer::ok(tools.guide_export(
                 review,
                 &GuideExport {

@@ -528,6 +528,13 @@ const SPECS: &[Spec] = &[
         schema: guide::export_schema,
     },
     Spec {
+        name: "code_review.guide_status",
+        access: Access::Read,
+        series: false,
+        description: "Check a pages guide (the pages written with page_create in the review assistant's conversation and its sub-agents): its pages in reading order with ids, titles, headings, sizes and who wrote them; per page and in total how its links resolved (resolved, excerpt-checked and verified, changed since, broken with the reason); and coverage: the changed hunks no page links to, by layer and file, with mechanical files (lockfiles, generated code, fixtures, snapshots, vendored code) marked. Use it before reporting a guide done.",
+        schema: guide::status_schema,
+    },
+    Spec {
         name: "code_review.publish",
         access: Access::Publish,
         series: false,

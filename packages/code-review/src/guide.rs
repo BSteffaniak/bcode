@@ -27,6 +27,7 @@ pub mod export;
 pub mod freshness;
 pub mod html;
 pub mod lifecycle;
+pub mod link_coverage;
 pub mod links;
 pub mod lint;
 pub mod pages;

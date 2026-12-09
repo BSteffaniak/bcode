@@ -49,6 +49,9 @@ pub struct GuideLoaded {
     pub versions: Vec<GuideVersionSummary>,
     /// The pages attached to the version shown, for a pages guide.
     pub pages: Vec<bcode_code_review_models::GuidePage>,
+    /// For a pages guide, the changed hunks its links cover and the hunks examined, when that
+    /// could be told.
+    pub coverage: Option<(usize, usize)>,
 }
 
 /// Keys the guide's banners name (empty when unbound).
@@ -204,6 +207,8 @@ pub struct ActiveGuide {
     pub keys: GuideKeys,
     /// The pages of a pages guide, by section id: their policy and libraries.
     pub pages: BTreeMap<String, std::sync::Arc<bcode_page_models::PageRef>>,
+    /// The changed hunks a pages guide's links cover and the hunks examined, when known.
+    pub coverage: Option<(usize, usize)>,
 }
 
 /// The trust summary of a pages guide: how its links resolved and whether their code changed.
@@ -266,6 +271,7 @@ impl ActiveGuide {
             viewed: BTreeSet::new(),
             keys: GuideKeys::default(),
             pages: BTreeMap::new(),
+            coverage: None,
         }
     }
 
@@ -781,6 +787,7 @@ impl GuideState {
             let mut active =
                 ActiveGuide::new(guide.guide, version.version, loaded.marks, loaded.freshness);
             active.threads = loaded.threads;
+            active.coverage = loaded.coverage;
             active.pages = loaded
                 .pages
                 .into_iter()

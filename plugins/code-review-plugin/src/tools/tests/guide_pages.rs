@@ -336,3 +336,55 @@ fn pages_written_at_once_in_one_turn_land_in_one_guide_version() {
     );
     assert_eq!(guides_of(&mut harness).len(), 1);
 }
+
+#[test]
+fn guide_status_lists_pages_link_results_and_the_hunks_no_page_links() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let path = GitFixture::modified_path(0);
+    let line = harness.added_line(&path);
+    let quote = line_text(&harness, &path, line);
+    let overview = format!(
+        "<html><head><meta name=\"guide-order\" content=\"0\"></head><body><h1>Overview</h1>\
+         <h2 id=\"start\">Start</h2><p><a href=\"{path}#L{line}\"><code>{quote}</code></a> and \
+         <a href=\"page:missing\">gone</a> then <a href=\"page:detail\">detail</a>.</p></body></html>"
+    );
+    attach(
+        &harness,
+        page("detail", 1, "<h1>Detail</h1><p>More.</p>".to_owned()),
+    );
+    attach(&harness, page("overview", 1, overview));
+    let status = harness.json("code_review.guide_status", &json!({}), SESSION);
+    let pages = status["pages"].as_array().expect("pages");
+    let ids: Vec<&str> = pages
+        .iter()
+        .filter_map(|page| page["page_id"].as_str())
+        .collect();
+    assert_eq!(ids, ["overview", "detail"], "{status}");
+    let overview = &pages[0];
+    assert_eq!(overview["order"], 0);
+    assert_eq!(overview["headings"][1]["id"], "start");
+    assert!(overview["bytes"].as_u64().unwrap_or(0) > 100, "{overview}");
+    assert_eq!(overview["links"]["links"], 3, "{overview}");
+    assert_eq!(overview["links"]["excerpt_verified"], 1, "{overview}");
+    assert_eq!(overview["links"]["broken"], 1, "{overview}");
+    assert_eq!(
+        overview["broken_links"][0]["code"], "unknown_page",
+        "{overview}"
+    );
+    assert_eq!(status["links"]["links"], 3);
+    let coverage = &status["coverage"];
+    let hunks = coverage["hunks"].as_u64().unwrap_or(0);
+    let covered = coverage["covered"].as_u64().unwrap_or(0);
+    assert!(covered >= 1 && hunks > covered, "{coverage}");
+    let files = coverage["files"].as_array().expect("files");
+    assert!(
+        files.iter().all(|file| file["path"] != path.as_str()
+            || file["uncovered_count"].as_u64() < file["hunks"].as_u64()),
+        "{coverage}"
+    );
+    assert!(
+        files.iter().any(|file| file["layer"].is_string()),
+        "{coverage}"
+    );
+}

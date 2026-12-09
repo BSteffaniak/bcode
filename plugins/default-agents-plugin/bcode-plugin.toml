@@ -90,6 +90,7 @@ build_tools = [
     "code_review.guide.check",
     "code_review.guide.plan",
     "code_review.guide.export",
+    "code_review.guide_status",
     # Offered by the page plugin: agent-authored HTML pages shown in the transcript and the
     # browser. They write only the session's own page artifacts, so plan keeps them too.
     "page_create",

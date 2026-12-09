@@ -117,6 +117,15 @@ fn attached_pages_are_the_guide_with_their_headings_as_the_outline_and_a_trust_s
         text.contains("links 4 · 3 ok · ◈0 · 0 changed · 1 broken"),
         "{text}"
     );
+    // The one file link covers its hunk of the review's changed hunks.
+    let (covered, hunks) = setup
+        .scenario
+        .surface()
+        .guide()
+        .and_then(|guide| guide.coverage)
+        .expect("coverage is told");
+    assert_eq!(covered, 1);
+    assert!(hunks > 1, "{hunks}");
     assert!(text.contains("The change"), "{text}");
 }
 
