@@ -241,6 +241,16 @@ same page engine as transcript pages, in the review app's guide panel:
   own are dropped with a notice.
 * `Guide: Open in browser` serves the whole guide with its scripts allowed as `[page] js` says.
 
+## Pages attached to a review
+
+A page the review assistant writes (or any session bound to a review) is attached to that
+review as its guide ([Agent-Authored Guides](agent-authored-guides.md)): the review app records
+the page with the heads it was written against, shows it in the guide panel with an outline from
+its headings, and resolves its plain links (`src/a.rs#L40-L58`, `src/a.rs@<sha>#L40`,
+`?side=old`, GitHub blob permalinks, `#69203`, `page:<id>#anchor`) into diff jumps, gutter
+backlinks, freshness marks and a trust summary. Outside a review the same links stay ordinary
+links.
+
 ## `bcode web`
 
 `bcode web` has no terminal page engine. A page block reserves rows in the transcript and the

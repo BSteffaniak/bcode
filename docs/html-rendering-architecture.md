@@ -6,6 +6,11 @@ surfaces) and 7 (`bcode web` frames and guide parity) are implemented. See [Page
 [Guided Review](code-review-guide.md#html-sections) for HTML guide sections, and the status
 sections below for how the implementation differs from this plan.
 
+Guided reviews have since moved to agent-authored pages: a guide is an ordinary agent task that
+writes pages linking code with plain hyperlinks, which Bcode resolves against the review. See
+[Agent-Authored Guides](agent-authored-guides.md); the HTML guide sections below remain the
+`pipeline` mode.
+
 Agents can produce HTML (structure, CSS, SVG, images, tables, and optionally JavaScript).
 Bcode renders it in the transcript, in review guides, in arbitrary plugin UI regions, and in
 a real browser. In the terminal, text and layout render as native cells: selectable,

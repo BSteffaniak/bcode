@@ -8,6 +8,17 @@ one keystroke, and the guide knows when a later push makes part of it stale.
 A guide is a derived, versioned artifact of a review. It never replaces the diff, viewed state,
 or comments: it reads them, links to them, and helps produce them.
 
+**Two ways to write one.** By default (`guide.mode = "pages"`) a guide is an ordinary agent
+task: the review assistant researches the change (delegating to sub-agents in parallel) and
+writes HTML pages with the page tools, linking code with plain hyperlinks that Bcode resolves.
+The pages are attached to the review as a *pages guide*, whose sections are the pages and whose
+citations are their resolved links. [Agent-Authored Guides](agent-authored-guides.md) describes
+that mode: the link grammar, the resolver, attachment and the trust summary. With
+`guide.mode = "pipeline"` the assistant writes the structured guide this document describes
+with `guide.plan`, `guide.start` and `guide.write` (and the fan-out); that pipeline is kept until
+pages mode is proven on a real stack. Everything below about the data model, the panel,
+freshness, versions, review actions and export applies to both kinds of guide.
+
 ## Principles
 
 * **Cited, not narrated.** Every step and finding cites line ranges at pinned revisions. A
@@ -854,6 +865,7 @@ Keys of the `code-review-guide` scope; an older version is read-only and says so
 
 ```toml
 [plugins.config."bcode.code_review".guide]
+mode = "pages"                 # pages (agent-authored pages) | pipeline (the tools below)
 strategy = "auto"              # auto | single | fan_out
 depth = "standard"             # brief | standard | deep
 single_max_files = 40
