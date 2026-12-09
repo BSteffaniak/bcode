@@ -429,7 +429,7 @@ pub fn render_html(version: &GuideVersion, options: &ExportOptions<'_>) -> Strin
             .collect()
     };
     for (number, section) in roots {
-        page_section(&mut out, &number, section, &badge);
+        page_section(&mut out, &number, section, &badge, &options.repositories);
     }
     let order = numbers.borrow().1.clone();
     page_citations(&mut out, &order, version, options);
@@ -443,6 +443,7 @@ fn page_section(
     number: &[usize],
     section: &Section,
     badge: &dyn Fn(&str) -> Option<CiteBadge>,
+    repositories: &BTreeMap<String, String>,
 ) {
     let level = (number.len() + 1).min(6);
     let label: Vec<String> = number.iter().map(ToString::to_string).collect();
@@ -458,10 +459,9 @@ fn page_section(
     }
     match &section.body_format {
         BodyFormat::Html => {
-            out.push_str(&super::html::render(
-                &section.body,
-                &badge,
-                CiteLinks::Anchor,
+            out.push_str(&super::pages::browser_links(
+                &super::html::render(&section.body, &badge, CiteLinks::Anchor),
+                repositories,
             ));
         }
         BodyFormat::Markdown => {

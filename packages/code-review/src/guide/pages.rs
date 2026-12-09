@@ -711,6 +711,59 @@ fn escape_text(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// `html` with its review links made to work in a browser.
+///
+/// `html` is a rendered page section of a guide served or exported whole. A layer link becomes its pull request's web address (from
+/// `repositories`, web addresses of the review's repositories by source id; any of them when
+/// the layer's own is unknown), and a link to a page or heading becomes an anchor of the same
+/// document (`#<heading id>`, or `#section-<id>` for a whole page).
+#[must_use]
+pub fn browser_links(html: &str, repositories: &BTreeMap<String, String>) -> String {
+    struct Links<'r> {
+        repositories: &'r BTreeMap<String, String>,
+    }
+    impl ElementRewriter for Links<'_> {
+        fn wants(&self, name: &str) -> bool {
+            name == "a"
+        }
+        fn start(&mut self, element: &ElementStart) -> Option<String> {
+            let href = element.attribute("href")?;
+            let target = if let Some((number, source)) = layer_of_href(href) {
+                let repository = source
+                    .and_then(|source| self.repositories.get(&source))
+                    .or_else(|| self.repositories.values().next());
+                repository.map_or_else(
+                    || format!("#pr-{number}"),
+                    |repository| format!("{}/pull/{number}", repository.trim_end_matches('/')),
+                )
+            } else if let Some((section, anchor)) = section_of_href(href) {
+                anchor.map_or_else(
+                    || format!("#section-{section}"),
+                    |anchor| format!("#{anchor}"),
+                )
+            } else {
+                return None;
+            };
+            let attributes: Vec<(String, String)> = element
+                .attributes
+                .iter()
+                .map(|(key, value)| {
+                    if key == "href" {
+                        (key.clone(), target.clone())
+                    } else {
+                        (key.clone(), value.clone())
+                    }
+                })
+                .collect();
+            Some(ElementStart::markup("a", &attributes))
+        }
+    }
+    if !html.contains("bcode://") {
+        return html.to_owned();
+    }
+    rewrite_elements(html, &mut Links { repositories })
+}
+
 /// Review links of a stored page body that are not citations: resolved navigation links
 /// (`bc-file`, layer, page and anchor links) and broken ones.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

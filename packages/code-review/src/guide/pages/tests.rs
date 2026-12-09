@@ -313,3 +313,28 @@ fn a_change_to_cited_lines_makes_the_link_and_its_heading_stale() {
         "{freshness:?}"
     );
 }
+
+#[test]
+fn browser_views_link_layers_to_pull_requests_and_pages_to_anchors() {
+    let document = built();
+    let repositories: BTreeMap<String, String> = [(
+        "l101".to_owned(),
+        "https://github.com/acme/widgets".to_owned(),
+    )]
+    .into();
+    let html = browser_links(&document.outline[0].body, &repositories);
+    assert!(
+        html.contains("href=\"https://github.com/acme/widgets/pull/101\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("href=\"https://github.com/acme/widgets/pull/102\""),
+        "{html}"
+    );
+    assert!(html.contains("href=\"#l102\""), "{html}");
+    assert!(html.contains("href=\"#old-side\""), "{html}");
+    assert!(!html.contains("bcode://layer"), "{html}");
+    assert!(!html.contains("bcode://guide-page"), "{html}");
+    let unknown = browser_links(&document.outline[0].body, &BTreeMap::new());
+    assert!(unknown.contains("href=\"#pr-101\""), "{unknown}");
+}
