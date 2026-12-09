@@ -125,6 +125,7 @@ impl VirtualItemSource<RowKey> for DocumentSource<'_> {
             .wrapping_add(self.decor.search_revision)
             .wrapping_mul(8)
             .wrapping_add(flags)
+            ^ self.context.lift_paint_stamp().rotate_left(5)
     }
 
     fn build(&self, index: usize) -> Element<'_> {

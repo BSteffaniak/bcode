@@ -12,6 +12,7 @@ mod assistant_models;
 mod assistant_threads;
 mod benchmark;
 mod chrome;
+mod citation_lift;
 mod comment_gutter;
 mod compare;
 mod conversation;

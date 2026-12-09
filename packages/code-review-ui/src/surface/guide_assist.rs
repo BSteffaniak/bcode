@@ -521,6 +521,7 @@ impl ReviewSurface {
             &self.guide.clicks,
             &self.guide.split,
         )
+        .active_link(self.guide.lift.link.as_ref())
         .html(crate::guide::panel::HtmlLane {
             cache: &self.guide.html,
             runner: self.guide_layout_runner(),

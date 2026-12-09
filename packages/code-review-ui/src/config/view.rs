@@ -96,6 +96,26 @@ pub struct ReviewViewConfig {
     /// and the environment; `None` (tests, previews) means full color.
     #[serde(skip)]
     pub color_depth: Option<bmux_tui::capabilities::TerminalColorDepth>,
+    /// How the active guide citation lifts off the diff: `animated` (the default), `still`, or
+    /// `off`.
+    #[serde(default)]
+    pub citation_lift: CitationLift,
+    /// bcode's `[tui] reduce_motion`: motion such as the citation lift's rise is skipped.
+    #[serde(skip)]
+    pub reduce_motion: bool,
+}
+
+/// How the active guide citation lifts off the diff (`citation_lift`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CitationLift {
+    /// A raised card that rises in briefly.
+    #[default]
+    Animated,
+    /// A raised card, shown at once.
+    Still,
+    /// No card: the cited lines keep only their gutter tint.
+    Off,
 }
 
 /// Reviews of files, folders, and the repository as they are now

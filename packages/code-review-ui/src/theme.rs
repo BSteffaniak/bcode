@@ -488,6 +488,40 @@ pub struct GuideStyles {
     pub context: Style,
     /// A citation problem, or a section whose code changed.
     pub problem: Style,
+    /// The active citation's raised card.
+    pub lift: LiftStyles,
+}
+
+/// How the active guide citation lifts off the diff: a raised card with a titled edge and a
+/// drop shadow, its lines on a brighter surface, the code around it faded back.
+///
+/// * `edge` is the accent; the tab's number is an accent pill and its label strong text.
+/// * The surface moves the cited rows' backgrounds toward the text color on a dark canvas
+///   ([`LIFT_DARK_SHARE`]) and toward white on a light one ([`LIFT_LIGHT_SHARE`]; toward the
+///   accent when the canvas is already white), so diff tints keep their hue.
+/// * The shadow is the canvas stepped toward black until it reads ([`SHADOW_CONTRAST`]); on a
+///   canvas too dark for that, nearly black ([`SHADOW_DEEPEST`]), set off by the lighter card.
+///   Without an RGB canvas it is the dim tier's color, and without colors there is no shadow.
+/// * Surrounding code fades toward its background by [`LIFT_FADE`] (dimmed text without
+///   RGB colors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiftStyles {
+    /// The card's edges.
+    pub edge: Style,
+    /// The tab's citation number.
+    pub number: Style,
+    /// The tab's label.
+    pub label: Style,
+    /// The shadow: the shadow tone over the canvas.
+    pub shadow: Option<Style>,
+    /// What the card's surface moves toward, and how far (in thousandths).
+    pub surface: Option<(Color, u16)>,
+    /// How far code outside the card fades toward its background (in thousandths).
+    pub fade: u16,
+    /// The canvas, for cells without a background of their own.
+    pub base: Option<Color>,
+    /// The text color, for cells without a foreground of their own.
+    pub ink: Option<Color>,
 }
 
 /// Styles of a comparison's marks (see `docs/review-stack-history.md`).
@@ -749,6 +783,9 @@ impl ReviewTheme {
                 self.publish.button.normal.add_modifier(Modifier::REVERSED);
             // No colors, no desk: cards fall back to a rule.
             self.files.desk = Style::new();
+            // Nor a shadow or surface: the raised card keeps its edges and title.
+            self.guide.lift.shadow = None;
+            self.guide.lift.surface = None;
             self.threads.background = None;
             // An unviewed or waiting thread's frame is bold instead of colored.
             self.threads.unviewed = self.threads.unviewed.add_modifier(Modifier::BOLD);
@@ -1311,6 +1348,68 @@ fn guide_styles(tiers: &Tiers, component: &ComponentTheme) -> GuideStyles {
         unverified: tiers.dim,
         context: tiers.muted.add_modifier(Modifier::ITALIC),
         problem: component.warning,
+        lift: lift_styles(tiers),
+    }
+}
+
+/// Share (in thousandths) of the text color a dark canvas's raised card surface takes.
+pub const LIFT_DARK_SHARE: u16 = 140;
+/// Share (in thousandths) of white a light canvas's raised card surface takes.
+pub const LIFT_LIGHT_SHARE: u16 = 600;
+/// Share (in thousandths) of the accent a white canvas's raised card surface takes.
+const LIFT_WHITE_ACCENT_SHARE: u16 = 60;
+/// How far (in thousandths) code outside the raised card fades toward its background.
+pub const LIFT_FADE: u16 = 420;
+/// Contrast of the raised card's shadow against the canvas.
+pub const SHADOW_CONTRAST: f64 = 1.3;
+/// Share of black in the shadow of a canvas too dark to reach [`SHADOW_CONTRAST`].
+const SHADOW_DEEPEST: f64 = 0.85;
+
+fn lift_styles(tiers: &Tiers) -> LiftStyles {
+    let edge = tiers.accent.add_modifier(Modifier::BOLD);
+    let number = tiers.on_accent.add_modifier(Modifier::BOLD);
+    let label = tiers.strong.add_modifier(Modifier::BOLD);
+    let canvas = tiers.canvas.bg.and_then(Color::rgb);
+    let ink = tiers.text.fg;
+    let Some(canvas) = canvas else {
+        return LiftStyles {
+            edge,
+            number,
+            label,
+            shadow: Some(tiers.dim.fg.map_or_else(
+                || Style::new().fg(Color::BrightBlack),
+                |fg| Style::new().fg(fg),
+            )),
+            surface: None,
+            fade: LIFT_FADE,
+            base: None,
+            ink,
+        };
+    };
+    let dark = canvas.relative_luminance() < 0.18;
+    let shadow = (1..=75)
+        .map(|step| bmux_color::mix(Rgb::BLACK, canvas, f64::from(step) / 100.0))
+        .find(|tone| tone.contrast_ratio(canvas) >= SHADOW_CONTRAST)
+        .unwrap_or_else(|| bmux_color::mix(Rgb::BLACK, canvas, SHADOW_DEEPEST));
+    let surface = if dark {
+        ink.map(|ink| (ink, LIFT_DARK_SHARE))
+    } else if canvas.contrast_ratio(Rgb::WHITE) < 1.05 {
+        tiers
+            .accent
+            .fg
+            .map(|accent| (accent, LIFT_WHITE_ACCENT_SHARE))
+    } else {
+        Some((Color::from(Rgb::WHITE), LIFT_LIGHT_SHARE))
+    };
+    LiftStyles {
+        edge,
+        number,
+        label,
+        shadow: Some(Style::new().fg(Color::from(shadow)).bg(Color::from(canvas))),
+        surface,
+        fade: LIFT_FADE,
+        base: Some(Color::from(canvas)),
+        ink,
     }
 }
 
@@ -1605,6 +1704,83 @@ mod tests {
             // Panels are rounded unless the theme chose glyphs.
             assert!(theme.component.chrome.border_set.is_some(), "{name}");
         }
+    }
+
+    #[test]
+    fn the_raised_card_reads_in_every_bundled_theme() {
+        use bmux_tui::blend::CellBlend;
+        let mut dark = 0;
+        let mut light = 0;
+        for (name, theme) in bundled_themes() {
+            let lift = theme.guide.lift;
+            let tiers = theme.tiers;
+            assert_eq!(
+                lift.edge.fg, tiers.accent.fg,
+                "{name}: edges are the accent"
+            );
+            let shadow = lift.shadow.expect("every theme casts a shadow");
+            let Some(Color::Rgb(r, g, b)) = tiers.canvas.bg else {
+                // Terminal colors: a shadow tone, no surface tint, text dims instead.
+                assert!(shadow.fg.is_some(), "{name}");
+                assert!(lift.surface.is_none(), "{name}");
+                continue;
+            };
+            let canvas = Rgb::new(r, g, b);
+            let Some(Color::Rgb(sr, sg, sb)) = shadow.fg else {
+                panic!("{name}: an RGB shadow on an RGB canvas");
+            };
+            let tone = Rgb::new(sr, sg, sb);
+            assert!(
+                tone.relative_luminance() < canvas.relative_luminance() || canvas == Rgb::BLACK,
+                "{name}: shadow {tone:?} darker than {canvas:?}"
+            );
+            assert_eq!(
+                shadow.bg, tiers.canvas.bg,
+                "{name}: the shadow falls on the canvas"
+            );
+            // The surface differs from the canvas, and on dark canvases it is lighter.
+            let (color, share) = lift.surface.expect("an RGB canvas has a surface");
+            let raised = CellBlend::new()
+                .tint(color, f64::from(share) / 1000.0)
+                .apply(Style::new().bg(Color::from(canvas)));
+            let Some(Color::Rgb(rr, rg, rb)) = raised.bg else {
+                panic!("{name}: an RGB surface");
+            };
+            let surface = Rgb::new(rr, rg, rb);
+            assert_ne!(surface, canvas, "{name}");
+            if canvas.relative_luminance() < 0.18 {
+                dark += 1;
+                assert!(
+                    surface.relative_luminance() > canvas.relative_luminance(),
+                    "{name}: a raised card is lighter on a dark canvas"
+                );
+            } else {
+                light += 1;
+            }
+            // Faded text still reads on the canvas.
+            if let Some(Color::Rgb(tr, tg, tb)) = tiers.text.fg {
+                let faded = CellBlend::new().fade(f64::from(lift.fade) / 1000.0).apply(
+                    Style::new()
+                        .fg(tiers.text.fg.unwrap())
+                        .bg(Color::from(canvas)),
+                );
+                let Some(Color::Rgb(fr, fg, fb)) = faded.fg else {
+                    panic!("{name}: faded text is RGB");
+                };
+                let faded = Rgb::new(fr, fg, fb);
+                assert!(faded != Rgb::new(tr, tg, tb), "{name}");
+                assert!(faded.contrast_ratio(canvas) >= 1.8, "{name}: {faded:?}");
+            }
+        }
+        assert!(dark > 0 && light > 0, "{dark} dark, {light} light");
+    }
+
+    #[test]
+    fn without_colors_the_raised_card_keeps_its_edges_only() {
+        let plain = ReviewTheme::derive(None, IconStyle::Unicode)
+            .for_color_depth(TerminalColorDepth::Monochrome);
+        assert!(plain.guide.lift.shadow.is_none());
+        assert!(plain.guide.lift.surface.is_none());
     }
 
     #[test]

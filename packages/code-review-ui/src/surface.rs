@@ -170,6 +170,7 @@ mod guide_pages;
 mod guide_review;
 mod guide_share;
 mod history;
+mod lift;
 mod pointer;
 mod reconcile;
 mod review_tools;
@@ -288,6 +289,7 @@ struct Extras<'a> {
     search: Option<&'a SearchHighlights>,
     cards: super::rows::card::CardContext<'a>,
     guide: &'a crate::guide::GuideMarks,
+    lift: Option<super::rows::lift::RowLift<'a>>,
 }
 
 const fn row_context<'a>(
@@ -308,6 +310,7 @@ const fn row_context<'a>(
         search: extras.search,
         cards: Some(extras.cards),
         guide: Some(extras.guide),
+        lift: extras.lift,
     }
 }
 
@@ -998,7 +1001,8 @@ impl ReviewSurface {
         }
     }
 
-    /// Animate wheel scrolling over `duration` (zero scrolls at once).
+    /// Animate wheel scrolling over `duration` (zero scrolls at once). Zero turns the review's
+    /// other motion off too: the raised citation shows without its rise.
     #[must_use]
     pub const fn with_scroll_motion(mut self, duration: Duration) -> Self {
         self.motion = duration;
@@ -1014,6 +1018,7 @@ impl ReviewSurface {
             search: self.search.as_ref().map(|search| &search.highlights),
             cards: self.card_context(self.viewed_layers().len()),
             guide: &self.guide.marks,
+            lift: self.row_lift(),
         }
     }
 
@@ -5069,6 +5074,7 @@ impl ReviewSurface {
         }
         self.sync_thread_rows();
         self.sync_guide_marks();
+        self.sync_citation_lift();
         self.sync_guide_model(plan.guide);
         let constraints = Constraints::tight(body.size());
         // Pass 1: learn the document's size from a probe in its place.
@@ -5232,6 +5238,7 @@ impl ReviewSurface {
                 revision: self.talk.card_revision() ^ self.folds.revision.rotate_left(17),
             },
             guide: &self.guide.marks,
+            lift: self.guide.lift.row_lift(),
         };
         // Lay out (twice when the cursor must be revealed: the reveal needs the synced index).
         let mut layout = layout_list(review, &params, syntax, extras, constraints);
@@ -5558,6 +5565,7 @@ impl ReviewSurface {
             &self.guide.clicks,
             &self.guide.split,
         )
+        .active_link(self.guide.lift.link.as_ref())
         .html(crate::guide::panel::HtmlLane {
             cache: &self.guide.html,
             runner: self.guide_layout_runner(),

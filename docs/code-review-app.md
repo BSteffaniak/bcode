@@ -1246,7 +1246,9 @@ bcode's own (`--print-config-paths` lists them in order):
 
 * `[plugins.config."bcode.code_review"]`: where review state is stored, and presentation
   settings under its `review_v2` table (`diff_layout`, `side_by_side_breakpoint`, `tab_width`,
-  `icons`).
+  `icons`, `citation_lift`: how the active guide citation lifts off the diff, `animated`,
+  `still` or `off`; see [Raised citation](code-review-guide.md)). bcode's `[tui] reduce_motion`
+  also keeps the lift still.
 * `[plugins.config."bcode.code_review"] viewed_reset`: when a viewed file stops counting as
   viewed. `"diff"` (the default) keeps it viewed while its changes are the same: the same `+`/`-`
   lines in the same sections (functions), even when the rest of the file changes, for example

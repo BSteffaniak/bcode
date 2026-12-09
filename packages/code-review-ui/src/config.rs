@@ -372,6 +372,7 @@ pub fn from_table(bcode: &toml::Table, config_dir: PathBuf) -> LoadedConfig {
                 .push("tui.diff_viewer: unknown layout".to_owned());
         }
     }
+    read_reduce_motion(bcode, &mut loaded);
     if let Some(depth) = lookup(bcode, &["tui", "color_depth"]) {
         match depth.as_str().and_then(ColorDepthChoice::parse) {
             Some(depth) => loaded.color_depth = depth,
@@ -404,6 +405,18 @@ pub fn from_table(bcode: &toml::Table, config_dir: PathBuf) -> LoadedConfig {
         }
     }
     loaded
+}
+
+/// bcode's `[tui] reduce_motion`, which keeps the review's motion still.
+fn read_reduce_motion(bcode: &toml::Table, loaded: &mut LoadedConfig) {
+    if let Some(reduce) = lookup(bcode, &["tui", "reduce_motion"]) {
+        match reduce.as_bool() {
+            Some(reduce) => loaded.view.reduce_motion = reduce,
+            None => loaded
+                .diagnostics
+                .push("tui.reduce_motion: expected true or false".to_owned()),
+        }
+    }
 }
 
 /// The raw HTML presentation named `name`, as bcode spells it.

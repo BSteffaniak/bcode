@@ -123,6 +123,8 @@ pub(super) struct GuideUi {
     pub(super) followed_layer: Option<String>,
     /// HTML section bodies laid out for the panel.
     pub(super) html: crate::guide::html_body::GuideHtml,
+    /// The active citation's raised card.
+    pub(super) lift: super::lift::LiftUi,
     /// The part anchor the panel last scrolled to.
     pub(super) anchored: RefCell<Option<String>>,
     /// The UI host the panel's HTML layouts run on (the one the surface is polled with).
@@ -154,6 +156,7 @@ impl GuideUi {
         Self {
             state: crate::guide::GuideState::default(),
             marks: GuideMarks::default(),
+            lift: super::lift::LiftUi::default(),
             marks_stamp: None,
             model: PanelModel::default(),
             model_stamp: None,
@@ -1197,6 +1200,7 @@ impl ReviewSurface {
 
     /// Go to `path` (at `line`) in the review, from a file link of an HTML section body.
     fn guide_open_file(&mut self, path: &str, line: Option<u32>, host: &UiContext) {
+        let linked = line;
         let line = line.unwrap_or(1).max(1);
         let lines = ReviewLineInterval {
             start: line,
@@ -1236,6 +1240,7 @@ impl ReviewSurface {
         let _ = host;
         if self.guide_move(&file, &target) {
             self.guide.peek = None;
+            self.lift_file_line(path, linked);
             self.focus_document_for_guide();
         }
     }
@@ -1255,6 +1260,7 @@ impl ReviewSurface {
         });
         active.cite = id.as_ref().and(cite);
         let target = id.and_then(|id| active.target(&id));
+        self.lift_citation();
         self.guide.state.engaged = true;
         self.guide.state.bump();
         if let Some(target) = target {
@@ -1397,6 +1403,7 @@ impl ReviewSurface {
         active.cite = cite;
         self.guide.state.engaged = true;
         self.guide.state.bump();
+        self.lift_citation();
         if !self.panels.guide_open {
             self.panels.show_guide();
             self.persist_panels();

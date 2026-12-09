@@ -457,6 +457,11 @@ fn guide_and_threads_share_the_right_column() {
 #[test]
 fn alt_down_moves_to_the_cited_line_with_its_tint_and_backspace_returns() {
     let (mut setup, cited, _fixture) = guided(150, 40);
+    // The gutter tint, as it shows without the raised card over it.
+    setup
+        .scenario
+        .surface_mut()
+        .set_citation_lift(crate::config::view::CitationLift::Off);
     let before = setup.scenario.surface().cursor().cloned();
     // The first step shows where the guide starts; sections citing nothing are stops too.
     let screen = step_to(&mut setup.scenario, "s2.1");

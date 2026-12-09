@@ -176,6 +176,15 @@ impl GuideMarks {
         self.revision
     }
 
+    /// The stable selector of `file`'s source (and part), as citations name sources.
+    #[must_use]
+    pub fn selector<'a>(&'a self, file: &'a FileKey) -> &'a str {
+        self.selectors
+            .get(&file.source_id)
+            .and_then(|parts| parts.get(&file.part))
+            .map_or(file.source_id.as_str(), String::as_str)
+    }
+
     /// The marks of `line` on `side` of `file`. `previous` is the line the document item just
     /// before shows on the same side of the same file, when it is one: a range's badge goes on
     /// the first row of each run of it the document shows (a hidden gap splits a range).
@@ -195,11 +204,7 @@ impl GuideMarks {
             return RowMarks::default();
         };
         let mut row = RowMarks::default();
-        let selector = self
-            .selectors
-            .get(&file.source_id)
-            .and_then(|parts| parts.get(&file.part))
-            .map_or(file.source_id.as_str(), String::as_str);
+        let selector = self.selector(file);
         for mark in marks {
             if mark.start > line {
                 break;

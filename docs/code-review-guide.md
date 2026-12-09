@@ -708,6 +708,23 @@ written through the plugin tools.
   their gutter. `guide.markers` (`current`, `all`, or `off`) chooses which citations get badges;
   the current section's tint shows whatever it says. Nothing is marked until the guide is used
   (its panel opened or a guide key pressed).
+* **Raised citation.** The active citation (stepped to, a citation or file link of a section or
+  page followed, a badge clicked, `'` on a cited line) lifts out of the diff as a card: a frame
+  whose top edge carries a tab with the citation's number and the section's title, a drop
+  shadow to the lower right in half blocks, the cited rows on a brighter surface, and the code
+  around them faded but readable. The matching link in the panel is highlighted like the tab.
+  Nothing is hidden: the top edge, bottom edge and shadow are rows of their own (measured, hit
+  tested and scrolled with the item they belong to), and the side edges sit in cells the BMUX
+  diff layout keeps free with a column inset (`DiffColumnInset`), so the cited text moves
+  inward instead of being covered. In a side-by-side diff only the cited side's column lifts.
+  Rows without a line on the cited side between cited rows are inside the card. A column too
+  narrow for the inset gets no edges (only the surface and fade). The card rises over 150 ms
+  and settles when the citation stops being active; `citation_lift` in the review's
+  `review_v2` table chooses `animated` (the default), `still`, or `off`, and bcode's
+  `[tui] reduce_motion` makes it still. Frame, tab, shadow, surface and fade come from BMUX
+  primitives (`RaisedCard`, `CellBlend`, `Transition`); the surface, shadow tone and fade are
+  derived from the theme (`guide.lift`): the accent for edges, the canvas stepped toward black
+  for the shadow, and the text color (dark canvases) or white (light ones) for the surface.
 * **Navigation.** A guide jump remembers where the cursor was (64 deep) and moves to the cited
   line. A range hidden in a gap of a loaded diff file is revealed first; a file still loading is
   moved to once it loads; a file the review does not show (or a citation outside the review)
@@ -722,8 +739,8 @@ written through the plugin tools.
   listed under [Review actions](#review-actions); refresh (`r`, `alt+r`) and versions
   (`shift+v`) under [Lifecycle and comparisons](#lifecycle-and-comparisons).
 * **Theme roles.** `guide.focus` (the gutter tint), `guide.badge`, `guide.unverified`,
-  `guide.context` (unchanged and outside-review labels), and `guide.problem` derive from the
-  review theme's tiers.
+  `guide.context` (unchanged and outside-review labels), `guide.problem`, and `guide.lift` (the
+  raised citation) derive from the review theme's tiers.
 
 ### Writing a guide from the assistant
 

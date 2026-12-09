@@ -295,6 +295,37 @@ pub struct GuidePanelView<'a> {
     split: &'a RefCell<PanelGroupState>,
     /// How HTML bodies are laid out; without it they show their text.
     html: Option<HtmlLane<'a>>,
+    /// The link whose code is raised in the document, highlighted to match its card.
+    active: Option<&'a ActiveLink>,
+}
+
+/// The link whose code the document raises as a card: a citation, or a file link.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ActiveLink {
+    /// The citation with this id.
+    Citation(String),
+    /// A link to this file at this line.
+    File(String, Option<u32>),
+}
+
+impl ActiveLink {
+    /// Whether a body link is this one.
+    fn is(&self, link: &BodyLink) -> bool {
+        match (self, link) {
+            (Self::Citation(id), BodyLink::Citation(other)) => id == other,
+            (Self::File(path, at), BodyLink::File(other, other_at)) => {
+                path == other && at == other_at
+            }
+            _ => false,
+        }
+    }
+
+    fn stamp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
 }
 
 /// The split between the outline and the current section before it is dragged: two fifths for
@@ -365,7 +396,15 @@ impl<'a> GuidePanelView<'a> {
             clicks,
             split,
             html: None,
+            active: None,
         }
+    }
+
+    /// Highlight `link` (the one whose code the document raises) to match its card.
+    #[must_use]
+    pub const fn active_link(mut self, link: Option<&'a ActiveLink>) -> Self {
+        self.active = link;
+        self
     }
 
     /// Lay HTML bodies out with `lane`.
@@ -733,7 +772,23 @@ impl<'a> GuidePanelView<'a> {
         );
         let shown = first..first.saturating_add(u32::from(rows));
         for link in &snapshot.links {
-            let Some(BodyLink::Citation(id)) = super::html_body::link_target(&link.href) else {
+            let target = super::html_body::link_target(&link.href);
+            if let (Some(active), Some(target)) = (self.active, target.as_ref())
+                && active.is(target)
+            {
+                for rect in &link.rects {
+                    for row in rect.rows().filter(|row| shown.contains(row)) {
+                        let start = u16::try_from(rect.col).unwrap_or(u16::MAX).min(width);
+                        let end = u16::try_from(rect.right()).unwrap_or(u16::MAX).min(width);
+                        let at = y + u16::try_from(row - first).unwrap_or(u16::MAX);
+                        cx.restyle(
+                            LocalRect::new(i32::from(start), i64::from(at), end - start, 1),
+                            self.theme.guide.lift.number,
+                        );
+                    }
+                }
+            }
+            let Some(BodyLink::Citation(id)) = target else {
                 continue;
             };
             for rect in &link.rects {
@@ -774,6 +829,12 @@ impl<'a> GuidePanelView<'a> {
                 BodyRow::Line(line, action) => {
                     cx.write_line(row_rect(y), line);
                     if let Some(PanelClick::Citation(id)) = action {
+                        if self
+                            .active
+                            .is_some_and(|active| active.is(&BodyLink::Citation(id.clone())))
+                        {
+                            cx.restyle(row_rect(y), self.theme.guide.focus);
+                        }
                         self.hit(cx, &format!("cite.{id}"), Rect::new(0, y, width, 1));
                     }
                     offset += 1;
@@ -921,7 +982,8 @@ impl Component for GuidePanelView<'_> {
                 .wrapping_mul(2)
                 .wrapping_add(u64::from(self.beside))
                 .wrapping_mul(131)
-                .wrapping_add(html),
+                .wrapping_add(html)
+                ^ self.active.map_or(0, ActiveLink::stamp),
         )
     }
 

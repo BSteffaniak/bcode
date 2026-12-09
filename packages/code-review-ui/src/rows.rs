@@ -146,6 +146,7 @@ mod agent;
 pub mod card;
 pub mod compare;
 pub mod file;
+pub mod lift;
 pub mod thread_card;
 
 pub use agent::{dock_key, dock_rows, exchange_turn, guide_id_of, is_newest, item_id, open_key};
@@ -440,6 +441,8 @@ pub struct ItemRows {
     /// Selection runs of the painted diff text (one per painted row segment) with their row,
     /// in item coordinates.
     pub selection: Vec<(u16, SelectionTextRun)>,
+    /// Where the active citation's raised card sits in these rows, when it lifts this item.
+    pub lift: Option<lift::ItemLift>,
 }
 
 impl ItemRows {
@@ -450,6 +453,7 @@ impl ItemRows {
             actions: Vec::new(),
             diff: None,
             selection: Vec::new(),
+            lift: None,
         }
     }
 
@@ -460,11 +464,18 @@ impl ItemRows {
             actions,
             diff: None,
             selection: Vec::new(),
+            lift: None,
         }
     }
 
-    /// Cell of the gutter comment affordance: the first gutter cell of the item's first row,
-    /// when the gutter shows there.
+    /// The row the item's content starts at: below the raised card's top edge, when it has one.
+    #[must_use]
+    pub fn content_top(&self) -> u16 {
+        self.lift.as_ref().map_or(0, |lift| lift.top)
+    }
+
+    /// Cell of the gutter comment affordance: the first gutter cell of the item's first content
+    /// row ([`Self::content_top`]), when the gutter shows there.
     #[must_use]
     pub fn comment_cell(&self) -> Option<u16> {
         let segment = self
@@ -730,6 +741,8 @@ pub struct RowContext<'a> {
     pub cards: Option<card::CardContext<'a>>,
     /// The guide's citation markers.
     pub guide: Option<&'a crate::guide::GuideMarks>,
+    /// The active citation's raised card, while one shows.
+    pub lift: Option<lift::RowLift<'a>>,
 }
 
 impl RowContext<'_> {
@@ -858,7 +871,7 @@ impl RowContext<'_> {
             return 0;
         }
         let [old, new] = self.guide_marks(index, item);
-        old.stamp().rotate_left(32) ^ new.stamp()
+        old.stamp().rotate_left(32) ^ new.stamp() ^ self.lift_stamp(index).rotate_left(16)
     }
 
     /// Stamp of a diff row's (or file header's) comment gutter: whether the document is in
@@ -989,19 +1002,24 @@ impl RowContext<'_> {
             ReviewItem::Line(line) => {
                 let badge = self
                     .trailing_badge(self.badge(Self::unified_badge(self.guide_marks(index, item))));
-                diff_row_height(
-                    DiffRowItem::Unified {
-                        kind: diff_kind(line.kind),
-                        old_line: line.old_line,
-                        new_line: line.new_line,
-                        text: with_badge(
-                            DiffRowText::plain(content_text(&line.content, styles).0),
-                            badge.as_deref(),
-                        ),
-                    },
-                    width,
-                    self.options(),
-                ) as u64
+                let role = self.lift_role(index);
+                let options = self.lift_options(self.options(), role);
+                let (above, below) = self.lift_extra_rows(role, options, width);
+                above
+                    + below
+                    + diff_row_height(
+                        DiffRowItem::Unified {
+                            kind: diff_kind(line.kind),
+                            old_line: line.old_line,
+                            new_line: line.new_line,
+                            text: with_badge(
+                                DiffRowText::plain(content_text(&line.content, styles).0),
+                                badge.as_deref(),
+                            ),
+                        },
+                        width,
+                        options,
+                    ) as u64
             }
             ReviewItem::LinePair(pair) => {
                 let [old_marks, new_marks] = self.guide_marks(index, item);
@@ -1009,20 +1027,25 @@ impl RowContext<'_> {
                     self.trailing_badge(self.badge(old_marks)),
                     self.trailing_badge(self.badge(new_marks)),
                 );
-                diff_row_height(
-                    DiffRowItem::SideBySide {
-                        old: pair
-                            .old
-                            .as_ref()
-                            .map(|side| plain_cell(side, styles, old_badge.as_deref())),
-                        new: pair
-                            .new
-                            .as_ref()
-                            .map(|side| plain_cell(side, styles, new_badge.as_deref())),
-                    },
-                    width,
-                    self.options(),
-                ) as u64
+                let role = self.lift_role(index);
+                let options = self.lift_options(self.options(), role);
+                let (above, below) = self.lift_extra_rows(role, options, width);
+                above
+                    + below
+                    + diff_row_height(
+                        DiffRowItem::SideBySide {
+                            old: pair
+                                .old
+                                .as_ref()
+                                .map(|side| plain_cell(side, styles, old_badge.as_deref())),
+                            new: pair
+                                .new
+                                .as_ref()
+                                .map(|side| plain_cell(side, styles, new_badge.as_deref())),
+                        },
+                        width,
+                        options,
+                    ) as u64
             }
             ReviewItem::Placeholder(placeholder) => u64::from(placeholder.estimated_rows.max(1)),
             ReviewItem::Thread(_)
@@ -1354,6 +1377,7 @@ impl RowContext<'_> {
         let shown = Self::unified_badge(guide);
         let marker = self.lane(index, None, self.badge(shown));
         let badge = self.trailing_badge(self.badge(shown));
+        let role = self.lift_role(index);
         let layout = layout_diff_row(
             DiffRowItem::Unified {
                 kind,
@@ -1370,7 +1394,7 @@ impl RowContext<'_> {
                 ),
             },
             width,
-            self.options(),
+            self.lift_options(self.options(), role),
             compare::mark_styles(marks, line.since, styles),
         );
         let mut rows = diff_item_rows(layout);
@@ -1387,6 +1411,7 @@ impl RowContext<'_> {
         self.paint_guide(&mut rows, |_| focus, |_| number);
         let comments = matches!(marker, Some(Lane::Comments(_)));
         Self::paint_lanes(&mut rows, |_| marker.as_ref().map(|_| (comments, number)));
+        self.lift_rows(&mut rows, role, width);
         rows
     }
 
@@ -1480,6 +1505,7 @@ impl RowContext<'_> {
         });
         let marked = |side: Option<&PairSide>| side.is_some_and(|side| side.since);
         let (old_since, new_since) = (marked(pair.old.as_ref()), marked(pair.new.as_ref()));
+        let role = self.lift_role(index);
         let layout = layout_diff_row(
             DiffRowItem::SideBySide {
                 old: old.as_ref().map(|side| {
@@ -1490,7 +1516,7 @@ impl RowContext<'_> {
                 }),
             },
             width,
-            self.options(),
+            self.lift_options(self.options(), role),
             compare::mark_styles(marks, old_since || new_since, styles),
         );
         let mut rows = diff_item_rows(layout);
@@ -1530,6 +1556,7 @@ impl RowContext<'_> {
                 side(at).badge.map(|badge| badge.number),
             ))
         });
+        self.lift_rows(&mut rows, role, width);
         rows
     }
 
@@ -1786,6 +1813,7 @@ fn diff_item_rows(layout: DiffRowLayout) -> ItemRows {
         actions: Vec::new(),
         diff: Some(layout),
         selection: Vec::new(),
+        lift: None,
     }
 }
 
@@ -1992,6 +2020,7 @@ fn placeholder(item: &PlaceholderItem, theme: &ReviewTheme, width: usize) -> Ite
         actions: Vec::new(),
         diff: None,
         selection: Vec::new(),
+        lift: None,
     }
 }
 
@@ -2238,6 +2267,7 @@ fn gap_rows(gap: &GapItem, params: &ViewParams, width: usize, indent: usize) -> 
         actions,
         diff: None,
         selection: Vec::new(),
+        lift: None,
     }
 }
 
@@ -2255,11 +2285,13 @@ fn selection_runs(
     };
     let key = RowKey(item.key()).to_string();
     let content = [format!("{key}.0"), format!("{key}.1")];
+    let top = rows.content_top();
     let mut runs = Vec::new();
     for segment in layout.segments() {
         let Ok(row) = u16::try_from(segment.row) else {
             continue;
         };
+        let row = row.saturating_add(top);
         let cells = layout.selection_cells(segment);
         if cells.is_empty() {
             continue;
@@ -3333,7 +3365,8 @@ impl<'a> ItemView<'a> {
                         cx.restyle(
                             LocalRect::new(
                                 i32::from(x),
-                                i64::try_from(covered.row).unwrap_or(0),
+                                i64::try_from(covered.row).unwrap_or(0)
+                                    + i64::from(rows.content_top()),
                                 cells.min(width - x),
                                 1,
                             ),
@@ -3378,11 +3411,16 @@ impl Component for ItemView<'_> {
         for (row, line) in (0_u16..height).zip(rows.lines.iter()) {
             cx.write_line(LocalRect::new(0, i64::from(row), width, 1), line);
         }
+        // A raised card's edge rows are not the line: only its content shows the cursor.
+        let content = rows.lift.as_ref().map_or_else(
+            || LocalRect::new(0, 0, width, height),
+            |lift| LocalRect::new(0, i64::from(lift.top), width, lift.content),
+        );
         if self.flags.selected {
-            cx.restyle(LocalRect::new(0, 0, width, height), theme.selection);
+            cx.restyle(content, theme.selection);
         }
         if self.flags.cursor {
-            cx.restyle(LocalRect::new(0, 0, width, height), theme.cursor);
+            cx.restyle(content, theme.cursor);
         }
         if self.flags.pinned_edge {
             // The bottom row of the pinned stack is underlined: content scrolls under the line.
@@ -3392,6 +3430,7 @@ impl Component for ItemView<'_> {
             );
         }
         self.paint_matches(&rows, width, cx);
+        self.context.paint_lift(&rows, width, height, cx);
         self.register_selection(&rows, height, cx);
         let comment = self
             .flags
@@ -3400,13 +3439,14 @@ impl Component for ItemView<'_> {
             .flatten()
             .filter(|x| *x < width);
         if let Some(x) = comment {
+            let y = rows.content_top();
             cx.write_line(
-                LocalRect::new(i32::from(x), 0, 1, 1),
+                LocalRect::new(i32::from(x), i64::from(y), 1, 1),
                 &Line::from_spans(vec![Span::styled("+", theme.accent.patch(theme.selection))]),
             );
             cx.push_hit(HitRegion::new(
                 format!("{}.{}.comment", self.id.as_str(), RowKey(self.key.clone())),
-                Rect::new(x, 0, 1, 1),
+                Rect::new(x, y, 1, 1),
             ));
         }
         for (number, action) in rows.actions.iter().enumerate() {
@@ -3478,8 +3518,9 @@ impl Component for ItemView<'_> {
             };
         }
         let rows = self.rows(layout.size.width);
-        let comment = (self.flags.hovered && y == 0 && rows.comment_cell() == Some(x))
-            .then_some(ItemAction::Comment);
+        let comment =
+            (self.flags.hovered && y == rows.content_top() && rows.comment_cell() == Some(x))
+                .then_some(ItemAction::Comment);
         let action = comment.or_else(|| {
             rows.actions
                 .iter()
@@ -3523,7 +3564,9 @@ impl Component for ItemView<'_> {
         };
         ComponentRevision::new(
             self.context.params.layout_revision ^ content.wrapping_mul(0x9e37_79b9),
-            self.context.params.paint_revision.wrapping_mul(8) ^ self.flags.bits(),
+            self.context.params.paint_revision.wrapping_mul(8)
+                ^ self.flags.bits()
+                ^ self.context.lift_paint_stamp().rotate_left(5),
         )
     }
 }

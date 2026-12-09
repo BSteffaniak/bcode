@@ -676,6 +676,7 @@ fn measurement_hints_equal_the_built_rows_of_every_item() {
                 search: None,
                 cards: None,
                 guide,
+                lift: None,
             };
             for index in 0..doc.len() {
                 for width in [0_u16, 1, 2, 5, 9, 14, 30, 61, 130] {

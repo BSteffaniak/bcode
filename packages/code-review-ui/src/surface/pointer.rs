@@ -85,6 +85,7 @@ impl ReviewSurface {
         self.review
             .as_ref()
             .is_some_and(|review| review.list.borrow().motion().is_some())
+            || self.lift_moving()
     }
 
     /// Apply what routing `mouse` through the list collected. Returns whether anything changed
