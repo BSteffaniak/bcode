@@ -608,7 +608,7 @@ fn pages_attach_per_version_replace_in_place_and_follow_their_guide() {
         target: ReviewTarget::Repository,
     };
     let created = fixture.create("g1", Some(transient.clone()));
-    let key = created.guide.guide.review_key.clone();
+    let key = created.guide.guide.review_key;
     let save = |page: GuidePage| {
         fixture
             .store

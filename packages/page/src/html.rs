@@ -47,7 +47,10 @@ const VOID: &[&str] = &[
 ];
 
 /// Schemes a navigating attribute (`href`, `action`, ...) may use.
-const NAVIGATION_SCHEMES: &[&str] = &["http", "https", "mailto", "tel", "bcode"];
+///
+/// `page:` and `pr:` link other pages and pull requests from pages attached to a review
+/// (`docs/agent-authored-guides.md`); they are inert elsewhere.
+const NAVIGATION_SCHEMES: &[&str] = &["http", "https", "mailto", "tel", "bcode", "page", "pr"];
 /// Schemes an embedding attribute (`src`, `poster`, ...) may use.
 const EMBED_SCHEMES: &[&str] = &["http", "https", "data", "blob"];
 
@@ -747,6 +750,110 @@ pub fn rewrite_bridge(html: &str, rewriter: &mut dyn BridgeRewriter) -> String {
     rewrite(html, &mut bridge)
 }
 
+/// The start tag of an element a [`ElementRewriter`] wants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementStart {
+    /// Element name, lowercase.
+    pub name: String,
+    /// Attributes in document order, by lowercase name, values decoded.
+    pub attributes: Vec<(String, String)>,
+    /// Whether the tag was written self-closing.
+    pub self_closing: bool,
+}
+
+impl ElementStart {
+    /// The first attribute `name`, when present.
+    #[must_use]
+    pub fn attribute(&self, name: &str) -> Option<&str> {
+        self.attributes
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The start tag with `attributes` (escaped), as markup.
+    #[must_use]
+    pub fn markup(name: &str, attributes: &[(String, String)]) -> String {
+        let mut out = format!("<{name}");
+        for (key, value) in attributes {
+            out.push(' ');
+            out.push_str(key);
+            out.push_str("=\"");
+            escape_attr(&mut out, value);
+            out.push('"');
+        }
+        out.push('>');
+        out
+    }
+}
+
+/// Rewrites chosen elements of a document (see [`rewrite_elements`]).
+pub trait ElementRewriter {
+    /// Whether the rewriter sees elements named `name` (lowercase).
+    fn wants(&self, name: &str) -> bool;
+
+    /// The start of a wanted element: markup emitted instead of its start tag, or `None` to
+    /// keep it.
+    fn start(&mut self, element: &ElementStart) -> Option<String>;
+
+    /// The end tag of a wanted element: markup emitted instead, or `None` to keep it.
+    fn end(&mut self, name: &str) -> Option<String> {
+        let _ = name;
+        None
+    }
+
+    /// Text outside raw-text elements, as decoded.
+    fn text(&mut self, text: &str) {
+        let _ = text;
+    }
+}
+
+struct Elements<'r> {
+    rewriter: &'r mut dyn ElementRewriter,
+}
+
+impl Visitor for Elements<'_> {
+    fn start_tag(&mut self, tag: &mut Tag) -> Decision {
+        if !self.rewriter.wants(&tag.name) {
+            return Decision::Keep;
+        }
+        let element = ElementStart {
+            name: tag.name.to_string(),
+            attributes: tag
+                .attrs
+                .iter()
+                .map(|attr| (attr.name.local.to_string(), attr.value.to_string()))
+                .collect(),
+            self_closing: tag.self_closing,
+        };
+        self.rewriter
+            .start(&element)
+            .map_or(Decision::Keep, Decision::Markup)
+    }
+
+    fn text(&mut self, element: Option<&str>, text: &str) -> Option<String> {
+        if element.is_none() {
+            self.rewriter.text(text);
+        }
+        None
+    }
+
+    fn end_tag(&mut self, name: &str) -> Option<String> {
+        if self.rewriter.wants(name) {
+            self.rewriter.end(name)
+        } else {
+            None
+        }
+    }
+}
+
+/// Rewrite the elements of `html` that `rewriter` wants, keeping everything else as the
+/// tokenizer saw it. Elements inside raw-text elements (`<script>`, `<style>`) are text.
+#[must_use]
+pub fn rewrite_elements(html: &str, rewriter: &mut dyn ElementRewriter) -> String {
+    rewrite(html, &mut Elements { rewriter })
+}
+
 /// A URL query component: unreserved bytes kept, everything else percent-encoded.
 #[must_use]
 pub fn url_component(text: &str) -> String {
@@ -1178,5 +1285,46 @@ mod tests {
         assert!(html.contains("<span class=\"bc-diff\">d</span>"), "{html}");
         assert!(html.contains("'<bc-cite>'"), "script text is kept: {html}");
         assert_eq!(link_bridge("<p>plain</p>"), "<p>plain</p>");
+    }
+
+    #[test]
+    fn guide_link_schemes_survive_sanitizing() {
+        let (out, report) = sanitize(
+            "<a href=\"page:layers#l1\">a</a><a href=\"pr:7\">b</a><a href=\"src/a.rs@base#L2\">c</a>",
+        );
+        assert!(report.is_clean(), "{report:?}");
+        assert!(out.contains("href=\"page:layers#l1\""), "{out}");
+        assert!(out.contains("href=\"pr:7\""), "{out}");
+        assert!(out.contains("href=\"src/a.rs@base#L2\""), "{out}");
+    }
+
+    #[test]
+    fn element_rewriters_see_only_the_elements_they_want() {
+        struct Links(Vec<String>);
+        impl ElementRewriter for Links {
+            fn wants(&self, name: &str) -> bool {
+                name == "a"
+            }
+            fn start(&mut self, element: &ElementStart) -> Option<String> {
+                let href = element.attribute("href").unwrap_or_default().to_owned();
+                self.0.push(href.clone());
+                Some(ElementStart::markup(
+                    "a",
+                    &[("data-href".to_owned(), format!("{href}\""))],
+                ))
+            }
+            fn end(&mut self, _name: &str) -> Option<String> {
+                Some(" !</a>".to_owned())
+            }
+        }
+        let mut links = Links(Vec::new());
+        let out = rewrite_elements(
+            "<p><a href=\"x\">one</a> <b>two</b><script>\"<a href=y>\"</script></p>",
+            &mut links,
+        );
+        assert_eq!(links.0, ["x"]);
+        assert!(out.contains("<a data-href=\"x&quot;\">one !</a>"), "{out}");
+        assert!(out.contains("<b>two</b>"), "{out}");
+        assert!(out.contains("<a href=y>"), "{out}");
     }
 }
