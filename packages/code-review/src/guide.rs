@@ -32,6 +32,7 @@ pub mod links;
 pub mod lint;
 pub mod pages;
 pub mod plan;
+pub mod preferences;
 pub mod sources;
 pub mod template;
 mod text;

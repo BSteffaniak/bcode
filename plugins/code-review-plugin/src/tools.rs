@@ -535,6 +535,13 @@ const SPECS: &[Spec] = &[
         schema: guide::status_schema,
     },
     Spec {
+        name: "code_review.guide_preferences",
+        access: Access::Guide,
+        series: false,
+        description: "Read or change the user's standing preferences for guided reviews (configured guide.instructions plus preferences saved here), which every guide request receives. Save one (add) only when the user states a lasting preference (\"for stacks I like a page per PR\", \"always start with a worked example\") or confirms that a request should become one, never for a request about the current guide alone; then tell the user what was saved and that they can ask to remove it. Saving is refused when guide.learn_preferences is off.",
+        schema: guide::preferences_schema,
+    },
+    Spec {
         name: "code_review.publish",
         access: Access::Publish,
         series: false,

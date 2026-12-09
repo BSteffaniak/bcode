@@ -36,6 +36,7 @@ pub const TOOLS: &[&str] = &[
     "code_review.guide.plan",
     "code_review.guide.export",
     "code_review.guide_status",
+    "code_review.guide_preferences",
 ];
 
 /// Paths a call declares as reads at most.
@@ -263,6 +264,19 @@ pub fn status_schema() -> Value {
     )
 }
 
+/// Schema of `code_review.guide_preferences`.
+pub fn preferences_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["get", "add", "remove"], "description": "get (default): the user's standing guide preferences; add: save one the user stated as lasting; remove: forget one."},
+            "scope": {"type": "string", "enum": ["user", "repository"], "description": "user (default): every repository; repository: this repository only."},
+            "text": {"type": "string", "description": "add: the preference in the user's words, one sentence (\"For stacks, write a page per pull request\"). remove: its text or its number from get."},
+        },
+        "additionalProperties": false,
+    })
+}
+
 /// Schema of `code_review.search_code`.
 pub fn search_schema() -> Value {
     super::with_review(
@@ -346,6 +360,15 @@ struct GuideArguments {
     kinds: Vec<RelatedKind>,
 }
 
+/// Arguments of `code_review.guide_preferences`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PreferenceArguments {
+    action: Option<String>,
+    scope: Option<String>,
+    text: Option<String>,
+}
+
 /// The write operations of `ops`, each named by its position when it cannot be read.
 fn parse_ops(ops: &[Value]) -> Result<Vec<GuideOp>, AssistantError> {
     ops.iter()
@@ -401,8 +424,11 @@ pub fn declared(
     arguments: &Value,
     config: &GuideConfig,
 ) -> Result<(Vec<ToolPolicyOperation>, Option<DeclaredContextPaths>), String> {
-    if name == "code_review.guide_status" {
-        // It reads no repository files by path.
+    if matches!(
+        name,
+        "code_review.guide_preferences" | "code_review.guide_status"
+    ) {
+        // Neither reads repository files by path.
         return Ok((Vec::new(), None));
     }
     let parsed: GuideArguments = serde_json::from_value(arguments.clone())
@@ -570,9 +596,14 @@ pub fn run(
     config: &GuideConfig,
     config_problems: &[String],
 ) -> Result<Answer, AssistantError> {
+    let repo = descriptor.working_directory.as_path();
+    if name == "code_review.guide_preferences" {
+        let arguments: PreferenceArguments = serde_json::from_value(arguments)
+            .map_err(|error| AssistantError::Invalid(format!("invalid arguments: {error}")))?;
+        return preferences(store, repo, &arguments, config);
+    }
     let arguments: GuideArguments = serde_json::from_value(arguments)
         .map_err(|error| AssistantError::Invalid(format!("invalid arguments: {error}")))?;
-    let repo = descriptor.working_directory.as_path();
     let mut tools = ReviewTools::new(data, store).with_providers(super::remembered_providers());
     let reference = match (&arguments.review, &descriptor.session_id) {
         (Some(review), _) if !review.trim().is_empty() => ReviewRef::Workspace(review.clone()),
@@ -777,5 +808,87 @@ impl Call<'_> {
                 "unknown review tool {name}"
             ))),
         }
+    }
+}
+
+/// Run `code_review.guide_preferences`.
+fn preferences(
+    store: &ReviewStore,
+    repo: &Path,
+    arguments: &PreferenceArguments,
+    config: &GuideConfig,
+) -> Result<Answer, AssistantError> {
+    use bcode_code_review::guide::preferences::{
+        PreferenceScope, add, load, preferences_path, remove, repository_key,
+    };
+    let scope = choice(
+        arguments.scope.as_deref(),
+        "scope",
+        &[
+            ("user", PreferenceScope::User),
+            ("repository", PreferenceScope::Repository),
+        ],
+    )?
+    .unwrap_or_default();
+    let path = preferences_path(store, repo);
+    let key = repository_key(repo);
+    let invalid = |error: bcode_code_review::guide::preferences::PreferenceError| {
+        AssistantError::Invalid(error.to_string())
+    };
+    let message = match arguments.action.as_deref().unwrap_or("get") {
+        "get" => None,
+        "add" => {
+            if !config.learn_preferences {
+                return Ok(Answer {
+                    output: encode(&json!({
+                        "saved": false,
+                        "reason": "guide.learn_preferences is off: the user keeps their guide preferences in guide.instructions themselves; tell them the preference and that they can add it there",
+                    }))?,
+                    is_error: true,
+                });
+            }
+            let text = required(arguments.text.as_ref(), "text")?;
+            let added = add(&path, scope, &key, &text).map_err(invalid)?;
+            Some(if added {
+                format!(
+                    "Saved. Tell the user you saved the preference {text:?} for {} and that they can ask you to remove it.",
+                    scope_label(scope)
+                )
+            } else {
+                format!("{text:?} was already saved for {}.", scope_label(scope))
+            })
+        }
+        "remove" => {
+            let which = required(arguments.text.as_ref(), "text")?;
+            let removed = remove(&path, scope, &key, &which).map_err(invalid)?;
+            Some(format!(
+                "Removed {removed:?} from {}; tell the user.",
+                scope_label(scope)
+            ))
+        }
+        other => {
+            return Err(AssistantError::Invalid(format!(
+                "action must be get, add or remove, not {other:?}"
+            )));
+        }
+    };
+    let saved = load(&path);
+    Ok(Answer::ok(encode(&json!({
+        "message": message,
+        "instructions": config.instructions,
+        "saved": {
+            "user": saved.of(PreferenceScope::User, &key),
+            "repository": saved.of(PreferenceScope::Repository, &key),
+        },
+        "learn_preferences": config.learn_preferences,
+    }))?))
+}
+
+const fn scope_label(
+    scope: bcode_code_review::guide::preferences::PreferenceScope,
+) -> &'static str {
+    match scope {
+        bcode_code_review::guide::preferences::PreferenceScope::User => "every repository",
+        bcode_code_review::guide::preferences::PreferenceScope::Repository => "this repository",
     }
 }

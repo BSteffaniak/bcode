@@ -177,6 +177,12 @@ pub struct GuideConfig {
     /// Agent whose tools and permission rules the guide agents narrow; the review assistant's
     /// when `None`.
     pub base_agent: Option<String>,
+    /// The user's standing preferences for guided reviews (`guide.instructions`), given to the
+    /// review assistant with every message in pages mode; an explicit request overrides them.
+    pub instructions: Option<String>,
+    /// Whether the review assistant may save lasting preferences the user states
+    /// (`guide.learn_preferences`, on by default).
+    pub learn_preferences: bool,
 }
 
 impl Default for GuideConfig {
@@ -204,6 +210,8 @@ impl Default for GuideConfig {
             required_sections: None,
             templates: BTreeMap::new(),
             base_agent: None,
+            instructions: None,
+            learn_preferences: true,
         }
     }
 }
@@ -232,6 +240,8 @@ const KEYS: &[&str] = &[
     "template",
     "required_sections",
     "templates",
+    "instructions",
+    "learn_preferences",
 ];
 
 impl GuideConfig {
@@ -286,11 +296,9 @@ impl GuideConfig {
             0,
             MAX_CONTEXT_BYTES,
         );
-        let mut notes: Option<String> = None;
-        read.set("notes", &mut notes);
-        config.notes = notes
-            .map(|notes| cut(notes.trim(), MAX_NOTES_BYTES))
-            .filter(|notes| !notes.is_empty());
+        config.notes = read.text("notes");
+        config.instructions = read.text("instructions");
+        read.set("learn_preferences", &mut config.learn_preferences);
         read.set("template", &mut config.template);
         read.set("required_sections", &mut config.required_sections);
         let mut base_agent: Option<String> = None;
@@ -358,6 +366,14 @@ impl Reader<'_> {
             return None;
         }
         limit
+    }
+
+    /// Optional text, trimmed and cut to [`MAX_NOTES_BYTES`]; empty reads as none.
+    fn text(&mut self, key: &str) -> Option<String> {
+        let mut text: Option<String> = None;
+        self.set(key, &mut text);
+        text.map(|text| cut(text.trim(), MAX_NOTES_BYTES))
+            .filter(|text| !text.is_empty())
     }
 
     fn set<T: DeserializeOwned>(&mut self, key: &str, target: &mut T) {

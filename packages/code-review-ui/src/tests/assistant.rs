@@ -1262,3 +1262,43 @@ fn home_lists_a_review_the_assistant_created_and_leaves_one_it_deleted() {
     assert_eq!(setup.app().route_name(), RouteName::Home);
     let _ = created;
 }
+
+#[test]
+fn messages_carry_the_users_standing_guide_preferences_without_storing_them() {
+    let guide = bcode_code_review::guide::config::GuideConfig {
+        instructions: Some("Keep pages short.".to_owned()),
+        ..bcode_code_review::guide::config::GuideConfig::default()
+    };
+    let mut setup = setup_with(
+        TestBackend::default().with_guide_config(guide),
+        160,
+        40,
+        true,
+    );
+    let store = setup.backend.services().store().clone();
+    let repo = setup.review.repo_root.clone();
+    let path = bcode_code_review::guide::preferences::preferences_path(&store, &repo);
+    bcode_code_review::guide::preferences::add(
+        &path,
+        bcode_code_review::guide::preferences::PreferenceScope::User,
+        "",
+        "For stacks, a page per pull request",
+    )
+    .expect("saved");
+    setup.scenario.key("ctrl+k");
+    setup.settle();
+    setup.send("walk me through this review");
+    let (_, request) = setup.backend.host().turns().last().cloned().expect("turn");
+    let block = request
+        .context
+        .iter()
+        .find(|block| block.label == "guide preferences")
+        .expect("the preferences block");
+    assert!(block.request_only);
+    assert!(block.text.contains("Keep pages short."), "{}", block.text);
+    assert!(
+        block.text.contains("* For stacks, a page per pull request"),
+        "{}",
+        block.text
+    );
+}

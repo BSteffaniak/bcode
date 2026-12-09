@@ -91,6 +91,7 @@ build_tools = [
     "code_review.guide.plan",
     "code_review.guide.export",
     "code_review.guide_status",
+    "code_review.guide_preferences",
     # Offered by the page plugin: agent-authored HTML pages shown in the transcript and the
     # browser. They write only the session's own page artifacts, so plan keeps them too.
     "page_create",
@@ -167,6 +168,7 @@ plan_disabled_tools = [
     "code_review.delete_review",
     "code_review.guide.start",
     "code_review.guide.write",
+    "code_review.guide_preferences",
     "feedback.record",
     "feedback.triage",
     "feedback.set_status",

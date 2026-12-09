@@ -161,8 +161,10 @@ impl Category {
     }
 }
 
-/// The guide category's tools in pages mode: writing pages and running sub-agents.
-pub const PAGE_GUIDE_TOOLS: [&str; 8] = [
+/// The guide category's tools in pages mode: writing pages, running sub-agents, and saving
+/// the user's lasting guide preferences.
+pub const PAGE_GUIDE_TOOLS: [&str; 9] = [
+    "code_review.guide_preferences",
     "page_create",
     "page_update",
     "page_open",

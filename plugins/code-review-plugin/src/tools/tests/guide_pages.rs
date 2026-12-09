@@ -388,3 +388,52 @@ fn guide_status_lists_pages_link_results_and_the_hunks_no_page_links() {
         "{coverage}"
     );
 }
+
+#[test]
+fn guide_preferences_are_saved_listed_and_removed_unless_learning_is_off() {
+    let mut harness = Harness::new();
+    harness.bind(SESSION);
+    let saved = harness.json(
+        "code_review.guide_preferences",
+        &json!({"action": "add", "text": "For stacks, write a page per pull request"}),
+        SESSION,
+    );
+    assert!(
+        saved["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Tell the user"),
+        "{saved}"
+    );
+    assert_eq!(
+        saved["saved"]["user"][0],
+        "For stacks, write a page per pull request"
+    );
+    harness.json(
+        "code_review.guide_preferences",
+        &json!({"action": "add", "scope": "repository", "text": "Start with a worked example"}),
+        SESSION,
+    );
+    let got = harness.json("code_review.guide_preferences", &json!({}), SESSION);
+    assert_eq!(
+        got["saved"]["repository"][0], "Start with a worked example",
+        "{got}"
+    );
+    assert_eq!(got["learn_preferences"], true);
+    let removed = harness.json(
+        "code_review.guide_preferences",
+        &json!({"action": "remove", "text": "1"}),
+        SESSION,
+    );
+    assert_eq!(removed["saved"]["user"], json!([]), "{removed}");
+
+    harness.guide = Some(json!({"learn_preferences": false, "instructions": "Keep pages short."}));
+    let refused = harness.call(
+        "code_review.guide_preferences",
+        &json!({"action": "add", "text": "Use diagrams"}),
+        SESSION,
+    );
+    assert!(refused.is_error, "{}", refused.output);
+    let got = harness.json("code_review.guide_preferences", &json!({}), SESSION);
+    assert_eq!(got["instructions"], "Keep pages short.", "{got}");
+}

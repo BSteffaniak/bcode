@@ -904,6 +904,8 @@ notes = "We care most about backwards compatibility of the wire format."
 template = "default"           # default | explain | freeform | <name>
 required_sections = ["purpose", "before_after", "how_it_works", "key_concepts", "scope", "reading_order"]
 # base_agent = "build"         # agent the guide agents narrow; the assistant's base_agent when unset
+instructions = "For stacks, write a page per pull request."  # standing preferences (pages mode)
+learn_preferences = true       # the assistant may save lasting preferences the user states
 
 [plugins.config."bcode.code_review".guide.templates.security]
 extends = "default"
@@ -917,7 +919,9 @@ Configuration layers as usual (global, then project). Each entry is read on its 
 (`guide::config`): an invalid one, or an unknown key, is reported and its default used, so one
 typo never disables guides. Bounds: 64 context files and directories, 64 context files read in
 all (a directory's files as the working tree lists them, tracked and untracked, not ignored),
-1 MiB of context content, 16 KiB of notes, 64 templates of 32 sections each.
+1 MiB of context content, 16 KiB of notes (and of `instructions`), 64 templates of 32 sections
+each. `instructions` and saved preferences are described in
+[Agent-Authored Guides](agent-authored-guides.md#preferences).
 
 Context files and directories are confined to the repository (relative paths, no `..`, and a
 symbolic link must not lead outside it) and declared as reads, so path rules apply. Files are read

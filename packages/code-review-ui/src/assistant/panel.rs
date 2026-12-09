@@ -454,6 +454,9 @@ pub struct Assistant {
     children: BTreeMap<String, super::delegates::ChildLink>,
     /// The conversation [`Self::children`] are of.
     children_of: Option<String>,
+    /// Where the repository's saved guide preferences live, and its key in them (looked up
+    /// once).
+    preferences_at: std::cell::OnceCell<(std::path::PathBuf, String)>,
     /// A message to send again with a fresh snapshot (its request-only context was lost).
     resend: Option<(String, TurnRequest)>,
     /// The connection providing the app's tools and agent profile, once asked for.
@@ -557,6 +560,7 @@ impl Assistant {
             delegates: AgentStreams::default(),
             children: BTreeMap::new(),
             children_of: None,
+            preferences_at: std::cell::OnceCell::new(),
             resend: None,
             tools: None,
             tools_asked: false,
@@ -1354,7 +1358,36 @@ impl Assistant {
                     ..super::context::ViewContext::default()
                 });
         context.detached = !self.context_attached();
-        context.blocks()
+        let mut blocks = context.blocks();
+        blocks.extend(self.preferences_block());
+        blocks
+    }
+
+    /// The user's standing guide preferences (`guide.instructions` and saved ones), for a
+    /// message in pages mode, when there are any. Request-only: each message carries the
+    /// current preferences, and the conversation's stored history does not repeat them.
+    fn preferences_block(&self) -> Option<ContextBlock> {
+        use bcode_code_review::guide::preferences;
+        let guide = self.services.guide_config();
+        if guide.mode != bcode_code_review::guide::config::GuideMode::Pages {
+            return None;
+        }
+        let (path, key) = self.preferences_at.get_or_init(|| {
+            (
+                preferences::preferences_path(self.services.store(), &self.repo),
+                preferences::repository_key(&self.repo),
+            )
+        });
+        let text = preferences::standing_block(
+            guide.instructions.as_deref(),
+            &preferences::load(path),
+            key,
+        )?;
+        Some(ContextBlock {
+            label: "guide preferences".to_owned(),
+            text,
+            request_only: true,
+        })
     }
 
     /// Send the input's text from `place`.
