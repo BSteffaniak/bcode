@@ -10,7 +10,7 @@ use crate::{PageCancellation, PageEngineConfig, PageLayoutWorker};
 
 const MERMAID: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/tests/libraries/mermaid-10.9.1.min.js"
+    "/../libraries/mermaid-10.9.1.min.js"
 );
 const MERMAID_PATH: &str = "ext/5d2c0a9e7f11-mermaid.min.js";
 

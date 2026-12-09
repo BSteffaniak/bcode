@@ -9,6 +9,8 @@
 //!   [`MAX_CACHED_LIBRARY_BYTES`] (least recently used first out), so a library used by many
 //!   pages is read once. The script engine compiles a library once per process too: its
 //!   bytecode cache is keyed by the exact source, which the digest identifies.
+//! * **Built-in libraries.** A library whose digest is one Bcode ships
+//!   ([`bcode_page::builtin`]) loads from the binary, with no reader, session or artifact.
 //! * **Resolution.** The engine asks for a page's assets by URL under the page's document
 //!   base; [`PageLibraries`] answers for the libraries registered for that base.
 
@@ -205,7 +207,8 @@ impl PageLibraries {
     ) -> Result<BTreeMap<String, LoadedLibrary>, String> {
         let mut out = BTreeMap::new();
         for library in &page.libraries {
-            if library.asset.byte_len > self.max_library_bytes {
+            let builtin = bcode_page::builtin::by_digest(&library.asset.digest.0).is_some();
+            if !builtin && library.asset.byte_len > self.max_library_bytes {
                 return Err(format!(
                     "library {} is larger than {} bytes ([page.limits] library_mb)",
                     library.path, self.max_library_bytes
@@ -216,6 +219,10 @@ impl PageLibraries {
                 return Err(format!("library {} has an invalid digest", library.path));
             }
             let bytes = if let Some(bytes) = Self::cached(&digest.0) {
+                bytes
+            } else if let Some(builtin) = bcode_page::builtin::by_digest(&digest.0) {
+                let bytes: Arc<[u8]> = Arc::from(builtin.bytes);
+                lock(shared_cache()).insert(digest.0.clone(), Arc::clone(&bytes));
                 bytes
             } else {
                 let bytes: Arc<[u8]> = self.read(session, page, &library.path, digest)?.into();

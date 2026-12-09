@@ -798,10 +798,14 @@ pub fn bridge_href(element: &BridgeElement) -> Option<String> {
     }
 }
 
-struct BridgeLinks;
+#[derive(Default)]
+struct BridgeLinks(crate::components::Components);
 
 impl BridgeRewriter for BridgeLinks {
     fn start(&mut self, element: &BridgeElement) -> Option<String> {
+        if let Some(markup) = self.0.start(element) {
+            return Some(markup);
+        }
         let mut out = String::new();
         let href = bridge_href(element);
         out.push_str(if href.is_some() {
@@ -819,6 +823,9 @@ impl BridgeRewriter for BridgeLinks {
     }
 
     fn end(&mut self, element: &BridgeElement) -> Option<String> {
+        if let Some(markup) = self.0.end(element) {
+            return Some(markup);
+        }
         Some(if bridge_href(element).is_some() {
             "</a>".to_owned()
         } else {
@@ -830,14 +837,14 @@ impl BridgeRewriter for BridgeLinks {
 /// `html` with its bridge elements (`bc-*`) as plain HTML.
 ///
 /// Citations and file references become `bcode://` links ([`bridge_href`]) around their
-/// content and other bridge elements spans, so a page shown outside a review keeps their text
-/// and links.
+/// content, [components](crate::components) expand, and other bridge elements become spans, so
+/// a page shown outside a review keeps their text and links.
 #[must_use]
 pub fn link_bridge(html: &str) -> String {
     if !html.contains("<bc-") && !html.contains("<BC-") {
         return html.to_owned();
     }
-    rewrite_bridge(html, &mut BridgeLinks)
+    rewrite_bridge(html, &mut BridgeLinks::default())
 }
 
 /// Text content and title of a document.

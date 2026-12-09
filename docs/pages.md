@@ -123,9 +123,13 @@ after approval.
   (images, media) inlined: pages larger than that show their fallback text in the transcript
   and render in the browser view and exports. A library over `[page.limits] library_mb` is
   not fetched. The terminal runs classic scripts, not `type=module` scripts; use UMD builds.
-* **Mermaid.** Use the UMD build
-  `https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js` (about 3.3 MB) and render
-  explicitly; node labels (HTML in `<foreignObject>`) are drawn as SVG text in the terminal:
+* **Mermaid.** Bcode ships Mermaid 10.9.1: a `<pre class="mermaid">` block (or a
+  `<bc-diagram type="mermaid">`) is drawn as SVG before the page loads, offline, with no fetch,
+  approval or page script, in the terminal theme's colors (see [Styles and
+  components](#styles-and-components)). To drive Mermaid from a page's own script instead, use
+  the UMD build `https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js` (about 3.3 MB)
+  and render explicitly; node labels (HTML in `<foreignObject>`) are drawn as SVG text in the
+  terminal:
 
   ```html
   <div id="diagram"></div>
@@ -139,6 +143,24 @@ after approval.
 * **Testing.** Debug builds also admit plain `http` to loopback hosts when
   `BCODE_PAGE_LOOPBACK_HTTP=1`, so end-to-end tests can serve resources locally. Release
   builds ignore it.
+
+## Styles and components
+
+* **Base stylesheet.** A page that brings no styles of its own (no `<style>`, stylesheet link
+  or `style` attribute) is laid out in the terminal with Bcode's base stylesheet in the
+  transcript theme's markdown colors (`bcode_page::style`): bordered tables with a header band,
+  striped rows and top-aligned cells, links in the theme's link color, code on the code-block
+  surface, styled lists, definition lists, quotes and headings. Its rules have no specificity
+  (`:where(...)`), so an author's rule always wins. Guide sections always get it.
+* **Components.** `bc-*` components expand to plain HTML the base stylesheet draws, in pages
+  and guide sections alike: `<bc-flow>` (boxes and arrows), `<bc-before-after>`,
+  `<bc-timeline>`, `<bc-stack-map>`, `<bc-callout>`, `<bc-impact>` and `<bc-diagram>`
+  (`bcode_page::components`; see [Guided Review](code-review-guide.md#html-sections) for their
+  markup).
+* **Diagrams.** With graphics, `<pre class="mermaid">` and `<div class="mermaid">` blocks are
+  drawn by the built-in Mermaid on the layout worker, cached by source and theme; without
+  graphics they show their source. A diagram Mermaid cannot draw keeps its source, captioned
+  with the reason.
 
 ## Scripts and the `bcode` bridge
 

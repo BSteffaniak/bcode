@@ -169,10 +169,10 @@ Backend specifics (`blitz`, `quickjs`, rasterizers):
     bundled: loading system fonts took about 1 s.
   * **Large libraries.** Compiled bytecode is cached per bundle hash (Mermaid takes about 3.6 s
     just to evaluate). The CPU interrupt budget applies per tick, not as a runtime-wide deadline.
-  * **Mermaid inside pages** needs HTML layout inside SVG `<foreignObject>`, plus DOMPurify's
-    document-creation APIs. This is the long pole of the conformance corpus. Until it lands,
-    Mermaid in pages degrades to the host's existing Mermaid renderer. Markdown Mermaid already
-    works.
+  * **Mermaid inside pages** runs from a page's own library, and Bcode also ships Mermaid
+    10.9.1 as a built-in library (`bcode_page::builtin`): the page engine draws `<pre
+    class="mermaid">` blocks, `<bc-diagram>` and markdown fences in guides and the transcript
+    with it, offline, before a page loads (`bcode_page_engine::diagrams`).
   * **Isolation.** Each document runs on its own worker thread. QuickJS has a memory limit and an
     interrupt handler for CPU time. A crash or panic is caught and reported as an error snapshot,
     with the static render as fallback. There is no filesystem or process access.

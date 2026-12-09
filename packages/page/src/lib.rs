@@ -8,12 +8,16 @@
 //! This crate is renderer-neutral. Terminal rendering lives at the TUI boundary
 //! (`bmux_html_view`), browser serving in the page plugin.
 
+pub mod builtin;
+pub mod components;
+pub mod diagrams;
 pub mod fence;
 #[cfg(feature = "fetch")]
 pub mod fetch;
 pub mod html;
 pub mod resources;
 pub mod store;
+pub mod style;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

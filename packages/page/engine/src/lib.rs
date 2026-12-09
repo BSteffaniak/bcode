@@ -11,6 +11,8 @@
 //!   rasterizes its image islands when the terminal shows images. Hosts call it off the draw
 //!   path. Engine panics are caught by the engine and reported as error snapshots; the worker
 //!   keeps their messages out of the terminal.
+//! * **Diagrams.** With graphics, a page's Mermaid blocks are drawn to SVG by the built-in
+//!   Mermaid before it loads ([`diagrams`]), cached by content.
 //! * **Libraries.** Fetched scripts and stylesheets a page references by digest load through
 //!   [`libraries::PageLibraries`] (the host's [`libraries::LibraryReader`], verified, cached
 //!   for the process within a memory budget) before the page loads, off the draw path.
@@ -30,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use bcode_page_models::PageRef;
 
+pub mod diagrams;
 pub mod libraries;
 pub mod live;
 
@@ -67,9 +70,12 @@ struct WorkerInner {
     /// Loaded documents by render key, with their document base.
     documents: Mutex<Vec<(String, String, Arc<bmux_html::Document>)>>,
     libraries: Arc<libraries::PageLibraries>,
+    diagrams: Arc<diagrams::DiagramRenderer>,
     config: PageEngineConfig,
     storage: Arc<live::PageStorage>,
     session: Mutex<Option<bcode_session_models::SessionId>>,
+    /// The host theme's palette: pages without their own styles get the base stylesheet.
+    palette: Mutex<Option<bcode_page::style::PagePalette>>,
     /// Origin of document time (ticks and wakes).
     epoch: Instant,
 }
@@ -154,14 +160,21 @@ impl PageLayoutWorker {
             ))
             .with_console(Arc::new(live::LogConsole))
             .with_storage(Arc::clone(&storage) as Arc<dyn bmux_html::StorageHook>);
+        let diagrams = Arc::new(diagrams::DiagramRenderer::new(
+            engine.clone(),
+            Arc::clone(&libraries),
+            config.limits,
+        ));
         Self {
             inner: Arc::new(WorkerInner {
                 engine,
                 documents: Mutex::new(Vec::new()),
                 libraries,
+                diagrams,
                 config,
                 storage,
                 session: Mutex::new(None),
+                palette: Mutex::new(None),
                 epoch: Instant::now(),
             }),
         }
@@ -179,6 +192,13 @@ impl PageLayoutWorker {
             .inner
             .libraries
             .set_reader(self.inner.libraries.reader());
+        worker.set_palette(
+            self.inner
+                .palette
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        );
         worker
     }
 
@@ -325,12 +345,56 @@ impl PageLayoutWorker {
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
-        let document = self.document(page)?;
+        let page = self.prepared(page, dark, graphics);
+        let document = self.document(&page)?;
         let rendering = self.render_document(&document, width, dark, graphics, cancellation);
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
         Ok(rendering)
+    }
+
+    /// Style pages that bring no styles of their own with the base stylesheet in `palette`
+    /// (the host theme's colors), from now on; `None` lays them out as written.
+    pub fn set_palette(&self, palette: Option<bcode_page::style::PagePalette>) {
+        *self
+            .inner
+            .palette
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = palette;
+    }
+
+    /// `page` as it is laid out: without styles of its own, with the base stylesheet in the
+    /// host's palette ([`Self::set_palette`]); with graphics, its diagram blocks drawn by the
+    /// built-in Mermaid ([`diagrams`]); without, its diagram sources show as text.
+    #[must_use]
+    pub fn prepared(&self, page: &PageRef, dark: bool, graphics: bool) -> Arc<PageRef> {
+        let palette = self
+            .inner
+            .palette
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let page = match (palette, page.html.as_deref()) {
+            (Some(palette), Some(html)) if !bcode_page::style::has_own_css(html) => {
+                let styled = bcode_page::style::apply(html, &palette);
+                let mut page = page.clone();
+                page.html_digest = bcode_page::sha256_hex(styled.as_bytes());
+                page.html = Some(styled);
+                Arc::new(page)
+            }
+            _ => Arc::new(page.clone()),
+        };
+        if !graphics {
+            return page;
+        }
+        self.inner.diagrams.expand(&page, dark)
+    }
+
+    /// The renderer of diagram blocks.
+    #[must_use]
+    pub fn diagrams(&self) -> &diagrams::DiagramRenderer {
+        &self.inner.diagrams
     }
 
     /// Lay a loaded document out `width` cells wide and rasterize its islands when `graphics`

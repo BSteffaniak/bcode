@@ -403,7 +403,8 @@ impl PageLayoutWorker {
             error: None,
             target,
         };
-        let document = match self.document(&outcome.target.page) {
+        let page = self.prepared(&outcome.target.page, dark, graphics);
+        let document = match self.document(&page) {
             Ok(document) => document,
             Err(error) => {
                 outcome.error = Some(error);
