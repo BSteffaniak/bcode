@@ -208,7 +208,7 @@ capability              = "mutating"
 explicit_grant_required = true
 
 [concurrency]
-max  = 8
+max  = 64
 type = "limited"
 
 [runtime]

@@ -354,6 +354,22 @@ pub fn forget(state: &ServerState, session_id: SessionId) {
     }
 }
 
+/// The reasoning a delegated child starts with: the parent session's effort and summary, so a
+/// sub-agent works as hard as the conversation that started it. A child that names a model of
+/// its own gets that model's defaults.
+fn child_reasoning(
+    parent: &crate::SessionModelSelection,
+    explicit_model: bool,
+) -> Option<Box<bcode_session_models::TurnReasoningOptions>> {
+    if explicit_model || (parent.reasoning_effort.is_none() && parent.reasoning_summary.is_none()) {
+        return None;
+    }
+    Some(Box::new(bcode_session_models::TurnReasoningOptions {
+        effort: parent.reasoning_effort.clone(),
+        summary: parent.reasoning_summary.clone(),
+    }))
+}
+
 /// Execution options for a delegated child turn: interactions surface in the parent's view.
 fn execution_options(
     caller: SessionId,
@@ -587,7 +603,10 @@ async fn delegate(
         })?),
         None => None,
     };
-    let request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
+    let explicit_model = input.model.is_some();
+    let mut request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
+    let selection = crate::session_model_selection(state, caller.session_id).await;
+    request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
     let runtime = crate::delegation_runtime_context(state, caller.session_id).await;
     let spawned = Box::pin(crate::session_spawning::spawn_delegated(
         state, runtime, request,
@@ -1138,6 +1157,21 @@ pub async fn cancel_turn_dependents(state: &ServerState, parent: SessionId, turn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_inherit_the_parents_reasoning_unless_they_choose_a_model() {
+        let parent = crate::SessionModelSelection {
+            reasoning_effort: Some("xhigh".to_owned()),
+            ..crate::SessionModelSelection::default()
+        };
+        let inherited = child_reasoning(&parent, false).expect("inherited");
+        assert_eq!(inherited.effort.as_deref(), Some("xhigh"));
+        assert_eq!(child_reasoning(&parent, true), None);
+        assert_eq!(
+            child_reasoning(&crate::SessionModelSelection::default(), false),
+            None
+        );
+    }
 
     #[test]
     fn inherited_bypass_requires_the_parent_to_bypass() {

@@ -35,6 +35,19 @@ pub struct HarnessPlugin;
 
 impl RustPlugin for HarnessPlugin {
     fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        self.register_commands_concurrent(registrar)
+    }
+
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        self.invoke_service_concurrent(context)
+    }
+}
+
+/// Calls run side by side: the plugin holds no state, and a call that waits (a
+/// `harness.wait` blocking until children finish, a delegation's admission round trip) must
+/// never hold up another session's or the same turn's other harness calls.
+impl ConcurrentRustPlugin for HarnessPlugin {
+    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
         for operation in OPERATIONS {
             let id = format!("harness.{operation}");
             registrar.register(&CommandContribution {
@@ -57,7 +70,7 @@ impl RustPlugin for HarnessPlugin {
         Ok(())
     }
 
-    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         match (
             context.request.interface_id.as_str(),
             context.request.operation.as_str(),
@@ -143,4 +156,4 @@ pub(crate) fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
 }
 
 // One declaration serves bundled and native packaging; implementations export no ABI symbols.
-bcode_plugin_sdk::define_plugin!(serial HarnessPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::define_plugin!(concurrent HarnessPlugin, include_str!("../bcode-plugin.toml"));
