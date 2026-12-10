@@ -18,6 +18,9 @@
 //!   for the process within a memory budget) before the page loads, off the draw path.
 //! * **Policy.** A page's own policy and `[page]` configuration decide whether its scripts run
 //!   ([`PageEngineConfig`]); the terminal installs no network resolver.
+//! * **Streaming pages.** A page still being written lays out through
+//!   [`PageLayoutWorker::layout_streaming`]: one reconciled document per stream, no scripts, no
+//!   network ([`streaming`]).
 //! * **Live pages.** [`live`] holds the engine hooks (the `bcode` bridge, console, storage),
 //!   live jobs (input, ticks, activations, re-layout) and a [`live::LiveScheduler`] that keeps
 //!   one bounded job running at a time for a host.
@@ -35,8 +38,10 @@ use bcode_page_models::PageRef;
 pub mod diagrams;
 pub mod libraries;
 pub mod live;
+pub mod streaming;
 
 pub use live::PageEngineConfig;
+pub use streaming::StreamingLayout;
 
 /// Most loaded page documents kept for re-layout at other widths.
 pub const MAX_CACHED_DOCUMENTS: usize = 8;
@@ -78,6 +83,8 @@ struct WorkerInner {
     palette: Mutex<Option<bcode_page::style::PagePalette>>,
     /// Origin of document time (ticks and wakes).
     epoch: Instant,
+    /// Documents of pages still being written, by stream key.
+    streams: streaming::Streams,
 }
 
 /// Lays pages out and runs them with the `bmux_html` engine, outside drawing.
@@ -176,6 +183,7 @@ impl PageLayoutWorker {
                 session: Mutex::new(None),
                 palette: Mutex::new(None),
                 epoch: Instant::now(),
+                streams: streaming::Streams::default(),
             }),
         }
     }
@@ -407,13 +415,34 @@ impl PageLayoutWorker {
         graphics: bool,
         cancellation: &PageCancellation,
     ) -> PageRendering {
+        self.render_with(
+            |viewport| document.layout(viewport),
+            |island, size| document.rasterize(island, size),
+            (width, dark, graphics),
+            cancellation,
+        )
+    }
+
+    /// Lay a document out through `layout` `width` cells wide and rasterize its islands
+    /// through `rasterize` when `graphics`.
+    fn render_with(
+        &self,
+        layout: impl FnOnce(bmux_html::models::Viewport) -> Arc<bmux_html::models::LayoutSnapshot>,
+        rasterize: impl Fn(
+            bmux_html::models::IslandId,
+            bmux_html::models::PixelSize,
+        )
+            -> Result<bmux_html::models::RasterImage, bmux_html::models::HtmlError>,
+        (width, dark, graphics): (u16, bool, bool),
+        cancellation: &PageCancellation,
+    ) -> PageRendering {
         use bmux_html::models::{CellPixels, ColorScheme, IslandSource, PixelSize, Viewport};
         let scheme = if dark {
             ColorScheme::Dark
         } else {
             ColorScheme::Light
         };
-        let snapshot = document.layout(
+        let snapshot = layout(
             Viewport::new(width.max(1), VIEWPORT_ROWS)
                 .with_color_scheme(scheme)
                 .with_cell_px(CellPixels::DEFAULT),
@@ -436,7 +465,7 @@ impl PageLayoutWorker {
                     ),
                     self.inner.config.limits.island_max_px,
                 );
-                if let Ok(raster) = document.rasterize(island.id, size) {
+                if let Ok(raster) = rasterize(island.id, size) {
                     rasters.insert(island.id, raster);
                 }
             }
@@ -445,6 +474,101 @@ impl PageLayoutWorker {
             snapshot,
             rasters: Arc::new(rasters),
         }
+    }
+
+    /// Lay out the page of stream `key` from `html`, the sanitized source written so far,
+    /// `width` cells wide, waiting so layouts of the stream start at least `interval` apart.
+    ///
+    /// The stream keeps one document from its first layout to [`Self::finalize_streaming`];
+    /// each layout reconciles it with the new source. The page runs no scripts, loads nothing
+    /// and shows its diagram blocks as placeholders; without styles of its own it gets the
+    /// base stylesheet like a complete page ([`Self::prepared`]). Call it off the draw path:
+    /// it may wait up to `interval`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request was cancelled or the stream's document cannot be
+    /// created or updated. Layout failures and engine crashes return an error snapshot.
+    pub fn layout_streaming(
+        &self,
+        key: &str,
+        html: &str,
+        (width, dark, graphics): (u16, bool, bool),
+        interval: Duration,
+        cancellation: &PageCancellation,
+    ) -> Result<StreamingLayout, String> {
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let streams = &self.inner.streams;
+        let (number, document, job) = streams.request(key, || {
+            self.inner
+                .engine
+                .load_streaming(
+                    Some(&streaming::stream_base(key)),
+                    streaming::stream_policy(self.inner.config.limits),
+                )
+                .map_err(|error| error.to_string())
+        })?;
+        let _job = job.lock().unwrap_or_else(PoisonError::into_inner);
+        if !streams.is_latest(key, number) {
+            return Ok(StreamingLayout::Superseded);
+        }
+        let wait = streams.wait(key, interval);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+            if !streams.is_latest(key, number) {
+                return Ok(StreamingLayout::Superseded);
+            }
+        }
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        streams.started(key);
+        document
+            .update(&self.streaming_source(html))
+            .map_err(|error| error.to_string())?;
+        let rendering = self.render_with(
+            |viewport| document.layout(viewport),
+            |island, size| document.rasterize(island, size),
+            (width, dark, graphics),
+            cancellation,
+        );
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        Ok(StreamingLayout::Laid(rendering))
+    }
+
+    /// The source a streaming page lays out: with the base stylesheet when it has no styles
+    /// of its own, and its diagram blocks as placeholders.
+    fn streaming_source(&self, html: &str) -> String {
+        let palette = self
+            .inner
+            .palette
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let html = match palette {
+            Some(palette) if !bcode_page::style::has_own_css(html) => {
+                bcode_page::style::apply(html, &palette)
+            }
+            _ => html.to_owned(),
+        };
+        bcode_page::diagrams::placeholders(&html)
+    }
+
+    /// Drop the document of stream `key` (its page is complete, or was abandoned). Returns
+    /// whether the stream existed.
+    #[must_use = "whether the stream existed"]
+    pub fn finalize_streaming(&self, key: &str) -> bool {
+        self.inner.streams.remove(key)
+    }
+
+    /// Number of streaming documents kept.
+    #[must_use]
+    pub fn streaming_documents(&self) -> usize {
+        self.inner.streams.len()
     }
 }
 

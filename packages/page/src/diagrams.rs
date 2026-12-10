@@ -201,6 +201,57 @@ pub fn replace(html: &str, drawn: &[Drawn]) -> String {
     )
 }
 
+struct Placeholders<'b> {
+    blocks: &'b [DiagramBlock],
+    next: usize,
+}
+
+impl Visitor for Placeholders<'_> {
+    fn start_tag(&mut self, tag: &mut Tag) -> Decision {
+        if !is_mermaid(tag) || tag.self_closing {
+            return Decision::Keep;
+        }
+        let rows = self
+            .blocks
+            .get(self.next)
+            .map_or(PLACEHOLDER_MIN_ROWS, |block| {
+                block
+                    .source
+                    .lines()
+                    .count()
+                    .clamp(PLACEHOLDER_MIN_ROWS, PLACEHOLDER_MAX_ROWS)
+            });
+        self.next += 1;
+        Decision::Replace(format!(
+            "<figure class=\"bc-diagram bc-diagram-pending\" style=\"height:{rows}em;\
+             border:1px dashed;margin:0\"><figcaption>Diagram…</figcaption></figure>"
+        ))
+    }
+}
+
+/// Fewest rows a diagram placeholder takes.
+const PLACEHOLDER_MIN_ROWS: usize = 3;
+/// Most rows a diagram placeholder takes.
+const PLACEHOLDER_MAX_ROWS: usize = 16;
+
+/// `html` with each diagram block ([`find`]) replaced by a placeholder box sized by its
+/// source's line count, for a page still being written: diagrams are drawn only once the
+/// page is complete.
+#[must_use]
+pub fn placeholders(html: &str) -> String {
+    let blocks = find(html);
+    if blocks.is_empty() {
+        return html.to_owned();
+    }
+    rewrite(
+        html,
+        &mut Placeholders {
+            blocks: &blocks,
+            next: 0,
+        },
+    )
+}
+
 /// One run of a markdown body: markdown, or a ```` ```mermaid ```` fence's source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownRun {
@@ -283,6 +334,18 @@ pub fn block_html(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholders_replace_complete_and_unclosed_diagram_blocks() {
+        let html = "<p>a</p><pre class=\"mermaid\">graph TD\nA-->B</pre><p>b</p>\
+                    <pre class=\"mermaid\">graph LR\nX-->Y\nY-->Z\nZ-->W\nW-->V";
+        let out = super::placeholders(html);
+        assert_eq!(out.matches("bc-diagram-pending").count(), 2, "{out}");
+        assert!(!out.contains("A-->B") && !out.contains("X-->Y"), "{out}");
+        assert!(out.contains("height:5em"), "{out}");
+        assert!(out.contains("<p>b</p>"), "{out}");
+        assert_eq!(super::placeholders("<p>none</p>"), "<p>none</p>");
+    }
+
     use super::*;
 
     #[test]
