@@ -13,6 +13,7 @@ pub mod composer;
 pub mod harness;
 pub mod interaction_controller;
 pub mod keymap;
+pub mod partial_json;
 pub mod tui_selection;
 pub mod tui_visual;
 

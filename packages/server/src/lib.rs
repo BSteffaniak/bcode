@@ -22846,6 +22846,8 @@ struct ToolRequestDraftPresentation {
     schema: String,
     schema_version: u32,
     placement: bcode_session_models::ToolContributionPlacement,
+    /// Keep the first bytes of long arguments instead of the latest.
+    keep_prefix: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -22866,6 +22868,8 @@ struct ToolArgumentStreamProgress {
     pending_offset: usize,
     pending_checkpoint: bool,
     truncated: bool,
+    /// Keep the first bytes of long arguments instead of the latest.
+    keep_prefix: bool,
 }
 
 #[derive(Debug, Default)]
@@ -23058,6 +23062,7 @@ impl ModelStreamProgress {
                 schema: "bcode.tool.request-draft".to_owned(),
                 schema_version: 0,
                 placement: bcode_session_models::ToolContributionPlacement::Request,
+                keep_prefix: false,
             },
         );
     }
@@ -23074,6 +23079,7 @@ impl ModelStreamProgress {
             schema,
             schema_version,
             placement,
+            keep_prefix,
         } = presentation;
         let generation = self
             .generations
@@ -23099,6 +23105,7 @@ impl ModelStreamProgress {
                 pending_offset: 0,
                 pending_checkpoint: false,
                 truncated: false,
+                keep_prefix,
             },
         );
     }
@@ -23121,6 +23128,29 @@ impl ModelStreamProgress {
             return;
         };
         active.argument_bytes = active.argument_bytes.saturating_add(delta.len());
+        if active.keep_prefix {
+            // The preview keeps the first bytes; once it is full the rest is only counted,
+            // and one checkpoint reports the truncation.
+            let room = Self::MAX_TOOL_REQUEST_DRAFT_PREVIEW_BYTES
+                .saturating_sub(active.retained_preview.len());
+            let mut kept = delta.len().min(room);
+            while !delta.is_char_boundary(kept) {
+                kept -= 1;
+            }
+            if kept < delta.len() && !active.truncated {
+                active.truncated = true;
+                active.pending_checkpoint = true;
+            }
+            let kept = &delta[..kept];
+            if !kept.is_empty() && !active.pending_checkpoint {
+                if active.pending_text.is_empty() {
+                    active.pending_offset = active.retained_preview.len();
+                }
+                active.pending_text.push_str(kept);
+            }
+            active.retained_preview.push_str(kept);
+            return;
+        }
         active.retained_preview.push_str(delta);
         if active.retained_preview.len() > Self::MAX_TOOL_REQUEST_DRAFT_PREVIEW_BYTES {
             let overflow = active
@@ -27997,16 +28027,19 @@ async fn handle_provider_turn_event_inner(
                                 presentation.request_draft_schema.clone(),
                                 presentation.request_draft_schema_version,
                                 bcode_session_models::ToolContributionPlacement::Request,
+                                presentation.request_draft_retention
+                                    == bcode_plugin::PluginRequestDraftRetention::Prefix,
                             )
                         });
-                let (producer_plugin_id, schema, schema_version, placement) = presentation
-                    .unwrap_or_else(|| {
+                let (producer_plugin_id, schema, schema_version, placement, keep_prefix) =
+                    presentation.unwrap_or_else(|| {
                         let producer_plugin_id = pinned_tool_producer(state, outcome, &name);
                         (
                             producer_plugin_id,
                             "bcode.tool.request-draft".to_owned(),
                             0,
                             bcode_session_models::ToolContributionPlacement::Request,
+                            false,
                         )
                     });
                 stream_progress.start_tool_call_with_presentation(
@@ -28018,6 +28051,7 @@ async fn handle_provider_turn_event_inner(
                         schema,
                         schema_version,
                         placement,
+                        keep_prefix,
                     },
                 );
                 if let Some(draft) =
@@ -28343,9 +28377,11 @@ async fn handle_provider_turn_event_inner(
                             presentation.request_draft_schema.clone(),
                             presentation.request_draft_schema_version,
                             bcode_session_models::ToolContributionPlacement::Request,
+                            presentation.request_draft_retention
+                                == bcode_plugin::PluginRequestDraftRetention::Prefix,
                         )
                     });
-            let (producer_plugin_id, schema, schema_version, placement) = presentation
+            let (producer_plugin_id, schema, schema_version, placement, keep_prefix) = presentation
                 .unwrap_or_else(|| {
                     let producer_plugin_id = pinned_tool_producer(state, outcome, &name);
                     (
@@ -28353,6 +28389,7 @@ async fn handle_provider_turn_event_inner(
                         "bcode.tool.request-draft".to_owned(),
                         0,
                         bcode_session_models::ToolContributionPlacement::Request,
+                        false,
                     )
                 });
             stream_progress.start_tool_call_with_presentation(
@@ -28364,6 +28401,7 @@ async fn handle_provider_turn_event_inner(
                     schema,
                     schema_version,
                     placement,
+                    keep_prefix,
                 },
             );
             if let Some(draft) = stream_progress.tool_request_draft_start_event(turn_id, &call_id) {
@@ -62637,6 +62675,7 @@ library = "test"
                 schema: "bcode.filesystem.request-draft.write".to_owned(),
                 schema_version: 1,
                 placement: bcode_session_models::ToolContributionPlacement::Request,
+                keep_prefix: false,
             },
         );
 
@@ -62662,6 +62701,53 @@ library = "test"
     }
 
     #[test]
+    fn keep_prefix_drafts_keep_their_start_and_report_truncation_once() {
+        let mut progress = ModelStreamProgress::default();
+        progress.start_tool_call_with_presentation(
+            None,
+            "call-page".to_owned(),
+            "page_create".to_owned(),
+            ToolRequestDraftPresentation {
+                producer_plugin_id: Some("bcode.page".to_owned()),
+                schema: "bcode.page.request-draft".to_owned(),
+                schema_version: 1,
+                placement: bcode_session_models::ToolContributionPlacement::Request,
+                keep_prefix: true,
+            },
+        );
+        let head = r#"{"title":"T","html":"<head><style>p{}</style></head>"#;
+        progress.record_tool_call_delta("call-page", head);
+        let first = progress
+            .take_tool_request_draft_event("turn-1", "call-page")
+            .expect("head");
+        assert!(matches!(
+            &first.operation,
+            bcode_session_models::ToolRequestDraftOperation::Append { offset: 0, text } if text == head
+        ));
+        let body = "é".repeat(ModelStreamProgress::MAX_TOOL_REQUEST_DRAFT_PREVIEW_BYTES);
+        progress.record_tool_call_delta("call-page", &body);
+        let full = progress
+            .take_tool_request_draft_event("turn-1", "call-page")
+            .expect("truncation checkpoint");
+        assert!(full.truncated);
+        let bcode_session_models::ToolRequestDraftOperation::Checkpoint { start_offset, text } =
+            &full.operation
+        else {
+            panic!("a checkpoint");
+        };
+        assert_eq!(*start_offset, 0);
+        assert!(text.starts_with(head));
+        assert!(text.len() <= ModelStreamProgress::MAX_TOOL_REQUEST_DRAFT_PREVIEW_BYTES);
+        progress.record_tool_call_delta("call-page", "more");
+        assert!(
+            progress
+                .take_tool_request_draft_event("turn-1", "call-page")
+                .is_none(),
+            "nothing past the cap is kept"
+        );
+    }
+
+    #[test]
     fn tool_request_draft_batches_append_bytes_and_checkpoints_bounded_state() {
         let mut progress = ModelStreamProgress::default();
         progress.start_tool_call_with_presentation(
@@ -62673,6 +62759,7 @@ library = "test"
                 schema: "bcode.filesystem.request-draft.write".to_owned(),
                 schema_version: 1,
                 placement: bcode_session_models::ToolContributionPlacement::Result,
+                keep_prefix: false,
             },
         );
         progress.record_tool_call_delta("call-write", "{\"path\":\"src/lib.rs\",");

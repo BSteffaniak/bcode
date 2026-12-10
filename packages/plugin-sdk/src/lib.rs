@@ -22,6 +22,7 @@ pub mod settled_turn;
 pub use bcode_path_display as path;
 /// Portable contributor-owned action declarations.
 pub use bcode_plugin_models::keymap;
+pub use bcode_plugin_models::partial_json;
 #[cfg(feature = "tui")]
 pub mod tui;
 pub mod tui_visual;

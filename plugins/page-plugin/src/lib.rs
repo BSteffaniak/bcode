@@ -1178,12 +1178,17 @@ bcode_plugin_sdk::define_plugin!(
     registrations = product_registrations(),
 );
 
-/// Native TUI registry: the page artifact adapter.
+/// Native TUI registry: the page artifact adapter and the request-draft adapter of the page
+/// tools.
 #[cfg(feature = "tui")]
 #[must_use]
 pub fn page_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
     let mut registry = bcode_plugin_sdk::tui::PluginTuiRegistry::default();
     registry.register_visual_adapter(["page-card"], Box::new(page_tui::PageTuiVisualAdapter));
+    registry.register_visual_adapter(
+        ["page-request-draft"],
+        Box::new(page_tui::PageRequestDraftAdapter),
+    );
     registry
 }
 

@@ -771,6 +771,29 @@ pub struct PluginToolPresentationDeclaration {
     /// For a mode not listed, the host shows its own default while the arguments stream.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_draft_live_modes: Vec<bcode_plugin_sdk::tui_visual::TuiVisualStreamingLive>,
+    /// Which part of long streamed arguments the bounded draft preview keeps.
+    #[serde(default, skip_serializing_if = "PluginRequestDraftRetention::is_tail")]
+    pub request_draft_retention: PluginRequestDraftRetention,
+}
+
+/// Which part of long streamed tool arguments a request draft's bounded preview keeps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginRequestDraftRetention {
+    /// The latest bytes: the start is dropped once the preview is full.
+    #[default]
+    Tail,
+    /// The first bytes: once the preview is full, later bytes are counted but not kept (a
+    /// draft whose start carries what it presents, such as a page's head).
+    Prefix,
+}
+
+impl PluginRequestDraftRetention {
+    /// Whether this is the default tail retention.
+    #[must_use]
+    pub const fn is_tail(&self) -> bool {
+        matches!(self, Self::Tail)
+    }
 }
 
 impl PluginToolPresentationDeclaration {
@@ -7934,6 +7957,7 @@ library = "libexample_plugin.dylib"
             request_draft_schema: String::new(),
             request_draft_schema_version: 1,
             request_draft_live_modes: Vec::new(),
+            request_draft_retention: PluginRequestDraftRetention::Tail,
         }];
 
         let error = validate_tool_presentation_declarations([&manifest])
@@ -7956,6 +7980,7 @@ library = "libexample_plugin.dylib"
             request_draft_schema: "bcode.filesystem.request-draft.write".to_owned(),
             request_draft_schema_version: 1,
             request_draft_live_modes: Vec::new(),
+            request_draft_retention: PluginRequestDraftRetention::Tail,
         }];
 
         let error = validate_tool_presentation_declarations([&manifest])
@@ -7989,6 +8014,7 @@ library = "libexample_plugin.dylib"
             request_draft_schema: "test.draft".to_owned(),
             request_draft_schema_version: 1,
             request_draft_live_modes: Vec::new(),
+            request_draft_retention: PluginRequestDraftRetention::Tail,
         }];
         let mut second = first.clone();
         second.id = "bcode.second".to_owned();
@@ -8012,6 +8038,7 @@ library = "libexample_plugin.dylib"
             request_draft_schema: "test.draft".to_owned(),
             request_draft_schema_version: 1,
             request_draft_live_modes: Vec::new(),
+            request_draft_retention: PluginRequestDraftRetention::Tail,
         }];
         let loaded = LoadedPlugin {
             config: ResolvedPluginConfig::default(),

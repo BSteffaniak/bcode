@@ -1,6 +1,7 @@
 //! Native TUI rendering for filesystem request and result visuals.
 
 use crate::file_change_tui::file_change_layout;
+use bcode_plugin_models::partial_json::{partial_json_members, partial_json_object_strings};
 use bcode_tui_components::source_preview::{SourcePreviewOptions, source_preview_lines};
 use bcode_tui_components::source_viewer::{
     SourceViewerInput, SourceViewerStyle, source_viewer_projection,
@@ -208,43 +209,6 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for FilesystemTuiVisualAdapte
 }
 
 // Read only the requested structural level: edit text may itself contain JSON.
-fn partial_json_members(input: &str, array: bool) -> Vec<(String, &str)> {
-    let mut cursor = skip_json_whitespace(input, 0);
-    let opening = if array { '[' } else { '{' };
-    if !input[cursor..].starts_with(opening) {
-        return Vec::new();
-    }
-    cursor += 1;
-    let mut members = Vec::new();
-    while members.len() < 1024 {
-        cursor = skip_json_whitespace(input, cursor);
-        if cursor == input.len() || input[cursor..].starts_with(['}', ']']) {
-            break;
-        }
-        let key = if array {
-            String::new()
-        } else {
-            let Some((key, end, true)) = parse_json_string_at(input, cursor) else {
-                break;
-            };
-            cursor = skip_json_whitespace(input, end);
-            if !input[cursor..].starts_with(':') {
-                break;
-            }
-            cursor = skip_json_whitespace(input, cursor + 1);
-            key
-        };
-        let end = skip_json_value(input, cursor);
-        members.push((key, &input[cursor..end]));
-        cursor = skip_json_whitespace(input, end);
-        if !input[cursor..].starts_with(',') {
-            break;
-        }
-        cursor += 1;
-    }
-    members
-}
-
 pub fn multi_edit_draft_layout(
     payload: &Value,
     context: &impl crate::filesystem_portable::VisualContext,
@@ -392,148 +356,6 @@ pub fn request_draft_layout(
     };
     push_kv(&mut rows, "state", Some(state));
     (rows, Vec::new())
-}
-
-fn partial_json_object_strings(input: &str) -> BTreeMap<String, String> {
-    let mut fields = BTreeMap::new();
-    let mut cursor = input
-        .char_indices()
-        .find(|(_, character)| !character.is_whitespace())
-        .map_or(input.len(), |(index, _)| index);
-    if input[cursor..].starts_with('{') {
-        cursor = cursor.saturating_add(1);
-    }
-    loop {
-        cursor = skip_json_whitespace(input, cursor);
-        if cursor >= input.len() || input[cursor..].starts_with('}') {
-            break;
-        }
-        let Some((key, after_key, true)) = parse_json_string_at(input, cursor) else {
-            break;
-        };
-        cursor = skip_json_whitespace(input, after_key);
-        if !input[cursor..].starts_with(':') {
-            break;
-        }
-        cursor = skip_json_whitespace(input, cursor.saturating_add(1));
-        if input[cursor..].starts_with('"') {
-            let Some((value, after_value, complete)) = parse_json_string_at(input, cursor) else {
-                break;
-            };
-            fields.insert(key, value);
-            cursor = after_value;
-            if !complete {
-                break;
-            }
-        } else {
-            cursor = skip_json_value(input, cursor);
-        }
-        cursor = skip_json_whitespace(input, cursor);
-        if input[cursor..].starts_with(',') {
-            cursor = cursor.saturating_add(1);
-        } else {
-            break;
-        }
-    }
-    fields
-}
-
-fn skip_json_whitespace(input: &str, cursor: usize) -> usize {
-    input[cursor..]
-        .char_indices()
-        .find(|(_, character)| !character.is_whitespace())
-        .map_or(input.len(), |(offset, _)| cursor.saturating_add(offset))
-}
-
-fn parse_json_string_at(input: &str, start: usize) -> Option<(String, usize, bool)> {
-    let encoded = input.get(start..)?.strip_prefix('"')?;
-    let mut escaped = false;
-    for (offset, character) in encoded.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' => escaped = true,
-            '"' => {
-                let end = start.saturating_add(1).saturating_add(offset);
-                let token = input.get(start..=end)?;
-                let value = serde_json::from_str::<String>(token).ok()?;
-                return Some((value, end.saturating_add(1), true));
-            }
-            _ => {}
-        }
-    }
-    decode_partial_json_string(encoded).map(|value| (value, input.len(), false))
-}
-
-fn skip_json_value(input: &str, start: usize) -> usize {
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut depth = 0_u32;
-    for (offset, character) in input[start..].char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else {
-                match character {
-                    '\\' => escaped = true,
-                    '"' => in_string = false,
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        match character {
-            '"' => in_string = true,
-            '{' | '[' => depth = depth.saturating_add(1),
-            '}' | ']' if depth > 0 => depth = depth.saturating_sub(1),
-            ']' | ',' | '}' if depth == 0 => return start.saturating_add(offset),
-            _ => {}
-        }
-    }
-    input.len()
-}
-
-fn decode_partial_json_string(encoded: &str) -> Option<String> {
-    let mut escaped = false;
-    let mut unicode_digits = 0_u8;
-    let mut end = encoded.len();
-    for (index, character) in encoded.char_indices() {
-        if unicode_digits > 0 {
-            if !character.is_ascii_hexdigit() {
-                end = index;
-                break;
-            }
-            unicode_digits = unicode_digits.saturating_sub(1);
-            continue;
-        }
-        if escaped {
-            if character == 'u' {
-                unicode_digits = 4;
-            }
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' => escaped = true,
-            '"' => {
-                end = index;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let mut fragment = encoded[..end].to_owned();
-    if unicode_digits > 0 {
-        let keep = fragment
-            .len()
-            .saturating_sub(usize::from(4 - unicode_digits));
-        fragment.truncate(keep.saturating_sub(2));
-    } else if escaped {
-        fragment.pop();
-    }
-    serde_json::from_str::<String>(&format!("\"{fragment}\"")).ok()
 }
 
 #[cfg(feature = "tui")]

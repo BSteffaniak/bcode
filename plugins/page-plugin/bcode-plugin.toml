@@ -18,6 +18,28 @@ description  = "Serve a page on its own localhost origin for the browser view"
 interface_id = "bcode.page/v1"
 name         = "Page Browser View"
 
+[[tool_presentations]]
+request_draft_retention      = "prefix"
+request_draft_schema         = "bcode.page.request-draft"
+request_draft_schema_version = 1
+tool_name                    = "page_create"
+
+[[tool_presentations]]
+request_draft_retention      = "prefix"
+request_draft_schema         = "bcode.page.request-draft"
+request_draft_schema_version = 1
+tool_name                    = "page_update"
+
+[[visual_adapters]]
+artifact_schema    = "bcode.page.request-draft"
+id                 = "page-request-draft"
+max_schema_version = 1
+min_schema_version = 1
+priority           = 110
+producer_default   = true
+render_mode        = "transcript_block"
+surfaces           = ["tui"]
+
 [[visual_adapters]]
 artifact_schema    = "bcode.page"
 id                 = "page-card"
