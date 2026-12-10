@@ -7787,7 +7787,7 @@ mod tests {
     ) -> String {
         render_workspace_buffer(surface, width, height)
             .cells()
-            .chunks(usize::from(width))
+            .chunks_exact(usize::from(width))
             .map(|row| {
                 row.iter()
                     .map(|cell| cell.symbol.as_str())

@@ -553,13 +553,15 @@ fn wide_graphemes_keep_columns_aligned() {
                 .unified_width();
                 let marker = area.x + u16::try_from(gutter - 2).unwrap();
                 for y in &rows {
-                    let symbol = screen.cell(marker, *y).map(|cell| cell.symbol.clone());
+                    let symbol = screen.cell(marker, *y).map(|cell| cell.symbol.to_string());
                     assert!(
                         matches!(symbol.as_deref(), Some(" " | "+" | "-")),
                         "{symbol:?} {:?}",
                         screen.row_text(*y)
                     );
-                    let first = screen.cell(marker + 2, *y).map(|cell| cell.symbol.clone());
+                    let first = screen
+                        .cell(marker + 2, *y)
+                        .map(|cell| cell.symbol.to_string());
                     assert_ne!(first.as_deref(), Some(""), "{:?}", screen.row_text(*y));
                 }
             }

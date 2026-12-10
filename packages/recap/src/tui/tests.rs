@@ -177,9 +177,9 @@ fn selected_chapter_is_in_window_after_navigation_and_resize() {
         let mut painted = String::new();
         for y in selected.area.y..selected.area.y + selected.area.height {
             for x in selected.area.x..selected.area.x + selected.area.width {
-                painted.push_str(
-                    &buffer.cells()[usize::from(y) * usize::from(width) + usize::from(x)].symbol,
-                );
+                if let Some(cell) = buffer.get(bmux_tui::geometry::Point::new(x, y)) {
+                    painted.push_str(&cell.symbol);
+                }
             }
         }
         assert!(

@@ -295,7 +295,7 @@ fn attach_change_copy_button(
             .cells()
             .iter()
             .filter(|cell| !cell.is_wide_continuation())
-            .map(|cell| Span::styled(cell.symbol.clone(), cell.style))
+            .map(|cell| Span::styled(cell.symbol, cell.style))
             .collect::<Vec<_>>(),
     );
     rows.insert(0, toolbar);

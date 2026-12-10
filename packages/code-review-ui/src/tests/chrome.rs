@@ -566,7 +566,7 @@ fn hit_regions_agree_with_painting_after_resize() {
                     .cell(hit.area.x, hit.area.y + 1)
                     .unwrap()
                     .symbol
-                    .clone();
+                    .to_string();
                 assert_eq!(symbol, "│", "{width}x{height} {hit:?}");
             }
             if id.ends_with(".action.close") {
@@ -982,7 +982,7 @@ fn narrow_terminals_keep_minimums_and_the_handle_on_the_border(
                     .cell(hit.area.x, hit.area.y + 1)
                     .unwrap()
                     .symbol
-                    .clone();
+                    .to_string();
                 assert_eq!(symbol, "│", "{width}: {hit:?}");
             }
         }

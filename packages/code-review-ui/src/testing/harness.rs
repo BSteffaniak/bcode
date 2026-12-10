@@ -26,7 +26,7 @@ use bcode_session_view::follow::SessionViewFollowUpdate;
 use bcode_session_view_models::ReasoningPresentationPolicy;
 use bcode_tui_theme::components::ComponentStyles;
 use bmux_keyboard::parse_key_stroke;
-use bmux_tui::buffer::{Buffer, Cell};
+use bmux_tui::buffer::{Buffer, CellRef};
 use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::frame::Frame;
 use bmux_tui::geometry::{Point, Rect, Size};
@@ -1534,7 +1534,7 @@ impl Screen {
 
     /// Cell at `(x, y)`.
     #[must_use]
-    pub fn cell(&self, x: u16, y: u16) -> Option<&Cell> {
+    pub fn cell(&self, x: u16, y: u16) -> Option<CellRef<'_>> {
         self.buffer.get(Point::new(x, y))
     }
 
