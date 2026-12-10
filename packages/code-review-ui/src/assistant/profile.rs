@@ -593,7 +593,9 @@ turns their links into diff jumps, badges on the cited lines, freshness marks an
 summary. \"A new guide\" or \"a guided review from scratch\" is a new guide in this review: \
 write new pages, never code_review.create_review. A guide teaches what the change does and why, \
 how it works, the order to read it in, and what deserves a close look (risks, behavior changes, \
-missing tests); explain what the code means rather than narrating the diff.
+missing tests); explain what the code means rather than narrating the diff. Pages show \
+while you write them; putting the <style> first and writing top to bottom makes them build up \
+cleanly, though nothing requires it.
 
 Structure is your choice; fit it to the review and the kind of change: one page for a small \
 change; a page per pull request for an incremental stack; a page per concept or subsystem for \

@@ -21,8 +21,11 @@ A fenced block whose info string starts with `page` renders as a page:
 
 * `id=` gives the page a stable id (letters, digits, `-`, `_`); without it the id is derived from
   the content (`inline-<hash>`). `title=` names it.
-* Only complete fences at the top level of a message are pages. A fence inside a list, quote or
-  footnote, or one still streaming without its closing fence, stays ordinary Markdown.
+* Only fences at the top level of a message are pages; a fence inside a list, quote or
+  footnote stays ordinary Markdown.
+* A fence still being written streams: once its info line is complete, the page builds up
+  while the model writes it (see [Streaming pages](#streaming-pages)). The page shown once the
+  fence closes is a fresh load of the complete page.
 * A plain ```` ```html ```` block is always a code sample.
 * When the message completes, the page plugin promotes its pages into the session's page store.
   A later fence with the same `id=` and different content becomes the next version;
@@ -65,6 +68,40 @@ Tool results carry a `bcode.page` artifact whose metadata is the renderable page
 (sanitized, assets inlined) and a short, bounded model-visible confirmation with the page's
 fallback text. Creating and updating pages writes only the session's page store; it needs
 permission only to fetch external resources (below).
+
+## Streaming pages
+
+Pages build up while they are written, the way Markdown does: an inline `page` fence while the
+reply streams, and the `html` argument of `page_create` / `page_update` while the tool call's
+arguments stream. `[presentation.streaming.pages] live` chooses what shows meanwhile (`render`,
+the default: the live page; `source`: the HTML as a code block; `hidden`: one
+`Writing page Title… size` line), and `interval_ms` (default 50) is the least time between two
+layouts of one streaming page. See [`tui-rendering.md`](tui-rendering.md#live-modes).
+
+* **Nothing runs or loads while streaming.** A page still being written never runs its scripts,
+  never resolves or fetches external resources, and asks for no approval; Mermaid blocks show as
+  placeholders. Every partial source is sanitized first (an incomplete trailing tag is dropped,
+  never emitted).
+* **Convergence.** When the fence closes or the tool call completes, the page is loaded afresh
+  from its complete HTML, with the scripts, resources and approvals a complete page gets. The
+  streamed document is discarded; the last streamed snapshot stays on screen until the complete
+  page is laid out.
+* **One identity.** A streaming page keeps one place in the transcript from its first bytes to
+  its final render (the message and fence ordinal, or the tool call), so updates replace each
+  other in place and the reading position is kept.
+* **Cut off.** A reply that ends inside a fence shows the static partial page with the note
+  "The reply ended before this page was finished."; its scripts never run.
+* **Tool calls.** A `page_update` patch streams its replacement element under an
+  "Updating #id on page" line. The page tools keep the start of long arguments (the draft
+  preview holds the first 128 KB); past that the card says "still writing" until the result
+  arrives.
+* **Cost.** A streaming page is re-parsed on every update and reconciled with the shown
+  document, so styling and layout only revisit what changed; updates coalesce (latest wins) and
+  run off the draw path.
+* **Browser.** In the browser host a streaming page keeps one sandboxed frame that admits only a
+  fixed bootstrap script (by its hash): updates are posted to it about every 100 ms and swapped
+  in, and no script or inline handler in the streamed markup runs. The complete page then gets
+  its normal frame; the streamed one stays until the new frame reports its height.
 
 ## External resources
 

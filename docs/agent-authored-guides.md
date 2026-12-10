@@ -47,6 +47,9 @@ the guide data model, panel and lifecycle both modes share; [Pages](pages.md) de
    stylesheet, the `bc-*` components, Mermaid and scripts, and link code with the
    [link grammar](#link-grammar). Before reporting done the assistant checks the guide with
    [`code_review.guide_status`](#guide-status).
+   Pages stream while they are written (see [Streaming pages](pages.md#streaming-pages)): the
+   assistant's transcript shows each `page_create` / `page_update` page building up, without
+   running its scripts or loading resources until the call completes.
 4. **Attaching.** The review app sees each finished `page_create` / `page_update` of the session
    bound to the review and of the sub-agents it delegated to, and attaches the page to the
    review's pages guide ([Attachment](#attachment)). Attached pages appear in the guide panel as
