@@ -196,6 +196,9 @@ pub struct VisualSlot {
     pub rect: LogicalRect,
     /// What a worker renders for the slot.
     pub request: VisualSlotRequest,
+    /// The streaming slot this one replaces (a page whose fence or tool call just completed):
+    /// hosts keep showing it until this slot's own rendering is ready.
+    pub predecessor: Option<String>,
 }
 
 /// A host-accepted rendering of one visual slot.
@@ -947,6 +950,7 @@ impl MarkdownBody {
                 contribution_id: contribution.id.clone(),
                 rect,
                 request,
+                predecessor: None,
             };
             if let Some(accepted) = visuals.for_slot(&slot) {
                 let lines = lines.get_or_insert_with(|| result.lines.clone());

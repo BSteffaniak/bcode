@@ -132,11 +132,15 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       page_document(key, source) { this.check(); calls.push(`document:${key}`); return pages.document(key, source); },
       page_library_request(key, source) { this.check(); const next = pages.requests.shift(); return next === undefined ? null : next; },
       accept_page_library(key, source, json) { this.check(); calls.push(`library:${key}`); pages.accepted.push(json); },
+      page_stream_html(key, source) { this.check(); calls.push(`stream:${source}`); return pages.streamHtml ? pages.streamHtml(key, source) : null; },
+      accept_page_rows(key, source, rows) { this.check(); calls.push(`rows:${key}:${rows}`); return false; },
     });
   }
-  const window = { performance: { now: () => 1234.9 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout };
+  const listeners = {};
+  const window = { performance: { now: () => 1234.9 }, location: { origin: 'https://ui.example' }, crypto: { randomUUID: () => ID }, setTimeout, clearTimeout,
+    ...(pages ? { addEventListener(type, callback) { listeners[type] = callback; } } : {}) };
   if (policyRevision !== undefined) BrowserSession.prototype.policy_revision = function () { this.check(); return policyRevision; };
-  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }) };
+  const canvas = { id: 'canvas' }, container = { ownerDocument: Object.assign(document ?? {}, { defaultView: window }), append() {} };
   const mounting = mountBrowserSession({
     wasm: { BrowserSession }, container, canvas, sessionId: SESSION, token: 'private-launch', recoveryState,
     requestTimeoutMs: timeout, pollMs: 60000, signal, capabilities, onError: message => errors.push(message), onBackendResult: result => results.push(result),
@@ -150,7 +154,7 @@ async function fixture({ fetch, recoveryState = {}, timeout = 1000, fault, signa
       return fetch ? fetch(url, options) : jsonResponse(options.body ? { submission_id: ID } : { epoch: 'first' });
     },
   });
-  return { mounting, calls, errors, results, accessibility, instances, bodies, states, semantics, recoveryState, get callbacks() { return callbacks; } };
+  return { mounting, calls, errors, results, accessibility, instances, bodies, states, semantics, recoveryState, listeners, get callbacks() { return callbacks; } };
 }
 
 test('refresh stages semantics without erasing committed targets and fences pending input', async t => {
@@ -1061,5 +1065,60 @@ test('page frames load their libraries through Rust-named artifact ranges before
     const presents = f.calls.filter(call => call === 'present').length;
     for (let index = 0; index < 10; index++) await tick();
     assert.equal(f.calls.filter(call => call === 'present').length, presents, 'nothing left to load: no presentation loop');
+  } finally { await host.dispose(); }
+});
+
+test('a streaming page keeps one frame, takes throttled updates and hands over to the complete page', async () => {
+  const elements = [];
+  const document = { createElement(tag) {
+    const element = { tag, style: {}, attributes: {}, children: [], removed: false,
+      setAttribute(key, value) { this.attributes[key] = value; },
+      append(...children) { this.children.push(...children); },
+      remove() { this.removed = true; } };
+    if (tag === 'iframe') element.contentWindow = { posted: [], postMessage(message) { this.posted.push(message); } };
+    elements.push(element);
+    return element;
+  }, append() {} };
+  const frame = (key, source, extra = {}) => ({ key, source, x: 0, y: 0, width: 10, height: 4, clipped_top: 0, rows: 4, title: key, ...extra });
+  const pages = {
+    overlays: [frame('stream', 'stream@1', { streaming: true })],
+    requests: [], accepted: [],
+    document: (key, source) => `<doc ${key} ${source}>`,
+    streamHtml: (key, source) => `<p>${source}</p>`,
+  };
+  const f = await fixture({ pages, document, fetch: async () => jsonResponse({ epoch: 'first' }) });
+  const host = await f.mounting;
+  const container = document;
+  void container;
+  const iframes = () => elements.filter(element => element.tag === 'iframe');
+  const documents = key => f.calls.filter(call => call === `document:${key}`).length;
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try {
+    for (let index = 0; index < 50 && documents('stream') === 0; index++) await tick();
+    assert.equal(documents('stream'), 1);
+    const streamed = iframes()[0];
+    assert.equal(streamed.srcdoc, '<doc stream stream@1>');
+
+    // Updates within the throttle window coalesce: only the latest is posted, and the frame
+    // is never rebuilt.
+    for (const source of ['stream@2', 'stream@3', 'stream@4']) {
+      pages.overlays = [frame('stream', source, { streaming: true })];
+      await host.acknowledgeControl();
+    }
+    await wait(250);
+    assert.equal(documents('stream'), 1, 'the streaming frame is not rebuilt');
+    assert.deepEqual(streamed.contentWindow.posted, [{ bcodePage: 'stream', html: '<p>stream@4</p>' }]);
+
+    // The complete page names the streamed frame: it stays until the new frame reports.
+    pages.overlays = [frame('final', 'final@1', { predecessor: 'stream' })];
+    await host.acknowledgeControl();
+    const complete = iframes()[1];
+    assert.equal(complete.srcdoc, '<doc final final@1>');
+    const wraps = elements.filter(element => element.tag === 'div');
+    assert.equal(wraps[0].removed, false, 'the streamed frame stays meanwhile');
+    assert.equal(wraps[1].style.visibility, 'hidden');
+    f.listeners.message({ source: complete.contentWindow, data: { bcodePage: 'height', height: 64 } });
+    assert.equal(wraps[0].removed, true, 'the streamed frame goes once the page reported');
+    assert.equal(wraps[1].style.visibility, '');
   } finally { await host.dispose(); }
 });

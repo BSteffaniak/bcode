@@ -311,7 +311,8 @@ impl BrowserSession {
     }
 
     /// Page frames to place over the canvas after the last presentation (JSON array of
-    /// `{key, source, x, y, width, height, clipped_top, rows, title}` in cells).
+    /// `{key, source, x, y, width, height, clipped_top, rows, title, streaming, predecessor?}`
+    /// in cells).
     ///
     /// # Errors
     /// Rejects disposed/busy state.
@@ -325,6 +326,15 @@ impl BrowserSession {
     /// Rejects disposed/busy state.
     pub fn page_document(&mut self, key: &str, source: &str) -> Result<Option<String>, JsValue> {
         Ok(self.surface()?.page_document(key, source))
+    }
+
+    /// The page written so far to post to a streaming page frame; `None` when its block
+    /// changed.
+    ///
+    /// # Errors
+    /// Rejects disposed/busy state.
+    pub fn page_stream_html(&mut self, key: &str, source: &str) -> Result<Option<String>, JsValue> {
+        Ok(self.surface()?.page_stream_html(key, source))
     }
 
     /// The next bounded artifact request for a page frame's libraries; `None` once they are

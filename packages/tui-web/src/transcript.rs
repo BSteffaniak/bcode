@@ -612,6 +612,19 @@ impl BrowserTranscript {
         self.pages.page(key, source)
     }
 
+    /// Whether the frame of block `key` showing `source` is a page still being written.
+    #[must_use]
+    pub fn page_is_streaming(&self, key: &str, source: &str) -> bool {
+        self.pages.is_streaming(key, source)
+    }
+
+    /// The page written so far to post to the streaming frame of block `key`, when `source`
+    /// is its current update.
+    #[must_use]
+    pub fn page_stream_html(&self, key: &str, source: &str) -> Option<String> {
+        self.pages.stream_html(key, source)
+    }
+
     /// A page frame measured its document: its block reserves `rows` rows from the next sync.
     /// Returns whether anything changed.
     pub fn accept_page_rows(&mut self, key: &str, source: &str, rows: u32) -> bool {

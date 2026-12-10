@@ -1116,7 +1116,17 @@ impl SessionSurface {
     #[must_use]
     pub fn page_document(&self, key: &str, source: &str) -> Option<String> {
         let page = self.inner.transcript.page(key, source)?;
+        if self.inner.transcript.page_is_streaming(key, source) {
+            return Some(crate::pages::streaming_frame_document(&page));
+        }
         crate::pages::frame_document(&page, &self.inner.page_libraries)
+    }
+
+    /// The page written so far to post to the streaming frame `key`, when `source` is its
+    /// block's current update ([`crate::pages::STREAM_BOOTSTRAP`]).
+    #[must_use]
+    pub fn page_stream_html(&self, key: &str, source: &str) -> Option<String> {
+        self.inner.transcript.page_stream_html(key, source)
     }
 
     /// The next bounded artifact request for the libraries of the page frame `key` showing

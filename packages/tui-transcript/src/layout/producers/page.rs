@@ -210,6 +210,8 @@ pub struct PageBlock {
     page: Arc<PageRef>,
     /// The stream key of a page still being written.
     stream: Option<String>,
+    /// The stream this complete page replaces.
+    predecessor: Option<String>,
     width: u64,
     shown: Shown,
     graphics: bool,
@@ -272,6 +274,7 @@ impl PageBlock {
             contribution_id,
             page,
             stream: None,
+            predecessor: predecessor.map(str::to_owned),
             width,
             shown,
             graphics: markdown.images,
@@ -321,6 +324,7 @@ impl PageBlock {
             contribution_id: key.clone(),
             page,
             stream: Some(key),
+            predecessor: None,
             width,
             shown,
             graphics: markdown.images,
@@ -445,6 +449,7 @@ impl ItemContent for PageBlock {
                 contribution_id: self.contribution_id.clone(),
                 rect,
                 request,
+                predecessor: self.predecessor.clone(),
             });
         }
         geometry.hit_regions.push(ItemHitRegion {

@@ -403,8 +403,27 @@ export async function mountBrowserSession({
     })().catch(report).finally(() => libraryLoads.delete(id));
   }
   function removePageFrames() {
-    for (const frame of pageFrames.values()) frame.wrap.remove();
+    for (const frame of pageFrames.values()) {
+      if (frame.timer) clearTimeout(frame.timer);
+      frame.wrap.remove();
+    }
     pageFrames.clear();
+  }
+  // A streaming page keeps one frame: newer updates are posted to it (the frame's bootstrap
+  // swaps them in), at most every STREAM_UPDATE_MS, latest wins.
+  const STREAM_UPDATE_MS = 100;
+  function streamUpdate(frame, source) {
+    frame.pendingSource = source;
+    if (frame.timer) return;
+    frame.timer = setTimeout(() => {
+      frame.timer = null;
+      const next = frame.pendingSource;
+      if (disposed || pageFrames.get(frame.key) !== frame || next === frame.source) return;
+      const html = rust.page_stream_html(frame.key, next);
+      if (typeof html !== 'string') return;
+      frame.source = next;
+      frame.iframe.contentWindow?.postMessage({ bcodePage: 'stream', html }, '*');
+    }, STREAM_UPDATE_MS);
   }
   function updatePageFrames() {
     if (typeof rust.page_overlays !== 'function') return;
@@ -417,7 +436,9 @@ export async function mountBrowserSession({
       if (typeof overlay.key !== 'string' || typeof overlay.source !== 'string') continue;
       seen.add(overlay.key);
       let frame = pageFrames.get(overlay.key);
-      if (!frame || frame.source !== overlay.source) {
+      if (frame && frame.streaming && overlay.streaming === true && frame.source !== overlay.source) {
+        streamUpdate(frame, overlay.source);
+      } else if (!frame || frame.source !== overlay.source) {
         frame?.wrap.remove();
         const html = rust.page_document(overlay.key, overlay.source);
         if (typeof html !== 'string') {
@@ -437,8 +458,23 @@ export async function mountBrowserSession({
         iframe.srcdoc = html;
         wrap.append(iframe);
         container.append(wrap);
-        frame = { wrap, iframe, key: overlay.key, source: overlay.source };
+        frame = {
+          wrap, iframe, key: overlay.key, source: overlay.source,
+          streaming: overlay.streaming === true, timer: null,
+        };
+        // A completed page keeps the frame it was streamed in until it reports its height.
+        const predecessor = typeof overlay.predecessor === 'string' ? pageFrames.get(overlay.predecessor) : null;
+        if (predecessor && predecessor.streaming) {
+          frame.predecessor = predecessor;
+          predecessor.retiring = true;
+          wrap.style.visibility = 'hidden';
+        }
         pageFrames.set(overlay.key, frame);
+      }
+      if (frame.predecessor) {
+        const old = frame.predecessor.wrap.style;
+        old.left = `${overlay.x * cellWidth}px`;
+        old.top = `${overlay.y * cellHeight}px`;
       }
       frame.wrap.style.left = `${overlay.x * cellWidth}px`;
       frame.wrap.style.top = `${overlay.y * cellHeight}px`;
@@ -448,7 +484,11 @@ export async function mountBrowserSession({
       frame.iframe.style.marginTop = `${-overlay.clipped_top * cellHeight}px`;
     }
     for (const [key, frame] of pageFrames) {
-      if (!seen.has(key)) { frame.wrap.remove(); pageFrames.delete(key); }
+      if (!seen.has(key) && !frame.retiring) {
+        if (frame.timer) clearTimeout(frame.timer);
+        frame.wrap.remove();
+        pageFrames.delete(key);
+      }
     }
   }
   function pageMessage(event) {
@@ -460,6 +500,15 @@ export async function mountBrowserSession({
     if (!frame) return;
     const { key, source } = frame;
     if (event.data.bcodePage === 'height' && Number.isFinite(event.data.height)) {
+      if (frame.predecessor) {
+        // The completed page is ready: it takes over from the frame it was streamed in.
+        const old = frame.predecessor;
+        frame.predecessor = null;
+        frame.wrap.style.visibility = '';
+        if (old.timer) clearTimeout(old.timer);
+        old.wrap.remove();
+        if (pageFrames.get(old.key) === old) pageFrames.delete(old.key);
+      }
       const reserved = Math.max(1, Math.min(400, Math.ceil(event.data.height / cellHeight)));
       void enqueue(async () => {
         if (!disposed && rust.accept_page_rows(key, source, reserved) === true) await present();

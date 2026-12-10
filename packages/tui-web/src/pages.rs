@@ -16,6 +16,14 @@
 //!   Security Policy matching its policy, plus a small reporter script (admitted by its hash)
 //!   that tells the host its height, and, when the page may run scripts, the `bcode` bridge
 //!   (`bcode.send`) posting to the host. The frame is sandboxed without same-origin access.
+//! * **Streaming.** A page still being written ([`VisualSlotRequest::StreamingPage`]) gets one
+//!   frame for its whole stream: [`streaming_frame_document`] loads once with a fixed bootstrap
+//!   script (admitted by its hash, like the reporter) that swaps in each update the host posts
+//!   ([`PageFrames::stream_html`], throttled by the browser host). Its Content Security Policy
+//!   allows no other script and no network, so nothing in the streamed markup runs (inline
+//!   handlers included). When the page completes, the complete page's frame names the streamed
+//!   one as its predecessor; the host keeps the streamed frame until the new one reports its
+//!   height.
 //! * **Libraries.** A page's libraries (fetched scripts and stylesheets it references by
 //!   digest) are read through the session artifact route in bounded ranges
 //!   ([`PageLibraries::request`], [`PageLibraries::accept`]), verified against their digest
@@ -178,6 +186,12 @@ parent.postMessage({bcodePage:'height',height:h},'*');}}\
 if(typeof ResizeObserver==='function'){new ResizeObserver(post).observe(document.documentElement);}\
 addEventListener('load',post);post();})();";
 
+/// Receives the updates of a streaming page frame: the host posts the page written so far
+/// (sanitized), which replaces the frame's content (admitted by its hash).
+pub const STREAM_BOOTSTRAP: &str = "(function(){var root=document.getElementById('bcode-stream');\
+addEventListener('message',function(event){if(event.source!==parent)return;var data=event.data;\
+if(!data||data.bcodePage!=='stream'||typeof data.html!=='string')return;root.innerHTML=data.html;});})();";
+
 /// The `bcode` bridge of a page frame: `bcode.send(value)` posts to the host when the user's
 /// input caused it (admitted by its hash, only for pages that may run scripts).
 pub const BRIDGE: &str = "window.bcode={send:function(value){\
@@ -206,6 +220,11 @@ pub struct PageOverlay {
     pub rows: u32,
     /// Page title.
     pub title: String,
+    /// Whether the page is still being written: its frame takes updates instead of reloading.
+    pub streaming: bool,
+    /// The streaming frame this one replaces, shown until this frame reports its height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predecessor: Option<String>,
 }
 
 /// Accepted frame heights and the pages they show.
@@ -213,7 +232,8 @@ pub struct PageOverlay {
 pub struct PageFrames {
     accepted: MarkdownVisualState,
     revision: u64,
-    pages: BTreeMap<String, (String, Arc<PageRef>)>,
+    /// The page each block shows, with its source and whether it is still being written.
+    pages: BTreeMap<String, (String, Arc<PageRef>, bool)>,
 }
 
 impl PageFrames {
@@ -245,8 +265,10 @@ impl PageFrames {
                 continue;
             };
             for slot in &layout.geometry.visual_slots {
-                let VisualSlotRequest::Page { page, .. } = &slot.request else {
-                    continue;
+                let (page, streaming) = match &slot.request {
+                    VisualSlotRequest::Page { page, .. } => (page, false),
+                    VisualSlotRequest::StreamingPage { page, .. } => (page, true),
+                    _ => continue,
                 };
                 let top = unit
                     .top
@@ -265,7 +287,7 @@ impl PageFrames {
                 }
                 self.pages.insert(
                     slot.contribution_id.clone(),
-                    (source.clone(), Arc::clone(page)),
+                    (source.clone(), Arc::clone(page), streaming),
                 );
                 found.push(PageOverlay {
                     key: slot.contribution_id.clone(),
@@ -283,6 +305,8 @@ impl PageFrames {
                     clipped_top: u32::try_from(visible_top - top).unwrap_or(0),
                     rows: u32::try_from(rows).unwrap_or(u32::MAX),
                     title: page.display_title().to_owned(),
+                    streaming,
+                    predecessor: slot.predecessor.clone(),
                 });
             }
         }
@@ -294,8 +318,23 @@ impl PageFrames {
     pub fn page(&self, key: &str, source: &str) -> Option<Arc<PageRef>> {
         self.pages
             .get(key)
-            .filter(|(current, _)| current == source)
-            .map(|(_, page)| Arc::clone(page))
+            .filter(|(current, _, _)| current == source)
+            .map(|(_, page, _)| Arc::clone(page))
+    }
+
+    /// Whether block `key` showing `source` is a page still being written.
+    #[must_use]
+    pub fn is_streaming(&self, key: &str, source: &str) -> bool {
+        self.pages
+            .get(key)
+            .is_some_and(|(current, _, streaming)| current == source && *streaming)
+    }
+
+    /// The page written so far that a streaming frame showing an earlier update of block `key`
+    /// receives, when `source` is the block's current update.
+    #[must_use]
+    pub fn stream_html(&self, key: &str, source: &str) -> Option<String> {
+        self.page(key, source)?.html.clone()
     }
 
     /// The frame of block `key` showing `source` measured `rows` rows: reserve them. Returns
@@ -361,6 +400,32 @@ pub fn frame_document(page: &PageRef, libraries: &PageLibraries) -> Option<Strin
     Some(document)
 }
 
+/// The document of a streaming page frame.
+///
+/// It holds the page written so far in a container the bootstrap script replaces with every
+/// update, under a policy that admits only the bootstrap
+/// and the height reporter (no page script, no inline handler, no network).
+#[must_use]
+pub fn streaming_frame_document(page: &PageRef) -> String {
+    let policy = bcode_page_models::PagePolicy {
+        js: bcode_page_models::ScriptPolicy::Off,
+        network: bcode_page_models::NetworkPolicy::Deny,
+        ..page.policy.clone()
+    };
+    let hashes = [
+        bcode_page::script_hash(STREAM_BOOTSTRAP),
+        bcode_page::script_hash(REPORTER),
+    ];
+    let csp = bcode_page::content_security_policy(&policy, &hashes).replace('"', "");
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\"></head>\
+         <body><div id=\"bcode-stream\">{}</div><script>{STREAM_BOOTSTRAP}</script>\
+         <script>{REPORTER}</script></body></html>",
+        page.html.as_deref().unwrap_or_default()
+    )
+}
+
 /// The user message a frame's `bcode.send(payload)` delivers (`payload` is JSON).
 #[must_use]
 pub fn send_message(page: &PageRef, payload: &str) -> String {
@@ -387,6 +452,42 @@ pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_frames_admit_only_the_host_scripts_and_no_network() {
+        let mut page = bcode_page::fence_page_ref(
+            &bcode_page::fence::page_fences(
+                "```page id=live\n<p>so far</p><img src=x onerror=\"parent.postMessage(1,'*')\"><script>alert(1)</script>\n```\n",
+            )[0],
+            &bcode_page_models::PagePolicy::default(),
+        );
+        page.policy.js = bcode_page_models::ScriptPolicy::On;
+        let document = streaming_frame_document(&page);
+        let csp = document
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("a policy");
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("script-src"))
+            .expect("script-src");
+        assert!(!script_src.contains("unsafe"), "{script_src}");
+        assert!(script_src.contains(&bcode_page::script_hash(STREAM_BOOTSTRAP)));
+        assert!(script_src.contains(&bcode_page::script_hash(REPORTER)));
+        let connect = csp
+            .split(';')
+            .map(str::trim)
+            .find(|directive| directive.starts_with("connect-src"))
+            .expect("connect-src");
+        assert!(!connect.contains("http"), "{connect}");
+        assert!(
+            document.contains("<div id=\"bcode-stream\"><p>so far</p>"),
+            "{document}"
+        );
+        assert!(document.contains(STREAM_BOOTSTRAP) && document.contains(REPORTER));
+    }
 
     fn page(js: bool) -> PageRef {
         let mut page = bcode_page::fence_page_ref(
