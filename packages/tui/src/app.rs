@@ -242,6 +242,8 @@ pub struct ManagedComposerState {
     settings: ManagedSessionSettings,
     /// Display name of the native executor, for example `Claude Code`.
     label: Option<String>,
+    /// Attached managed harness instance identity (`instance_id`, `plugin_id`).
+    instance: Option<(String, String)>,
 }
 
 /// Why a managed root asked to stop so its outer journey can continue without replay.
@@ -4248,6 +4250,35 @@ impl BmuxApp {
     /// Name the native executor in chrome (header, composer prompt).
     pub fn set_managed_label(&mut self, label: String) {
         self.managed_composer.label = Some(label);
+    }
+
+    /// Record the attached managed harness instance identity (`instance_id`, `plugin_id`).
+    pub fn set_managed_instance(&mut self, instance_id: String, plugin_id: String) {
+        self.managed_composer.instance = Some((instance_id, plugin_id));
+    }
+
+    /// Return the attached managed harness `(instance_id, plugin_id)` when in a managed chat.
+    #[must_use]
+    pub fn managed_instance(&self) -> Option<(&str, &str)> {
+        self.managed_composer.execution.session_id.and_then(|_| {
+            self.managed_composer
+                .instance
+                .as_ref()
+                .map(|(instance_id, plugin_id)| (instance_id.as_str(), plugin_id.as_str()))
+        })
+    }
+
+    /// Return the current native model id reported by the managed harness, if any.
+    #[must_use]
+    pub fn managed_model_id(&self) -> Option<&str> {
+        self.managed_composer.execution.session_id.and_then(|_| {
+            self.session_view
+                .snapshot()
+                .runtime
+                .managed_model
+                .as_ref()
+                .map(|model| model.model_id.as_str())
+        })
     }
 
     /// Display name of the attached native executor, if this is a managed conversation.

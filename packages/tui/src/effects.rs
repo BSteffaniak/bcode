@@ -483,11 +483,6 @@ async fn managed_submit_message(
         }
         validate_managed_composer_request(&request)?;
         let mut request = request;
-        let mut auth = commands.auth_flow().await?;
-        let readiness = auth.readiness().await?;
-        if !matches!(readiness.readiness, bcode_provider_auth_models::managed::AuthReadiness::Ready | bcode_provider_auth_models::managed::AuthReadiness::Verified) {
-            return Err(ClientError::Protocol("Native authentication is not ready; use the dedicated managed auth surface before sending".into()));
-        }
         let mut result = SubmitMessageResult::empty(session_id);
         if let Some(retained) = request.managed.take() {
             if Some(retained.target().1) != generation {
@@ -495,6 +490,11 @@ async fn managed_submit_message(
             }
             result.receipt = Some(ComposerReceipt::Managed(Box::new(commands.submit_managed_composer_request(retained).await?)));
         } else {
+            let mut auth = commands.auth_flow().await?;
+            let readiness = auth.readiness().await?;
+            if !matches!(readiness.readiness, bcode_provider_auth_models::managed::AuthReadiness::Ready | bcode_provider_auth_models::managed::AuthReadiness::Verified) {
+                return Err(ClientError::Protocol("Native authentication is not ready; use the dedicated managed auth surface before sending".into()));
+            }
             if let Some(change) = request.native_agent_change.take() {
                 result.applied_native_setting =
                     apply_native_agent_change(commands, host, generation, &change).await?;
@@ -684,6 +684,39 @@ async fn managed_slash_command(
                 .await;
             }
             ["/permissions"] => return Ok(SlashCommandOutcome::ReviewPermissions),
+            ["/thinking"] | ["/thinking", "toggle"] => {
+                return Ok(SlashCommandOutcome::ToggleThinkingDisplay);
+            }
+            ["/thinking", "show"] => return Ok(SlashCommandOutcome::SetThinkingDisplay(true)),
+            ["/thinking", "hide"] => return Ok(SlashCommandOutcome::SetThinkingDisplay(false)),
+            ["/thinking", "mode", mode] => {
+                return Ok(match *mode {
+                    "all" => SlashCommandOutcome::SetThinkingMode(bcode_config::TuiThinkingMode::All),
+                    "summary" => SlashCommandOutcome::SetThinkingMode(
+                        bcode_config::TuiThinkingMode::Summary,
+                    ),
+                    "raw" => SlashCommandOutcome::SetThinkingMode(bcode_config::TuiThinkingMode::Raw),
+                    value => SlashCommandOutcome::Handled(format!(
+                        "unsupported reasoning display mode '{value}' (supported: all, summary, raw)"
+                    )),
+                });
+            }
+            ["/thinking", "status"] => {
+                let visibility = if context.reasoning_visible {
+                    "shown"
+                } else {
+                    "hidden"
+                };
+                return Ok(SlashCommandOutcome::Handled(format!(
+                    "reasoning display: {visibility} (mode: {:?})",
+                    context.reasoning_display_mode
+                )));
+            }
+            ["/thinking", ..] => {
+                return Ok(SlashCommandOutcome::Handled(
+                    "Managed /thinking controls local transcript display: /thinking [show|hide|toggle|status|mode all|summary|raw]".into(),
+                ));
+            }
             _ => {}
         }
         match command_support(&message) {

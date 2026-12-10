@@ -15,7 +15,7 @@ use bcode_harness_models::{
     HarnessLiveUpdate, HarnessObservation, HarnessObservationKind, HarnessPermissionMode,
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue,
     HarnessRetentionContext, HarnessRetentionPage, HarnessSessionBinding, HarnessSessionSetting,
-    HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ITEMS,
+    HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ITEMS, MAX_HARNESS_WIRE_BYTES,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -24,6 +24,8 @@ use std::sync::atomic::AtomicBool;
 
 const MAX_RETAINED_SUBMISSIONS: usize = 64;
 const MAX_RETAINED_RESPONSES: usize = 64;
+/// Upper bound on inbound ACP frames normalized per pump cycle so live token bursts drain cleanly.
+const MAX_PUMPED_EVENTS_PER_CYCLE: usize = 512;
 
 struct ActiveTurn {
     attempt: HarnessAttemptIdentity,
@@ -245,6 +247,20 @@ impl AcpSession {
     #[must_use]
     pub fn transport_wake(&self) -> Wake {
         self.server.wake()
+    }
+
+    /// Whether the underlying ACP transport is still connected and unfenced.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        !self.fenced && !self.server.is_closed()
+    }
+
+    /// Absorb queued inbound ACP frames while waiting for observations, so ignored native
+    /// notifications never wake `observe` early to return an empty page.
+    pub fn pump_inbound_for_wait(&mut self) {
+        if self.retention.ready() {
+            self.pump_transport(MAX_PUMPED_EVENTS_PER_CYCLE);
+        }
     }
 
     /// Readiness of the underlying transport queue.
@@ -563,14 +579,22 @@ impl AcpSession {
             return Err(AcpError::Uncertain);
         }
         let max_items = limit.max(1);
-        self.pump_transport(max_items * 4);
+        self.pump_transport(MAX_PUMPED_EVENTS_PER_CYCLE);
 
         let mut out = Vec::new();
+        let mut bytes = 0_usize;
         while out.len() < max_items {
-            let Some(obs) = self.staged.pop_front() else {
+            let Some(next) = self.staged.front() else {
                 break;
             };
-            out.push(obs);
+            let size = serde_json::to_vec(next).map_or(0, |encoded| encoded.len());
+            if !out.is_empty() && bytes.saturating_add(size) > MAX_HARNESS_WIRE_BYTES / 2 {
+                break;
+            }
+            bytes = bytes.saturating_add(size);
+            if let Some(obs) = self.staged.pop_front() {
+                out.push(obs);
+            }
         }
 
         let completeness = if self.gap_pending {

@@ -96,13 +96,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         self.store.load(owner).await.map(|_| ())
     }
 
-    async fn request(
-        &self,
+    fn build_request(
         owner: &HarnessOwner,
+        session: &ManagedSession,
         request_id: String,
         kind: HarnessRequestKind,
-    ) -> Result<(ManagedSession, HarnessRequest), ManagedHarnessError> {
-        let session = self.store.load(owner).await?;
+    ) -> Result<HarnessRequest, ManagedHarnessError> {
         session
             .instance
             .validate()
@@ -148,6 +147,17 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         request
             .validate()
             .map_err(|_| ManagedHarnessError::Invalid)?;
+        Ok(request)
+    }
+
+    async fn request(
+        &self,
+        owner: &HarnessOwner,
+        request_id: String,
+        kind: HarnessRequestKind,
+    ) -> Result<(ManagedSession, HarnessRequest), ManagedHarnessError> {
+        let session = self.store.load(owner).await?;
+        let request = Self::build_request(owner, &session, request_id, kind)?;
         Ok((session, request))
     }
 
@@ -467,19 +477,18 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         let had_retention = retention.as_ref().is_some_and(|context| {
             context.acknowledgment.is_some() || !context.hydration.is_empty()
         });
-        let (_, request) = self
-            .request(
-                owner,
-                request_id,
-                HarnessRequestKind::Observe(HarnessObserveRequest {
-                    target: target.clone(),
-                    retention,
-                    after,
-                    limit,
-                    wait_millis,
-                }),
-            )
-            .await?;
+        let request = Self::build_request(
+            owner,
+            &session,
+            request_id,
+            HarnessRequestKind::Observe(HarnessObserveRequest {
+                target: target.clone(),
+                retention,
+                after,
+                limit,
+                wait_millis,
+            }),
+        )?;
         let response = self.native(&request).await.inspect_err(|error| {
             tracing::warn!(target: "bcode_server::harness", stage = "observe_native", category = %error, "managed observation stage failed");
         })?;

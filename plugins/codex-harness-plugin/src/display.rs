@@ -370,7 +370,15 @@ fn tool_call(item: &Value) -> Option<(String, String, Value)> {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            ("apply_patch".to_owned(), json!({"changes": changes}))
+            let primary_path = changes
+                .first()
+                .and_then(|change| change.get("path"))
+                .and_then(Value::as_str);
+            let input = primary_path.map_or_else(
+                || json!({"changes": changes}),
+                |path| json!({"path": path, "changes": changes}),
+            );
+            ("apply_patch".to_owned(), input)
         }
         "mcpToolCall" => {
             let server = item["server"].as_str().unwrap_or("mcp");
@@ -717,5 +725,25 @@ mod tests {
         );
         assert_eq!(name, "apply_patch");
         assert!(preview.unwrap().len() <= MAX_HARNESS_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn file_change_tool_includes_primary_path_for_display_and_policy() {
+        let mut display = Display::default();
+        let started = display.item_started(&json!({
+            "id": "patch-1",
+            "type": "fileChange",
+            "changes": [
+                {"path": "src/lib.rs", "kind": {"type": "update"}},
+                {"path": "src/main.rs", "kind": {"type": "update"}}
+            ]
+        }));
+        assert!(matches!(
+            started.as_slice(),
+            [HarnessObservationKind::Tool { native_tool_id, name, input_json: Some(input), .. }]
+                if native_tool_id == "patch-1"
+                    && name == "apply_patch"
+                    && input.contains("\"path\":\"src/lib.rs\"")
+        ));
     }
 }

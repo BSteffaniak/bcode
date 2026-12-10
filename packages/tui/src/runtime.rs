@@ -1154,6 +1154,10 @@ async fn run_managed_chat_bound<W: Write + Send>(
                         &binding.instance.plugin_id,
                     ),
                 );
+                app.set_managed_instance(
+                    binding.instance.instance_id.clone(),
+                    binding.instance.plugin_id.clone(),
+                );
                 if let Ok(rules) = structure_rules {
                     app.apply_user_structure_rules(rules);
                 }

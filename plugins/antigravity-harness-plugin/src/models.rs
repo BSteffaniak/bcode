@@ -94,6 +94,17 @@ impl AntigravityHarnessPlugin {
         configuration.validate_instance(&request.instance)?;
         match &request.kind {
             HarnessModelsRequestKind::DiscoverModels => {
+                if let Some((native_version, models)) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.cached_models(&request.instance))
+                {
+                    return Ok(HarnessModelsResponseKind::Models {
+                        native_version,
+                        models,
+                    });
+                }
                 let launch = launch(
                     &request.instance,
                     configuration.auth_working_directory(&request.instance),
@@ -101,10 +112,18 @@ impl AntigravityHarnessPlugin {
                 let native_version =
                     match configuration.instances.get(&request.instance.instance_id) {
                         Some(selected) => selected.exact_version.clone(),
-                        None => probe_version(&launch)?,
+                        None => self
+                            .state
+                            .lock()
+                            .ok()
+                            .and_then(|state| state.cached_inspect_version(&request.instance))
+                            .map_or_else(|| probe_version(&launch), Ok)?,
                     };
                 let output = run_bounded_cli(&launch, &["models"])?;
                 let models = parse_agy_models_output(&output);
+                if let Ok(mut state) = self.state.lock() {
+                    state.record_models(&request.instance, native_version.clone(), models.clone());
+                }
                 Ok(HarnessModelsResponseKind::Models {
                     native_version,
                     models,

@@ -71,7 +71,8 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Agent
         | BuiltinCommandId::Model
         | BuiltinCommandId::Stop
-        | BuiltinCommandId::Permissions => ManagedCommandSupport::Control,
+        | BuiltinCommandId::Permissions
+        | BuiltinCommandId::Thinking => ManagedCommandSupport::Control,
         BuiltinCommandId::Compact => ManagedCommandSupport::NativePassthrough,
         BuiltinCommandId::RescanImports
         | BuiltinCommandId::AuthPool
@@ -82,7 +83,6 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Ralph
         | BuiltinCommandId::Skills
         | BuiltinCommandId::Skill
-        | BuiltinCommandId::Thinking
         | BuiltinCommandId::CancelRuntime
         // The native executor decides its own permissions (`/agent accept-edits`).
         | BuiltinCommandId::Yolo
@@ -139,6 +139,7 @@ fn managed_description(command: &str) -> Option<&'static str> {
         "/set-model " => "Switch the native model by id",
         "/stop" => "Interrupt the active native turn",
         "/permissions" => "Review pending native approvals and questions again",
+        "/thinking" => "Toggle reasoning display in the transcript",
         "/compact" => "Send /compact to the native agent (native compaction)",
         _ => return None,
     })
@@ -147,7 +148,17 @@ fn managed_description(command: &str) -> Option<&'static str> {
 /// Commands from the ordinary registry that are not meaningful in a managed chat even though
 /// their builtin family is supported.
 fn managed_completion_hidden(command: &str) -> bool {
-    matches!(command, "/agent " | "/native status" | "/native history")
+    matches!(
+        command,
+        "/agent "
+            | "/native status"
+            | "/native history"
+            | "/thinking effort"
+            | "/thinking effort "
+            | "/thinking summary"
+            | "/thinking summary "
+            | "/thinking capabilities"
+    )
 }
 
 /// Slash completions offered in a managed conversation, derived from the same allow-list
@@ -727,6 +738,7 @@ mod tests {
             "/model",
             "/plan",
             "/build",
+            "/thinking",
             "/compact",
             "/auth status",
             "/native respond ",
@@ -735,7 +747,8 @@ mod tests {
         }
         for hidden in [
             "/skills",
-            "/thinking",
+            "/thinking effort",
+            "/thinking capabilities",
             "/worktree",
             "/clear",
             "/native status",

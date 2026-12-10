@@ -53,18 +53,29 @@ pub enum Message {
 
 /// Open the switcher over the conversation.
 pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
-    let current = CurrentChoice {
-        route: chat
-            .app
-            .managed_execution_session()
-            .is_none()
-            .then(|| chat.app.selected_provider_plugin_id())
-            .flatten()
-            .map(|provider| ExecutionRoute::ModelProvider {
-                provider_plugin_id: provider.to_owned(),
+    let current = if let Some((instance_id, plugin_id)) = chat.app.managed_instance() {
+        CurrentChoice {
+            route: Some(ExecutionRoute::ManagedHarness {
+                instance_id: instance_id.to_owned(),
+                plugin_id: plugin_id.to_owned(),
             }),
-        model_id: chat.app.selected_model_id().map(ToOwned::to_owned),
-        account_reference: chat.app.selected_account_reference().map(ToOwned::to_owned),
+            model_id: chat.app.managed_model_id().map(ToOwned::to_owned),
+            account_reference: None,
+        }
+    } else {
+        CurrentChoice {
+            route: chat
+                .app
+                .managed_execution_session()
+                .is_none()
+                .then(|| chat.app.selected_provider_plugin_id())
+                .flatten()
+                .map(|provider| ExecutionRoute::ModelProvider {
+                    provider_plugin_id: provider.to_owned(),
+                }),
+            model_id: chat.app.selected_model_id().map(ToOwned::to_owned),
+            account_reference: chat.app.selected_account_reference().map(ToOwned::to_owned),
+        }
     };
     let choices =
         bcode_config::model_choices::load_from(&bcode_config::model_choices::default_path())
@@ -123,6 +134,23 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
     let model = &choice.entry.model;
     let in_place = chat.app.managed_execution_session().is_none();
     match (&model.route, in_place, chat.attached_session_id()) {
+        (ExecutionRoute::ManagedHarness { instance_id, .. }, false, Some(_))
+            if !matches!(choice.entry.access, Access::Setup { .. })
+                && state.managed_generation().is_some()
+                && chat
+                    .app
+                    .managed_instance()
+                    .is_some_and(|(current_instance, _)| current_instance == instance_id) =>
+        {
+            crate::managed_flow::start_configure(
+                chat,
+                state,
+                bcode_harness_models::HarnessSessionSetting::Model {
+                    model_id: model.model.model_id.clone(),
+                },
+            );
+            state.model_switcher = None;
+        }
         (ExecutionRoute::ModelProvider { provider_plugin_id }, true, Some(session_id)) => {
             let external_auth_binding = match &choice.entry.access {
                 Access::Connection { binding_id, .. } => Some(binding_id.clone()),
@@ -584,6 +612,65 @@ mod tests {
         let previous_generation = state.model_switcher_generation.wrapping_sub(1);
         message(&mut state, previous_generation, Message::Approved(Ok(())));
         assert!(state.model_switcher_work.is_empty());
+        drop(chat);
+    }
+
+    #[test]
+    fn same_instance_managed_model_switch_applies_in_place_without_handoff() {
+        let session_id = SessionId::new();
+        let mut chat = chat(session_id);
+        chat.app.set_managed_execution(session_id);
+        chat.app
+            .set_managed_instance("antigravity".into(), "bcode.antigravity-harness".into());
+        let mut state = open_with(
+            &mut chat,
+            SourceKey::Native {
+                instance_id: "antigravity".into(),
+            },
+            model(ExecutionRoute::ManagedHarness {
+                instance_id: "antigravity".into(),
+                plugin_id: "bcode.antigravity-harness".into(),
+            }),
+            Access::Direct,
+        );
+        state.set_managed_generation_for_test(3);
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(!state.has_model_picker());
+        assert!(
+            state.execution_picker.is_none(),
+            "same-instance switch must not tear down the managed conversation"
+        );
+        let effects: Vec<_> = chat
+            .pending_effects
+            .drain_runtime()
+            .0
+            .into_iter()
+            .map(|crate::effects::ScheduledEffect { effect, .. }| effect)
+            .collect();
+        assert!(matches!(
+            effects.as_slice(),
+            [TuiEffect::ConfigureManagedSession {
+                generation: 3,
+                setting: bcode_harness_models::HarnessSessionSetting::Model { model_id },
+                ..
+            }] if model_id == "model"
+        ));
+
+        // Choosing a different native instance still hands off to the shell.
+        let mut state = open_with(
+            &mut chat,
+            SourceKey::Native {
+                instance_id: "claude".into(),
+            },
+            model(ExecutionRoute::ManagedHarness {
+                instance_id: "claude".into(),
+                plugin_id: "bcode.claude-code".into(),
+            }),
+            Access::Direct,
+        );
+        state.set_managed_generation_for_test(3);
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(state.execution_picker.is_some());
         drop(chat);
     }
 }

@@ -32,6 +32,44 @@ description  = "Namespace-bound client-terminal codex login plan; declaration is
 interface_id = "bcode.harness.terminal-auth/v1"
 name         = "Codex native terminal login preparation"
 
+# Native tool rows show their main argument in the transcript.
+[[presentation.tools]]
+target_fields = ["command"]
+tool_name     = "shell"
+
+[[presentation.tools]]
+target_fields = ["path"]
+tool_name     = "apply_patch"
+
+[[presentation.tools]]
+target_fields = ["query"]
+tool_name     = "web_search"
+
+[[presentation.tools]]
+target_fields = ["path"]
+tool_name     = "view_image"
+
+# Map native Codex tools onto Bcode's tool policy for agent-governed approvals.
+[[native_tools]]
+fields    = ["command"]
+operation = "command"
+tool_name = "shell"
+
+[[native_tools]]
+fields    = ["path"]
+operation = "write"
+tool_name = "apply_patch"
+
+[[native_tools]]
+fields    = []
+operation = "read_only"
+tool_name = "web_search"
+
+[[native_tools]]
+fields    = ["path"]
+operation = "read"
+tool_name = "view_image"
+
 [concurrency]
 # Operations serialize on retained plugin state; only a waiting observe releases that lock
 # while it waits for native output.

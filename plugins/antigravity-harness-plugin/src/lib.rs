@@ -33,15 +33,22 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use transport::{AcpError, Launch, Readiness};
+use transport::{AcpError, Launch};
 
 pub(crate) const PLUGIN_ID: &str = "bcode.antigravity-harness";
 /// Auth provider registered by this plugin and required on every instance binding.
 pub(crate) const AUTH_PROVIDER_ID: &str = "bcode.antigravity";
 /// Upper bound on one blocking observe wait slice, so cancellation is observed promptly.
 const OBSERVE_WAIT_SLICE: Duration = Duration::from_millis(100);
-/// When only streaming deltas are queued, wait this long so nearby deltas share a page.
-const LIVE_COALESCE: Duration = Duration::from_millis(40);
+/// When only streaming deltas are queued mid-stream, coalesce briefly (~100Hz) so nearby
+/// token fragments share a page without visible lag.
+const LIVE_COALESCE: Duration = Duration::from_millis(10);
+/// Idle gap after which the next live chunk flushes immediately (0ms TTFT) instead of waiting.
+const FIRST_TOKEN_IDLE_WINDOW: Duration = Duration::from_millis(80);
+/// Short in-memory TTL for read-only native version inspection per `(executable, namespace)`.
+const INSPECT_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Short in-memory TTL for read-only `agy models` discovery per `(executable, namespace)`.
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(15);
 /// Retained configure replies per owner (identical retries return the recorded outcome).
 const MAX_RETAINED_CONFIGURES: usize = 64;
 /// Retained owners (live, opening, or released) before released ones are evicted.
@@ -65,6 +72,8 @@ struct Owner {
     /// Model selection evidence when opened through the model-selection extension.
     selection: Option<bcode_harness_models::HarnessModelSelection>,
     effective_model: Option<String>,
+    /// Timestamp of the last flushed live delta page, enabling 0ms first-token delivery.
+    last_live_flush: Option<Instant>,
 }
 
 impl Owner {
@@ -82,6 +91,7 @@ impl Owner {
             released: None,
             selection: None,
             effective_model: None,
+            last_live_flush: None,
         }
     }
 }
@@ -94,6 +104,11 @@ pub(crate) struct PluginState {
     owners: BTreeMap<String, Owner>,
     /// Client-terminal `agy acp --login` flows prepared through terminal-auth; never replayed.
     terminal_flows: BTreeMap<String, HarnessInstance>,
+    /// Short-TTL cache for verified native versions, keyed by `(executable, config_namespace)`.
+    cached_inspect: BTreeMap<(String, String), (Instant, String)>,
+    /// Short-TTL cache for `agy models` discovery, keyed by `(executable, config_namespace)`.
+    cached_models:
+        BTreeMap<(String, String), (Instant, String, Vec<bcode_harness_models::HarnessModel>)>,
 }
 
 /// What an open request needs after the state lock is released.
@@ -126,6 +141,8 @@ impl ConcurrentRustPlugin for AntigravityHarnessPlugin {
         if let Ok(mut state) = self.state.lock() {
             state.owners.clear();
             state.terminal_flows.clear();
+            state.cached_inspect.clear();
+            state.cached_models.clear();
         }
         Ok(())
     }
@@ -241,7 +258,7 @@ impl AntigravityHarnessPlugin {
                 .state
                 .lock()
                 .ok()
-                .map(|state| state.observation_readiness(&request.instance, observe));
+                .map(|mut state| state.observation_readiness(&request.instance, observe));
             let (wake, seen) = match readiness {
                 Some(ObservationReadiness::Waiting(wake, seen)) => (wake, seen),
                 Some(ObservationReadiness::LiveOnly(wake, seen)) => {
@@ -307,8 +324,21 @@ impl AntigravityHarnessPlugin {
         match &request.kind {
             HarnessRequestKind::Inspect => {
                 let launch = launch(instance, configuration.auth_working_directory(instance))?;
-                let mut server = transport::AcpServer::spawn(&launch)?;
-                let native_version = server.initialize(&launch)?;
+                let cached = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.cached_inspect_version(instance));
+                let native_version = if let Some(version) = cached {
+                    version
+                } else {
+                    let mut server = transport::AcpServer::spawn(&launch)?;
+                    let version = server.initialize(&launch)?;
+                    if let Ok(mut state) = self.state.lock() {
+                        state.record_inspect_version(instance, version.clone());
+                    }
+                    version
+                };
                 Ok(HarnessServiceResponseKind::Inspection(HarnessInspection {
                     native_version,
                     executable_identity: instance.executable.clone(),
@@ -325,6 +355,24 @@ impl AntigravityHarnessPlugin {
                     return Err(AcpError::Unsupported);
                 }
                 let launch = launch(instance, configuration.auth_working_directory(instance))?;
+                // If an active, connected ACP session is already running for this exact
+                // instance and its namespace directory exists, native auth is already ready
+                // without spawning a redundant short-lived `agy acp` subprocess.
+                if launch.gemini_dir.is_dir()
+                    && self
+                        .state
+                        .lock()
+                        .is_ok_and(|state| state.has_connected_session(instance))
+                {
+                    return Ok(HarnessServiceResponseKind::AuthStatus(ManagedAuthStatus {
+                        namespace: AuthNamespace {
+                            plugin_id: PLUGIN_ID.to_owned(),
+                            credential_namespace: instance.auth.credential_namespace.clone(),
+                        },
+                        custody: AuthCustodyMode::NativeManaged,
+                        readiness: AuthReadiness::Ready,
+                    }));
+                }
                 Ok(HarnessServiceResponseKind::AuthStatus(
                     auth::inspect_status(&launch, &instance.auth)?,
                 ))
@@ -454,38 +502,132 @@ impl AntigravityHarnessPlugin {
 }
 
 impl PluginState {
-    fn observation_readiness(
+    fn has_connected_session(&self, instance: &HarnessInstance) -> bool {
+        self.owners.values().any(|owner| {
+            owner.instance.executable == instance.executable
+                && owner.instance.config_namespace == instance.config_namespace
+                && owner.instance.auth == instance.auth
+                && owner.session.as_ref().is_some_and(AcpSession::is_connected)
+        })
+    }
+
+    fn cached_inspect_version(&self, instance: &HarnessInstance) -> Option<String> {
+        if let Some(version) = self.owners.values().find_map(|owner| {
+            if owner.instance.executable == instance.executable
+                && owner.instance.config_namespace == instance.config_namespace
+            {
+                owner
+                    .session
+                    .as_ref()
+                    .filter(|session| session.is_connected())
+                    .map(|session| session.binding().native_version.clone())
+            } else {
+                None
+            }
+        }) {
+            return Some(version);
+        }
+        let key = (
+            instance.executable.clone(),
+            instance.config_namespace.clone(),
+        );
+        self.cached_inspect
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < INSPECT_CACHE_TTL)
+            .map(|(_, version)| version.clone())
+    }
+
+    fn record_inspect_version(&mut self, instance: &HarnessInstance, version: String) {
+        if self.cached_inspect.len() >= MAX_OWNERS {
+            self.cached_inspect.pop_first();
+        }
+        self.cached_inspect.insert(
+            (
+                instance.executable.clone(),
+                instance.config_namespace.clone(),
+            ),
+            (Instant::now(), version),
+        );
+    }
+
+    pub(crate) fn cached_models(
         &self,
+        instance: &HarnessInstance,
+    ) -> Option<(String, Vec<bcode_harness_models::HarnessModel>)> {
+        let key = (
+            instance.executable.clone(),
+            instance.config_namespace.clone(),
+        );
+        self.cached_models
+            .get(&key)
+            .filter(|(at, _, _)| at.elapsed() < MODELS_CACHE_TTL)
+            .map(|(_, version, models)| (version.clone(), models.clone()))
+    }
+
+    pub(crate) fn record_models(
+        &mut self,
+        instance: &HarnessInstance,
+        version: String,
+        models: Vec<bcode_harness_models::HarnessModel>,
+    ) {
+        if self.cached_models.len() >= MAX_OWNERS {
+            self.cached_models.pop_first();
+        }
+        self.cached_models.insert(
+            (
+                instance.executable.clone(),
+                instance.config_namespace.clone(),
+            ),
+            (Instant::now(), version, models),
+        );
+    }
+
+    fn observation_readiness(
+        &mut self,
         instance: &HarnessInstance,
         observe: &HarnessObserveRequest,
     ) -> ObservationReadiness {
         let HarnessSessionTarget::Confirmed(binding) = &observe.target else {
             return ObservationReadiness::Run;
         };
-        let Some(owner) = self.owners.get(&binding.session_id) else {
-            return ObservationReadiness::Run;
-        };
-        let Some(session) = owner.session.as_ref() else {
+        let Some(owner) = self.owners.get_mut(&binding.session_id) else {
             return ObservationReadiness::Run;
         };
         if owner.instance != *instance
-            || session.binding() != binding
             || observe.after != owner.next
             || observe.retention.as_ref().is_some_and(|retention| {
                 retention.acknowledgment.is_some() || !retention.hydration.is_empty()
             })
-            || session.locally_ready()
         {
             return ObservationReadiness::Run;
         }
+        let Some(session) = owner.session.as_mut() else {
+            return ObservationReadiness::Run;
+        };
+        if session.binding() != binding {
+            return ObservationReadiness::Run;
+        }
+        // Snapshot wake counter before pumping so any frame arriving concurrently triggers
+        // an immediate retry instead of sleeping past it.
         let wake = session.transport_wake();
         let seen = wake.seen();
-        match session.transport_readiness() {
-            Readiness::Ready => ObservationReadiness::Run,
-            Readiness::DeltasOnly => ObservationReadiness::LiveOnly(wake, seen),
-            Readiness::Idle if session.live_pending() => ObservationReadiness::LiveOnly(wake, seen),
-            Readiness::Idle => ObservationReadiness::Waiting(wake, seen),
+        session.pump_inbound_for_wait();
+        if session.locally_ready() {
+            return ObservationReadiness::Run;
         }
+        if session.live_pending() {
+            // Deliver the first chunk after idle immediately (0ms TTFT); coalesce rapid
+            // subsequent chunks briefly so they share a frame without noticeable latency.
+            let flush_immediately = owner
+                .last_live_flush
+                .is_none_or(|last| last.elapsed() >= FIRST_TOKEN_IDLE_WINDOW);
+            return if flush_immediately {
+                ObservationReadiness::Run
+            } else {
+                ObservationReadiness::LiveOnly(wake, seen)
+            };
+        }
+        ObservationReadiness::Waiting(wake, seen)
     }
 
     /// Operations that only touch retained state and write to an already-running transport.
@@ -610,8 +752,10 @@ impl PluginState {
             Ok(session) => {
                 let binding = session.binding().clone();
                 let model = session.model().map(str::to_owned);
+                let instance = owner.instance.clone();
                 owner.effective_model.clone_from(&model);
                 owner.session = Some(session);
+                self.record_inspect_version(&instance, binding.native_version.clone());
                 Ok((binding, model))
             }
             Err(failure) => {
@@ -777,17 +921,19 @@ impl PluginState {
         if let Some(retention) = &observe.retention {
             session.apply_retention(retention)?;
         }
-        let (observations, completeness) = session.observe(usize::from(observe.limit.min(8)))?;
+        let (observations, completeness) = session.observe(usize::from(observe.limit.min(32)))?;
         let status = session.status();
         let hydration_requests = session.hydration_requests();
         let inventory_page = session.take_inventory_page();
         let live = session.take_live();
+        if !live.is_empty() {
+            owner.last_live_flush = Some(Instant::now());
+        }
         let transfers = !observations.is_empty()
             || !hydration_requests.is_empty()
             || inventory_page.is_some()
             || completeness == bcode_harness_models::HarnessCompleteness::Gap;
         if !transfers {
-            owner.next = None;
             return Ok(HarnessServiceResponseKind::Observations(
                 HarnessObservationPage {
                     live,
@@ -795,7 +941,7 @@ impl PluginState {
                     hydration_requests,
                     inventory_page,
                     observations,
-                    next_after: None,
+                    next_after: owner.next.clone(),
                     completeness,
                     status,
                 },

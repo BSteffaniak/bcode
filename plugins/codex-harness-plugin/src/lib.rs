@@ -41,8 +41,13 @@ pub(crate) const PLUGIN_ID: &str = "bcode.codex-harness";
 pub(crate) const AUTH_PROVIDER_ID: &str = "bcode.codex";
 /// Upper bound on one blocking observe wait slice, so cancellation is observed promptly.
 const OBSERVE_WAIT_SLICE: Duration = Duration::from_millis(100);
-/// When only streaming deltas are queued, wait this long so nearby deltas share a page.
-const LIVE_COALESCE: Duration = Duration::from_millis(40);
+/// When only streaming deltas are queued mid-stream, coalesce briefly (~100Hz) so nearby
+/// deltas share a page without visible lag.
+const LIVE_COALESCE: Duration = Duration::from_millis(10);
+/// Idle gap after which the next live chunk flushes immediately (0ms TTFT).
+const FIRST_TOKEN_IDLE_WINDOW: Duration = Duration::from_millis(80);
+/// Short in-memory TTL for read-only native version inspection per `(executable, namespace)`.
+const INSPECT_CACHE_TTL: Duration = Duration::from_secs(30);
 /// Retained configure replies per owner (identical retries return the recorded outcome).
 const MAX_RETAINED_CONFIGURES: usize = 64;
 
@@ -60,6 +65,8 @@ struct Owner {
     /// Model selection evidence when opened through the model-selection extension.
     selection: Option<bcode_harness_models::HarnessModelSelection>,
     effective_model: Option<String>,
+    /// Timestamp of the last flushed live delta page, enabling 0ms first-token delivery.
+    last_live_flush: Option<Instant>,
 }
 impl Owner {
     fn new(instance: &HarnessInstance, open: &HarnessOpenRequest) -> Self {
@@ -75,6 +82,7 @@ impl Owner {
             released: None,
             selection: None,
             effective_model: None,
+            last_live_flush: None,
         }
     }
 }
@@ -91,6 +99,8 @@ pub(crate) struct PluginState {
     auth: BTreeMap<String, AuthOwner>,
     /// Client-terminal `codex login` flows prepared through terminal-auth; never replayed.
     terminal_flows: BTreeMap<String, HarnessInstance>,
+    /// Short-TTL cache for verified native versions, keyed by `(executable, config_namespace)`.
+    cached_inspect: BTreeMap<(String, String), (Instant, String)>,
 }
 
 /// Native plugin service owner. Host must admit/retain mutations and suppress sensitive traces
@@ -127,6 +137,7 @@ impl ConcurrentRustPlugin for CodexHarnessPlugin {
             state.owners.clear();
             state.auth.clear();
             state.terminal_flows.clear();
+            state.cached_inspect.clear();
         }
         Ok(())
     }
@@ -280,9 +291,16 @@ impl PluginState {
         }
         let wake = session.transport_wake();
         let seen = wake.seen();
+        let flush_immediately = owner
+            .last_live_flush
+            .is_none_or(|last| last.elapsed() >= FIRST_TOKEN_IDLE_WINDOW);
         match session.transport_readiness() {
             Readiness::Ready => ObservationReadiness::Run,
+            Readiness::DeltasOnly if flush_immediately => ObservationReadiness::Run,
             Readiness::DeltasOnly => ObservationReadiness::LiveOnly(wake, seen),
+            Readiness::Idle if session.live_pending() && flush_immediately => {
+                ObservationReadiness::Run
+            }
             Readiness::Idle if session.live_pending() => ObservationReadiness::LiveOnly(wake, seen),
             Readiness::Idle => ObservationReadiness::Waiting(wake, seen),
         }
@@ -365,8 +383,14 @@ impl PluginState {
         match &request.kind {
             HarnessRequestKind::Inspect => {
                 let launch = launch(instance, configuration.auth_working_directory(instance))?;
-                let mut server = transport::AppServer::spawn(&launch)?;
-                let native_version = server.initialize(&launch)?;
+                let native_version = if let Some(version) = self.cached_inspect_version(instance) {
+                    version
+                } else {
+                    let mut server = transport::AppServer::spawn(&launch)?;
+                    let version = server.initialize(&launch)?;
+                    self.record_inspect_version(instance, version.clone());
+                    version
+                };
                 Ok(HarnessServiceResponseKind::Inspection(HarnessInspection {
                     native_version,
                     executable_identity: instance.executable.clone(),
@@ -428,6 +452,18 @@ impl PluginState {
             HarnessRequestKind::AuthStatus { verify } => {
                 if *verify {
                     return Err(CodexError::Unsupported);
+                }
+                if self.has_connected_session(instance) {
+                    return Ok(HarnessServiceResponseKind::AuthStatus(
+                        bcode_provider_auth_models::managed::ManagedAuthStatus {
+                            namespace: bcode_provider_auth_models::managed::AuthNamespace {
+                                plugin_id: PLUGIN_ID.to_owned(),
+                                credential_namespace: instance.auth.credential_namespace.clone(),
+                            },
+                            custody: instance.auth.custody,
+                            readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
+                        },
+                    ));
                 }
                 Ok(HarnessServiceResponseKind::AuthStatus(
                     self.auth_owner(instance, configuration)?.status()?,
@@ -770,21 +806,22 @@ impl PluginState {
         if let Some(retention) = &observe.retention {
             session.apply_retention(retention)?;
         }
-        let (observations, completeness) = session.observe(usize::from(observe.limit.min(8)))?;
+        let (observations, completeness) = session.observe(usize::from(observe.limit.min(32)))?;
         let status = session.status();
         let hydration_requests = session.hydration_requests();
         let inventory_page = session.take_inventory_page();
         let live = session.take_live();
+        if !live.is_empty() {
+            owner.last_live_flush = Some(Instant::now());
+        }
         // A page with nothing to transfer (idle waits and live-only streaming pages) carries
-        // no retention page and no successor cursor, so identical empty pages need no
+        // no retention page and keeps the existing cursor, so identical empty pages need no
         // canonical commit. Evidence, requests and gaps keep the exact retention protocol.
         let transfers = !observations.is_empty()
             || !hydration_requests.is_empty()
             || inventory_page.is_some()
             || completeness == bcode_harness_models::HarnessCompleteness::Gap;
         if !transfers {
-            // The host's committed cursor becomes this page's (absent) successor.
-            owner.next = None;
             return Ok(HarnessServiceResponseKind::Observations(
                 HarnessObservationPage {
                     live,
@@ -792,7 +829,7 @@ impl PluginState {
                     hydration_requests,
                     inventory_page,
                     observations,
-                    next_after: None,
+                    next_after: owner.next.clone(),
                     completeness,
                     status,
                 },
@@ -820,6 +857,57 @@ impl PluginState {
         owner.previous = Some((observe.after.clone(), retained));
         owner.next = next_after;
         Ok(HarnessServiceResponseKind::Observations(page))
+    }
+
+    fn has_connected_session(&self, instance: &HarnessInstance) -> bool {
+        self.owners.values().any(|owner| {
+            owner.instance.executable == instance.executable
+                && owner.instance.config_namespace == instance.config_namespace
+                && owner.instance.auth == instance.auth
+                && owner
+                    .session
+                    .as_ref()
+                    .is_some_and(CodexSession::is_connected)
+        })
+    }
+
+    fn cached_inspect_version(&self, instance: &HarnessInstance) -> Option<String> {
+        if let Some(version) = self.owners.values().find_map(|owner| {
+            if owner.instance.executable == instance.executable
+                && owner.instance.config_namespace == instance.config_namespace
+            {
+                owner
+                    .session
+                    .as_ref()
+                    .filter(|session| session.is_connected())
+                    .map(|session| session.binding().native_version.clone())
+            } else {
+                None
+            }
+        }) {
+            return Some(version);
+        }
+        let key = (
+            instance.executable.clone(),
+            instance.config_namespace.clone(),
+        );
+        self.cached_inspect
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < INSPECT_CACHE_TTL)
+            .map(|(_, version)| version.clone())
+    }
+
+    fn record_inspect_version(&mut self, instance: &HarnessInstance, version: String) {
+        if self.cached_inspect.len() >= 32 {
+            self.cached_inspect.pop_first();
+        }
+        self.cached_inspect.insert(
+            (
+                instance.executable.clone(),
+                instance.config_namespace.clone(),
+            ),
+            (Instant::now(), version),
+        );
     }
 
     fn session(

@@ -29,6 +29,12 @@ struct ActiveSegment {
     dropped_live: bool,
 }
 
+struct StartedTool {
+    id: String,
+    name: String,
+    input_json: Option<String>,
+}
+
 /// Per-session display state. Bounded; cleared on connection loss.
 #[derive(Default)]
 pub struct Display {
@@ -36,7 +42,7 @@ pub struct Display {
     segment_seq: u64,
     pending: VecDeque<HarnessLiveUpdate>,
     bytes: usize,
-    started_tools: VecDeque<String>,
+    started_tools: VecDeque<StartedTool>,
     model: Option<String>,
     last_finalized_text: Option<String>,
 }
@@ -178,18 +184,40 @@ impl Display {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("in_progress");
-        let name = native_tool_name(update).unwrap_or_else(|| "tool".to_owned());
+        let explicit_name = native_tool_name(update);
+        let input_json = extract_tool_input(update);
+        let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
 
-        let already_started = self.started_tools.iter().any(|id| id == &tool_id);
-        if !already_started {
+        if let Some(started) = self.started_tools.iter_mut().find(|t| t.id == tool_id) {
+            // Update an already-started tool when a follow-up `tool_call_update` supplies a
+            // more specific tool name or newly populated input arguments / locations / title.
+            let next_name = explicit_name.unwrap_or_else(|| started.name.clone());
+            let name_improved = started.name == "tool" && next_name != "tool";
+            let input_changed = input_json.is_some() && input_json != started.input_json;
+            if name_improved || input_changed {
+                started.name.clone_from(&next_name);
+                if let Some(new_input) = &input_json {
+                    started.input_json = Some(new_input.clone());
+                }
+                if !is_terminal {
+                    out.push(HarnessObservationKind::Tool {
+                        native_tool_id: tool_id.clone(),
+                        name: started.name.clone(),
+                        status: status.to_owned(),
+                        input_json: started.input_json.clone(),
+                    });
+                }
+            }
+        } else {
+            let name = explicit_name.unwrap_or_else(|| "tool".to_owned());
             if self.started_tools.len() >= MAX_STARTED_TOOLS {
                 self.started_tools.pop_front();
             }
-            self.started_tools.push_back(tool_id.clone());
-            let input_json = update
-                .get("rawInput")
-                .or_else(|| update.get("args"))
-                .and_then(bounded_tool_input);
+            self.started_tools.push_back(StartedTool {
+                id: tool_id.clone(),
+                name: name.clone(),
+                input_json: input_json.clone(),
+            });
             out.push(HarnessObservationKind::Tool {
                 native_tool_id: tool_id.clone(),
                 name,
@@ -198,11 +226,11 @@ impl Display {
             });
         }
 
-        if matches!(status, "completed" | "failed" | "cancelled") {
+        if is_terminal {
             let is_error = status != "completed"
                 || update
                     .get("rawOutput")
-                    .and_then(|o| o.get("exit_code"))
+                    .and_then(|o| o.get("exit_code").or_else(|| o.get("exitCode")))
                     .and_then(Value::as_i64)
                     .is_some_and(|code| code != 0);
             let raw_text = extract_tool_output(update);
@@ -359,6 +387,9 @@ fn bounded_tool_input(value: &Value) -> Option<String> {
     if value.is_null() {
         return None;
     }
+    if value.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
     let encoded = serde_json::to_string(value).ok()?;
     if encoded.len() <= MAX_HARNESS_TOOL_INPUT_BYTES {
         Some(encoded)
@@ -371,30 +402,168 @@ fn bounded_tool_input(value: &Value) -> Option<String> {
     }
 }
 
+/// Extract structured tool input JSON, falling back to ACP `locations` and `title` when
+/// `rawInput` / `args` is absent or empty so tool cards always show what they operate on.
+fn extract_tool_input(update: &Value) -> Option<String> {
+    if let Some(encoded) = update
+        .get("rawInput")
+        .or_else(|| update.get("args"))
+        .and_then(bounded_tool_input)
+    {
+        return Some(encoded);
+    }
+    let mut fallback = serde_json::Map::new();
+    if let Some(first_loc) = update
+        .get("locations")
+        .and_then(Value::as_array)
+        .and_then(|locs| locs.first())
+    {
+        if let Some(path) = first_loc
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            fallback.insert("path".to_owned(), Value::String(path.to_owned()));
+        }
+        if let Some(line) = first_loc.get("line").and_then(Value::as_u64) {
+            fallback.insert("line".to_owned(), Value::from(line));
+        }
+    }
+    if let Some(title) = update
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        fallback.insert("title".to_owned(), Value::String(title.to_owned()));
+    }
+    if fallback.is_empty() {
+        None
+    } else {
+        bounded_tool_input(&Value::Object(fallback))
+    }
+}
+
+fn format_acp_diff(item: &Value) -> Option<String> {
+    if item.get("type").and_then(Value::as_str) != Some("diff") {
+        return None;
+    }
+    let path = item
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("file");
+    let old_text = item.get("oldText").and_then(Value::as_str).unwrap_or("");
+    let new_text = item.get("newText").and_then(Value::as_str)?;
+    let old_lines: Vec<&str> = if old_text.is_empty() {
+        Vec::new()
+    } else {
+        old_text.lines().collect()
+    };
+    let new_lines: Vec<&str> = if new_text.is_empty() {
+        Vec::new()
+    } else {
+        new_text.lines().collect()
+    };
+    // Trim common prefix and suffix lines, retaining up to 3 lines of surrounding context.
+    let prefix = old_lines
+        .iter()
+        .zip(new_lines.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_rem = old_lines.len().saturating_sub(prefix);
+    let new_rem = new_lines.len().saturating_sub(prefix);
+    let suffix = old_lines[prefix..]
+        .iter()
+        .rev()
+        .zip(new_lines[prefix..].iter().rev())
+        .take(old_rem.min(new_rem))
+        .take_while(|(a, b)| a == b)
+        .count();
+    let ctx = 3_usize;
+    let start = prefix.saturating_sub(ctx);
+    let old_change_end = old_lines.len().saturating_sub(suffix);
+    let new_change_end = new_lines.len().saturating_sub(suffix);
+    let old_end = (old_change_end + ctx).min(old_lines.len());
+    let new_end = (new_change_end + ctx).min(new_lines.len());
+    let old_count = old_end.saturating_sub(start);
+    let new_count = new_end.saturating_sub(start);
+    let hunk_start = if old_count == 0 && new_count == 0 {
+        0
+    } else {
+        start + 1
+    };
+    let mut out = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{hunk_start},{old_count} +{hunk_start},{new_count} @@"
+    );
+    for line in &old_lines[start..prefix] {
+        out.push('\n');
+        out.push(' ');
+        out.push_str(line);
+    }
+    for line in &old_lines[prefix..old_change_end] {
+        out.push('\n');
+        out.push('-');
+        out.push_str(line);
+    }
+    for line in &new_lines[prefix..new_change_end] {
+        out.push('\n');
+        out.push('+');
+        out.push_str(line);
+    }
+    for line in &old_lines[old_change_end..old_end] {
+        out.push('\n');
+        out.push(' ');
+        out.push_str(line);
+    }
+    Some(out)
+}
+
 fn extract_tool_output(update: &Value) -> String {
     if let Some(items) = update.get("content").and_then(Value::as_array) {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         for item in items {
-            if let Some(text) = item
+            if let Some(diff) = format_acp_diff(item) {
+                parts.push(diff);
+            } else if let Some(text) = item
                 .get("content")
                 .and_then(|c| c.get("text"))
                 .and_then(Value::as_str)
             {
-                parts.push(text);
+                parts.push(text.to_owned());
             } else if let Some(text) = item.get("text").and_then(Value::as_str) {
-                parts.push(text);
+                parts.push(text.to_owned());
             }
         }
         if !parts.is_empty() {
             return parts.join("\n").replace('\t', "    ");
         }
     }
-    if let Some(output) = update
-        .get("rawOutput")
-        .and_then(|o| o.get("output"))
-        .and_then(Value::as_str)
-    {
-        return output.replace('\t', "    ");
+    if let Some(raw) = update.get("rawOutput") {
+        if let Some(text) = raw.as_str() {
+            return text.replace('\t', "    ");
+        }
+        if let Some(output) = raw
+            .get("output")
+            .or_else(|| raw.get("content"))
+            .or_else(|| raw.get("text"))
+            .or_else(|| raw.get("result"))
+            .and_then(Value::as_str)
+        {
+            return output.replace('\t', "    ");
+        }
+        let stdout = raw.get("stdout").and_then(Value::as_str).unwrap_or("");
+        let stderr = raw.get("stderr").and_then(Value::as_str).unwrap_or("");
+        if !stdout.is_empty() || !stderr.is_empty() {
+            let combined = match (stdout.is_empty(), stderr.is_empty()) {
+                (false, true) => stdout.to_owned(),
+                (true, false) => stderr.to_owned(),
+                (false, false) => format!("{stdout}\n{stderr}"),
+                (true, true) => String::new(),
+            };
+            return combined.replace('\t', "    ");
+        }
     }
     String::new()
 }
@@ -448,5 +617,85 @@ mod tests {
             Some("execute")
         );
         assert_eq!(native_tool_name(&json!({"title": "untitled"})), None);
+    }
+
+    #[test]
+    fn tool_call_update_enriches_started_tool_and_formats_acp_diffs_and_outputs() {
+        let mut display = Display::default();
+        // Initial `tool_call` arrives with empty `rawInput`, only coarse `kind`, `title`, and `locations`.
+        let initial = display.project_tool_update(&json!({
+            "toolCallId": "tc-1",
+            "kind": "edit",
+            "status": "pending",
+            "title": "Edit src/main.rs",
+            "locations": [{"path": "src/main.rs", "line": 12}],
+            "rawInput": {}
+        }));
+        assert_eq!(initial.len(), 1);
+        assert!(matches!(
+            &initial[0],
+            HarnessObservationKind::Tool { native_tool_id, name, input_json: Some(input), .. }
+                if native_tool_id == "tc-1"
+                    && name == "edit"
+                    && input.contains("\"path\":\"src/main.rs\"")
+                    && input.contains("\"title\":\"Edit src/main.rs\"")
+        ));
+
+        // Follow-up `tool_call_update` supplies full `rawInput` while still in progress.
+        let enriched = display.project_tool_update(&json!({
+            "toolCallId": "tc-1",
+            "kind": "edit",
+            "status": "in_progress",
+            "rawInput": {"file_path": "src/main.rs", "old_string": "a", "new_string": "b"}
+        }));
+        assert_eq!(enriched.len(), 1);
+        assert!(matches!(
+            &enriched[0],
+            HarnessObservationKind::Tool { native_tool_id, input_json: Some(input), .. }
+                if native_tool_id == "tc-1" && input.contains("\"file_path\":\"src/main.rs\"")
+        ));
+
+        // Terminal update with ACP `type: "diff"` content renders as a unified diff.
+        let completed = display.project_tool_update(&json!({
+            "toolCallId": "tc-1",
+            "kind": "edit",
+            "status": "completed",
+            "content": [{
+                "type": "diff",
+                "path": "src/main.rs",
+                "oldText": "fn main() {\n    println!(\"old\");\n}\n",
+                "newText": "fn main() {\n    println!(\"new\");\n}\n"
+            }]
+        }));
+        assert_eq!(completed.len(), 1);
+        let HarnessObservationKind::ToolResult {
+            native_tool_id,
+            output,
+            is_error,
+            ..
+        } = &completed[0]
+        else {
+            panic!("expected ToolResult");
+        };
+        assert_eq!(native_tool_id, "tc-1");
+        assert!(!is_error);
+        assert!(output.contains("--- a/src/main.rs"));
+        assert!(output.contains("+++ b/src/main.rs"));
+        assert!(output.contains("-    println!(\"old\");"));
+        assert!(output.contains("+    println!(\"new\");"));
+
+        // `rawOutput` with `stdout`/`stderr` and non-zero `exitCode` surfaces cleanly.
+        let failed = display.project_tool_update(&json!({
+            "toolCallId": "tc-2",
+            "kind": "execute",
+            "status": "completed",
+            "rawInput": {"command": "cargo test"},
+            "rawOutput": {"stdout": "running 1 test", "stderr": "test failed", "exitCode": 1}
+        }));
+        assert!(failed.iter().any(|obs| matches!(
+            obs,
+            HarnessObservationKind::ToolResult { output, is_error: true, .. }
+                if output.contains("running 1 test") && output.contains("test failed")
+        )));
     }
 }

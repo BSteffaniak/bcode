@@ -59,8 +59,9 @@ const MAX_RETAINED_OBSERVATIONS: usize = 256;
 const MAX_PUMPED_RECORDS_PER_PAGE: usize = 256;
 /// Upper bound on one blocking wait slice, so cancellation is observed promptly.
 const OBSERVE_WAIT_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
-/// When only transient live text is ready, wait this long so nearby deltas share a page.
-const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(40);
+/// When only transient live text is ready mid-stream, coalesce briefly (~100Hz) so nearby
+/// deltas share a page without perceptible latency.
+const LIVE_COALESCE: std::time::Duration = std::time::Duration::from_millis(10);
 /// Vendor namespace for closed-vocabulary host-tool bridge telemetry observations.
 const HOST_TOOLS_VENDOR_NAMESPACE: &str = "claude_code.host_tools";
 
@@ -256,7 +257,10 @@ impl StreamState {
                 retention,
                 hydration_requests,
                 inventory_page: self.normalizer.inventory_page(),
-                next_after: observations.last().map(|item| item.observation_id.clone()),
+                next_after: observations
+                    .last()
+                    .map(|item| item.observation_id.clone())
+                    .or_else(|| (!retain).then(|| observe.after.clone()).flatten()),
                 observations,
                 completeness: if self.gap {
                     HarnessCompleteness::Gap
@@ -841,7 +845,39 @@ impl PluginState {
             HarnessRequestKind::Configure(configure) => {
                 self.configure(&request.instance, configure).await
             }
-            HarnessRequestKind::AuthStatus { .. }
+            HarnessRequestKind::AuthStatus { verify: false } => {
+                let options = selected.options_with_context(
+                    &request.instance,
+                    selected.config_directory.clone(),
+                    None,
+                    context,
+                )?;
+                // If an active, connected Claude Code process is already running for this exact
+                // instance and native-account auth is supported, return locally ready immediately
+                // without spawning a redundant `claude auth status` subprocess.
+                if options.billing_route == bcode_claude_code::BillingRoute::NativeAccount
+                    && options.auth_support != bcode_claude_code::NativeAuthSupport::Unknown
+                    && self.has_live_process_for(&request.instance)
+                {
+                    return Ok(HarnessServiceResponseKind::AuthStatus(
+                        bcode_provider_auth_models::managed::ManagedAuthStatus {
+                            namespace: bcode_provider_auth_models::managed::AuthNamespace {
+                                plugin_id: request.instance.plugin_id.clone(),
+                                credential_namespace: request
+                                    .instance
+                                    .auth
+                                    .credential_namespace
+                                    .clone(),
+                            },
+                            custody:
+                                bcode_provider_auth_models::managed::AuthCustodyMode::NativeManaged,
+                            readiness: bcode_provider_auth_models::managed::AuthReadiness::Ready,
+                        },
+                    ));
+                }
+                self.auth.invoke(request, &options).await
+            }
+            HarnessRequestKind::AuthStatus { verify: true }
             | HarnessRequestKind::AuthBegin(_)
             | HarnessRequestKind::AuthContinue(_)
             | HarnessRequestKind::AuthCancel(_) => {
@@ -1216,6 +1252,7 @@ impl PluginState {
         if stream.advance(&process.prepared, observe).is_err()
             || stream.durable_ready()
             || stream.normalizer.live_near_capacity()
+            || stream.normalizer.live_should_flush_immediately()
         {
             return ObservationReadiness::Run;
         }
@@ -1226,6 +1263,16 @@ impl PluginState {
         } else {
             ObservationReadiness::Waiting(wake, seen)
         }
+    }
+
+    fn has_live_process_for(&self, instance: &HarnessInstance) -> bool {
+        self.processes.values().any(|process| {
+            !process.closed
+                && process.instance.executable == instance.executable
+                && process.instance.config_namespace == instance.config_namespace
+                && process.instance.auth == instance.auth
+                && process.client.settlement() != Settlement::Uncertain
+        })
     }
 
     fn retained_process(

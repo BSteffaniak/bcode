@@ -70,24 +70,47 @@ target_fields = ["Url", "url"]
 tool_name     = "read_url_content"
 
 [[presentation.tools]]
-target_fields = ["CommandLine", "command"]
+target_fields = ["CommandLine", "command", "title"]
 tool_name     = "execute"
 
 [[presentation.tools]]
-target_fields = ["Path", "path", "file_path", "DirectoryPath", "SearchPath"]
-tool_name     = "read"
+target_fields = [
+    "Path",
+    "path",
+    "file_path",
+    "DirectoryPath",
+    "SearchPath",
+    "title",
+]
+tool_name = "read"
 
 [[presentation.tools]]
-target_fields = ["Query", "pattern", "query", "SearchPath"]
+target_fields = ["Query", "pattern", "query", "SearchPath", "title"]
 tool_name     = "search"
 
 [[presentation.tools]]
-target_fields = ["Path", "path", "file_path"]
+target_fields = ["Path", "path", "file_path", "title"]
 tool_name     = "edit"
 
 [[presentation.tools]]
-target_fields = ["Url", "url"]
+target_fields = ["Url", "url", "title"]
 tool_name     = "fetch"
+
+[[presentation.tools]]
+target_fields = ["Path", "path", "file_path", "title"]
+tool_name     = "delete"
+
+[[presentation.tools]]
+target_fields = ["Path", "path", "file_path", "title"]
+tool_name     = "move"
+
+[[presentation.tools]]
+target_fields = ["path", "command", "query", "url", "title"]
+tool_name     = "other"
+
+[[presentation.tools]]
+target_fields = ["path", "command", "query", "url", "title"]
+tool_name     = "tool"
 
 # Map native Antigravity tools onto Bcode's tool policy for agent-governed approvals.
 [[native_tools]]

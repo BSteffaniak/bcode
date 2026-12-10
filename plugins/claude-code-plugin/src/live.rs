@@ -13,6 +13,7 @@ use bcode_harness_models::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
 
 /// Total live text retained between two observe pages.
 const MAX_LIVE_BYTES: usize = 256 * 1024;
@@ -20,6 +21,8 @@ const MAX_LIVE_BYTES: usize = 256 * 1024;
 const MAX_UPDATE_TEXT: usize = 16 * 1024;
 /// Content blocks tracked for the current native message.
 const MAX_LIVE_BLOCKS: usize = 64;
+/// Idle gap after which the next live chunk flushes immediately (0ms TTFT).
+const FIRST_TOKEN_IDLE_WINDOW: Duration = Duration::from_millis(80);
 
 struct Block {
     stream: HarnessLiveStream,
@@ -39,6 +42,7 @@ pub struct LiveBuffer {
     blocks: BTreeMap<u64, Block>,
     pending: VecDeque<HarnessLiveUpdate>,
     bytes: usize,
+    last_flush: Option<Instant>,
 }
 
 impl LiveBuffer {
@@ -49,12 +53,22 @@ impl LiveBuffer {
             blocks: BTreeMap::new(),
             pending: VecDeque::new(),
             bytes: 0,
+            last_flush: None,
         }
     }
 
     /// Whether live updates are waiting for the next observe page.
     pub fn is_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Whether pending live text should flush immediately without coalescing (first token
+    /// after an idle period, giving 0ms TTFT for reasoning and assistant responses).
+    pub fn should_flush_immediately(&self) -> bool {
+        !self.pending.is_empty()
+            && self
+                .last_flush
+                .is_none_or(|last| last.elapsed() >= FIRST_TOKEN_IDLE_WINDOW)
     }
 
     /// Whether the pending updates have used half of either bound. A waiting page stops
@@ -66,7 +80,11 @@ impl LiveBuffer {
     /// Take every pending update for one page. Offered updates are never re-offered.
     pub fn take(&mut self) -> Vec<HarnessLiveUpdate> {
         self.bytes = 0;
-        self.pending.drain(..).collect()
+        let out: Vec<_> = self.pending.drain(..).collect();
+        if !out.is_empty() {
+            self.last_flush = Some(Instant::now());
+        }
+        out
     }
 
     /// Forget all stream state, for example after the native connection is lost.
@@ -76,6 +94,7 @@ impl LiveBuffer {
         self.blocks.clear();
         self.pending.clear();
         self.bytes = 0;
+        self.last_flush = None;
     }
 
     /// Consume one native `stream_event` frame. Unknown or malformed shapes are ignored:

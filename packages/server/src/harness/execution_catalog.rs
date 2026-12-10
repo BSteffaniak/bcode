@@ -31,7 +31,6 @@ pub async fn discover_candidates(
     if state.client_runtime_context(*client_id).await.is_none() {
         return Err(ManagedHarnessError::StaleOwner);
     }
-    let mut plugins = Vec::new();
     let mut complete = true;
     let transport = HarnessPluginTransport::with_view(
         Arc::clone(state),
@@ -57,26 +56,63 @@ pub async fn discover_candidates(
     if producers.len() > 16 {
         complete = false;
     }
-    for plugin_id in producers.into_iter().take(16) {
-        let response = transport.discover_candidates(&plugin_id, &native).await;
-        plugins.push(match response {
-            Ok(response) => response,
-            Err(_) => bcode_harness_models::HarnessCandidatesResponse {
-                schema_version: HARNESS_SCHEMA_VERSION,
-                request_id: query.request_id.clone(),
-                plugin_id,
-                kind: bcode_harness_models::HarnessCandidatesResponseKind::Failure(
-                    bcode_harness_models::HarnessFailure::Unavailable,
-                ),
-            },
-        });
-    }
+    let transport_ref = &transport;
+    let native_ref = &native;
+    let request_id = &query.request_id;
+    let plugins =
+        futures::future::join_all(producers.into_iter().take(16).map(|plugin_id| async move {
+            transport_ref
+                .discover_candidates(&plugin_id, native_ref)
+                .await
+                .unwrap_or_else(|_| bcode_harness_models::HarnessCandidatesResponse {
+                    schema_version: HARNESS_SCHEMA_VERSION,
+                    request_id: request_id.clone(),
+                    plugin_id,
+                    kind: bcode_harness_models::HarnessCandidatesResponseKind::Failure(
+                        bcode_harness_models::HarnessFailure::Unavailable,
+                    ),
+                })
+        }))
+        .await;
     drop(transport);
     Ok(bcode_ipc::harness::ManagedCandidatesResponse {
         request_id: query.request_id,
         plugins,
         complete,
     })
+}
+
+async fn discover_provider_catalog(
+    state: &Arc<crate::ServerState>,
+    target: Option<(crate::ClientId, String)>,
+) -> (
+    Vec<ProviderExecutionCatalog>,
+    Vec<ManagedExecutionCatalogIssue>,
+) {
+    let Some((client_id, provider)) = target else {
+        return (Vec::new(), Vec::new());
+    };
+    match crate::session_operations::list_models(state, client_id, Some(provider.clone())).await {
+        Ok((_, list)) => (
+            vec![ProviderExecutionCatalog {
+                provider_plugin_id: provider,
+                list,
+                selected_model_id: None,
+                configured_model_id: None,
+                account_reference: None,
+                billing_route: ExecutionBillingRoute::ProviderApi,
+                readiness: std::collections::BTreeMap::new(),
+            }],
+            Vec::new(),
+        ),
+        Err(_) => (
+            Vec::new(),
+            vec![ManagedExecutionCatalogIssue {
+                instance_id: None,
+                code: "provider_catalog_unavailable".into(),
+            }],
+        ),
+    }
 }
 
 pub async fn discover(
@@ -119,41 +155,38 @@ pub async fn discover(
         ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
     };
     let _workflow_guard = workflow_guard;
-    let mut issues = Vec::new();
-    let mut providers = Vec::new();
-    if let Some(provider) = request.provider_plugin_id.clone() {
-        let client_id = client_id.ok_or(ManagedHarnessError::Unsupported)?;
-        match crate::session_operations::list_models(state, client_id, Some(provider.clone())).await
-        {
-            Ok((_, list)) => providers.push(ProviderExecutionCatalog {
-                provider_plugin_id: provider,
-                list,
-                selected_model_id: None,
-                configured_model_id: None,
-                account_reference: None,
-                billing_route: ExecutionBillingRoute::ProviderApi,
-                readiness: std::collections::BTreeMap::new(),
-            }),
-            Err(_) => issues.push(ManagedExecutionCatalogIssue {
-                instance_id: None,
-                code: "provider_catalog_unavailable".into(),
-            }),
-        }
-    }
+    let provider_target = match request.provider_plugin_id.clone() {
+        Some(provider) => Some((client_id.ok_or(ManagedHarnessError::Unsupported)?, provider)),
+        None => None,
+    };
     // An empty native inventory must not make provider discovery depend on optional
     // registration storage health.
-    let harnesses = if request.instances.is_empty() {
-        Vec::new()
+    let harness_view = if request.instances.is_empty() {
+        None
     } else {
-        discover_harnesses(
-            state,
-            &request.request_id,
-            request.instances,
-            &mut issues,
-            super::configuration_views::for_caller(state, caller).await?,
-        )
-        .await
+        Some(super::configuration_views::for_caller(state, caller).await?)
     };
+    let mut harness_issues = Vec::new();
+    let harness_fut = async {
+        match harness_view {
+            Some(view) => {
+                discover_harnesses(
+                    state,
+                    &request.request_id,
+                    request.instances,
+                    &mut harness_issues,
+                    view,
+                )
+                .await
+            }
+            None => Vec::new(),
+        }
+    };
+    let ((providers, mut issues), harnesses) = tokio::join!(
+        discover_provider_catalog(state, provider_target),
+        harness_fut
+    );
+    issues.extend(harness_issues);
     let models = state
         .model_catalog
         .resolve_execution_catalog(providers, harnesses)
@@ -228,83 +261,100 @@ async fn discover_harnesses(
     issues: &mut Vec<ManagedExecutionCatalogIssue>,
     view: bcode_plugin::PluginServiceConfigView,
 ) -> Vec<ManagedHarnessExecutionCatalog> {
-    let mut harnesses = Vec::new();
-    for instance in instances {
-        let transport = HarnessPluginTransport::with_view(Arc::clone(state), view.clone());
-        let native = HarnessModelsRequest {
-            schema_version: HARNESS_SCHEMA_VERSION,
-            request_id: request_id.to_owned(),
-            instance: instance.clone(),
-            kind: HarnessModelsRequestKind::DiscoverModels,
-        };
-        match transport.discover_models(&native).await {
-            Ok(response) => match response.kind {
-                HarnessModelsResponseKind::Models { models, .. } => {
-                    let readiness = match transport.inspect_auth_readonly(&instance).await {
-                        Ok(inspected)
-                            if matches!(
-                                inspected.status.readiness,
-                                bcode_provider_auth_models::managed::AuthReadiness::Ready
-                                    | bcode_provider_auth_models::managed::AuthReadiness::Verified
-                            ) =>
-                        {
-                            bcode_model::execution::ExecutionModelReadiness::RouteReady {
-                                model_access: bcode_model::execution::ExecutionModelAccess::Unknown,
+    let results = futures::future::join_all(instances.into_iter().map(|instance| {
+        let state = Arc::clone(state);
+        let view = view.clone();
+        let request_id = request_id.to_owned();
+        async move {
+            let transport = HarnessPluginTransport::with_view(state, view);
+            let native = HarnessModelsRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id,
+                instance: instance.clone(),
+                kind: HarnessModelsRequestKind::DiscoverModels,
+            };
+            let (models_res, auth_res) = tokio::join!(
+                transport.discover_models(&native),
+                transport.inspect_auth_readonly(&instance),
+            );
+            drop(transport);
+            match models_res {
+                Ok(response) => match response.kind {
+                    HarnessModelsResponseKind::Models { models, .. } => {
+                        let readiness = match auth_res {
+                            Ok(inspected)
+                                if matches!(
+                                    inspected.status.readiness,
+                                    bcode_provider_auth_models::managed::AuthReadiness::Ready
+                                        | bcode_provider_auth_models::managed::AuthReadiness::Verified
+                                ) =>
+                            {
+                                bcode_model::execution::ExecutionModelReadiness::RouteReady {
+                                    model_access:
+                                        bcode_model::execution::ExecutionModelAccess::Unknown,
+                                }
                             }
-                        }
-                        _ => ExecutionModelReadiness::Unknown,
-                    };
-                    drop(transport);
-                    let models = models
-                        .into_iter()
-                        .map(|model| {
-                            // Missing capabilities, prices and context limits stay unknown.
-                            let info = bcode_model::ModelInfo {
-                                model_id: model.model_id.clone(),
-                                display_name: model.display_name,
-                                is_default: false,
-                                context_window: None,
-                                max_output_tokens: None,
-                                max_image_input_base64_bytes: None,
-                                capabilities: std::collections::BTreeSet::new(),
-                                feature_support: bcode_model::ModelFeatureSupport::default(),
-                                reasoning: None,
-                                cache: bcode_model::ModelCacheInfo::default(),
-                                metadata_source: None,
-                                pricing: None,
-                                api_surface: None,
-                                visibility: bcode_model::ModelVisibility::default(),
-                            };
-                            ManagedHarnessModelObservation {
-                                model: info,
-                                native_model_id: model.model_id,
-                                confirmed_model_id: None,
-                                provenance: ExecutionModelProvenance::HarnessDiscovery,
-                                readiness,
-                            }
+                            _ => ExecutionModelReadiness::Unknown,
+                        };
+                        let models = models
+                            .into_iter()
+                            .map(|model| {
+                                // Missing capabilities, prices and context limits stay unknown.
+                                let info = bcode_model::ModelInfo {
+                                    model_id: model.model_id.clone(),
+                                    display_name: model.display_name,
+                                    is_default: false,
+                                    context_window: None,
+                                    max_output_tokens: None,
+                                    max_image_input_base64_bytes: None,
+                                    capabilities: std::collections::BTreeSet::new(),
+                                    feature_support: bcode_model::ModelFeatureSupport::default(),
+                                    reasoning: None,
+                                    cache: bcode_model::ModelCacheInfo::default(),
+                                    metadata_source: None,
+                                    pricing: None,
+                                    api_surface: None,
+                                    visibility: bcode_model::ModelVisibility::default(),
+                                };
+                                ManagedHarnessModelObservation {
+                                    model: info,
+                                    native_model_id: model.model_id,
+                                    confirmed_model_id: None,
+                                    provenance: ExecutionModelProvenance::HarnessDiscovery,
+                                    readiness,
+                                }
+                            })
+                            .collect();
+                        Ok(ManagedHarnessExecutionCatalog {
+                            instance_id: instance.instance_id,
+                            plugin_id: instance.plugin_id,
+                            account_reference: Some(instance.auth.profile),
+                            // Credential custody does not independently establish billing mode.
+                            billing_route: ExecutionBillingRoute::Unknown,
+                            models,
                         })
-                        .collect();
-                    harnesses.push(ManagedHarnessExecutionCatalog {
-                        instance_id: instance.instance_id,
-                        plugin_id: instance.plugin_id,
-                        account_reference: Some(instance.auth.profile),
-                        // Credential custody does not independently establish billing mode.
-                        billing_route: ExecutionBillingRoute::Unknown,
-                        models,
-                    });
-                }
-                HarnessModelsResponseKind::Failure(_)
-                | HarnessModelsResponseKind::Selected { .. } => {
-                    issues.push(ManagedExecutionCatalogIssue {
-                        instance_id: Some(instance.instance_id),
-                        code: "native_catalog_unavailable".into(),
-                    });
-                }
-            },
-            Err(_) => issues.push(ManagedExecutionCatalogIssue {
-                instance_id: Some(instance.instance_id),
-                code: "native_catalog_unavailable".into(),
-            }),
+                    }
+                    HarnessModelsResponseKind::Failure(_)
+                    | HarnessModelsResponseKind::Selected { .. } => {
+                        Err(ManagedExecutionCatalogIssue {
+                            instance_id: Some(instance.instance_id),
+                            code: "native_catalog_unavailable".into(),
+                        })
+                    }
+                },
+                Err(_) => Err(ManagedExecutionCatalogIssue {
+                    instance_id: Some(instance.instance_id),
+                    code: "native_catalog_unavailable".into(),
+                }),
+            }
+        }
+    }))
+    .await;
+    let mut harnesses = Vec::new();
+    for result in results {
+        match result {
+            Ok(catalog) => harnesses.push(catalog),
+            Err(issue) => issues.push(issue),
         }
     }
     harnesses

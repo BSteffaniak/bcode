@@ -487,3 +487,35 @@ fn background_tasks_are_described_by_what_they_do_and_how_they_ended() {
         Some("task failed: background work")
     );
 }
+
+#[test]
+fn stream_tool_use_start_emits_running_tool_immediately_and_skips_subagents() {
+    let mut normalizer = normalizer();
+    let fg = normalizer.event(stream(&json!({
+        "type": "content_block_start",
+        "index": 1,
+        "content_block": {"type": "tool_use", "id": "toolu_fast", "name": "Edit", "input": {}}
+    })));
+    assert_eq!(fg.len(), 1);
+    assert!(matches!(
+        &fg[0].kind,
+        HarnessObservationKind::Tool {
+            native_tool_id,
+            name,
+            status,
+            input_json: None,
+        } if native_tool_id == "toolu_fast" && name == "Edit" && status == "running"
+    ));
+
+    // Subagent stream events must not emit foreground tool cards.
+    let subagent = normalizer.event(Event::Message(NativeMessage::Stream(json!({
+        "type": "stream_event",
+        "parent_tool_use_id": "toolu_parent",
+        "event": {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "toolu_child", "name": "Read", "input": {}}
+        }
+    }))));
+    assert_eq!(subagent.len(), 0);
+}

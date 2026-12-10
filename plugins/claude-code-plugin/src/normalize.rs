@@ -87,6 +87,10 @@ impl Normalizer {
     pub fn live_near_capacity(&self) -> bool {
         self.live.near_capacity()
     }
+    /// Whether pending live text should flush immediately (first token after idle).
+    pub fn live_should_flush_immediately(&self) -> bool {
+        self.live.should_flush_immediately()
+    }
     /// Take pending live updates for one page; they are never offered twice.
     pub fn take_live(&mut self) -> Vec<bcode_harness_models::HarnessLiveUpdate> {
         self.live.take()
@@ -279,7 +283,11 @@ impl Normalizer {
             Event::Message(NativeMessage::Notice(value)) => {
                 kinds.extend(self.skipped_frame(&value));
             }
-            Event::Message(NativeMessage::Stream(_)) => {}
+            Event::Message(NativeMessage::Stream(value)) => {
+                if let Some(tool) = stream_tool_start(&value) {
+                    kinds.push(tool);
+                }
+            }
         }
         self.observations_from_kinds(kinds)
     }
@@ -798,6 +806,31 @@ fn bounded_id(value: Option<&Value>) -> Option<String> {
         && value.len() <= MAX_HARNESS_ID_BYTES
         && !value.chars().any(char::is_control))
     .then_some(value)
+}
+
+/// Surface foreground tool calls immediately when `content_block_start` arrives so the tool card
+/// and activity bar appear while arguments stream. The complete `assistant` frame updates the
+/// same `native_tool_id` in place with full inputs.
+fn stream_tool_start(value: &Value) -> Option<HarnessObservationKind> {
+    if !value.get("parent_tool_use_id").is_none_or(Value::is_null) {
+        return None;
+    }
+    let event = value.get("event")?;
+    if event.get("type").and_then(Value::as_str) != Some("content_block_start") {
+        return None;
+    }
+    let block = event.get("content_block")?;
+    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return None;
+    }
+    let id = bounded_id(block.get("id"))?;
+    let name = bounded_text(block.get("name"))?;
+    Some(HarnessObservationKind::Tool {
+        native_tool_id: id,
+        name,
+        status: "running".into(),
+        input_json: None,
+    })
 }
 pub fn status(state: &Settlement) -> HarnessExecutionStatus {
     HarnessExecutionStatus {

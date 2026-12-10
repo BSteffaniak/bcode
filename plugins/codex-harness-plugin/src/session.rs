@@ -809,6 +809,12 @@ impl CodexSession {
         self.observe_native_events(limit)
     }
 
+    /// Whether this session is currently connected.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.status.connectivity == HarnessConnectivity::Connected
+    }
+
     /// Whether the next observe has something to deliver without waiting for native output.
     /// Transport readiness is checked separately so a waiting caller can sleep on its wake.
     #[must_use]
