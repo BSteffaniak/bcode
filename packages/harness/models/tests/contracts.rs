@@ -458,6 +458,12 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
     };
     // An idle or live-only window transfers nothing and needs no acknowledgment.
     assert!(page(Vec::new(), None).validate_for(&request).is_ok());
+    // Such a window keeps the canonical cursor by echoing the request's.
+    let mut kept_cursor = page(Vec::new(), None);
+    if let HarnessServiceResponseKind::Observations(value) = &mut kept_cursor.kind {
+        value.next_after = Some("one".into());
+    }
+    assert!(kept_cursor.validate_for(&request).is_ok());
     // Evidence after an acknowledged page must remain retained for exact post-commit ack.
     assert_eq!(
         page(vec![observation("two")], None).validate_for(&request),
@@ -473,6 +479,15 @@ fn page_transferring_nothing_may_omit_retention_after_an_acknowledged_predecesso
         page(two.clone(), Some(retained("connection", &two)))
             .validate_for(&request)
             .is_ok()
+    );
+    // A retained page carrying evidence must still advance the cursor.
+    let mut stalled = page(two.clone(), Some(retained("connection", &two)));
+    if let HarnessServiceResponseKind::Observations(value) = &mut stalled.kind {
+        value.next_after = Some("one".into());
+    }
+    assert_eq!(
+        stalled.validate_for(&request),
+        Err(HarnessContractError::InvalidShape)
     );
     assert_eq!(
         page(Vec::new(), Some(retained("other", &[]))).validate_for(&request),

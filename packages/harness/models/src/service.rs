@@ -741,7 +741,13 @@ fn validate_observation_page_for(
     if page.observations.len() > usize::from(observe.limit) {
         return Err(HarnessContractError::BoundsExceeded);
     }
-    if page.next_after.is_some() && page.next_after == observe.after {
+    // A page carrying observations must advance the cursor. One carrying none (an idle wait
+    // or a live-only streaming window) may echo the request cursor: the canonical cursor is
+    // reduced from `next_after`, so omitting it would rewind observation to the start.
+    if !page.observations.is_empty()
+        && page.next_after.is_some()
+        && page.next_after == observe.after
+    {
         return Err(HarnessContractError::InvalidShape);
     }
     let mut confirmation: Option<&HarnessSessionBinding> = None;
