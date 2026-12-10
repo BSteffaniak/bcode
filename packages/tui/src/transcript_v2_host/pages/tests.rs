@@ -27,6 +27,10 @@ fn keymap() -> BmuxKeyMap {
 }
 
 fn attached_with(message: &str, at: Instant) -> TranscriptV2Host {
+    attached_session(message, at).0
+}
+
+fn attached_session(message: &str, at: Instant) -> (TranscriptV2Host, SessionId) {
     let session = SessionId::new();
     let mut host = TranscriptV2Host::new();
     let update = host
@@ -71,7 +75,7 @@ fn attached_with(message: &str, at: Instant) -> TranscriptV2Host {
         mermaid: None,
         pages: crate::transcript_v2_host::pages::builtin_worker(),
     });
-    host
+    (host, session)
 }
 
 fn policy() -> VisualPolicy {
@@ -79,6 +83,7 @@ fn policy() -> VisualPolicy {
         terminal_images: false,
         network_images: false,
         dark: true,
+        page_interval_ms: 0,
     }
 }
 
@@ -660,4 +665,202 @@ fn visible_pages_keep_ticking_and_repainting_without_focus() {
     }
     assert!(seen.len() >= 2, "the page kept changing: {seen:?}");
     assert!(!host.page_focused());
+}
+
+// ---- streaming pages -----------------------------------------------------------------------
+
+/// Run the started streaming-page request through the host's own worker.
+fn complete_streaming_layout(host: &mut TranscriptV2Host, at: Instant) {
+    let work = host.drain_visual_work();
+    let [work] = work.as_slice() else {
+        panic!("one started request, got {}", work.len());
+    };
+    let request = work.request().clone();
+    let worker = host.page_layout_worker().expect("worker");
+    let output = match &request.request {
+        VisualSlotRequest::StreamingPage { key, page, width } => {
+            match worker
+                .layout_streaming(
+                    key,
+                    page.html.as_deref().unwrap_or_default(),
+                    (*width, true, false),
+                    Duration::ZERO,
+                    &PageCancellation::default(),
+                )
+                .expect("streaming layout")
+            {
+                bcode_page_engine::StreamingLayout::Laid(rendering) => {
+                    VisualOutput::Page(rendering)
+                }
+                bcode_page_engine::StreamingLayout::Superseded => VisualOutput::Superseded,
+            }
+        }
+        VisualSlotRequest::Page { page, width } => VisualOutput::Page(
+            worker
+                .layout(page, *width, true, false, &PageCancellation::default())
+                .expect("layout"),
+        ),
+        other => panic!("page request expected: {other:?}"),
+    };
+    let completion = VisualCompletion {
+        lane: VisualLane::Page,
+        request,
+        result: Ok(output),
+    };
+    assert!(host.complete_markdown_visual(completion, at));
+}
+
+fn deliver(
+    host: &mut TranscriptV2Host,
+    session: SessionId,
+    sequence: u64,
+    kind: SessionEventKind,
+    at: Instant,
+) {
+    let input =
+        bcode_tui_transcript::window::LiveInput::Durable(Box::new(event(session, sequence, kind)));
+    let _ = host.apply_live_input(input, false, at);
+}
+
+const STREAMED: [&str; 3] = [
+    "Here:\n\n```page id=live title=Live\n<h1>Live head",
+    "ing</h1><p>Growing text</p><script>document.body.textContent='SCRIPTED'</script>",
+    "<p>More</p>\n```\n\nDone.",
+];
+
+#[test]
+fn a_page_fence_streams_into_one_slot_and_converges_on_the_final_page() {
+    let at = Instant::now();
+    let (mut host, session) = attached_session("Intro", at);
+    let worker = host.page_layout_worker().expect("worker");
+    deliver(
+        &mut host,
+        session,
+        2,
+        SessionEventKind::AssistantDelta {
+            text: STREAMED[0].to_owned(),
+        },
+        at,
+    );
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "writing page").is_some(), "streaming chrome");
+    assert!(host.schedule_markdown_visuals(policy(), at));
+    complete_streaming_layout(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "Live head").is_some(),
+        "the partial page shows"
+    );
+    assert!(find(&painted, "```page").is_none());
+    assert_eq!(worker.streaming_documents(), 1);
+
+    // The next update keeps the last snapshot on screen until its own layout arrives.
+    deliver(
+        &mut host,
+        session,
+        3,
+        SessionEventKind::AssistantDelta {
+            text: STREAMED[1].to_owned(),
+        },
+        at,
+    );
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "Live head").is_some(),
+        "no placeholder flash"
+    );
+    assert!(
+        find(&painted, "laying out page").is_none(),
+        "no placeholder flash"
+    );
+    assert!(host.schedule_markdown_visuals(policy(), at));
+    complete_streaming_layout(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "Growing text").is_some());
+    assert!(
+        find(&painted, "SCRIPTED").is_none(),
+        "no script runs while streaming"
+    );
+
+    // The fence closes: the complete page shows the streamed snapshot until it is laid out.
+    let full = STREAMED.concat();
+    deliver(
+        &mut host,
+        session,
+        4,
+        SessionEventKind::AssistantDelta {
+            text: STREAMED[2].to_owned(),
+        },
+        at,
+    );
+    deliver(
+        &mut host,
+        session,
+        5,
+        SessionEventKind::AssistantMessage { text: full.clone() },
+        at,
+    );
+    let painted = paint(&mut host, at, GLOW);
+    assert!(
+        find(&painted, "Growing text").is_some(),
+        "handover keeps the streamed page"
+    );
+    assert!(
+        find(&painted, "laying out page").is_none(),
+        "handover keeps the streamed page"
+    );
+    assert!(host.schedule_markdown_visuals(policy(), at));
+    assert_eq!(worker.streaming_documents(), 0, "the stream is finalized");
+    complete_streaming_layout(&mut host, at);
+    let streamed = paint(&mut host, at, GLOW);
+    assert!(find(&streamed, "More").is_some());
+    assert!(find(&streamed, "writing page").is_none());
+
+    // The same reply delivered at once renders identically.
+    let (mut direct, direct_session) = attached_session("Intro", at);
+    deliver(
+        &mut direct,
+        direct_session,
+        2,
+        SessionEventKind::AssistantMessage { text: full },
+        at,
+    );
+    let _ = paint(&mut direct, at, GLOW);
+    assert!(direct.schedule_markdown_visuals(policy(), at));
+    complete_streaming_layout(&mut direct, at);
+    let direct = paint(&mut direct, at, GLOW);
+    let rows = |painted: &Painted| {
+        (REGION.y..REGION.bottom())
+            .map(|y| painted.row(y))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&streamed), rows(&direct));
+}
+
+#[test]
+fn a_reply_that_ends_inside_a_fence_shows_the_static_partial_page_and_a_note() {
+    let at = Instant::now();
+    let (mut host, session) = attached_session("Intro", at);
+    let cut = format!("{}{}", STREAMED[0], STREAMED[1]);
+    deliver(
+        &mut host,
+        session,
+        2,
+        SessionEventKind::AssistantDelta { text: cut.clone() },
+        at,
+    );
+    deliver(
+        &mut host,
+        session,
+        3,
+        SessionEventKind::AssistantMessage { text: cut },
+        at,
+    );
+    let _ = paint(&mut host, at, GLOW);
+    assert!(host.schedule_markdown_visuals(policy(), at));
+    complete_streaming_layout(&mut host, at);
+    let painted = paint(&mut host, at, GLOW);
+    assert!(find(&painted, "Growing text").is_some());
+    assert!(find(&painted, "ended before this page was finished").is_some());
+    assert!(find(&painted, "SCRIPTED").is_none());
 }

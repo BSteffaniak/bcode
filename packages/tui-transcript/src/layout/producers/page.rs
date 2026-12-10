@@ -17,6 +17,11 @@
 //!   (`page:<contribution>`) and one per link (`page:<contribution>#<link index>`), clipped to
 //!   the block. The host resolves them against the accepted snapshot: clicking focuses the
 //!   page, links follow the host's link policy.
+//! * **Streaming.** A page still being written ([`PageBlock::streaming`]) is one slot for its
+//!   whole stream: every update is accepted into it, and until the latest update is laid out
+//!   the block keeps showing the last accepted one (rows grow as the page grows, no placeholder
+//!   flash). When the fence closes, the complete page's block keeps showing the last streamed
+//!   snapshot until its own layout is accepted ([`PageBlock::new`]'s predecessor).
 //! * **Resources.** A `page` fence whose external resources wait for the user's approval shows
 //!   one line above its page ([`ResourcesNote`]); activating it (a click, or `a` on the unit)
 //!   asks for the approval ([`parse_resources_action`]).
@@ -171,6 +176,22 @@ pub fn contribution_id(document_id: &str, page: &PageRef) -> String {
     format!("{document_id}:page:{}", page.render_key())
 }
 
+/// The contribution id, and stream key, of the page a unit's tool request draft writes (the
+/// `html` argument of a page tool while it streams). The complete page names it as its
+/// predecessor.
+#[must_use]
+pub fn draft_stream_contribution_id(document_id: &str) -> String {
+    format!("{document_id}:page-stream:draft")
+}
+
+/// The contribution id, and stream key, of a unit's `page` fence still being written
+/// (`<document id>:page-stream:<fence ordinal>`). The complete page that replaces it names it
+/// as its predecessor.
+#[must_use]
+pub fn stream_contribution_id(document_id: &str, ordinal: usize) -> String {
+    format!("{document_id}:page-stream:{ordinal}")
+}
+
 /// What a block shows.
 #[derive(Debug, Clone)]
 enum Shown {
@@ -187,6 +208,8 @@ enum Shown {
 pub struct PageBlock {
     contribution_id: String,
     page: Arc<PageRef>,
+    /// The stream key of a page still being written.
+    stream: Option<String>,
     width: u64,
     shown: Shown,
     graphics: bool,
@@ -201,6 +224,10 @@ fn width_u16(width: u64) -> u16 {
 
 impl PageBlock {
     /// The block of `page` at `width` under the accepted visuals of `markdown`.
+    ///
+    /// `predecessor` names the streaming block the page replaces (a fence that just closed):
+    /// until this page's own layout is accepted, the block keeps showing the predecessor's
+    /// last accepted snapshot.
     #[must_use]
     pub fn new(
         contribution_id: String,
@@ -208,6 +235,7 @@ impl PageBlock {
         width: u64,
         markdown: &MarkdownOptions,
         (style, muted): (Style, Style),
+        predecessor: Option<&str>,
     ) -> Self {
         let request = VisualSlotRequest::Page {
             page: Arc::clone(&page),
@@ -215,6 +243,12 @@ impl PageBlock {
         };
         let accepted = markdown.visuals.accepted(&contribution_id);
         let current = accepted.filter(|accepted| accepted.source_key == request.source_key());
+        let streamed = predecessor
+            .and_then(|predecessor| markdown.visuals.accepted(predecessor))
+            .and_then(|accepted| match &accepted.visual {
+                MarkdownVisual::Page(rendering) => Some(rendering.clone()),
+                _ => None,
+            });
         let slot = markdown.pages && page.html.is_some() && width > 0;
         let shown = if slot {
             match (current.map(|a| &a.visual), accepted.map(|a| &a.visual)) {
@@ -222,6 +256,7 @@ impl PageBlock {
                 (Some(MarkdownVisual::Notice(notice)), _) => Shown::Fallback {
                     notice: Some(Arc::clone(notice)),
                 },
+                _ if streamed.is_some() => Shown::Ready(streamed.unwrap_or_default()),
                 (_, Some(MarkdownVisual::Page(previous))) => Shown::Pending {
                     rows: u64::from(previous.snapshot.rows).max(1),
                 },
@@ -236,6 +271,56 @@ impl PageBlock {
         Self {
             contribution_id,
             page,
+            stream: None,
+            width,
+            shown,
+            graphics: markdown.images,
+            style,
+            slot,
+            fallback,
+        }
+    }
+
+    /// The block of `page`, written so far, of the stream `key` (its contribution id too) at
+    /// `width`. It shows the latest accepted update of the stream until a newer one is laid
+    /// out.
+    #[must_use]
+    pub fn streaming(
+        key: String,
+        page: Arc<PageRef>,
+        width: u64,
+        markdown: &MarkdownOptions,
+        (style, muted): (Style, Style),
+    ) -> Self {
+        let slot = markdown.pages && page.html.is_some() && width > 0;
+        let latest = slot
+            .then(|| {
+                let request = VisualSlotRequest::StreamingPage {
+                    key: key.clone(),
+                    page: Arc::clone(&page),
+                    width: width_u16(width),
+                };
+                markdown
+                    .visuals
+                    .accepted(&key)
+                    .filter(|accepted| request.same_stream(&accepted.source_key))
+            })
+            .flatten();
+        let shown = match latest.map(|accepted| &accepted.visual) {
+            Some(MarkdownVisual::Page(rendering)) => Shown::Ready(rendering.clone()),
+            Some(MarkdownVisual::Notice(notice)) => Shown::Fallback {
+                notice: Some(Arc::clone(notice)),
+            },
+            _ if slot => Shown::Pending {
+                rows: PLACEHOLDER_ROWS,
+            },
+            _ => Shown::Fallback { notice: None },
+        };
+        let fallback = fallback_block(&page, &shown, style, muted);
+        Self {
+            contribution_id: key.clone(),
+            page,
+            stream: Some(key),
             width,
             shown,
             graphics: markdown.images,
@@ -252,9 +337,18 @@ impl PageBlock {
     }
 
     fn slot_request(&self) -> Option<VisualSlotRequest> {
-        self.slot.then(|| VisualSlotRequest::Page {
-            page: Arc::clone(&self.page),
-            width: width_u16(self.width),
+        self.slot.then(|| {
+            self.stream.as_ref().map_or_else(
+                || VisualSlotRequest::Page {
+                    page: Arc::clone(&self.page),
+                    width: width_u16(self.width),
+                },
+                |key| VisualSlotRequest::StreamingPage {
+                    key: key.clone(),
+                    page: Arc::clone(&self.page),
+                    width: width_u16(self.width),
+                },
+            )
         })
     }
 

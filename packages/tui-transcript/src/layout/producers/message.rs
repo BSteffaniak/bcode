@@ -893,8 +893,10 @@ fn body_content(
 ///
 /// While the message streams, `live` is the Markdown kind's mode: `source` shows the Markdown
 /// parts as plain text. A trailing `page` fence still being written follows the pages kind's
-/// mode: `hidden` replaces it with a one-line progress note; otherwise it stays in the
-/// Markdown as a code block.
+/// mode: `render` lays it out as it is written (a streaming page block), `source` keeps it in
+/// the Markdown as a code block, `hidden` replaces it with a one-line progress note. Without
+/// page rendering, `render` shows the source. A message that completed with its last fence
+/// still open shows the static partial page and a cut-off note.
 fn markdown_with_pages(
     source: &str,
     width: u64,
@@ -905,21 +907,7 @@ fn markdown_with_pages(
     use bcode_session_view_models::pages::MessageSegment;
 
     let styles = Styles::of(cx.theme);
-    let open = streaming
-        .then(|| bcode_session_view::pages::open_page_fence(source))
-        .flatten()
-        .filter(|_| cx.markdown.streaming.pages == StreamingLiveMode::Hidden);
-    let shown = open
-        .as_ref()
-        .map_or(source, |open| &source[..open.range.start]);
-    let mut segments = bcode_session_view::pages::markdown_segments_with(
-        shown,
-        &cx.markdown.page_policy,
-        &cx.markdown.page_resources,
-    );
-    if shown.is_empty() {
-        segments.clear();
-    }
+    let (shown, open, segments) = page_segments(source, streaming, cx);
     let markdown_part = |text: &str, document: String| -> (Box<dyn ItemContent>, ProducerWork) {
         if live == StreamingLiveMode::Source {
             return (
@@ -934,14 +922,15 @@ fn markdown_with_pages(
         (Box::new(body), work)
     };
     if open.is_none()
-        && !segments
+        && segments
             .iter()
-            .any(|segment| matches!(segment, MessageSegment::Page { .. }))
+            .all(|segment| matches!(segment, MessageSegment::Markdown { .. }))
     {
-        return markdown_part(source, document_id.to_owned());
+        return markdown_part(shown, document_id.to_owned());
     }
     let mut parts: Vec<Box<dyn ItemContent>> = Vec::with_capacity(segments.len() + 1);
     let mut work = ProducerWork::default();
+    let mut pages = 0;
     for (index, segment) in segments.into_iter().enumerate() {
         match segment {
             MessageSegment::Markdown { range } => {
@@ -979,14 +968,29 @@ fn markdown_with_pages(
                 }
                 let page = std::sync::Arc::new(*page);
                 let id = super::page::contribution_id(document_id, &page);
+                let predecessor = super::page::stream_contribution_id(document_id, pages);
+                pages += 1;
                 parts.push(Box::new(super::page::PageBlock::new(
                     id,
                     page,
                     width,
                     cx.markdown,
                     (styles.text, styles.muted),
+                    Some(&predecessor),
                 )));
             }
+            MessageSegment::StreamingPage {
+                range,
+                ordinal,
+                page,
+                cut_off,
+            } => parts.extend(streaming_page_parts(
+                (document_id, ordinal, &range),
+                *page,
+                cut_off,
+                width,
+                cx,
+            )),
         }
     }
     if let Some(open) = open {
@@ -997,6 +1001,91 @@ fn markdown_with_pages(
         )));
     }
     (Composite::column(parts), work)
+}
+
+/// A page fence still being written (or cut off): its streaming page block and the note
+/// under it.
+fn streaming_page_parts(
+    (document_id, ordinal, range): (&str, usize, &std::ops::Range<usize>),
+    page: bcode_session_view_models::pages::PageRef,
+    cut_off: bool,
+    width: u64,
+    cx: &ItemRenderContext<'_>,
+) -> [Box<dyn ItemContent>; 2] {
+    let styles = Styles::of(cx.theme);
+    let note = if cut_off {
+        "▤ The reply ended before this page was finished."
+    } else {
+        "✎ writing page…"
+    };
+    [
+        Box::new(super::page::PageBlock::streaming(
+            super::page::stream_contribution_id(document_id, ordinal),
+            std::sync::Arc::new(page),
+            width,
+            cx.markdown,
+            (styles.text, styles.muted),
+        )),
+        Box::new(plain_text_at(note, styles.muted, range.start as u64)),
+    ]
+}
+
+/// The segments of a message with pages, while streaming or complete: the source they cover
+/// (without a hidden trailing fence, or a fence info line still being written), the hidden
+/// trailing fence (pages streaming `hidden`) and the segments.
+fn page_segments<'s>(
+    source: &'s str,
+    streaming: bool,
+    cx: &ItemRenderContext<'_>,
+) -> (
+    &'s str,
+    Option<bcode_session_view::pages::OpenPageFence>,
+    Vec<bcode_session_view_models::pages::MessageSegment>,
+) {
+    let open = streaming
+        .then(|| bcode_session_view::pages::open_page_fence(source))
+        .flatten()
+        .filter(|_| cx.markdown.streaming.pages == StreamingLiveMode::Hidden);
+    let shown = open
+        .as_ref()
+        .map_or(source, |open| &source[..open.range.start]);
+    let live_page = !streaming
+        || (cx.markdown.pages && cx.markdown.streaming.pages == StreamingLiveMode::Render);
+    // A page fence whose info line is still being written shows nothing yet (not an empty
+    // code block) when pages stream as pages.
+    let shown = if streaming && live_page {
+        unfinished_page_fence_start(shown).map_or(shown, |start| &shown[..start])
+    } else {
+        shown
+    };
+    let mut segments = if live_page {
+        bcode_session_view::pages::markdown_segments_streaming(
+            shown,
+            &cx.markdown.page_policy,
+            &cx.markdown.page_resources,
+            !streaming,
+        )
+    } else {
+        bcode_session_view::pages::markdown_segments_with(
+            shown,
+            &cx.markdown.page_policy,
+            &cx.markdown.page_resources,
+        )
+    };
+    if shown.is_empty() {
+        segments.clear();
+    }
+    (shown, open, segments)
+}
+
+/// Where a trailing top-level `page` fence opening line without its newline starts.
+fn unfinished_page_fence_start(source: &str) -> Option<usize> {
+    let start = source.rfind('\n').map_or(0, |newline| newline + 1);
+    let line = &source[start..];
+    let fence = line.trim_end();
+    let marker = fence.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let ticks = fence.chars().take_while(|c| *c == marker).count();
+    (ticks >= 3 && fence[ticks..].starts_with(bcode_page_models::PAGE_FENCE_INFO)).then_some(start)
 }
 
 /// The one-line note a page still being written shows when pages stream `hidden`:

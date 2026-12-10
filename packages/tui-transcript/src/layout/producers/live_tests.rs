@@ -171,3 +171,45 @@ fn completed_content_renders_the_same_in_every_mode() {
         assert_eq!(rendered(&complete, all(mode)), expected, "{mode:?}");
     }
 }
+
+#[test]
+fn render_lays_a_streaming_fence_out_as_a_streaming_page_block() {
+    let mut render = RenderConfig::default();
+    render.markdown.pages = true;
+    let items = items(true);
+    let layout = SampleLayout::new(&items, StructureConfig::default(), &render, 72);
+    let height = u16::try_from(layout.height()).unwrap_or(u16::MAX).max(1);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 72, height));
+    let mut frame = Frame::new(&mut buffer);
+    layout.paint(&mut PaintCx::new(&mut frame));
+    let text = (0..height)
+        .map(|row| frame.buffer().row_symbols(row).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("writing page"), "{text}");
+    assert!(!text.contains("<h1>Report</h1>"), "{text}");
+}
+
+#[test]
+fn an_unfinished_page_fence_info_line_shows_nothing_yet() {
+    let mut render = RenderConfig::default();
+    render.markdown.pages = true;
+    let items = vec![item(
+        "reply",
+        true,
+        TranscriptViewItemKind::AssistantMessage {
+            message: ChatMessageView::markdown("Intro text\n\n```page id=rep"),
+        },
+    )];
+    let layout = SampleLayout::new(&items, StructureConfig::default(), &render, 72);
+    let height = u16::try_from(layout.height()).unwrap_or(u16::MAX).max(1);
+    let mut buffer = Buffer::empty(Rect::new(0, 0, 72, height));
+    let mut frame = Frame::new(&mut buffer);
+    layout.paint(&mut PaintCx::new(&mut frame));
+    let text = (0..height)
+        .map(|row| frame.buffer().row_symbols(row).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains("Intro text"), "{text}");
+    assert!(!text.contains("page"), "{text}");
+}

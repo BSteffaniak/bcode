@@ -26,6 +26,7 @@ const POLICY: VisualPolicy = VisualPolicy {
     terminal_images: true,
     network_images: true,
     dark: true,
+    page_interval_ms: 0,
 };
 
 fn assistant(session: SessionId, sequence: u64, text: &str) -> SessionEvent {
@@ -289,6 +290,7 @@ fn failures_and_policy_become_notices_without_work() {
         terminal_images: true,
         network_images: false,
         dark: true,
+        page_interval_ms: 0,
     };
     assert!(!host.schedule_markdown_visuals(offline, at));
     assert!(host.drain_visual_work().is_empty());
@@ -313,6 +315,7 @@ fn failures_and_policy_become_notices_without_work() {
         terminal_images: false,
         network_images: true,
         dark: true,
+        page_interval_ms: 0,
     };
     assert!(!host.schedule_markdown_visuals(unsupported, at));
     assert_eq!(paint(&mut host, at), [] as [Rect; 0]);

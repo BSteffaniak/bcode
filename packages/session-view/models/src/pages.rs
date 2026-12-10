@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 ///
 /// Renderers present [`Self::Markdown`] parts as ordinary Markdown and adapt [`Self::Page`]
 /// parts into their native page presentation (terminal cells, an iframe), falling back to
-/// the page's `fallback_text`.
+/// the page's `fallback_text`. A [`Self::StreamingPage`] is a page still being written: it
+/// never runs scripts or loads anything, and becomes a [`Self::Page`] once its fence closes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageSegment {
@@ -28,6 +29,21 @@ pub enum MessageSegment {
         /// The state of the fence's external resources, when it has any.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resources: Option<Box<PageResourcesView>>,
+    },
+    /// The trailing top-level `page` fence of a message, still being written (or cut off:
+    /// the message completed before the fence closed).
+    StreamingPage {
+        /// Byte range from the opening fence to the end of the message text.
+        range: Range<usize>,
+        /// Ordinal of the fence among the message's top-level `page` fences. With the
+        /// message's identity it keys the stream: renderers keep one presentation for it from
+        /// the first bytes to the complete page.
+        ordinal: usize,
+        /// The page written so far: sanitized HTML, its title and its fallback text (the
+        /// visible text so far).
+        page: Box<PageRef>,
+        /// Whether the message completed with the fence still open.
+        cut_off: bool,
     },
 }
 
@@ -88,7 +104,9 @@ impl MessageSegment {
     #[must_use]
     pub const fn range(&self) -> &Range<usize> {
         match self {
-            Self::Markdown { range } | Self::Page { range, .. } => range,
+            Self::Markdown { range }
+            | Self::Page { range, .. }
+            | Self::StreamingPage { range, .. } => range,
         }
     }
 }

@@ -95,6 +95,9 @@ pub struct VisualPolicy {
     pub network_images: bool,
     /// Whether the theme is dark (pages lay out with `prefers-color-scheme: dark`).
     pub dark: bool,
+    /// Minimum time between layouts of one streaming page
+    /// (`[presentation.streaming.pages] interval_ms`).
+    pub page_interval_ms: u64,
 }
 
 /// Worker lane of a request; each lane has one active and one pending request (D2).
@@ -123,7 +126,7 @@ impl VisualLane {
         match request {
             VisualSlotRequest::Mermaid { .. } => Self::Mermaid,
             VisualSlotRequest::Image { .. } => Self::Image,
-            VisualSlotRequest::Page { .. } => Self::Page,
+            VisualSlotRequest::Page { .. } | VisualSlotRequest::StreamingPage { .. } => Self::Page,
         }
     }
 }
@@ -198,6 +201,8 @@ enum Job {
         cancellation: super::pages::PageCancellation,
         dark: bool,
         graphics: bool,
+        /// Minimum time between layouts of one streaming page.
+        interval: std::time::Duration,
     },
 }
 
@@ -284,6 +289,20 @@ impl VisualWork {
                     cancellation,
                     dark,
                     graphics,
+                    interval,
+                },
+                VisualSlotRequest::StreamingPage { key, page, width },
+            ) => {
+                let job = (key.clone(), Arc::clone(page), *width);
+                run_streaming_page(worker, job, (dark, graphics, interval), cancellation).await
+            }
+            (
+                Job::Page {
+                    worker,
+                    cancellation,
+                    dark,
+                    graphics,
+                    ..
                 },
                 VisualSlotRequest::Page { page, width },
             ) => {
@@ -305,6 +324,28 @@ impl VisualWork {
     }
 }
 
+/// Lay out one update of a streaming page on a blocking task.
+async fn run_streaming_page(
+    worker: super::pages::PageLayoutWorker,
+    (key, page, width): (String, Arc<bcode_session_view_models::pages::PageRef>, u16),
+    (dark, graphics, interval): (bool, bool, std::time::Duration),
+    cancellation: super::pages::PageCancellation,
+) -> Result<VisualOutput, String> {
+    tokio::task::spawn_blocking(move || {
+        let html = page.html.as_deref().unwrap_or_default();
+        worker
+            .layout_streaming(&key, html, (width, dark, graphics), interval, &cancellation)
+            .map(|layout| match layout {
+                bcode_page_engine::StreamingLayout::Laid(rendering) => {
+                    VisualOutput::Page(rendering)
+                }
+                bcode_page_engine::StreamingLayout::Superseded => VisualOutput::Superseded,
+            })
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
+}
+
 /// What a worker produced.
 #[derive(Debug, Clone)]
 pub enum VisualOutput {
@@ -312,11 +353,14 @@ pub enum VisualOutput {
     Image(Arc<ImagePayload>),
     /// A laid-out page.
     Page(PageRendering),
+    /// A streaming page request a newer one for the same stream overtook: nothing to accept.
+    Superseded,
 }
 
 impl VisualOutput {
     fn bytes(&self) -> usize {
         match self {
+            Self::Superseded => 0,
             Self::Image(payload) => payload_bytes(payload),
             Self::Page(rendering) => {
                 let snapshot = &rendering.snapshot;
@@ -336,10 +380,12 @@ impl VisualOutput {
         }
     }
 
-    fn accepted(self) -> MarkdownVisual {
+    /// The visual to accept; `None` for a superseded request.
+    fn accepted(self) -> Option<MarkdownVisual> {
         match self {
-            Self::Image(payload) => MarkdownVisual::Image(payload),
-            Self::Page(rendering) => MarkdownVisual::Page(rendering),
+            Self::Image(payload) => Some(MarkdownVisual::Image(payload)),
+            Self::Page(rendering) => Some(MarkdownVisual::Page(rendering)),
+            Self::Superseded => None,
         }
     }
 }
@@ -435,6 +481,8 @@ pub struct MarkdownVisuals {
     queued: Vec<VisualWork>,
     workers: Option<VisualWorkers>,
     policy: Option<VisualPolicy>,
+    /// Keys of the page streams resident units show (worker documents to finalize).
+    streams: BTreeSet<String>,
 }
 
 impl MarkdownVisuals {
@@ -551,7 +599,9 @@ fn failure_notice(request: &VisualSlotRequest, diagnostic: &str) -> Arc<str> {
             source,
             linked_destination.as_ref(),
         ),
-        VisualSlotRequest::Page { .. } => format!("page could not be laid out: {diagnostic}"),
+        VisualSlotRequest::Page { .. } | VisualSlotRequest::StreamingPage { .. } => {
+            format!("page could not be laid out: {diagnostic}")
+        }
     }
     .into()
 }
@@ -581,7 +631,7 @@ enum Plan {
 
 fn plan(policy: VisualPolicy, workers: &VisualWorkers, request: &VisualSlotRequest) -> Plan {
     match request {
-        VisualSlotRequest::Page { .. } => {
+        VisualSlotRequest::Page { .. } | VisualSlotRequest::StreamingPage { .. } => {
             if workers.pages.is_some() {
                 Plan::Request
             } else {
@@ -680,6 +730,7 @@ impl TranscriptV2Host {
         }
         self.reconcile_visual_residency();
         let workers = self.visuals.workers.clone().unwrap_or_default();
+        self.finalize_streams(&workers);
         if let Some(worker) = &workers.pages {
             worker.set_palette(Some(self.page_palette(policy.dark)));
         }
@@ -712,7 +763,7 @@ impl TranscriptV2Host {
             // The policy decides first; a slot it lets render reuses a cached result.
             let plan = match plan(policy, workers, &candidate.slot.request) {
                 Plan::Request => match self.visuals.results.get(&source_key) {
-                    Some(Ok(output)) => Plan::Accept(output.accepted()),
+                    Some(Ok(output)) => output.accepted().map_or(Plan::Request, Plan::Accept),
                     Some(Err(diagnostic)) => Plan::Accept(MarkdownVisual::Notice(failure_notice(
                         &candidate.slot.request,
                         &diagnostic,
@@ -776,30 +827,41 @@ impl TranscriptV2Host {
             return false;
         }
         state.active = None;
-        self.visuals
-            .results
-            .insert(request.source_key.clone(), result.clone());
+        // Every update of a streaming page is new; only complete renderings are reused.
+        let streaming = matches!(request.request, VisualSlotRequest::StreamingPage { .. });
+        if !streaming {
+            self.visuals
+                .results
+                .insert(request.source_key.clone(), result.clone());
+        }
+        // A streaming page's layout is accepted for any later update of its stream (the
+        // newest accepted one shows until the next arrives); other results need the exact
+        // slot at the exact unit revision.
         let current = self
             .engine
             .layouts()
             .current(&request.unit)
             .is_some_and(|layout| {
                 self.engine.units().contains(&request.unit)
-                    && layout.key.revision == request.revision
+                    && (streaming || layout.key.revision == request.revision)
                     && layout.geometry.visual_slots.iter().any(|slot| {
                         slot.contribution_id == request.contribution_id
-                            && slot.request.source_key() == request.source_key
+                            && (slot.request.source_key() == request.source_key
+                                || slot.request.same_stream(&request.source_key))
                     })
             });
         if current {
             let visual = match result {
                 Ok(output) => output.accepted(),
-                Err(diagnostic) => {
-                    MarkdownVisual::Notice(failure_notice(&request.request, &diagnostic))
-                }
+                Err(diagnostic) => Some(MarkdownVisual::Notice(failure_notice(
+                    &request.request,
+                    &diagnostic,
+                ))),
             };
-            let unit = request.unit.clone();
-            self.visuals.accept(&unit, &request, visual);
+            if let Some(visual) = visual {
+                let unit = request.unit.clone();
+                self.visuals.accept(&unit, &request, visual);
+            }
         }
         let workers = self.visuals.workers.clone().unwrap_or_default();
         let _queued = self.promote_visual_requests(&workers);
@@ -818,7 +880,8 @@ impl TranscriptV2Host {
                     .is_some_and(|layout| {
                         layout.geometry.visual_slots.iter().any(|slot| {
                             slot.contribution_id == request.contribution_id
-                                && slot.request.source_key() == request.source_key
+                                && (slot.request.source_key() == request.source_key
+                                    || slot.request.same_stream(&request.source_key))
                         })
                     })
         };
@@ -847,6 +910,30 @@ impl TranscriptV2Host {
             self.visuals.accepted.retain(|id| owners.contains_key(id));
             self.visuals.changed = true;
         }
+    }
+
+    /// Drop the worker documents of page streams no resident unit shows any more (their
+    /// fence closed, or the unit left the window).
+    fn finalize_streams(&mut self, workers: &VisualWorkers) {
+        let layouts = self.engine.layouts();
+        let live = self
+            .engine
+            .units()
+            .keys()
+            .iter()
+            .filter_map(|unit| layouts.current(unit))
+            .flat_map(|layout| layout.geometry.visual_slots.iter())
+            .filter_map(|slot| match &slot.request {
+                VisualSlotRequest::StreamingPage { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for gone in self.visuals.streams.difference(&live) {
+            if let Some(worker) = &workers.pages {
+                let _existed = worker.finalize_streaming(gone);
+            }
+        }
+        self.visuals.streams = live;
     }
 
     /// Candidate slots in priority order: visible slots of the last prepared frame, then the
@@ -988,6 +1075,7 @@ impl TranscriptV2Host {
                             cancellation: token.clone(),
                             dark: policy.dark,
                             graphics: policy.terminal_images,
+                            interval: std::time::Duration::from_millis(policy.page_interval_ms),
                         },
                         Cancellation::Page(token),
                     )

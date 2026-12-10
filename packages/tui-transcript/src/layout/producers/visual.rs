@@ -874,12 +874,16 @@ impl UnitProducer for PluginVisualProducer {
         let mut sections = visual_sections(&item.id, visual);
         if let Some(page) = &visual.page {
             let document_id = crate::layout::context::markdown_document_id(&unit.unit.key);
+            // A tool's page is streamed while its arguments are (a request draft's page), as
+            // one stream per unit; the complete page takes over from it.
             sections.push(Section {
                 name: "page".to_owned(),
                 label: None,
                 body: SectionBody::Page {
                     contribution_id: super::page::contribution_id(&document_id, page),
                     page: Arc::clone(page),
+                    stream: Some(super::page::draft_stream_contribution_id(&document_id)),
+                    streaming: tool::awaits_result(item),
                 },
             });
         }

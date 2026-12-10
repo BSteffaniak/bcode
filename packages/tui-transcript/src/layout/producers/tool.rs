@@ -207,6 +207,12 @@ pub enum SectionBody {
         page: Arc<bcode_session_view_models::pages::PageRef>,
         /// Owner-qualified contribution id (`transcript:<unit>:page:<render key>`).
         contribution_id: String,
+        /// The page of the unit's request draft: written while the tool's arguments stream
+        /// (`streaming`), it is laid out as a stream under this key; once complete, the page
+        /// shows the stream's last snapshot until its own layout is accepted.
+        stream: Option<String>,
+        /// Whether the page is still being written.
+        streaming: bool,
     },
 }
 
@@ -1525,16 +1531,25 @@ impl Composer<'_> {
             SectionBody::Page {
                 page,
                 contribution_id,
+                stream,
+                streaming,
             } => {
                 let indent = self.body_indent(BODY_INDENT);
                 let width = self.width.saturating_sub(indent);
-                let block = super::page::PageBlock::new(
-                    contribution_id,
-                    page,
-                    width,
-                    self.markdown,
-                    (self.style("tool.output"), self.style("tool.metadata")),
-                );
+                let styles = (self.style("tool.output"), self.style("tool.metadata"));
+                let block = match stream {
+                    Some(key) if streaming => {
+                        super::page::PageBlock::streaming(key, page, width, self.markdown, styles)
+                    }
+                    stream => super::page::PageBlock::new(
+                        contribution_id,
+                        page,
+                        width,
+                        self.markdown,
+                        styles,
+                        stream.as_deref(),
+                    ),
+                };
                 self.push_body(Box::new(block), BODY_INDENT);
             }
         }
@@ -1916,6 +1931,23 @@ fn produce_tool(unit: UnitView<'_>, cx: &ItemRenderContext<'_>) -> ProducedItem 
             compose(anatomy, &item.id, cx)
         },
     )
+}
+
+/// Whether `item` is a tool request whose call has not completed.
+///
+/// That is a draft, a request, or an invocation without a presentation or result yet. Pages
+/// it shows are still being written:
+/// they lay out without scripts or loads until the result arrives.
+#[must_use]
+pub fn awaits_result(item: &TranscriptViewItem) -> bool {
+    match &item.kind {
+        TranscriptViewItemKind::ToolRequestDraft { .. }
+        | TranscriptViewItemKind::ToolRequest { .. } => true,
+        TranscriptViewItemKind::ToolInvocation { tool } => {
+            tool.presentation.is_none() && tool.result.is_none() && tool.result_text.is_none()
+        }
+        _ => false,
+    }
 }
 
 /// Whether `item` is a tool request whose arguments are still streaming: a draft, or an

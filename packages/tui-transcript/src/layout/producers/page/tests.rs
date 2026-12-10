@@ -266,7 +266,8 @@ fn waiting_resources_show_an_approval_line_and_fetched_versions_replace_the_fenc
     .into_iter()
     .find_map(|segment| match segment {
         bcode_session_view_models::pages::MessageSegment::Page { page, .. } => Some(page),
-        bcode_session_view_models::pages::MessageSegment::Markdown { .. } => None,
+        bcode_session_view_models::pages::MessageSegment::Markdown { .. }
+        | bcode_session_view_models::pages::MessageSegment::StreamingPage { .. } => None,
     })
     .expect("a fence");
     let key = bcode_session_view_models::pages::page_resources_key("demo", &written.html_digest);

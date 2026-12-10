@@ -79,9 +79,85 @@ pub fn markdown_segments_with(
     segments
 }
 
+/// [`markdown_segments_with`] for a message that may still be written.
+///
+/// A trailing top-level `page` fence whose closing fence has not arrived becomes a
+/// [`MessageSegment::StreamingPage`] (once its info line is complete), cut off when `complete`.
+///
+/// The partial page is sanitized like a complete fence (an incomplete trailing tag is dropped,
+/// never emitted), and its fallback text is the visible text written so far.
+#[must_use]
+pub fn markdown_segments_streaming(
+    text: &str,
+    policy: &PagePolicy,
+    resources: &BTreeMap<String, PageResourcesView>,
+    complete: bool,
+) -> Vec<MessageSegment> {
+    let Some(open) = open_page_fence(text) else {
+        return markdown_segments_with(text, policy, resources);
+    };
+    let mut segments = markdown_segments_with(&text[..open.range.start], policy, resources);
+    let fence = bcode_page::fence::PageFence {
+        range: open.range.clone(),
+        explicit_id: open.page_id.is_some(),
+        page_id: open
+            .page_id
+            .clone()
+            .unwrap_or_else(|| bcode_page::fence::inline_page_id(&open.html)),
+        title: open.title.clone(),
+        html: open.html,
+    };
+    segments.push(MessageSegment::StreamingPage {
+        range: open.range,
+        ordinal: open.ordinal,
+        page: Box::new(bcode_page::fence_page_ref(&fence, policy)),
+        cut_off: complete,
+    });
+    segments
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trailing_open_fence_streams_and_is_cut_off_when_the_message_completes() {
+        let text = "Intro\n\n```page id=a\n<p>A</p>\n```\n\n```page id=b title=\"Live\"\n\
+                    <h1>Live</h1><p>Gro<img src=\"javascript:alert(1)";
+        let segments =
+            markdown_segments_streaming(text, &PagePolicy::default(), &BTreeMap::new(), false);
+        assert!(matches!(segments[1], MessageSegment::Page { .. }));
+        let MessageSegment::StreamingPage {
+            range,
+            ordinal,
+            page,
+            cut_off,
+        } = &segments[2]
+        else {
+            panic!("a streaming page: {segments:?}");
+        };
+        assert_eq!(*ordinal, 1);
+        assert!(!cut_off);
+        assert_eq!(range.end, text.len());
+        assert_eq!(page.page_id.as_str(), "b");
+        assert_eq!(page.title.as_deref(), Some("Live"));
+        let html = page.html.as_deref().unwrap_or_default();
+        assert!(html.contains("<h1>Live</h1>"), "{html}");
+        assert!(!html.contains("javascript"), "{html}");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(page.fallback_text.contains("Gro"), "{}", page.fallback_text);
+        let cut = markdown_segments_streaming(text, &PagePolicy::default(), &BTreeMap::new(), true);
+        assert!(matches!(
+            cut.last(),
+            Some(MessageSegment::StreamingPage { cut_off: true, .. })
+        ));
+        // Without an open fence the segments are the complete ones.
+        let closed = "```page id=a\n<p>A</p>\n```\n";
+        assert_eq!(
+            markdown_segments_streaming(closed, &PagePolicy::default(), &BTreeMap::new(), false),
+            markdown_segments(closed, &PagePolicy::default())
+        );
+    }
 
     #[test]
     fn messages_split_around_complete_page_fences() {

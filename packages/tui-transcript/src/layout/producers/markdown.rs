@@ -119,6 +119,16 @@ pub enum VisualSlotRequest {
         /// Layout width in cells.
         width: u16,
     },
+    /// A page still being written, laid out at a width ([`super::page`]). Every update of
+    /// the same stream is accepted into the same slot.
+    StreamingPage {
+        /// Stream identity: the owning unit's document and the fence ordinal, or a tool call.
+        key: String,
+        /// The page written so far (sanitized).
+        page: Arc<bcode_session_view_models::pages::PageRef>,
+        /// Layout width in cells.
+        width: u16,
+    },
     /// An inline image.
     Image {
         /// Parser-semantic alt text.
@@ -140,8 +150,28 @@ impl VisualSlotRequest {
             Self::Mermaid { cache_key, .. } => format!("mermaid:{cache_key}"),
             Self::Image { source, .. } => format!("image:{}", destination_key(source)),
             Self::Page { page, width } => format!("page:{}:{width}", page.render_key()),
+            Self::StreamingPage { key, page, width } => {
+                format!("{}{}", stream_prefix(key, *width), page.html_digest)
+            }
         }
     }
+
+    /// Whether `source_key` is a rendering of the same stream at the same width as this
+    /// request (an older or newer update of it). Only streaming pages have streams.
+    #[must_use]
+    pub fn same_stream(&self, source_key: &str) -> bool {
+        match self {
+            Self::StreamingPage { key, width, .. } => {
+                source_key.starts_with(&stream_prefix(key, *width))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The source-key prefix every update of the stream `key` at `width` shares.
+fn stream_prefix(key: &str, width: u16) -> String {
+    format!("page-stream:{key}:{width}:")
 }
 
 /// Stable text of a classified destination.
@@ -209,6 +239,15 @@ impl MarkdownVisualState {
     #[must_use]
     pub fn accepted(&self, contribution_id: &str) -> Option<&AcceptedMarkdownVisual> {
         self.accepted.get(contribution_id)
+    }
+
+    /// The latest accepted visual of `slot`'s stream, when the slot is a streaming page:
+    /// rendered for this source or an earlier update of it.
+    #[must_use]
+    pub fn for_stream(&self, slot: &VisualSlot) -> Option<&AcceptedMarkdownVisual> {
+        self.accepted
+            .get(&slot.contribution_id)
+            .filter(|accepted| slot.request.same_stream(&accepted.source_key))
     }
 
     /// The accepted visual of `slot`, when it was rendered for the slot's exact source.

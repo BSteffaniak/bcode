@@ -5412,6 +5412,7 @@ fn transcript_v2_visual_policy(
         network_images: app.tui_config().markdown.network_images,
         // The host derives the color scheme from the transcript's resolved theme.
         dark: true,
+        page_interval_ms: app.streaming_presentation_policy().page_interval_ms,
     }
 }
 

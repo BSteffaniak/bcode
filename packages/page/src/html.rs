@@ -1104,6 +1104,39 @@ pub fn document_text(html: &str) -> DocumentText {
 
 #[cfg(test)]
 mod tests {
+    /// Every prefix of a page sanitizes safely: an incomplete trailing tag is dropped at the
+    /// end of input, never emitted with a half-written attribute, so no prefix carries a
+    /// disallowed URL. (Scripts and handlers are kept; whether they run is the script
+    /// policy's decision, and pages still being written never run them.)
+    #[test]
+    fn every_prefix_of_a_hostile_page_sanitizes_safely() {
+        let hostile = "<p>ok</p><img src=\"javascript:alert(1)\" alt=\"x\">\
+                       <a href=\"javascript:alert(3)\">x</a>\
+                       <a href=\"file:///etc/passwd\">f</a><img src=\"https://ok.example/a.png\">\
+                       <p>end</p>";
+        for (cut, _) in hostile.char_indices().chain([(hostile.len(), ' ')]) {
+            let prefix = &hostile[..cut];
+            let (out, _) = super::sanitize(prefix);
+            let lower = out.to_ascii_lowercase();
+            for forbidden in ["javascript", "file:"] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "prefix {cut} emits {forbidden}: {out}"
+                );
+            }
+            // A tag still being written adds nothing to the output.
+            if let Some(open) = prefix.rfind('<')
+                && !prefix[open..].contains('>')
+                && prefix[open + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                assert_eq!(out, super::sanitize(&prefix[..open]).0, "prefix {cut}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
