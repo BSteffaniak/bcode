@@ -194,13 +194,13 @@ mod tests {
         }
     }
     fn request() -> bmux_plugin_sdk::HostServiceRequest<'static> {
-        bmux_plugin_sdk::HostServiceRequest {
-            capability: "bcode.product",
-            kind: bmux_plugin_sdk::ServiceKind::Query,
-            interface: bcode_plugin_sdk::definition::PRODUCT_HOST_INTERFACE,
-            operation: "invocation_context",
-            payload: &[],
-        }
+        bmux_plugin_sdk::HostServiceRequest::new(
+            "bcode.product",
+            bmux_plugin_sdk::ServiceKind::Query,
+            bcode_plugin_sdk::definition::PRODUCT_HOST_INTERFACE,
+            "invocation_context",
+            &[],
+        )
     }
     fn dispatch(
         invocation: &bmux_plugin_runtime::InvocationScope,
@@ -234,12 +234,14 @@ mod tests {
                 Ok(Vec::new())
             }),
         };
-        let owned = || bmux_plugin_sdk::HostServiceOwnedRequest {
-            capability: "bcode.frontend".to_string(),
-            kind: bmux_plugin_sdk::ServiceKind::Command,
-            interface: "test-frontend/v1".to_string(),
-            operation: "effect".to_string(),
-            payload: Vec::new(),
+        let owned = || {
+            bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                "bcode.frontend",
+                bmux_plugin_sdk::ServiceKind::Command,
+                "test-frontend/v1",
+                "effect",
+                Vec::new(),
+            )
         };
         assert!(dispatch.invoke_async(&invocation, owned()).await.is_err());
         assert_eq!(sync_calls.load(std::sync::atomic::Ordering::SeqCst), 0);

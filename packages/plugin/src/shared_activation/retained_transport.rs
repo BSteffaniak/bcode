@@ -189,13 +189,13 @@ impl RetainedHostDispatch for ProductHostSession {
             .next
             .checked_add(1)
             .ok_or_else(|| host_session_error("transport identity exhausted"))?;
-        let facts = bmux_plugin_sdk::HostServiceOwnedRequest {
-            kind: request.kind,
-            capability: request.capability.to_owned(),
-            interface: request.interface.to_owned(),
-            operation: request.operation.to_owned(),
-            payload: request.payload.to_vec(),
-        };
+        let facts = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+            request.capability,
+            request.kind,
+            request.interface,
+            request.operation,
+            request.payload.to_vec(),
+        );
         ledger.records.insert(
             request_id,
             TransportRecord {

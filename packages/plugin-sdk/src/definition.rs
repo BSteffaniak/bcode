@@ -213,13 +213,13 @@ impl ProductInvocationHost for SharedInvocationHost {
             .clone()
             .ok_or_else(|| PluginError::failed("Bcode invocation host is not bound"))?;
         let bytes = services
-            .invoke(bmux_plugin_sdk::HostServiceRequest {
-                capability: "bcode.product",
-                kind: bmux_plugin_sdk::ServiceKind::Query,
-                interface: PRODUCT_HOST_INTERFACE,
-                operation: "invocation_context",
-                payload: &[],
-            })
+            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+                "bcode.product",
+                bmux_plugin_sdk::ServiceKind::Query,
+                PRODUCT_HOST_INTERFACE,
+                "invocation_context",
+                &[],
+            ))
             .map_err(|_| PluginError::failed("Bcode invocation context unavailable"))?;
         if bytes.len() > crate::SERVICE_BRIDGE_MAX_RESPONSE_BYTES {
             return Err(PluginError::failed(
@@ -254,13 +254,13 @@ impl crate::ProductHostBridge for SharedProductHostBridge {
         };
         let response = self
             .0
-            .invoke(bmux_plugin_sdk::HostServiceRequest {
-                capability: "bcode.product",
-                kind: bmux_plugin_sdk::ServiceKind::Command,
-                interface: PRODUCT_HOST_INTERFACE,
+            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+                "bcode.product",
+                bmux_plugin_sdk::ServiceKind::Command,
+                PRODUCT_HOST_INTERFACE,
                 operation,
-                payload: &payload,
-            })
+                &payload,
+            ))
             .map_err(|error| match error {
                 // Typed rejection before dispatch: no effects occurred.
                 bmux_plugin_sdk::PluginError::InvocationCancelled => {

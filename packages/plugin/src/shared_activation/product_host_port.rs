@@ -185,13 +185,9 @@ impl ProductHostSession {
                 payload,
                 ..
             } => {
-                let request = bmux_plugin_sdk::HostServiceOwnedRequest {
-                    capability,
-                    interface,
-                    operation,
-                    payload,
-                    kind,
-                };
+                let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                    capability, kind, interface, operation, payload,
+                );
                 let _executor = self
                     .inner
                     .executor

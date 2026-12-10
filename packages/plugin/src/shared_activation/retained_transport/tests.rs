@@ -23,13 +23,13 @@ async fn negotiation_retry_ack_is_transport_only_and_postclose_query_survives() 
         Arc::new(()),
     )
     .unwrap();
-    let request = bmux_plugin_sdk::HostServiceOwnedRequest {
-        capability: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        interface: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        kind: bmux_plugin_sdk::ServiceKind::Query,
-        operation: "negotiate".into(),
-        payload: Vec::new(),
-    };
+    let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+        PRODUCT_HOST_SESSION_CONTRACT,
+        bmux_plugin_sdk::ServiceKind::Query,
+        PRODUCT_HOST_SESSION_CONTRACT,
+        "negotiate",
+        Vec::new(),
+    );
     let operation =
         RetainedHostDispatch::begin(&session, 1, &request.as_request(), reservation()).unwrap();
     assert_eq!(
@@ -54,15 +54,17 @@ async fn negotiation_retry_ack_is_transport_only_and_postclose_query_survives() 
     RetainedHostDispatch::acknowledge(&session, operation, receipt).unwrap();
     RetainedHostDispatch::acknowledge(&session, operation, receipt).unwrap();
     assert!(!RetainedHostDispatch::release(&session).unwrap());
-    let request2 = bmux_plugin_sdk::HostServiceOwnedRequest {
-        operation: "request".into(),
-        payload: serde_json::to_vec(&HostSessionRequest::ListJobs {
+    let request2 = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+        request.capability.clone(),
+        request.kind,
+        request.interface.clone(),
+        "request",
+        serde_json::to_vec(&HostSessionRequest::ListJobs {
             after: None,
             limit: 1,
         })
         .unwrap(),
-        ..request
-    };
+    );
     assert!(
         RetainedHostDispatch::begin(&session, 1, &request2.as_request(), reservation()).is_err()
     );
@@ -100,13 +102,13 @@ async fn lookup_after_close_preserves_mapping_budget_and_ack_tombstone() {
         Arc::new(()),
     )
     .unwrap();
-    let request = bmux_plugin_sdk::HostServiceOwnedRequest {
-        capability: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        interface: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        kind: bmux_plugin_sdk::ServiceKind::Query,
-        operation: "negotiate".into(),
-        payload: vec![],
-    };
+    let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+        PRODUCT_HOST_SESSION_CONTRACT,
+        bmux_plugin_sdk::ServiceKind::Query,
+        PRODUCT_HOST_SESSION_CONTRACT,
+        "negotiate",
+        vec![],
+    );
     let operation =
         RetainedHostDispatch::begin(&session, 9, &request.as_request(), reservation()).unwrap();
     session.close().unwrap();

@@ -614,13 +614,13 @@ impl RetainedHostDispatch for Legacy {
 }
 #[test]
 fn lookup_v1_unsupported_and_cross_owner_absence_do_not_replay() {
-    let facts = bmux_plugin_sdk::HostServiceOwnedRequest {
-        capability: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        interface: PRODUCT_HOST_SESSION_CONTRACT.into(),
-        kind: bmux_plugin_sdk::ServiceKind::Query,
-        operation: "negotiate".into(),
-        payload: vec![],
-    };
+    let facts = bmux_plugin_sdk::HostServiceOwnedRequest::new(
+        PRODUCT_HOST_SESSION_CONTRACT,
+        bmux_plugin_sdk::ServiceKind::Query,
+        PRODUCT_HOST_SESSION_CONTRACT,
+        "negotiate",
+        vec![],
+    );
     let reservation = NativeRetainedReservationV1 {
         size: u32::try_from(std::mem::size_of::<NativeRetainedReservationV1>()).unwrap(),
         version: RETAINED_HOST_VERSION,

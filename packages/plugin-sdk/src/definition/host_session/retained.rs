@@ -703,13 +703,13 @@ fn reserve_request(
             acknowledged: false,
             reserved,
             outcome_capacity: capacity,
-            facts: bmux_plugin_sdk::HostServiceOwnedRequest {
-                capability: PRODUCT_HOST_SESSION_CONTRACT.to_owned(),
-                interface: PRODUCT_HOST_SESSION_CONTRACT.to_owned(),
-                operation: if id == 1 { "negotiate" } else { "request" }.to_owned(),
-                kind: bmux_plugin_sdk::ServiceKind::Query,
-                payload: Vec::new(),
-            },
+            facts: bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                PRODUCT_HOST_SESSION_CONTRACT,
+                bmux_plugin_sdk::ServiceKind::Query,
+                PRODUCT_HOST_SESSION_CONTRACT,
+                if id == 1 { "negotiate" } else { "request" },
+                Vec::new(),
+            ),
             reservation: NativeRetainedReservationV1 {
                 size: u32::try_from(std::mem::size_of::<NativeRetainedReservationV1>())
                     .map_err(|_| uncertain())?,

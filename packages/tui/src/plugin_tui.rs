@@ -3161,13 +3161,13 @@ library = "libcomposer_fixture.dylib"
             let expected = serde_json::to_value(&request).unwrap()["operation"].clone();
             let bytes = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                services.call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest {
-                    capability: host::CONTRACT.to_owned(),
-                    interface: host::CONTRACT.to_owned(),
-                    operation: "invoke".to_owned(),
-                    kind: bmux_plugin_sdk::ServiceKind::Command,
-                    payload: serde_json::to_vec(&request).unwrap(),
-                }),
+                services.call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                    host::CONTRACT,
+                    bmux_plugin_sdk::ServiceKind::Command,
+                    host::CONTRACT,
+                    "invoke",
+                    serde_json::to_vec(&request).unwrap(),
+                )),
             )
             .await
             .expect("bounded application callback")
@@ -3238,12 +3238,14 @@ library = "libcomposer_fixture.dylib"
             .unwrap();
         let host = Arc::new(Host::default());
         let services = super::host::services(host.clone(), scope.clone()).unwrap();
-        let request = |payload| bmux_plugin_sdk::HostServiceOwnedRequest {
-            capability: host::CONTRACT.to_owned(),
-            kind: bmux_plugin_sdk::ServiceKind::Command,
-            interface: host::CONTRACT.to_owned(),
-            operation: "invoke".to_owned(),
-            payload,
+        let request = |payload| {
+            bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                host::CONTRACT,
+                bmux_plugin_sdk::ServiceKind::Command,
+                host::CONTRACT,
+                "invoke",
+                payload,
+            )
         };
         let id = bcode_session_models::SessionId::new();
         let bytes = services
@@ -3264,13 +3266,13 @@ library = "libcomposer_fixture.dylib"
         })
         .unwrap();
         services
-            .invoke(bmux_plugin_sdk::HostServiceRequest {
-                capability: host::CONTRACT,
-                kind: bmux_plugin_sdk::ServiceKind::Command,
-                interface: host::CONTRACT,
-                operation: "invoke",
-                payload: &text,
-            })
+            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+                host::CONTRACT,
+                bmux_plugin_sdk::ServiceKind::Command,
+                host::CONTRACT,
+                "invoke",
+                &text,
+            ))
             .unwrap();
         assert_eq!(*host.copies.lock().unwrap(), vec!["界e\u{301}".to_owned()]);
         assert!(

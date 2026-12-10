@@ -455,13 +455,13 @@ impl RemoteHost {
         }
         let bytes = self
             .services
-            .invoke(bmux_plugin_sdk::HostServiceRequest {
-                kind: bmux_plugin_sdk::ServiceKind::Command,
-                capability: CONTRACT,
-                interface: CONTRACT,
-                operation: "invoke",
-                payload: &payload,
-            })
+            .invoke(bmux_plugin_sdk::HostServiceRequest::new(
+                CONTRACT,
+                bmux_plugin_sdk::ServiceKind::Command,
+                CONTRACT,
+                "invoke",
+                &payload,
+            ))
             .map_err(|_| protocol_error())?;
         if bytes.len() > MAX_BYTES {
             return Err(protocol_error());
@@ -476,13 +476,13 @@ impl RemoteHost {
         }
         let bytes = self
             .services
-            .call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest {
-                capability: CONTRACT.to_owned(),
-                kind: bmux_plugin_sdk::ServiceKind::Command,
-                interface: CONTRACT.to_owned(),
-                operation: "invoke".to_owned(),
+            .call_service_async(bmux_plugin_sdk::HostServiceOwnedRequest::new(
+                CONTRACT,
+                bmux_plugin_sdk::ServiceKind::Command,
+                CONTRACT,
+                "invoke",
                 payload,
-            })
+            ))
             .await
             .map_err(|_| {
                 PluginTuiHostError::Internal(

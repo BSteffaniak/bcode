@@ -1795,13 +1795,13 @@ mod product_host_tests {
         (instance, activation)
     }
     fn request() -> bmux_plugin_sdk::HostServiceOwnedRequest {
-        bmux_plugin_sdk::HostServiceOwnedRequest {
-            capability: "test.host/v1".to_owned(),
-            kind: bmux_plugin_sdk::ServiceKind::Command,
-            interface: "test.host/v1".to_owned(),
-            operation: "invoke".to_owned(),
-            payload: vec![1, 2, 3],
-        }
+        bmux_plugin_sdk::HostServiceOwnedRequest::new(
+            "test.host/v1",
+            bmux_plugin_sdk::ServiceKind::Command,
+            "test.host/v1",
+            "invoke",
+            vec![1, 2, 3],
+        )
     }
     fn services(calls: Arc<AtomicUsize>) -> bmux_plugin_sdk::definition::PluginHostServices {
         bmux_plugin_sdk::definition::PluginHostServices::new(|_| panic!("no synchronous fallback"))
