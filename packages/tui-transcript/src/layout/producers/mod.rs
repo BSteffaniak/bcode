@@ -37,6 +37,9 @@ pub mod page;
 pub mod tool;
 pub mod visual;
 
+#[cfg(test)]
+mod live_tests;
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 

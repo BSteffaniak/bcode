@@ -767,6 +767,10 @@ pub struct PluginToolPresentationDeclaration {
     pub request_draft_schema: String,
     /// Version of `request_draft_schema`.
     pub request_draft_schema_version: u32,
+    /// Live modes besides `render` the draft visual presents itself (`source`, `hidden`).
+    /// For a mode not listed, the host shows its own default while the arguments stream.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub request_draft_live_modes: Vec<bcode_plugin_sdk::tui_visual::TuiVisualStreamingLive>,
 }
 
 impl PluginToolPresentationDeclaration {
@@ -7929,6 +7933,7 @@ library = "libexample_plugin.dylib"
             request_schema_version: 1,
             request_draft_schema: String::new(),
             request_draft_schema_version: 1,
+            request_draft_live_modes: Vec::new(),
         }];
 
         let error = validate_tool_presentation_declarations([&manifest])
@@ -7950,6 +7955,7 @@ library = "libexample_plugin.dylib"
             request_schema_version: 1,
             request_draft_schema: "bcode.filesystem.request-draft.write".to_owned(),
             request_draft_schema_version: 1,
+            request_draft_live_modes: Vec::new(),
         }];
 
         let error = validate_tool_presentation_declarations([&manifest])
@@ -7982,6 +7988,7 @@ library = "libexample_plugin.dylib"
             request_schema_version: 1,
             request_draft_schema: "test.draft".to_owned(),
             request_draft_schema_version: 1,
+            request_draft_live_modes: Vec::new(),
         }];
         let mut second = first.clone();
         second.id = "bcode.second".to_owned();
@@ -8004,6 +8011,7 @@ library = "libexample_plugin.dylib"
             request_schema_version: 1,
             request_draft_schema: "test.draft".to_owned(),
             request_draft_schema_version: 1,
+            request_draft_live_modes: Vec::new(),
         }];
         let loaded = LoadedPlugin {
             config: ResolvedPluginConfig::default(),

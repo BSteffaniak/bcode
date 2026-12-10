@@ -14,6 +14,7 @@ pub use bcode_plugin_models::tui_visual::{
     SerializedTuiSection, SerializedTuiSpan, SerializedTuiStyleRole, SerializedTuiToolPresentation,
     SerializedTuiVisualContext, TUI_VISUAL_ADAPTER_CONTRACT_VERSION,
     TUI_VISUAL_ADAPTER_INTERFACE_ID, TUI_VISUAL_PAGE_VERSION, TUI_VISUAL_TOOL_PRESENTATION_VERSION,
-    TuiVisualAnchor, TuiVisualPresentation, TuiVisualSourceRange, bounded_line,
-    bounded_optional_line, valid_section_name, validate_tool_sections, validate_visual_anchors,
+    TuiVisualAnchor, TuiVisualPresentation, TuiVisualSourceRange, TuiVisualStreamingLive,
+    bounded_line, bounded_optional_line, valid_section_name, validate_tool_sections,
+    validate_visual_anchors,
 };

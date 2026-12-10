@@ -11614,7 +11614,10 @@ mod tests {
         ));
         assert!(apply.chat.pending_effects.contains_effect(
             &super::super::effects::TuiEffect::PersistStreamingPresentation {
-                policy: bcode_session_view_models::StreamingPresentationPolicy::default(),
+                policy: bcode_config::StreamingPresentationOverride::between(
+                    &bcode_config::PresentationStreamingConfig::default(),
+                    &bcode_config::PresentationStreamingConfig::default(),
+                ),
             },
         ));
         assert!(

@@ -1,28 +1,53 @@
 //! Terminal rendering for the streaming presentation configurator.
 
+use bcode_session_view_models::StreamingKind;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::{Surface, TextBlock};
 use bmux_tui::geometry::{Insets, Rect, Size};
 use bmux_tui::paint::{LocalRect, PaintCx};
-use bmux_tui::prelude::{Border, Line, Span, Text, TextWrap};
+use bmux_tui::prelude::{Border, Line, Span, TextWrap};
 use bmux_tui::style::Modifier;
-use bmux_tui::text::wrap_line_word;
 use bmux_tui_components::button::ButtonStyles;
-use bmux_tui_components::checkbox::CheckboxStyles;
 use bmux_tui_components::modal_frame::{
     ModalFrame, ModalFrameComponent, ModalPlacement, ModalSizing,
 };
 
 use super::render::TuiTheme;
 use super::streaming_configurator::{
-    StreamingConfiguratorGeometry, StreamingConfiguratorState, curve_action_buttons,
-    numeric_action_buttons, outcome_action_buttons, source_preset_buttons,
+    StreamingConfiguratorFocus, StreamingConfiguratorGeometry, StreamingConfiguratorState,
+    kind_name, numeric_action_buttons, outcome_action_buttons, source_preset_buttons,
 };
-use super::streaming_source_scenario::LONG_RESPONSE;
+use super::streaming_source_scenario::sample_bytes;
 
 const STACK_BREAKPOINT: u16 = 86;
 const MIN_USEFUL_WIDTH: u16 = 54;
-const MIN_USEFUL_HEIGHT: u16 = 29;
+const MIN_USEFUL_HEIGHT: u16 = 31;
+/// Rows of the controls block under the previews.
+const CONTROLS_HEIGHT: u16 = 16;
+/// Column the choice rows with short labels (kind, curve) start their buttons at.
+const SHORT_LABEL_COLUMN: u16 = 22;
+/// Column the choice rows with long labels (live, smoothing, preset) start their buttons at.
+const LONG_LABEL_COLUMN: u16 = 34;
+/// Column the numeric −/+ rows start their buttons at.
+const NUMERIC_COLUMN: u16 = 42;
+
+/// The controls block's row of each control.
+mod rows {
+    pub const KIND: u16 = 0;
+    pub const LIVE: u16 = 1;
+    pub const SMOOTH: u16 = 2;
+    pub const CURVE: u16 = 3;
+    pub const RATE: u16 = 4;
+    pub const LAG: u16 = 5;
+    pub const PRESET: u16 = 6;
+    pub const CHUNK_SIZE: u16 = 7;
+    pub const SIZE_VARIATION: u16 = 8;
+    pub const INTERVAL: u16 = 9;
+    pub const INTERVAL_VARIATION: u16 = 10;
+    pub const OUTCOMES: u16 = 11;
+    pub const SOURCE: u16 = 13;
+    pub const HINTS: u16 = 14;
+}
 
 pub fn streaming_configurator_geometry(
     _state: &StreamingConfiguratorState,
@@ -34,68 +59,48 @@ pub fn streaming_configurator_geometry(
     if content.width < MIN_USEFUL_WIDTH || content.height < MIN_USEFUL_HEIGHT {
         return None;
     }
-    let controls_height = 14;
-    let preview_height = content.height.saturating_sub(controls_height);
-    let area = Rect::new(
+    let area = controls_area(content);
+    let from = |column: u16, row: u16| {
+        Rect::new(
+            area.x.saturating_add(column),
+            area.y + row,
+            area.width.saturating_sub(column),
+            1,
+        )
+    };
+    let numeric = |row: u16| {
+        Rect::new(
+            area.x.saturating_add(NUMERIC_COLUMN),
+            area.y + row,
+            area.width.saturating_sub(NUMERIC_COLUMN).min(14),
+            1,
+        )
+    };
+    Some(StreamingConfiguratorGeometry {
+        kind: from(SHORT_LABEL_COLUMN, rows::KIND),
+        live: from(LONG_LABEL_COLUMN, rows::LIVE),
+        smooth: from(LONG_LABEL_COLUMN, rows::SMOOTH),
+        curve: from(SHORT_LABEL_COLUMN, rows::CURVE),
+        rate: numeric(rows::RATE),
+        lag: numeric(rows::LAG),
+        source_preset: from(LONG_LABEL_COLUMN, rows::PRESET),
+        source_chunk_size: numeric(rows::CHUNK_SIZE),
+        source_size_variation: numeric(rows::SIZE_VARIATION),
+        source_interval: numeric(rows::INTERVAL),
+        source_interval_variation: numeric(rows::INTERVAL_VARIATION),
+        outcomes: Rect::new(area.x, area.y + rows::OUTCOMES, area.width.min(72), 1),
+        surface: frame_area,
+    })
+}
+
+const fn controls_area(content: Rect) -> Rect {
+    let preview_height = content.height.saturating_sub(CONTROLS_HEIGHT);
+    Rect::new(
         content.x,
         content.y.saturating_add(preview_height),
         content.width,
-        controls_height,
-    );
-    let geometry = StreamingConfiguratorGeometry {
-        enabled: Rect::new(area.x, area.y, 24.min(area.width), 1),
-        curve: Rect::new(
-            area.x.saturating_add(22),
-            area.y + 1,
-            area.width.saturating_sub(22),
-            1,
-        ),
-        rate: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 2,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        lag: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 3,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        source_preset: Rect::new(
-            area.x.saturating_add(34),
-            area.y + 4,
-            area.width.saturating_sub(34),
-            1,
-        ),
-        source_chunk_size: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 5,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        source_size_variation: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 6,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        source_interval: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 7,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        source_interval_variation: Rect::new(
-            area.x.saturating_add(42),
-            area.y + 8,
-            area.width.saturating_sub(42).min(14),
-            1,
-        ),
-        outcomes: Rect::new(area.x, area.y + 9, area.width.min(48), 1),
-        surface: frame_area,
-    };
-    Some(geometry)
+        CONTROLS_HEIGHT,
+    )
 }
 
 /// Render the opaque streaming configurator surface.
@@ -127,7 +132,7 @@ pub fn render_streaming_configurator_with_keymap(
     paint_component(&shell, root, frame);
     if content.width < MIN_USEFUL_WIDTH || content.height < MIN_USEFUL_HEIGHT {
         let notice = TextBlock::new(
-            "The terminal is too small for the streaming comparison. Resize to at least 54 × 29.",
+            "The terminal is too small for the streaming comparison. Resize to at least 54 × 31.",
         )
         .style(theme.selection)
         .wrap(TextWrap::Word);
@@ -135,52 +140,37 @@ pub fn render_streaming_configurator_with_keymap(
         return;
     }
 
-    let controls_height = 14;
-    let preview_height = content.height.saturating_sub(controls_height);
-    let preview_area = Rect::new(content.x, content.y, content.width, preview_height);
-    let controls_area = Rect::new(
+    let controls_area = controls_area(content);
+    let preview_area = Rect::new(
         content.x,
-        content.y.saturating_add(preview_height),
+        content.y,
         content.width,
-        controls_height,
+        content.height.saturating_sub(CONTROLS_HEIGHT),
     );
-    let (raw_area, smoothed_area) = preview_areas(preview_area);
-    render_preview(
-        "Raw provider chunks",
-        state.controller().raw_text(),
-        state.preview_scroll_rows(),
-        state.follows_latest(),
-        raw_area,
-        frame,
-        theme,
-    );
-    render_preview(
-        "Smoothed presentation",
-        state.controller().smoothed_text(),
-        state.preview_scroll_rows(),
-        state.follows_latest(),
-        smoothed_area,
-        frame,
-        theme,
-    );
+    let (raw_area, selected_area) = preview_areas(preview_area);
+    for (raw, title, area) in [
+        (true, "Immediate, rendered", raw_area),
+        (false, "Selected settings", selected_area),
+    ] {
+        render_preview(
+            title,
+            |width| state.preview_layout(raw, width),
+            (state.preview_scroll_rows(), state.follows_latest()),
+            area,
+            frame,
+            theme,
+        );
+    }
     render_controls(state, controls_area, frame, theme, keymap);
-}
-
-fn preview_text(text: &str) -> Text {
-    Text::from_lines(text.split('\n').map(Line::raw).collect::<Vec<_>>())
-}
-
-fn wrapped_row_count(text: &Text, width: u16) -> usize {
-    let width = usize::from(width.max(1));
-    text.lines
-        .iter()
-        .map(|line| wrap_line_word(line, width).len())
-        .sum()
 }
 
 fn configurator_modal(theme: &TuiTheme) -> ModalFrame {
     ModalFrame::new(
-        ModalSizing::new(Size::new(54, 29), Size::new(140, 52), Insets::all(1)),
+        ModalSizing::new(
+            Size::new(54, MIN_USEFUL_HEIGHT),
+            Size::new(140, 56),
+            Insets::all(1),
+        ),
         theme.modal_theme(),
     )
     .chrome(crate::render::dialog_chrome())
@@ -215,11 +205,12 @@ const fn preview_areas(area: Rect) -> (Rect, Rect) {
     }
 }
 
+/// One bordered preview pane: the sample laid out at the pane's inner width, following its
+/// last row unless the user scrolled `scroll_rows` back.
 fn render_preview(
     title: &str,
-    text: &str,
-    scroll_rows: usize,
-    follow_latest: bool,
+    layout: impl FnOnce(u16) -> std::sync::Arc<bcode_tui_transcript::sample::SampleLayout>,
+    (scroll_rows, follow_latest): (usize, bool),
     area: Rect,
     frame: &mut PaintCx<'_, '_>,
     theme: &TuiTheme,
@@ -229,8 +220,8 @@ fn render_preview(
         .padding(Insets::new(0, 1, 0, 1))
         .background(theme.overlay)
         .content_style(theme.text);
-    let layout = shell.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
-    let child = &layout.children[0];
+    let shell_layout = shell.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
+    let child = &shell_layout.children[0];
     let inner = Rect::new(
         area.x
             .saturating_add(u16::try_from(child.x).unwrap_or(u16::MAX)),
@@ -251,19 +242,61 @@ fn render_preview(
         ),
         &title,
     );
-    let preview_text = preview_text(text);
-    let base_scroll =
-        wrapped_row_count(&preview_text, inner.width).saturating_sub(usize::from(inner.height));
-    let vertical_scroll = if follow_latest {
-        base_scroll
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let sample = layout(inner.width);
+    let last_page = sample.height().saturating_sub(u64::from(inner.height));
+    let first_row = if follow_latest {
+        last_page
     } else {
-        base_scroll.saturating_sub(scroll_rows)
+        last_page.saturating_sub(u64::try_from(scroll_rows).unwrap_or(u64::MAX))
     };
-    let preview = TextBlock::new(preview_text)
-        .style(theme.text)
-        .wrap(TextWrap::Word)
-        .vertical_scroll(vertical_scroll);
-    paint_component(&preview, inner, frame);
+    frame.with_child(
+        i32::from(inner.x),
+        i64::from(inner.y),
+        LocalRect::new(0, 0, inner.width, inner.height),
+        |cx| sample.paint_from(first_row, cx),
+    );
+}
+
+/// The live mode label of the selected kind: its own value, with what it inherits.
+fn live_label(state: &StreamingConfiguratorState) -> String {
+    let settings = state.selected_settings();
+    let policy = settings.policy();
+    state.selected_kind().map_or_else(
+        || settings.live.name().to_owned(),
+        |kind| {
+            let own = settings.kind_live(kind);
+            if own == bcode_config::StreamingKindLiveConfig::Inherit {
+                format!(
+                    "inherit ({})",
+                    bcode_config::StreamingLiveModeConfig::from_policy(policy.live).name()
+                )
+            } else {
+                own.name().to_owned()
+            }
+        },
+    )
+}
+
+/// The smoothing label of the selected kind.
+fn smooth_label(state: &StreamingConfiguratorState) -> String {
+    let settings = state.selected_settings();
+    let on_off = |on: bool| if on { "on" } else { "off" };
+    match state.selected_kind() {
+        None => on_off(settings.smooth).to_owned(),
+        Some(StreamingKind::Pages) => format!(
+            "follows Markdown ({})",
+            on_off(settings.policy().smooths(StreamingKind::Pages))
+        ),
+        Some(StreamingKind::ToolPreviews) => "never".to_owned(),
+        Some(kind) => match settings.kind_smooth(kind) {
+            Some(bcode_config::StreamingKindSmoothConfig::On) => "on".to_owned(),
+            Some(bcode_config::StreamingKindSmoothConfig::Off) => "off".to_owned(),
+            _ => format!("inherit ({})", on_off(settings.smooth)),
+        },
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -293,53 +326,69 @@ fn render_controls(
     } else {
         "running"
     };
-    let rows = [
-        Line::from(""),
-        label_value_line("Curve", curve, theme),
-        label_value_line("Rate", &rate, theme),
-        label_value_line(
+    let source = state.source_policy();
+    let labels = [
+        (
+            rows::KIND,
+            "Kind",
+            kind_name(state.selected_kind()).to_owned(),
+        ),
+        (rows::LIVE, "Live", live_label(state)),
+        (rows::SMOOTH, "Smoothing", smooth_label(state)),
+        (rows::CURVE, "Curve", curve.to_owned()),
+        (rows::RATE, "Rate", rate),
+        (
+            rows::LAG,
             "Maximum backlog age",
-            &format!("{} ms", policy.max_lag_ms),
-            theme,
+            format!("{} ms", policy.max_lag_ms),
         ),
-        label_value_line(
+        (
+            rows::PRESET,
             "Provider preset",
-            &format!("{:?}", state.source_policy().preset),
-            theme,
+            format!("{:?}", source.preset),
         ),
-        label_value_line(
+        (
+            rows::CHUNK_SIZE,
             "Target chunk size",
-            &format!("{} chars", state.source_policy().target_chunk_chars),
-            theme,
+            format!("{} chars", source.target_chunk_chars),
         ),
-        label_value_line(
+        (
+            rows::SIZE_VARIATION,
             "Size variation",
-            &format!("{}%", state.source_policy().chunk_size_variation_percent),
-            theme,
+            format!("{}%", source.chunk_size_variation_percent),
         ),
-        label_value_line(
+        (
+            rows::INTERVAL,
             "Base interval",
-            &format!("{} ms", state.source_policy().base_interval_ms),
-            theme,
+            format!("{} ms", source.base_interval_ms),
         ),
-        label_value_line(
+        (
+            rows::INTERVAL_VARIATION,
             "Interval variation",
-            &format!("{}%", state.source_policy().interval_variation_percent),
-            theme,
+            format!("{}%", source.interval_variation_percent),
         ),
-        Line::from(""),
+    ];
+    let mut lines = labels
+        .into_iter()
+        .map(|(row, label, value)| (row, label_value_line(label, &value, theme)))
+        .collect::<Vec<_>>();
+    lines.push((
+        rows::SOURCE,
         Line::from_spans(vec![
             Span::styled("Source: deterministic provider · ", theme.muted),
             Span::styled(
                 format!(
                     "{} / {} bytes · chunk {} · {playback}",
                     state.controller().accepted_bytes(),
-                    LONG_RESPONSE.len(),
+                    sample_bytes(),
                     state.controller().delivered_chunks(),
                 ),
                 theme.text,
             ),
         ]),
+    ));
+    lines.push((
+        rows::HINTS,
         Line::from_spans(vec![Span::styled(
             format!(
                 "{} apply  {} cancel  {} select  {} adjust  {} coarse  {} toggle  {} scroll  {} follow  {} restart  {} pause",
@@ -356,17 +405,14 @@ fn render_controls(
             ),
             theme.muted,
         )]),
-    ];
-    for (offset, row) in rows.into_iter().enumerate() {
-        let Ok(offset) = u16::try_from(offset) else {
-            break;
-        };
-        if offset >= area.height {
-            break;
+    ));
+    for (row, line) in lines {
+        if row >= area.height {
+            continue;
         }
         frame.write_line(
-            LocalRect::terminal(Rect::new(area.x, area.y + offset, area.width, 1)),
-            &row,
+            LocalRect::terminal(Rect::new(area.x, area.y + row, area.width, 1)),
+            &line,
         );
     }
     let Some(geometry) = streaming_configurator_geometry(
@@ -376,20 +422,6 @@ fn render_controls(
     ) else {
         return;
     };
-    let checkbox_state = std::cell::Cell::new(*state.enabled_checkbox());
-    let checkbox = bmux_tui_components::checkbox::CheckboxComponent::new(
-        "streaming.enabled",
-        "Enabled",
-        &checkbox_state,
-    )
-    .styles(CheckboxStyles {
-        normal: theme.text,
-        focused: theme.focused,
-        hovered: theme.selection,
-        pressed: theme.focused.add_modifier(Modifier::BOLD),
-        disabled: theme.muted,
-    });
-    paint_component(&checkbox, geometry.enabled, frame);
     let button_styles = ButtonStyles {
         normal: theme.text,
         focused: theme.focused,
@@ -397,32 +429,45 @@ fn render_controls(
         pressed: theme.focused.add_modifier(Modifier::BOLD),
         disabled: theme.muted,
     };
-    let curve_actions = curve_action_buttons();
-    paint_actions(
-        &curve_actions,
-        state.curve_actions(),
-        "streaming.curve",
-        geometry.curve,
-        button_styles,
-        frame,
-    );
+    for (row, choice_state, id, choice_area) in [
+        (
+            StreamingConfiguratorFocus::Kind,
+            state.kind_actions(),
+            "streaming.kind",
+            geometry.kind,
+        ),
+        (
+            StreamingConfiguratorFocus::Live,
+            state.live_actions(),
+            "streaming.live",
+            geometry.live,
+        ),
+        (
+            StreamingConfiguratorFocus::Smooth,
+            state.smooth_actions(),
+            "streaming.smooth",
+            geometry.smooth,
+        ),
+        (
+            StreamingConfiguratorFocus::Curve,
+            state.curve_actions(),
+            "streaming.curve",
+            geometry.curve,
+        ),
+    ] {
+        let buttons = state.choice_buttons(row);
+        if !buttons.is_empty() {
+            paint_actions(
+                &buttons,
+                choice_state,
+                id,
+                choice_area,
+                button_styles,
+                frame,
+            );
+        }
+    }
     let numeric_actions = numeric_action_buttons();
-    paint_actions(
-        &numeric_actions,
-        state.rate_actions(),
-        "streaming.rate",
-        geometry.rate,
-        button_styles,
-        frame,
-    );
-    paint_actions(
-        &numeric_actions,
-        state.lag_actions(),
-        "streaming.lag",
-        geometry.lag,
-        button_styles,
-        frame,
-    );
     let preset_actions = source_preset_buttons();
     paint_actions(
         &preset_actions,
@@ -432,7 +477,9 @@ fn render_controls(
         button_styles,
         frame,
     );
-    for (area, action_state, id) in [
+    for (numeric_area, action_state, id) in [
+        (geometry.rate, state.rate_actions(), "streaming.rate"),
+        (geometry.lag, state.lag_actions(), "streaming.lag"),
         (
             geometry.source_chunk_size,
             state.source_chunk_size_actions(),
@@ -458,7 +505,7 @@ fn render_controls(
             &numeric_actions,
             action_state,
             id,
-            area,
+            numeric_area,
             button_styles,
             frame,
         );
@@ -512,6 +559,13 @@ mod tests {
     use bmux_tui::frame::Frame;
 
     use super::*;
+    use bcode_config::PresentationStreamingConfig;
+    use bmux_keyboard::{KeyCode, KeyStroke};
+
+    fn state() -> StreamingConfiguratorState {
+        let defaults = PresentationStreamingConfig::default();
+        StreamingConfiguratorState::new(std::time::Instant::now(), defaults, defaults)
+    }
 
     fn render_text(area: Rect, state: &StreamingConfiguratorState) -> String {
         let theme = TuiTheme::for_theme_id("bcode-dark");
@@ -523,12 +577,29 @@ mod tests {
         );
         (0..area.height)
             .filter_map(|row| buffer.row_symbols(row))
-            .collect::<String>()
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn press(state: &mut StreamingConfiguratorState, code: KeyCode) {
+        let _ = state.handle_key(KeyStroke::simple(code), std::time::Instant::now());
+    }
+
+    fn run_to_completion(state: &mut StreamingConfiguratorState) {
+        let mut cursor = std::time::Instant::now();
+        while !state.controller().is_completed() {
+            let Some(deadline) = state.next_deadline(cursor) else {
+                break;
+            };
+            cursor = deadline;
+            let _ = state.advance(cursor);
+        }
     }
 
     #[test]
     fn preview_border_remains_after_short_title_and_clips_long_title() {
         let theme = TuiTheme::for_theme_id("bcode-dark");
+        let state = state();
         for (title, width, expected) in [
             ("Preview", 24, "╭Preview───────────────╮"),
             ("A very long title", 10, "╭A very l╮"),
@@ -538,9 +609,8 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             render_preview(
                 title,
-                "",
-                0,
-                true,
+                |width| state.preview_layout(true, width),
+                (0, true),
                 area,
                 &mut bmux_tui::paint::PaintCx::new(&mut Frame::new(&mut buffer)),
                 &theme,
@@ -554,53 +624,20 @@ mod tests {
     }
 
     #[test]
-    fn preview_text_uses_exact_bmux_word_wrap_for_tail_scroll() {
-        let text = "first short line\n\nwide 東京 and cafe\u{301} plus 👩🏽‍💻\na_very_long_word_without_spaces";
-        let preview = preview_text(text);
-        let expected = preview
-            .lines
-            .iter()
-            .map(|line| wrap_line_word(line, 12).len())
-            .sum::<usize>();
-        assert_eq!(wrapped_row_count(&preview, 12), expected);
-        assert_eq!(preview.lines.len(), 4);
-    }
-
-    #[test]
-    fn preview_tail_fills_down_then_keeps_latest_at_bottom() {
-        let theme = TuiTheme::for_theme_id("bcode-dark");
-        let area = Rect::new(0, 0, 24, 6);
-        let render = |text: &str| {
-            let mut buffer = Buffer::empty(area);
-            render_preview(
-                "Preview",
-                text,
-                0,
-                true,
-                area,
-                &mut bmux_tui::paint::PaintCx::new(&mut Frame::new(&mut buffer)),
-                &theme,
-            );
-            (0..area.height)
-                .filter_map(|row| buffer.row_symbols(row))
-                .collect::<Vec<_>>()
-        };
-        let short = render("one\ntwo");
-        assert!(short[1].contains("one"));
-        assert!(short[2].contains("two"));
-        let long = render("one\ntwo\nthree\nfour\nfive\nsix");
-        assert!(!long.iter().any(|row| row.contains("one")));
-        assert!(long[4].contains("six"), "{long:?}");
+    fn preview_follows_the_latest_rows_and_scrolls_back() {
+        let mut state = state();
+        run_to_completion(&mut state);
+        let following = render_text(Rect::new(0, 0, 120, 44), &state);
+        assert!(following.contains("notes/streaming.md"), "{following}");
+        press(&mut state, KeyCode::PageUp);
+        press(&mut state, KeyCode::PageUp);
+        let scrolled = render_text(Rect::new(0, 0, 120, 44), &state);
+        assert_ne!(scrolled, following);
     }
 
     #[test]
     fn renderer_registers_stable_bmux_component_mouse_hits() {
-        let now = std::time::Instant::now();
-        let state = StreamingConfiguratorState::new(
-            now,
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-        );
+        let state = state();
         let theme = TuiTheme::for_theme_id("bcode-dark");
         let area = Rect::new(0, 0, 120, 40);
         let mut buffer = Buffer::empty(area);
@@ -616,126 +653,107 @@ mod tests {
             .iter()
             .map(|hit| hit.id.as_str())
             .collect::<Vec<_>>();
-        assert!(ids.contains(&"streaming.enabled"), "{ids:?}");
-        assert!(
-            ids.iter().any(|id| id.starts_with("streaming.curve")),
-            "{ids:?}"
-        );
-        assert!(
-            ids.iter().any(|id| id.starts_with("streaming.rate")),
-            "{ids:?}"
-        );
-        assert!(
-            ids.iter().any(|id| id.starts_with("streaming.outcomes")),
-            "{ids:?}"
-        );
+        for prefix in [
+            "streaming.kind",
+            "streaming.live",
+            "streaming.smooth",
+            "streaming.curve",
+            "streaming.rate",
+            "streaming.outcomes",
+        ] {
+            assert!(
+                ids.iter().any(|id| id.starts_with(prefix)),
+                "{prefix}: {ids:?}"
+            );
+        }
     }
 
     #[test]
     fn control_labels_and_components_do_not_overlap_or_clip() {
-        let now = std::time::Instant::now();
-        let state = StreamingConfiguratorState::new(
-            now,
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-        );
-        let text = render_text(Rect::new(0, 0, 120, 44), &state);
-        for forbidden in ["Enabledyes", "Curve: l[", "char[", "ms["] {
+        let mut state = state();
+        let text = render_text(Rect::new(0, 0, 130, 48), &state);
+        for forbidden in ["Curve: l[", "char[", "ms[", "Kind: Global["] {
             assert!(
                 !text.contains(forbidden),
                 "overlap/clipping {forbidden}: {text}"
             );
         }
         for expected in [
-            "[x] Enabled",
+            "Kind: Global",
+            "[ Global ]",
+            "[ Tool previews ]",
+            "Live: render",
+            "Smoothing: on",
             "Curve: linear",
             "[ Linear ]",
             "[ − ] [ + ]",
             "Provider preset: Balanced",
             "[ Balanced ]",
-            "[ Reset ]",
+            "[ Reset kind ]",
+            "[ Reset all ]",
             "[ Apply ]",
             "[ Cancel ]",
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+        // A kind shows what it inherits; pages have no smoothing of their own.
+        for _ in 0..3 {
+            press(&mut state, KeyCode::Right);
+        }
+        let pages = render_text(Rect::new(0, 0, 130, 48), &state);
+        for expected in [
+            "Kind: Pages",
+            "Live: inherit (render)",
+            "[ Inherit ]",
+            "Smoothing: follows Markdown (on)",
+        ] {
+            assert!(pages.contains(expected), "missing {expected}: {pages}");
+        }
     }
 
     #[test]
     fn renders_controls_playback_and_responsive_preview_labels() {
-        let now = std::time::Instant::now();
-        let state = StreamingConfiguratorState::new(
-            now,
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-        );
-        let wide = render_text(Rect::new(0, 0, 120, 36), &state);
+        let state = state();
+        let wide = render_text(Rect::new(0, 0, 120, 40), &state);
         for expected in [
             "Streaming presentation configurator",
-            "Raw provider chunks",
-            "Smoothed presentation",
-            "[x] Enabled",
+            "Immediate, rendered",
+            "Selected settings",
             "300 graphemes/s",
             "chunk 0",
             "enter apply",
         ] {
             assert!(wide.contains(expected), "missing {expected}: {wide}");
         }
-        let narrow = render_text(Rect::new(0, 0, 70, 36), &state);
-        assert!(narrow.contains("Raw provider chunks"));
-        assert!(narrow.contains("Smoothed presentation"));
+        let narrow = render_text(Rect::new(0, 0, 70, 40), &state);
+        assert!(narrow.contains("Immediate, rendered"));
+        assert!(narrow.contains("Selected settings"));
     }
 
     #[test]
     fn renders_minimum_size_fallback_and_reset_state() {
-        let now = std::time::Instant::now();
-        let mut state = StreamingConfiguratorState::new(
-            now,
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-        );
+        let mut state = state();
         let small = render_text(Rect::new(0, 0, 40, 16), &state);
         assert!(small.contains("terminal is too small"), "{small}");
-        for _ in 0..9 {
-            let _ = state.handle_key(
-                bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Down),
-                now,
-            );
-        }
-        let _ = state.handle_key(
-            bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Space),
-            now,
-        );
-        let reset = render_text(Rect::new(0, 0, 120, 36), &state);
-        assert!(reset.contains("[ Reset pending ]"), "{reset}");
+        press(&mut state, KeyCode::Up);
+        press(&mut state, KeyCode::Space);
+        let reset = render_text(Rect::new(0, 0, 120, 40), &state);
+        assert!(reset.contains("[ Reset all pending ]"), "{reset}");
     }
 
     #[test]
-    fn renders_focus_pause_completion_reset_and_identical_unicode_markdown() {
-        let now = std::time::Instant::now();
-        let immediate = bcode_session_view_models::StreamingPresentationPolicy::immediate();
-        let mut state = StreamingConfiguratorState::new(now, immediate, immediate);
-        let focused = render_text(Rect::new(0, 0, 120, 40), &state);
-        assert!(focused.contains("[ ] Enabled"), "{focused}");
-
-        let _ = state.handle_key(
-            bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Char('p')),
-            now,
-        );
+    fn renders_pause_completion_and_identical_unicode_markdown() {
+        let immediate = PresentationStreamingConfig {
+            smooth: false,
+            ..PresentationStreamingConfig::default()
+        };
+        let mut state =
+            StreamingConfiguratorState::new(std::time::Instant::now(), immediate, immediate);
+        press(&mut state, KeyCode::Char('p'));
         let paused = render_text(Rect::new(0, 0, 120, 40), &state);
         assert!(paused.contains("paused"), "{paused}");
-        let _ = state.handle_key(
-            bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Char('p')),
-            now,
-        );
-        let mut cursor = now;
-        while !state.controller().is_completed() {
-            let Some(deadline) = state.next_deadline(cursor) else {
-                break;
-            };
-            cursor = deadline;
-            let _ = state.advance(cursor);
-        }
+        press(&mut state, KeyCode::Char('p'));
+        run_to_completion(&mut state);
         let completed = render_text(Rect::new(0, 0, 120, 50), &state);
         assert!(completed.contains("completed"), "{completed}");
         assert_eq!(
@@ -745,19 +763,6 @@ mod tests {
         assert!(state.controller().raw_text().contains("cafe\u{301}"));
         assert!(state.controller().raw_text().contains("👩🏽‍💻"));
         assert!(state.controller().raw_text().contains("東京"));
-
-        for _ in 0..9 {
-            let _ = state.handle_key(
-                bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Down),
-                now,
-            );
-        }
-        let _ = state.handle_key(
-            bmux_keyboard::KeyStroke::simple(bmux_keyboard::KeyCode::Space),
-            now,
-        );
-        let reset = render_text(Rect::new(0, 0, 120, 40), &state);
-        assert!(reset.contains("[ Reset pending ]"), "{reset}");
     }
 
     #[test]

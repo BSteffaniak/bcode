@@ -51,10 +51,73 @@ pub enum StreamingInterpolationCurve {
     EaseInOut,
 }
 
-/// Renderer-neutral policy for smoothing accepted live text.
+/// Kind of content that renders while it is still arriving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingKind {
+    /// Assistant reply text.
+    Markdown,
+    /// Reasoning (thinking) text.
+    Reasoning,
+    /// Pages: `page` fences in assistant text and page tool arguments.
+    Pages,
+    /// Live previews built from streaming tool arguments.
+    ToolPreviews,
+}
+
+impl StreamingKind {
+    /// Every kind, in presentation order.
+    pub const ALL: [Self; 4] = [
+        Self::Markdown,
+        Self::Reasoning,
+        Self::Pages,
+        Self::ToolPreviews,
+    ];
+
+    /// Whether the kind's text can be smoothed (revealed at a typing rate).
+    ///
+    /// Page fences sit inside assistant text and take its smoothing; tool arguments are never
+    /// smoothed.
+    #[must_use]
+    pub const fn has_smoothing(self) -> bool {
+        matches!(self, Self::Markdown | Self::Reasoning)
+    }
+}
+
+/// What content shows while it is still arriving. Completed content always renders in full.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingLiveMode {
+    /// Render progressively, as the completed content would render.
+    #[default]
+    Render,
+    /// Show the arriving source text unformatted.
+    Source,
+    /// Show a one-line progress note instead of the content.
+    Hidden,
+}
+
+/// Live presentation settings of one [`StreamingKind`]. An unset value inherits the
+/// policy-wide value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StreamingKindSettings {
+    /// What the kind shows while streaming; `None` inherits the policy-wide mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<StreamingLiveMode>,
+    /// Whether the kind's text is smoothed; `None` inherits the policy-wide switch. Only
+    /// meaningful for kinds with [`StreamingKind::has_smoothing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth: Option<bool>,
+}
+
+/// Renderer-neutral policy for presenting content that is still arriving: text smoothing and
+/// the live mode of each [`StreamingKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamingPresentationPolicy {
-    /// Whether accepted live text should be exposed progressively.
+    /// Whether accepted live text should be exposed progressively, for kinds that do not set
+    /// their own smoothing.
     pub enabled: bool,
     /// Curve used to shape catch-up when the accepted-text backlog exceeds the nominal rate.
     pub curve: StreamingInterpolationCurve,
@@ -63,6 +126,24 @@ pub struct StreamingPresentationPolicy {
     pub graphemes_per_second: u32,
     /// Maximum age of the accepted-text presentation backlog in milliseconds.
     pub max_lag_ms: u64,
+    /// What streaming content shows, for kinds that do not set their own mode.
+    #[serde(default)]
+    pub live: StreamingLiveMode,
+    /// Assistant reply text.
+    #[serde(default)]
+    pub markdown: StreamingKindSettings,
+    /// Reasoning text.
+    #[serde(default)]
+    pub reasoning: StreamingKindSettings,
+    /// Pages. Their smoothing is the Markdown kind's.
+    #[serde(default)]
+    pub pages: StreamingKindSettings,
+    /// Tool argument previews. They are never smoothed.
+    #[serde(default)]
+    pub tool_previews: StreamingKindSettings,
+    /// Minimum time between layouts of a streaming page, in milliseconds.
+    #[serde(default = "default_streaming_page_interval_ms")]
+    pub page_interval_ms: u64,
 }
 
 impl StreamingPresentationPolicy {
@@ -74,6 +155,10 @@ impl StreamingPresentationPolicy {
     pub const DEFAULT_MAX_LAG_MS: u64 = 40;
     /// Largest accepted presentation backlog age from configuration.
     pub const MAX_LAG_MS: u64 = 1_000;
+    /// Default minimum time between layouts of a streaming page.
+    pub const DEFAULT_PAGE_INTERVAL_MS: u64 = 50;
+    /// Largest accepted minimum time between layouts of a streaming page.
+    pub const MAX_PAGE_INTERVAL_MS: u64 = 5_000;
 
     /// Return an immediate whole-chunk presentation policy.
     #[must_use]
@@ -83,16 +168,83 @@ impl StreamingPresentationPolicy {
             curve: StreamingInterpolationCurve::Linear,
             graphemes_per_second: 0,
             max_lag_ms: 0,
+            live: StreamingLiveMode::Render,
+            markdown: StreamingKindSettings {
+                live: None,
+                smooth: None,
+            },
+            reasoning: StreamingKindSettings {
+                live: None,
+                smooth: None,
+            },
+            pages: StreamingKindSettings {
+                live: None,
+                smooth: None,
+            },
+            tool_previews: StreamingKindSettings {
+                live: None,
+                smooth: None,
+            },
+            page_interval_ms: Self::DEFAULT_PAGE_INTERVAL_MS,
         }
     }
 
-    /// Return whether this policy exposes accepted text immediately.
+    /// The settings of one kind as configured (unset values inherit).
     #[must_use]
-    pub const fn is_immediate(self) -> bool {
-        !self.enabled || self.graphemes_per_second == 0 || self.max_lag_ms == 0
+    pub const fn kind(&self, kind: StreamingKind) -> &StreamingKindSettings {
+        match kind {
+            StreamingKind::Markdown => &self.markdown,
+            StreamingKind::Reasoning => &self.reasoning,
+            StreamingKind::Pages => &self.pages,
+            StreamingKind::ToolPreviews => &self.tool_previews,
+        }
     }
 
-    /// Return this policy with its rate and lag bounded to supported ranges.
+    /// Mutable settings of one kind.
+    pub const fn kind_mut(&mut self, kind: StreamingKind) -> &mut StreamingKindSettings {
+        match kind {
+            StreamingKind::Markdown => &mut self.markdown,
+            StreamingKind::Reasoning => &mut self.reasoning,
+            StreamingKind::Pages => &mut self.pages,
+            StreamingKind::ToolPreviews => &mut self.tool_previews,
+        }
+    }
+
+    /// What content of `kind` shows while it streams: the kind's own mode, else the
+    /// policy-wide mode.
+    #[must_use]
+    pub const fn live_mode(&self, kind: StreamingKind) -> StreamingLiveMode {
+        match self.kind(kind).live {
+            Some(mode) => mode,
+            None => self.live,
+        }
+    }
+
+    /// Whether text of `kind` is smoothed: the kind's own switch, else the policy-wide one,
+    /// and only while the rate and lag allow pacing. Pages take the Markdown kind's smoothing;
+    /// tool previews are never smoothed.
+    #[must_use]
+    pub const fn smooths(&self, kind: StreamingKind) -> bool {
+        let switch = match kind {
+            StreamingKind::Markdown | StreamingKind::Pages => self.markdown.smooth,
+            StreamingKind::Reasoning => self.reasoning.smooth,
+            StreamingKind::ToolPreviews => return false,
+        };
+        let on = match switch {
+            Some(on) => on,
+            None => self.enabled,
+        };
+        on && self.graphemes_per_second != 0 && self.max_lag_ms != 0
+    }
+
+    /// Return whether this policy exposes all accepted text immediately.
+    #[must_use]
+    pub const fn is_immediate(self) -> bool {
+        !self.smooths(StreamingKind::Markdown) && !self.smooths(StreamingKind::Reasoning)
+    }
+
+    /// Return this policy with its rate, lag and page interval bounded to supported ranges,
+    /// and smoothing cleared on kinds without it.
     #[must_use]
     pub const fn normalized(mut self) -> Self {
         if self.graphemes_per_second > Self::MAX_GRAPHEMES_PER_SECOND {
@@ -101,6 +253,11 @@ impl StreamingPresentationPolicy {
         if self.max_lag_ms > Self::MAX_LAG_MS {
             self.max_lag_ms = Self::MAX_LAG_MS;
         }
+        if self.page_interval_ms > Self::MAX_PAGE_INTERVAL_MS {
+            self.page_interval_ms = Self::MAX_PAGE_INTERVAL_MS;
+        }
+        self.pages.smooth = None;
+        self.tool_previews.smooth = None;
         self
     }
 }
@@ -109,13 +266,17 @@ const fn default_streaming_graphemes_per_second() -> u32 {
     StreamingPresentationPolicy::DEFAULT_GRAPHEMES_PER_SECOND
 }
 
+const fn default_streaming_page_interval_ms() -> u64 {
+    StreamingPresentationPolicy::DEFAULT_PAGE_INTERVAL_MS
+}
+
 impl Default for StreamingPresentationPolicy {
     fn default() -> Self {
         Self {
             enabled: true,
-            curve: StreamingInterpolationCurve::Linear,
             graphemes_per_second: Self::DEFAULT_GRAPHEMES_PER_SECOND,
             max_lag_ms: Self::DEFAULT_MAX_LAG_MS,
+            ..Self::immediate()
         }
     }
 }

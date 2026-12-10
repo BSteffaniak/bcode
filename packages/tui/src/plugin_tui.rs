@@ -2132,6 +2132,7 @@ fn serialized_visual_context(
         theme_fingerprint: context.theme().as_ref().map_or(0, theme_fingerprint),
         context_version: bcode_plugin_sdk::tui_visual::PLUGIN_TUI_VISUAL_CONTEXT_VERSION,
         presentation: context.presentation().cloned(),
+        streaming_live: context.streaming_live(),
     }
 }
 

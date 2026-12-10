@@ -2002,6 +2002,7 @@ pub struct PluginTuiVisualRenderContext {
     working_directory: Option<PathBuf>,
     theme: Option<PluginTuiTheme>,
     presentation: Option<crate::tui_visual::TuiVisualPresentation>,
+    streaming_live: Option<crate::tui_visual::TuiVisualStreamingLive>,
 }
 
 impl PluginTuiVisualRenderContext {
@@ -2018,7 +2019,26 @@ impl PluginTuiVisualRenderContext {
             working_directory,
             theme: None,
             presentation: None,
+            streaming_live: None,
         }
+    }
+
+    /// Attach the live mode of a request draft whose arguments are still streaming.
+    #[must_use]
+    pub const fn with_streaming_live(
+        mut self,
+        live: crate::tui_visual::TuiVisualStreamingLive,
+    ) -> Self {
+        self.streaming_live = Some(live);
+        self
+    }
+
+    /// The live mode of a request draft whose arguments are still streaming; `None` for
+    /// completed requests and other visuals. Adapters receive `source` or `hidden` only when
+    /// their tool presentation declares it.
+    #[must_use]
+    pub const fn streaming_live(&self) -> Option<crate::tui_visual::TuiVisualStreamingLive> {
+        self.streaming_live
     }
 
     /// Attach the host-resolved structural presentation for the unit being rendered.

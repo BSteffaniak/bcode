@@ -47,7 +47,8 @@ Canonical transcript content reaches the TUI only as `SessionView` documents and
 
 ## Smooth live text presentation
 
-`SessionView` owns renderer-neutral smoothing of accepted live assistant and readable-reasoning text.
+`SessionView` owns renderer-neutral smoothing of accepted live assistant and readable-reasoning text,
+each kind under its own smoothing switch from the policy.
 Normalized stream generation, revision, checkpoint, offset, and terminal validation remains immediate
 and authoritative; only the transcript prefix exposed to a client is ephemeral presentation state.
 Presentation timing and prefixes are never persisted and do not alter provider, runtime, permission,
@@ -69,12 +70,17 @@ skipped animation frames use complete snapshots rather than
 patch chains based on undelivered revisions. TUI and HyperChad code must not split chunks, evaluate
 curves, or own accepted text; those semantics remain in `packages/session-view`.
 
+The same policy carries the live mode of each streaming kind (Markdown, reasoning, pages, tool
+previews): `render`, `source` or `hidden`. Live modes change only how a renderer presents an item
+while it is streaming; completed items render the same in every mode, and the semantic text in
+`SessionView` is unchanged.
+
 The TUI streaming configurator follows the same boundary. Its raw and smoothed previews are isolated
 `SessionView` projections receiving the exact same typed source events. Immediate-versus-progressive
 policy selection is frontend orchestration, while interpolation, effective-rate calculation,
 grapheme-safe prefixes, backlog adoption, and terminal convergence remain exclusively shared
-session-view semantics. The configurator renderer consumes projected text and owns only terminal
-layout, focus, key mapping, status, and responsive presentation. Preview projections and their fixed
+session-view semantics. The configurator renderer lays the projections out through the transcript
+producers and owns only terminal layout, focus, key mapping, status, and responsive presentation. Preview projections and their fixed
 source schedule are bounded, ephemeral, absent from canonical session history, and discarded when
 the surface closes.
 

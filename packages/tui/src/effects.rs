@@ -915,8 +915,8 @@ pub enum TuiEffect {
     },
     /// Persist one interactive streaming-presentation policy to user state.
     PersistStreamingPresentation {
-        /// Normalized renderer-neutral presentation policy.
-        policy: bcode_session_view_models::StreamingPresentationPolicy,
+        /// Override merged over declarative `[presentation.streaming]`.
+        policy: bcode_config::StreamingPresentationOverride,
     },
     /// Clear the interactive streaming-presentation override.
     ClearStreamingPresentation,
@@ -1363,8 +1363,7 @@ pub enum TuiEffectResult {
         /// Global interactive profile selection load result.
         profile_selection: Result<Option<String>, String>,
         /// Global interactive streaming-presentation override load result.
-        streaming_presentation:
-            Result<Option<bcode_session_view_models::StreamingPresentationPolicy>, String>,
+        streaming_presentation: Result<Option<bcode_config::StreamingPresentationOverride>, String>,
         /// Per-theme contrast values saved in user state, load result.
         contrast_overrides: Result<
             std::collections::BTreeMap<String, bcode_tui_theme::adjustment::ContrastOverride>,
@@ -1407,8 +1406,8 @@ pub enum TuiEffectResult {
     },
     /// Durable streaming-presentation state update completed.
     StreamingPresentationPersisted {
-        /// Policy requested by the user, or none when cleared.
-        policy: Option<bcode_session_view_models::StreamingPresentationPolicy>,
+        /// Override requested by the user, or none when cleared.
+        policy: Option<bcode_config::StreamingPresentationOverride>,
         /// State write result.
         result: Result<std::path::PathBuf, String>,
     },
@@ -2919,7 +2918,7 @@ impl TuiEffect {
                 TuiEffectResult::StreamingPresentationPersisted {
                     result: bcode_config::set_tui_streaming_presentation_override(policy)
                         .map_err(|error| error.to_string()),
-                    policy: Some(policy.normalized()),
+                    policy: Some(policy),
                 }
             }
             Self::ClearStreamingPresentation => TuiEffectResult::StreamingPresentationPersisted {

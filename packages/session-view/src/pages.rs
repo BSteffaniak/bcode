@@ -6,6 +6,8 @@ use bcode_page_models::PagePolicy;
 use bcode_session_view_models::pages::{MessageSegment, PageResourcesView, page_resources_key};
 use bcode_session_view_models::{ChatMessageView, TextFormat};
 
+pub use bcode_page::fence::{OpenPageFence, open_page_fence};
+
 /// Split a Markdown message into Markdown and page segments, in source order.
 ///
 /// Only complete top-level `page` fences become pages (see [`bcode_page::fence`]); plain text

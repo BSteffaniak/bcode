@@ -677,6 +677,8 @@ impl TranscriptEngine {
         // Fence resource states come from this engine's own session view.
         config.markdown.page_resources =
             std::sync::Arc::clone(&self.render.markdown.page_resources);
+        // Live modes come from this engine's streaming policy.
+        config.markdown.streaming = self.render.markdown.streaming;
         self.render = config;
         let _ = self.sync_page_resources();
         self.remeasure();

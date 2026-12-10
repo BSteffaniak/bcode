@@ -63,12 +63,17 @@ pub struct ItemVisual {
 /// The plugin visual `item` renders through, as the native host routes it, without request
 /// schemas (the browser has no plugin presentation declarations):
 ///
-/// * A live request draft (no presentation or result yet).
+/// * A live request draft (no presentation or result yet), while tool previews stream
+///   `render`. Under `source` or `hidden` the host's own draft presentation shows (the
+///   browser has no declarations of the modes an adapter presents itself).
 /// * A plugin-owned invocation presentation: its primary contribution.
 /// * A final artifact result.
 /// * A visible plugin contribution.
 #[must_use]
-pub fn item_visual(item: &TranscriptViewItem) -> Option<ItemVisual> {
+pub fn item_visual(
+    item: &TranscriptViewItem,
+    tool_previews: bcode_session_view_models::StreamingLiveMode,
+) -> Option<ItemVisual> {
     let visual = |visual: CanonicalToolVisual, title: &str| {
         let CanonicalToolVisual::Plugin(visual) = visual;
         ItemVisual {
@@ -77,10 +82,13 @@ pub fn item_visual(item: &TranscriptViewItem) -> Option<ItemVisual> {
         }
     };
     let draft = |draft| {
-        visual(
-            CanonicalToolVisual::from_draft_view(draft, &serde_json::json!(item.revision)),
-            "Tool request draft",
-        )
+        (!item.streaming || tool_previews == bcode_session_view_models::StreamingLiveMode::Render)
+            .then(|| {
+                visual(
+                    CanonicalToolVisual::from_draft_view(draft, &serde_json::json!(item.revision)),
+                    "Tool request draft",
+                )
+            })
     };
     match &item.kind {
         TranscriptViewItemKind::ToolInvocation { tool } => {
@@ -89,7 +97,7 @@ pub fn item_visual(item: &TranscriptViewItem) -> Option<ItemVisual> {
                 && tool.result.is_none()
                 && tool.result_text.is_none()
             {
-                return Some(draft(pending));
+                return draft(pending);
             }
             if let Some(contribution) = presentation_contribution(tool) {
                 return Some(visual(
@@ -105,7 +113,7 @@ pub fn item_visual(item: &TranscriptViewItem) -> Option<ItemVisual> {
                 _ => None,
             }
         }
-        TranscriptViewItemKind::ToolRequestDraft { draft: pending } => Some(draft(pending)),
+        TranscriptViewItemKind::ToolRequestDraft { draft: pending } => draft(pending),
         TranscriptViewItemKind::ToolContribution {
             contribution,
             placement,
@@ -116,6 +124,11 @@ pub fn item_visual(item: &TranscriptViewItem) -> Option<ItemVisual> {
         )),
         _ => None,
     }
+}
+
+/// The live mode streaming tool previews render with in `engine`.
+const fn tool_previews(engine: &TranscriptEngine) -> bcode_session_view_models::StreamingLiveMode {
+    engine.render_config().markdown.streaming.tool_previews
 }
 
 /// The resident item `id` of `engine`.
@@ -232,7 +245,7 @@ impl BrowserVisuals {
         let mut seen = BTreeSet::new();
         self.pending = false;
         for item in items {
-            let Some(source) = item_visual(item) else {
+            let Some(source) = item_visual(item, tool_previews(engine)) else {
                 continue;
             };
             seen.insert(item.id.clone());
@@ -326,7 +339,7 @@ impl BrowserVisuals {
         item: &TranscriptViewItem,
     ) -> Option<(String, CanonicalPluginVisual, u16)> {
         let registry = self.registry.as_ref()?;
-        let source = item_visual(item)?;
+        let source = item_visual(item, tool_previews(engine))?;
         let width = body_width(engine, item);
         let prepared = registry.prepare(
             &source.visual,
@@ -348,7 +361,7 @@ impl BrowserVisuals {
         reference_key: &str,
         content_type: Option<&str>,
     ) -> Option<u64> {
-        let source = item_visual(item)?;
+        let source = item_visual(item, tool_previews(engine))?;
         self.registry.as_ref()?.artifact_preview_limit(
             &source.visual,
             &PortableVisualContext {

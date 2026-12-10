@@ -1903,8 +1903,36 @@ pub fn compose(
 fn produce_tool(unit: UnitView<'_>, cx: &ItemRenderContext<'_>) -> ProducedItem {
     unit.item.map_or_else(
         || ProducedItem::new(common::plain_unit(unit)),
-        |item| compose(tool_anatomy(item, unit_facts(cx)), &item.id, cx),
+        |item| {
+            let mut anatomy = tool_anatomy(item, unit_facts(cx));
+            if is_live_draft(item)
+                && cx.markdown.streaming.tool_previews
+                    == bcode_session_view_models::StreamingLiveMode::Hidden
+            {
+                // Tool previews streaming `hidden`: the one-line header summary only.
+                anatomy.sections.retain(|section| section.name == "error");
+                anatomy.header.status_text = Some("writing…".to_owned());
+            }
+            compose(anatomy, &item.id, cx)
+        },
     )
+}
+
+/// Whether `item` is a tool request whose arguments are still streaming: a draft, or an
+/// invocation that shows its request draft (no presentation or result yet).
+#[must_use]
+pub fn is_live_draft(item: &TranscriptViewItem) -> bool {
+    item.streaming
+        && match &item.kind {
+            TranscriptViewItemKind::ToolRequestDraft { .. } => true,
+            TranscriptViewItemKind::ToolInvocation { tool } => {
+                tool.request_draft.is_some()
+                    && tool.presentation.is_none()
+                    && tool.result.is_none()
+                    && tool.result_text.is_none()
+            }
+            _ => false,
+        }
 }
 
 /// Tool invocation, request, draft and contribution units without an accepted plugin visual.

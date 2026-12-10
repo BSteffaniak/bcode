@@ -479,14 +479,59 @@ presentation deadline on the transcript timer, advances the view when due, and t
 only changed `SessionView` items into transcript units (D13). It does not split provider chunks or
 evaluate interpolation curves.
 
-`[presentation.streaming]` is frontend-independent: `enabled = false`,
-`graphemes_per_second = 0`, or `max_lag_ms = 0` restores immediate chunk presentation. The
+`[presentation.streaming]` is frontend-independent: `smooth = false` (`enabled` is accepted as an
+alias), `graphemes_per_second = 0`, or `max_lag_ms = 0` restores immediate chunk presentation. The
 `curve` selects `linear`, `ease_in`, `ease_out`, or `ease_in_out` for bounded catch-up. The default
 `graphemes_per_second = 300` advances accepted text at a steady nominal rate across provider chunk
 gaps. `max_lag_ms = 40` limits backlog age and is bounded to 1000 ms, increasing the effective rate
 when necessary. Presentation advancement requests transcript-local damage and still respects
 `[tui.render].max_fps`; cancellation, permissions, execution, canonical stream validation, and
 model-turn terminal flushing do not wait for terminal cadence.
+
+### Live modes
+
+`live` chooses what content shows while it is still arriving, globally and for each kind:
+
+```toml
+[presentation.streaming]
+live = "render"          # render | source | hidden
+smooth = true
+
+[presentation.streaming.markdown]       # assistant reply text
+live = "inherit"         # inherit | render | source | hidden
+smooth = "inherit"       # inherit | true | false
+
+[presentation.streaming.reasoning]
+live = "inherit"
+smooth = "inherit"
+
+[presentation.streaming.pages]          # page fences and page tool arguments
+live = "inherit"
+interval_ms = 50         # minimum time between streaming page layouts
+
+[presentation.streaming.tool_previews]  # previews built from streaming tool arguments
+live = "inherit"
+```
+
+| Kind | `render` | `source` | `hidden` |
+|---|---|---|---|
+| Markdown | Formatted progressively | Plain text as it arrives | One `writing… N words` line |
+| Reasoning | Formatted progressively | Plain text | One `reasoning… size` line |
+| Pages | The live page | The fence's HTML as a code block | One `Writing page Title… size` line |
+| Tool previews | The plugin's draft visual | The raw partial arguments | The tool's header line only |
+
+Completed content renders the same in every mode. A kind's own value wins over the global value,
+and `inherit` takes the global one. Page fences take the Markdown kind's smoothing; tool
+arguments are never smoothed. A page fence follows the pages kind's live mode even inside
+Markdown streaming in another mode. Until the terminal can lay out a page that is still being
+written, `render` shows a streaming page fence as its source.
+
+The resolved policy is `StreamingPresentationPolicy` in the session-view models. The transcript
+engine applies smoothing to its `SessionView` and the live modes to layout, and the browser host
+uses the same engine. A request-draft visual adapter receives the tool previews' mode in its
+visual context (context version 4) only for modes its tool presentation lists in
+`request_draft_live_modes`; for any other `source` or `hidden` mode the host shows its own
+default above.
 
 ### Streaming configurator
 
@@ -514,18 +559,33 @@ The previews bottom-follow long output by default. Shared Page Up/Page Down navi
 restores synchronized following, while End returns directly to latest output. Restart resets viewport
 following and begins the same long response from byte zero using the current source policy.
 
-The configurator's settings and action controls are composed from BMUX `Checkbox` and `ActionRow`
-components with stable interaction IDs. Rendering commits the component geometry used by subsequent
-mouse routing, so responsive reflow cannot leave stale hit targets. Mouse events are captured by the
-opaque surface and component-owned hover, press, and click policies drive enabled, curve, numeric,
-Reset, Apply, and Cancel interactions.
+A kind selector (Global, Markdown, Reasoning, Pages, Tool previews) picks what the live mode and
+smoothing rows edit. A kind's row shows what an `inherit` value resolves to, and Pages and Tool
+previews show the smoothing they follow instead of a choice. The sample streams a reasoning block,
+a reply with a table and a small `page` fence, and the arguments of a write tool call. One preview
+pane renders the sample immediately with every kind rendered; the other renders it with the
+selected settings, through the transcript's own producers, so each mode can be seen before
+saving. Plugin draft visuals are not routed in the sample, so tool previews show the host's
+draft card there.
 
-Apply updates the active TUI policy immediately and asynchronously persists a normalized override in
-interactive `tui.toml` user state. The override takes precedence over declarative
-`[presentation.streaming]` defaults during startup and configuration reload. Reset clears only that
-override and immediately applies the latest declarative fallback. Cancel changes neither active nor
-persisted policy. Theme and streaming updates use sibling-preserving read-modify-write state updates;
-none of these interactions creates or modifies declarative configuration.
+The configurator's controls are composed from BMUX `ActionRow` components with stable interaction
+IDs. Rendering commits the component geometry used by subsequent mouse routing, so responsive
+reflow cannot leave stale hit targets. Mouse events are captured by the opaque surface and
+component-owned hover, press, and click policies drive the kind, live, smoothing, curve, numeric,
+Reset kind, Reset all, Apply, and Cancel interactions.
+
+Apply updates the active TUI policy immediately and asynchronously persists an override in
+interactive `tui.toml` user state. The override is merged over declarative
+`[presentation.streaming]` field by field during startup and configuration reload: the smoothing
+switch, curve, rate and lag are always stored, while the global live mode and each kind's fields
+are stored only when they differ from configuration. A kind set in configuration therefore keeps
+its value when the global setting is changed at runtime, and a later configuration change to a
+field the override does not store still applies. Reset kind returns the selected kind's settings
+(the global settings for Global) to their declarative values before Apply; Reset all clears the
+whole override and immediately applies the latest declarative settings. Cancel changes neither
+active nor persisted policy. Keys of the stored override this build does not know are kept. Theme
+and streaming updates use sibling-preserving read-modify-write state updates; none of these
+interactions creates or modifies declarative configuration.
 
 ## Draw cadence
 `[tui.render]` controls terminal draw cadence.

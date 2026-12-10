@@ -488,9 +488,8 @@ pub struct ChatLoopState {
     telemetry: Option<super::telemetry::TuiTelemetry>,
     runtime_stats: super::runtime_adapter::RuntimeStatsRecorder,
     request_draft_handoff: RequestDraftHandoff,
-    pub(super) declarative_streaming_policy: bcode_session_view_models::StreamingPresentationPolicy,
-    pub(super) streaming_presentation_override:
-        Option<bcode_session_view_models::StreamingPresentationPolicy>,
+    pub(super) declarative_streaming_policy: bcode_config::PresentationStreamingConfig,
+    pub(super) streaming_presentation_override: Option<bcode_config::StreamingPresentationOverride>,
     frame_index: u64,
 }
 
@@ -596,8 +595,7 @@ impl ChatLoopState {
                 .map(|client| super::telemetry::TuiTelemetry::new(client, metrics_enabled)),
             runtime_stats: super::runtime_adapter::RuntimeStatsRecorder::default(),
             request_draft_handoff: RequestDraftHandoff::default(),
-            declarative_streaming_policy:
-                bcode_session_view_models::StreamingPresentationPolicy::default(),
+            declarative_streaming_policy: bcode_config::PresentationStreamingConfig::default(),
             streaming_presentation_override: None,
             frame_index: 0,
         }
@@ -633,9 +631,10 @@ impl ChatLoopState {
     }
 
     pub fn open_streaming_configurator(&mut self, chat: &mut ActiveChat) {
-        let effective = self
-            .streaming_presentation_override
-            .unwrap_or(self.declarative_streaming_policy);
+        let effective = bcode_config::effective_streaming_presentation(
+            &self.declarative_streaming_policy,
+            self.streaming_presentation_override.as_ref(),
+        );
         self.thinking_dialog = None;
         // Closing the picker must not leave its live preview applied.
         self.cancel_appearance_picker(chat);
@@ -648,12 +647,26 @@ impl ChatLoopState {
         self.worktree_create_dialog = None;
         self.ralph_start_dialog = None;
         self.session_picker = None;
+        let theme_name = chat.app.tui_config().theme.name.clone();
+        let preview_inputs = chat
+            .app
+            .resolve_theme_selection_cached(&theme_name)
+            .map(
+                |theme| super::streaming_configurator::StreamingPreviewInputs {
+                    structure: super::transcript_v2_host::render_config::app_structure_config(
+                        &chat.app, &theme,
+                    ),
+                    theme: std::sync::Arc::new(theme),
+                },
+            )
+            .unwrap_or_default();
         self.streaming_configurator = Some(
             super::streaming_configurator::StreamingConfiguratorState::new(
                 Instant::now(),
                 effective,
                 self.declarative_streaming_policy,
-            ),
+            )
+            .with_preview_inputs(preview_inputs),
         );
         chat.app.set_status("streaming configurator".to_owned());
     }
@@ -673,14 +686,18 @@ impl ChatLoopState {
             | super::streaming_configurator::StreamingConfiguratorOutcome::Ignored => true,
             super::streaming_configurator::StreamingConfiguratorOutcome::Apply(policy) => {
                 self.streaming_configurator = None;
-                Self::request_streaming_presentation_override(chat, policy);
+                Self::request_streaming_presentation_override(
+                    chat,
+                    policy,
+                    &self.declarative_streaming_policy,
+                );
                 true
             }
             super::streaming_configurator::StreamingConfiguratorOutcome::Reset => {
                 self.streaming_configurator = None;
                 Self::request_clear_streaming_presentation_override(
                     chat,
-                    self.declarative_streaming_policy,
+                    &self.declarative_streaming_policy,
                 );
                 true
             }
@@ -707,14 +724,18 @@ impl ChatLoopState {
             | super::streaming_configurator::StreamingConfiguratorOutcome::Ignored => true,
             super::streaming_configurator::StreamingConfiguratorOutcome::Apply(policy) => {
                 self.streaming_configurator = None;
-                Self::request_streaming_presentation_override(chat, policy);
+                Self::request_streaming_presentation_override(
+                    chat,
+                    policy,
+                    &self.declarative_streaming_policy,
+                );
                 true
             }
             super::streaming_configurator::StreamingConfiguratorOutcome::Reset => {
                 self.streaming_configurator = None;
                 Self::request_clear_streaming_presentation_override(
                     chat,
-                    self.declarative_streaming_policy,
+                    &self.declarative_streaming_policy,
                 );
                 true
             }
@@ -729,20 +750,22 @@ impl ChatLoopState {
 
     pub fn request_streaming_presentation_override(
         chat: &mut ActiveChat,
-        policy: bcode_session_view_models::StreamingPresentationPolicy,
+        policy: bcode_config::StreamingPresentationOverride,
+        declarative_streaming_policy: &bcode_config::PresentationStreamingConfig,
     ) {
-        let policy = policy.normalized();
-        let _ = chat.app.apply_streaming_presentation_policy(policy);
+        let _ = chat.app.apply_streaming_presentation_policy(
+            policy.apply(declarative_streaming_policy).policy(),
+        );
         chat.replace_effect(TuiEffect::PersistStreamingPresentation { policy });
     }
 
     pub fn request_clear_streaming_presentation_override(
         chat: &mut ActiveChat,
-        declarative_streaming_policy: bcode_session_view_models::StreamingPresentationPolicy,
+        declarative_streaming_policy: &bcode_config::PresentationStreamingConfig,
     ) {
         let _ = chat
             .app
-            .apply_streaming_presentation_policy(declarative_streaming_policy);
+            .apply_streaming_presentation_policy(declarative_streaming_policy.policy());
         chat.replace_effect(TuiEffect::ClearStreamingPresentation);
     }
 
@@ -3911,8 +3934,13 @@ pub fn apply_effect_result_with_frontend(
         TuiEffectResult::StreamingPresentationPersisted { policy, result } => match result {
             Ok(path) => {
                 loop_state.streaming_presentation_override = policy;
-                let effective = policy.unwrap_or(loop_state.declarative_streaming_policy);
-                let _ = chat.app.apply_streaming_presentation_policy(effective);
+                let effective = bcode_config::effective_streaming_presentation(
+                    &loop_state.declarative_streaming_policy,
+                    policy.as_ref(),
+                );
+                let _ = chat
+                    .app
+                    .apply_streaming_presentation_policy(effective.policy());
                 let action = if policy.is_some() {
                     "streaming presentation saved"
                 } else {
@@ -4574,10 +4602,7 @@ pub fn apply_config_result(
     loop_state: &mut ChatLoopState,
     config: Result<bcode_config::BcodeConfig, String>,
     saved: SavedChoices,
-    streaming_presentation: Result<
-        Option<bcode_session_view_models::StreamingPresentationPolicy>,
-        String,
-    >,
+    streaming_presentation: Result<Option<bcode_config::StreamingPresentationOverride>, String>,
 ) {
     match config {
         Ok(config) => {
@@ -4645,7 +4670,7 @@ pub fn apply_config_result(
             if let Some(surface) = loop_state.interactive_surface.as_mut() {
                 surface.update_keymap(&settings.keymap);
             }
-            loop_state.declarative_streaming_policy = config.presentation.streaming.policy();
+            loop_state.declarative_streaming_policy = config.presentation.streaming;
             apply_streaming_config(chat, loop_state, streaming_presentation);
             if chat.app.managed_execution_session().is_none() {
                 chat.replace_effect(TuiEffect::ReconcileAuthSecurity {
@@ -4727,22 +4752,24 @@ pub fn apply_saved_appearance(
 fn apply_streaming_config(
     chat: &mut ActiveChat,
     loop_state: &mut ChatLoopState,
-    streaming_presentation: Result<
-        Option<bcode_session_view_models::StreamingPresentationPolicy>,
-        String,
-    >,
+    streaming_presentation: Result<Option<bcode_config::StreamingPresentationOverride>, String>,
 ) {
     match streaming_presentation {
         Ok(streaming_override) => {
+            let effective = bcode_config::effective_streaming_presentation(
+                &loop_state.declarative_streaming_policy,
+                streaming_override.as_ref(),
+            );
             loop_state.streaming_presentation_override = streaming_override;
-            let effective = streaming_override.unwrap_or(loop_state.declarative_streaming_policy);
-            let _ = chat.app.apply_streaming_presentation_policy(effective);
+            let _ = chat
+                .app
+                .apply_streaming_presentation_policy(effective.policy());
         }
         Err(error) => {
             loop_state.streaming_presentation_override = None;
-            let _ = chat
-                .app
-                .apply_streaming_presentation_policy(loop_state.declarative_streaming_policy);
+            let _ = chat.app.apply_streaming_presentation_policy(
+                loop_state.declarative_streaming_policy.policy(),
+            );
             chat.app
                 .set_status(format!("TUI streaming state unavailable: {error}"));
         }

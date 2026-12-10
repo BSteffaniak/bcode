@@ -2506,13 +2506,19 @@ pub enum CompletionFilteredSortOrder {
     Inherit,
 }
 
-/// Renderer-neutral live text stream presentation configuration.
+/// Renderer-neutral presentation of content that is still arriving: what each kind shows while
+/// it streams, and live text smoothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
 #[config_doc(section = "streaming")]
 pub struct PresentationStreamingConfig {
-    /// Smooth accepted live text into progressive visible prefixes.
-    #[serde(default = "default_streaming_presentation_enabled")]
-    pub enabled: bool,
+    /// What streaming content shows while it arrives: `render` (progressively), `source` (the
+    /// unformatted source) or `hidden` (a one-line progress note). Kinds may override it.
+    #[serde(default)]
+    pub live: StreamingLiveModeConfig,
+    /// Smooth accepted live text into progressive visible prefixes (`enabled` is accepted as
+    /// an alias). Kinds may override it.
+    #[serde(default = "default_streaming_presentation_smooth", alias = "enabled")]
+    pub smooth: bool,
     /// Curve used to shape catch-up when the accepted-text backlog exceeds the nominal rate.
     #[serde(default)]
     pub curve: StreamingInterpolationCurveConfig,
@@ -2522,6 +2528,23 @@ pub struct PresentationStreamingConfig {
     /// Maximum age of the accepted-text presentation backlog in milliseconds.
     #[serde(default = "default_streaming_presentation_max_lag_ms")]
     pub max_lag_ms: u64,
+    /// Assistant reply text.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub markdown: StreamingTextKindConfig,
+    /// Reasoning (thinking) text.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub reasoning: StreamingTextKindConfig,
+    /// Pages: `page` fences (smoothed with assistant text), page tool arguments and the review
+    /// guide panel.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub pages: StreamingPagesConfig,
+    /// Live previews built from streaming tool arguments (never smoothed).
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub tool_previews: StreamingToolPreviewsConfig,
 }
 
 impl PresentationStreamingConfig {
@@ -2529,40 +2552,108 @@ impl PresentationStreamingConfig {
     #[must_use]
     pub const fn policy(self) -> bcode_session_view_models::StreamingPresentationPolicy {
         bcode_session_view_models::StreamingPresentationPolicy {
-            enabled: self.enabled,
-            curve: match self.curve {
-                StreamingInterpolationCurveConfig::Linear => {
-                    bcode_session_view_models::StreamingInterpolationCurve::Linear
-                }
-                StreamingInterpolationCurveConfig::EaseIn => {
-                    bcode_session_view_models::StreamingInterpolationCurve::EaseIn
-                }
-                StreamingInterpolationCurveConfig::EaseOut => {
-                    bcode_session_view_models::StreamingInterpolationCurve::EaseOut
-                }
-                StreamingInterpolationCurveConfig::EaseInOut => {
-                    bcode_session_view_models::StreamingInterpolationCurve::EaseInOut
-                }
-            },
+            enabled: self.smooth,
+            curve: self.curve.policy(),
             graphemes_per_second: self.graphemes_per_second,
             max_lag_ms: self.max_lag_ms,
+            live: self.live.policy(),
+            markdown: bcode_session_view_models::StreamingKindSettings {
+                live: self.markdown.live.policy(),
+                smooth: self.markdown.smooth.policy(),
+            },
+            reasoning: bcode_session_view_models::StreamingKindSettings {
+                live: self.reasoning.live.policy(),
+                smooth: self.reasoning.smooth.policy(),
+            },
+            pages: bcode_session_view_models::StreamingKindSettings {
+                live: self.pages.live.policy(),
+                smooth: None,
+            },
+            tool_previews: bcode_session_view_models::StreamingKindSettings {
+                live: self.tool_previews.live.policy(),
+                smooth: None,
+            },
+            page_interval_ms: self.pages.interval_ms,
         }
         .normalized()
+    }
+
+    /// The live mode configured for one kind (`inherit` when it follows the global mode).
+    #[must_use]
+    pub const fn kind_live(
+        &self,
+        kind: bcode_session_view_models::StreamingKind,
+    ) -> StreamingKindLiveConfig {
+        match kind {
+            bcode_session_view_models::StreamingKind::Markdown => self.markdown.live,
+            bcode_session_view_models::StreamingKind::Reasoning => self.reasoning.live,
+            bcode_session_view_models::StreamingKind::Pages => self.pages.live,
+            bcode_session_view_models::StreamingKind::ToolPreviews => self.tool_previews.live,
+        }
+    }
+
+    /// Set the live mode of one kind.
+    pub const fn set_kind_live(
+        &mut self,
+        kind: bcode_session_view_models::StreamingKind,
+        live: StreamingKindLiveConfig,
+    ) {
+        match kind {
+            bcode_session_view_models::StreamingKind::Markdown => self.markdown.live = live,
+            bcode_session_view_models::StreamingKind::Reasoning => self.reasoning.live = live,
+            bcode_session_view_models::StreamingKind::Pages => self.pages.live = live,
+            bcode_session_view_models::StreamingKind::ToolPreviews => {
+                self.tool_previews.live = live;
+            }
+        }
+    }
+
+    /// The smoothing configured for one kind; `None` for kinds without their own smoothing.
+    #[must_use]
+    pub const fn kind_smooth(
+        &self,
+        kind: bcode_session_view_models::StreamingKind,
+    ) -> Option<StreamingKindSmoothConfig> {
+        match kind {
+            bcode_session_view_models::StreamingKind::Markdown => Some(self.markdown.smooth),
+            bcode_session_view_models::StreamingKind::Reasoning => Some(self.reasoning.smooth),
+            bcode_session_view_models::StreamingKind::Pages
+            | bcode_session_view_models::StreamingKind::ToolPreviews => None,
+        }
+    }
+
+    /// Set the smoothing of one kind; kinds without their own smoothing ignore it.
+    pub const fn set_kind_smooth(
+        &mut self,
+        kind: bcode_session_view_models::StreamingKind,
+        smooth: StreamingKindSmoothConfig,
+    ) {
+        match kind {
+            bcode_session_view_models::StreamingKind::Markdown => self.markdown.smooth = smooth,
+            bcode_session_view_models::StreamingKind::Reasoning => self.reasoning.smooth = smooth,
+            bcode_session_view_models::StreamingKind::Pages
+            | bcode_session_view_models::StreamingKind::ToolPreviews => {}
+        }
     }
 }
 
 impl Default for PresentationStreamingConfig {
     fn default() -> Self {
         Self {
-            enabled: default_streaming_presentation_enabled(),
+            live: StreamingLiveModeConfig::default(),
+            smooth: default_streaming_presentation_smooth(),
             curve: StreamingInterpolationCurveConfig::default(),
             graphemes_per_second: default_streaming_presentation_graphemes_per_second(),
             max_lag_ms: default_streaming_presentation_max_lag_ms(),
+            markdown: StreamingTextKindConfig::default(),
+            reasoning: StreamingTextKindConfig::default(),
+            pages: StreamingPagesConfig::default(),
+            tool_previews: StreamingToolPreviewsConfig::default(),
         }
     }
 }
 
-const fn default_streaming_presentation_enabled() -> bool {
+const fn default_streaming_presentation_smooth() -> bool {
     true
 }
 
@@ -2572,6 +2663,213 @@ const fn default_streaming_presentation_graphemes_per_second() -> u32 {
 
 const fn default_streaming_presentation_max_lag_ms() -> u64 {
     bcode_session_view_models::StreamingPresentationPolicy::DEFAULT_MAX_LAG_MS
+}
+
+const fn default_streaming_page_interval_ms() -> u64 {
+    bcode_session_view_models::StreamingPresentationPolicy::DEFAULT_PAGE_INTERVAL_MS
+}
+
+/// Streaming presentation of a text kind (assistant replies or reasoning).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "streaming_text")]
+pub struct StreamingTextKindConfig {
+    /// What the text shows while it streams: `inherit`, `render`, `source` or `hidden`.
+    #[serde(default)]
+    pub live: StreamingKindLiveConfig,
+    /// Whether the text is smoothed: `inherit`, `true` or `false`.
+    #[config_doc(value_type = "bool or string", values("inherit", "true", "false"))]
+    #[serde(default)]
+    pub smooth: StreamingKindSmoothConfig,
+}
+
+/// Streaming presentation of pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "streaming_pages")]
+pub struct StreamingPagesConfig {
+    /// What a page shows while it is written: `inherit`, `render`, `source` or `hidden`.
+    #[serde(default)]
+    pub live: StreamingKindLiveConfig,
+    /// Minimum time between layouts of a streaming page, in milliseconds.
+    #[serde(default = "default_streaming_page_interval_ms")]
+    pub interval_ms: u64,
+}
+
+impl Default for StreamingPagesConfig {
+    fn default() -> Self {
+        Self {
+            live: StreamingKindLiveConfig::default(),
+            interval_ms: default_streaming_page_interval_ms(),
+        }
+    }
+}
+
+/// Streaming presentation of tool argument previews.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "streaming_tool_previews")]
+pub struct StreamingToolPreviewsConfig {
+    /// What a tool preview shows while its arguments stream: `inherit`, `render`, `source` or
+    /// `hidden`.
+    #[serde(default)]
+    pub live: StreamingKindLiveConfig,
+}
+
+/// What streaming content shows while it arrives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingLiveModeConfig {
+    /// Render progressively, as the completed content renders.
+    #[default]
+    Render,
+    /// Show the unformatted source as it arrives.
+    Source,
+    /// Show a one-line progress note until the content completes.
+    Hidden,
+}
+
+impl StreamingLiveModeConfig {
+    /// The renderer-neutral mode.
+    #[must_use]
+    pub const fn policy(self) -> bcode_session_view_models::StreamingLiveMode {
+        match self {
+            Self::Render => bcode_session_view_models::StreamingLiveMode::Render,
+            Self::Source => bcode_session_view_models::StreamingLiveMode::Source,
+            Self::Hidden => bcode_session_view_models::StreamingLiveMode::Hidden,
+        }
+    }
+
+    /// The configuration value of a renderer-neutral mode.
+    #[must_use]
+    pub const fn from_policy(mode: bcode_session_view_models::StreamingLiveMode) -> Self {
+        match mode {
+            bcode_session_view_models::StreamingLiveMode::Render => Self::Render,
+            bcode_session_view_models::StreamingLiveMode::Source => Self::Source,
+            bcode_session_view_models::StreamingLiveMode::Hidden => Self::Hidden,
+        }
+    }
+
+    /// The TOML value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Render => "render",
+            Self::Source => "source",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// What one streaming kind shows while it arrives, or `inherit` for the global mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamingKindLiveConfig {
+    /// Use `[presentation.streaming] live`.
+    #[default]
+    Inherit,
+    /// Render progressively, as the completed content renders.
+    Render,
+    /// Show the unformatted source as it arrives.
+    Source,
+    /// Show a one-line progress note until the content completes.
+    Hidden,
+}
+
+impl StreamingKindLiveConfig {
+    /// The renderer-neutral mode; `None` inherits.
+    #[must_use]
+    pub const fn policy(self) -> Option<bcode_session_view_models::StreamingLiveMode> {
+        match self {
+            Self::Inherit => None,
+            Self::Render => Some(bcode_session_view_models::StreamingLiveMode::Render),
+            Self::Source => Some(bcode_session_view_models::StreamingLiveMode::Source),
+            Self::Hidden => Some(bcode_session_view_models::StreamingLiveMode::Hidden),
+        }
+    }
+
+    /// The TOML value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Render => "render",
+            Self::Source => "source",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+/// Whether one streaming text kind is smoothed: `inherit`, `true` or `false`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StreamingKindSmoothConfig {
+    /// Use `[presentation.streaming] smooth`.
+    #[default]
+    Inherit,
+    /// Smooth this kind.
+    On,
+    /// Show this kind's text as it arrives.
+    Off,
+}
+
+impl StreamingKindSmoothConfig {
+    /// The renderer-neutral switch; `None` inherits.
+    #[must_use]
+    pub const fn policy(self) -> Option<bool> {
+        match self {
+            Self::Inherit => None,
+            Self::On => Some(true),
+            Self::Off => Some(false),
+        }
+    }
+
+    /// The TOML value.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Inherit => "\"inherit\"",
+            Self::On => "true",
+            Self::Off => "false",
+        }
+    }
+}
+
+impl Serialize for StreamingKindSmoothConfig {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Inherit => serializer.serialize_str("inherit"),
+            Self::On => serializer.serialize_bool(true),
+            Self::Off => serializer.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StreamingKindSmoothConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = StreamingKindSmoothConfig;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("`inherit`, `true` or `false`")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    StreamingKindSmoothConfig::On
+                } else {
+                    StreamingKindSmoothConfig::Off
+                })
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "inherit" => Ok(StreamingKindSmoothConfig::Inherit),
+                    "true" => Ok(StreamingKindSmoothConfig::On),
+                    "false" => Ok(StreamingKindSmoothConfig::Off),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// Easing curve for renderer-neutral live text presentation.
@@ -2587,6 +2885,32 @@ pub enum StreamingInterpolationCurveConfig {
     EaseOut,
     /// Slow start and end around a faster midpoint.
     EaseInOut,
+}
+
+impl StreamingInterpolationCurveConfig {
+    /// The renderer-neutral curve.
+    #[must_use]
+    pub const fn policy(self) -> bcode_session_view_models::StreamingInterpolationCurve {
+        match self {
+            Self::Linear => bcode_session_view_models::StreamingInterpolationCurve::Linear,
+            Self::EaseIn => bcode_session_view_models::StreamingInterpolationCurve::EaseIn,
+            Self::EaseOut => bcode_session_view_models::StreamingInterpolationCurve::EaseOut,
+            Self::EaseInOut => bcode_session_view_models::StreamingInterpolationCurve::EaseInOut,
+        }
+    }
+
+    /// The configuration value of a renderer-neutral curve.
+    #[must_use]
+    pub const fn from_policy(
+        curve: bcode_session_view_models::StreamingInterpolationCurve,
+    ) -> Self {
+        match curve {
+            bcode_session_view_models::StreamingInterpolationCurve::Linear => Self::Linear,
+            bcode_session_view_models::StreamingInterpolationCurve::EaseIn => Self::EaseIn,
+            bcode_session_view_models::StreamingInterpolationCurve::EaseOut => Self::EaseOut,
+            bcode_session_view_models::StreamingInterpolationCurve::EaseInOut => Self::EaseInOut,
+        }
+    }
 }
 
 /// Host-independent application resurrection participation.
@@ -7255,33 +7579,187 @@ struct TuiStreamingState {
     curve: bcode_session_view_models::StreamingInterpolationCurve,
     graphemes_per_second: u32,
     max_lag_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<StreamingLiveModeConfig>,
+    #[serde(default, skip_serializing_if = "StreamingKindOverride::is_empty")]
+    markdown: StreamingKindOverride,
+    #[serde(default, skip_serializing_if = "StreamingKindOverride::is_empty")]
+    reasoning: StreamingKindOverride,
+    #[serde(default, skip_serializing_if = "StreamingKindOverride::is_empty")]
+    pages: StreamingKindOverride,
+    #[serde(default, skip_serializing_if = "StreamingKindOverride::is_empty")]
+    tool_previews: StreamingKindOverride,
     #[serde(flatten)]
     extra: BTreeMap<String, toml::Value>,
 }
 
 impl TuiStreamingState {
-    const fn policy(&self) -> bcode_session_view_models::StreamingPresentationPolicy {
-        bcode_session_view_models::StreamingPresentationPolicy {
-            enabled: self.enabled,
-            curve: self.curve,
+    fn presentation_override(&self) -> StreamingPresentationOverride {
+        let policy = bcode_session_view_models::StreamingPresentationPolicy {
             graphemes_per_second: self.graphemes_per_second,
             max_lag_ms: self.max_lag_ms,
+            ..bcode_session_view_models::StreamingPresentationPolicy::default()
         }
-        .normalized()
+        .normalized();
+        StreamingPresentationOverride {
+            smooth: self.enabled,
+            curve: StreamingInterpolationCurveConfig::from_policy(self.curve),
+            graphemes_per_second: policy.graphemes_per_second,
+            max_lag_ms: policy.max_lag_ms,
+            live: self.live,
+            markdown: self.markdown,
+            reasoning: self.reasoning,
+            pages: self.pages,
+            tool_previews: self.tool_previews,
+        }
     }
 }
 
-impl From<bcode_session_view_models::StreamingPresentationPolicy> for TuiStreamingState {
-    fn from(policy: bcode_session_view_models::StreamingPresentationPolicy) -> Self {
-        let policy = policy.normalized();
+impl From<&StreamingPresentationOverride> for TuiStreamingState {
+    fn from(value: &StreamingPresentationOverride) -> Self {
+        let policy = bcode_session_view_models::StreamingPresentationPolicy {
+            graphemes_per_second: value.graphemes_per_second,
+            max_lag_ms: value.max_lag_ms,
+            ..bcode_session_view_models::StreamingPresentationPolicy::default()
+        }
+        .normalized();
         Self {
-            enabled: policy.enabled,
-            curve: policy.curve,
+            enabled: value.smooth,
+            curve: value.curve.policy(),
             graphemes_per_second: policy.graphemes_per_second,
             max_lag_ms: policy.max_lag_ms,
+            live: value.live,
+            markdown: value.markdown,
+            reasoning: value.reasoning,
+            pages: value.pages,
+            tool_previews: value.tool_previews,
             extra: BTreeMap::new(),
         }
     }
+}
+
+/// One kind's fields of an interactive streaming override. Unset fields keep the declarative
+/// value; a set field, `inherit` included, replaces it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamingKindOverride {
+    /// Replacement live mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<StreamingKindLiveConfig>,
+    /// Replacement smoothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smooth: Option<StreamingKindSmoothConfig>,
+}
+
+impl StreamingKindOverride {
+    /// Whether the override replaces nothing.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.live.is_none() && self.smooth.is_none()
+    }
+}
+
+/// Interactive streaming-presentation override (`/streaming`), kept in user state and merged
+/// over `[presentation.streaming]` field by field.
+///
+/// The smoothing switch, curve, rate and lag are always set. The global live mode and each
+/// kind's fields are set only where they were changed interactively, so a kind configured
+/// declaratively keeps its value when the global setting changes at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamingPresentationOverride {
+    /// Global smoothing switch.
+    pub smooth: bool,
+    /// Catch-up curve.
+    pub curve: StreamingInterpolationCurveConfig,
+    /// Nominal grapheme rate.
+    pub graphemes_per_second: u32,
+    /// Maximum backlog age in milliseconds.
+    pub max_lag_ms: u64,
+    /// Replacement global live mode.
+    pub live: Option<StreamingLiveModeConfig>,
+    /// Assistant reply text.
+    pub markdown: StreamingKindOverride,
+    /// Reasoning text.
+    pub reasoning: StreamingKindOverride,
+    /// Pages.
+    pub pages: StreamingKindOverride,
+    /// Tool argument previews.
+    pub tool_previews: StreamingKindOverride,
+}
+
+impl StreamingPresentationOverride {
+    /// The override that turns `declarative` into `selected`: the always-set fields from
+    /// `selected`, and every other field only where the two differ.
+    #[must_use]
+    pub fn between(
+        declarative: &PresentationStreamingConfig,
+        selected: &PresentationStreamingConfig,
+    ) -> Self {
+        let kind = |kind: bcode_session_view_models::StreamingKind| StreamingKindOverride {
+            live: (declarative.kind_live(kind) != selected.kind_live(kind))
+                .then(|| selected.kind_live(kind)),
+            smooth: selected
+                .kind_smooth(kind)
+                .filter(|smooth| declarative.kind_smooth(kind) != Some(*smooth)),
+        };
+        Self {
+            smooth: selected.smooth,
+            curve: selected.curve,
+            graphemes_per_second: selected.graphemes_per_second,
+            max_lag_ms: selected.max_lag_ms,
+            live: (declarative.live != selected.live).then_some(selected.live),
+            markdown: kind(bcode_session_view_models::StreamingKind::Markdown),
+            reasoning: kind(bcode_session_view_models::StreamingKind::Reasoning),
+            pages: kind(bcode_session_view_models::StreamingKind::Pages),
+            tool_previews: kind(bcode_session_view_models::StreamingKind::ToolPreviews),
+        }
+    }
+
+    /// Merge this override over declarative configuration.
+    #[must_use]
+    pub fn apply(&self, declarative: &PresentationStreamingConfig) -> PresentationStreamingConfig {
+        let mut merged = *declarative;
+        merged.smooth = self.smooth;
+        merged.curve = self.curve;
+        merged.graphemes_per_second = self.graphemes_per_second;
+        merged.max_lag_ms = self.max_lag_ms;
+        if let Some(live) = self.live {
+            merged.live = live;
+        }
+        for kind in bcode_session_view_models::StreamingKind::ALL {
+            let fields = self.kind(kind);
+            if let Some(live) = fields.live {
+                merged.set_kind_live(kind, live);
+            }
+            if let Some(smooth) = fields.smooth {
+                merged.set_kind_smooth(kind, smooth);
+            }
+        }
+        merged
+    }
+
+    /// One kind's fields.
+    #[must_use]
+    pub const fn kind(
+        &self,
+        kind: bcode_session_view_models::StreamingKind,
+    ) -> StreamingKindOverride {
+        match kind {
+            bcode_session_view_models::StreamingKind::Markdown => self.markdown,
+            bcode_session_view_models::StreamingKind::Reasoning => self.reasoning,
+            bcode_session_view_models::StreamingKind::Pages => self.pages,
+            bcode_session_view_models::StreamingKind::ToolPreviews => self.tool_previews,
+        }
+    }
+}
+
+/// The effective streaming policy: the interactive override, if any, merged over declarative
+/// configuration.
+#[must_use]
+pub fn effective_streaming_presentation(
+    declarative: &PresentationStreamingConfig,
+    presentation_override: Option<&StreamingPresentationOverride>,
+) -> PresentationStreamingConfig {
+    presentation_override.map_or(*declarative, |value| value.apply(declarative))
 }
 
 fn load_tui_state_from(path: &Path) -> Result<TuiState, ConfigError> {
@@ -7466,7 +7944,7 @@ pub fn clear_tui_theme_selection() -> Result<PathBuf, ConfigError> {
 ///
 /// Returns an error when the state file exists but cannot be read or parsed.
 pub fn load_tui_streaming_presentation_override()
--> Result<Option<bcode_session_view_models::StreamingPresentationPolicy>, ConfigError> {
+-> Result<Option<StreamingPresentationOverride>, ConfigError> {
     load_tui_streaming_presentation_override_from(&default_tui_state_path())
 }
 
@@ -7477,24 +7955,46 @@ pub fn load_tui_streaming_presentation_override()
 /// Returns an error when the state file exists but cannot be read or parsed.
 pub fn load_tui_streaming_presentation_override_from(
     path: &Path,
-) -> Result<Option<bcode_session_view_models::StreamingPresentationPolicy>, ConfigError> {
+) -> Result<Option<StreamingPresentationOverride>, ConfigError> {
     Ok(load_tui_state_from(path)?
         .presentation
         .streaming
         .as_ref()
-        .map(TuiStreamingState::policy))
+        .map(TuiStreamingState::presentation_override))
 }
 
 /// Persist the normalized interactive TUI streaming-presentation override.
+///
+/// Keys of the stored override this build does not know are kept.
 ///
 /// # Errors
 ///
 /// Returns an error when the state cannot be read or written.
 pub fn set_tui_streaming_presentation_override(
-    policy: bcode_session_view_models::StreamingPresentationPolicy,
+    presentation_override: StreamingPresentationOverride,
 ) -> Result<PathBuf, ConfigError> {
-    update_tui_state(&default_tui_state_path(), |state| {
-        state.presentation.streaming = Some(policy.into());
+    set_tui_streaming_presentation_override_at(&default_tui_state_path(), presentation_override)
+}
+
+/// Persist the interactive streaming-presentation override at a specific state path.
+///
+/// # Errors
+///
+/// Returns an error when the state cannot be read or written.
+pub fn set_tui_streaming_presentation_override_at(
+    path: &Path,
+    presentation_override: StreamingPresentationOverride,
+) -> Result<PathBuf, ConfigError> {
+    update_tui_state(path, |state| {
+        let extra = state
+            .presentation
+            .streaming
+            .take()
+            .map(|previous| previous.extra)
+            .unwrap_or_default();
+        let mut next = TuiStreamingState::from(&presentation_override);
+        next.extra = extra;
+        state.presentation.streaming = Some(next);
     })
 }
 
@@ -8846,7 +9346,9 @@ fn write_presentation_toml(output: &mut String, presentation: &PresentationConfi
     }
     let streaming = presentation.streaming;
     writeln!(output, "[presentation.streaming]").expect("writing to string should not fail");
-    writeln!(output, "enabled = {}", streaming.enabled).expect("writing to string should not fail");
+    writeln!(output, "live = {}", toml_string(streaming.live.name()))
+        .expect("writing to string should not fail");
+    writeln!(output, "smooth = {}", streaming.smooth).expect("writing to string should not fail");
     writeln!(
         output,
         "curve = {}",
@@ -8862,6 +9364,39 @@ fn write_presentation_toml(output: &mut String, presentation: &PresentationConfi
     writeln!(output, "max_lag_ms = {}", streaming.max_lag_ms)
         .expect("writing to string should not fail");
     output.push('\n');
+    for (name, kind) in [
+        (
+            "markdown",
+            bcode_session_view_models::StreamingKind::Markdown,
+        ),
+        (
+            "reasoning",
+            bcode_session_view_models::StreamingKind::Reasoning,
+        ),
+        ("pages", bcode_session_view_models::StreamingKind::Pages),
+        (
+            "tool_previews",
+            bcode_session_view_models::StreamingKind::ToolPreviews,
+        ),
+    ] {
+        writeln!(output, "[presentation.streaming.{name}]")
+            .expect("writing to string should not fail");
+        writeln!(
+            output,
+            "live = {}",
+            toml_string(streaming.kind_live(kind).name())
+        )
+        .expect("writing to string should not fail");
+        if let Some(smooth) = streaming.kind_smooth(kind) {
+            writeln!(output, "smooth = {}", smooth.name())
+                .expect("writing to string should not fail");
+        }
+        if kind == bcode_session_view_models::StreamingKind::Pages {
+            writeln!(output, "interval_ms = {}", streaming.pages.interval_ms)
+                .expect("writing to string should not fail");
+        }
+        output.push('\n');
+    }
 }
 
 const fn streaming_curve_name(curve: StreamingInterpolationCurveConfig) -> &'static str {
@@ -10448,19 +10983,24 @@ command_policy = { version = 1, layers = [{ command = { z = "deny" } }, { comman
         CompactionMode, ConfigDocSchema, ConfigEnvironmentSnapshot, ConfigError,
         ConfigLoadOverrides, ContextStrategyMode, FieldDoc, InvariantGuidanceMode,
         InvariantSelectorTimeoutPolicy, InvariantsConfig, NestedFieldDoc,
-        ProactiveCompactionThreshold, PromptProfileLayerConfig, PromptProfileTextMode,
-        RuntimeAuthSubscriptionPool, RuntimeAuthSubscriptions, ToolDescriptionOverrideConfig,
-        TuiAccentTransitionCurve, TuiAgentAccentPolicy, TuiInteractionOffscreenFocus,
-        TuiInteractionPlacement, TuiMarkdownHtmlMode, TuiMouseConfig, TuiRenderConfig,
-        TuiThemeVariant, TuiVisualAdapterConfig, clear_tui_streaming_presentation_override,
-        clear_tui_theme_selection, default_config_paths_from, default_permissions_state_path,
-        load_config_from_paths, load_config_from_paths_with_overrides, load_permissions_state_from,
+        PresentationStreamingConfig, ProactiveCompactionThreshold, PromptProfileLayerConfig,
+        PromptProfileTextMode, RuntimeAuthSubscriptionPool, RuntimeAuthSubscriptions,
+        StreamingInterpolationCurveConfig, StreamingKindLiveConfig, StreamingKindOverride,
+        StreamingKindSmoothConfig, StreamingLiveModeConfig, StreamingPresentationOverride,
+        ToolDescriptionOverrideConfig, TuiAccentTransitionCurve, TuiAgentAccentPolicy,
+        TuiInteractionOffscreenFocus, TuiInteractionPlacement, TuiMarkdownHtmlMode, TuiMouseConfig,
+        TuiRenderConfig, TuiThemeVariant, TuiVisualAdapterConfig,
+        clear_tui_streaming_presentation_override, clear_tui_theme_selection,
+        default_config_paths_from, default_permissions_state_path,
+        effective_streaming_presentation, load_config_from_paths,
+        load_config_from_paths_with_overrides, load_permissions_state_from,
         load_runtime_auth_subscriptions, load_tui_streaming_presentation_override_from,
         load_tui_theme_selection_from, merge_config_values,
         plugin_selection_with_default_plugin_ids, push_process_config_overrides, recovery,
         register_runtime_auth_profile, register_runtime_auth_subscription,
         set_openai_compatible_sshenv_auth_method, set_tui_streaming_presentation_override,
-        set_tui_theme_selection, upsert_agent_permission_rule, validate_config,
+        set_tui_streaming_presentation_override_at, set_tui_theme_selection,
+        upsert_agent_permission_rule, validate_config,
     };
     use bcode_agent_policy_models::Action;
     use bcode_plugin_models::{PluginSelection, PluginSelectionMode};
@@ -11021,7 +11561,7 @@ scheme = "api_key"
     #[test]
     fn streaming_presentation_defaults_and_configuration_round_trip() {
         let default = BcodeConfig::default().presentation.streaming;
-        assert!(default.enabled);
+        assert!(default.smooth);
         assert_eq!(
             default.curve,
             super::StreamingInterpolationCurveConfig::Linear
@@ -11060,7 +11600,7 @@ max_lag_ms = 5000
 
         let rendered = super::config_to_toml(&config);
         assert!(rendered.contains("[presentation.streaming]"), "{rendered}");
-        assert!(rendered.contains("enabled = false"), "{rendered}");
+        assert!(rendered.contains("smooth = false"), "{rendered}");
         assert!(rendered.contains("curve = \"ease_in_out\""), "{rendered}");
         assert!(
             rendered.contains("graphemes_per_second = 50000"),
@@ -11254,17 +11794,28 @@ enabled = false
         // SAFETY: tests that mutate process configuration are serialized by ENV_LOCK.
         unsafe { std::env::set_var("BCODE_TUI_STATE", &state_path) };
 
-        let policy = bcode_session_view_models::StreamingPresentationPolicy {
-            enabled: true,
-            curve: bcode_session_view_models::StreamingInterpolationCurve::EaseInOut,
+        let mut selected = PresentationStreamingConfig {
+            curve: StreamingInterpolationCurveConfig::EaseInOut,
             graphemes_per_second: 20_000,
             max_lag_ms: 2_000,
+            ..PresentationStreamingConfig::default()
         };
+        selected.pages.live = StreamingKindLiveConfig::Hidden;
+        let policy = StreamingPresentationOverride::between(
+            &PresentationStreamingConfig::default(),
+            &selected,
+        );
         set_tui_streaming_presentation_override(policy).expect("streaming state should write");
+        let normalized = StreamingPresentationOverride {
+            graphemes_per_second:
+                bcode_session_view_models::StreamingPresentationPolicy::MAX_GRAPHEMES_PER_SECOND,
+            max_lag_ms: bcode_session_view_models::StreamingPresentationPolicy::MAX_LAG_MS,
+            ..policy
+        };
         assert_eq!(
             load_tui_streaming_presentation_override_from(&state_path)
                 .expect("streaming state should load"),
-            Some(policy.normalized())
+            Some(normalized)
         );
         set_tui_theme_selection("bcode-light").expect("theme should update");
         let contents = std::fs::read_to_string(&state_path).expect("state should read");
@@ -11274,13 +11825,13 @@ enabled = false
         assert_eq!(
             load_tui_streaming_presentation_override_from(&state_path)
                 .expect("streaming state should survive theme update"),
-            Some(policy.normalized())
+            Some(normalized)
         );
         clear_tui_theme_selection().expect("theme should clear");
         assert_eq!(
             load_tui_streaming_presentation_override_from(&state_path)
                 .expect("streaming state should survive theme clear"),
-            Some(policy.normalized())
+            Some(normalized)
         );
         set_tui_theme_selection("bcode-light").expect("theme should update again");
 
@@ -11317,9 +11868,10 @@ enabled = false
             std::env::set_var("BCODE_TUI_STATE", &state_path);
         }
 
-        set_tui_streaming_presentation_override(
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-        )
+        set_tui_streaming_presentation_override(StreamingPresentationOverride::between(
+            &PresentationStreamingConfig::default(),
+            &PresentationStreamingConfig::default(),
+        ))
         .expect("override should write");
         assert_eq!(
             std::fs::read_to_string(&config_path).expect("config should remain readable"),
@@ -11332,6 +11884,150 @@ enabled = false
         );
         restore_env(BCODE_CONFIG_ENV, previous_config);
         restore_env("BCODE_TUI_STATE", previous_state);
+    }
+
+    #[test]
+    fn streaming_kinds_resolve_against_the_global_values() {
+        use bcode_session_view_models::{StreamingKind, StreamingLiveMode};
+        let globals = [
+            ("render", StreamingLiveMode::Render),
+            ("source", StreamingLiveMode::Source),
+            ("hidden", StreamingLiveMode::Hidden),
+        ];
+        let kinds = [
+            ("inherit", None),
+            ("render", Some(StreamingLiveMode::Render)),
+            ("source", Some(StreamingLiveMode::Source)),
+            ("hidden", Some(StreamingLiveMode::Hidden)),
+        ];
+        let smooths = [
+            ("\"inherit\"", None),
+            ("true", Some(true)),
+            ("false", Some(false)),
+        ];
+        for (global_name, global) in globals {
+            for global_smooth in [true, false] {
+                for (kind_name, kind_live) in kinds {
+                    for (smooth_name, kind_smooth) in smooths {
+                        let text = format!(
+                            "[presentation.streaming]\nlive = \"{global_name}\"\n\
+                             smooth = {global_smooth}\n\
+                             [presentation.streaming.markdown]\nlive = \"{kind_name}\"\n\
+                             smooth = {smooth_name}\n\
+                             [presentation.streaming.pages]\nlive = \"{kind_name}\"\n"
+                        );
+                        let config: BcodeConfig = toml::from_str(&text).expect("parses");
+                        let policy = config.presentation.streaming.policy();
+                        let expected_live = kind_live.unwrap_or(global);
+                        let expected_smooth = kind_smooth.unwrap_or(global_smooth);
+                        assert_eq!(policy.live_mode(StreamingKind::Markdown), expected_live);
+                        assert_eq!(policy.live_mode(StreamingKind::Pages), expected_live);
+                        assert_eq!(policy.live_mode(StreamingKind::Reasoning), global);
+                        assert_eq!(policy.live_mode(StreamingKind::ToolPreviews), global);
+                        assert_eq!(policy.smooths(StreamingKind::Markdown), expected_smooth);
+                        // Page fences take the Markdown kind's smoothing.
+                        assert_eq!(policy.smooths(StreamingKind::Pages), expected_smooth);
+                        assert_eq!(policy.smooths(StreamingKind::Reasoning), global_smooth);
+                        assert!(!policy.smooths(StreamingKind::ToolPreviews));
+                        let rendered = super::config_to_toml(&config);
+                        let reparsed: BcodeConfig =
+                            toml::from_str(&rendered).expect("rendered config parses");
+                        assert_eq!(reparsed.presentation, config.presentation, "{rendered}");
+                    }
+                }
+            }
+        }
+        let legacy: BcodeConfig =
+            toml::from_str("[presentation.streaming]\nenabled = false\n").expect("alias parses");
+        assert!(!legacy.presentation.streaming.smooth);
+        assert!(legacy.presentation.streaming.policy().is_immediate());
+        let unknown = toml::from_str::<BcodeConfig>(
+            "[presentation.streaming.reasoning]\nsmooth = \"sometimes\"\n",
+        );
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn streaming_override_merges_over_configuration_field_by_field() {
+        use bcode_session_view_models::{StreamingKind, StreamingLiveMode};
+        let mut declarative = PresentationStreamingConfig::default();
+        declarative.pages.live = StreamingKindLiveConfig::Source;
+        declarative.reasoning.smooth = StreamingKindSmoothConfig::Off;
+
+        // Flipping the global mode at runtime keeps the kinds set in configuration.
+        let mut selected = declarative;
+        selected.live = StreamingLiveModeConfig::Hidden;
+        let flipped = StreamingPresentationOverride::between(&declarative, &selected);
+        assert_eq!(flipped.live, Some(StreamingLiveModeConfig::Hidden));
+        assert!(flipped.pages.is_empty() && flipped.reasoning.is_empty());
+        let policy = flipped.apply(&declarative).policy();
+        assert_eq!(
+            policy.live_mode(StreamingKind::Markdown),
+            StreamingLiveMode::Hidden
+        );
+        assert_eq!(
+            policy.live_mode(StreamingKind::Pages),
+            StreamingLiveMode::Source
+        );
+        assert!(!policy.smooths(StreamingKind::Reasoning));
+
+        // A later configuration change to an unset field still applies.
+        let mut edited = declarative;
+        edited.pages.live = StreamingKindLiveConfig::Render;
+        assert_eq!(
+            flipped
+                .apply(&edited)
+                .policy()
+                .live_mode(StreamingKind::Pages),
+            StreamingLiveMode::Render
+        );
+
+        // An override can set a kind back to inherit over an explicit configuration value.
+        let mut inherit = declarative;
+        inherit.pages.live = StreamingKindLiveConfig::Inherit;
+        let reset = StreamingPresentationOverride::between(&declarative, &inherit);
+        assert_eq!(reset.pages.live, Some(StreamingKindLiveConfig::Inherit));
+        assert_eq!(reset.apply(&declarative), inherit);
+        assert_eq!(
+            effective_streaming_presentation(&declarative, None),
+            declarative
+        );
+    }
+
+    #[test]
+    fn streaming_override_state_reads_older_files_and_keeps_unknown_keys() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state_path = temp.path().join("tui.toml");
+        std::fs::write(
+            &state_path,
+            "[presentation.streaming]\nenabled = false\ncurve = 'ease_in'\n\
+             graphemes_per_second = 120\nmax_lag_ms = 30\nfuture = 'kept'\n",
+        )
+        .expect("state should be written");
+        let loaded = load_tui_streaming_presentation_override_from(&state_path)
+            .expect("older state loads")
+            .expect("override present");
+        assert!(!loaded.smooth);
+        assert_eq!(loaded.curve, StreamingInterpolationCurveConfig::EaseIn);
+        assert_eq!(loaded.live, None);
+        assert!(loaded.markdown.is_empty());
+
+        let next = StreamingPresentationOverride {
+            markdown: StreamingKindOverride {
+                live: Some(StreamingKindLiveConfig::Source),
+                smooth: Some(StreamingKindSmoothConfig::On),
+            },
+            ..loaded
+        };
+        set_tui_streaming_presentation_override_at(&state_path, next).expect("state writes");
+        let contents = std::fs::read_to_string(&state_path).expect("state reads");
+        assert!(contents.contains("future = \"kept\""), "{contents}");
+        // Older builds read the always-set fields under their original names.
+        assert!(contents.contains("enabled = false"), "{contents}");
+        assert_eq!(
+            load_tui_streaming_presentation_override_from(&state_path).expect("state loads"),
+            Some(next)
+        );
     }
 
     #[test]

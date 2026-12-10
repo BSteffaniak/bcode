@@ -193,10 +193,8 @@ pub async fn run_prepared_chat<W: Write + Send>(
 /// Configuration and plugin resources prepared without constructing terminal or session state.
 pub struct PreparedPresentation {
     config: Result<bcode_config::BcodeConfig, bcode_config::ConfigError>,
-    streaming_override: Result<
-        Option<bcode_session_view_models::StreamingPresentationPolicy>,
-        bcode_config::ConfigError,
-    >,
+    streaming_override:
+        Result<Option<bcode_config::StreamingPresentationOverride>, bcode_config::ConfigError>,
     presentation:
         Result<Arc<super::plugin_tui::PluginTuiPresentation>, bcode_plugin::PluginLoadError>,
     structure_rules:
@@ -423,8 +421,8 @@ struct InitializedTui {
     client: BcodeClient,
     settings: chat_loop::TuiRuntimeSettings,
     chat: session_flow::ActiveChat,
-    declarative_streaming_policy: bcode_session_view_models::StreamingPresentationPolicy,
-    streaming_presentation_override: Option<bcode_session_view_models::StreamingPresentationPolicy>,
+    declarative_streaming_policy: bcode_config::PresentationStreamingConfig,
+    streaming_presentation_override: Option<bcode_config::StreamingPresentationOverride>,
 }
 
 fn initialize_tui(
@@ -535,7 +533,7 @@ fn initialize_tui_with_presentation(
 fn apply_initial_config(
     config: Result<bcode_config::BcodeConfig, bcode_config::ConfigError>,
     streaming_override: Result<
-        Option<bcode_session_view_models::StreamingPresentationPolicy>,
+        Option<bcode_config::StreamingPresentationOverride>,
         bcode_config::ConfigError,
     >,
     appearance: SavedAppearance,
@@ -544,15 +542,12 @@ fn apply_initial_config(
     settings: &mut chat_loop::TuiRuntimeSettings,
     chat: &mut session_flow::ActiveChat,
 ) -> (
-    bcode_session_view_models::StreamingPresentationPolicy,
-    Option<bcode_session_view_models::StreamingPresentationPolicy>,
+    bcode_config::PresentationStreamingConfig,
+    Option<bcode_config::StreamingPresentationOverride>,
 ) {
     let Ok(config) = config else {
         chat.start_effect(TuiEffect::LoadConfig);
-        return (
-            bcode_session_view_models::StreamingPresentationPolicy::default(),
-            None,
-        );
+        return (bcode_config::PresentationStreamingConfig::default(), None);
     };
     settings.apply_tui_config(&config.tui);
     if let Err(error) = chat.app.apply_plugin_presentation_config(&config) {
@@ -577,15 +572,22 @@ fn apply_initial_config(
     );
     chat.app
         .apply_configured_structure_rules(config.presentation.rules.clone());
-    let declarative = config.presentation.streaming.policy();
+    let declarative = config.presentation.streaming;
     let effective_override = match streaming_override {
         Ok(streaming_override) => {
-            let effective = streaming_override.unwrap_or(declarative);
-            let _ = chat.app.apply_streaming_presentation_policy(effective);
+            let effective = bcode_config::effective_streaming_presentation(
+                &declarative,
+                streaming_override.as_ref(),
+            );
+            let _ = chat
+                .app
+                .apply_streaming_presentation_policy(effective.policy());
             streaming_override
         }
         Err(error) => {
-            let _ = chat.app.apply_streaming_presentation_policy(declarative);
+            let _ = chat
+                .app
+                .apply_streaming_presentation_policy(declarative.policy());
             chat.app
                 .set_status(format!("TUI streaming state unavailable: {error}"));
             None

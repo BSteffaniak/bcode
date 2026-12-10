@@ -13,10 +13,11 @@ use bcode_session_view_models::StreamingPresentationPolicy;
 use super::{EngineUpdate, TranscriptEngine};
 
 impl TranscriptEngine {
-    /// Apply the renderer-neutral live text presentation policy (`[tui] streaming`, the
-    /// streaming configurator) to the engine's `SessionView`. Switching to immediate
-    /// presentation flushes pending text, which is incorporated in this update; a paced policy
-    /// adopts the new rate for text already pending.
+    /// Apply the renderer-neutral streaming presentation policy (`[presentation.streaming]`,
+    /// the streaming configurator): smoothing goes to the engine's `SessionView`, and the live
+    /// mode of each kind to layout. Switching a kind to immediate presentation flushes its
+    /// pending text, which is incorporated in this update; a paced policy adopts the new rate
+    /// for text already pending. A live mode change re-measures every unit.
     pub fn set_streaming_policy(
         &mut self,
         policy: StreamingPresentationPolicy,
@@ -24,7 +25,16 @@ impl TranscriptEngine {
     ) -> EngineUpdate {
         self.observe_time(at);
         let _flushed = self.session.set_streaming_presentation_policy(policy);
-        self.sync_presented_text(at)
+        let live = crate::layout::context::StreamingLive::of(&policy);
+        if live == self.render.markdown.streaming {
+            return self.sync_presented_text(at);
+        }
+        let mut config = self.render.clone();
+        config.markdown.streaming = live;
+        self.render.markdown.streaming = live;
+        let mut update = self.set_render_config(config, at);
+        update.merge(self.sync_presented_text(at));
+        update
     }
 
     /// Next time paced live text may advance, for the host's runtime timer; `None` when no
@@ -199,6 +209,40 @@ mod tests {
                 .set_streaming_policy(StreamingPresentationPolicy::immediate(), start)
                 .invalidated,
             "an unchanged policy changes nothing"
+        );
+    }
+
+    #[test]
+    fn live_modes_reach_layout_and_survive_a_render_config_change() {
+        use bcode_session_view_models::{StreamingKindSettings, StreamingLiveMode};
+        let start = Instant::now();
+        let hidden = StreamingPresentationPolicy {
+            markdown: StreamingKindSettings {
+                live: Some(StreamingLiveMode::Hidden),
+                smooth: None,
+            },
+            ..StreamingPresentationPolicy::immediate()
+        };
+        let (mut engine, _session) = attached(hidden, start);
+        assert_eq!(
+            engine.render_config().markdown.streaming.markdown,
+            StreamingLiveMode::Hidden
+        );
+
+        // The host's render configuration does not carry live modes; the engine keeps its own.
+        let config = crate::layout::RenderConfig::default();
+        let _ = engine.set_render_config(config, start);
+        assert_eq!(
+            engine.render_config().markdown.streaming.markdown,
+            StreamingLiveMode::Hidden
+        );
+
+        // Switching the Markdown kind back to render re-measures the transcript.
+        let update = engine.set_streaming_policy(StreamingPresentationPolicy::immediate(), start);
+        assert!(update.invalidated);
+        assert_eq!(
+            engine.render_config().markdown.streaming.markdown,
+            StreamingLiveMode::Render
         );
     }
 }

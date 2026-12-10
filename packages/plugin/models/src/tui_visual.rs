@@ -37,9 +37,15 @@ pub const TUI_VISUAL_TOOL_PRESENTATION_VERSION: u32 = 5;
 ///   optional `properties` map (the unit producer's resolved plugin properties) was added
 ///   within version 3: older adapters ignore it, and contexts without it decode with an empty
 ///   map.
+/// * Version 4 adds the live mode of a request draft whose arguments are still streaming
+///   ([`TuiVisualStreamingLive`]).
 ///
 /// Contexts that omit the version decode as version 2.
-pub const PLUGIN_TUI_VISUAL_CONTEXT_VERSION: u32 = 3;
+pub const PLUGIN_TUI_VISUAL_CONTEXT_VERSION: u32 = 4;
+/// First context version carrying the resolved structural presentation.
+const PRESENTATION_CONTEXT_VERSION: u32 = 3;
+/// First context version carrying a request draft's live mode.
+const STREAMING_LIVE_CONTEXT_VERSION: u32 = 4;
 /// Context version assumed when a serialized context omits `context_version`.
 pub const LEGACY_TUI_VISUAL_CONTEXT_VERSION: u32 = 2;
 /// Maximum UTF-8 bytes of a tool presentation summary.
@@ -159,6 +165,26 @@ pub struct SerializedTuiVisualContext {
         deserialize_with = "tolerant_presentation"
     )]
     pub presentation: Option<TuiVisualPresentation>,
+    /// What a request-draft visual shows while the tool's arguments stream, from context
+    /// version 4. Absent for completed requests and other visuals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_live: Option<TuiVisualStreamingLive>,
+}
+
+/// What a tool's request-draft visual shows while the arguments are still streaming.
+///
+/// The mode is `[presentation.streaming.tool_previews] live`. Hosts route `source` and `hidden` to an
+/// adapter only when its tool presentation declares the mode; otherwise the host shows its own
+/// default (the raw partial arguments, or the one-line header summary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuiVisualStreamingLive {
+    /// The adapter's live draft visual.
+    Render,
+    /// The raw partial arguments, bounded.
+    Source,
+    /// A one-line summary only.
+    Hidden,
 }
 
 const fn legacy_context_version() -> u32 {
@@ -180,8 +206,18 @@ impl SerializedTuiVisualContext {
     /// existing rendering semantics.
     #[must_use]
     pub const fn presentation(&self) -> Option<&TuiVisualPresentation> {
-        if self.context_version >= PLUGIN_TUI_VISUAL_CONTEXT_VERSION {
+        if self.context_version >= PRESENTATION_CONTEXT_VERSION {
             self.presentation.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Return the request draft's live mode when the context version carries it.
+    #[must_use]
+    pub const fn streaming_live(&self) -> Option<TuiVisualStreamingLive> {
+        if self.context_version >= STREAMING_LIVE_CONTEXT_VERSION {
+            self.streaming_live
         } else {
             None
         }
@@ -988,6 +1024,27 @@ mod presentation_tests {
     }
 
     #[test]
+    fn draft_live_mode_is_negotiated_by_context_version() {
+        let mut context = serde_json::json!({
+            "width": 80,
+            "diff_layout": "Unified",
+            "working_directory": null,
+            "context_version": 4,
+            "streaming_live": "hidden",
+        });
+        let current: SerializedTuiVisualContext =
+            serde_json::from_value(context.clone()).expect("current context decodes");
+        assert_eq!(
+            current.streaming_live(),
+            Some(TuiVisualStreamingLive::Hidden)
+        );
+        context["context_version"] = serde_json::json!(3);
+        let older: SerializedTuiVisualContext =
+            serde_json::from_value(context).expect("older context decodes");
+        assert_eq!(older.streaming_live(), None);
+    }
+
+    #[test]
     fn context_presentation_is_negotiated_by_context_version() {
         let legacy = serde_json::json!({
             "width": 80,
@@ -1081,6 +1138,7 @@ mod presentation_tests {
             diff_layout: "Unified".to_owned(),
             working_directory: None,
             theme_fingerprint: 3,
+            streaming_live: None,
         })
         .expect("encode context");
         for future in [

@@ -135,6 +135,52 @@ pub struct MarkdownOptions {
     /// waiting resources show an approval line.
     pub page_resources:
         std::sync::Arc<BTreeMap<String, bcode_session_view_models::pages::PageResourcesView>>,
+    /// What each streaming kind shows while it arrives. The engine sets it from its streaming
+    /// policy ([`crate::engine::TranscriptEngine::set_streaming_policy`]).
+    pub streaming: StreamingLive,
+}
+
+/// Resolved live mode of every streaming kind, from the renderer-neutral
+/// [`bcode_session_view_models::StreamingPresentationPolicy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct StreamingLive {
+    /// Assistant reply text.
+    pub markdown: bcode_session_view_models::StreamingLiveMode,
+    /// Reasoning text.
+    pub reasoning: bcode_session_view_models::StreamingLiveMode,
+    /// Pages.
+    pub pages: bcode_session_view_models::StreamingLiveMode,
+    /// Tool argument previews.
+    pub tool_previews: bcode_session_view_models::StreamingLiveMode,
+}
+
+impl StreamingLive {
+    /// The live modes `policy` resolves.
+    #[must_use]
+    pub const fn of(policy: &bcode_session_view_models::StreamingPresentationPolicy) -> Self {
+        use bcode_session_view_models::StreamingKind;
+        Self {
+            markdown: policy.live_mode(StreamingKind::Markdown),
+            reasoning: policy.live_mode(StreamingKind::Reasoning),
+            pages: policy.live_mode(StreamingKind::Pages),
+            tool_previews: policy.live_mode(StreamingKind::ToolPreviews),
+        }
+    }
+
+    /// The live mode of one kind.
+    #[must_use]
+    pub const fn mode(
+        self,
+        kind: bcode_session_view_models::StreamingKind,
+    ) -> bcode_session_view_models::StreamingLiveMode {
+        use bcode_session_view_models::StreamingKind;
+        match kind {
+            StreamingKind::Markdown => self.markdown,
+            StreamingKind::Reasoning => self.reasoning,
+            StreamingKind::Pages => self.pages,
+            StreamingKind::ToolPreviews => self.tool_previews,
+        }
+    }
 }
 
 impl MarkdownOptions {
@@ -166,6 +212,7 @@ impl MarkdownOptions {
             pages,
             page_policy,
             page_resources,
+            streaming,
         } = self;
         mermaid.hash(state);
         images.hash(state);
@@ -177,6 +224,7 @@ impl MarkdownOptions {
             key.hash(state);
             resources.sequence.hash(state);
         }
+        streaming.hash(state);
     }
 }
 

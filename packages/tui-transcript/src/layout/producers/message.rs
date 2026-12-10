@@ -45,7 +45,8 @@ use bcode_presentation_policy::models::{
 };
 use bcode_session_view_models::{
     ChatMessageView, CompactionView, ReasoningActivityView, ReasoningContentAvailability,
-    SkillViewStatus, TextFormat, TranscriptViewItem, TranscriptViewItemKind,
+    SkillViewStatus, StreamingKind, StreamingLiveMode, TextFormat, TranscriptViewItem,
+    TranscriptViewItemKind,
 };
 use bcode_tui_components::transcript::TranscriptContainerStyle;
 use bcode_tui_theme::chrome::{IconSet, SpeakerStyle};
@@ -442,6 +443,8 @@ struct Message<'a> {
     noun: &'static str,
     /// Whether complete top-level `page` fences render as pages (assistant messages).
     pages: bool,
+    /// Streaming kind whose live mode the body follows while the item streams.
+    live: Option<StreamingKind>,
 }
 
 /// Body of a chat message by format: Markdown, plain text, or pretty-printed JSON.
@@ -502,6 +505,7 @@ fn compaction(theme: &ResolvedThemeDefinition, compaction: &CompactionView) -> M
         meta: true,
         noun: "note",
         pages: false,
+        live: None,
     }
 }
 
@@ -529,6 +533,7 @@ fn describe<'a>(
             meta: false,
             noun: "message",
             pages: false,
+            live: None,
         },
         TranscriptViewItemKind::AssistantMessage { message } => {
             let author = message.display_label.as_deref().unwrap_or("Bcode");
@@ -556,6 +561,7 @@ fn describe<'a>(
                 meta: false,
                 noun: "message",
                 pages: true,
+                live: Some(StreamingKind::Markdown),
             }
         }
         TranscriptViewItemKind::ReasoningMessage { message } => Message {
@@ -573,6 +579,7 @@ fn describe<'a>(
             meta: false,
             noun: "reasoning block",
             pages: false,
+            live: Some(StreamingKind::Reasoning),
         },
         TranscriptViewItemKind::ReasoningActivity { activity } => Message {
             title: reasoning_title(activity.status, item.streaming).to_owned(),
@@ -584,6 +591,7 @@ fn describe<'a>(
             meta: false,
             noun: "reasoning block",
             pages: false,
+            live: Some(StreamingKind::Reasoning),
         },
         TranscriptViewItemKind::SystemMessage { message } => Message {
             title: message.display_label.as_deref().map_or_else(
@@ -598,6 +606,7 @@ fn describe<'a>(
             meta: false,
             noun: "note",
             pages: false,
+            live: None,
         },
         TranscriptViewItemKind::Compaction { compaction: note } => compaction(theme, note),
         TranscriptViewItemKind::Skill { skill } => {
@@ -624,6 +633,7 @@ fn describe<'a>(
                 meta: false,
                 noun: "note",
                 pages: false,
+                live: None,
             }
         }
         _ => return None,
@@ -825,14 +835,37 @@ fn body_content(
     cx: &ItemRenderContext<'_>,
 ) -> (Box<dyn ItemContent>, ProducerWork) {
     let text = message.body.text();
+    let live = message
+        .live
+        .filter(|_| streaming)
+        .map_or(StreamingLiveMode::Render, |kind| {
+            cx.markdown.streaming.mode(kind)
+        });
     let (content, work): (Box<dyn ItemContent>, ProducerWork) = if text.is_empty() {
         // An empty body keeps a visible trace (V1: `  ·`).
         (Box::new(common::single_row("·")), ProducerWork::default())
+    } else if live == StreamingLiveMode::Hidden {
+        let note = match message.live {
+            Some(StreamingKind::Reasoning) => format!("reasoning… {}", byte_size(text.len())),
+            _ => format!("writing… {}", word_count(text)),
+        };
+        (
+            Box::new(plain_text(&note, Styles::of(cx.theme).muted)),
+            ProducerWork::default(),
+        )
     } else {
         match &message.body {
-            Body::Markdown(source) if message.pages => {
-                markdown_with_pages(source, layout.body_width, &document_id, streaming, cx)
-            }
+            Body::Markdown(source) if message.pages => markdown_with_pages(
+                source,
+                layout.body_width,
+                &document_id,
+                (streaming, live),
+                cx,
+            ),
+            Body::Markdown(source) if live == StreamingLiveMode::Source => (
+                Box::new(plain_text(source, message.body_style)),
+                ProducerWork::default(),
+            ),
             Body::Markdown(source) => {
                 let request = MarkdownRequest::new(source, layout.body_width)
                     .document(document_id)
@@ -857,42 +890,75 @@ fn body_content(
 /// A Markdown body split around its complete top-level `page` fences (session-view message
 /// segments): Markdown parts render as Markdown (anchored at their source bytes, scoped to
 /// their own sub-document so contribution ids stay unique) and pages as page blocks.
+///
+/// While the message streams, `live` is the Markdown kind's mode: `source` shows the Markdown
+/// parts as plain text. A trailing `page` fence still being written follows the pages kind's
+/// mode: `hidden` replaces it with a one-line progress note; otherwise it stays in the
+/// Markdown as a code block.
 fn markdown_with_pages(
     source: &str,
     width: u64,
     document_id: &str,
-    streaming: bool,
+    (streaming, live): (bool, StreamingLiveMode),
     cx: &ItemRenderContext<'_>,
 ) -> (Box<dyn ItemContent>, ProducerWork) {
     use bcode_session_view_models::pages::MessageSegment;
 
-    let segments = bcode_session_view::pages::markdown_segments_with(
-        source,
+    let styles = Styles::of(cx.theme);
+    let open = streaming
+        .then(|| bcode_session_view::pages::open_page_fence(source))
+        .flatten()
+        .filter(|_| cx.markdown.streaming.pages == StreamingLiveMode::Hidden);
+    let shown = open
+        .as_ref()
+        .map_or(source, |open| &source[..open.range.start]);
+    let mut segments = bcode_session_view::pages::markdown_segments_with(
+        shown,
         &cx.markdown.page_policy,
         &cx.markdown.page_resources,
     );
-    if !segments
-        .iter()
-        .any(|segment| matches!(segment, MessageSegment::Page { .. }))
-    {
-        let request = MarkdownRequest::new(source, width)
-            .document(document_id)
+    if shown.is_empty() {
+        segments.clear();
+    }
+    let markdown_part = |text: &str, document: String| -> (Box<dyn ItemContent>, ProducerWork) {
+        if live == StreamingLiveMode::Source {
+            return (
+                Box::new(plain_text(text, Style::new())),
+                ProducerWork::default(),
+            );
+        }
+        let request = MarkdownRequest::new(text, width)
+            .document(document)
             .streaming(streaming);
         let (body, work) = markdown::markdown_projection(&request, cx);
-        return (Box::new(body), work);
+        (Box::new(body), work)
+    };
+    if open.is_none()
+        && !segments
+            .iter()
+            .any(|segment| matches!(segment, MessageSegment::Page { .. }))
+    {
+        return markdown_part(source, document_id.to_owned());
     }
-    let styles = Styles::of(cx.theme);
-    let mut parts: Vec<Box<dyn ItemContent>> = Vec::with_capacity(segments.len());
+    let mut parts: Vec<Box<dyn ItemContent>> = Vec::with_capacity(segments.len() + 1);
     let mut work = ProducerWork::default();
     for (index, segment) in segments.into_iter().enumerate() {
         match segment {
             MessageSegment::Markdown { range } => {
-                let text = &source[range.clone()];
+                let text = &shown[range.clone()];
                 let document = if index == 0 {
                     document_id.to_owned()
                 } else {
                     format!("{document_id}:s{index}")
                 };
+                if live == StreamingLiveMode::Source {
+                    parts.push(Box::new(plain_text_at(
+                        text,
+                        Style::new(),
+                        range.start as u64,
+                    )));
+                    continue;
+                }
                 let request = MarkdownRequest::new(text, width)
                     .document(document)
                     .streaming(streaming);
@@ -923,18 +989,63 @@ fn markdown_with_pages(
             }
         }
     }
+    if let Some(open) = open {
+        parts.push(Box::new(plain_text_at(
+            &writing_page_note(&open),
+            styles.muted,
+            open.range.start as u64,
+        )));
+    }
     (Composite::column(parts), work)
+}
+
+/// The one-line note a page still being written shows when pages stream `hidden`:
+/// `Writing page Title… 3 KB`.
+fn writing_page_note(open: &bcode_session_view::pages::OpenPageFence) -> String {
+    let name = open
+        .title
+        .as_deref()
+        .or_else(|| open.page_id.as_ref().map(bcode_page_models::PageId::as_str));
+    let size = byte_size(open.html.len());
+    name.map_or_else(
+        || format!("Writing page… {size}"),
+        |name| format!("Writing page {name}… {size}"),
+    )
+}
+
+/// A byte count for progress notes: `812 B`, `3.4 KB`, `1.2 MB`.
+fn byte_size(bytes: usize) -> String {
+    #[allow(clippy::cast_precision_loss)] // Display only; sizes far below 2^52.
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", value / 1024.0)
+    } else {
+        format!("{:.1} MB", value / (1024.0 * 1024.0))
+    }
+}
+
+/// Word count for progress notes: `1 word`, `42 words`.
+fn word_count(text: &str) -> String {
+    let words = text.split_whitespace().count();
+    format!("{words} word{}", if words == 1 { "" } else { "s" })
 }
 
 /// Plain text rows wrapped at word boundaries by BMUX, mapped to source bytes.
 fn plain_text(source: &str, style: Style) -> SourceText {
+    plain_text_at(source, style, 0)
+}
+
+/// [`plain_text`] for a part of a larger source that starts at `base` bytes.
+fn plain_text_at(source: &str, style: Style, base: u64) -> SourceText {
     let lines = source
         .split('\n')
         .map(|line| Line::from_spans(vec![Span::styled(line.to_owned(), style)]))
         .collect::<Vec<_>>();
     SourceText::new(
         TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::Word),
-        TextSource::Markdown { base: 0 },
+        TextSource::Markdown { base },
     )
 }
 

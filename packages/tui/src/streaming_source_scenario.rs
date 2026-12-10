@@ -133,6 +133,11 @@ pub const LONG_RESPONSE: &str = concat!(
     "## Bursts, gaps, and catch-up\n\n",
     "Imagine a provider sending tiny fragments for a few hundred milliseconds, then combining an entire paragraph into one chunk. A short interval can make raw output feel frantic. A long interval can make it appear frozen. Smoothing should expose accepted text progressively, but it must accelerate when the backlog would otherwise exceed the configured maximum age. That catch-up behavior is why both the nominal rate and lag bound matter.\n\n",
     "The simulator varies chunk size and timing independently. At zero variation, delivery is intentionally steady. At full variation, fixed factor sequences create clusters, medium pauses, and conspicuous gaps throughout the response. Because the pattern is deterministic, restarting with the same policy produces the same boundaries and deadlines. Changing a setting affects only the undispatched suffix.\n\n",
+    "| Setting | Raw pane | Smoothed pane |\n",
+    "|---|---|---|\n",
+    "| Rate | provider chunks | nominal graphemes per second |\n",
+    "| Lag | unbounded | at most `max_lag_ms` behind |\n",
+    "| Completion | immediate | converges on the same bytes |\n\n",
     "## Unicode is ordinary text\n\n",
     "Correctness cannot assume one byte, scalar value, and visible grapheme are interchangeable. Consider cafe\u{301}, the emoji 👩🏽‍💻, flags such as 🇯🇵, and scripts such as 東京, हिन्दी, and العربية. Provider chunks may end at valid UTF-8 scalar boundaries while splitting a multi-scalar grapheme. The shared projection must still reveal only complete grapheme clusters. Both panes must eventually converge on the exact original bytes.\n\n",
     "## A small implementation sketch\n\n",
@@ -145,6 +150,14 @@ pub const LONG_RESPONSE: &str = concat!(
     "}\n",
     "```\n\n",
     "The important detail is not the loop syntax. It is that the event is constructed once and delivered to both projections. Display metadata, hit targets, or viewport state must never influence accepted bytes, authorization, dispatch, or durable outcomes.\n\n",
+    "A page fence renders as a page once it closes:\n\n",
+    "```page id=streaming-sample title=\"Streaming sample\"\n",
+    "<style>h2{margin:0} .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}</style>\n",
+    "<h2>Streaming sample</h2>\n",
+    "<p>This small page is written into the reply like any other text. While it streams, the pages live mode decides what shows: the page itself, its HTML source, or a one-line note.</p>\n",
+    "<div class=\"grid\"><section><h3>Render</h3><p>The page builds up as it is written.</p></section>",
+    "<section><h3>Source</h3><p>The HTML shows as a code block.</p></section></div>\n",
+    "```\n\n",
     "## Viewports for long output\n\n",
     "A realistic response quickly exceeds a preview pane. While the user remains at the bottom, each pane should follow its latest visible text. Page Up suspends that behavior so earlier material can be inspected; Page Down eventually returns to the bottom and restores follow mode. The two panes should navigate together, because comparing unrelated regions defeats the purpose of the tool. Restart returns both panes to follow mode.\n\n",
     "## Operational failure modes\n\n",
@@ -160,10 +173,66 @@ pub const LONG_RESPONSE: &str = concat!(
     "A good configurator therefore does more than animate text. It exposes the relationship between source behavior and presentation policy while preserving every architectural boundary that protects the real application. The response is intentionally long enough to adjust several controls, switch presets, pause, scroll, resume, and observe convergence without racing a two-second demonstration.\n"
 );
 
+/// Reasoning the sample streams before its reply.
+pub const SAMPLE_REASONING: &str = concat!(
+    "The user wants to see how streaming settings behave. ",
+    "I should answer with a long reply that has headings, a list, a table and a small page, ",
+    "so each live mode has something to show. Then I will write the notes to a file, ",
+    "which exercises a tool preview while its arguments stream. ",
+    "Smoothing applies to reply and reasoning text; tool arguments are never smoothed.\n"
+);
+
+/// Arguments of the write tool call the sample streams after its reply.
+pub const SAMPLE_WRITE_ARGUMENTS: &str = concat!(
+    "{\"path\":\"notes/streaming.md\",\"content\":\"# Streaming notes\\n\\n",
+    "* Reply text: render, source or hidden while it streams.\\n",
+    "* Reasoning: the same three modes, with its own smoothing.\\n",
+    "* Pages: a live page, its HTML source, or a one-line note.\\n",
+    "* Tool previews: the plugin preview, the raw arguments, or the summary line.\\n",
+    "\\nCompleted content always renders in full.\\n\"}"
+);
+
+/// One streamed part of the sample, in delivery order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamingSamplePart {
+    /// Reasoning text.
+    Reasoning,
+    /// The assistant reply (Markdown with a table and a `page` fence).
+    Reply,
+    /// Arguments of a write tool call.
+    WriteArguments,
+}
+
+/// Every part of the sample with its text, in delivery order.
+pub const SAMPLE_PARTS: [(StreamingSamplePart, &str); 3] = [
+    (StreamingSamplePart::Reasoning, SAMPLE_REASONING),
+    (StreamingSamplePart::Reply, LONG_RESPONSE),
+    (StreamingSamplePart::WriteArguments, SAMPLE_WRITE_ARGUMENTS),
+];
+
+/// Total bytes of every sample part.
+#[must_use]
+pub const fn sample_bytes() -> usize {
+    SAMPLE_REASONING.len() + LONG_RESPONSE.len() + SAMPLE_WRITE_ARGUMENTS.len()
+}
+
+/// One delivered chunk: the part it belongs to, its text, and its byte offset in the part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleChunk {
+    /// Part the chunk belongs to.
+    pub part: StreamingSamplePart,
+    /// Byte offset of the chunk in its part.
+    pub offset: usize,
+    /// Chunk text.
+    pub text: &'static str,
+}
+
 /// Deterministic on-demand source partitioner and deadline planner.
 pub struct StreamingSourceScenario {
     policy: StreamingSourcePolicy,
     accepted_bytes: usize,
+    part: usize,
+    part_offset: usize,
     delivery_index: usize,
     next_deadline: Instant,
 }
@@ -176,6 +245,8 @@ impl StreamingSourceScenario {
         Self {
             policy,
             accepted_bytes: 0,
+            part: 0,
+            part_offset: 0,
             delivery_index: 0,
             next_deadline: now + interval_for(policy, 0),
         }
@@ -187,7 +258,7 @@ impl StreamingSourceScenario {
         self.policy
     }
 
-    /// Return accepted byte count.
+    /// Return accepted byte count across every part.
     #[must_use]
     pub const fn accepted_bytes(&self) -> usize {
         self.accepted_bytes
@@ -199,10 +270,10 @@ impl StreamingSourceScenario {
         self.delivery_index
     }
 
-    /// Return whether the complete response has been delivered.
+    /// Return whether every part has been delivered.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
-        self.accepted_bytes >= LONG_RESPONSE.len()
+        self.part >= SAMPLE_PARTS.len()
     }
 
     /// Return next source deadline when content remains.
@@ -226,22 +297,33 @@ impl StreamingSourceScenario {
         self.next_deadline += duration;
     }
 
-    /// Deliver the next due UTF-8 chunk and schedule its successor.
-    pub fn take_due(&mut self, now: Instant) -> Option<&'static str> {
+    /// Deliver the next due UTF-8 chunk and schedule its successor. A chunk never spans two
+    /// parts.
+    pub fn take_due(&mut self, now: Instant) -> Option<SampleChunk> {
         if self.is_complete() || now < self.next_deadline {
             return None;
         }
-        let start = self.accepted_bytes;
+        let (part, text) = SAMPLE_PARTS[self.part];
+        let start = self.part_offset;
         let target_chars = chunk_chars_for(self.policy, self.delivery_index);
-        let suffix = &LONG_RESPONSE[start..];
+        let suffix = &text[start..];
         let byte_len = suffix
             .char_indices()
             .nth(target_chars)
             .map_or(suffix.len(), |(offset, _)| offset);
-        self.accepted_bytes = start.saturating_add(byte_len);
+        self.part_offset = start.saturating_add(byte_len);
+        self.accepted_bytes = self.accepted_bytes.saturating_add(byte_len);
+        if self.part_offset >= text.len() {
+            self.part += 1;
+            self.part_offset = 0;
+        }
         self.delivery_index = self.delivery_index.saturating_add(1);
         self.next_deadline = now + interval_for(self.policy, self.delivery_index);
-        Some(&LONG_RESPONSE[start..self.accepted_bytes])
+        Some(SampleChunk {
+            part,
+            offset: start,
+            text: &text[start..start + byte_len],
+        })
     }
 }
 
@@ -285,14 +367,19 @@ mod tests {
         while let Some(deadline) = scenario.next_deadline() {
             let now = deadline;
             let chunk = scenario.take_due(now).expect("due chunk");
-            chunks.push((now.duration_since(start).as_millis(), chunk.to_owned()));
+            chunks.push((now.duration_since(start).as_millis(), chunk.text.to_owned()));
         }
         chunks
     }
 
     #[test]
-    fn long_response_and_every_schedule_are_exact_valid_and_deterministic() {
+    fn sample_parts_and_every_schedule_are_exact_valid_and_deterministic() {
         assert!(LONG_RESPONSE.len() >= 5_000);
+        let whole = SAMPLE_PARTS
+            .iter()
+            .map(|(_, text)| *text)
+            .collect::<String>();
+        assert_eq!(whole.len(), sample_bytes());
         for preset in StreamingSourcePreset::NAMED {
             let first = drain(preset.policy());
             let second = drain(preset.policy());
@@ -302,10 +389,27 @@ mod tests {
                     .iter()
                     .map(|(_, chunk)| chunk.as_str())
                     .collect::<String>(),
-                LONG_RESPONSE
+                whole
             );
-            assert!(first.len() < LONG_RESPONSE.len());
+            assert!(first.len() < whole.len());
         }
+        // Chunks never span parts, and each part arrives in order from offset zero.
+        let start = Instant::now();
+        let mut scenario = StreamingSourceScenario::new(start, StreamingSourcePolicy::default());
+        let mut parts = SAMPLE_PARTS.map(|(part, _)| (part, String::new()));
+        while let Some(deadline) = scenario.next_deadline() {
+            let chunk = scenario.take_due(deadline).expect("due chunk");
+            let (_, text) = parts
+                .iter_mut()
+                .find(|(part, _)| *part == chunk.part)
+                .expect("known part");
+            assert_eq!(chunk.offset, text.len());
+            text.push_str(chunk.text);
+        }
+        for ((_, expected), (_, text)) in SAMPLE_PARTS.iter().zip(parts) {
+            assert_eq!(*expected, text);
+        }
+        assert_eq!(scenario.accepted_bytes(), sample_bytes());
     }
 
     #[test]
@@ -336,14 +440,14 @@ mod tests {
         let start = Instant::now();
         let mut scenario = StreamingSourceScenario::new(start, StreamingSourcePolicy::default());
         let first_due = scenario.next_deadline().expect("deadline");
-        let first = scenario.take_due(first_due).expect("first").to_owned();
+        let first = scenario.take_due(first_due).expect("first").text.to_owned();
         let accepted = scenario.accepted_bytes();
         scenario.set_policy(StreamingSourcePreset::Sparse.policy(), first_due);
         let second_due = scenario.next_deadline().expect("new deadline");
         assert!(second_due > first_due);
-        let second = scenario.take_due(second_due).expect("second");
-        assert_eq!(&LONG_RESPONSE[..accepted], first);
-        assert_eq!(&LONG_RESPONSE[accepted..accepted + second.len()], second);
+        let second = scenario.take_due(second_due).expect("second").text;
+        assert_eq!(&SAMPLE_REASONING[..accepted], first);
+        assert_eq!(&SAMPLE_REASONING[accepted..accepted + second.len()], second);
     }
 
     #[test]

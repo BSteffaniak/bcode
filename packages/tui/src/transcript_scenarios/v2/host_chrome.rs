@@ -571,7 +571,10 @@ async fn d13_v2_paces_live_text_with_the_shell_streaming_policy() {
     });
     crate::chat_loop::ChatLoopState::request_clear_streaming_presentation_override(
         &mut scenario.driver.model.chat,
-        bcode_session_view_models::StreamingPresentationPolicy::immediate(),
+        &bcode_config::PresentationStreamingConfig {
+            smooth: false,
+            ..bcode_config::PresentationStreamingConfig::default()
+        },
     );
     scenario.driver.sync();
     let flushed = scenario.present();

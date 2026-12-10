@@ -111,8 +111,15 @@ impl SampleLayout {
     /// below the area are not painted; cells the producers leave unstyled keep the style
     /// already in the buffer.
     pub fn paint(&self, cx: &mut PaintCx<'_, '_>) {
+        self.paint_from(0, cx);
+    }
+
+    /// Paint the sample scrolled by `first_row` rows: that row at the top of `cx`, clipped to
+    /// `cx`'s area. Units entirely above or below the area are not painted.
+    pub fn paint_from(&self, first_row: u64, cx: &mut PaintCx<'_, '_>) {
         let area = cx.area();
-        let bottom = u64::try_from(area.y.saturating_add(i64::from(area.height))).unwrap_or(0);
+        let visible = u64::try_from(area.y.saturating_add(i64::from(area.height))).unwrap_or(0);
+        let bottom = first_row.saturating_add(visible);
         for (key, top) in &self.units {
             if *top >= bottom {
                 break;
@@ -120,13 +127,16 @@ impl SampleLayout {
             let Some(layout) = self.layouts.current(key) else {
                 continue;
             };
+            if top.saturating_add(layout.height) <= first_row {
+                continue;
+            }
             let retained = RetainedItem::new(layout, ActivityPhase::default());
-            let Ok(offset) = i64::try_from(*top) else {
+            let (Ok(top), Ok(first)) = (i64::try_from(*top), i64::try_from(first_row)) else {
                 break;
             };
             cx.with_child_size(
                 0,
-                offset,
+                top - first,
                 LogicalSize::new(u64::from(self.width), layout.height),
                 |cx| {
                     use bmux_tui::component::Component as _;

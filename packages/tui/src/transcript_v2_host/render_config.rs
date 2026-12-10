@@ -33,12 +33,14 @@ use bcode_config::{
 };
 use bcode_plugin::PluginPresentationDeclaration;
 use bcode_plugin::presentation::PluginFactDeclaration;
+use bcode_plugin_sdk::tui_visual::TuiVisualStreamingLive;
 use bcode_presentation_policy::PolicyRegistry;
 use bcode_presentation_policy::models::{
     FactType, FactValue, MAX_PLUGIN_FACT_TEXT_BYTES, MAX_PLUGIN_FACTS, PresentationRule,
 };
 use bcode_session_view_models::{
-    ToolResultView, TranscriptViewItem, TranscriptViewItemId, TranscriptViewItemKind,
+    StreamingKind, StreamingLiveMode, ToolResultView, TranscriptViewItem, TranscriptViewItemId,
+    TranscriptViewItemKind,
 };
 use bcode_tui_components::plugin_visual::canonical::{
     CanonicalPluginVisual, CanonicalToolVisual, presentation_contribution,
@@ -184,6 +186,8 @@ struct VisualGate {
     structure: u64,
     /// Effective keymap generation: adapters render its key hints.
     keymap: u64,
+    /// Live mode of streaming tool previews: drafts route by it.
+    tool_previews: StreamingLiveMode,
 }
 
 impl TranscriptV2Host {
@@ -331,6 +335,8 @@ impl TranscriptV2Host {
             theme,
             markdown: MarkdownOptions {
                 details_open: self.render.details_open.clone(),
+                // The engine sets live modes from its streaming policy.
+                streaming: bcode_tui_transcript::layout::context::StreamingLive::default(),
                 mermaid,
                 images: true,
                 visuals: self.visuals.accepted().clone(),
@@ -421,6 +427,9 @@ impl TranscriptV2Host {
             theme: theme.fingerprint,
             structure: engine.structure().config().key(),
             keymap: app.effective_keymap_generation(),
+            tool_previews: app
+                .streaming_presentation_policy()
+                .live_mode(StreamingKind::ToolPreviews),
         };
         if self.render.visual_gate == Some(gate) {
             return false;
@@ -440,7 +449,7 @@ impl TranscriptV2Host {
         let mut changed = false;
         let mut seen = std::collections::BTreeSet::new();
         for item in items {
-            let Some(source) = plugin_visual(item, presentation) else {
+            let Some(source) = plugin_visual(item, presentation, gate.tool_previews) else {
                 continue;
             };
             let invocation_id = source
@@ -460,6 +469,7 @@ impl TranscriptV2Host {
                 theme.fingerprint,
                 structure.layout_hash(),
                 app.effective_keymap_generation(),
+                source.streaming_live,
             ));
             if self.render.visual_keys.get(&item.id) == Some(&key) {
                 continue;
@@ -524,6 +534,8 @@ struct ItemVisual<'a> {
     working_directory: Option<&'a std::path::Path>,
     /// Header title of a transcript-block visual whose adapter supplies none.
     fallback_title: String,
+    /// Live mode of a request draft whose arguments are still streaming.
+    streaming_live: Option<TuiVisualStreamingLive>,
 }
 
 impl<'a> ItemVisual<'a> {
@@ -537,13 +549,25 @@ impl<'a> ItemVisual<'a> {
             visual,
             working_directory,
             fallback_title: fallback_title.into(),
+            streaming_live: None,
         }
+    }
+}
+
+/// The adapter-facing live mode of a streaming tool preview.
+const fn visual_streaming_live(mode: StreamingLiveMode) -> TuiVisualStreamingLive {
+    match mode {
+        StreamingLiveMode::Render => TuiVisualStreamingLive::Render,
+        StreamingLiveMode::Source => TuiVisualStreamingLive::Source,
+        StreamingLiveMode::Hidden => TuiVisualStreamingLive::Hidden,
     }
 }
 
 /// The plugin visual `item` renders through:
 ///
-/// * A live request draft (no presentation or result yet): the draft adapter.
+/// * A live request draft (no presentation or result yet): the draft adapter, with the tool
+///   previews' live mode `tool_previews`. A `source` or `hidden` mode the tool's presentation
+///   does not declare has no visual: the host's own draft presentation shows instead.
 /// * A plugin-owned invocation presentation: its primary contribution.
 /// * A final artifact result: the artifact adapter. A text result has none.
 /// * A request without a result (running, waiting or a retained request): the declaring
@@ -552,13 +576,27 @@ impl<'a> ItemVisual<'a> {
 fn plugin_visual<'a>(
     item: &'a TranscriptViewItem,
     presentation: &crate::plugin_tui::PluginTuiPresentation,
+    tool_previews: StreamingLiveMode,
 ) -> Option<ItemVisual<'a>> {
-    let draft = |draft| {
-        ItemVisual::new(
+    let draft = |draft: &bcode_session_view_models::ToolRequestDraftView| {
+        let live = visual_streaming_live(tool_previews);
+        if item.streaming && tool_previews != StreamingLiveMode::Render {
+            let declared = presentation
+                .tool_presentation(&draft.tool_name)
+                .is_some_and(|(_, declaration)| {
+                    declaration.request_draft_live_modes.contains(&live)
+                });
+            if !declared {
+                return None;
+            }
+        }
+        let mut visual = ItemVisual::new(
             CanonicalToolVisual::from_draft_view(draft, &serde_json::json!(item.revision)),
             None,
             "Tool request draft",
-        )
+        );
+        visual.streaming_live = item.streaming.then_some(live);
+        Some(visual)
     };
     match &item.kind {
         TranscriptViewItemKind::ToolInvocation { tool } => {
@@ -567,7 +605,7 @@ fn plugin_visual<'a>(
                 && tool.result.is_none()
                 && tool.result_text.is_none()
             {
-                return Some(draft(pending));
+                return draft(pending);
             }
             if let Some(contribution) = presentation_contribution(tool) {
                 return Some(ItemVisual::new(
@@ -588,7 +626,7 @@ fn plugin_visual<'a>(
             }
         }
         TranscriptViewItemKind::ToolRequest { tool } => request_visual(tool, presentation),
-        TranscriptViewItemKind::ToolRequestDraft { draft: pending } => Some(draft(pending)),
+        TranscriptViewItemKind::ToolRequestDraft { draft: pending } => draft(pending),
         TranscriptViewItemKind::ToolContribution {
             contribution,
             invocation,
@@ -686,6 +724,10 @@ impl VisualContextBase {
             ResolvedUnitPresentation::Item(item) => context
                 .with_presentation(crate::plugin_tui::visual_presentation(&item.presentation)),
             _ => context,
+        };
+        let context = match source.streaming_live {
+            Some(live) => context.with_streaming_live(live),
+            None => context,
         };
         let visual = &source.visual;
         presentation

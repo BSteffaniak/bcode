@@ -38,8 +38,8 @@ use bcode_session_models::{
 use bcode_session_view_models::{
     ChatMessageView, CompactionView, CompactionViewStatus, ComposerViewState, InteractionViewState,
     InteractionViewSummary, PluginStatusView, ProviderProgressView, SessionViewSnapshot, SkillView,
-    SkillViewStatus, StreamingInterpolationCurve, StreamingPresentationPolicy, TextFormat,
-    TextStreamViewState, TextStreamViewStatus, ThinkingViewState, ToolInvocationView,
+    SkillViewStatus, StreamingInterpolationCurve, StreamingKind, StreamingPresentationPolicy,
+    TextFormat, TextStreamViewState, TextStreamViewStatus, ThinkingViewState, ToolInvocationView,
     ToolInvocationViewStatus, ToolRequestDraftView, ToolResultView, ToolTimingView,
     TranscriptViewItem, TranscriptViewItemId, TranscriptViewItemKind, TurnOutputLocation,
 };
@@ -1630,6 +1630,7 @@ const MAX_RETAINED_PENDING_TEXT_BYTES: usize = 64 * 1024;
 enum PendingTextDestination {
     Transcript {
         turn_id: String,
+        kind: StreamingKind,
     },
     ReasoningPart {
         turn_id: String,
@@ -1645,7 +1646,15 @@ enum PendingTextDestination {
 impl PendingTextDestination {
     fn turn_id(&self) -> &str {
         match self {
-            Self::Transcript { turn_id } | Self::ReasoningPart { turn_id, .. } => turn_id,
+            Self::Transcript { turn_id, .. } | Self::ReasoningPart { turn_id, .. } => turn_id,
+        }
+    }
+
+    /// Streaming kind whose smoothing paces this text.
+    const fn kind(&self) -> StreamingKind {
+        match self {
+            Self::Transcript { kind, .. } => *kind,
+            Self::ReasoningPart { .. } => StreamingKind::Reasoning,
         }
     }
 }
@@ -1978,7 +1987,7 @@ fn inspect_pending_text(
         limits,
     )?;
     match destination {
-        PendingTextDestination::Transcript { turn_id } => {
+        PendingTextDestination::Transcript { turn_id, kind: _ } => {
             usage.try_add(ObservationRetentionUsage::string(turn_id, 4), limits)?;
         }
         PendingTextDestination::ReasoningPart {
@@ -2150,7 +2159,10 @@ mod text_update_retention_tests {
                 remaining_graphemes: 0,
                 graphemes_per_second: 1,
                 max_lag: Duration::from_secs(1),
-                destination: PendingTextDestination::Transcript { turn_id },
+                destination: PendingTextDestination::Transcript {
+                    turn_id,
+                    kind: StreamingKind::Markdown,
+                },
             },
         );
         assert_eq!(
@@ -4888,6 +4900,12 @@ impl SessionView {
             curve: _,
             graphemes_per_second: _,
             max_lag_ms: _,
+            live: _,
+            markdown: _,
+            reasoning: _,
+            pages: _,
+            tool_previews: _,
+            page_interval_ms: _,
         } = &self.streaming_presentation_policy;
         usage.try_add(
             ObservationRetentionUsage {
@@ -5251,10 +5269,22 @@ impl SessionView {
         if policy.is_immediate() {
             return self.flush_pending_text_presentations();
         }
+        let unpaced = self
+            .pending_text_presentations
+            .iter()
+            .filter(|(_, pending)| !policy.smooths(pending.destination.kind()))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for id in unpaced {
+            if let Some(pending) = self.pending_text_presentations.remove(&id) {
+                changed |= self.replace_presented_text(&id, &pending.target, &pending.destination);
+            }
+        }
         for pending in self.pending_text_presentations.values_mut() {
             pending.adopt_policy(policy);
         }
-        false
+        changed
     }
 
     /// Return the next time at which shared visible text may advance.
@@ -12488,9 +12518,18 @@ impl SessionView {
         let (id, _, index) = source;
         let clear = reset || matches!(operation, Some(TextStreamOperation::Checkpoint { .. }));
         if let Some(TextStreamOperation::Append { text, .. }) = operation
-            && !self.streaming_presentation_policy.is_immediate()
+            && self
+                .streaming_presentation_policy
+                .smooths(StreamingKind::Markdown)
         {
-            return self.stage_paced_append_bounded(source, text, reset, peak, limits);
+            return self.stage_paced_append_bounded(
+                source,
+                StreamingKind::Markdown,
+                text,
+                reset,
+                peak,
+                limits,
+            );
         }
         let item = self.stage_ordered_stream_item(id, index, operation, peak, limits)?;
         let pending = if clear && self.pending_text_presentations.contains_key(id) {
@@ -12507,6 +12546,7 @@ impl SessionView {
     fn stage_paced_append_bounded(
         &self,
         source: (&TranscriptViewItemId, &str, Option<usize>),
+        kind: StreamingKind,
         text: &str,
         reset: bool,
         peak: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
@@ -12569,6 +12609,7 @@ impl SessionView {
         )?;
         let destination = PendingTextDestination::Transcript {
             turn_id: peak.try_clone_string(turn_id, 5, limits)?,
+            kind,
         };
         let policy = self.streaming_presentation_policy;
         let pending = if let Some(old) = old {
@@ -13037,7 +13078,9 @@ impl SessionView {
             .get(&staged.stream_id)
             .filter(|_| !staged.reset);
         let paced = matches!(update.operation, TextStreamOperation::Append { .. })
-            && !self.streaming_presentation_policy.is_immediate()
+            && self
+                .streaming_presentation_policy
+                .smooths(StreamingKind::Reasoning)
             && target.len().saturating_sub(current) <= MAX_RETAINED_PENDING_TEXT_BYTES;
         let visible = if paced && current == 0 {
             target
@@ -15456,6 +15499,31 @@ impl SessionView {
         Ok(committed)
     }
 
+    /// Stage one delta of `kind` for the item `id`: paced when the kind is smoothed, else
+    /// shown at once.
+    fn stage_delta_item(
+        &self,
+        source: (&TranscriptViewItemId, &str, Option<usize>),
+        kind: StreamingKind,
+        text: &str,
+        peak: &mut bcode_session_view_models::retention::ObservationRetentionUsage,
+        limits: bcode_session_view_models::retention::ObservationRetentionLimits,
+    ) -> Result<
+        StagedStreamPresentation,
+        bcode_session_view_models::retention::ObservationRetentionExceeded,
+    > {
+        if self.streaming_presentation_policy.smooths(kind) {
+            return self.stage_paced_append_bounded(source, kind, text, false, peak, limits);
+        }
+        let (id, _, index) = source;
+        let operation = bcode_session_models::TextStreamOperation::Append {
+            expected_offset: 0,
+            text: peak.try_clone_string(text, 7, limits)?,
+        };
+        let item = self.stage_ordered_stream_item(id, index, Some(&operation), peak, limits)?;
+        Ok((item, None))
+    }
+
     fn apply_paced_delta_bounded(
         &mut self,
         turn_id: &str,
@@ -15480,23 +15548,13 @@ impl SessionView {
             )?,
         });
         let index = self.transcript_item_index(&id);
-        let (mut item, pending) = if self.streaming_presentation_policy.is_immediate() {
-            (
-                self.stage_ordered_stream_item(
-                    &id,
-                    index,
-                    Some(&bcode_session_models::TextStreamOperation::Append {
-                        expected_offset: 0,
-                        text: peak.try_clone_string(text, 7, limits)?,
-                    }),
-                    &mut peak,
-                    limits,
-                )?,
-                None,
-            )
+        let kind = if segment_id.is_some() {
+            StreamingKind::Markdown
         } else {
-            self.stage_paced_append_bounded((&id, turn_id, index), text, false, &mut peak, limits)?
+            StreamingKind::Reasoning
         };
+        let (mut item, pending) =
+            self.stage_delta_item((&id, turn_id, index), kind, text, &mut peak, limits)?;
         if segment_id.is_none()
             && let Some(item) = &mut item
         {
@@ -15610,7 +15668,10 @@ impl SessionView {
         use bcode_session_view_models::retention::{
             ObservationRetentionExceeded, ObservationRetentionUsage,
         };
-        if !self.streaming_presentation_policy.is_immediate() {
+        if self
+            .streaming_presentation_policy
+            .smooths(StreamingKind::Markdown)
+        {
             return self.apply_paced_delta_bounded(
                 turn_id,
                 Some(segment_id),
@@ -17551,7 +17612,10 @@ impl SessionView {
         destination: PendingTextDestination,
         now: Instant,
     ) {
-        if self.streaming_presentation_policy.is_immediate() {
+        if !self
+            .streaming_presentation_policy
+            .smooths(StreamingKind::Reasoning)
+        {
             self.pending_text_presentations.remove(&stream_id);
             let _ = self.replace_presented_text(&stream_id, &target, &destination);
             return;
@@ -17633,8 +17697,12 @@ impl SessionView {
     ) {
         let destination = PendingTextDestination::Transcript {
             turn_id: turn_id.to_owned(),
+            kind: kind.streaming_kind(),
         };
-        if self.streaming_presentation_policy.is_immediate() {
+        if !self
+            .streaming_presentation_policy
+            .smooths(kind.streaming_kind())
+        {
             self.pending_text_presentations.remove(&id);
             if self.replace_presented_text(&id, &target, &destination) {
                 return;
@@ -18193,6 +18261,13 @@ enum StreamingMessageKind {
 }
 
 impl StreamingMessageKind {
+    const fn streaming_kind(self) -> StreamingKind {
+        match self {
+            Self::Assistant => StreamingKind::Markdown,
+            Self::Reasoning => StreamingKind::Reasoning,
+        }
+    }
+
     const fn item_kind(self, text: String) -> TranscriptViewItemKind {
         let message = ChatMessageView {
             text,
@@ -19128,6 +19203,7 @@ mod tests {
             Duration::from_millis(100),
             PendingTextDestination::Transcript {
                 turn_id: "turn-1".to_owned(),
+                kind: StreamingKind::Markdown,
             },
         );
         let midpoint = started + Duration::from_millis(50);
@@ -19153,6 +19229,7 @@ mod tests {
         let started = Instant::now();
         let destination = PendingTextDestination::Transcript {
             turn_id: "turn-1".to_owned(),
+            kind: StreamingKind::Markdown,
         };
         let mut pending = PendingTextPresentation::new(
             "abcdef".to_owned(),
@@ -19198,6 +19275,7 @@ mod tests {
             Duration::from_millis(StreamingPresentationPolicy::MAX_LAG_MS),
             PendingTextDestination::Transcript {
                 turn_id: "turn-1".to_owned(),
+                kind: StreamingKind::Markdown,
             },
         );
 
@@ -19222,6 +19300,7 @@ mod tests {
             Duration::from_secs(1),
             PendingTextDestination::Transcript {
                 turn_id: "turn-1".to_owned(),
+                kind: StreamingKind::Markdown,
             },
         );
 
