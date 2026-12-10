@@ -17,6 +17,7 @@ bcode_code_review = { workspace = true }
 bcode_code_review_github = { workspace = true }
 bcode_code_review_graphite = { workspace = true }
 bcode_code_review_models = { workspace = true }
+bcode_plugin_models = { workspace = true }
 bcode_config = { workspace = true }
 bcode_config_layers = { workspace = true }
 bcode_ipc = { workspace = true }

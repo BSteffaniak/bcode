@@ -568,6 +568,10 @@ impl ReviewApp {
             }
             changed = true;
         }
+        let writing = self.assistant.writing_pages();
+        if let Route::Review(review) = &mut self.route {
+            changed |= review.set_writing_pages(writing);
+        }
         let tools = self.assistant.take_finished_tools();
         if tools.is_empty() {
             return changed;

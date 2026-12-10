@@ -2238,6 +2238,37 @@ impl Assistant {
         self.applied.retain(|known, _| *known == session);
     }
 
+    /// Guide pages the active conversation and its sub-agents are writing now (page tool calls
+    /// whose arguments are still streaming), in reading order.
+    #[must_use]
+    pub fn writing_pages(&self) -> Vec<crate::guide::state::WritingPage> {
+        let Some(session) = self.session.as_ref() else {
+            return Vec::new();
+        };
+        let feeds = self
+            .agents
+            .state(session)
+            .into_iter()
+            .chain(
+                self.children
+                    .keys()
+                    .filter_map(|child| self.delegates.state(child)),
+            )
+            .map(|state| &state.feed);
+        let mut pages = Vec::new();
+        for feed in feeds {
+            for item in feed.turns.iter().flat_map(|turn| &turn.items) {
+                if let crate::agent::feed::FeedItem::Tool(tool) = item
+                    && tool.state == crate::agent::feed::ToolState::Running
+                    && let Some(draft) = &tool.draft
+                {
+                    pages.push(crate::guide::state::WritingPage::of_draft(&tool.id, draft));
+                }
+            }
+        }
+        crate::guide::state::WritingPage::in_order(pages)
+    }
+
     /// Pages finished page tool calls of the active conversation and its sub-agents wrote,
     /// not handed out yet, oldest first per session.
     pub fn take_finished_pages(&mut self) -> Vec<super::delegates::FinishedPage> {

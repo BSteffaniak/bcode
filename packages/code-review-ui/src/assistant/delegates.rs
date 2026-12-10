@@ -166,6 +166,7 @@ mod tests {
             output: vec![output.to_owned()],
             total_lines: 1,
             page: None,
+            draft: None,
         })
     }
 

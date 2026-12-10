@@ -10,7 +10,6 @@ use bcode_tui_components::tool_card::{push_tool_card_detail, tool_card_header};
 use bmux_tui::prelude::{Color, Line, Span, Style};
 use devicons::{FileIcon, Theme, icon_for_file};
 use serde_json::Value;
-use std::collections::BTreeMap;
 
 thread_local! {
     pub(super) static ACTIVE_THEME: std::cell::Cell<Option<crate::filesystem_portable::VisualTheme>> = const {
@@ -41,7 +40,7 @@ impl bcode_plugin_sdk::tui::PluginTuiVisualAdapter for FilesystemTuiVisualAdapte
                 .with(|theme| theme.set(crate::filesystem_portable::VisualContext::theme(context)));
             let (rows, anchors, source_rows) = read_layout(kind, payload, context.width(), context);
             ACTIVE_THEME.with(|theme| theme.set(None));
-            let mut source_rows: BTreeMap<_, _> = source_rows
+            let mut source_rows: std::collections::BTreeMap<_, _> = source_rows
                 .into_iter()
                 .map(|row| ((row.identity.clone(), row.byte_start), row))
                 .collect();

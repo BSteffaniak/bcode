@@ -209,6 +209,49 @@ pub struct ActiveGuide {
     pub pages: BTreeMap<String, std::sync::Arc<bcode_page_models::PageRef>>,
     /// The changed hunks a pages guide's links cover and the hunks examined, when known.
     pub coverage: Option<(usize, usize)>,
+    /// Guide pages being written now (page tool calls in flight), in reading order.
+    pub writing: Vec<WritingPage>,
+}
+
+/// A guide page being written: a page tool call of the conversation or a sub-agent whose
+/// arguments are still streaming. It joins the guide once the call completes, and drops out if
+/// the call fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WritingPage {
+    /// The tool call.
+    pub key: String,
+    /// Its title (or page id) so far.
+    pub title: String,
+    /// Its `guide-order`, once written.
+    pub order: Option<i64>,
+}
+
+impl WritingPage {
+    /// The page a page tool call's partial arguments are writing.
+    #[must_use]
+    pub fn of_draft(key: &str, preview: &str) -> Self {
+        let fields = bcode_plugin_models::partial_json::partial_json_object_strings(preview);
+        let title = fields
+            .get("title")
+            .or_else(|| fields.get("page_id"))
+            .cloned()
+            .unwrap_or_else(|| "untitled page".to_owned());
+        let order = fields
+            .get("html")
+            .and_then(|html| bcode_code_review::guide::pages::page_order(html));
+        Self {
+            key: key.to_owned(),
+            title,
+            order,
+        }
+    }
+
+    /// `pages` in reading order: by `guide-order` (pages without one last), then as written.
+    #[must_use]
+    pub fn in_order(mut pages: Vec<Self>) -> Vec<Self> {
+        pages.sort_by_key(|page| (page.order.is_none(), page.order));
+        pages
+    }
 }
 
 /// The trust summary of a pages guide: how its links resolved and whether their code changed.
@@ -272,6 +315,7 @@ impl ActiveGuide {
             keys: GuideKeys::default(),
             pages: BTreeMap::new(),
             coverage: None,
+            writing: Vec::new(),
         }
     }
 
@@ -536,6 +580,15 @@ impl ActiveGuide {
         };
         if status.is_some() {
             return status;
+        }
+        if !self.writing.is_empty() {
+            let titles = self
+                .writing
+                .iter()
+                .map(|page| page.title.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(Banner::busy(format!("writing… {titles}")));
         }
         let hint = |key: &str, what: &str| {
             if key.is_empty() {
@@ -817,6 +870,20 @@ impl GuideState {
         self.bump();
     }
 
+    /// Show `pages` as being written (see [`WritingPage`]). Returns whether that changed what
+    /// the guide shows.
+    pub fn set_writing(&mut self, pages: Vec<WritingPage>) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        if active.writing == pages {
+            return false;
+        }
+        active.writing = pages;
+        self.bump();
+        true
+    }
+
     /// Note a failed load.
     pub fn fail(&mut self, message: String) {
         self.load = GuideLoad::Failed(message);
@@ -910,6 +977,54 @@ mod tests {
             updated_at_ms: 0,
         };
         ActiveGuide::new(guide, version, Vec::new(), None)
+    }
+
+    #[test]
+    fn pages_being_written_show_in_guide_order_and_leave_when_done() {
+        let preview = |title: &str, order: Option<i64>| {
+            let meta = order.map_or_else(String::new, |order| {
+                format!("<meta name=\\\"guide-order\\\" content=\\\"{order}\\\">")
+            });
+            format!("{{\"title\":\"{title}\",\"html\":\"{meta}<h1>{title}")
+        };
+        let pages = WritingPage::in_order(vec![
+            WritingPage::of_draft("c", &preview("Risks", None)),
+            WritingPage::of_draft("b", &preview("Overview", Some(1))),
+            WritingPage::of_draft("a", &preview("Engine", Some(2))),
+        ]);
+        let titles = pages
+            .iter()
+            .map(|page| page.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Overview", "Engine", "Risks"]);
+        assert_eq!(
+            WritingPage::of_draft("d", r#"{"html":"<p"#).title,
+            "untitled page"
+        );
+
+        let mut state = GuideState::default();
+        assert!(!state.set_writing(pages.clone()), "no guide shown yet");
+        state.active = Some(active(Vec::new(), Vec::new()));
+        assert!(state.set_writing(pages.clone()));
+        let banner = state
+            .active
+            .as_ref()
+            .and_then(ActiveGuide::banner)
+            .expect("a banner");
+        assert_eq!(banner.kind, BannerKind::Busy);
+        assert_eq!(banner.text, "writing… Overview, Engine, Risks");
+        assert!(!state.set_writing(pages), "unchanged");
+        assert!(
+            state.set_writing(Vec::new()),
+            "the calls completed or failed"
+        );
+        assert!(
+            state
+                .active
+                .as_ref()
+                .and_then(ActiveGuide::banner)
+                .is_none_or(|banner| !banner.text.starts_with("writing…"))
+        );
     }
 
     #[test]

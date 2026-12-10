@@ -79,7 +79,12 @@ pub struct ToolLine {
     pub total_lines: usize,
     /// The page a finished page tool call wrote (its `bcode.page` artifact).
     pub page: Option<std::sync::Arc<bcode_page_models::PageRef>>,
+    /// The arguments written so far of a page tool call whose arguments are still streaming.
+    pub draft: Option<String>,
 }
+
+/// The page tools whose drafts are pages being written.
+const PAGE_TOOLS: [&str; 2] = ["page_create", "page_update"];
 
 /// One item of a turn, in session order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -451,6 +456,9 @@ fn feed_item(item: &TranscriptViewItem) -> Option<FeedItem> {
             output: Vec::new(),
             total_lines: 0,
             page: None,
+            draft: PAGE_TOOLS
+                .contains(&draft.tool_name.as_str())
+                .then(|| draft.preview.clone()),
         })),
         TranscriptViewItemKind::SystemMessage { message } => (!message.text.trim().is_empty())
             .then(|| FeedItem::Notice(bounded(message.text.trim(), MAX_TEXT_BYTES))),
@@ -506,6 +514,13 @@ fn tool_line(tool: &ToolInvocationView) -> ToolLine {
         output,
         total_lines,
         page: page_of(tool),
+        draft: tool
+            .request_draft
+            .as_ref()
+            .filter(|draft| {
+                state == ToolState::Running && PAGE_TOOLS.contains(&draft.tool_name.as_str())
+            })
+            .map(|draft| draft.preview.clone()),
     }
 }
 

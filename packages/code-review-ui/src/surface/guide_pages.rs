@@ -37,6 +37,12 @@ pub struct PagesAttached {
 }
 
 impl ReviewSurface {
+    /// Show the guide pages being written now ([`crate::guide::state::WritingPage`]). Returns
+    /// whether the guide changed.
+    pub fn set_writing_pages(&mut self, pages: Vec<crate::guide::state::WritingPage>) -> bool {
+        self.guide.state.set_writing(pages)
+    }
+
     /// Attach pages the assistant's conversation and its sub-agents wrote to the review's pages
     /// guide. Batches are attached one at a time, in the order they were written; pages handed
     /// over while one runs wait for it.
