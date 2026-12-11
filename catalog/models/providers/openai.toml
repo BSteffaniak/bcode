@@ -3,8 +3,9 @@ display_name = "OpenAI"
 kind = "open_ai_compatible"
 website_url = "https://openai.com"
 default_model_id = "gpt-4.1-mini"
-default_codex_model_id = "gpt-6.2-sol"
+default_codex_model_id = "gpt-6.3-astra"
 fallback_model_ids = [
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6-astra",
@@ -435,6 +436,189 @@ native_web_search = true
 
 [models."o4-mini".reasoning]
 effort_values = ["low", "medium", "high"]
+default_effort = "medium"
+summary_values = ["auto", "detailed"]
+default_summary = "auto"
+
+[models."gpt-6.3-astra"]
+model_id = "gpt-6.3-astra"
+display_name = "GPT-6.3 Astra"
+aliases = ["gpt-6.3-astra*"]
+status = "stable"
+bcode_support = "supported"
+family = "gpt-6"
+context_window = 1050000
+max_output_tokens = 128000
+documentation_url = "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+notes = "Maximum API input: 922,000 tokens. Reasoning effort none is not supported. Codex subscription availability and limits are not verified. Pricing rules cover Standard and Fast processing; OpenAI does not offer Ultrafast for this model. Regional, Batch, Flex, background, and 12-hour cache-write adjustments are not represented."
+
+[[models."gpt-6.3-astra".deployments]]
+provider = "openai"
+auth_mode = "chatgpt_subscription"
+api_surface = "chatgpt_codex"
+integration = "bcode"
+
+[[models."gpt-6.3-astra".deployments]]
+provider = "openai"
+auth_mode = "api_key"
+api_surface = "responses_api"
+integration = "bcode"
+context_window = 1050000
+max_output_tokens = 128000
+
+[models."gpt-6.3-astra".pricing]
+# OpenAI model documentation, 2026-12-11. Above 272K input tokens, the whole
+# request bills 2x input/cache rates and 1.5x output. Fast (priority) bills 2x
+# Standard for the same context length. Ultrafast is not offered.
+currency = "USD"
+unit = "per_million_tokens"
+context_threshold_tokens = 272000
+input_micros = 8000000
+cached_input_micros = 400000
+cache_write_input_micros = 10000000
+output_micros = 40000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 8000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+max_request_input_tokens = 272000
+price_micros = 16000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 16000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+min_request_input_tokens = 272001
+price_micros = 32000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 400000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+max_request_input_tokens = 272000
+price_micros = 800000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 800000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_read_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+min_request_input_tokens = 272001
+price_micros = 1600000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 10000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+max_request_input_tokens = 272000
+price_micros = 20000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 20000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "cache_write_input"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+min_request_input_tokens = 272001
+price_micros = 40000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+max_request_input_tokens = 272000
+price_micros = 40000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+max_request_input_tokens = 272000
+price_micros = 80000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "standard"
+min_request_input_tokens = 272001
+price_micros = 60000000
+
+[[models."gpt-6.3-astra".pricing.rules]]
+bucket = "output"
+modality = "text"
+invocation_class = "on_demand"
+service_tier = "priority"
+min_request_input_tokens = 272001
+price_micros = 120000000
+
+[models."gpt-6.3-astra".capabilities]
+text_input = true
+image_input = true
+text_output = true
+tool_use = true
+parallel_tool_calls = true
+structured_outputs = true
+reasoning = true
+prompt_cache = true
+native_web_search = true
+
+[models."gpt-6.3-astra".reasoning]
+effort_values = ["low", "medium", "high", "xhigh", "max"]
 default_effort = "medium"
 summary_values = ["auto", "detailed"]
 default_summary = "auto"

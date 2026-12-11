@@ -70,6 +70,52 @@ fn gpt_6_2_catalog_metadata_and_tier_pricing() {
 }
 
 #[test]
+fn gpt_6_3_astra_catalog_metadata_and_tier_pricing() {
+    let catalog = ModelCatalog::load_bundled().unwrap();
+    let models =
+        catalog.provider_models_for_support_target("openai", &openai_api_key_target(), false);
+    let entry = catalog.model("openai", "gpt-6.3-astra").unwrap();
+    assert_eq!(entry.model_id, "gpt-6.3-astra");
+    assert_eq!(entry.family.as_deref(), Some("gpt-6"));
+    assert_eq!(entry.context_window, Some(1_050_000));
+    assert_eq!(entry.max_output_tokens, Some(128_000));
+    assert!(entry.capabilities.tool_use);
+    assert!(entry.capabilities.image_input);
+    assert!(
+        !entry
+            .reasoning
+            .as_ref()
+            .unwrap()
+            .effort_values
+            .contains("none")
+    );
+    assert!(models.iter().any(|model| model.model_id == "gpt-6.3-astra"));
+    for (tier, standard, long) in [
+        ("standard", 2_210_400, 4_400_816),
+        ("priority", 4_420_800, 8_801_632),
+    ] {
+        assert_tier_pricing(&catalog, "gpt-6.3-astra", tier, standard, long);
+    }
+}
+
+#[test]
+fn gpt_6_3_astra_has_no_ultrafast_tariff() {
+    let catalog = ModelCatalog::load_bundled().unwrap();
+    let usage: SessionTokenUsage = serde_json::from_value(serde_json::json!({
+        "catalog_provider_id":"openai", "catalog_entry_id":"gpt-6.3-astra",
+        "pricing_target":openai_api_key_target(),
+        "input_tokens":1_000, "output_tokens":1_000, "total_tokens":2_000,
+        "pricing_context":{"service_tier":"ultrafast","invocation_class":"ondemand","request_input_tokens":1_000}
+    }))
+    .unwrap();
+    let estimate = price_session_usage(&catalog, &usage);
+    assert!(
+        matches!(estimate, SessionCostEstimate::Unavailable { .. }),
+        "{estimate:?}"
+    );
+}
+
+#[test]
 fn earlier_ultrafast_models_bill_six_times_standard() {
     let catalog = ModelCatalog::load_bundled().unwrap();
     assert_tier_pricing(&catalog, "gpt-6-astra", "ultrafast", 16_581_000, 33_012_120);

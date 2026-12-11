@@ -3615,7 +3615,7 @@ mod tests {
         );
         assert_eq!(
             provider.default_codex_model_id.as_deref(),
-            Some("gpt-6.2-sol")
+            Some("gpt-6.3-astra")
         );
 
         // The `gpt-6` alias resolves to Astra, and both deployments carry the full window.
@@ -3749,7 +3749,7 @@ mod tests {
                 .iter()
                 .take(3)
                 .collect::<Vec<_>>(),
-            vec!["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra"]
+            vec!["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol"]
         );
     }
 
