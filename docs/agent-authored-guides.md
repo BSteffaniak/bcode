@@ -42,7 +42,10 @@ the guide data model, panel and lifecycle both modes share; [Pages](pages.md) de
    (see [Profile preauthorizations](permissions.md#profile-preauthorizations)), and the waiting
    and reading tools are read-only. Sub-agents' own tool calls keep their permission checks.
 3. **Writing.** Sub-agents write the pages of their scope; the assistant writes the overview and
-   cross-links, reviews the sub-agents' pages for consistency, and revises with `page_update`. The
+   cross-links, reviews the sub-agents' pages for consistency, and revises them. Pages belong to
+   the session that wrote them, so `page_update` changes only the caller's own pages: the
+   assistant revises a sub-agent's page with `harness.continue`, or writes it with `page_create`
+   and the same `page_id` (whole page), which replaces that page's section. The
    structure is the agent's choice (see [Writing guidance](#writing-guidance)). Pages use the base
    stylesheet, the `bc-*` components, Mermaid and scripts, and link code with the
    [link grammar](#link-grammar). Before reporting done the assistant checks the guide with
@@ -259,8 +262,9 @@ suggestions), so every rule is tested without a repository.
   same turn's (when a turn is unknown, while the version is still `generating`), even after the
   version completed or the app restarted; otherwise it starts the next version: pinned to the
   heads now, `based_on` the previous one, and carrying the previous version's pages (re-resolved
-  at the new heads), so a revision of one page keeps the others. `page_update` of an attached
-  page replaces its section in place; a new page adds a section.
+  at the new heads), so a revision of one page keeps the others. A page joins by its `page_id`:
+  `page_update` of an attached page, or another session's `page_create` with the same
+  `page_id`, replaces its section in place; a new page adds a section.
 * **Concurrency.** Attaching (and completing) takes a turn at a lock file beside the review
   store's database (`guide-pages.lock`), shared by every app and thread using that store, so pages
   written at once (the parallel `page_create` calls of one response, sub-agents finishing

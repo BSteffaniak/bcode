@@ -101,6 +101,59 @@ fn create_update_and_patch_produce_versioned_page_artifacts() {
 }
 
 #[test]
+fn another_sessions_page_is_reported_as_not_this_sessions_with_a_way_forward() {
+    let parent = tempfile::tempdir().unwrap();
+    let child = tempfile::tempdir().unwrap();
+    let plugin = PagePlugin::default();
+    let config = PluginPageConfig::default();
+    artifact_page(&plugin.invoke_tool(
+        &invocation(
+            PAGE_CREATE,
+            json!({"page_id": "overview", "html": "<p>parent</p>"}),
+            parent.path(),
+        ),
+        &config,
+    ));
+
+    let update = plugin.invoke_tool(
+        &invocation(
+            PAGE_UPDATE,
+            json!({"page_id": "overview", "html": "<p>child</p>"}),
+            child.path(),
+        ),
+        &config,
+    );
+    assert!(update.is_error);
+    assert!(
+        update
+            .output
+            .contains("this session has no page `overview`")
+            && update
+                .output
+                .contains("belong to the session that wrote them")
+            && update.output.contains("page_id `overview`"),
+        "{}",
+        update.output
+    );
+    let open = plugin.invoke_tool(
+        &invocation(PAGE_OPEN, json!({"page_id": "overview"}), child.path()),
+        &config,
+    );
+    assert!(open.is_error && open.output.contains("this session has no page"));
+
+    // The way forward the error names works: the child publishes its own page with that id.
+    let created = plugin.invoke_tool(
+        &invocation(
+            PAGE_CREATE,
+            json!({"page_id": "overview", "html": "<p>child</p>"}),
+            child.path(),
+        ),
+        &config,
+    );
+    assert_eq!(artifact_page(&created).page_id.as_str(), "overview");
+}
+
+#[test]
 fn assets_are_inlined_into_the_rendered_page() {
     let dir = tempfile::tempdir().unwrap();
     let plugin = PagePlugin::default();

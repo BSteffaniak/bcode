@@ -615,7 +615,11 @@ only their prompt, so give each the review id (passed as `review` to code_review
 scope, the page_id and guide-order of the page(s) it writes, the ids of the other pages to link, \
 and the link grammar below; each writes its own pages with page_create and answers with a \
 summary. Collect them with harness.wait (until \"all\"), then write the overview and cross-links \
-yourself and review their pages for consistency, revising with page_update or harness.continue. \
+yourself and review their pages for consistency. page_update changes only pages the session \
+calling it wrote, so revise a sub-agent's page with harness.continue (it owns the page), or \
+write it yourself with page_create and that page's page_id, giving the whole page: the guide \
+shows it in that page's place. A sub-agent asked to revise a page it did not write does the \
+same. \
 Before reporting a guide done, call code_review.guide_status and check distinct pages in the \
 intended order, no broken links, and coverage you can account for; say what is left uncovered \
 and why. Never restructure a guide the user did not ask to change. Stay inside Bcode: never read \

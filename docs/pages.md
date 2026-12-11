@@ -61,7 +61,7 @@ A fenced block whose info string starts with `page` renders as a page:
 | Tool | Does |
 |---|---|
 | `page_create` | Creates a page: `html`, optional `page_id`, `title`, `assets` (relative path → base64 and media type), `policy` (`js`, `network_hosts`, `storage`, `open`). |
-| `page_update` | Publishes a new version: replace `html`, or `patch` one element by its `id` attribute (the element and its content are replaced). Open browser views update live. |
+| `page_update` | Publishes a new version of a page this session wrote: replace `html`, or `patch` one element by its `id` attribute (the element and its content are replaced). Open browser views update live. Pages belong to the session that wrote them; for another session's page (a parent's or a sub-agent's) the error says so and suggests `page_create` with the same `page_id`. |
 | `page_open` | Shows a page `inline`, in a `panel`, in the `browser`, or as an exported `file`. Browser and file ask for permission first. |
 
 Tool results carry a `bcode.page` artifact whose metadata is the renderable page reference

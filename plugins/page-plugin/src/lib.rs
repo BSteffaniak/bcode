@@ -661,7 +661,7 @@ impl PagePlugin {
                 |version| store.get(&page_id, bcode_page_models::PageVersion(version)),
             )
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("page `{page_id}` does not exist"))?;
+            .ok_or_else(|| not_in_session(&page_id))?;
         let target = arguments.target.unwrap_or(record.policy.open);
         let target = if target == PageOpen::Browser && config.browser_file() {
             PageOpen::File
@@ -992,6 +992,19 @@ fn create(
     ))
 }
 
+/// The error for a page this session's store does not have. Pages belong to the session that
+/// wrote them, so a page another session wrote (one a parent or a sub-agent made, seen through
+/// something that collects pages across sessions) is missing here although it exists.
+fn not_in_session(page_id: &PageId) -> String {
+    format!(
+        "this session has no page `{page_id}`. Pages belong to the session that wrote them: \
+         if another session (the one that delegated to you, or a sub-agent) wrote it, ask that \
+         session to change it, or publish your own version with {PAGE_CREATE} and \
+         page_id `{page_id}`, giving the whole page. If no session wrote it yet, create it with \
+         {PAGE_CREATE}."
+    )
+}
+
 fn update(
     store: &PageStore,
     invocation: &ToolInvocationRequest,
@@ -1003,7 +1016,7 @@ fn update(
     let previous = store
         .latest(&page_id)
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("page `{page_id}` does not exist; use {PAGE_CREATE}"))?;
+        .ok_or_else(|| not_in_session(&page_id))?;
     let html = match (arguments.html, arguments.patch) {
         (Some(html), None) => html,
         (None, Some(patch)) => {
@@ -1118,7 +1131,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: PAGE_UPDATE.to_owned(),
-            description: "Publish a new version of a page: either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. External https resources the new HTML references are fetched into the page like page_create's (after approval). Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here. Fences get external resources like page_create (fetched when allowed, otherwise after the user approves) and share its library store.".to_owned(),
+            description: "Publish a new version of a page this session wrote (pages belong to the session that wrote them; another session's page cannot be updated here): either replace its HTML, or patch one element by its id attribute (the element and its content are replaced by the given HTML). Open views update live. External https resources the new HTML references are fetched into the page like page_create's (after approval). Inline ```page fences in messages are pages too; give them `id=<name>` in the info string to update them here. Fences get external resources like page_create (fetched when allowed, otherwise after the user approves) and share its library store.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

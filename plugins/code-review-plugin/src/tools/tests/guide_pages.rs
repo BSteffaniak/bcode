@@ -197,6 +197,55 @@ fn attach_in_turn(
         .expect("attach")
 }
 
+#[test]
+fn another_sessions_page_with_the_same_id_replaces_its_section() {
+    let harness = Harness::new();
+    harness.bind(SESSION);
+    let root = harness.fixture.root().to_path_buf();
+    let store = harness.store();
+    let AttachOutcome::Attached {
+        guide_id,
+        section_id,
+        ..
+    } = attach_in_turn(
+        &root,
+        &store,
+        "sub-agent-a",
+        "turn-1",
+        page("pr-1", 1, "<h1>First draft</h1>".to_owned()),
+    )
+    else {
+        panic!("not attached");
+    };
+    assert_eq!(section_id, "s1");
+    // Another sub-agent (or the conversation) cannot update sub-agent-a's page, so it writes its
+    // own page with the same id: the guide shows it in that page's place.
+    let AttachOutcome::Attached { section_id, .. } = attach_in_turn(
+        &root,
+        &store,
+        "sub-agent-b",
+        "turn-1",
+        page("pr-1", 1, "<h1>Revised</h1>".to_owned()),
+    ) else {
+        panic!("not attached");
+    };
+    assert_eq!(section_id, "s1");
+    let titles = section_titles(&store, &root, &guide_id);
+    assert_eq!(titles, ["Guide pr-1"]);
+    let version = store
+        .guide_version(&GetGuideVersionRequest {
+            repo_path: root,
+            guide_id,
+            version: None,
+        })
+        .expect("version")
+        .version
+        .expect("exists")
+        .version;
+    assert!(version.outline[0].body.contains("Revised"));
+    assert!(!version.outline[0].body.contains("First draft"));
+}
+
 fn guides_of(harness: &mut Harness) -> Vec<String> {
     let got = harness.json("code_review.guide.get", &json!({}), SESSION);
     if let Some(id) = got["guide"]["guide_id"].as_str() {
