@@ -240,12 +240,10 @@ impl Entry {
                 } else {
                     rest.split_once(ch).map(|(_, tail)| tail)
                 };
-                if let Some(suffix) = suffix {
+                suffix.is_some_and(|suffix| {
                     rest = suffix;
                     true
-                } else {
-                    false
-                }
+                })
             })
         };
         let name = format!("{} {}", self.title(), source.title);
