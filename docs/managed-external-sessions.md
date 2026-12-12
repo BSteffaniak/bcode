@@ -112,6 +112,14 @@ compatible exact native identity and supported reconciliation semantics.
 
 ## Input while the native agent is busy
 
+In a managed TUI conversation, Enter or Send starts an ordinary turn when idle. During
+foreground work it requests steering using the observed native turn ID. `/native composer
+steer <native-turn>` selects an explicit target; `/native composer next` selects next-turn
+input. **Queue as follow-up** (default Ctrl+Shift+Enter) always requests next-turn input,
+even with a steering target selected. Without an exact target or full steering support,
+steering is refused before delivery and the draft remains editable. A constrained harness
+cannot guarantee the expected turn and does not silently receive the text as a follow-up.
+
 Next-turn input that arrives while a native foreground turn is running, or while earlier input
 still waits, is held with the session (`native_input_queue` in the session database) instead
 of being refused. A held input claims nothing: its later delivery claims exactly its submission

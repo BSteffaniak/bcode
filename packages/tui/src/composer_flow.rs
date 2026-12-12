@@ -83,32 +83,111 @@ fn managed_input_available(
                 .set_status("Managed session changed; reattach explicitly before sending".into());
             return false;
         }
-        if chat.app.managed_composer.placement.is_none() {
-            chat.app.managed_composer.placement =
-                Some(bcode_harness_models::HarnessPlacement::NextTurn);
-        }
     }
     true
 }
 
-/// A managed composer placement overrides the requested one; steering also names the native
-/// turn it expects to steer.
+/// A hint for the next Enter, never authority to dispatch. Only the native acceptance
+/// observation supplies an exact turn; a submission ID or a spinner cannot stand in for it.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum NativeComposerTurn {
+    #[default]
+    Idle,
+    Untargeted,
+    Exact(String),
+}
+
+impl NativeComposerTurn {
+    pub(crate) fn observe(&mut self, event: &bcode_session_models::SessionEvent) {
+        use bcode_harness_models::{
+            HarnessActivity, HarnessExecutionEvent, HarnessObservationKind as Kind,
+        };
+        use bcode_session_models::external_harness::{
+            ExternalHarnessOperationRecord as Record, ExternalHarnessRequestKind as Request,
+            ExternalHarnessResponseKind as Response,
+        };
+        let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } =
+            &event.kind
+        else {
+            return;
+        };
+        match &operation.record {
+            Record::Configured { .. }
+            | Record::RecoveryPrepared { .. }
+            | Record::TransportReleased { .. } => *self = Self::Idle,
+            Record::DeliveryClaimed { request }
+                if matches!(request.kind, Request::Submit { .. }) && matches!(self, Self::Idle) =>
+            {
+                *self = Self::Untargeted;
+            }
+            Record::DeliveryCompleted { request, response }
+                if matches!(request.kind, Request::Submit { .. })
+                    && matches!(response.kind, Response::Failure(_))
+                    && matches!(self, Self::Untargeted) =>
+            {
+                *self = Self::Idle;
+            }
+            Record::ObservationPage { page, .. } => {
+                if page.status.activity == HarnessActivity::Running && matches!(self, Self::Idle) {
+                    *self = Self::Untargeted;
+                }
+                for observation in &page.observations {
+                    match &observation.kind {
+                        Kind::SubmissionAccepted { native_turn_id, .. } => {
+                            *self = Self::Exact(native_turn_id.clone());
+                        }
+                        Kind::NativeTurnTerminal { .. }
+                        | Kind::Settlement { .. }
+                        | Kind::SubmissionResultObserved { .. }
+                        | Kind::Result { .. }
+                        | Kind::Execution {
+                            event: HarnessExecutionEvent::SubmissionTerminal { .. },
+                        } => *self = Self::Idle,
+                        Kind::Status { status } if status.activity == HarnessActivity::Settled => {
+                            *self = Self::Idle;
+                        }
+                        Kind::Status { status }
+                            if status.activity == HarnessActivity::Running
+                                && matches!(self, Self::Idle) =>
+                        {
+                            *self = Self::Untargeted;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn managed_placement(
     chat: &ActiveChat,
     requested: bcode_ipc::PromptPlacement,
-) -> (bcode_ipc::PromptPlacement, Option<String>) {
-    match &chat.app.managed_composer.placement {
-        Some(bcode_harness_models::HarnessPlacement::NextTurn) => {
-            (bcode_ipc::PromptPlacement::FollowUp, None)
-        }
-        Some(bcode_harness_models::HarnessPlacement::Steer {
-            expected_native_turn_id,
-        }) => (
-            bcode_ipc::PromptPlacement::Steering,
-            Some(expected_native_turn_id.clone()),
-        ),
-        None => (requested, None),
+) -> Result<(bcode_ipc::PromptPlacement, Option<String>), &'static str> {
+    use bcode_harness_models::HarnessPlacement;
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    let composer = &chat.app.managed_composer;
+    if requested == FollowUp {
+        return Ok((FollowUp, None));
     }
+    let turn = match &composer.placement {
+        Some(HarnessPlacement::NextTurn) => return Ok((FollowUp, None)),
+        Some(HarnessPlacement::Steer {
+            expected_native_turn_id,
+        }) => expected_native_turn_id,
+        None if chat.app.managed_execution_session().is_none() => return Ok((requested, None)),
+        None => match &composer.turn {
+            NativeComposerTurn::Idle => return Ok((FollowUp, None)),
+            NativeComposerTurn::Exact(turn) => turn,
+            NativeComposerTurn::Untargeted => {
+                return Err(
+                    "Cannot steer without a native turn ID. Use Queue as follow-up or /native composer steer <turn>.",
+                );
+            }
+        },
+    };
+    Ok((Steering, Some(turn.clone())))
 }
 
 pub fn stage_session_message(
@@ -158,7 +237,14 @@ pub fn stage_session_message(
         .is_none()
         .then(|| chat.app.selected_account_reference().map(ToOwned::to_owned))
         .flatten();
-    let (placement, expected_native_turn_id) = managed_placement(chat, placement);
+    let (placement, expected_native_turn_id) = match managed_placement(chat, placement) {
+        Ok(placement) => placement,
+        Err(reason) => {
+            chat.app.restore_pending_submission(&message);
+            chat.app.set_status(reason.into());
+            return false;
+        }
+    };
     // A native agent learns the conversation's Bcode agent with the next message after it
     // changes, and again after it summarized away the earlier announcement.
     let native_agent_change = if chat.app.managed_execution_session().is_some() {

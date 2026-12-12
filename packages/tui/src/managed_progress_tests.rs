@@ -405,6 +405,63 @@ fn managed_chat(session: &mut Session) -> crate::session_flow::ActiveChat {
 }
 
 #[test]
+fn managed_steering_requires_evidence_and_never_overrides_follow_up() {
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let send = |chat: &mut crate::session_flow::ActiveChat, placement| {
+        chat.app.replace_composer_with("adjust this");
+        chat.app.stage_submission();
+        crate::composer_flow::stage_session_message(
+            std::path::Path::new("."),
+            crate::TuiLaunchOptions::default(),
+            chat,
+            placement,
+        );
+        chat.pending_effects
+            .drain_runtime()
+            .0
+            .into_iter()
+            .find_map(|entry| match entry.effect {
+                crate::effects::TuiEffect::SubmitMessage { request } => {
+                    Some((request.placement, request.expected_native_turn_id))
+                }
+                _ => None,
+            })
+    };
+    assert_eq!(send(&mut chat, Steering), Some((FollowUp, None)));
+    chat.app
+        .absorb_session_event(&session.claimed("first", "first input"));
+    assert_eq!(send(&mut chat, Steering), None);
+    assert_eq!(chat.app.composer().text(), "adjust this");
+    assert!(chat.app.status().contains("Queue as follow-up"));
+    chat.app.absorb_session_event(&session.page(vec![
+        HarnessObservationKind::SubmissionAccepted {
+            submission_id: "first".into(),
+            attempt_id: "attempt".into(),
+            native_turn_id: "native-7".into(),
+        },
+    ]));
+    assert_eq!(
+        send(&mut chat, Steering),
+        Some((Steering, Some("native-7".into())))
+    );
+    chat.app.managed_composer.placement = Some(HarnessPlacement::Steer {
+        expected_native_turn_id: "pin".into(),
+    });
+    assert_eq!(send(&mut chat, FollowUp), Some((FollowUp, None)));
+    chat.app.managed_composer.placement = None;
+    chat.app
+        .absorb_session_event(&session.page(vec![HarnessObservationKind::Settlement {
+            native_turn_id: "native-7".into(),
+        }]));
+    assert_eq!(send(&mut chat, Steering), Some((FollowUp, None)));
+}
+
+#[test]
 fn a_released_native_process_is_resumed_when_the_conversation_is_reopened() {
     let mut session = Session {
         id: SessionId::new(),
