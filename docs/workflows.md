@@ -42,7 +42,7 @@ TOML has two traps worth knowing:
 | `steps` | The steps, in any order; `needs` decides the order they run in. |
 | `output_from` | Expression for the run's output; `null` when absent. |
 | `policy` | See [Policies](#policies). |
-| `triggers` | Trigger bindings (`kind`, `config`, `input`), provided by trigger plugins. |
+| `triggers` | Trigger bindings that start runs; see [Triggers](#triggers). |
 
 ### Step fields
 
@@ -251,6 +251,129 @@ the definition's default; a called run uses its own definition's default.
 A step's `timeout` covers the step from its first start, retries included. When it passes,
 the step's owned work is aborted first and the step then fails with `timeout`. A `wait`
 step's `timeout` is its signal deadline instead, governed by `on_timeout`.
+
+## Triggers
+
+A trigger starts runs of a workflow when something happens: a schedule ticks, a signal or
+webhook arrives, files or a repository change. A **binding** attaches one trigger to one
+workflow, in the definition's `triggers` list or in configuration.
+
+```toml
+[[triggers]]
+name = "nightly"          # optional; defaults to the kind
+kind = "cron"
+config = { schedule = "0 3 * * *", timezone = "Europe/Berlin" }
+input = "{'scheduled_at': event.scheduled_at}"
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | Required. The trigger kind: `manual`, `cron`, `signal`, or one a plugin provides. |
+| `name` | The binding's name, unique within the workflow. No whitespace, `#` or `/`. Defaults to the kind, so two bindings of one kind need names. |
+| `config` | The kind's configuration, checked against the kind's schema. |
+| `input` | Expression for the run's input; the event's payload when absent. |
+
+A binding's identity is `<workflow>#<name>`, such as `nightly-check#nightly`, where
+`<workflow>` is the name the workflow is run by (`<package>/<export>` for a package export).
+It never depends on where the file lives or where bcode runs, so moving the file or deploying
+bcode elsewhere keeps the binding's position. Configuration can add bindings to any workflow
+with the same fields plus `workflow`; a configured binding must not reuse a name the
+workflow's own bindings use.
+
+The `input` expression reads two variables:
+
+| Variable | Holds |
+|---|---|
+| `event` | The event's payload; each kind below lists what it puts there. |
+| `trigger` | `binding`, `workflow`, `kind` and `event_id`. |
+
+`input` and `params` are not in scope; validation reports any other variable, an expression
+that does not compile, an unknown kind (a warning: the binding validates but does not start
+until a plugin provides the kind), and configuration that does not match the kind. The run
+input must still match the workflow's `input` schema. An event whose mapping fails, or whose
+input the schema rejects, is consumed without a run, and the binding's status shows why.
+
+### `manual`
+
+Marks a workflow as launched by hand: `/workflows`, `bcode workflows run`, or agent tools. It
+takes no configuration and produces no events.
+
+### `cron`
+
+A durable schedule.
+
+```yaml
+triggers:
+  - kind: cron
+    config:
+      schedule: "*/15 9-17 * * MON-FRI"
+      timezone: America/New_York
+      missed: all
+      max_catch_up: 4
+```
+
+| Config | Meaning |
+|---|---|
+| `schedule` | Required. Five fields (minute, hour, day of month, month, day of week), or six with seconds first. Ranges, steps, lists, names (`MON`, `JAN`), `L`, `W` and `#` are supported. |
+| `timezone` | IANA zone the schedule is read in, such as `Europe/Berlin`; UTC by default. |
+| `missed` | What happens to ticks that passed while no daemon ran the binding: `skip`, `latest` (default) or `all`. |
+| `max_catch_up` | The most missed ticks `all` fires, newest kept (default 10, at most 1000). |
+| `grace_ms` | How late a tick may fire and still count as on time (default 60000). |
+
+The binding's cursor is the last tick it handled. When a daemon starts the binding it looks at
+the ticks since then:
+
+* the newest one fires as usual when it is no older than `grace_ms`;
+* the others, and the newest when it is older, are missed: `skip` drops them, `latest` fires
+  only the newest, and `all` fires each, oldest first, up to `max_catch_up`.
+
+A binding's first start records the current time, so ticks before the binding existed are
+never missed. Each tick's event identity is its UTC time, such as `2026-01-01T03:00:00Z`.
+`event` holds `scheduled_at` (in the schedule's timezone), `scheduled_at_ms`, `fired_at_ms`,
+`missed` and `schedule`.
+
+### `signal`
+
+Named events from outside. `bcode workflows signal <name> --json '<payload>'` emits one; its
+payload becomes `event`. Each event carries an identity chosen by the sender, and sending the
+same identity again returns the run it started instead of starting another.
+
+| Config | Meaning |
+|---|---|
+| `name` | The signal name; defaults to the binding's name. Several bindings may share a name, and a signal sent under it reaches each of them. A binding can also be addressed by its identity, `<workflow>#<name>`. |
+| `webhook` | Accept webhook deliveries (default `false`). |
+| `require_verified_token` | Refuse webhook deliveries whose token the daemon did not verify (default `true`). |
+
+Webhooks arrive through an opt-in, token-authenticated HTTP listener in the daemon; exposing it
+beyond the machine (a tunnel or proxy) is up to you. A delivery's event identity is the
+sender's delivery identity (such as `X-GitHub-Delivery`), or a hash of its content when there
+is none, so redeliveries find their run. `event` holds `body` (parsed JSON, or the text),
+`headers` (a forwarded subset, lowercase names), `content_type` and `token_verified`.
+
+### File and repository triggers
+
+`fs` and `git` triggers are provided by the git plugin, on top of its file and repository
+watcher. They use the same bindings: a long-running watcher coalesces bursts of changes into
+one event, and its cursor is a position such as a commit sha or a change sequence number, so a
+restarted daemon picks up exactly where the last one stopped. Until the plugin is installed,
+bindings of these kinds validate with a warning and do not start.
+
+### Delivery guarantees
+
+* **Exactly-once admission.** An event's run is admitted with the idempotency key
+  `trigger/<binding>/<event_id>`, and the binding's cursor moves to the event's position in the
+  same transaction. A crash before that transaction loses neither: the trigger restarts from
+  the old position and produces the event again. A crash after it leaves both durable: the
+  trigger resumes past the event, and an event produced again anyway finds its existing run.
+* **One owner per binding.** Daemons sharing a store take a lease per binding, so one daemon at
+  a time runs each trigger; another takes over when the holder stops or its lease expires.
+  A daemon that lost a binding can neither admit runs for it nor move its cursor. Signals and
+  webhooks need no lease: any daemon accepts them, and the idempotency key keeps them
+  exactly-once.
+* **Supervision.** A trigger that fails is restarted with exponential backoff; the backoff
+  starts over once it admits an event again. Each binding reports its health (running, on
+  standby behind another daemon, backing off, failed, finished), its cursor, its last event
+  and its diagnostics.
 
 ## Discovery
 

@@ -1,0 +1,24 @@
+# Run the tests every night at 03:00 Berlin time, and whenever someone launches it.
+name = "nightly-check"
+description = "Run the test suite on a schedule and report whether it passed"
+output_from = "{'passed': steps.test.output.exit_code == 0, 'scheduled_at': input.scheduled_at}"
+
+[input]
+type = "object"
+properties = { scheduled_at = { type = "string" } }
+
+# A daemon that was down at 03:00 runs the newest missed night once when it is back.
+[[triggers]]
+name = "nightly"
+kind = "cron"
+config = { schedule = "0 3 * * *", timezone = "Europe/Berlin", missed = "latest" }
+input = "{'scheduled_at': event.scheduled_at}"
+
+[[triggers]]
+kind = "manual"
+
+[[steps]]
+key = "test"
+kind = "shell.exec"
+timeout = "1h"
+config = { command = "cargo test --workspace" }

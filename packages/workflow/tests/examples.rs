@@ -2,11 +2,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use bcode_workflow::CelEvaluator;
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
-use bcode_workflow::models::{Catalog, DiscoveryRoot, Format, Readiness, RootKind, Severity};
+use bcode_workflow::models::{
+    Catalog, DiscoveryRoot, Format, Readiness, RootKind, Severity, TriggerEventOutcome,
+};
 use bcode_workflow::representation::{self, Document};
+use bcode_workflow::{CelEvaluator, Engine, EngineConfig, MemoryStorage};
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/workflows")
@@ -49,8 +52,10 @@ fn every_example_is_ready() {
         [
             "approval",
             "compose",
+            "deploy-on-push",
             "hello",
             "loop-until-done",
+            "nightly-check",
             "parallel-review",
             "release/changelog",
             "release/tag",
@@ -133,4 +138,39 @@ fn the_format_trio_is_one_definition() {
     assert_eq!(documents[0].workflow, documents[2].workflow);
     assert_eq!(documents[0].hash(), documents[1].hash());
     assert_eq!(documents[0].hash(), documents[2].hash());
+}
+
+#[tokio::test]
+async fn example_triggers_bind_and_admit_events() {
+    let engine = Engine::builder(
+        Arc::new(MemoryStorage::new()),
+        EngineConfig::new("examples"),
+    )
+    .build();
+    let diagnostics = engine
+        .bind_catalog_triggers(&catalog(), &[])
+        .await
+        .expect("bind");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let ids: Vec<String> = engine
+        .trigger_bindings()
+        .into_iter()
+        .map(|bound| bound.id.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "deploy-on-push#push",
+            "nightly-check#manual",
+            "nightly-check#nightly"
+        ]
+    );
+    let emitted = engine
+        .emit_trigger_event("deploy", "push-1", serde_json::json!({ "ref": "main" }))
+        .await
+        .expect("signal");
+    assert!(matches!(
+        emitted[0].outcome,
+        TriggerEventOutcome::Admitted { .. }
+    ));
 }

@@ -1,0 +1,26 @@
+# Deploy the pushed ref when a push webhook arrives, or when someone runs
+# `bcode workflows signal deploy --json '{"ref": "main"}'`.
+name: deploy-on-push
+description: Build and deploy a ref named by a webhook or a signal
+input:
+  type: object
+  required: [ref]
+  properties:
+    ref: {type: string}
+triggers:
+  - name: push
+    kind: signal
+    config: {name: deploy, webhook: true}
+    # Webhook events carry the request body; signals carry the JSON they were sent with.
+    input: "{'ref': has(event.body) ? event.body.ref : event.ref}"
+steps:
+  - key: build
+    kind: shell.exec
+    input: "{'ref': input.ref}"
+    config: {command: ./build}
+  - key: deploy
+    kind: shell.exec
+    needs: build
+    input: "{'ref': input.ref}"
+    config: {command: ./deploy}
+output_from: "{'deployed': input.ref}"
