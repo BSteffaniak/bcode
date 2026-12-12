@@ -1046,9 +1046,14 @@ pub(crate) fn capabilities() -> HarnessCapabilities {
         resume: constrained(
             "Exact binding and ACP sessionId via session/resume without history replay; requires matching native CLI version",
         ),
-        steering: constrained(
-            "NextTurn admitted only after the previous foreground prompt completes with no pending permission callback; mid-turn steer unsupported",
-        ),
+        // ACP has no mid-turn input: a running prompt cannot be steered. Next-turn input is
+        // admitted only after the foreground prompt completes (see `submit`).
+        steering: HarnessCapability {
+            support: HarnessSupportLevel::Unsupported,
+            constraints: vec![
+                "ACP has no mid-turn input; queue a follow-up for after the running prompt completes".to_owned(),
+            ],
+        },
         approval: constrained("Exact generation ACP session/request_permission callback"),
         questions: unsupported(),
         assistance: unsupported(),
@@ -1181,6 +1186,10 @@ mod tests {
             declared.background_continuation.support,
             HarnessSupportLevel::Unsupported
         );
+        // `submit` rejects every steer placement, so the host must refuse mid-turn input
+        // before delivery instead of routing it here; the reason is shown to the user.
+        assert_eq!(declared.steering.support, HarnessSupportLevel::Unsupported);
+        assert_eq!(declared.steering.constraints.len(), 1);
     }
 }
 

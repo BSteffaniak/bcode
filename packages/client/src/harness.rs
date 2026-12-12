@@ -36,15 +36,74 @@ fn composer_placement(
             })
         }
         (true, _) => Err(ClientError::Protocol(
-            "Steering requires an exact native turn ID; select a turn or queue a follow-up".into(),
+            "Cannot steer yet: the running native turn has no observed turn ID; nothing was sent"
+                .into(),
         )),
+    }
+}
+
+/// Plugin-declared steering support decides whether mid-turn input may be routed. Supported
+/// and constrained steering reach the plugin, which enforces its own native constraints;
+/// anything else is refused before delivery with the plugin's stated limitation.
+fn steering_admission(
+    capability: &bcode_harness_models::HarnessCapability,
+) -> Result<(), ClientError> {
+    match capability.support {
+        HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained => Ok(()),
+        HarnessSupportLevel::Unsupported | HarnessSupportLevel::Unknown => {
+            let mut message = String::from("This harness cannot steer a running turn");
+            if !capability.constraints.is_empty() {
+                let _ = write!(message, " ({})", capability.constraints.join("; "));
+            }
+            message.push_str("; nothing was sent");
+            Err(ClientError::Protocol(message))
+        }
     }
 }
 
 #[cfg(test)]
 mod steering_tests {
-    use super::composer_placement;
-    use bcode_harness_models::HarnessPlacement;
+    use super::{composer_placement, steering_admission};
+    use bcode_harness_models::{HarnessCapability, HarnessPlacement, HarnessSupportLevel};
+
+    fn capability(support: HarnessSupportLevel, constraint: Option<&str>) -> HarnessCapability {
+        HarnessCapability {
+            support,
+            constraints: constraint.into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    #[test]
+    fn supported_and_constrained_steering_are_routed_to_the_plugin() {
+        assert!(steering_admission(&capability(HarnessSupportLevel::Supported, None)).is_ok());
+        assert!(
+            steering_admission(&capability(
+                HarnessSupportLevel::Constrained,
+                Some("Expected native turn ID required"),
+            ))
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn harnesses_that_cannot_steer_are_refused_with_their_declared_reason() {
+        for support in [
+            HarnessSupportLevel::Unsupported,
+            HarnessSupportLevel::Unknown,
+        ] {
+            let refusal =
+                steering_admission(&capability(support, Some("mid-turn steer unsupported")))
+                    .unwrap_err()
+                    .to_string();
+            assert!(refusal.contains("cannot steer a running turn"), "{refusal}");
+            assert!(refusal.contains("mid-turn steer unsupported"), "{refusal}");
+            assert!(!refusal.contains("turn ID"), "{refusal}");
+        }
+        let bare = steering_admission(&capability(HarnessSupportLevel::Unsupported, None))
+            .unwrap_err()
+            .to_string();
+        assert!(bare.contains("cannot steer a running turn"), "{bare}");
+    }
 
     #[test]
     fn explicit_steering_never_becomes_next_turn_input() {
@@ -567,15 +626,13 @@ impl BcodeClient {
         let Some(snapshot) = self.managed_session_binding(session_id).await? else {
             return Ok(None);
         };
-        let placement = composer_placement(steering, expected_native_turn_id)?;
         if steering {
             if matches!(
                 snapshot.target,
                 bcode_harness_models::HarnessSessionTarget::Prepared(_)
             ) {
                 return Err(ClientError::Protocol(
-                    "Steering requires a confirmed native session; queue a follow-up instead"
-                        .into(),
+                    "Steering requires a confirmed native session; nothing was sent".into(),
                 ));
             }
             let inspected = self
@@ -594,15 +651,16 @@ impl BcodeClient {
                     },
                 )
                 .await?;
-            if !matches!(inspected.kind, HarnessServiceResponseKind::Inspection(ref inspection)
-                if inspection.capabilities.steering.support == HarnessSupportLevel::Supported)
-            {
+            let HarnessServiceResponseKind::Inspection(inspection) = &inspected.kind else {
                 return Err(ClientError::Protocol(
-                    "This harness does not support exact steering; queue a follow-up instead"
+                    "Could not confirm this harness can steer a running turn; nothing was sent"
                         .into(),
                 ));
-            }
+            };
+            steering_admission(&inspection.capabilities.steering)?;
         }
+        // Capability first, so a harness that can never steer is not told to find a turn ID.
+        let placement = composer_placement(steering, expected_native_turn_id)?;
         let call = submission_call(
             snapshot.instance,
             snapshot.target.clone(),

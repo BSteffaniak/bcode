@@ -116,9 +116,16 @@ In a managed TUI conversation, Enter or Send starts an ordinary turn when idle. 
 foreground work it requests steering using the observed native turn ID. `/native composer
 steer <native-turn>` selects an explicit target; `/native composer next` selects next-turn
 input. **Queue as follow-up** (default Ctrl+Shift+Enter) always requests next-turn input,
-even with a steering target selected. Without an exact target or full steering support,
-steering is refused before delivery and the draft remains editable. A constrained harness
-cannot guarantee the expected turn and does not silently receive the text as a follow-up.
+even with a steering target selected.
+
+Whether a running turn can be steered is the harness plugin's declaration. Supported and
+constrained steering are routed to the plugin, which enforces its own native constraint (for
+example, Codex steers only the exact expected native turn ID, and the native app-server
+rejects input for any other turn). A harness that declares steering unsupported (Claude Code, and Antigravity, whose
+ACP transport has no mid-turn input) is refused before delivery with the plugin's stated
+reason. Steering without an observed native turn ID is likewise refused. Every refusal keeps
+the draft in the composer and offers **Queue as follow-up** or interrupting the turn (default
+Esc). Steering is never silently turned into a follow-up.
 
 Next-turn input that arrives while a native foreground turn is running, or while earlier input
 still waits, is held with the session (`native_input_queue` in the session database) instead

@@ -25,11 +25,15 @@ pub(super) fn submission(
     binding
         .validate_owner(&proposed.session_id, proposed.generation)
         .map_err(|_| ManagedHarnessError::StaleOwner)?;
+    // Constrained steering is routed: the plugin enforces its own native constraints (for
+    // example an exact expected native turn) and rejects before delivery. Steering is never
+    // silently reinterpreted as next-turn input.
     if matches!(proposed.placement, HarnessPlacement::Steer { .. })
-        && capabilities.steering.support != HarnessSupportLevel::Supported
+        && !matches!(
+            capabilities.steering.support,
+            HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained
+        )
     {
-        // Constrained support requires a separate host-admitted constraint evaluator.
-        // Do not silently reinterpret steering as next-turn input.
         return Err(ManagedHarnessError::Unsupported);
     }
     Ok(())
@@ -241,10 +245,15 @@ mod tests {
             expected_native_turn_id: "turn".into(),
         };
         assert!(submission(&binding(), &capabilities, &input).is_ok());
+        capabilities.steering.support = HarnessSupportLevel::Constrained;
+        capabilities.steering.constraints = vec!["expected native turn required".into()];
+        assert!(
+            submission(&binding(), &capabilities, &input).is_ok(),
+            "constrained steering reaches the plugin, which enforces its constraint"
+        );
         for support in [
             HarnessSupportLevel::Unsupported,
             HarnessSupportLevel::Unknown,
-            HarnessSupportLevel::Constrained,
         ] {
             capabilities.steering.support = support;
             capabilities.steering.constraints = vec!["native version gate".into()];

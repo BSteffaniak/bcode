@@ -16,6 +16,7 @@ struct Store {
     owner: HarnessOwner,
     prepared: bool,
     interrupt_support: HarnessSupportLevel,
+    steering_support: HarnessSupportLevel,
     revocations: Arc<AtomicUsize>,
     claims: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     completed: Arc<Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
@@ -34,6 +35,7 @@ impl Store {
             },
             prepared: false,
             interrupt_support: HarnessSupportLevel::Supported,
+            steering_support: HarnessSupportLevel::Supported,
             revocations: Arc::default(),
             claims: Arc::default(),
             completed: Arc::default(),
@@ -118,7 +120,14 @@ impl Store {
                 model_switch: bcode_harness_models::HarnessCapability::unsupported(),
                 permission_mode: bcode_harness_models::HarnessCapability::unsupported(),
                 resume: cap.clone(),
-                steering: cap.clone(),
+                steering: HarnessCapability {
+                    support: self.steering_support,
+                    constraints: if self.steering_support == HarnessSupportLevel::Constrained {
+                        vec!["Plugin-enforced steering constraint".into()]
+                    } else {
+                        vec![]
+                    },
+                },
                 approval: cap.clone(),
                 questions: cap.clone(),
                 assistance: cap.clone(),
@@ -619,6 +628,137 @@ async fn stale_owner_and_generation_do_not_reach_native_transport() {
         ManagedHarnessError::StaleOwner
     );
     assert_eq!(native.0.load(Ordering::SeqCst), 0);
+}
+
+/// Fake plugin that enforces its own steering constraint: it accepts a steer only for the
+/// running native turn it can name, and never treats a refused steer as next-turn input.
+#[derive(Clone, Default)]
+struct SteeringPlugin {
+    steerable_turn: Option<&'static str>,
+    delivered: Arc<Mutex<Vec<HarnessPlacement>>>,
+}
+impl ManagedHarnessTransport for SteeringPlugin {
+    async fn invoke(
+        &self,
+        request: &HarnessRequest,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        tokio::task::yield_now().await;
+        let HarnessRequestKind::Submit { submission, .. } = &request.kind else {
+            return Err(ManagedHarnessError::Invalid);
+        };
+        let kind = match &submission.placement {
+            HarnessPlacement::Steer {
+                expected_native_turn_id,
+            } if Some(expected_native_turn_id.as_str()) == self.steerable_turn => {
+                self.delivered
+                    .lock()
+                    .unwrap()
+                    .push(submission.placement.clone());
+                HarnessServiceResponseKind::Receipt(HarnessReceipt {
+                    submission_id: submission.submission_id.clone(),
+                    attempt_id: submission.attempt_id.clone(),
+                    session_id: submission.session_id.clone(),
+                    generation: submission.generation,
+                    state: HarnessDeliveryState::NativeAccepted,
+                    native_request_id: Some("native-request".into()),
+                })
+            }
+            _ => HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported),
+        };
+        Ok(HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: HarnessOperation::Submit,
+            kind,
+        })
+    }
+}
+
+fn steer(owner: &HarnessOwner, id: &str, turn: &str) -> HarnessSubmission {
+    HarnessSubmission {
+        submission_id: id.into(),
+        placement: HarnessPlacement::Steer {
+            expected_native_turn_id: turn.into(),
+        },
+        ..input(owner)
+    }
+}
+
+#[tokio::test]
+async fn declared_steering_is_routed_and_the_plugin_enforces_its_constraint() {
+    // Supported, and constrained to an exact native turn (Codex-style).
+    for support in [
+        HarnessSupportLevel::Supported,
+        HarnessSupportLevel::Constrained,
+    ] {
+        let mut store = Store::new();
+        store.steering_support = support;
+        let owner = store.owner.clone();
+        let plugin = SteeringPlugin {
+            steerable_turn: Some("turn-7"),
+            ..SteeringPlugin::default()
+        };
+        let runtime = ManagedHarnessRuntime::new(store, plugin.clone());
+        let accepted = runtime
+            .submit(&owner, steer(&owner, "steer", "turn-7"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            accepted.kind,
+            HarnessServiceResponseKind::Receipt(HarnessReceipt {
+                state: HarnessDeliveryState::NativeAccepted,
+                ..
+            })
+        ));
+        let mismatched = runtime
+            .submit(&owner, steer(&owner, "stale-steer", "turn-6"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            mismatched.kind,
+            HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported)
+        ));
+        assert_eq!(plugin.delivered.lock().unwrap().len(), 1);
+    }
+
+    // Constrained, but the plugin has no mid-turn input: it refuses, nothing is queued.
+    let mut store = Store::new();
+    store.steering_support = HarnessSupportLevel::Constrained;
+    let owner = store.owner.clone();
+    let plugin = SteeringPlugin::default();
+    let runtime = ManagedHarnessRuntime::new(store, plugin.clone());
+    let refused = runtime
+        .submit(&owner, steer(&owner, "steer", "turn-7"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        refused.kind,
+        HarnessServiceResponseKind::Failure(HarnessFailure::Unsupported)
+    ));
+    assert!(plugin.delivered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn undeclared_steering_never_reaches_the_plugin() {
+    for support in [
+        HarnessSupportLevel::Unsupported,
+        HarnessSupportLevel::Unknown,
+    ] {
+        let mut store = Store::new();
+        store.steering_support = support;
+        let owner = store.owner.clone();
+        let native = LostAck::default();
+        let runtime = ManagedHarnessRuntime::new(store.clone(), native.clone());
+        assert_eq!(
+            runtime
+                .submit(&owner, steer(&owner, "steer", "turn-7"))
+                .await
+                .unwrap_err(),
+            ManagedHarnessError::Unsupported
+        );
+        assert_eq!(native.0.load(Ordering::SeqCst), 0);
+        assert!(store.claims.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

@@ -520,7 +520,7 @@ async fn managed_submit_message(
                 (request.submission_id.0.clone(), request.attempt_id.clone()),
                 text, request.placement == PromptPlacement::Steering,
                 request.expected_native_turn_id.clone(),
-            ).await?;
+            ).await.map_err(|error| with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref()))?;
             if Some(retained.target().1) != generation {
                 return Err(ClientError::Protocol("Managed generation changed during preparation; no input sent".into()));
             }
@@ -593,6 +593,16 @@ pub struct ManagedSlashContext {
     current_agent_id: String,
     reasoning_display_mode: bcode_config::TuiThinkingMode,
     reasoning_visible: bool,
+}
+
+/// A refused steer sent nothing; tell the user what they can do instead.
+fn with_steering_refusal_hint(error: ClientError, hint: Option<&str>) -> ClientError {
+    match (error, hint) {
+        (ClientError::Protocol(reason), Some(hint)) => {
+            ClientError::Protocol(format!("{reason}. {hint}"))
+        }
+        (error, _) => error,
+    }
 }
 
 async fn request_native_interrupt(
@@ -871,6 +881,8 @@ pub struct SubmitMessageRequest {
     pub managed_only: bool,
     /// Explicit native turn selected by the user, never inferred from assistant text.
     pub expected_native_turn_id: Option<String>,
+    /// Alternatives appended when a native steer is refused before delivery.
+    pub steering_refusal_hint: Option<String>,
     /// Existing session, if already attached.
     pub session_id: Option<SessionId>,
     /// Working directory to use when creating a draft session.
@@ -4391,7 +4403,10 @@ async fn submit_message(
             request.placement == PromptPlacement::Steering,
             request.expected_native_turn_id.clone(),
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref())
+        })?;
     if let Some(managed) = prepared {
         request.managed = Some(managed);
         request.managed_only = true;

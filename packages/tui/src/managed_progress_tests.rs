@@ -473,9 +473,9 @@ fn managed_steering_requires_evidence_and_never_overrides_follow_up() {
     assert_eq!(send(&mut chat, Steering), Some((FollowUp, None)));
     chat.app
         .absorb_session_event(&session.claimed("first", "first input"));
-    assert_eq!(send(&mut chat, Steering), None);
-    assert_eq!(chat.app.composer().text(), "adjust this");
-    assert!(chat.app.status().contains("Queue as follow-up"));
+    // Without an observed turn the steer is still a steer: the client refuses it before
+    // delivery with the harness's own reason. It never silently becomes a follow-up.
+    assert_eq!(send(&mut chat, Steering), Some((Steering, None)));
     chat.app.absorb_session_event(&session.page(vec![
         HarnessObservationKind::SubmissionAccepted {
             submission_id: "first".into(),
@@ -497,6 +497,51 @@ fn managed_steering_requires_evidence_and_never_overrides_follow_up() {
             native_turn_id: "native-7".into(),
         }]));
     assert_eq!(send(&mut chat, Steering), Some((FollowUp, None)));
+}
+
+#[test]
+fn a_refused_managed_steer_offers_follow_up_and_interrupt_with_effective_keys() {
+    use bcode_ipc::PromptPlacement::{FollowUp, Steering};
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let keymap = crate::keymap::BmuxKeyMap::from_config(&bcode_config::BcodeConfig::default().tui);
+    chat.app
+        .set_effective_keymap(std::sync::Arc::new(keymap.registry().clone()));
+    chat.app
+        .absorb_session_event(&session.claimed("first", "first input"));
+    let hint = |chat: &mut crate::session_flow::ActiveChat, placement| {
+        chat.app.replace_composer_with("adjust this");
+        chat.app.stage_submission();
+        crate::composer_flow::stage_session_message(
+            std::path::Path::new("."),
+            crate::TuiLaunchOptions::default(),
+            chat,
+            placement,
+        );
+        chat.pending_effects
+            .drain_runtime()
+            .0
+            .into_iter()
+            .find_map(|entry| match entry.effect {
+                crate::effects::TuiEffect::SubmitMessage { request } => {
+                    Some(request.steering_refusal_hint)
+                }
+                _ => None,
+            })
+            .expect("staged request")
+    };
+    let steer = hint(&mut chat, Steering).expect("steer carries refusal alternatives");
+    assert!(
+        steer.contains("Queue as follow-up (ctrl+shift+enter)"),
+        "{steer}"
+    );
+    assert!(steer.contains("interrupt the turn (escape"), "{steer}");
+    assert!(!steer.contains("/native composer steer"), "{steer}");
+    assert_eq!(hint(&mut chat, FollowUp), None);
+    drop(chat);
 }
 
 #[test]

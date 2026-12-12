@@ -161,33 +161,44 @@ impl NativeComposerTurn {
     }
 }
 
+/// Steering while a native turn runs is never converted into a follow-up. Without an
+/// observed turn ID the steer still goes to the client, which refuses it before delivery with
+/// the harness's own reason (it may be unable to steer at all).
 fn managed_placement(
     chat: &ActiveChat,
     requested: bcode_ipc::PromptPlacement,
-) -> Result<(bcode_ipc::PromptPlacement, Option<String>), &'static str> {
+) -> (bcode_ipc::PromptPlacement, Option<String>) {
     use bcode_harness_models::HarnessPlacement;
     use bcode_ipc::PromptPlacement::{FollowUp, Steering};
     let composer = &chat.app.managed_composer;
     if requested == FollowUp {
-        return Ok((FollowUp, None));
+        return (FollowUp, None);
     }
     let turn = match &composer.placement {
-        Some(HarnessPlacement::NextTurn) => return Ok((FollowUp, None)),
+        Some(HarnessPlacement::NextTurn) => return (FollowUp, None),
         Some(HarnessPlacement::Steer {
             expected_native_turn_id,
-        }) => expected_native_turn_id,
-        None if chat.app.managed_execution_session().is_none() => return Ok((requested, None)),
+        }) => Some(expected_native_turn_id.clone()),
+        None if chat.app.managed_execution_session().is_none() => return (requested, None),
         None => match &composer.turn {
-            NativeComposerTurn::Idle => return Ok((FollowUp, None)),
-            NativeComposerTurn::Exact(turn) => turn,
-            NativeComposerTurn::Untargeted => {
-                return Err(
-                    "Cannot steer without a native turn ID. Use Queue as follow-up or /native composer steer <turn>.",
-                );
-            }
+            NativeComposerTurn::Idle => return (FollowUp, None),
+            NativeComposerTurn::Exact(turn) => Some(turn.clone()),
+            NativeComposerTurn::Untargeted => None,
         },
     };
-    Ok((Steering, Some(turn.clone())))
+    (Steering, turn)
+}
+
+/// What the user can do instead when a native steer is refused, with effective key bindings.
+fn steering_refusal_hint(chat: &ActiveChat) -> String {
+    use super::keymap::BmuxAction;
+    format!(
+        "Draft kept: Queue as follow-up ({}) or interrupt the turn ({})",
+        chat.app
+            .shortcut_hint("chat", BmuxAction::InputSubmitFollowUp.id()),
+        chat.app
+            .shortcut_hint("chat", BmuxAction::AppInterrupt.id()),
+    )
 }
 
 pub fn stage_session_message(
@@ -233,14 +244,11 @@ pub fn stage_session_message(
         } else {
             (None, None, None)
         };
-    let (placement, expected_native_turn_id) = match managed_placement(chat, placement) {
-        Ok(placement) => placement,
-        Err(reason) => {
-            chat.app.restore_pending_submission(&message);
-            chat.app.set_status(reason.into());
-            return false;
-        }
-    };
+    let (placement, expected_native_turn_id) = managed_placement(chat, placement);
+    let steering_refusal_hint = (placement == bcode_ipc::PromptPlacement::Steering
+        && (chat.app.managed_execution_session().is_some()
+            || chat.app.managed_composer.placement.is_some()))
+    .then(|| steering_refusal_hint(chat));
     // A native agent learns the conversation's Bcode agent with the next message after it
     // changes, and again after it summarized away the earlier announcement.
     let native_agent_change = if chat.app.managed_execution_session().is_some() {
@@ -274,6 +282,7 @@ pub fn stage_session_message(
             managed_only,
             attempt_id: bcode_session_models::SessionId::new().to_string(),
             expected_native_turn_id,
+            steering_refusal_hint,
             submission_id,
             session_id,
             launch_working_directory: launch_working_directory.to_path_buf(),
