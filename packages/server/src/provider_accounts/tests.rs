@@ -644,3 +644,6 @@ async fn assert_unavailable_credentials(
         Some("go")
     );
 }
+
+#[cfg(unix)]
+mod daemon_lifecycle;
