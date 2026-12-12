@@ -41,7 +41,7 @@ pub struct AuthPoolPickerApp {
     routing: usize,
     scope: usize,
     duration: usize,
-    fallbacks: std::collections::BTreeSet<AccountId>,
+    fallbacks: Vec<AccountId>,
     pending: Option<AccountAction>,
     list: bmux_tui_components::selectable_list::SelectableListState,
 }
@@ -72,7 +72,7 @@ impl AuthPoolPickerApp {
             routing: 0,
             scope: 0,
             duration: 0,
-            fallbacks: std::collections::BTreeSet::new(),
+            fallbacks: Vec::new(),
             pending: None,
             list,
         }
@@ -100,18 +100,22 @@ impl AuthPoolPickerApp {
             )
     }
 
+    fn identity(&self, id: &AccountId) -> String {
+        format!("{} ({} / {})", self.name(id), id.provider_id, id.profile)
+    }
+
     #[must_use]
     /// Human-readable selection policy, distinct from usage and readiness.
     pub fn route_label(&self, route: &AccountRoute) -> String {
         match route {
             AccountRoute::FollowConfiguration => "Follow configuration".to_owned(),
-            AccountRoute::Only { account } => format!("{} · only account", self.name(account)),
+            AccountRoute::Only { account } => format!("{} · only account", self.identity(account)),
             AccountRoute::Prefer {
                 account,
                 alternatives,
             } => format!(
                 "{} · fallback: {}",
-                self.name(account),
+                self.identity(account),
                 self.alternative_names(alternatives)
             ),
         }
@@ -123,7 +127,7 @@ impl AuthPoolPickerApp {
         }
         alternatives
             .iter()
-            .map(|id| format!("{} ({} / {})", self.name(id), id.provider_id, id.profile))
+            .map(|id| self.identity(id))
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -155,11 +159,7 @@ impl AuthPoolPickerApp {
         let route = match self.routing {
             1 => AccountRoute::Prefer {
                 account,
-                alternatives: self
-                    .alternatives()
-                    .into_iter()
-                    .filter(|id| self.fallbacks.contains(id))
-                    .collect(),
+                alternatives: self.fallbacks.clone(),
             },
             2 => AccountRoute::FollowConfiguration,
             _ => AccountRoute::Only { account },
@@ -335,10 +335,13 @@ impl AuthPoolPickerApp {
                         &mut self.scope
                     };
                     *value = (*value + delta) % 3;
-                } else if let Some(id) = self.alternatives().get(self.field - 2).cloned()
-                    && !self.fallbacks.remove(&id)
-                {
-                    self.fallbacks.insert(id);
+                } else if let Some(id) = self.alternatives().get(self.field - 2).cloned() {
+                    // The route contract tries alternatives in the user's selection order.
+                    if let Some(index) = self.fallbacks.iter().position(|entry| entry == &id) {
+                        self.fallbacks.remove(index);
+                    } else {
+                        self.fallbacks.push(id);
+                    }
                 }
             }
             Some("tui.control.submit") => {
@@ -383,28 +386,27 @@ impl AuthPoolPickerApp {
         let Some(item) = self.selected() else {
             return Vec::new();
         };
-        let name = self.name(&item.account);
         let mut lines = vec![
-            format!("Use {name} ({})", item.account.profile),
+            if self.routing == 2 {
+                "Reset account routing".to_owned()
+            } else {
+                format!("Use {}", self.identity(&item.account))
+            },
             format!(
                 "{} Routing: {}",
                 if self.field == 0 { "›" } else { " " },
                 ["Only account", "Prefer account", "Follow configuration"][self.routing]
             ),
-            format!(
-                "Fallback alternatives: {}",
-                if self.routing == 1 {
-                    self.alternative_names(
-                        &self
-                            .alternatives()
-                            .into_iter()
-                            .filter(|id| self.fallbacks.contains(id))
-                            .collect::<Vec<_>>(),
-                    )
-                } else {
-                    "none".to_owned()
-                }
-            ),
+            if self.routing == 2 {
+                "Configuration determines the account and fallback policy.".to_owned()
+            } else if self.routing == 1 {
+                format!(
+                    "Fallback order: {}",
+                    self.alternative_names(&self.fallbacks)
+                )
+            } else {
+                "No fallback".to_owned()
+            },
             format!(
                 "{} Apply scope: {}",
                 if self.field == 1 { "›" } else { " " },
@@ -424,16 +426,15 @@ impl AuthPoolPickerApp {
                 lines.push(format!(
                     "{} [{}] {} ({}): fallback",
                     if self.field == index + 2 { "›" } else { " " },
-                    if self.fallbacks.contains(id) {
-                        "x"
-                    } else {
-                        " "
-                    },
+                    self.fallbacks
+                        .iter()
+                        .position(|entry| entry == id)
+                        .map_or_else(|| " ".to_owned(), |rank| (rank + 1).to_string()),
                     self.name(id),
                     id.profile
                 ));
             }
-            lines.push("Tab to an alternative; arrows include/exclude. Only checked alternatives are used.".to_owned());
+            lines.push("Tab to an alternative; arrows include/exclude. Only numbered alternatives are used, in selection order.".to_owned());
         }
         lines
     }
@@ -444,7 +445,7 @@ impl AuthPoolPickerApp {
         let Some(item) = self.selected() else {
             return vec![Line::from("No accounts configured.")];
         };
-        let name = self.name(&item.account);
+        let name = self.identity(&item.account);
         let lines = match self.page {
             Page::Use => self.use_lines(),
             Page::Pause => vec![
@@ -470,8 +471,7 @@ impl AuthPoolPickerApp {
             ],
             Page::Details => {
                 let mut details = vec![
-                    format!("{name} · {}", item.account.profile),
-                    format!("Provider: {}", item.account.provider_id),
+                    name,
                     format!("Pools: {}", item.pools.join(", ")),
                     format!("Pause: {:?}", item.pause),
                     format!("Readiness: {:?}", item.readiness),
@@ -506,11 +506,25 @@ impl AuthPoolPickerApp {
                 "Friendly label only; profile identity is unchanged.".to_owned(),
                 "Empty restores profile ID · Enter Save · Esc Cancel".to_owned(),
             ],
-            Page::Confirm => vec![
-                "Apply starting next turn?".to_owned(),
-                "The current turn continues with its frozen routing.".to_owned(),
-                "Model unchanged · Enter Confirm · Esc Cancel".to_owned(),
-            ],
+            Page::Confirm => {
+                let mut lines = vec!["Apply starting next turn?".to_owned()];
+                if let Some(AccountAction::Route(request)) = &self.pending {
+                    lines.push(self.route_label(&request.route));
+                    lines.push(if request.scope == AccountRoutingScope::Both {
+                        format!(
+                            "This session and new sessions using preset {}",
+                            self.snapshot
+                                .model_profile
+                                .as_deref()
+                                .unwrap_or("(none selected)")
+                        )
+                    } else {
+                        "This session only".to_owned()
+                    });
+                }
+                lines.push("Current turn and model unchanged.".to_owned());
+                lines
+            }
             Page::Accounts => Vec::new(),
         };
         lines.into_iter().map(Line::from).collect()
@@ -546,12 +560,7 @@ impl AuthPoolPickerApp {
                 } else {
                     ""
                 };
-                let identity = format!(
-                    "{} ({} / {})",
-                    self.name(&item.account),
-                    item.account.provider_id,
-                    item.account.profile
-                );
+                let identity = self.identity(&item.account);
                 let status = format!("{status} · {readiness}{last}");
                 if area.width < 60 {
                     vec![Line::from(identity), Line::from(status)]
@@ -643,6 +652,38 @@ pub mod tests {
             &Event::Key(KeyStroke::simple(key)),
             &super::super::keymap::BmuxKeyMap::from_config(&bcode_config::TuiConfig::default()),
         )
+    }
+
+    #[test]
+    fn fallback_priority_follows_selection_not_profile_sort_order() {
+        let mut data = snapshot();
+        let mut other = data.accounts[1].clone();
+        other.account.profile = "zulu".into();
+        data.accounts.push(other);
+        let mut app = AuthPoolPickerApp::new(data);
+        use KeyCode::{Enter, Right, Tab};
+        for key in [Enter, Right, Tab, Tab, Tab, Right, Tab, Tab, Tab, Right] {
+            assert!(matches!(press(&mut app, key), PickerOutcome::Continue));
+        }
+        let lines = app.form_lines();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.plain_text().contains("[1] Work (zulu)"))
+        );
+        let PickerOutcome::Apply(AccountAction::Route(request)) = press(&mut app, Enter) else {
+            panic!("expected route")
+        };
+        let AccountRoute::Prefer { alternatives, .. } = request.route else {
+            panic!("expected prefer")
+        };
+        assert_eq!(
+            alternatives,
+            vec![
+                app.snapshot.accounts[2].account.clone(),
+                app.snapshot.accounts[1].account.clone()
+            ]
+        );
     }
 
     #[test]
