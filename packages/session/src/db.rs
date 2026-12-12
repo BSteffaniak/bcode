@@ -2215,10 +2215,15 @@ impl SessionDb {
         }))
     }
 
-    async fn latest_summary_event_row(
-        &self,
-        event_type: &str,
-    ) -> SessionDbResult<Option<switchy::database::Row>> {
+    pub(crate) async fn model_revision(&self) -> SessionDbResult<u64> {
+        // Sequence zero is SessionCreated. No payload or projection replay is needed.
+        Ok(self
+            .latest_event_sequence("model_changed")
+            .await?
+            .unwrap_or_default())
+    }
+
+    async fn latest_event_sequence(&self, event_type: &str) -> SessionDbResult<Option<u64>> {
         let locator = self
             .db
             .select("events")
@@ -2235,7 +2240,16 @@ impl SessionDb {
         if matches!(locator.get("event_seq"), Some(DatabaseValue::Null)) {
             return Ok(None);
         }
-        let sequence = required_non_negative_u64(&locator, "event_seq")?;
+        required_non_negative_u64(&locator, "event_seq").map(Some)
+    }
+
+    async fn latest_summary_event_row(
+        &self,
+        event_type: &str,
+    ) -> SessionDbResult<Option<switchy::database::Row>> {
+        let Some(sequence) = self.latest_event_sequence(event_type).await? else {
+            return Ok(None);
+        };
         // Fetch by canonical primary key, retaining the type predicate. A vanished or
         // changed locator is damage/racing state, not evidence that the type is absent.
         let row = self

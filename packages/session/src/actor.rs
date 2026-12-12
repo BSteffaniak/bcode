@@ -884,9 +884,23 @@ impl SessionHandle {
         expected_generation: u64,
         activity_timestamp_ms: u64,
     ) -> Result<SessionEvent, SessionError> {
-        self.send(|reply| SessionCommand::AppendEventAtGeneration {
+        self.append_with_guard(
             kind,
-            expected_generation,
+            AppendGuard::Generation(expected_generation),
+            activity_timestamp_ms,
+        )
+        .await
+    }
+
+    pub(crate) async fn append_with_guard(
+        &self,
+        kind: SessionEventKind,
+        guard: AppendGuard,
+        activity_timestamp_ms: u64,
+    ) -> Result<SessionEvent, SessionError> {
+        self.send(|reply| SessionCommand::GuardedAppend {
+            kind,
+            guard,
             activity_timestamp_ms,
             reply,
         })
@@ -1436,6 +1450,10 @@ impl SessionHandle {
         .await?
     }
 
+    pub(crate) async fn model_revision(&self) -> Result<u64, SessionError> {
+        self.send(SessionCommand::ModelRevision).await?
+    }
+
     pub async fn current_runtime_selection(
         &self,
     ) -> Result<crate::SessionRuntimeSelection, SessionError> {
@@ -1587,7 +1605,13 @@ pub enum NativeInputQueueChange {
     List,
 }
 
+pub(crate) enum AppendGuard {
+    Generation(u64),
+    ModelRevision(u64),
+}
+
 enum SessionCommand {
+    ModelRevision(oneshot::Sender<Result<u64, SessionError>>),
     CompleteInteractionContinuation {
         interaction: Box<bcode_session_models::DurableInteractionOperation>,
         settlement: bcode_session_models::TurnContinuationSettlement,
@@ -1782,9 +1806,9 @@ enum SessionCommand {
         mutations: broadcast::Sender<crate::SessionMutationCommitted>,
         reply: oneshot::Sender<Result<Option<SessionEvent>, SessionError>>,
     },
-    AppendEventAtGeneration {
+    GuardedAppend {
         kind: SessionEventKind,
-        expected_generation: u64,
+        guard: AppendGuard,
         activity_timestamp_ms: u64,
         reply: oneshot::Sender<Result<SessionEvent, SessionError>>,
     },
@@ -2218,20 +2242,15 @@ impl SessionActor {
                     .await;
                 let _ = reply.send(result);
             }
-            SessionCommand::AppendEventAtGeneration {
+            SessionCommand::GuardedAppend {
                 kind,
-                expected_generation,
+                guard,
                 activity_timestamp_ms,
                 reply,
             } => {
                 let _ = reply.send(
-                    self.append_event_checked(
-                        kind,
-                        None,
-                        activity_timestamp_ms,
-                        Some(expected_generation),
-                    )
-                    .await,
+                    self.append_event_checked(kind, None, activity_timestamp_ms, Some(guard))
+                        .await,
                 );
             }
             SessionCommand::AppendToolInvocationResult {
@@ -2436,7 +2455,7 @@ impl SessionActor {
             | SessionCommand::ResolvePermissionBatch { .. }
             | SessionCommand::AppendEvent { .. }
             | SessionCommand::RecordChildTransition { .. }
-            | SessionCommand::AppendEventAtGeneration { .. }
+            | SessionCommand::GuardedAppend { .. }
             | SessionCommand::AppendToolInvocationResult { .. }
             | SessionCommand::AppendUserMessage { .. }
             | SessionCommand::Attach { .. }
@@ -3230,6 +3249,10 @@ impl SessionActor {
                     self.active_runtime_work().await
                 };
                 let _ = reply.send(result);
+                false
+            }),
+            SessionCommand::ModelRevision(reply) => Box::pin(async move {
+                let _ = reply.send(self.model_revision().await);
                 false
             }),
             SessionCommand::CurrentRuntimeSelection(reply) => Box::pin(async move {
@@ -4442,6 +4465,18 @@ impl SessionActor {
             .await
     }
 
+    async fn model_revision(&mut self) -> Result<u64, SessionError> {
+        if self.store.is_none() {
+            return Ok(self.state.memory_model_revision);
+        }
+        let id = self.state.summary.id;
+        let db = self
+            .existing_session_db()
+            .await?
+            .ok_or(SessionError::DbUnavailable(id))?;
+        Ok(db.model_revision().await?)
+    }
+
     const fn validate_append_generation(&self, expected: Option<u64>) -> Result<(), SessionError> {
         let current = self.state.next_sequence.saturating_sub(1);
         if let Some(expected) = expected
@@ -4456,22 +4491,40 @@ impl SessionActor {
         Ok(())
     }
 
+    async fn validate_append_guard(
+        &mut self,
+        guard: Option<AppendGuard>,
+    ) -> Result<(), SessionError> {
+        let session_id = self.state.summary.id;
+        match guard {
+            Some(AppendGuard::Generation(expected)) => {
+                self.validate_append_generation(Some(expected))?
+            }
+            Some(AppendGuard::ModelRevision(expected)) => {
+                let current = self.model_revision().await?;
+                if current != expected {
+                    return Err(SessionError::ModelRevisionConflict {
+                        session_id,
+                        expected,
+                        current,
+                    });
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     async fn append_event_checked(
         &mut self,
         kind: SessionEventKind,
         provenance: Option<SessionEventProvenance>,
         activity_timestamp_ms: u64,
-        expected_generation: Option<u64>,
+        guard: Option<AppendGuard>,
     ) -> Result<SessionEvent, SessionError> {
-        self.append_event_conditionally(
-            kind,
-            provenance,
-            activity_timestamp_ms,
-            expected_generation,
-            None,
-        )
-        .await?
-        .ok_or(SessionError::DbUnavailable(self.state.summary.id))
+        self.append_event_conditionally(kind, provenance, activity_timestamp_ms, guard, None)
+            .await?
+            .ok_or(SessionError::DbUnavailable(self.state.summary.id))
     }
 
     async fn record_child_transition(
@@ -4610,7 +4663,7 @@ impl SessionActor {
         mut kind: SessionEventKind,
         provenance: Option<SessionEventProvenance>,
         activity_timestamp_ms: u64,
-        expected_generation: Option<u64>,
+        guard: Option<AppendGuard>,
         child_transition: Option<(SessionId, bool)>,
     ) -> Result<Option<SessionEvent>, SessionError> {
         self.ensure_ownership()?;
@@ -4651,7 +4704,7 @@ impl SessionActor {
                     .prepare_harness_inventory_operation(operation, self.state.next_sequence)
                     .await?;
             }
-            self.validate_append_generation(expected_generation)?;
+            self.validate_append_guard(guard).await?;
             if self.child_transition_recorded(child_transition).await? {
                 return Ok(None);
             }
@@ -4698,7 +4751,7 @@ impl SessionActor {
             }
             event
         } else {
-            self.validate_append_generation(expected_generation)?;
+            self.validate_append_guard(guard).await?;
             let mut event = self.state.build_next_event(kind, event_timestamp_ms);
             event.provenance = provenance;
             event

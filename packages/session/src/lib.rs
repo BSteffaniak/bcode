@@ -550,6 +550,16 @@ pub enum SessionError {
         expected: u64,
         current: u64,
     },
+    /// A model selection was committed since the caller read the revision.
+    #[error("session model revision conflict: {session_id} expected={expected} current={current}")]
+    ModelRevisionConflict {
+        session_id: SessionId,
+        expected: u64,
+        current: u64,
+    },
+    /// A selection cannot use two different credential routes.
+    #[error("a model selection cannot specify both an account and an external binding")]
+    AmbiguousModelAccount,
     /// Turn admission metadata is invalid.
     #[error(transparent)]
     TurnAdmission(#[from] bcode_session_models::TurnAdmissionMetadataError),
@@ -1751,6 +1761,7 @@ impl SessionManager {
             clients: BTreeSet::new(),
             events: Some(Vec::new()),
             next_sequence: 0,
+            memory_model_revision: 0,
             event_count: 0,
             has_user_message: false,
             current_provider: None,
@@ -4231,6 +4242,137 @@ mod tests {
         assert_eq!(selection.external_auth_binding, None);
         restored.shutdown_catalog_updates().await;
         std::fs::remove_dir_all(root).expect("temp dir should clean up");
+    }
+
+    #[tokio::test]
+    async fn model_revision_tracks_unchecked_changes_but_not_other_events() {
+        let manager = SessionManager::default();
+        let id = manager
+            .create_session(None, test_working_directory())
+            .await
+            .expect("session")
+            .id;
+        let first = manager
+            .set_model_checked(id, "p".into(), "m".into(), None, Some("one".into()), 0)
+            .await
+            .expect("account");
+        manager
+            .append_assistant_message(id, "unrelated".into())
+            .await
+            .expect("message");
+        assert_eq!(
+            manager.session_model_revision(id).await.expect("revision"),
+            first
+        );
+        let second = manager
+            .set_model_checked(id, "p".into(), "m".into(), None, Some("two".into()), first)
+            .await
+            .expect("account only");
+        assert!(second > first);
+        let binding = manager
+            .append_model_changed_with_connection(
+                id,
+                "p".into(),
+                "m".into(),
+                bcode_session_models::ModelSelectionSource::UserExplicit,
+                Some("ab".repeat(32)),
+            )
+            .await
+            .expect("binding");
+        assert_eq!(
+            manager.session_model_revision(id).await.expect("revision"),
+            binding.sequence
+        );
+        assert!(
+            matches!(manager.set_model_checked(id, "p".into(), "other".into(), None, None, second).await, Err(SessionError::ModelRevisionConflict { expected, current, .. }) if expected == second && current == binding.sequence)
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_model_cas_has_one_winner_and_survives_reopen() {
+        let root = unique_temp_dir();
+        let manager = SessionManager::persistent(&root).expect("manager");
+        let id = manager
+            .create_session(None, test_working_directory())
+            .await
+            .expect("session")
+            .id;
+        manager.shutdown_catalog_updates().await;
+        drop(manager);
+        let store = SessionStore::new(&root);
+        let initial = store.session_model_revision(id).await.expect("initial");
+        assert_eq!(initial, 0);
+        let other = store.clone();
+        let (left, right) = tokio::join!(
+            store.set_model_checked(
+                id,
+                "p".into(),
+                "m".into(),
+                None,
+                Some("one".into()),
+                initial
+            ),
+            other.set_model_checked(
+                id,
+                "p".into(),
+                "m".into(),
+                None,
+                Some("two".into()),
+                initial
+            ),
+        );
+        let (revision, loser, account) = match (left, right) {
+            (Ok(revision), Err(error)) => (revision, error, "one"),
+            (Err(error), Ok(revision)) => (revision, error, "two"),
+            results => panic!("expected one committed selection: {results:?}"),
+        };
+        assert!(revision > initial);
+        assert!(
+            matches!(loser, SessionError::ModelRevisionConflict {session_id, expected, current} if session_id == id && expected == initial && current == revision)
+        );
+        drop(other);
+        drop(store);
+        let reopened = SessionManager::persistent(&root).expect("reopen");
+        assert_eq!(
+            reopened.session_model_revision(id).await.expect("revision"),
+            revision
+        );
+        assert_eq!(
+            reopened
+                .current_runtime_selection(id)
+                .await
+                .expect("selection")
+                .account_reference
+                .as_deref(),
+            Some(account)
+        );
+        let next = reopened
+            .set_model_checked(
+                id,
+                "p".into(),
+                "m".into(),
+                Some("ab".repeat(32)),
+                None,
+                revision,
+            )
+            .await
+            .expect("binding");
+        assert!(next > revision);
+        reopened.shutdown_catalog_updates().await;
+        drop(reopened);
+        let store = SessionStore::new(&root);
+        assert_eq!(
+            store
+                .session_model_revision(id)
+                .await
+                .expect("binding revision"),
+            next
+        );
+        assert!(
+            matches!(store.set_model_checked(id, "p".into(), "m".into(), None, None, revision).await, Err(SessionError::ModelRevisionConflict { current, .. }) if current == next)
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[tokio::test]

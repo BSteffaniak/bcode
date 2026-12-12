@@ -44,17 +44,14 @@ pub struct SessionStore {
     root: PathBuf,
     pub(crate) metrics: MetricsRegistry,
     lease_owner: SessionLeaseOwnerContext,
+    actors: std::sync::Arc<std::sync::OnceLock<crate::SessionManager>>,
 }
 
 impl SessionStore {
     /// Create an event store rooted at the provided directory.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self {
-            root: root.into(),
-            metrics: MetricsRegistry::default(),
-            lease_owner: SessionLeaseOwnerContext::default(),
-        }
+        Self::with_metrics(root, MetricsRegistry::default())
     }
 
     /// Create an event store rooted at the provided directory with metrics instrumentation.
@@ -64,7 +61,57 @@ impl SessionStore {
             root: root.into(),
             metrics,
             lease_owner: SessionLeaseOwnerContext::default(),
+            actors: std::sync::Arc::default(),
         }
+    }
+
+    // Clones share one actor registry. Give the executor a fresh store so it
+    // cannot hold a strong reference back to this manager.
+    fn manager(&self) -> &crate::SessionManager {
+        self.actors.get_or_init(|| {
+            crate::SessionManager::persistent_lazy_with_metrics_and_lease_owner(
+                self.root.clone(),
+                self.metrics.clone(),
+                self.lease_owner.clone(),
+            )
+        })
+    }
+
+    /// Read the most recent model-change sequence (zero if unset).
+    ///
+    /// # Errors
+    /// Returns session loading, actor, or storage errors.
+    pub async fn session_model_revision(
+        &self,
+        session_id: SessionId,
+    ) -> Result<u64, crate::SessionError> {
+        self.manager().session_model_revision(session_id).await
+    }
+
+    /// Compare and set the explicit model and credential route, returning its event sequence.
+    ///
+    /// # Errors
+    /// Returns `ModelRevisionConflict` on stale input, `AmbiguousModelAccount` for
+    /// competing routes, or session loading, ownership and persistence errors.
+    pub async fn set_model_checked(
+        &self,
+        session_id: SessionId,
+        provider: String,
+        model: String,
+        external_auth_binding: Option<String>,
+        account_reference: Option<String>,
+        expected_revision: u64,
+    ) -> Result<u64, crate::SessionError> {
+        self.manager()
+            .set_model_checked(
+                session_id,
+                provider,
+                model,
+                external_auth_binding,
+                account_reference,
+                expected_revision,
+            )
+            .await
     }
 
     /// Discover bounded session summaries for read-only aggregated catalog display.

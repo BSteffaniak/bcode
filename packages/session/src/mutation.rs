@@ -413,6 +413,65 @@ impl SessionManager {
         .await
     }
 
+    /// Latest canonical model-change sequence, or zero before any selection.
+    ///
+    /// # Errors
+    /// Returns session loading, actor, or storage errors.
+    pub async fn session_model_revision(&self, session_id: SessionId) -> Result<u64, SessionError> {
+        Box::pin(self.ensure_session_loaded(session_id)).await?;
+        let result = self
+            .session_handle(session_id)
+            .await?
+            .model_revision()
+            .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
+    }
+
+    /// Commit an explicit selection only if its canonical revision still matches.
+    /// Returns the committed event sequence, not the revision of a subsequent read.
+    ///
+    /// # Errors
+    /// Returns `ModelRevisionConflict` for stale revisions, `AmbiguousModelAccount`
+    /// for competing credential routes, or session, ownership and persistence errors.
+    pub async fn set_model_checked(
+        &self,
+        session_id: SessionId,
+        provider: String,
+        model: String,
+        external_auth_binding: Option<String>,
+        account_reference: Option<String>,
+        expected_revision: u64,
+    ) -> Result<u64, SessionError> {
+        if external_auth_binding.is_some() && account_reference.is_some() {
+            return Err(SessionError::AmbiguousModelAccount);
+        }
+        Box::pin(self.ensure_session_loaded(session_id)).await?;
+        let handle = self.session_handle(session_id).await?;
+        let result = handle
+            .append_with_guard(
+                SessionEventKind::ModelChanged {
+                    provider,
+                    model,
+                    external_auth_binding,
+                    account_reference,
+                    selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                },
+                actor::AppendGuard::ModelRevision(expected_revision),
+                self.next_activity_timestamp_ms(),
+            )
+            .await;
+        let revision = result.map(|event| {
+            let revision = event.sequence;
+            self.publish_committed_mutation(event, handle.snapshot().summary);
+            revision
+        });
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        revision
+    }
+
     /// Append a reasoning-changed event to a session.
     ///
     /// `model_scope` records the provider/model pair the selection applies to so it can be

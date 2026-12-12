@@ -64,6 +64,8 @@ pub struct SessionState {
     pub(crate) working_directory: PathBuf,
     pub(crate) clients: BTreeSet<ClientId>,
     pub(crate) events: Option<Vec<SessionEvent>>,
+    /// Only storage-free actors read this; persistent actors consult canonical history.
+    pub(crate) memory_model_revision: u64,
     pub(crate) next_sequence: u64,
     pub(crate) event_count: usize,
     pub(crate) has_user_message: bool,
@@ -144,6 +146,7 @@ impl SessionState {
             working_directory,
             clients: BTreeSet::new(),
             events: None,
+            memory_model_revision: 0,
             next_sequence: 0,
             event_count: 0,
             has_user_message: false,
@@ -218,6 +221,7 @@ impl SessionState {
             working_directory,
             clients: BTreeSet::new(),
             events: None,
+            memory_model_revision: 0,
             next_sequence: state.last_event_seq.saturating_add(1),
             event_count: usize::try_from(state.last_event_seq.saturating_add(1))
                 .unwrap_or(usize::MAX),
@@ -424,6 +428,7 @@ impl SessionState {
                 external_auth_binding,
                 account_reference,
             } => {
+                self.memory_model_revision = event.sequence;
                 self.current_provider = Some(provider.clone());
                 self.current_model = Some(model.clone());
                 self.model_selection_source = *selection_source;
