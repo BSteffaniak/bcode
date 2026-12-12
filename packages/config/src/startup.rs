@@ -1,5 +1,7 @@
 //! Versioned, non-secret remembered startup choices, separate from declarative configuration.
 
+pub mod preset_import;
+
 use crate::{BcodeConfig, ConfigEnvironment, ProcessConfigEnvironment};
 use serde::{Deserialize, Serialize};
 use std::io::Read as _;
