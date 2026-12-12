@@ -44,8 +44,9 @@ pub use commit::{
 };
 pub use definition::{
     AgentContext, AgentResponse, AgentStep, Block, Body, CallStep, Exhaustion, Expr, LoopStep,
-    MapStep, PartitionMapping, PluginStep, Schema, ScriptStep, SleepStep, Step, StepKind,
-    TimeoutBehavior, ToolPolicy, TriggerBinding, WaitStep, Workflow, WorkflowPolicy,
+    MapStep, PartitionMapping, PluginStep, RESERVED_STEP_KEY_CHARACTERS, Schema, ScriptStep,
+    SleepStep, Step, StepKind, TimeoutBehavior, ToolPolicy, TriggerBinding, WaitStep, Workflow,
+    WorkflowPolicy, step_key_problem,
 };
 pub use diagnostic::{Diagnostic, Severity, SourceLocation, has_errors};
 pub use ids::{

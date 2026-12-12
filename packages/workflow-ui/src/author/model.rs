@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
-    AgentContext, AgentResponse, AgentStep, Expr, Step, StepKind, Workflow,
+    AgentContext, AgentResponse, AgentStep, Expr, Step, StepKind, Workflow, step_key_problem,
 };
 
 /// Why an edit was refused.
@@ -17,8 +17,13 @@ pub enum EditError {
     UnknownStep(String),
     /// A step with this key exists already.
     DuplicateKey(String),
-    /// A step key must not be empty or contain `/`.
-    InvalidKey(String),
+    /// The key is not a valid step key; the message says why.
+    InvalidKey {
+        /// The refused key.
+        key: String,
+        /// Why it is refused.
+        problem: String,
+    },
     /// The link would make a step depend on itself.
     Cycle {
         /// The upstream step.
@@ -40,7 +45,7 @@ impl std::fmt::Display for EditError {
         match self {
             Self::UnknownStep(key) => write!(f, "no step named {key}"),
             Self::DuplicateKey(key) => write!(f, "a step named {key} exists already"),
-            Self::InvalidKey(key) => write!(f, "{key:?} is not a valid step key"),
+            Self::InvalidKey { problem, .. } => f.write_str(problem),
             Self::Cycle { from, to } => {
                 write!(
                     f,
@@ -60,10 +65,6 @@ fn position(workflow: &Workflow, key: &str) -> Result<usize, EditError> {
         .iter()
         .position(|step| step.key == key)
         .ok_or_else(|| EditError::UnknownStep(key.to_owned()))
-}
-
-fn valid_key(key: &str) -> bool {
-    !key.trim().is_empty() && !key.contains('/') && key.trim() == key
 }
 
 /// A new agent step with an empty prompt.
@@ -168,8 +169,11 @@ pub fn rename_step(workflow: &mut Workflow, old: &str, new: &str) -> Result<(), 
     if old == new {
         return Ok(());
     }
-    if !valid_key(new) {
-        return Err(EditError::InvalidKey(new.to_owned()));
+    if let Some(problem) = step_key_problem(new) {
+        return Err(EditError::InvalidKey {
+            key: new.to_owned(),
+            problem,
+        });
     }
     if workflow.steps.iter().any(|step| step.key == new) {
         return Err(EditError::DuplicateKey(new.to_owned()));
@@ -426,6 +430,22 @@ mod tests {
         remove_step(&mut wf, "build").unwrap();
         assert_eq!(wf.steps.len(), 2);
         assert!(wf.steps.iter().all(|s| s.needs.is_empty()));
+    }
+
+    #[test]
+    fn renaming_applies_the_definition_step_key_rule() {
+        for bad in ["", "a/b", "a[0]", "#1", "two words"] {
+            let mut wf = workflow();
+            let refused = rename_step(&mut wf, "build", bad);
+            assert!(
+                matches!(&refused, Err(EditError::InvalidKey { key, .. }) if key == bad),
+                "{bad:?}: {refused:?}"
+            );
+            assert_eq!(wf, workflow(), "{bad:?} changed nothing");
+        }
+        let mut wf = workflow();
+        rename_step(&mut wf, "build", "compile-1").unwrap();
+        assert_eq!(wf.steps[1].needs, ["compile-1"]);
     }
 
     #[test]

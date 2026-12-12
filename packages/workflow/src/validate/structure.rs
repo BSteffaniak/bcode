@@ -6,23 +6,9 @@ use bcode_workflow_models::{Diagnostic, Step};
 
 use super::step_path;
 
-/// Characters a step key may not contain, because step paths embed keys.
-const RESERVED_KEY_CHARACTERS: [char; 4] = ['/', '[', ']', '#'];
-
-/// Why `key` cannot be a step key, if it cannot.
-#[must_use]
-pub fn key_problem(key: &str) -> Option<String> {
-    if key.is_empty() {
-        return Some("step keys must not be empty".into());
-    }
-    if key.contains(RESERVED_KEY_CHARACTERS) {
-        return Some(format!("step key {key:?} must not contain any of / [ ] #"));
-    }
-    if key.chars().any(char::is_whitespace) {
-        return Some(format!("step key {key:?} must not contain whitespace"));
-    }
-    None
-}
+/// Why `key` cannot be a step key, if it cannot. The rule lives with the definition model so
+/// editors apply the same one.
+pub use bcode_workflow_models::step_key_problem as key_problem;
 
 /// The checked `needs` graph of a block.
 pub struct Graph {

@@ -247,6 +247,25 @@ pub struct Step {
     pub partition: Option<PartitionMapping>,
 }
 
+/// Characters a step key may not contain, because step paths embed keys.
+pub const RESERVED_STEP_KEY_CHARACTERS: [char; 4] = ['/', '[', ']', '#'];
+
+/// Why `key` cannot be a step key, if it cannot: it is empty, contains one of
+/// [`RESERVED_STEP_KEY_CHARACTERS`], or contains whitespace.
+#[must_use]
+pub fn step_key_problem(key: &str) -> Option<String> {
+    if key.is_empty() {
+        return Some("step keys must not be empty".into());
+    }
+    if key.contains(RESERVED_STEP_KEY_CHARACTERS) {
+        return Some(format!("step key {key:?} must not contain any of / [ ] #"));
+    }
+    if key.chars().any(char::is_whitespace) {
+        return Some(format!("step key {key:?} must not contain whitespace"));
+    }
+    None
+}
+
 impl Step {
     /// A step with a key and kind and nothing else.
     #[must_use]
