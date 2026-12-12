@@ -74,15 +74,16 @@ pub fn resolve_model_request_target<'a>(
 ) -> impl std::future::Future<Output = Result<ResolvedModelRequestTarget, ModelRequestTargetError>>
 + Send
 + 'a {
-    Box::pin(resolve_model_request_target_inner(state, input))
+    Box::pin(resolve_model_request_target_inner(state, input, None))
 }
 
-async fn resolve_model_request_target_inner(
+pub(crate) async fn resolve_model_request_target_inner(
     state: &ServerState,
     input: ModelRequestTargetInput<'_>,
+    turn_config: Option<&bcode_config::BcodeConfig>,
 ) -> Result<ResolvedModelRequestTarget, ModelRequestTargetError> {
     let explicit_account = input.provider_context.account_reference.as_deref();
-    let account_route = resolve_account_route(state, &input).await?;
+    let account_route = resolve_account_route(state, &input, turn_config).await?;
     let (mut provider_context, account_models) = if let Some((context, models)) = account_route {
         (context, Some(models))
     } else {
@@ -121,12 +122,19 @@ async fn resolve_model_request_target_inner(
         .await
         .map_err(ModelRequestTargetError::ModelList)?
     };
-    let model = models
-        .models
-        .iter()
-        .find(|model| model.is_default)
-        .or_else(|| models.models.first())
-        .ok_or(ModelRequestTargetError::NoUsableModel)?;
+    let model = if explicit_account.is_some() {
+        models
+            .models
+            .iter()
+            .find(|model| Some(model.model_id.as_str()) == input.selected_model_id)
+    } else {
+        models
+            .models
+            .iter()
+            .find(|model| model.is_default)
+            .or_else(|| models.models.first())
+    }
+    .ok_or(ModelRequestTargetError::NoUsableModel)?;
     let model_id = model.model_id.clone();
     let cache = model.cache.clone();
     let catalog_provider_id = catalog_provider_id_for_policy(&models.catalog.policy);
@@ -208,6 +216,7 @@ async fn resolve_request_api_surface(
 async fn resolve_account_route(
     state: &ServerState,
     input: &ModelRequestTargetInput<'_>,
+    turn_config: Option<&bcode_config::BcodeConfig>,
 ) -> Result<
     Option<(bcode_model::ProviderRequestContext, bcode_model::ModelList)>,
     ModelRequestTargetError,
@@ -220,13 +229,9 @@ async fn resolve_account_route(
         let model = input
             .selected_model_id
             .ok_or(ModelRequestTargetError::SessionAuthentication)?;
-        let config = if let Some(session) = input.session_id {
-            state.session_config(session).await
-        } else {
-            state.startup_config.clone()
-        };
+        let config = turn_config.ok_or(ModelRequestTargetError::SessionAuthentication)?;
         Some(
-            provider_accounts::route(state, &config, provider, account, Some(model))
+            provider_accounts::route(state, config, provider, account, Some(model))
                 .await
                 .map_err(|_| ModelRequestTargetError::SessionAuthentication)?,
         )

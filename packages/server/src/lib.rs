@@ -24026,7 +24026,7 @@ async fn prepare_model_turn_setup(
         setup_labels.clone(),
     );
     let target_timer = state.metrics.timer();
-    let target = Box::pin(resolve_model_request_target(
+    let target = Box::pin(model_request_target::resolve_model_request_target_inner(
         state,
         ModelRequestTargetInput {
             session_id: Some(session_id),
@@ -24035,6 +24035,7 @@ async fn prepare_model_turn_setup(
             provider_context: &selection.provider_context,
             native_default: selection.native_default,
         },
+        Some(&turn_config),
     ))
     .await;
     state.metrics.record_histogram_with_labels(
@@ -31866,7 +31867,7 @@ async fn assemble_model_turn_request(
     }
     let system_prompt = static_context.system_prompt.clone();
     let tools = static_context.tools.clone();
-    let target = Box::pin(resolve_model_request_target(
+    let target = Box::pin(model_request_target::resolve_model_request_target_inner(
         state,
         ModelRequestTargetInput {
             session_id: Some(session_id),
@@ -31875,6 +31876,7 @@ async fn assemble_model_turn_request(
             provider_context: &selection.provider_context,
             native_default: selection.native_default,
         },
+        Some(config),
     ))
     .await
     .map_err(|error| {

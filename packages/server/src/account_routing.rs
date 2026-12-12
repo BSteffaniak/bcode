@@ -91,19 +91,8 @@ struct Context {
 }
 
 async fn context(state: &ServerState, session: SessionId) -> Result<Context, String> {
-    let summary = state
-        .sessions
-        .session_summary_non_owning(session)
-        .await
-        .map_err(|_| "session unavailable")?;
     let config = state.session_config(session).await;
     let selection = session_model_selection(state, session).await;
-    let preset = selection
-        .provider_context
-        .model_profile
-        .clone()
-        .or_else(|| config.model.profile.clone())
-        .filter(|name| config.model.profiles.contains_key(name));
     let launch = state
         .session_config_launches
         .lock()
@@ -111,7 +100,28 @@ async fn context(state: &ServerState, session: SessionId) -> Result<Context, Str
         .get(&session)
         .cloned()
         .unwrap_or_else(|| bcode_config::config_launch_context(&state.state_root));
-    let key = account_settings::configuration_key(&launch, config.active_context.as_deref())
+    snapshot_context(state, session, config, &selection, &launch).await
+}
+
+async fn snapshot_context(
+    state: &ServerState,
+    session: SessionId,
+    config: bcode_config::BcodeConfig,
+    selection: &SessionModelSelection,
+    launch: &bcode_config::ConfigLaunchContext,
+) -> Result<Context, String> {
+    let summary = state
+        .sessions
+        .session_summary_non_owning(session)
+        .await
+        .map_err(|_| "session unavailable")?;
+    let preset = selection
+        .provider_context
+        .model_profile
+        .clone()
+        .or_else(|| config.model.profile.clone())
+        .filter(|name| config.model.profiles.contains_key(name));
+    let key = account_settings::configuration_key(launch, config.active_context.as_deref())
         .map_err(|_| "configuration unavailable")?;
     let registry = if config.active_context.is_some() {
         bcode_config::RuntimeAuthSubscriptions::default()
@@ -124,7 +134,7 @@ async fn context(state: &ServerState, session: SessionId) -> Result<Context, Str
         registry,
         key,
         preset,
-        provider: selection.provider_plugin_id,
+        provider: selection.provider_plugin_id.clone(),
         created: summary.created_at_ms,
     })
 }
@@ -401,7 +411,18 @@ pub async fn freeze_for_turn(
     if selection.provider_context.account_reference.is_some() {
         return Err("session account selection changed or unavailable".into());
     }
-    let context = context(state, session).await?;
+    let context = if let Some(runtime) = runtime.filter(|runtime| {
+        runtime.effective_config_toml.is_some() && runtime.config_launch.is_some()
+    }) {
+        let config = super::provider_accounts::explicit_config(Some(runtime))?;
+        let launch = runtime
+            .config_launch
+            .as_deref()
+            .ok_or("configuration provenance unavailable")?;
+        snapshot_context(state, session, config, selection, launch).await?
+    } else {
+        context(state, session).await?
+    };
     crate::account_lifecycle::refresh_invalidated_context(state, &context.config, selection)
         .await?;
     if selection.provider_context.account_routing_frozen {

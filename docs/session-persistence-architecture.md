@@ -5,6 +5,16 @@ See [Child sessions](child-sessions.md) for immutable recursive session relation
 See [Session storage tiering](session-storage-tiering.md) for the implemented bounded storage
 measurement command and the remaining transparent-compression design.
 
+## Checked model changes
+
+The revision is the latest canonical `model_changed` event sequence (zero before any selection).
+The actor checks it under the append guard, so unrelated events do not invalidate a picker.
+Checked daemon changes include an optional `execution_fingerprint` in the same event. This is
+an execution-config digest, not a credential or a source of authority. Like `external_auth_binding`,
+it is omitted when absent. A bounded lookup by revision verifies the submitting caller's effective
+configuration. A missing fingerprint on an exact account requires reselection. No projection
+backfill is needed. Recovery recipes that cannot retain an exact account cannot authorize replay.
+
 ## External credential connection selection
 
 `model_changed` carries an optional `external_auth_binding`: the approved external credential
