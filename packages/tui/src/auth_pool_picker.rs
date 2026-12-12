@@ -37,6 +37,7 @@ pub struct AuthPoolPickerApp {
     pub label: TextInputState,
     pub field: usize,
     pub scroll: usize,
+    manual_scroll: bool,
     pub submitting: bool,
     routing: usize,
     scope: usize,
@@ -68,6 +69,7 @@ impl AuthPoolPickerApp {
             label: super::text_input_flow::empty_state(),
             field: 0,
             scroll: 0,
+            manual_scroll: false,
             submitting: false,
             routing: 0,
             scope: 0,
@@ -205,13 +207,30 @@ impl AuthPoolPickerApp {
             self.scroll = 0;
             return PickerOutcome::Continue;
         }
-        if action == Some("tui.control.page_up") {
+        if action == Some("tui.control.page_up") && self.page != Page::Accounts {
+            self.manual_scroll = true;
             self.scroll = self.scroll.saturating_sub(1);
             return PickerOutcome::Continue;
         }
-        if action == Some("tui.control.page_down") {
+        if action == Some("tui.control.page_down") && self.page != Page::Accounts {
+            self.manual_scroll = true;
             self.scroll = self.scroll.saturating_add(1);
             return PickerOutcome::Continue;
+        }
+        if self.page == Page::Accounts
+            || matches!(
+                action,
+                Some(
+                    "tui.control.focus_next"
+                        | "tui.control.focus_previous"
+                        | "tui.control.left"
+                        | "tui.control.right"
+                        | "tui.control.up"
+                        | "tui.control.down"
+                )
+            )
+        {
+            self.manual_scroll = false;
         }
         if self.page == Page::Accounts {
             self.scroll = 0;
@@ -229,6 +248,21 @@ impl AuthPoolPickerApp {
                 {
                     return PickerOutcome::Apply(action);
                 }
+            }
+            Page::Details
+                if matches!(
+                    action,
+                    Some(
+                        "tui.auth.pause"
+                            | "tui.auth.rename"
+                            | "tui.auth.clear"
+                            | "tui.control.submit"
+                    )
+                ) =>
+            {
+                self.scroll = 0;
+                self.manual_scroll = false;
+                return self.handle_accounts(action);
             }
             Page::Details | Page::Rename => {}
         }
@@ -382,6 +416,23 @@ impl AuthPoolPickerApp {
         PickerOutcome::Continue
     }
 
+    /// Logical field to reveal in the measured projection unless the user is reading elsewhere.
+    pub(super) fn focused_line(&self) -> Option<usize> {
+        if self.manual_scroll {
+            return None;
+        }
+        match self.page {
+            Page::Use => Some(match self.field {
+                0 => 1,
+                1 => 3,
+                // Five summary lines followed by the fallback choices.
+                field => 5 + (field - 2),
+            }),
+            Page::Pause => Some(2),
+            _ => None,
+        }
+    }
+
     fn use_lines(&self) -> Vec<String> {
         let Some(item) = self.selected() else {
             return Vec::new();
@@ -419,7 +470,6 @@ impl AuthPoolPickerApp {
                     .as_deref()
                     .unwrap_or("none selected")
             ),
-            "Tab field · arrows choice · Enter Apply · Esc Cancel".to_owned(),
         ];
         if self.routing == 1 {
             for (index, id) in self.alternatives().iter().enumerate() {
@@ -434,7 +484,7 @@ impl AuthPoolPickerApp {
                     id.profile
                 ));
             }
-            lines.push("Tab to an alternative; arrows include/exclude. Only numbered alternatives are used, in selection order.".to_owned());
+            lines.push("Only numbered alternatives are used, in selection order.".to_owned());
         }
         lines
     }
@@ -467,7 +517,6 @@ impl AuthPoolPickerApp {
                     "Resume separately; does not select this account.".to_owned()
                 },
                 "Running turn continues unchanged.".to_owned(),
-                "Arrows duration · Enter Confirm · Esc Cancel".to_owned(),
             ],
             Page::Details => {
                 let mut details = vec![
@@ -480,7 +529,14 @@ impl AuthPoolPickerApp {
                         item.last_used_unix
                             .map_or_else(|| "unknown".to_owned(), |time| time.to_string())
                     ),
-                    "Esc Back".to_owned(),
+                    format!(
+                        "This session: {}",
+                        self.route_label(&self.snapshot.session_route)
+                    ),
+                    format!(
+                        "New sessions: {}",
+                        self.route_label(&self.snapshot.new_session_route)
+                    ),
                 ];
                 for pool in self
                     .snapshot
@@ -504,7 +560,7 @@ impl AuthPoolPickerApp {
             Page::Rename => vec![
                 format!("Rename {name}"),
                 "Friendly label only; profile identity is unchanged.".to_owned(),
-                "Empty restores profile ID · Enter Save · Esc Cancel".to_owned(),
+                "Empty restores profile ID.".to_owned(),
             ],
             Page::Confirm => {
                 let mut lines = vec!["Apply starting next turn?".to_owned()];
@@ -684,6 +740,28 @@ pub mod tests {
                 app.snapshot.accounts[1].account.clone()
             ]
         );
+    }
+
+    #[test]
+    fn details_keeps_identity_when_reviewing_resume() {
+        let mut data = snapshot();
+        data.accounts[1].pause = AccountPauseState::Manual;
+        let mut app = AuthPoolPickerApp::new(data);
+        for key in [
+            KeyCode::Down,
+            KeyCode::Char('d'),
+            KeyCode::Up,
+            KeyCode::Char('p'),
+        ] {
+            assert!(matches!(press(&mut app, key), PickerOutcome::Continue));
+        }
+        assert_eq!(app.page, Page::Pause);
+        let PickerOutcome::Apply(AccountAction::Pause(request)) = press(&mut app, KeyCode::Enter)
+        else {
+            panic!("resume")
+        };
+        assert_eq!(request.pause, AccountPause::Resume);
+        assert_eq!(request.account.profile, "work");
     }
 
     #[test]

@@ -122,6 +122,15 @@ fn render_form(
     let input_height = u16::from(app.page == Page::Rename);
     let footer_height = u16::from(inner.height >= 3);
     let height = inner.height.saturating_sub(input_height + footer_height);
+    if let Some(source) = app.focused_line()
+        && let Some(start) = rows.iter().position(|row| row.source_line == source)
+    {
+        let end = rows.partition_point(|row| row.source_line <= source);
+        app.scroll = app
+            .scroll
+            .max(end.saturating_sub(usize::from(height)))
+            .min(start);
+    }
     app.scroll = app
         .scroll
         .min(rows.len().saturating_sub(usize::from(height.max(1))));
@@ -158,19 +167,44 @@ fn render_form(
         );
     }
     if footer_height > 0 {
+        let key = |action| keymap.hint("auth_pool_picker", action);
+        let submit = key("tui.control.submit");
+        let back = key("tui.control.cancel");
+        let scroll = format!(
+            "{}/{} scroll",
+            key("tui.control.page_up"),
+            key("tui.control.page_down")
+        );
         let hint = if app.submitting {
             "Saving account settings…".to_owned()
-        } else if app.page == Page::Details {
-            format!(
-                "{} Back · PgUp/PgDn scroll",
-                keymap.hint("auth_pool_picker", "tui.control.cancel")
-            )
         } else {
-            format!(
-                "{} Apply · {} Back · PgUp/PgDn scroll",
-                keymap.hint("auth_pool_picker", "tui.control.submit"),
-                keymap.hint("auth_pool_picker", "tui.control.cancel")
-            )
+            match app.page {
+                Page::Details => format!(
+                    "{submit} Use · {} Pause/Resume · {} Rename · {} Reset · {back} Back · {scroll}",
+                    key("tui.auth.pause"),
+                    key("tui.auth.rename"),
+                    key("tui.auth.clear")
+                ),
+                Page::Use => format!(
+                    "{} Field · {}/{} Change · {submit} Apply · {back} Back · {scroll}",
+                    key("tui.control.focus_next"),
+                    key("tui.control.left"),
+                    key("tui.control.right")
+                ),
+                Page::Rename => format!("{submit} Save · {back} Cancel · {scroll}"),
+                Page::Pause
+                    if app.selected().is_some_and(|item| {
+                        item.pause == bcode_provider_auth_models::AccountPauseState::Eligible
+                    }) =>
+                {
+                    format!(
+                        "{}/{} Duration · {submit} Confirm · {back} Cancel · {scroll}",
+                        key("tui.control.left"),
+                        key("tui.control.right")
+                    )
+                }
+                _ => format!("{submit} Confirm · {back} Cancel · {scroll}"),
+            }
         };
         paint_line(
             frame,
@@ -227,6 +261,44 @@ mod tests {
             "Work (provider.example / work) · Not paused · Readiness unverified · last used"
         ));
         assert!(!text.contains("Ready"));
+    }
+
+    #[test]
+    fn fallback_focus_survives_wrapped_summaries_and_resize() {
+        use bmux_keyboard::{KeyCode, KeyStroke};
+        let theme = TuiTheme::for_theme_id("terminal-native");
+        let keymap =
+            super::super::keymap::BmuxKeyMap::from_config(&bcode_config::TuiConfig::default());
+        let mut app = AuthPoolPickerApp::new(super::super::auth_pool_picker::tests::snapshot());
+        for code in [
+            KeyCode::Enter,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::Tab,
+            KeyCode::Right,
+        ] {
+            let _ = app.handle_event(
+                &bmux_tui::event::Event::Key(KeyStroke::simple(code)),
+                &keymap,
+            );
+        }
+        for width in [36, 16, 54] {
+            let area = Rect::new(0, 0, width, 4);
+            let mut buffer = Buffer::empty(area);
+            let mut frame = Frame::new(&mut buffer);
+            render_form(
+                &mut app,
+                area,
+                &mut PaintCx::new(&mut frame),
+                &theme,
+                &keymap,
+            );
+            assert!(
+                (0..3)
+                    .filter_map(|row| frame.buffer().row_symbols(row))
+                    .any(|line| line.contains("› [1] Work"))
+            );
+        }
     }
 
     #[test]
