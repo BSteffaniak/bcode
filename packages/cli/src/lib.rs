@@ -18390,6 +18390,7 @@ async fn run_new_session_tui(
     worktree: Option<String>,
     launch_options: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
+    startup::check_model_launch(&bcode_config::load_config()?)?;
     ensure_server_running().await?;
     let client = BcodeClient::default_endpoint();
     let session = if let Some(name) = worktree {
@@ -18431,6 +18432,7 @@ async fn run_new_session_tui_in_shell(
     worktree: Option<String>,
     launch_options: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
+    startup::check_model_launch(&bcode_config::load_config()?)?;
     let session = Box::pin(shell.wait("Starting your session", async {
         ensure_server_running().await.map_err(|error| startup_tui_error(&error))?;
         let client = BcodeClient::default_endpoint();
@@ -22522,6 +22524,9 @@ async fn run_selected_tui(
         }
         result?;
     } else {
+        if session_id.is_none() {
+            startup::check_model_launch(&bcode_config::load_config()?)?;
+        }
         Box::pin(bcode_tui::run_with_static_bundled_and_options(
             session_id,
             &static_bundled_plugins(),

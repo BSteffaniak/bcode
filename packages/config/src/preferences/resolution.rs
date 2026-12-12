@@ -25,6 +25,28 @@ pub enum StartupSource {
     Unavailable,
 }
 
+impl StartupSource {
+    /// Describe the initiating selection without exposing account or project identifiers.
+    /// # Errors
+    /// Returns actionable guidance if an implicit model launch must stop.
+    pub const fn launch_description(&self) -> Result<&'static str, &'static str> {
+        match self {
+            Self::Unset => Ok("No startup preference applied"),
+            Self::Configured => Ok("Startup model: configuration or environment"),
+            Self::Legacy => Ok("Startup model: saved onboarding choice"),
+            Self::Fixed => Ok("Startup model: fixed preference"),
+            Self::Last => Ok("Startup model: last successful interactive use"),
+            Self::Project(_) => Ok("Startup model: project preference"),
+            Self::Ask => Err(
+                "Startup preference is Ask. Choose a model explicitly with --profile <name> before starting chat.",
+            ),
+            Self::Unavailable => Err(
+                "Startup preference unavailable. Repair the saved selection or specify --profile <name>. No fallback was selected.",
+            ),
+        }
+    }
+}
+
 impl SelectionPreferences {
     fn slot(
         &self,

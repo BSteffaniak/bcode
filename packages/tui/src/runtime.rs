@@ -549,6 +549,13 @@ fn apply_initial_config(
         chat.start_effect(TuiEffect::LoadConfig);
         return (bcode_config::PresentationStreamingConfig::default(), None);
     };
+    if chat.app.managed_execution_session().is_none() {
+        let description = config
+            .startup_source
+            .launch_description()
+            .unwrap_or_else(|reason| reason);
+        chat.app.set_status(description.to_owned());
+    }
     settings.apply_tui_config(&config.tui);
     if let Err(error) = chat.app.apply_plugin_presentation_config(&config) {
         chat.app.set_status(format!(

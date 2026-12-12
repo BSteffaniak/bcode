@@ -41,7 +41,19 @@ async fn advanced_in_shell(
     .await
 }
 
+pub(super) fn check_model_launch(config: &BcodeConfig) -> Result<(), CliError> {
+    config
+        .startup_source
+        .launch_description()
+        .map(|_| ())
+        .map_err(|message| CliError::InvalidArguments(message.to_owned()))
+}
+
 pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
+    let config = bcode_config::load_config()?;
+    if config.execution.default_selection.is_none() {
+        check_model_launch(&config)?;
+    }
     if !interactive_startup(
         std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
         std::env::var_os("CI").is_some(),
@@ -49,7 +61,6 @@ pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
     ) {
         return Ok(false);
     }
-    let config = bcode_config::load_config()?;
     let mut host = load_cli_plugin_host()?;
     let readiness = if config.execution.default_selection.is_none() {
         register_enabled(&host)?;
@@ -80,6 +91,7 @@ pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
                 return Err(error);
             }
         }
+        check_model_launch(&config)?;
         let remembered = bcode_config::startup::load();
         let mut host = load_cli_plugin_host()?;
         register_enabled(&host)?;
@@ -1474,6 +1486,27 @@ fn local_readiness_with_policy(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn implicit_model_launch_requires_an_available_source() {
+        use bcode_config::preferences::StartupSource;
+        for source in [StartupSource::Ask, StartupSource::Unavailable] {
+            let config = bcode_config::BcodeConfig {
+                startup_source: source,
+                ..Default::default()
+            };
+            assert!(
+                super::check_model_launch(&config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("--profile")
+            );
+        }
+        assert_eq!(
+            StartupSource::Project("private-key".into()).launch_description(),
+            Ok("Startup model: project preference")
+        );
+        assert!(StartupSource::Configured.launch_description().is_ok());
+    }
     #[test]
     fn optional_backends_cannot_intercept_provider_startup_or_repair() {
         let mut config = bcode_config::BcodeConfig::default();
