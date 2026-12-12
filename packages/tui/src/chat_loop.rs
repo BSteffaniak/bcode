@@ -4530,7 +4530,9 @@ pub fn apply_effect_result_with_frontend(
         TuiEffectResult::CancelTurn { session_id, result } => {
             if chat.app.managed_execution_session() == Some(session_id) {
                 match result {
-                    Ok(_) => chat.app.set_status("Interrupted".into()),
+                    Ok(_) => chat.app.set_status(
+                        "Stop requested; this does not confirm the agent stopped".into(),
+                    ),
                     Err(error) => {
                         report_nonfatal_client_error(chat, "Native interruption failed", &error);
                     }
@@ -5511,9 +5513,7 @@ fn dispatch_prepared_managed_composer(
         chat.app.set_status(format!("Native input prepared but not sent after session switch. Attach its original session, then /native retry {}", request.submission_id.0));
         return;
     }
-    if let Some(expected) = chat.app.managed_composer.placement.as_mut() {
-        *expected = bcode_harness_models::HarnessPlacement::NextTurn;
-    }
+    chat.app.managed_composer.placement = None;
     chat.start_effect(TuiEffect::SubmitMessage { request });
     chat.app
         .set_status("Sending retained native input; delivery is not settlement".into());
@@ -5658,6 +5658,46 @@ fn resend_retained_native(
 /// Automatic resends of one native submission whose delivery could not be confirmed.
 const MAX_NATIVE_RESENDS: u8 = 3;
 
+/// Only a failed preparation is known not to have sent anything. The caller handles
+/// retained envelopes first, preserving exact retry identities for uncertain deliveries.
+fn recover_managed_preparation(
+    chat: &mut ActiveChat,
+    submission_id: &bcode_session_models::SubmissionId,
+    message: &str,
+    error: &ClientError,
+) {
+    if chat.app.managed_execution_session().is_none()
+        || !chat
+            .app
+            .pending_submissions()
+            .iter()
+            .any(|row| row.id() == submission_id)
+    {
+        daemon_issue::report_client_issue(
+            &mut chat.app,
+            &format!(
+                "submission {} unresolved; retained pending",
+                submission_id.0
+            ),
+            error,
+        );
+        return;
+    }
+    chat.app.acknowledge_managed_composer(submission_id);
+    let newer = chat.app.composer().text();
+    let draft = if newer.is_empty() {
+        message.to_owned()
+    } else {
+        format!("{message}\n{newer}")
+    };
+    chat.app.replace_composer_with(&draft);
+    if let ClientError::Protocol(reason) = error {
+        chat.app.set_status(format!("Not sent: {reason}"));
+    } else {
+        daemon_issue::report_client_issue(&mut chat.app, "Not sent; draft restored", error);
+    }
+}
+
 fn apply_submit_message_result(
     chat: &mut ActiveChat,
     submission_id: &bcode_session_models::SubmissionId,
@@ -5757,14 +5797,7 @@ fn apply_submit_message_result(
             }
             // Native input that was never prepared did not carry its agent announcement.
             chat.app.forget_native_agent_announcement();
-            daemon_issue::report_client_issue(
-                &mut chat.app,
-                &format!(
-                    "submission {} unresolved; retained pending",
-                    submission_id.0
-                ),
-                &error,
-            );
+            recover_managed_preparation(chat, submission_id, message, &error);
         }
     }
 }
@@ -6138,8 +6171,7 @@ pub fn start_cancel_turn(chat: &mut ActiveChat, _loop_state: &mut ChatLoopState)
         chat.start_effect(effect);
     }
     if chat.app.managed_execution_session().is_some() {
-        chat.app
-            .set_status("Native interruption requested; settlement remains independent".into());
+        chat.app.set_status("Requesting native stop…".into());
     } else {
         chat.app.set_cancelling();
         chat.app
@@ -7677,6 +7709,30 @@ mod scheduler_tests {
             opening_session_progress: None,
             pending_effects: super::super::effects::TuiEffectQueue::default(),
         }
+    }
+
+    #[test]
+    fn unsupported_steering_restores_the_unsent_draft_without_retry() {
+        let mut chat = managed_test_chat();
+        chat.app
+            .set_managed_execution(chat.attached_session_id().unwrap());
+        chat.app.replace_composer_with("adjust this");
+        chat.app.stage_submission();
+        let id = chat.app.pending_submissions()[0].id().clone();
+        let text = chat.app.take_pending_submission();
+        apply_submit_message_result(
+            &mut chat,
+            &id,
+            &text,
+            Err(ClientError::Protocol(
+                "Exact steering unsupported; queue a follow-up instead".into(),
+            )),
+        );
+        assert_eq!(chat.app.composer().text(), "adjust this");
+        assert!(chat.app.status().contains("queue a follow-up"));
+        assert_eq!(chat.app.pending_submissions().len(), 0);
+        assert!(chat.pending_effects.drain_runtime().0.is_empty());
+        drop(chat);
     }
 
     #[test]

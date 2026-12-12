@@ -1148,17 +1148,16 @@ fn push_status_segment(
             let own_row = app.presented_theme().unit_chrome.activity.placement
                 == bcode_tui_theme::chrome::ActivityPlacement::Line
                 && app.busy_since().is_some();
-            let activity = if own_row {
-                &ActivityState::Idle
+            let label = if own_row {
+                activity_label(
+                    &ActivityState::Idle,
+                    app.activity_elapsed(),
+                    app.daemon_connection(),
+                    app.spinner_step(),
+                )
             } else {
-                app.activity()
+                foreground_label(app)
             };
-            let label = activity_label(
-                activity,
-                app.activity_elapsed(),
-                app.daemon_connection(),
-                app.spinner_step(),
-            );
             if !(own_row && label == "ready") {
                 line = line.required(label, theme.info, true);
             }
@@ -1274,6 +1273,23 @@ fn compact_key_hints(hints: &str) -> String {
         .replace("escape", "esc")
         .replace("ctrl+", "^")
         .replace("palette", "pal")
+}
+
+fn foreground_label(app: &BmuxApp) -> String {
+    if let Some(quiet) = app.native_quiet_period() {
+        return format!(
+            "{} No update for {}s · {} · /stop",
+            spinner_frame(app.spinner_step()),
+            quiet.as_secs(),
+            app.managed_label().unwrap_or("native agent")
+        );
+    }
+    activity_label(
+        app.activity(),
+        app.activity_elapsed(),
+        app.daemon_connection(),
+        app.spinner_step(),
+    )
 }
 
 fn activity_label(
@@ -1400,14 +1416,13 @@ fn activity_line(app: &BmuxApp, theme: &TuiTheme, now: std::time::Instant) -> Li
         now.saturating_duration_since(since)
     });
     let busy_periods = usize::try_from(app.busy_periods()).unwrap_or_default();
-    let text = chrome.verbs.cycled(busy_periods).map_or_else(
+    let verb = chrome
+        .verbs
+        .cycled(busy_periods)
+        .filter(|_| app.native_quiet_period().is_none());
+    let text = verb.map_or_else(
         || {
-            let label = activity_label(
-                app.activity(),
-                app.activity_elapsed(),
-                app.daemon_connection(),
-                step,
-            );
+            let label = foreground_label(app);
             // The label leads with its own spinner frame; the row draws the theme's.
             label
                 .split_once(' ')
@@ -1433,7 +1448,7 @@ fn activity_line(app: &BmuxApp, theme: &TuiTheme, now: std::time::Instant) -> Li
     } else {
         spans.push(Span::styled(text, text_style));
     }
-    if !chrome.verbs.is_empty() {
+    if verb.is_some() {
         spans.push(Span::styled(
             format!(" ({})", format_activity_elapsed_seconds(elapsed)),
             theme.muted,

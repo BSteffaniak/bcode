@@ -238,6 +238,7 @@ impl Default for ChildWatchPresentation {
 pub struct ManagedComposerState {
     pub requests: std::collections::BTreeMap<String, bcode_session_models::ExternalHarnessRequest>,
     pub placement: Option<bcode_harness_models::HarnessPlacement>,
+    pub(crate) turn: super::composer_flow::NativeComposerTurn,
     execution: ManagedExecutionPolicy,
     settings: ManagedSessionSettings,
     /// Display name of the native executor, for example `Claude Code`.
@@ -348,6 +349,7 @@ pub struct BmuxApp {
     pending_submissions: PendingSubmissions,
     activity_frame: usize,
     activity_elapsed: Duration,
+    last_native_update: Option<Instant>,
     activity: ActivityState,
     activity_started_at: Instant,
     /// Start of the current busy period (any non-idle activity), across activity phases.
@@ -537,6 +539,7 @@ impl BmuxApp {
             pending_submissions: PendingSubmissions::default(),
             activity_frame: 0,
             activity_elapsed: Duration::ZERO,
+            last_native_update: None,
             activity: ActivityState::Idle,
             activity_started_at: now,
             busy_since: None,
@@ -3616,8 +3619,7 @@ impl BmuxApp {
                 {
                     self.apply_external_activity(&activity);
                 }
-                // Native history identifies the backend, not execution authority. Default Send
-                // explicitly queues a follow-up; steering requires a user-selected native turn.
+                self.managed_composer.turn.observe(event);
                 // Only live background work is worth a status line; the lifecycle's evidence
                 // detail stays available through the session's execution view.
                 let lifecycle = &self.session_view_snapshot().execution_lifecycle;
@@ -3632,10 +3634,6 @@ impl BmuxApp {
                 {
                     // The work it reported has finished.
                     self.status.clear();
-                }
-                if self.managed_composer.placement.is_none() {
-                    self.managed_composer.placement =
-                        Some(bcode_harness_models::HarnessPlacement::NextTurn);
                 }
             }
             SessionEventKind::SubmissionAccepted { submission } => {
@@ -4131,7 +4129,7 @@ impl BmuxApp {
             exit_request: None,
             resume_unavailable: false,
         };
-        self.managed_composer.placement = Some(bcode_harness_models::HarnessPlacement::NextTurn);
+        self.managed_composer.placement = None;
         self.refresh_managed_indicator();
     }
 
@@ -4247,6 +4245,22 @@ impl BmuxApp {
             ExternalActivity::Idle => ActivityState::Idle,
         };
         self.set_activity(state);
+        self.last_native_update = (!matches!(
+            activity,
+            ExternalActivity::Idle | ExternalActivity::Attention
+        ))
+        .then(Instant::now);
+    }
+
+    /// Silence is measured on accepted animation frames, not during drawing.
+    pub(crate) fn native_quiet_period(&self) -> Option<Duration> {
+        self.managed_execution_session()?;
+        let last = self.last_native_update?;
+        let quiet = self
+            .activity_started_at
+            .checked_add(self.activity_elapsed)?
+            .saturating_duration_since(last);
+        (quiet >= Duration::from_secs(60)).then_some(quiet)
     }
 
     /// Name the native executor in chrome (header, composer prompt).
@@ -4674,6 +4688,7 @@ impl BmuxApp {
 
     fn set_activity(&mut self, activity: ActivityState) {
         if self.activity != activity {
+            self.last_native_update = None;
             let now = Instant::now();
             if !self.activity.same_phase_as(&activity) {
                 self.activity_started_at = now;
@@ -6066,6 +6081,29 @@ mod tests {
         drop(app);
         assert_eq!(deadline, None);
         assert!(!active);
+    }
+
+    #[test]
+    fn native_silence_is_not_settlement_and_same_phase_updates_reset_it() {
+        use bcode_session_view::external_projection::ExternalActivity;
+        let id = bcode_session_models::SessionId::new();
+        let mut app = BmuxApp::new_with_history(Some(id), &[], &[]);
+        app.set_managed_execution(id);
+        app.apply_external_activity(&ExternalActivity::Responding);
+        let now = Instant::now();
+        app.last_native_update = now.checked_sub(Duration::from_secs(61));
+        app.handle_invalidations_with_damage(
+            &[InvalidationKey::new(ACTIVITY_ANIMATION_INVALIDATION_KEY)],
+            now,
+        );
+        assert_eq!(app.native_quiet_period(), Some(Duration::from_secs(61)));
+        assert!(app.busy_since().is_some());
+        app.apply_external_activity(&ExternalActivity::Responding);
+        assert_eq!(app.native_quiet_period(), None);
+        app.apply_external_activity(&ExternalActivity::Idle);
+        assert_eq!(app.native_quiet_period(), None);
+        assert!(app.busy_since().is_none());
+        drop(app);
     }
 
     #[test]

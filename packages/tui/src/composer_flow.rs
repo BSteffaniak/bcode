@@ -90,7 +90,7 @@ fn managed_input_available(
 /// A hint for the next Enter, never authority to dispatch. Only the native acceptance
 /// observation supplies an exact turn; a submission ID or a spinner cannot stand in for it.
 #[derive(Debug, Clone, Default)]
-pub(crate) enum NativeComposerTurn {
+pub enum NativeComposerTurn {
     #[default]
     Idle,
     Untargeted,
@@ -221,22 +221,18 @@ pub fn stage_session_message(
         .managed_execution_session()
         .is_none()
         .then(|| chat.app.display_agent_id().to_owned());
-    let draft_provider_plugin_id = session_id
-        .is_none()
-        .then(|| {
-            chat.app
-                .selected_provider_plugin_id()
-                .map(ToOwned::to_owned)
-        })
-        .flatten();
-    let draft_model_id = session_id
-        .is_none()
-        .then(|| chat.app.selected_model_id().map(ToOwned::to_owned))
-        .flatten();
-    let draft_account_reference = session_id
-        .is_none()
-        .then(|| chat.app.selected_account_reference().map(ToOwned::to_owned))
-        .flatten();
+    let (draft_provider_plugin_id, draft_model_id, draft_account_reference) =
+        if session_id.is_none() {
+            (
+                chat.app
+                    .selected_provider_plugin_id()
+                    .map(ToOwned::to_owned),
+                chat.app.selected_model_id().map(ToOwned::to_owned),
+                chat.app.selected_account_reference().map(ToOwned::to_owned),
+            )
+        } else {
+            (None, None, None)
+        };
     let (placement, expected_native_turn_id) = match managed_placement(chat, placement) {
         Ok(placement) => placement,
         Err(reason) => {

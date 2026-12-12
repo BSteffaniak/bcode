@@ -595,6 +595,36 @@ pub struct ManagedSlashContext {
     reasoning_visible: bool,
 }
 
+async fn request_native_interrupt(
+    commands: &bcode_client::ManagedSessionCommandHandle,
+    generation: Option<u64>,
+) -> Result<(), ClientError> {
+    let expected =
+        generation.ok_or_else(|| ClientError::Protocol("Managed generation is missing".into()))?;
+    let response = commands
+        .interrupt(expected, uuid::Uuid::new_v4().to_string())
+        .await?;
+    interrupt_acknowledged(&response.kind)
+}
+
+fn interrupt_acknowledged(
+    kind: &bcode_harness_models::HarnessServiceResponseKind,
+) -> Result<(), ClientError> {
+    use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Response};
+    match kind {
+        Response::Acknowledged { .. } => Ok(()),
+        Response::Failure(HarnessFailure::Uncertain) => Err(ClientError::Protocol(
+            "Interrupt delivery uncertain; check native activity before retrying".into(),
+        )),
+        Response::Failure(reason) => Err(ClientError::Protocol(format!(
+            "Native interrupt refused: {reason:?}"
+        ))),
+        _ => Err(ClientError::Protocol(
+            "Missing native interrupt acknowledgement".into(),
+        )),
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 async fn managed_slash_command(
     commands: &bcode_client::ManagedSessionCommandHandle,
@@ -622,9 +652,8 @@ async fn managed_slash_command(
             }
             ["/auth", ..] => return Err(ClientError::Protocol("Managed /auth is bound to the attached configured instance. Only /auth status is currently available; provider/account selectors and credential input are not accepted in chat".into())),
             ["/native", "interrupt"] | ["/stop"] => {
-                let expected = generation.ok_or_else(|| ClientError::Protocol("Managed generation is missing".into()))?;
-                commands.interrupt(expected, uuid::Uuid::new_v4().to_string()).await?;
-                return Ok(SlashCommandOutcome::Handled("Native interrupt acknowledged; settlement remains independent".into()));
+                request_native_interrupt(commands, generation).await?;
+                return Ok(SlashCommandOutcome::Handled("Stop requested; this does not confirm the agent stopped".into()));
             }
             ["/native", "respond", supplied_generation, request_id, response_id, rest @ ..] => {
                 let supplied = supplied_generation.parse::<u64>().map_err(|_| ClientError::Protocol("Invalid native generation".into()))?;
@@ -761,6 +790,24 @@ async fn managed_slash_command(
 
 #[cfg(test)]
 mod managed_model_filter_tests {
+    #[test]
+    fn only_a_native_interrupt_acknowledgement_reports_success() {
+        use bcode_harness_models::{HarnessFailure, HarnessServiceResponseKind as Response};
+        for reason in [
+            HarnessFailure::Unsupported,
+            HarnessFailure::Uncertain,
+            HarnessFailure::StaleGeneration,
+        ] {
+            assert!(super::interrupt_acknowledged(&Response::Failure(reason)).is_err());
+        }
+        assert!(
+            super::interrupt_acknowledged(&Response::Acknowledged {
+                mutation_id: "stop".into()
+            })
+            .is_ok()
+        );
+    }
+
     #[test]
     fn managed_host_allow_list_excludes_execution_and_model_effects() {
         use super::TuiEffect;
@@ -3048,16 +3095,9 @@ impl TuiEffect {
                 .await
             }
             Self::CancelTurn { session_id: owner } if owner == session_id => {
-                let result = async {
-                    let expected = generation.ok_or_else(|| {
-                        ClientError::Protocol("Managed generation is missing".into())
-                    })?;
-                    commands
-                        .interrupt(expected, uuid::Uuid::new_v4().to_string())
-                        .await?;
-                    Ok(true)
-                }
-                .await;
+                let result = request_native_interrupt(&commands, generation)
+                    .await
+                    .map(|()| true);
                 TuiEffectResult::CancelTurn { session_id, result }
             }
             Self::ExecuteSlashCommand {

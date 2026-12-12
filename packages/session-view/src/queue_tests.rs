@@ -308,8 +308,7 @@ async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId)
         },
     )
     .await
-    .err()
-    .expect("untargeted steering must not prepare managed input");
+    .expect_err("untargeted steering must not prepare managed input");
     assert!(untargeted.to_string().contains("native turn ID"));
 }
 
