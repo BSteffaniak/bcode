@@ -7703,6 +7703,7 @@ mod scheduler_tests {
                 assert!(scheduled.is_empty());
             }
         }
+        drop(chat);
     }
 
     fn managed_test_request(

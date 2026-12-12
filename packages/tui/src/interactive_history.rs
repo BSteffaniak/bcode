@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
-pub(crate) struct InteractiveHistory {
+pub struct InteractiveHistory {
     selection: Box<StartupSelection>,
     // A live change is proof only for its session. Never infer an endpoint
     // or account for another provider from the startup snapshot.
@@ -140,9 +140,9 @@ mod tests {
         SessionEventKind::SubmissionActivated {
             submission_id: SubmissionId("local".into()),
             turn_id: TurnId("turn".into()),
-            client_id: Default::default(),
+            client_id: bcode_session_models::ClientId::default(),
             text: String::new(),
-            admission: Default::default(),
+            admission: bcode_session_models::TurnAdmissionMetadata::default(),
         }
     }
 

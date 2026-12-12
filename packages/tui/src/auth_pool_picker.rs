@@ -417,7 +417,7 @@ impl AuthPoolPickerApp {
     }
 
     /// Logical field to reveal in the measured projection unless the user is reading elsewhere.
-    pub(super) fn focused_line(&self) -> Option<usize> {
+    pub(super) const fn focused_line(&self) -> Option<usize> {
         if self.manual_scroll {
             return None;
         }
@@ -712,12 +712,13 @@ pub mod tests {
 
     #[test]
     fn fallback_priority_follows_selection_not_profile_sort_order() {
+        use KeyCode::{Enter, Right, Tab};
+
         let mut data = snapshot();
         let mut other = data.accounts[1].clone();
         other.account.profile = "zulu".into();
         data.accounts.push(other);
         let mut app = AuthPoolPickerApp::new(data);
-        use KeyCode::{Enter, Right, Tab};
         for key in [Enter, Right, Tab, Tab, Tab, Right, Tab, Tab, Tab, Right] {
             assert!(matches!(press(&mut app, key), PickerOutcome::Continue));
         }

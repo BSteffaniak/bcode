@@ -14,7 +14,7 @@ struct Offered {
 }
 
 #[derive(Default)]
-pub(crate) struct Pending(Mutex<Option<Offered>>);
+pub struct Pending(Mutex<Option<Offered>>);
 
 fn load() -> Result<BcodeConfig, String> {
     bcode_config::load_config().map_err(|_| "Cannot load configuration for preset import.".into())

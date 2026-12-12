@@ -133,7 +133,7 @@ fn act(chat: &mut ActiveChat, state: &mut ChatLoopState, outcome: Outcome) {
         Outcome::Ignored | Outcome::Redraw => {}
         Outcome::Close => state.model_switcher = None,
         Outcome::SaveChoices(choices) => {
-            state.model_switcher_work.push(Work::Persist(choices, None))
+            state.model_switcher_work.push(Work::Persist(choices, None));
         }
         Outcome::Connect(candidate) => {
             if let Some(open) = state.model_switcher.as_mut() {
@@ -551,9 +551,10 @@ mod tests {
             Message::Revision(SessionId::new(), Some(42)),
         );
         press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(chat.pending_effects.drain_runtime().0.is_empty());
+        drop(chat);
         assert!(state.has_model_picker());
         assert!(state.model_switcher_work.is_empty());
-        assert!(chat.pending_effects.drain_runtime().0.is_empty());
     }
 
     #[test]

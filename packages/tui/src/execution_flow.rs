@@ -202,6 +202,24 @@ fn switching_label(choice: &crate::model_switcher::Choice) -> String {
     }
 }
 
+async fn provider_session(
+    client: &bcode_client::BcodeClient,
+    request: &ExecutionPickerRequest,
+    revision: Option<u64>,
+    managed: bool,
+) -> Result<(SessionId, u64), TuiError> {
+    if let (false, Some(id)) = (managed, request.session_id) {
+        let revision = revision
+            .ok_or_else(|| unavailable("Reopen the model picker to refresh the session"))?;
+        return Ok((id, revision));
+    }
+    let id = client
+        .create_session_in_working_directory(None, request.working_directory.clone())
+        .await?
+        .id;
+    Ok((id, client.session_model_revision(id).await?))
+}
+
 async fn apply_execution(
     request: &ExecutionPickerRequest,
     choice: &crate::model_switcher::Choice,
@@ -232,24 +250,8 @@ async fn apply_execution(
                     return Err(unavailable("Complete setup before choosing this model"));
                 }
             };
-            let (session_id, expected_revision) = match (managed, request.session_id) {
-                (false, Some(id)) => (
-                    id,
-                    revision.ok_or_else(|| {
-                        unavailable("Reopen the model picker to refresh the session")
-                    })?,
-                ),
-                _ => {
-                    let id = client
-                        .create_session_in_working_directory(
-                            None,
-                            request.working_directory.clone(),
-                        )
-                        .await?
-                        .id;
-                    (id, client.session_model_revision(id).await?)
-                }
-            };
+            let (session_id, expected_revision) =
+                provider_session(&client, request, revision, managed).await?;
             client
                 .set_session_model_checked(
                     session_id,

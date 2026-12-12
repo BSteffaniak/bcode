@@ -100,6 +100,16 @@ fn render_accounts(
     }
 }
 
+fn form_text(app: &AuthPoolPickerApp, theme: &TuiTheme) -> TextBlock {
+    let text = app
+        .form_lines()
+        .iter()
+        .map(Line::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    TextBlock::new(text).style(theme.text).wrap(TextWrap::Word)
+}
+
 fn render_form(
     app: &mut AuthPoolPickerApp,
     inner: Rect,
@@ -107,13 +117,7 @@ fn render_form(
     theme: &TuiTheme,
     keymap: &super::keymap::BmuxKeyMap,
 ) {
-    let text = app
-        .form_lines()
-        .iter()
-        .map(Line::plain_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = TextBlock::new(text).style(theme.text).wrap(TextWrap::Word);
+    let text = form_text(app, theme);
     let layout = text.layout(
         Constraints::new(0, u64::from(inner.width), 0, None),
         &mut LayoutCx::new(),
