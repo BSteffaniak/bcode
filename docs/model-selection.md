@@ -31,6 +31,14 @@ If the picker says **New conversation**, submit the same choice again to confirm
 
 Project lookup checks directories from nearest outward. At the checkout root it checks the directory, then worktree, then repository before broader parent directories. Changing the recording scope doesn't erase older matches.
 
-**History is narrower than picker recents.** The terminal records a completed local turn matching an exact saved startup selection. Browsing, favoriting, switching models or launching with `--profile` alone won't populate Last. Managed sessions and turns with an explicit session account reference don't qualify. A stale or ambiguous saved choice can block implicit startup; specify `--profile` rather than expecting another account to be tried.
+To pin an account for this directory, run `/model-defaults project directory MODEL_PROFILE AUTH_PROFILE`. Use `/model-defaults project directory clear` to remove that entry. Replace `directory` with `worktree` or `repository` for those scopes. Pinning requires a compatible configured model profile and disables pool fallback.
 
-The picker doesn't import a selection as a named configuration preset. `/model-defaults pin-last` sets a startup preference, not a new profile.
+**History is narrower than picker recents.** A successful local turn can record a compatible same-route model change. Browsing, favoriting and selecting without completing a turn do not update Last. A stale or ambiguous saved choice can block implicit startup; specify `--profile` rather than expecting another account to be tried.
+
+## Add or reconnect an account
+
+For a registered provider that supports vault enrollment, use `bcode auth login openai --profile work --account-action add` for a new profile. Use `--account-action reconnect` to restore the same account without changing its routing policy. Add refuses to overwrite an occupied profile.
+
+## Import a preset
+
+Run `/preset-import active NAME` to review the active configuration or `/preset-import profile PROFILE NAME` for a configured profile. Follow the confirmation prompt or use `/preset-import cancel`. Importing doesn't change the live selection or rewrite the source configuration. `/model-defaults pin-last` sets a startup preference, not a new profile.
