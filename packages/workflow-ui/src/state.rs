@@ -3,10 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use bcode_workflow_models::{RunGraph, RunId, StepKey, Workflow};
-use bcode_workflow_ui_models::{
-    CatalogEntry, CatalogSnapshot, Readiness, RunList, RunSnapshot, RunSummary, SignalTarget,
-};
+use bcode_workflow_models::{CatalogEntry, RunGraph, RunId, Severity, StepKey, Workflow};
+use bcode_workflow_ui_models::{CatalogSnapshot, RunList, RunSnapshot, RunSummary, SignalTarget};
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui_components::plane::{ConnectorFlow, PlaneEditor, PlaneEditorConfig};
 use bmux_tui_components::selectable_list::SelectableListState;
@@ -87,7 +85,7 @@ pub enum ReadinessFilter {
     All,
     /// Entries that can start.
     Runnable,
-    /// Entries with warnings or errors.
+    /// Entries that cannot start (invalid, ambiguous or shadowed) or carry warnings or errors.
     Problems,
 }
 
@@ -102,13 +100,19 @@ impl ReadinessFilter {
         }
     }
 
-    /// Whether `readiness` passes.
+    /// Whether `entry` passes.
     #[must_use]
-    pub const fn admits(self, readiness: Readiness) -> bool {
+    pub fn admits(self, entry: &CatalogEntry) -> bool {
         match self {
             Self::All => true,
-            Self::Runnable => readiness.can_start(),
-            Self::Problems => !matches!(readiness, Readiness::Ready),
+            Self::Runnable => entry.readiness.is_runnable(),
+            Self::Problems => {
+                !entry.readiness.is_runnable()
+                    || entry
+                        .diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.severity != Severity::Info)
+            }
         }
     }
 
@@ -212,16 +216,19 @@ impl Catalog {
             .snapshot()
             .map(|snapshot| {
                 snapshot
-                    .entries
+                    .entries()
                     .iter()
-                    .filter(|entry| self.readiness.admits(entry.readiness()))
-                    .filter(|entry| self.source.as_ref().is_none_or(|s| &entry.source.kind == s))
+                    .filter(|entry| self.readiness.admits(entry))
+                    .filter(|entry| {
+                        self.source
+                            .as_ref()
+                            .is_none_or(|s| &snapshot.source_of(entry) == s)
+                    })
                     .filter(|entry| {
                         query.is_empty()
                             || entry.name.to_lowercase().contains(&query)
                             || entry
-                                .description
-                                .as_ref()
+                                .description()
                                 .is_some_and(|d| d.to_lowercase().contains(&query))
                     })
                     .collect()
@@ -238,13 +245,21 @@ impl Catalog {
             .and_then(|index| visible.get(index).copied())
     }
 
-    /// Every source kind in the catalog, sorted.
+    /// Where `entry` came from, as [`CatalogSnapshot::source_of`] names it.
+    #[must_use]
+    pub fn source_of(&self, entry: &CatalogEntry) -> String {
+        self.live
+            .snapshot()
+            .map_or_else(String::new, |snapshot| snapshot.source_of(entry))
+    }
+
+    /// Every source in the catalog, sorted.
     #[must_use]
     pub fn sources(&self) -> Vec<String> {
         let mut sources: Vec<String> = self
             .live
             .snapshot()
-            .map(|s| s.entries.iter().map(|e| e.source.kind.clone()).collect())
+            .map(|s| s.entries().iter().map(|e| s.source_of(e)).collect())
             .unwrap_or_default();
         sources.sort();
         sources.dedup();

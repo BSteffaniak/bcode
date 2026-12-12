@@ -11,13 +11,13 @@ use bcode_workflow::{Engine, EngineConfig, ManualClock, MemoryStorage};
 use bcode_workflow_ui::graph::Motion;
 use bcode_workflow_ui::models::Submission;
 use bcode_workflow_ui::models::{
-    Block, Body, DefinitionRef, Expr, JoinPolicy, MapStep, NodeStatus, RunId, RunStatus, Schema,
-    SignalDelivery, SleepStep, Step, StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp,
-    WaitStep, Workflow,
+    Block, Body, Catalog, CatalogEntry, DefinitionRef, DiscoveryRoot, Expr, JoinPolicy, MapStep,
+    NodeStatus, Readiness, RootKind, RunId, RunStatus, Schema, SignalDelivery, SleepStep, Step,
+    StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp, WaitStep, Workflow,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogEntry, CatalogSnapshot, CatalogSource, FeedState, Gate, GateKind,
-    RetryTarget, RunList, RunSnapshot, RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
+    AbortTarget, CatalogSnapshot, FeedState, Gate, GateKind, RetryTarget, RunList, RunSnapshot,
+    RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, UiOptions, WorkflowUi,
@@ -62,19 +62,13 @@ pub struct EngineHost {
 }
 
 impl EngineHost {
-    /// A host whose catalog holds `definitions` (from the `project` source).
+    /// A host whose catalog holds `definitions`, ready, from the `workspace` root.
     pub fn new(definitions: Vec<Workflow>) -> Arc<Self> {
         let clock = Arc::new(ManualClock::new(START));
         let engine = Engine::builder(Arc::new(MemoryStorage::new()), EngineConfig::new("ui-test"))
             .clock(clock.clone())
             .build();
-        let catalog = definitions
-            .into_iter()
-            .map(|definition| {
-                let path = format!("workflows/{}.toml", definition.name);
-                CatalogEntry::new(definition, CatalogSource::new("project").with_path(path))
-            })
-            .collect();
+        let catalog = definitions.into_iter().map(workspace_entry).collect();
         Arc::new(Self {
             engine,
             clock,
@@ -107,9 +101,7 @@ impl EngineHost {
 
     /// Send every subscriber a fresh snapshot.
     pub async fn publish(&self) {
-        let catalog = CatalogSnapshot {
-            entries: self.catalog.lock().unwrap().clone(),
-        };
+        let catalog = catalog_snapshot(self.catalog.lock().unwrap().clone());
         let mut runs = Vec::new();
         let started = self.started.lock().unwrap().clone();
         for run in started.iter().rev() {
@@ -160,6 +152,43 @@ impl EngineHost {
     pub fn calls(&self) -> Vec<Call> {
         self.calls.lock().unwrap().clone()
     }
+}
+
+/// The root every test entry is discovered from.
+const WORKSPACE_ROOT: &str = "workflows";
+
+/// A ready catalog entry for `definition` in the workspace root, without a projected outline
+/// (the UI projects one from the definition).
+pub fn workspace_entry(definition: Workflow) -> CatalogEntry {
+    CatalogEntry {
+        name: definition.name.clone(),
+        path: Some(PathBuf::from(format!(
+            "{WORKSPACE_ROOT}/{}.workflow.toml",
+            definition.name
+        ))),
+        format: None,
+        language: None,
+        tier: 0,
+        package: None,
+        template: None,
+        hash: None,
+        readiness: Readiness::Ready,
+        diagnostics: Vec::new(),
+        definition: Some(definition),
+        outline: None,
+    }
+}
+
+fn catalog_snapshot(entries: Vec<CatalogEntry>) -> CatalogSnapshot {
+    CatalogSnapshot::new(Catalog {
+        entries,
+        ..Catalog::default()
+    })
+    .with_roots(vec![DiscoveryRoot {
+        path: PathBuf::from(WORKSPACE_ROOT),
+        kind: RootKind::Workspace,
+        tier: 0,
+    }])
 }
 
 async fn submit(
@@ -259,7 +288,7 @@ impl WorkflowUiHost for EngineHost {
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {
         let (sender, feed) = Feed::channel(64);
         let entries = self.catalog.lock().unwrap().clone();
-        let _ = sender.try_send(FeedEvent::Snapshot(CatalogSnapshot { entries }));
+        let _ = sender.try_send(FeedEvent::Snapshot(catalog_snapshot(entries)));
         self.subscribers.lock().unwrap().catalog.push(sender);
         Ok(feed)
     }

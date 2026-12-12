@@ -5,8 +5,8 @@
 //! map onto its semantic state roles. Restyling happens only when the host's theme
 //! generation changes.
 
-use bcode_workflow_models::{NodeStatus, RunStatus};
-use bcode_workflow_ui_models::{FeedState, Readiness, Severity};
+use bcode_workflow_models::{CatalogEntry, NodeStatus, Readiness, RunStatus, Severity};
+use bcode_workflow_ui_models::FeedState;
 use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui_components::empty_state::EmptyStateStyles;
 use bmux_tui_components::key_hint_bar::KeyHintBarStyles;
@@ -135,10 +135,21 @@ impl Styles {
     pub fn readiness(&self, readiness: Readiness) -> Style {
         let ink = match readiness {
             Readiness::Ready => self.theme.success,
-            Readiness::Warnings => self.theme.warning,
+            Readiness::Ambiguous => self.theme.warning,
             Readiness::Invalid => self.theme.error,
+            Readiness::Shadowed => self.theme.muted,
         };
         Style::new().fg(self.fg(ink))
+    }
+
+    /// The style of a catalog entry's mark ([`entry_glyph`]).
+    #[must_use]
+    pub fn entry(&self, entry: &CatalogEntry) -> Style {
+        if has_warnings(entry) {
+            self.warning()
+        } else {
+            self.readiness(entry.readiness)
+        }
     }
 
     /// The style of a diagnostic's severity.
@@ -167,6 +178,12 @@ impl Styles {
     #[must_use]
     pub fn error(&self) -> Style {
         Style::new().fg(self.fg(self.theme.error))
+    }
+
+    /// Warning text.
+    #[must_use]
+    pub fn warning(&self) -> Style {
+        Style::new().fg(self.fg(self.theme.warning))
     }
 }
 
@@ -221,12 +238,32 @@ pub const fn run_glyph(status: RunStatus) -> &'static str {
     }
 }
 
-/// The glyph of a readiness.
+/// The glyph of a readiness (distinct for every readiness, so it reads without colour).
 #[must_use]
 pub const fn readiness_glyph(readiness: Readiness) -> &'static str {
     match readiness {
         Readiness::Ready => "✓",
-        Readiness::Warnings => "!",
         Readiness::Invalid => "✗",
+        Readiness::Ambiguous => "?",
+        Readiness::Shadowed => "↓",
+    }
+}
+
+/// Whether `entry` can run but carries warnings.
+fn has_warnings(entry: &CatalogEntry) -> bool {
+    entry.readiness.is_runnable()
+        && entry
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == Severity::Warning)
+}
+
+/// The glyph of a catalog entry: its readiness, or `!` for a runnable entry with warnings.
+#[must_use]
+pub fn entry_glyph(entry: &CatalogEntry) -> &'static str {
+    if has_warnings(entry) {
+        "!"
+    } else {
+        readiness_glyph(entry.readiness)
     }
 }

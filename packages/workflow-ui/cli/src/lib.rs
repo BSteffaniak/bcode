@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bcode_workflow_ui::ui_models::Diagnostic;
+use bcode_workflow_ui::models::Diagnostic;
 use bcode_workflow_ui::{HostFuture, WorkflowUiHost};
 use clap::{Args, Parser, Subcommand};
 

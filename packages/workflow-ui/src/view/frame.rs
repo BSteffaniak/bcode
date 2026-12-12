@@ -1,7 +1,7 @@
 //! What one frame shows, built from state before the tree borrows it.
 
 use bcode_workflow_models::Timestamp;
-use bcode_workflow_ui_models::{FeedState, Readiness, RunSummary};
+use bcode_workflow_ui_models::{FeedState, RunSummary};
 use bmux_tui::style::Style;
 use bmux_tui::text::{Line, Span, TrailingAlign, TrailingPlacement};
 use bmux_tui_components::key_hint_bar::KeyHint;
@@ -13,7 +13,7 @@ use crate::inspector::{self, InspectorContext, Row};
 use crate::keymap::Action;
 use crate::live::{Live, Phase};
 use crate::state::{Area, Pane};
-use crate::styles::{readiness_glyph, run_glyph};
+use crate::styles::{entry_glyph, run_glyph};
 
 /// Responsive layout classes, by the terminal cells available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -281,20 +281,16 @@ fn list_content(ui: &WorkflowUi, now: Timestamp) -> (String, Vec<SelectableListI
                 .into_iter()
                 .enumerate()
                 .map(|(index, entry)| {
-                    let readiness = entry.readiness();
                     SelectableListItem::rich(
                         index.to_string(),
                         Line::from_spans(vec![
-                            Span::styled(
-                                format!("{} ", readiness_glyph(readiness)),
-                                styles.readiness(readiness),
-                            ),
+                            Span::styled(format!("{} ", entry_glyph(entry)), styles.entry(entry)),
                             Span::styled(entry.name.clone(), styles.text()),
                         ]),
                     )
                     .trailing(
                         Line::from_spans(vec![Span::styled(
-                            entry.source.kind.clone(),
+                            ui.catalog.source_of(entry),
                             styles.muted(),
                         )]),
                         trailing,
@@ -395,7 +391,7 @@ fn run_item(ui: &WorkflowUi, index: usize, run: &RunSummary, now: Timestamp) -> 
     if run.open_gates > 0 {
         spans.push(Span::styled(
             format!(" ◐{}", run.open_gates),
-            styles.readiness(Readiness::Warnings),
+            styles.warning(),
         ));
     }
     SelectableListItem::rich(index.to_string(), Line::from_spans(spans)).trailing(

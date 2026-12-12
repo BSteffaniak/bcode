@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Diagnostic, RunGraph, Workflow};
+use crate::{Diagnostic, RunGraph, Schema, Workflow};
 
 /// The infix that marks a standalone definition file: `<name>.workflow.<extension>`.
 pub const WORKFLOW_FILE_INFIX: &str = ".workflow.";
@@ -163,6 +163,17 @@ impl Readiness {
     pub const fn is_runnable(self) -> bool {
         matches!(self, Self::Ready)
     }
+
+    /// Stable lowercase name, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Invalid => "invalid",
+            Self::Ambiguous => "ambiguous",
+            Self::Shadowed => "shadowed",
+        }
+    }
 }
 
 /// Member content hashes of a package: member path to definition content hash.
@@ -300,6 +311,20 @@ pub struct CatalogEntry {
     /// The static outline of its steps, for previews.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<RunGraph>,
+}
+
+impl CatalogEntry {
+    /// The definition's description, when it parsed and has one.
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.definition.as_ref()?.description.as_deref()
+    }
+
+    /// The schema of the run input, when the definition declares one.
+    #[must_use]
+    pub fn input_schema(&self) -> Option<&Schema> {
+        self.definition.as_ref()?.input.as_ref()
+    }
 }
 
 /// Every discovered definition, package and template.

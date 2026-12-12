@@ -2,12 +2,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use bcode_workflow_ui::models::{
-    DefinitionRef, GraphNode, NodeStatus, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey,
-    StepKey, TaskId, TaskTree, Timestamp, Workflow,
+    Catalog, CatalogEntry, DefinitionRef, Diagnostic, DiscoveryRoot, GraphNode, NodeStatus,
+    Readiness, RootKind, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
+    TaskTree, Timestamp, Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogEntry, CatalogSnapshot, CatalogSource, Diagnostic, RetryTarget, RunList,
-    RunSnapshot, RunSummary, Severity, SignalTarget, StartRun, TaskTarget,
+    AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, RunSummary, SignalTarget,
+    StartRun, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, WorkflowUiHost,
@@ -99,13 +100,31 @@ impl WorkflowUiHost for FakeHost {
     }
 
     fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {
-        let entry = CatalogEntry::new(
-            Workflow::new("ship", Vec::new()),
-            CatalogSource::new("project"),
-        );
-        Ok(feed(vec![FeedEvent::Snapshot(CatalogSnapshot {
+        let definition = Workflow::new("ship", Vec::new());
+        let entry = CatalogEntry {
+            name: definition.name.clone(),
+            path: Some(PathBuf::from("/w/workflows/ship.workflow.toml")),
+            format: None,
+            language: None,
+            tier: 1,
+            package: None,
+            template: None,
+            hash: None,
+            readiness: Readiness::Ready,
+            diagnostics: Vec::new(),
+            outline: Some(outline(&definition)),
+            definition: Some(definition),
+        };
+        let snapshot = CatalogSnapshot::new(Catalog {
             entries: vec![entry],
-        })]))
+            ..Catalog::default()
+        })
+        .with_roots(vec![DiscoveryRoot {
+            path: PathBuf::from("/w/workflows"),
+            kind: RootKind::Workspace,
+            tier: 1,
+        }]);
+        Ok(feed(vec![FeedEvent::Snapshot(snapshot)]))
     }
 
     fn subscribe_runs(&self) -> Result<Feed<RunList>, HostError> {
@@ -182,7 +201,9 @@ impl WorkflowCliHost for FakeHost {
         Box::pin(async move {
             if path.ends_with("broken.toml") {
                 Ok(vec![
-                    Diagnostic::new(Severity::Error, "unknown step kind").at("steps.build"),
+                    Diagnostic::error("unknown_step_kind", "unknown step kind")
+                        .at_step("build")
+                        .on_field("kind"),
                 ])
             } else {
                 Ok(Vec::new())
@@ -360,7 +381,7 @@ async fn list_inspect_watch_and_validate_print_what_the_host_has() {
     let (outcome, out, _) = exec(&host, &["validate", "flows/broken.toml"]).await;
     assert_eq!(outcome, Outcome::Usage);
     assert!(
-        out.contains("error steps.build: unknown step kind"),
+        out.contains("error [unknown_step_kind] step build, field kind: unknown step kind"),
         "{out}"
     );
     let (outcome, out, _) = exec(&host, &["validate", "flows/ok.toml"]).await;

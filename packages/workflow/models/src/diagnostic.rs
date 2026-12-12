@@ -143,6 +143,21 @@ impl Diagnostic {
         self
     }
 
+    /// Where the finding is: its source location, step path and field, those it has, joined
+    /// by `, `. `None` when it has none of them.
+    #[must_use]
+    pub fn place(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            self.location.map(|location| location.to_string()),
+            self.step.as_ref().map(|step| format!("step {step}")),
+            self.field.as_ref().map(|field| format!("field {field}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
     /// Whether this is an error.
     #[must_use]
     pub fn is_error(&self) -> bool {

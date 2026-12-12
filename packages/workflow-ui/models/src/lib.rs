@@ -8,15 +8,17 @@
 //! standalone `bcode-workflows` binary) produces these from the engine and the definition
 //! catalog; the UI and the command line only read them. They are plain serde data:
 //!
-//! * the catalog ([`CatalogSnapshot`], [`CatalogEntry`], [`Diagnostic`]);
+//! * the catalog feed ([`CatalogSnapshot`]), wrapping the core
+//!   [`Catalog`](workflow::Catalog) with the roots it was discovered from;
 //! * the run list ([`RunList`], [`RunSummary`]);
 //! * one run's live view ([`RunSnapshot`], [`TaskDetail`], [`Gate`]);
 //! * the targets of control actions ([`AbortTarget`], [`SignalTarget`], [`RetryTarget`],
 //!   [`StartRun`]);
 //! * the state of a live feed ([`FeedState`]).
 //!
-//! Durable records, definitions and graph projections come from `bcode_workflow_models`,
-//! re-exported as [`workflow`].
+//! Durable records, definitions, catalog entries, readiness, diagnostics and graph projections
+//! (including a definition's [`outline`](workflow::outline())) come from
+//! `bcode_workflow_models`, re-exported as [`workflow`]; this crate does not redefine them.
 
 mod catalog;
 mod feed;
@@ -25,7 +27,7 @@ mod targets;
 
 pub use bcode_workflow_models as workflow;
 
-pub use catalog::{CatalogEntry, CatalogSnapshot, CatalogSource, Diagnostic, Readiness, Severity};
+pub use catalog::CatalogSnapshot;
 pub use feed::FeedState;
 pub use runs::{
     AttemptFailure, Gate, GateKind, RunList, RunSnapshot, RunSummary, TaskDetail, approval_value,

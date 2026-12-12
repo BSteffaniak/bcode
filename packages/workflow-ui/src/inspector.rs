@@ -195,10 +195,10 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
     match context.tab {
         0 => {
             b.heading(entry.name.clone());
-            if let Some(description) = &entry.description {
-                b.text(description.clone());
+            if let Some(description) = entry.description() {
+                b.text(description.to_owned());
             }
-            let readiness = entry.readiness();
+            let readiness = entry.readiness;
             b.line(Line::from_spans(vec![
                 Span::styled("readiness: ", b.styles.muted()),
                 Span::styled(
@@ -206,9 +206,9 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                     b.styles.readiness(readiness),
                 ),
             ]));
-            b.field("source", entry.source.kind.clone());
-            if let Some(path) = &entry.source.path {
-                b.field("file", path.clone());
+            b.field("source", context.catalog.source_of(entry));
+            if let Some(path) = &entry.path {
+                b.field("file", path.display().to_string());
             }
             if let Some(definition) = &entry.definition {
                 b.field("steps", definition.steps.len().to_string());
@@ -217,7 +217,7 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                 }
             }
             b.blank();
-            if readiness.can_start() {
+            if readiness.is_runnable() {
                 b.action("Start a run…", RowAction::Launch);
             }
             if entry.definition.is_some() {
@@ -234,8 +234,12 @@ fn discover(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
                     format!("{} ", diagnostic.severity.as_str()),
                     b.styles.severity(diagnostic.severity),
                 )];
-                if let Some(location) = &diagnostic.location {
-                    spans.push(Span::styled(format!("{location}: "), b.styles.muted()));
+                spans.push(Span::styled(
+                    format!("[{}] ", diagnostic.code),
+                    b.styles.muted(),
+                ));
+                if let Some(place) = diagnostic.place() {
+                    spans.push(Span::styled(format!("{place}: "), b.styles.muted()));
                 }
                 spans.push(Span::styled(diagnostic.message.clone(), b.styles.text()));
                 b.line(Line::from_spans(spans));

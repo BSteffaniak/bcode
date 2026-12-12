@@ -5,12 +5,10 @@ use std::io::Write;
 use std::sync::Arc;
 
 use bcode_workflow_ui::models::{
-    NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
+    NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId, has_errors,
 };
 use bcode_workflow_ui::ui_models::FeedState;
-use bcode_workflow_ui::ui_models::{
-    AbortTarget, RunSnapshot, Severity, SignalTarget, StartRun, TaskTarget,
-};
+use bcode_workflow_ui::ui_models::{AbortTarget, RunSnapshot, SignalTarget, StartRun, TaskTarget};
 use bcode_workflow_ui::{Feed, FeedEvent, HostError, RunOptions, UiOptions, WorkflowUiHost};
 use serde_json::Value;
 
@@ -260,13 +258,13 @@ async fn command_outcome(
             if output.json {
                 write_json(out, &catalog, true)?;
             } else {
-                for entry in &catalog.entries {
+                for entry in catalog.entries() {
                     line(
                         out,
                         &format!(
-                            "{:<9} {:<10} {}",
-                            entry.readiness().as_str(),
-                            entry.source.kind,
+                            "{:<9} {:<15} {}",
+                            entry.readiness.as_str(),
+                            catalog.source_of(entry),
                             entry.name
                         ),
                     )?;
@@ -394,22 +392,22 @@ async fn command_outcome(
                 line(out, &format!("{}: valid", path.display()))?;
             } else {
                 for diagnostic in &diagnostics {
-                    let location = diagnostic
-                        .location
-                        .as_ref()
-                        .map_or_else(String::new, |l| format!("{l}: "));
+                    let place = diagnostic
+                        .place()
+                        .map_or_else(String::new, |place| format!("{place}: "));
                     line(
                         out,
                         &format!(
-                            "{}: {} {location}{}",
+                            "{}: {} [{}] {place}{}",
                             path.display(),
                             diagnostic.severity.as_str(),
+                            diagnostic.code,
                             diagnostic.message
                         ),
                     )?;
                 }
             }
-            if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+            if has_errors(&diagnostics) {
                 Ok(Outcome::Usage)
             } else {
                 Ok(Outcome::Completed)

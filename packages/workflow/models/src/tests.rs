@@ -241,3 +241,38 @@ fn lease_availability_follows_release_and_expiry() {
     };
     assert!(released.is_available(Timestamp(0)));
 }
+
+#[test]
+fn diagnostic_places_join_location_step_and_field() {
+    let bare = Diagnostic::error("unknown_need", "needs an undeclared step");
+    assert_eq!(bare.place(), None);
+    let placed = bare
+        .clone()
+        .with_location(SourceLocation::new(3, 5))
+        .at_step("review/inspect")
+        .on_field("needs");
+    assert_eq!(
+        placed.place().as_deref(),
+        Some("3:5, step review/inspect, field needs")
+    );
+    assert_eq!(
+        bare.on_field("needs").place().as_deref(),
+        Some("field needs")
+    );
+}
+
+#[test]
+fn readiness_names_match_serialization() {
+    for readiness in [
+        Readiness::Ready,
+        Readiness::Invalid,
+        Readiness::Ambiguous,
+        Readiness::Shadowed,
+    ] {
+        assert_eq!(
+            serde_json::to_value(readiness).unwrap(),
+            Value::String(readiness.as_str().to_owned())
+        );
+        assert_eq!(readiness.is_runnable(), readiness == Readiness::Ready);
+    }
+}

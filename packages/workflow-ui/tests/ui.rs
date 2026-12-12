@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use bcode_workflow_ui::graph::Selection;
-use bcode_workflow_ui::models::{RunStatus, SignalKey, Step, StepKey, Workflow};
+use bcode_workflow_ui::models::{Readiness, RunStatus, SignalKey, Step, StepKey, Workflow};
 use bcode_workflow_ui::state::{Area, Pane};
 use bcode_workflow_ui::ui_models::{
     AbortTarget, FeedState, SignalTarget, StartRun, TaskTarget, approval_value,
@@ -491,6 +491,51 @@ async fn the_launch_form_keeps_rejected_values() {
 }
 
 #[tokio::test]
+async fn shadowed_and_ambiguous_entries_cannot_start() {
+    for readiness in [
+        Readiness::Shadowed,
+        Readiness::Ambiguous,
+        Readiness::Invalid,
+    ] {
+        let host = EngineHost::new(vec![Workflow::new("deploy", vec![sleep("ship", 10)])]);
+        host.catalog.lock().unwrap()[0].readiness = readiness;
+        let mut ui = ui(&host);
+        settle_ui(&mut ui, Instant::now()).await;
+        let (buffer, _) = render(&mut ui, WIDE);
+        let painted = text(&buffer);
+        assert!(painted.contains(readiness.as_str()), "{painted}");
+        assert!(!painted.contains("Start a run"), "{painted}");
+        key(&mut ui, "r");
+        assert!(
+            ui.modal().is_none(),
+            "{readiness:?} must not open the launch form"
+        );
+        let (buffer, _) = render(&mut ui, WIDE);
+        assert!(
+            text(&buffer).contains(&format!(
+                "deploy cannot start: it is {}",
+                readiness.as_str()
+            )),
+            "{readiness:?}"
+        );
+        // The runnable filter hides it; the problems filter shows it.
+        key(&mut ui, "f");
+        let (buffer, _) = render(&mut ui, WIDE);
+        assert!(
+            text(&buffer).contains("Select a workflow."),
+            "{readiness:?}"
+        );
+        key(&mut ui, "f");
+        let (buffer, _) = render(&mut ui, WIDE);
+        assert!(
+            !text(&buffer).contains("Select a workflow."),
+            "{readiness:?}"
+        );
+        assert!(host.calls().is_empty(), "nothing was sent");
+    }
+}
+
+#[tokio::test]
 async fn editing_round_trips_into_the_workflow_model() {
     let host = EngineHost::new(vec![release()]);
     let mut ui = ui(&host);
@@ -554,7 +599,7 @@ async fn editing_round_trips_into_the_workflow_model() {
         .expect("saved");
     assert_eq!(
         saved.0.as_deref(),
-        Some(std::path::Path::new("workflows/release.toml"))
+        Some(std::path::Path::new("workflows/release.workflow.toml"))
     );
     let keys: Vec<&str> = saved.1.steps.iter().map(|s| s.key.as_str()).collect();
     assert_eq!(keys, ["fan", "approve", "step"]);
@@ -568,7 +613,7 @@ async fn editing_round_trips_into_the_workflow_model() {
         other => panic!("an agent step, not {other:?}"),
     }
     let (buffer, _) = render(&mut ui, WIDE);
-    assert!(text(&buffer).contains("Saved workflows/release.toml"));
+    assert!(text(&buffer).contains("Saved workflows/release.workflow.toml"));
 }
 
 #[tokio::test]

@@ -295,8 +295,15 @@ impl WorkflowUi {
         let Some(entry) = self.catalog.selected() else {
             return;
         };
-        if !entry.readiness().can_start() {
-            self.say(format!("{} cannot start: it is invalid", entry.name), true);
+        if !entry.readiness.is_runnable() {
+            self.say(
+                format!(
+                    "{} cannot start: it is {}",
+                    entry.name,
+                    entry.readiness.as_str()
+                ),
+                true,
+            );
             return;
         }
         let form = FormModel::from_schema(format!("Run {}", entry.name), entry.input_schema());
@@ -315,7 +322,7 @@ impl WorkflowUi {
             self.say(format!("{} has no editable definition", entry.name), true);
             return;
         };
-        let path = entry.source.path.clone().map(PathBuf::from);
+        let path = entry.path.clone();
         self.author.workflow = Some(definition);
         self.author.path = path;
         self.author.dirty = false;
