@@ -3321,7 +3321,7 @@ impl ServerState {
         &self,
         session_id: SessionId,
         context: Option<&ClientRuntimeContext>,
-    ) {
+    ) -> bcode_config::BcodeConfig {
         let config = context
             .and_then(|context| context.effective_config_toml.as_deref())
             .and_then(|contents| bcode_config::decode_effective_config(contents).ok())
@@ -3359,8 +3359,12 @@ impl ServerState {
                 .await
                 .insert(session_id, launch.clone());
         }
-        self.session_configs.lock().await.insert(session_id, config);
+        self.session_configs
+            .lock()
+            .await
+            .insert(session_id, config.clone());
         self.session_skills.lock().await.insert(session_id, skills);
+        config
     }
 
     async fn session_skills(&self, session_id: SessionId) -> Option<SkillRegistry> {
@@ -23552,7 +23556,7 @@ async fn prepare_turn_lifecycle(
     supplied_cancel_state: Option<Arc<TurnCancelState>>,
     recovering: bool,
 ) -> PreparedTurnLifecycle {
-    state
+    let turn_config = state
         .set_session_config_from_runtime_context(session_id, runtime_context)
         .await;
     let turn_id = execution_turn_id(trigger_event);
