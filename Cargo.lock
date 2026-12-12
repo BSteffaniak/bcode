@@ -4457,6 +4457,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_ui_cli"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_workflow_ui",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_workflow_ui_models"
 version = "0.0.1-alpha.0"
 dependencies = [

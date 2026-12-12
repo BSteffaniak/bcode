@@ -1,0 +1,376 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use bcode_workflow_ui::models::{
+    DefinitionRef, GraphNode, NodeStatus, RunGraph, RunId, RunStatus, SignalDelivery, SignalKey,
+    StepKey, TaskId, TaskTree, Timestamp, Workflow,
+};
+use bcode_workflow_ui::ui_models::{
+    AbortTarget, CatalogEntry, CatalogSnapshot, CatalogSource, Diagnostic, RetryTarget, RunList,
+    RunSnapshot, RunSummary, Severity, SignalTarget, StartRun, TaskTarget,
+};
+use bcode_workflow_ui::{
+    ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, WorkflowUiHost,
+};
+use clap::Parser;
+use serde_json::{Value, json};
+
+use crate::{Outcome, WorkflowCliHost, WorkflowsArgs, WorkflowsCommand, execute};
+
+fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
+    let run_id = RunId::new(run);
+    RunSnapshot {
+        summary: RunSummary {
+            run_id: run_id.clone(),
+            definition: DefinitionRef::new("ship", "abc"),
+            status,
+            created_at: Timestamp(0),
+            ended_at: None,
+            open_gates: 0,
+            failed_tasks: 0,
+            session: None,
+            parent: None,
+        },
+        graph: RunGraph {
+            run_id: run_id.clone(),
+            seq: 1,
+            nodes: vec![GraphNode {
+                step_key: StepKey::new("build"),
+                label: "build".into(),
+                kind: "sleep".into(),
+                status: step,
+                task: Some(TaskId(2)),
+                cluster: None,
+                restarts: 0,
+                attempt: 0,
+                abort_requested: false,
+            }],
+            edges: Vec::new(),
+            clusters: Vec::new(),
+        },
+        tree: TaskTree {
+            run_id,
+            seq: 1,
+            root: None,
+        },
+        tasks: Vec::new(),
+        gates: Vec::new(),
+        outputs: Vec::new(),
+        definition: None,
+        input: Value::Null,
+        output: None,
+        error: None,
+    }
+}
+
+#[derive(Default)]
+struct Calls {
+    started: Vec<StartRun>,
+    signals: Vec<(SignalTarget, Value)>,
+    aborts: Vec<AbortTarget>,
+}
+
+struct FakeHost {
+    /// Snapshots each run's feed sends, in order.
+    runs: Vec<(String, Vec<RunSnapshot>)>,
+    calls: Mutex<Calls>,
+}
+
+impl FakeHost {
+    fn new(runs: Vec<(String, Vec<RunSnapshot>)>) -> Arc<Self> {
+        Arc::new(Self {
+            runs,
+            calls: Mutex::new(Calls::default()),
+        })
+    }
+}
+
+fn feed<T: Send + 'static>(events: Vec<FeedEvent<T>>) -> Feed<T> {
+    let (sender, feed) = Feed::channel(events.len().max(1));
+    for event in events {
+        let _ = sender.try_send(event);
+    }
+    feed
+}
+
+impl WorkflowUiHost for FakeHost {
+    fn theme(&self) -> ComponentTheme {
+        ComponentTheme::default()
+    }
+
+    fn subscribe_catalog(&self) -> Result<Feed<CatalogSnapshot>, HostError> {
+        let entry = CatalogEntry::new(
+            Workflow::new("ship", Vec::new()),
+            CatalogSource::new("project"),
+        );
+        Ok(feed(vec![FeedEvent::Snapshot(CatalogSnapshot {
+            entries: vec![entry],
+        })]))
+    }
+
+    fn subscribe_runs(&self) -> Result<Feed<RunList>, HostError> {
+        Ok(feed(vec![FeedEvent::Snapshot(RunList::default())]))
+    }
+
+    fn subscribe_run(&self, run: RunId) -> Result<Feed<RunSnapshot>, HostError> {
+        let snapshots = self
+            .runs
+            .iter()
+            .find(|(id, _)| id == run.as_str())
+            .map(|(_, snapshots)| snapshots.clone())
+            .ok_or_else(|| HostError::rejected(format!("no run {run}")))?;
+        Ok(feed(
+            snapshots.into_iter().map(FeedEvent::Snapshot).collect(),
+        ))
+    }
+
+    fn start_run(&self, request: StartRun) -> HostFuture<RunId> {
+        let rejected = request.definition == "missing";
+        self.calls.lock().unwrap().started.push(request);
+        Box::pin(async move {
+            if rejected {
+                Err(HostError::rejected("no definition named missing"))
+            } else {
+                Ok(RunId::new("r1"))
+            }
+        })
+    }
+
+    fn abort(&self, target: AbortTarget, _reason: Option<String>) -> HostFuture<()> {
+        self.calls.lock().unwrap().aborts.push(target);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn signal(&self, target: SignalTarget, value: Value) -> HostFuture<SignalDelivery> {
+        self.calls.lock().unwrap().signals.push((target, value));
+        Box::pin(async { Ok(SignalDelivery::Delivered) })
+    }
+
+    fn retry(&self, _target: RetryTarget) -> HostFuture<RunId> {
+        Box::pin(async { Err(HostError::failed("unsupported")) })
+    }
+
+    fn detach(&self, _run: RunId) -> HostFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn open_session(&self, _session_id: String) -> HostFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn save_definition(&self, _path: Option<PathBuf>, _workflow: Workflow) -> HostFuture<PathBuf> {
+        Box::pin(async { Err(HostError::failed("unsupported")) })
+    }
+
+    fn copy_to_clipboard(&self, _text: &str) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn open_url(&self, _url: &str) -> Result<(), HostError> {
+        Ok(())
+    }
+
+    fn spawn(&self, task: HostTask) {
+        tokio::spawn(task);
+    }
+
+    fn request_redraw(&self) {}
+}
+
+impl WorkflowCliHost for FakeHost {
+    fn validate(&self, path: PathBuf) -> HostFuture<Vec<Diagnostic>> {
+        Box::pin(async move {
+            if path.ends_with("broken.toml") {
+                Ok(vec![
+                    Diagnostic::new(Severity::Error, "unknown step kind").at("steps.build"),
+                ])
+            } else {
+                Ok(Vec::new())
+            }
+        })
+    }
+}
+
+fn parse(args: &[&str]) -> WorkflowsCommand {
+    let mut command_line = vec!["bcode-workflows"];
+    command_line.extend_from_slice(args);
+    WorkflowsArgs::try_parse_from(command_line)
+        .expect("arguments parse")
+        .command
+        .expect("a subcommand")
+}
+
+async fn exec(host: &Arc<FakeHost>, args: &[&str]) -> (Outcome, String, String) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let outcome = Box::pin(execute(Some(parse(args)), host.clone(), &mut out, &mut err)).await;
+    (
+        outcome,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn headless_wait_exits_with_the_runs_outcome() {
+    for (status, outcome) in [
+        (RunStatus::Completed, Outcome::Completed),
+        (RunStatus::Failed, Outcome::Failed),
+        (RunStatus::Faulted, Outcome::Failed),
+        (RunStatus::Aborted, Outcome::Aborted),
+    ] {
+        let host = FakeHost::new(vec![(
+            "r1".into(),
+            vec![
+                snapshot("r1", RunStatus::Active, NodeStatus::Running),
+                snapshot("r1", status, NodeStatus::Completed),
+            ],
+        )]);
+        let (got, out, err) = exec(
+            &host,
+            &[
+                "run",
+                "ship",
+                "--input",
+                "{\"n\": 1}",
+                "--wait",
+                "--headless",
+                "--json",
+            ],
+        )
+        .await;
+        assert_eq!(got, outcome, "{status:?}");
+        assert_eq!(got.code(), outcome.code());
+        assert!(err.is_empty(), "headless prints no progress: {err}");
+        let printed: Value = serde_json::from_str(&out).expect("JSON snapshot");
+        assert_eq!(printed["summary"]["status"], json!(status.as_str()));
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.started[0].definition, "ship");
+        assert_eq!(calls.started[0].input, json!({"n": 1}));
+    }
+}
+
+#[tokio::test]
+async fn usage_and_infrastructure_failures_have_their_own_codes() {
+    let host = FakeHost::new(Vec::new());
+    let (outcome, _, err) = exec(&host, &["run", "ship", "--input", "{oops"]).await;
+    assert_eq!(outcome.code(), 3);
+    assert!(err.contains("not JSON"), "{err}");
+
+    let (outcome, _, _) = exec(&host, &["run", "missing", "--wait"]).await;
+    assert_eq!(outcome, Outcome::Usage);
+
+    // The run's feed closes without the run ending.
+    let host = FakeHost::new(vec![(
+        "r1".into(),
+        vec![snapshot("r1", RunStatus::Active, NodeStatus::Running)],
+    )]);
+    let (outcome, _, err) = exec(&host, &["run", "ship", "--wait"]).await;
+    assert_eq!(outcome.code(), 4, "{err}");
+    assert!(err.contains("r1 started"));
+    assert!(err.contains("build running"));
+}
+
+#[tokio::test]
+async fn signals_and_aborts_reach_the_host_with_exact_targets() {
+    let host = FakeHost::new(Vec::new());
+    let (outcome, out, _) = exec(
+        &host,
+        &[
+            "signal",
+            "r9",
+            "approve",
+            "approval",
+            "--json",
+            "{\"approved\": true}",
+        ],
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(out.trim(), "delivered");
+    let (outcome, _, _) = exec(
+        &host,
+        &["signal", "r9", "t7", "input/answer", "--json", "42"],
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Completed);
+    let (outcome, _, err) = exec(&host, &["signal", "r9", "t7", "input", "--json", "1"]).await;
+    assert_eq!(outcome, Outcome::Usage, "{err}");
+    let (outcome, _, _) = exec(&host, &["abort", "r9", "--task", "t3"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    let (outcome, _, _) = exec(&host, &["abort", "r9"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+
+    let calls = host.calls.lock().unwrap();
+    assert_eq!(
+        calls.signals,
+        vec![
+            (
+                SignalTarget {
+                    run: RunId::new("r9"),
+                    task: TaskTarget::Step(StepKey::new("approve")),
+                    key: SignalKey::new("approval", "approve"),
+                },
+                json!({"approved": true}),
+            ),
+            (
+                SignalTarget {
+                    run: RunId::new("r9"),
+                    task: TaskTarget::Task(TaskId(7)),
+                    key: SignalKey::new("input", "answer"),
+                },
+                json!(42),
+            ),
+        ]
+    );
+    assert_eq!(
+        calls.aborts,
+        vec![
+            AbortTarget::Task {
+                run: RunId::new("r9"),
+                task: TaskId(3),
+            },
+            AbortTarget::Run {
+                run: RunId::new("r9"),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_inspect_watch_and_validate_print_what_the_host_has() {
+    let host = FakeHost::new(vec![(
+        "r2".into(),
+        vec![
+            snapshot("r2", RunStatus::Active, NodeStatus::Running),
+            snapshot("r2", RunStatus::Completed, NodeStatus::Completed),
+        ],
+    )]);
+    let (outcome, out, _) = exec(&host, &["list"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert!(out.contains("ready") && out.contains("ship"), "{out}");
+
+    let (_, out, _) = exec(&host, &["inspect", "r2"]).await;
+    assert!(out.starts_with("run r2  ship@abc  active"), "{out}");
+
+    let (outcome, out, _) = exec(&host, &["watch", "r2", "--json"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(out.lines().count(), 2, "one snapshot per line: {out}");
+
+    let (outcome, out, _) = exec(&host, &["validate", "flows/broken.toml"]).await;
+    assert_eq!(outcome, Outcome::Usage);
+    assert!(
+        out.contains("error steps.build: unknown step kind"),
+        "{out}"
+    );
+    let (outcome, out, _) = exec(&host, &["validate", "flows/ok.toml"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert!(out.contains("valid"));
+}
+
+#[test]
+fn the_ui_is_the_default_command() {
+    let args = WorkflowsArgs::try_parse_from(["bcode-workflows"]).unwrap();
+    assert!(args.command.is_none());
+    assert!(matches!(parse(&["ui"]), WorkflowsCommand::Ui));
+}

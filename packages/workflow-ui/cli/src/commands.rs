@@ -1,0 +1,422 @@
+//! Running parsed commands against a host.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Arc;
+
+use bcode_workflow_ui::models::{
+    NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId,
+};
+use bcode_workflow_ui::ui_models::FeedState;
+use bcode_workflow_ui::ui_models::{
+    AbortTarget, RunSnapshot, Severity, SignalTarget, StartRun, TaskTarget,
+};
+use bcode_workflow_ui::{Feed, FeedEvent, HostError, RunOptions, UiOptions, WorkflowUiHost};
+use serde_json::Value;
+
+use crate::{Outcome, Output, WorkflowCliHost, WorkflowsCommand};
+
+/// A failed command: its outcome and what to tell the user.
+struct Failure(Outcome, String);
+
+type Result<T> = std::result::Result<T, Failure>;
+
+fn host_failure(what: &str, error: &HostError) -> Failure {
+    let outcome = if error.is_rejection() {
+        Outcome::Usage
+    } else {
+        Outcome::Infrastructure
+    };
+    Failure(outcome, format!("{what}: {error}"))
+}
+
+fn usage(message: impl Into<String>) -> Failure {
+    Failure(Outcome::Usage, message.into())
+}
+
+/// The outcome a run's final status maps to; `None` while it is active.
+const fn run_outcome(status: RunStatus) -> Option<Outcome> {
+    match status {
+        RunStatus::Active => None,
+        RunStatus::Completed => Some(Outcome::Completed),
+        RunStatus::Failed | RunStatus::Faulted | RunStatus::Orphaned => Some(Outcome::Failed),
+        RunStatus::Aborted => Some(Outcome::Aborted),
+    }
+}
+
+/// The next snapshot of `feed`; a closed or disconnected feed is an infrastructure failure.
+async fn next_snapshot<T>(feed: &mut Feed<T>, what: &str) -> Result<T> {
+    loop {
+        match feed.events.recv().await {
+            Some(FeedEvent::Snapshot(snapshot)) => return Ok(snapshot),
+            Some(FeedEvent::State(FeedState::Disconnected { reason })) => {
+                return Err(Failure(
+                    Outcome::Infrastructure,
+                    format!("{what}: disconnected ({reason})"),
+                ));
+            }
+            Some(FeedEvent::State(_)) => {}
+            None => {
+                return Err(Failure(
+                    Outcome::Infrastructure,
+                    format!("{what}: the feed closed"),
+                ));
+            }
+        }
+    }
+}
+
+/// Parse `--input`: inline JSON, or `@path`.
+fn parse_input(input: Option<&str>) -> Result<Value> {
+    let Some(input) = input else {
+        return Ok(Value::Null);
+    };
+    let text = match input.strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| usage(format!("--input: cannot read {path}: {error}")))?,
+        None => input.to_owned(),
+    };
+    serde_json::from_str(&text).map_err(|error| usage(format!("--input is not JSON: {error}")))
+}
+
+/// Parse a task id written `t<N>` or `<N>`.
+fn parse_task(text: &str) -> Option<TaskId> {
+    text.strip_prefix('t')
+        .unwrap_or(text)
+        .parse()
+        .ok()
+        .map(TaskId)
+}
+
+/// Parse a signal target: a task id `t<N>` or a step key.
+fn parse_target(text: &str) -> TaskTarget {
+    text.strip_prefix('t')
+        .and_then(|n| n.parse().ok())
+        .map_or_else(
+            || TaskTarget::Step(StepKey::new(text)),
+            |n| TaskTarget::Task(TaskId(n)),
+        )
+}
+
+fn write_json(
+    out: &mut (dyn Write + Send),
+    value: &impl serde::Serialize,
+    pretty: bool,
+) -> Result<()> {
+    let text = if pretty {
+        serde_json::to_string_pretty(value)
+    } else {
+        serde_json::to_string(value)
+    }
+    .map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))?;
+    writeln!(out, "{text}").map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))
+}
+
+fn line(out: &mut (dyn Write + Send), text: &str) -> Result<()> {
+    writeln!(out, "{text}").map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))
+}
+
+const fn status_name(status: NodeStatus) -> &'static str {
+    match status {
+        NodeStatus::Planned => "planned",
+        NodeStatus::Skipped => "skipped",
+        NodeStatus::Pending => "pending",
+        NodeStatus::Running => "running",
+        NodeStatus::Waiting => "waiting",
+        NodeStatus::Sleeping => "sleeping",
+        NodeStatus::Completing => "completing",
+        NodeStatus::Completed => "completed",
+        NodeStatus::Failed => "failed",
+        NodeStatus::Aborted => "aborted",
+        NodeStatus::Orphaned => "orphaned",
+        NodeStatus::Faulted => "faulted",
+    }
+}
+
+fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Result<()> {
+    let summary = &snapshot.summary;
+    line(
+        out,
+        &format!(
+            "run {}  {}  {}",
+            summary.run_id,
+            summary.definition,
+            summary.status.as_str()
+        ),
+    )?;
+    for node in &snapshot.graph.nodes {
+        line(
+            out,
+            &format!("  {:<12} {}", status_name(node.status), node.step_key),
+        )?;
+    }
+    for gate in &snapshot.gates {
+        line(
+            out,
+            &format!(
+                "  gate {} on {}",
+                gate.key,
+                gate.step_key
+                    .as_ref()
+                    .map_or_else(|| gate.task.to_string(), ToString::to_string)
+            ),
+        )?;
+    }
+    if let Some(error) = &snapshot.error {
+        line(out, &format!("  error {}: {}", error.code, error.message))?;
+    }
+    Ok(())
+}
+
+/// Follow `run` until it ends: print node status changes to `err` (unless `quiet`), and the
+/// final state to `out`.
+async fn follow(
+    host: &dyn WorkflowUiHost,
+    run: RunId,
+    output: Output,
+    quiet: bool,
+    stream_json: bool,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> Result<Outcome> {
+    let mut feed = host
+        .subscribe_run(run.clone())
+        .map_err(|error| host_failure("watch", &error))?;
+    let mut seen: BTreeMap<StepKey, NodeStatus> = BTreeMap::new();
+    loop {
+        let snapshot = next_snapshot(&mut feed, &format!("run {run}")).await?;
+        if stream_json {
+            write_json(out, &snapshot, false)?;
+        } else if !quiet {
+            for node in &snapshot.graph.nodes {
+                if seen.insert(node.step_key.clone(), node.status) != Some(node.status) {
+                    line(
+                        err,
+                        &format!("{} {}", node.step_key, status_name(node.status)),
+                    )?;
+                }
+            }
+        }
+        if let Some(outcome) = run_outcome(snapshot.summary.status) {
+            if !stream_json {
+                if output.json {
+                    write_json(out, &snapshot, true)?;
+                } else {
+                    print_snapshot(out, &snapshot)?;
+                }
+            }
+            return Ok(outcome);
+        }
+    }
+}
+
+/// Run `command` (the UI when `None`) against `host`, writing results to `out` and progress
+/// and errors to `err`; returns the outcome (the exit code).
+pub async fn execute(
+    command: Option<WorkflowsCommand>,
+    host: Arc<dyn WorkflowCliHost>,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> Outcome {
+    match Box::pin(command_outcome(
+        command.unwrap_or(WorkflowsCommand::Ui),
+        host,
+        out,
+        err,
+    ))
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(Failure(outcome, message)) => {
+            let _ = writeln!(err, "workflows: {message}");
+            outcome
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one arm per command reads as the command table
+async fn command_outcome(
+    command: WorkflowsCommand,
+    host: Arc<dyn WorkflowCliHost>,
+    out: &mut (dyn Write + Send),
+    err: &mut (dyn Write + Send),
+) -> Result<Outcome> {
+    match command {
+        WorkflowsCommand::Ui => {
+            let ui_host: Arc<dyn WorkflowUiHost> = host;
+            Box::pin(bcode_workflow_ui::run(RunOptions {
+                host: ui_host,
+                ui: UiOptions::default(),
+            }))
+            .await
+            .map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))?;
+            Ok(Outcome::Completed)
+        }
+        WorkflowsCommand::List { output } => {
+            let mut feed = host
+                .subscribe_catalog()
+                .map_err(|error| host_failure("list", &error))?;
+            let catalog = next_snapshot(&mut feed, "catalog").await?;
+            if output.json {
+                write_json(out, &catalog, true)?;
+            } else {
+                for entry in &catalog.entries {
+                    line(
+                        out,
+                        &format!(
+                            "{:<9} {:<10} {}",
+                            entry.readiness().as_str(),
+                            entry.source.kind,
+                            entry.name
+                        ),
+                    )?;
+                }
+            }
+            Ok(Outcome::Completed)
+        }
+        WorkflowsCommand::Run {
+            name,
+            input,
+            wait,
+            headless,
+            output,
+        } => {
+            let input = parse_input(input.as_deref())?;
+            let run = host
+                .start_run(StartRun {
+                    definition: name,
+                    input,
+                })
+                .await
+                .map_err(|error| host_failure("run", &error))?;
+            if !wait {
+                if output.json {
+                    write_json(out, &serde_json::json!({ "run_id": run }), false)?;
+                } else {
+                    line(out, run.as_str())?;
+                }
+                return Ok(Outcome::Completed);
+            }
+            if !headless {
+                line(err, &format!("run {run} started"))?;
+            }
+            follow(host.as_ref(), run, output, headless, false, out, err).await
+        }
+        WorkflowsCommand::Inspect { run, output } => {
+            let mut feed = host
+                .subscribe_run(RunId::new(run.clone()))
+                .map_err(|error| host_failure("inspect", &error))?;
+            let snapshot = next_snapshot(&mut feed, &format!("run {run}")).await?;
+            if output.json {
+                write_json(out, &snapshot, true)?;
+            } else {
+                print_snapshot(out, &snapshot)?;
+            }
+            Ok(Outcome::Completed)
+        }
+        WorkflowsCommand::Watch { run, output } => {
+            follow(
+                host.as_ref(),
+                RunId::new(run),
+                output,
+                output.json,
+                output.json,
+                out,
+                err,
+            )
+            .await
+        }
+        WorkflowsCommand::Signal {
+            run,
+            target,
+            signal,
+            json,
+        } => {
+            let task = parse_target(&target);
+            let key = match (signal.split_once('/'), &task) {
+                (Some((name, key)), _) => SignalKey::new(name, key),
+                (None, TaskTarget::Step(step)) => SignalKey::new(signal.as_str(), step.as_str()),
+                (None, TaskTarget::Task(_)) => {
+                    return Err(usage("a task target needs the signal as name/key"));
+                }
+            };
+            let value: Value = serde_json::from_str(&json)
+                .map_err(|error| usage(format!("--json is not JSON: {error}")))?;
+            let delivery = host
+                .signal(
+                    SignalTarget {
+                        run: RunId::new(run),
+                        task,
+                        key,
+                    },
+                    value,
+                )
+                .await
+                .map_err(|error| host_failure("signal", &error))?;
+            match delivery {
+                SignalDelivery::Delivered => {
+                    line(out, "delivered")?;
+                    Ok(Outcome::Completed)
+                }
+                SignalDelivery::Duplicate => {
+                    line(out, "duplicate: delivered before")?;
+                    Ok(Outcome::Completed)
+                }
+                SignalDelivery::Closed => Err(usage("the gate has closed")),
+                SignalDelivery::NotFound => Err(usage("no task waits for that signal")),
+                SignalDelivery::Invalid => Err(usage("the value does not match the gate")),
+            }
+        }
+        WorkflowsCommand::Abort { run, task, reason } => {
+            let run = RunId::new(run);
+            let target = match task {
+                Some(task) => AbortTarget::Task {
+                    run,
+                    task: parse_task(&task)
+                        .ok_or_else(|| usage(format!("{task:?} is not a task id")))?,
+                },
+                None => AbortTarget::Run { run },
+            };
+            host.abort(target, reason)
+                .await
+                .map_err(|error| host_failure("abort", &error))?;
+            line(out, "abort requested")?;
+            Ok(Outcome::Completed)
+        }
+        WorkflowsCommand::Validate { path, output } => {
+            let diagnostics = host
+                .validate(path.clone())
+                .await
+                .map_err(|error| host_failure("validate", &error))?;
+            if output.json {
+                write_json(out, &diagnostics, true)?;
+            } else if diagnostics.is_empty() {
+                line(out, &format!("{}: valid", path.display()))?;
+            } else {
+                for diagnostic in &diagnostics {
+                    let location = diagnostic
+                        .location
+                        .as_ref()
+                        .map_or_else(String::new, |l| format!("{l}: "));
+                    line(
+                        out,
+                        &format!(
+                            "{}: {} {location}{}",
+                            path.display(),
+                            diagnostic.severity.as_str(),
+                            diagnostic.message
+                        ),
+                    )?;
+                }
+            }
+            if diagnostics.iter().any(|d| d.severity == Severity::Error) {
+                Ok(Outcome::Usage)
+            } else {
+                Ok(Outcome::Completed)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
