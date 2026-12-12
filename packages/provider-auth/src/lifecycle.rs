@@ -1,5 +1,7 @@
 //! Generic, ownership-checked authentication vault lifecycle operations.
 
+mod exact;
+
 use crate::{AuthProfileResolutionError, ResolvedAuthProfile};
 use bcode_provider_auth_models::AuthMethodContribution;
 use sshenv_vault::app::{AppVaultError, zeroize_vault_values};
@@ -219,23 +221,7 @@ impl<'a> AuthVaultLifecycle<'a> {
     /// # Errors
     /// Returns an error when owned credential storage is unavailable or inconsistent.
     pub fn locally_available(&self) -> Result<bool, AuthVaultLifecycleError> {
-        let mut values = self.read()?;
-        let available = match self.method {
-            AuthMethodContribution::SecretFields { fields, .. } => fields.iter().all(|field| {
-                values
-                    .get(&field.credential_id)
-                    .map_or(field.optional, |value| {
-                        !value.is_empty() && field.validation.validate_secret(value).is_ok()
-                    })
-            }),
-            // Token expiry/refresh semantics are provider-owned. Presence alone
-            // cannot establish availability for an interactive authentication method.
-            AuthMethodContribution::Interactive { .. } => false,
-        };
-        for value in values.values_mut() {
-            value.zeroize();
-        }
-        Ok(available)
+        Ok(self.inspect_local()? == bcode_provider_auth_models::managed::AuthReadiness::Ready)
     }
 
     /// Read owned credentials into canonical credential IDs.
@@ -2444,6 +2430,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(lifecycle.read().expect("read")["api_key"], "first");
+        assert_eq!(
+            lifecycle.local_readiness(),
+            bcode_provider_auth_models::managed::AuthReadiness::Ready
+        );
+        let auth = lifecycle.materialize_exact().unwrap();
+        assert_eq!(auth.credentials["api_key"].value, "first");
+        assert_eq!(auth.storage["api_key"].key, "TEST_PROVIDER_API_KEY");
     }
 
     #[test]
@@ -2462,6 +2455,12 @@ mod tests {
                 ("refresh_token".to_owned(), "refresh".to_owned()),
             ]))
             .expect("interactive credentials stored");
+        assert_eq!(
+            lifecycle.local_readiness(),
+            bcode_provider_auth_models::managed::AuthReadiness::Unknown
+        );
+        assert!(!lifecycle.locally_available().unwrap());
+        assert_eq!(lifecycle.materialize_exact().unwrap().credentials.len(), 2);
         assert_eq!(
             lifecycle.read().expect("interactive credentials read"),
             BTreeMap::from([

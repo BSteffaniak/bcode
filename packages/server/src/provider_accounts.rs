@@ -332,35 +332,6 @@ pub async fn validate(
     Ok(context)
 }
 
-fn validate_credentials(
-    method: &bcode_provider_auth_models::AuthMethodContribution,
-    credentials: &std::collections::BTreeMap<String, String>,
-) -> Result<(), String> {
-    let complete = match method {
-        bcode_provider_auth_models::AuthMethodContribution::SecretFields { fields, .. } => {
-            fields.iter().all(|field| {
-                credentials
-                    .get(&field.credential_id)
-                    .map_or(field.optional, |value| {
-                        !value.trim().is_empty() && field.validation.validate_secret(value).is_ok()
-                    })
-            })
-        }
-        bcode_provider_auth_models::AuthMethodContribution::Interactive {
-            credentials: required,
-            ..
-        } => required.iter().all(|field| {
-            credentials
-                .get(&field.credential_id)
-                .is_some_and(|value| !value.trim().is_empty())
-        }),
-    };
-    if credentials.is_empty() || !complete {
-        return Err("account credentials are unavailable".into());
-    }
-    Ok(())
-}
-
 /// Materialize exactly the selected account at execution; never inherit a pool or transient auth.
 pub fn materialize<'a>(
     state: &'a ServerState,
@@ -393,76 +364,16 @@ async fn materialize_inner(
         .iter()
         .find(|method| Some(method.method_id()) == metadata.profile.scheme.as_deref())
         .ok_or("account method is unavailable")?;
-    let credentials = bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
-        &metadata,
-        &metadata.provider_id,
-        provider,
-        method,
-    )
-    .and_then(|lifecycle| lifecycle.read())
-    .map_err(|_| "account credentials are unavailable")?;
-    validate_credentials(method, &credentials)?;
-    // Read only the selected vault, never the mapped process environment fallback.
-    context.auth = Some(bcode_model::ProviderAuthContext {
-        profile: Some(account.to_owned()),
-        backend: Some(metadata.profile.backend.clone()),
-        scheme: metadata.profile.scheme.clone(),
-        storage: credentials
-            .keys()
-            .map(|name| {
-                let key = metadata
-                    .profile
-                    .map
-                    .get(name)
-                    .and_then(|mapping| mapping.key.as_ref().or(mapping.env.as_ref()))
-                    .cloned()
-                    .or_else(|| match method {
-                        bcode_provider_auth_models::AuthMethodContribution::SecretFields {
-                            fields,
-                            ..
-                        } => fields
-                            .iter()
-                            .find(|field| field.credential_id == *name)
-                            .map(|field| field.storage_key.clone()),
-                        bcode_provider_auth_models::AuthMethodContribution::Interactive {
-                            credentials,
-                            ..
-                        } => credentials
-                            .iter()
-                            .find(|field| field.credential_id == *name)
-                            .map(|field| field.storage_key.clone()),
-                    })
-                    .unwrap_or_else(|| name.clone());
-                (
-                    name.clone(),
-                    bcode_model::ProviderAuthStorageRef {
-                        backend: metadata.profile.backend.clone(),
-                        profile: metadata
-                            .profile
-                            .settings
-                            .get("profile")
-                            .cloned()
-                            .unwrap_or_else(|| account.to_owned()),
-                        key,
-                        vault: metadata.profile.settings.get("vault").cloned(),
-                    },
-                )
-            })
-            .collect(),
-        credentials: credentials
-            .into_iter()
-            .map(|(name, value)| {
-                (
-                    name,
-                    bcode_model::ProviderAuthCredential {
-                        value,
-                        source: None,
-                    },
-                )
-            })
-            .collect(),
-        ..Default::default()
-    });
+    context.auth = Some(
+        bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
+            &metadata,
+            &metadata.provider_id,
+            provider,
+            method,
+        )
+        .and_then(|lifecycle| lifecycle.materialize_exact())
+        .map_err(|_| "account credentials are unavailable")?,
+    );
     Ok(context)
 }
 
