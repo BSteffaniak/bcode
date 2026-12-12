@@ -8,6 +8,12 @@ description  = "Model-callable Git repository access tools"
 interface_id = "bcode.tool/v1"
 name         = "Git Tools"
 
+[[services]]
+class        = "control"
+description  = "Discloses the user's configured Git hooks so agents treat hook-driven rewrites as intended"
+interface_id = "bcode.prompt-contribution/v1"
+name         = "Git Hook Disclosure"
+
 [[visual_adapters]]
 artifact_schema    = "bcode.git.clone_request"
 id                 = "git-clone-request-card"

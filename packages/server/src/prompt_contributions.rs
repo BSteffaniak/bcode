@@ -1,10 +1,10 @@
 //! System-prompt sections contributed by enabled plugins.
 //!
 //! The host asks every provider of `bcode.prompt-contribution/v1` for sections, in plugin-id
-//! order, telling it the session, agent profile and offered tools. A provider that fails, times
-//! out or returns too many sections contributes nothing; a section outside its bounds is
-//! dropped, never truncated; and contributions stop once the total budget is used. The host
-//! adds no meaning of its own to the sections.
+//! order, telling it the session, agent profile, offered tools and working directory. A
+//! provider that fails, times out or returns too many sections contributes nothing; a section
+//! outside its bounds is dropped, never truncated; and contributions stop once the total budget
+//! is used. The host adds no meaning of its own to the sections.
 
 use std::time::Duration;
 
@@ -41,10 +41,17 @@ pub async fn collect(
     }
     offered_tools.sort();
     offered_tools.dedup();
+    let working_directory = state
+        .sessions
+        .session_working_directory(session_id)
+        .await
+        .ok()
+        .map(|directory| directory.display().to_string());
     let request = PromptContributionRequest {
         session_id: session_id.to_string(),
         agent_id: Some(agent_id.to_owned()),
         offered_tools,
+        working_directory,
     };
     let mut contributed = Vec::new();
     for provider in providers {

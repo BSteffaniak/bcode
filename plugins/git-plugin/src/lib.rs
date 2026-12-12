@@ -6,6 +6,7 @@
 mod cli;
 #[cfg(feature = "tui")]
 mod git_tui;
+mod hook_disclosure;
 
 use bcode_forge_models::RepositoryRef;
 use bcode_plugin_sdk::prelude::*;
@@ -35,6 +36,9 @@ impl RustPlugin for GitPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
             TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(&context),
+            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => {
+                hook_disclosure::invoke(&context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported Git plugin service interface",

@@ -403,6 +403,7 @@ mod tests {
             session_id: "s".into(),
             agent_id: Some("build".into()),
             offered_tools: tools.iter().map(|tool| (*tool).to_owned()).collect(),
+            working_directory: None,
         }
     }
 

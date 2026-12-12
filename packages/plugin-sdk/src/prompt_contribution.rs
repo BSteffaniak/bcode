@@ -47,6 +47,11 @@ pub struct PromptContributionRequest {
     /// Exact names of the tools offered to the model this turn, sorted.
     #[serde(default)]
     pub offered_tools: Vec<String>,
+    /// Absolute working directory of the session, when the host knows it. A contributor that
+    /// describes the workspace, such as its repository's configuration, reads it from here and
+    /// declines when it is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<String>,
 }
 
 impl PromptContributionRequest {
