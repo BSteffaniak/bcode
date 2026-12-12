@@ -6,6 +6,7 @@
 
 mod rows;
 mod schema;
+mod trigger_rows;
 
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -14,23 +15,21 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::{
-    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease, OutputRecord,
-    OwnerId, RunId, RunRecord, SignalKey, SignalRecord, TaskId, TaskRecord, Timestamp,
-    TriggerCursor, Workflow,
+    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease, LeaseState,
+    OutputRecord, OwnerId, RunId, RunRecord, SignalKey, SignalRecord, TaskId, TaskRecord,
+    Timestamp, TriggerCursor, Workflow,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection};
 use switchy_database::{Database, DatabaseValue, SqliteJournalMode, TransactionMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
 
-use self::rows::{SqliteTxn, decode, decode_all, encode, int};
-use self::schema::{
-    COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS, TRIGGER_CURSORS,
-};
-use super::apply;
+use self::rows::{SqliteTxn, decode, decode_all, int};
+use self::schema::{COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS};
 use super::{
-    Admission, AdmitOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery, RunQuery,
-    RunSnapshot, Storage, StorageReader, StorageResult,
+    Admission, AdmitOutcome, AdvanceOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery,
+    RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
 };
+use super::{apply, triggers};
 use crate::error::StorageError;
 
 /// The largest page a single query returns.
@@ -299,14 +298,11 @@ impl StorageReader for SqliteStorage {
     }
 
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>> {
-        let db = &*self.db;
-        db.select(TRIGGER_CURSORS)
-            .columns(&["cursor_json"])
-            .where_eq("binding", binding)
-            .execute_first(db)
-            .await?
-            .map(|row| decode(&row, "cursor_json"))
-            .transpose()
+        trigger_rows::select_cursor(&*self.db, binding).await
+    }
+
+    async fn trigger_lease(&self, binding: &str) -> StorageResult<Option<LeaseState>> {
+        trigger_rows::select_lease(&*self.db, binding).await
     }
 }
 
@@ -316,7 +312,10 @@ impl Storage for SqliteStorage {
         let mut txn = self.begin().await?;
         let outcome = apply::admit(&mut txn, admission).await;
         Self::finish(txn, outcome, |outcome| {
-            matches!(outcome, AdmitOutcome::Admitted(_))
+            matches!(
+                outcome,
+                AdmitOutcome::Admitted(_) | AdmitOutcome::Existing(_)
+            )
         })
         .await
     }
@@ -384,33 +383,58 @@ impl Storage for SqliteStorage {
         Self::finish(txn, outcome, |_| true).await
     }
 
-    async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()> {
-        let _writer = self.writer.lock().await;
-        let tx = self
-            .db
-            .begin_transaction_with_mode(TransactionMode::Immediate)
-            .await?;
-        let result = async {
-            tx.delete(TRIGGER_CURSORS)
-                .where_eq("binding", cursor.binding.as_str())
-                .execute(&*tx)
-                .await?;
-            tx.insert(TRIGGER_CURSORS)
-                .value("binding", cursor.binding.as_str())
-                .value("cursor_json", encode(&cursor)?)
-                .value("updated_at", int(cursor.updated_at.0)?)
-                .execute(&*tx)
-                .await?;
-            Ok::<_, StorageError>(())
-        }
-        .await;
-        match result {
-            Ok(()) => tx.commit().await?,
-            Err(error) => {
-                tx.rollback().await?;
-                return Err(error);
-            }
-        }
-        Ok(())
+    async fn advance_trigger_cursor(
+        &self,
+        advance: TriggerAdvance,
+    ) -> StorageResult<AdvanceOutcome> {
+        let mut txn = self.begin().await?;
+        let outcome = triggers::advance_alone(&mut txn, &advance).await;
+        Self::finish(txn, outcome, |outcome| {
+            matches!(outcome, AdvanceOutcome::Advanced)
+        })
+        .await
+    }
+
+    async fn acquire_trigger_lease(
+        &self,
+        binding: &str,
+        owner: &OwnerId,
+        now: Timestamp,
+        ttl_ms: u64,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await?;
+        let outcome = triggers::acquire(&mut txn, binding, owner, now, ttl_ms).await;
+        Self::finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
+        .await
+    }
+
+    async fn renew_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await?;
+        let outcome = triggers::touch(&mut txn, binding, lease, now, false).await;
+        Self::finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
+        .await
+    }
+
+    async fn release_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await?;
+        let outcome = triggers::touch(&mut txn, binding, lease, now, true).await;
+        Self::finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
+        .await
     }
 }

@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use bcode_workflow_models::{
     Commit, CommitAuthor, CommitRecord, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey,
     Lease, LeaseState, OutputRecord, OwnerId, RunId, RunRecord, RunStatus, SignalKey, SignalRecord,
-    TaskId, TaskRecord, Timestamp, Workflow,
+    TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
 };
 
 use super::{
@@ -56,6 +56,19 @@ pub trait Txn: Send {
         at: Timestamp,
     ) -> StorageResult<()>;
     async fn count_descendants(&mut self, root: &RunId) -> StorageResult<u64>;
+    async fn trigger_cursor(&mut self, binding: &str) -> StorageResult<Option<TriggerCursor>>;
+    async fn put_trigger_cursor(
+        &mut self,
+        cursor: &TriggerCursor,
+        created: bool,
+    ) -> StorageResult<()>;
+    async fn trigger_lease(&mut self, binding: &str) -> StorageResult<Option<LeaseState>>;
+    async fn put_trigger_lease(
+        &mut self,
+        binding: &str,
+        lease: &LeaseState,
+        created: bool,
+    ) -> StorageResult<()>;
 }
 
 fn revision_follows(stored: Option<u64>, next: u64) -> bool {
@@ -86,7 +99,13 @@ pub async fn admit<T: Txn + ?Sized>(
         workflow,
         root_task,
         max_descendants,
+        trigger,
     } = admission;
+    if let Some(advance) = &trigger
+        && let Err(refusal) = super::triggers::advance(txn, advance).await?
+    {
+        return Ok(AdmitOutcome::Refused(refusal));
+    }
     if let Some(key) = &run.idempotency_key
         && let Some(existing) = txn.submission(key).await?
     {

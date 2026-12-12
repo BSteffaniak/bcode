@@ -13,17 +13,17 @@ use serde_json::{Value, json};
 use super::support::{Backend, START, Store};
 use crate::error::Refusal;
 use crate::storage::{
-    Admission, AdmitOutcome, Authority, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery,
-    Precondition, RunQuery, Storage,
+    Admission, AdmitOutcome, AdvanceOutcome, Authority, CommitBatch, CommitOutcome, LeaseOutcome,
+    OutputQuery, Precondition, RunQuery, Storage, TriggerAdvance,
 };
 
-fn definition() -> (Workflow, DefinitionRef) {
+pub(super) fn definition() -> (Workflow, DefinitionRef) {
     let workflow = Workflow::new("conf", Vec::new());
     let reference = crate::hash::definition_ref(&workflow).expect("hash");
     (workflow, reference)
 }
 
-fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
+pub(super) fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
     TaskRecord {
         run_id: run.clone(),
         id: TaskId(id),
@@ -55,7 +55,7 @@ fn task(run: &RunId, id: u64, owner: Option<u64>) -> TaskRecord {
     }
 }
 
-fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>) -> RunRecord {
+pub(super) fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>) -> RunRecord {
     let id = RunId::new(id);
     RunRecord {
         definition: definition().1,
@@ -84,7 +84,7 @@ fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>) -> RunRec
     }
 }
 
-async fn admit(
+pub(super) async fn admit(
     storage: &dyn Storage,
     run: RunRecord,
     max_descendants: Option<u64>,
@@ -96,12 +96,13 @@ async fn admit(
             workflow: Some(definition().0),
             root_task: root,
             max_descendants,
+            trigger: None,
         })
         .await
         .expect("admit")
 }
 
-fn lease(owner: &str, epoch: u64) -> crate::models::Lease {
+pub(super) fn lease(owner: &str, epoch: u64) -> crate::models::Lease {
     crate::models::Lease {
         owner: OwnerId::new(owner),
         epoch,
@@ -627,24 +628,44 @@ async fn cursors_run_pages_and_snapshots(backend: Backend) {
     let run = run_record("r1", "a", None);
     admit(storage, run.clone(), None).await;
     let cursor = TriggerCursor {
-        binding: "cron:nightly".into(),
+        binding: "nightly#cron".into(),
         cursor: json!({ "tick": 3 }),
         updated_at: Timestamp(5),
+        revision: 1,
+        last_event: None,
     };
+    let advance = |cursor: TriggerCursor| TriggerAdvance {
+        cursor,
+        lease: None,
+    };
+    assert_eq!(
+        storage
+            .advance_trigger_cursor(advance(cursor.clone()))
+            .await
+            .expect("cursor"),
+        AdvanceOutcome::Advanced
+    );
+    assert!(matches!(
+        storage
+            .advance_trigger_cursor(advance(TriggerCursor {
+                cursor: json!({ "tick": 9 }),
+                ..cursor.clone()
+            }))
+            .await
+            .expect("cursor"),
+        AdvanceOutcome::Refused(Refusal::Conflict(_))
+    ));
     storage
-        .put_trigger_cursor(cursor.clone())
-        .await
-        .expect("cursor");
-    storage
-        .put_trigger_cursor(TriggerCursor {
+        .advance_trigger_cursor(advance(TriggerCursor {
             cursor: json!({ "tick": 4 }),
+            revision: 2,
             ..cursor.clone()
-        })
+        }))
         .await
         .expect("cursor");
     assert_eq!(
         storage
-            .trigger_cursor("cron:nightly")
+            .trigger_cursor("nightly#cron")
             .await
             .expect("cursor")
             .map(|cursor| cursor.cursor),

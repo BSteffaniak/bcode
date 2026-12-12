@@ -155,16 +155,55 @@ const fn is_zero(value: &i32) -> bool {
 }
 
 /// A binding of a trigger kind to this workflow.
+///
+/// The binding's identity is the workflow it starts plus its [`name`](Self::name), never where
+/// the definition file lives, so its durable cursor survives moves and redeployments.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerBinding {
+    /// The binding's name, unique within the workflow. Defaults to the kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The trigger kind, such as `cron` or `signal`.
     pub kind: String,
     /// Trigger-owned configuration.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub config: Value,
-    /// Maps the trigger's event to the run input.
+    /// Maps the trigger's event to the run input; the event payload itself when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Expr>,
+}
+
+impl TriggerBinding {
+    /// An unnamed binding of `kind` with `config`.
+    #[must_use]
+    pub fn new(kind: impl Into<String>, config: Value) -> Self {
+        Self {
+            name: None,
+            kind: kind.into(),
+            config,
+            input: None,
+        }
+    }
+
+    /// Set the binding's name.
+    #[must_use]
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Set the input mapping.
+    #[must_use]
+    pub fn with_input(mut self, input: impl Into<Expr>) -> Self {
+        self.input = Some(input.into());
+        self
+    }
+
+    /// The binding's effective name: its `name`, or its kind when unnamed.
+    #[must_use]
+    pub fn binding_name(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.kind)
+    }
 }
 
 /// Maps a step to data partitions. Reserved for partitioned pipelines.

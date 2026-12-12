@@ -2,8 +2,9 @@
 
 use async_trait::async_trait;
 use bcode_workflow_models::{
-    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, OutputRecord, RunId,
-    RunRecord, SignalKey, SignalRecord, StepKey, TaskId, TaskRecord, Timestamp, Workflow,
+    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, LeaseState, OutputRecord,
+    RunId, RunRecord, SignalKey, SignalRecord, StepKey, TaskId, TaskRecord, Timestamp,
+    TriggerCursor, Workflow,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -11,6 +12,7 @@ use switchy_database::query::FilterableQuery as _;
 use switchy_database::{Database, DatabaseTransaction, DatabaseValue, Row};
 
 use super::schema::{COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS};
+use super::trigger_rows;
 use crate::error::StorageError;
 use crate::storage::StorageResult;
 use crate::storage::apply::Txn;
@@ -413,5 +415,30 @@ impl Txn for SqliteTxn {
             .execute(db)
             .await?;
         Ok(rows.len() as u64)
+    }
+
+    async fn trigger_cursor(&mut self, binding: &str) -> StorageResult<Option<TriggerCursor>> {
+        trigger_rows::select_cursor(self.db(), binding).await
+    }
+
+    async fn put_trigger_cursor(
+        &mut self,
+        cursor: &TriggerCursor,
+        created: bool,
+    ) -> StorageResult<()> {
+        trigger_rows::put_cursor(self.db(), cursor, created).await
+    }
+
+    async fn trigger_lease(&mut self, binding: &str) -> StorageResult<Option<LeaseState>> {
+        trigger_rows::select_lease(self.db(), binding).await
+    }
+
+    async fn put_trigger_lease(
+        &mut self,
+        binding: &str,
+        lease: &LeaseState,
+        created: bool,
+    ) -> StorageResult<()> {
+        trigger_rows::put_lease(self.db(), binding, lease, created).await
     }
 }

@@ -99,11 +99,9 @@ fn sample_workflow() -> Workflow {
     );
     workflow.policy.limits.max_depth = Some(4);
     workflow.policy.pool = Some("ci".into());
-    workflow.triggers.push(TriggerBinding {
-        kind: "cron".into(),
-        config: json!({"schedule": "0 * * * *"}),
-        input: None,
-    });
+    workflow
+        .triggers
+        .push(TriggerBinding::new("cron", json!({"schedule": "0 * * * *"})).named("hourly"));
     workflow
 }
 

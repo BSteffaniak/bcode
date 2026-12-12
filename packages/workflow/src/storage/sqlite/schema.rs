@@ -7,7 +7,10 @@ use switchy_database::{Database, TransactionMode};
 use crate::error::StorageError;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// The oldest schema version this build upgrades in place.
+const UPGRADABLE_FROM: i64 = 1;
 
 pub const META: &str = "wf_meta";
 pub const RUNS: &str = "wf_runs";
@@ -19,6 +22,7 @@ pub const OUTPUTS: &str = "wf_outputs";
 pub const SUBMISSIONS: &str = "wf_submissions";
 pub const DEFINITIONS: &str = "wf_definitions";
 pub const TRIGGER_CURSORS: &str = "wf_trigger_cursors";
+pub const TRIGGER_LEASES: &str = "wf_trigger_leases";
 
 fn column(name: &str, data_type: DataType, nullable: bool) -> Column {
     Column {
@@ -42,7 +46,10 @@ fn integer(name: &str) -> Column {
     column(name, DataType::BigInt, false)
 }
 
-/// Create the schema on first open and reject unknown versions without modifying them.
+/// Create the schema on first open, upgrade older supported versions in place, and reject
+/// unknown versions without modifying them.
+///
+/// Version 2 adds the trigger binding lease table.
 ///
 /// # Errors
 ///
@@ -75,6 +82,16 @@ pub async fn initialize(database: &dyn Database) -> Result<(), StorageError> {
         .and_then(|row| row.get("version"))
         .and_then(|value| value.as_i64())
         .ok_or_else(|| StorageError::Corrupt("missing workflow schema version".into()))?;
+    if (UPGRADABLE_FROM..SCHEMA_VERSION).contains(&version) {
+        create_trigger_leases(&*tx).await?;
+        tx.update(META)
+            .value("version", SCHEMA_VERSION)
+            .where_eq("id", 1)
+            .execute(&*tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(());
+    }
     if version != SCHEMA_VERSION {
         tx.rollback().await?;
         return Err(StorageError::UnsupportedSchema(version));
@@ -152,6 +169,7 @@ async fn create(db: &dyn Database) -> Result<(), StorageError> {
         .primary_key("binding")
         .execute(db)
         .await?;
+    create_trigger_leases(db).await?;
     for (name, table, columns) in [
         ("wf_runs_status", RUNS, vec!["status", "run_id"]),
         ("wf_runs_root", RUNS, vec!["root_run", "run_id"]),
@@ -172,6 +190,22 @@ async fn create(db: &dyn Database) -> Result<(), StorageError> {
             .execute(db)
             .await?;
     }
+    Ok(())
+}
+
+/// One lease per trigger binding, so one engine at a time runs each binding's trigger.
+async fn create_trigger_leases(db: &dyn Database) -> Result<(), StorageError> {
+    create_table(TRIGGER_LEASES)
+        .columns(vec![
+            text("binding"),
+            text("owner"),
+            integer("epoch"),
+            integer("heartbeat_at"),
+            text("lease_json"),
+        ])
+        .primary_key("binding")
+        .execute(db)
+        .await?;
     Ok(())
 }
 

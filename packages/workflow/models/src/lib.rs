@@ -12,6 +12,8 @@
 //! * the canonical, format-neutral definition model ([`Workflow`], [`Step`], [`StepKind`]);
 //! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]);
 //! * definition sources, packages, templates and the discovered [`Catalog`];
+//! * trigger bindings, events, webhook deliveries and health ([`BindingId`],
+//!   [`TriggerEvent`], [`WebhookDelivery`], [`TriggerStatus`]);
 //! * [`Diagnostic`]s about definitions and sources.
 //!
 //! The engine that executes these lives in `bcode_workflow`.
@@ -24,6 +26,7 @@ mod ids;
 mod projection;
 mod run;
 mod task;
+mod trigger;
 
 pub use catalog::{
     Catalog, CatalogEntry, CatalogPackage, DiscoveryRoot, Format, PACKAGE_MANIFEST_STEM,
@@ -55,6 +58,10 @@ pub use run::{
 pub use task::{
     EffectClass, FailureClass, JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord,
     TaskState, TaskStatus, WakeReason,
+};
+pub use trigger::{
+    BINDING_SEPARATOR, BindingId, ConfiguredBinding, TriggerEvent, TriggerEventOutcome,
+    TriggerEventSummary, TriggerHealth, TriggerStatus, WebhookDelivery,
 };
 
 #[cfg(test)]

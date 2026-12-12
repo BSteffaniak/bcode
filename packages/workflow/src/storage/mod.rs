@@ -7,16 +7,21 @@
 //!
 //! The run log is the authority. Task, signal, document and output tables are projections,
 //! written in the same transaction as the commit that changes them.
+//!
+//! Trigger bindings keep a durable cursor and a lease of their own. A cursor advance is fenced
+//! by its revision and, for a binding's owner, by the binding's lease; an admission can carry
+//! one, so a trigger's run and its cursor move together or not at all.
 
 mod apply;
 mod memory;
 mod sqlite;
+mod triggers;
 
 use async_trait::async_trait;
 use bcode_workflow_models::{
     Commit, CommitRecord, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease,
-    OutputRecord, OwnerId, PartitionKey, RunId, RunRecord, RunStatus, SignalKey, SignalRecord,
-    StepKey, TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
+    LeaseState, OutputRecord, OwnerId, PartitionKey, RunId, RunRecord, RunStatus, SignalKey,
+    SignalRecord, StepKey, TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
 };
 
 pub use memory::MemoryStorage;
@@ -87,6 +92,31 @@ pub struct Admission {
     pub root_task: TaskRecord,
     /// Refuse when the root run already has this many descendant runs.
     pub max_descendants: Option<u64>,
+    /// A trigger cursor advanced in the same transaction. It is stored both when the run is
+    /// admitted and when the idempotency key names an existing run; a refused advance refuses
+    /// the admission.
+    pub trigger: Option<TriggerAdvance>,
+}
+
+/// A fenced trigger cursor advance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerAdvance {
+    /// The new cursor. Its revision must be the stored revision plus one, or 1 when none is
+    /// stored.
+    pub cursor: TriggerCursor,
+    /// The binding lease the writer holds. When present it must be the binding's current,
+    /// unreleased lease. Writers that push events without owning the binding, such as signal
+    /// emitters, pass `None` and rely on the revision alone.
+    pub lease: Option<Lease>,
+}
+
+/// What a cursor advance did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdvanceOutcome {
+    /// The cursor was stored.
+    Advanced,
+    /// Refused; the cursor is unchanged.
+    Refused(Refusal),
 }
 
 /// What an admission did.
@@ -183,6 +213,8 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
     async fn outputs(&self, query: &OutputQuery) -> StorageResult<Vec<OutputRecord>>;
     /// A trigger binding's cursor.
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>>;
+    /// A trigger binding's lease.
+    async fn trigger_lease(&self, binding: &str) -> StorageResult<Option<LeaseState>>;
 }
 
 /// Read and write access to workflow storage.
@@ -221,8 +253,38 @@ pub trait Storage: StorageReader {
         now: Timestamp,
     ) -> StorageResult<LeaseOutcome>;
 
-    /// Store a trigger binding's cursor.
-    async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()>;
+    /// Advance a trigger binding's cursor without admitting a run, for events that are
+    /// consumed without one and for triggers that move their position on their own.
+    async fn advance_trigger_cursor(
+        &self,
+        advance: TriggerAdvance,
+    ) -> StorageResult<AdvanceOutcome>;
+
+    /// Acquire a trigger binding's lease for `owner`, under the same rules as
+    /// [`Self::acquire_lease`]. Each binding is run by at most one lease holder at a time.
+    async fn acquire_trigger_lease(
+        &self,
+        binding: &str,
+        owner: &OwnerId,
+        now: Timestamp,
+        ttl_ms: u64,
+    ) -> StorageResult<LeaseOutcome>;
+
+    /// Renew a trigger binding's lease. Refused unless `lease` is current and unreleased.
+    async fn renew_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome>;
+
+    /// Release a trigger binding's lease. Refused unless `lease` is current and unreleased.
+    async fn release_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome>;
 
     /// Pin `workflow` under `definition` unless a definition with that identity is pinned.
     /// Returns whether it was newly pinned. The caller computes `definition` from the

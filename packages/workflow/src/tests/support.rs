@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use async_trait::async_trait;
 use bcode_workflow_models::{
     Commit, CommitRecord, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease,
-    OutputRecord, OwnerId, PluginStep, RunId, RunRecord, RunStatus, SignalKey, SignalRecord, Step,
-    StepKind, Submission, TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
+    LeaseState, OutputRecord, OwnerId, PluginStep, RunId, RunRecord, RunStatus, SignalKey,
+    SignalRecord, Step, StepKind, Submission, TaskId, TaskRecord, Timestamp, TriggerCursor,
+    Workflow,
 };
 use serde_json::Value;
 
@@ -16,8 +17,9 @@ use super::kinds::{World, test_registry};
 use crate::clock::ManualClock;
 use crate::error::StorageError;
 use crate::storage::{
-    Admission, AdmitOutcome, CommitBatch, CommitOutcome, LeaseOutcome, MemoryStorage, OutputQuery,
-    RunQuery, RunSnapshot, SqliteStorage, Storage, StorageReader, StorageResult,
+    Admission, AdmitOutcome, AdvanceOutcome, CommitBatch, CommitOutcome, LeaseOutcome,
+    MemoryStorage, OutputQuery, RunQuery, RunSnapshot, SqliteStorage, Storage, StorageReader,
+    StorageResult, TriggerAdvance,
 };
 use crate::{Engine, EngineConfig};
 
@@ -336,6 +338,10 @@ impl StorageReader for CrashStorage {
         self.check_alive()?;
         self.inner.trigger_cursor(binding).await
     }
+    async fn trigger_lease(&self, binding: &str) -> StorageResult<Option<LeaseState>> {
+        self.check_alive()?;
+        self.inner.trigger_lease(binding).await
+    }
 }
 
 #[async_trait]
@@ -381,7 +387,41 @@ impl Storage for CrashStorage {
     ) -> StorageResult<LeaseOutcome> {
         self.write(self.inner.release_lease(run, lease, now)).await
     }
-    async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()> {
-        self.write(self.inner.put_trigger_cursor(cursor)).await
+    async fn advance_trigger_cursor(
+        &self,
+        advance: TriggerAdvance,
+    ) -> StorageResult<AdvanceOutcome> {
+        self.write(self.inner.advance_trigger_cursor(advance)).await
+    }
+    async fn acquire_trigger_lease(
+        &self,
+        binding: &str,
+        owner: &OwnerId,
+        now: Timestamp,
+        ttl_ms: u64,
+    ) -> StorageResult<LeaseOutcome> {
+        self.write(
+            self.inner
+                .acquire_trigger_lease(binding, owner, now, ttl_ms),
+        )
+        .await
+    }
+    async fn renew_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        self.write(self.inner.renew_trigger_lease(binding, lease, now))
+            .await
+    }
+    async fn release_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        self.write(self.inner.release_trigger_lease(binding, lease, now))
+            .await
     }
 }

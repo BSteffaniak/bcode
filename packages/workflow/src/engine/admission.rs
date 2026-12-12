@@ -190,6 +190,7 @@ pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, En
             workflow: Some(workflow),
             root_task: root,
             max_descendants: None,
+            trigger: None,
         })
         .await?
     {
@@ -291,6 +292,7 @@ pub async fn admit_child(
             workflow: Some(workflow),
             root_task: root,
             max_descendants: parent.run.policy.limits.max_descendants,
+            trigger: None,
         })
         .await
         .map_err(|error| PhaseError::Runtime(error.into()))?;

@@ -8,16 +8,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bcode_workflow_models::{
-    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease, OutputRecord,
-    OwnerId, PartitionKey, RunId, RunRecord, SignalKey, SignalRecord, StepKey, TaskId, TaskRecord,
-    Timestamp, TriggerCursor, Workflow,
+    Commit, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease, LeaseState,
+    OutputRecord, OwnerId, PartitionKey, RunId, RunRecord, SignalKey, SignalRecord, StepKey,
+    TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
 };
 use tokio::sync::{Mutex, MutexGuard};
 
 use super::apply::{self, Txn};
+use super::triggers;
 use super::{
-    Admission, AdmitOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery, RunQuery,
-    RunSnapshot, Storage, StorageReader, StorageResult,
+    Admission, AdmitOutcome, AdvanceOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery,
+    RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
 };
 
 type OutputKey = (String, StepKey, Option<PartitionKey>);
@@ -38,6 +39,7 @@ struct State {
     submissions: BTreeMap<IdempotencyKey, RunId>,
     definitions: BTreeMap<DefinitionRef, (u64, Workflow)>,
     cursors: BTreeMap<String, TriggerCursor>,
+    trigger_leases: BTreeMap<String, LeaseState>,
 }
 
 impl State {
@@ -57,6 +59,8 @@ enum Undo {
     Commit(RunId),
     Submission(IdempotencyKey),
     Definition(DefinitionRef),
+    Cursor(String, Option<TriggerCursor>),
+    TriggerLease(String, Option<LeaseState>),
 }
 
 struct MemoryTxn<'a> {
@@ -110,6 +114,18 @@ impl MemoryTxn<'_> {
                 }
                 Undo::Definition(definition) => {
                     state.definitions.remove(&definition);
+                }
+                Undo::Cursor(binding, previous) => {
+                    match previous {
+                        Some(cursor) => state.cursors.insert(binding, cursor),
+                        None => state.cursors.remove(&binding),
+                    };
+                }
+                Undo::TriggerLease(binding, previous) => {
+                    match previous {
+                        Some(lease) => state.trigger_leases.insert(binding, lease),
+                        None => state.trigger_leases.remove(&binding),
+                    };
                 }
             }
         }
@@ -275,6 +291,43 @@ impl Txn for MemoryTxn<'_> {
             .filter_map(|entry| entry.record.as_ref())
             .filter(|run| run.root_run == *root && run.id != *root)
             .count() as u64)
+    }
+
+    async fn trigger_cursor(&mut self, binding: &str) -> StorageResult<Option<TriggerCursor>> {
+        Ok(self.state.cursors.get(binding).cloned())
+    }
+
+    async fn put_trigger_cursor(
+        &mut self,
+        cursor: &TriggerCursor,
+        _created: bool,
+    ) -> StorageResult<()> {
+        let previous = self
+            .state
+            .cursors
+            .insert(cursor.binding.clone(), cursor.clone());
+        self.undo
+            .push(Undo::Cursor(cursor.binding.clone(), previous));
+        Ok(())
+    }
+
+    async fn trigger_lease(&mut self, binding: &str) -> StorageResult<Option<LeaseState>> {
+        Ok(self.state.trigger_leases.get(binding).cloned())
+    }
+
+    async fn put_trigger_lease(
+        &mut self,
+        binding: &str,
+        lease: &LeaseState,
+        _created: bool,
+    ) -> StorageResult<()> {
+        let previous = self
+            .state
+            .trigger_leases
+            .insert(binding.to_owned(), lease.clone());
+        self.undo
+            .push(Undo::TriggerLease(binding.to_owned(), previous));
+        Ok(())
     }
 }
 
@@ -486,6 +539,10 @@ impl StorageReader for MemoryStorage {
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>> {
         Ok(self.state.lock().await.cursors.get(binding).cloned())
     }
+
+    async fn trigger_lease(&self, binding: &str) -> StorageResult<Option<LeaseState>> {
+        Ok(self.state.lock().await.trigger_leases.get(binding).cloned())
+    }
 }
 
 fn finish<O>(
@@ -505,7 +562,10 @@ impl Storage for MemoryStorage {
         let mut txn = self.begin().await;
         let outcome = apply::admit(&mut txn, admission).await;
         finish(txn, outcome, |outcome| {
-            matches!(outcome, AdmitOutcome::Admitted(_))
+            matches!(
+                outcome,
+                AdmitOutcome::Admitted(_) | AdmitOutcome::Existing(_)
+            )
         })
     }
 
@@ -568,12 +628,54 @@ impl Storage for MemoryStorage {
         finish(txn, outcome, |_| true)
     }
 
-    async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()> {
-        self.state
-            .lock()
-            .await
-            .cursors
-            .insert(cursor.binding.clone(), cursor);
-        Ok(())
+    async fn advance_trigger_cursor(
+        &self,
+        advance: TriggerAdvance,
+    ) -> StorageResult<AdvanceOutcome> {
+        let mut txn = self.begin().await;
+        let outcome = triggers::advance_alone(&mut txn, &advance).await;
+        finish(txn, outcome, |outcome| {
+            matches!(outcome, AdvanceOutcome::Advanced)
+        })
+    }
+
+    async fn acquire_trigger_lease(
+        &self,
+        binding: &str,
+        owner: &OwnerId,
+        now: Timestamp,
+        ttl_ms: u64,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await;
+        let outcome = triggers::acquire(&mut txn, binding, owner, now, ttl_ms).await;
+        finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
+    }
+
+    async fn renew_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await;
+        let outcome = triggers::touch(&mut txn, binding, lease, now, false).await;
+        finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
+    }
+
+    async fn release_trigger_lease(
+        &self,
+        binding: &str,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome> {
+        let mut txn = self.begin().await;
+        let outcome = triggers::touch(&mut txn, binding, lease, now, true).await;
+        finish(txn, outcome, |outcome| {
+            matches!(outcome, LeaseOutcome::Held(_))
+        })
     }
 }

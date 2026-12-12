@@ -314,12 +314,22 @@ impl PlanDocument {
 }
 
 /// A trigger binding's durable cursor. Its identity is the binding, not the deployment.
+///
+/// The cursor is where the binding's trigger resumes after a restart. It advances in the same
+/// transaction that admits the run for an event, so an event is never lost and never admitted
+/// twice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriggerCursor {
-    /// The binding's identity.
+    /// The binding's identity, as [`BindingId`](crate::BindingId) renders it.
     pub binding: String,
     /// Trigger-owned cursor value.
     pub cursor: Value,
     /// When it last advanced.
     pub updated_at: Timestamp,
+    /// Advances made so far. Each advance must carry the stored revision plus one.
+    #[serde(default)]
+    pub revision: u64,
+    /// The event that last advanced it, if an event did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event: Option<String>,
 }
