@@ -320,20 +320,35 @@ async fn managed_composer_shared_actions_capture_then_dispatch_exact_uncertain_a
         .await
         .is_err()
     );
-    assert!(
-        execute_session_view_action(
-            &client,
-            SessionViewAction::PrepareComposerSubmission {
-                session_id,
-                submission_id: "missing-turn".into(),
-                attempt_id: "missing-turn-attempt".into(),
-                text: "must not steer".into(),
-                placement: PromptPlacement::Steering,
-                expected_native_turn_id: None,
-            }
-        )
-        .await
-        .is_err()
+    // Without a selected turn, retain the input for the next turn rather than guessing a target.
+    let untargeted = execute_session_view_action(
+        &client,
+        SessionViewAction::PrepareComposerSubmission {
+            session_id,
+            submission_id: "missing-turn".into(),
+            attempt_id: "missing-turn-attempt".into(),
+            text: "must not steer".into(),
+            placement: PromptPlacement::Steering,
+            expected_native_turn_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let SessionViewActionOutcome::SubmissionPrepared {
+        managed: Some(request),
+    } = untargeted
+    else {
+        panic!("untargeted steering must retain a managed request");
+    };
+    let bcode_harness_models::HarnessRequestKind::Submit { submission, .. } =
+        request.request().unwrap().kind
+    else {
+        panic!("expected a native submission");
+    };
+    assert_eq!(submission.text, "must not steer");
+    assert_eq!(
+        submission.placement,
+        bcode_harness_models::HarnessPlacement::NextTurn
     );
     let prepared = execute_session_view_action(
         &client,
