@@ -5,6 +5,18 @@
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("catalog")) {
+        let usage = "usage: bcode-models-site catalog --output <dir>";
+        let flag = args.next().ok_or(usage)?;
+        let output = args.next().filter(|arg| !arg.is_empty()).ok_or(usage)?;
+        if (flag != "--output" && flag != "-o") || args.next().is_some() {
+            return Err(usage.into());
+        }
+        bcode_models_site::build_offline_catalog(std::path::Path::new(&output))?;
+        return Ok(());
+    }
+
     if let Some(output_dir) = static_output_dir_from_args().as_deref() {
         bcode_models_site::build_catalog_artifacts(output_dir, live_dir_from_env().as_deref())?;
     }
