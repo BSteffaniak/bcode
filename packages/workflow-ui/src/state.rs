@@ -266,14 +266,16 @@ impl Catalog {
         self.cursor.select(Some(0), self.visible().len());
     }
 
-    /// The outline of the selected entry: its declared outline or its definition's.
+    /// The outline of the selected entry: the catalog's, or one projected from its definition.
     #[must_use]
     pub fn selected_outline(&self) -> Option<(String, RunGraph)> {
         let entry = self.selected()?;
-        let graph = entry
-            .outline
-            .clone()
-            .or_else(|| entry.definition.as_ref().map(crate::outline::outline))?;
+        let graph = entry.outline.clone().or_else(|| {
+            entry
+                .definition
+                .as_ref()
+                .map(bcode_workflow_models::outline)
+        })?;
         Some((entry.name.clone(), graph))
     }
 }

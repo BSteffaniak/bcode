@@ -39,7 +39,6 @@ pub mod host;
 pub mod inspector;
 pub mod keymap;
 pub mod live;
-pub mod outline;
 mod run;
 pub mod state;
 pub mod styles;

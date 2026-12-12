@@ -4,13 +4,15 @@
 
 //! Portable data for bcode's durable workflow engine.
 //!
-//! This crate is plain serde data with no behavior beyond small accessors:
+//! This crate is plain serde data with no behavior beyond small accessors and pure transforms
+//! of owned values:
 //!
 //! * identities ([`RunId`], [`TaskId`], [`StepKey`], [`DefinitionRef`], ...);
 //! * durable records ([`TaskRecord`], [`RunRecord`], [`Commit`], [`SignalRecord`],
 //!   [`DocumentRecord`], [`OutputRecord`]);
 //! * the canonical, format-neutral definition model ([`Workflow`], [`Step`], [`StepKind`]);
-//! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]);
+//! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]) and a definition's static
+//!   [`outline()`];
 //! * definition sources, packages, templates and the discovered [`Catalog`];
 //! * trigger bindings, events, webhook deliveries and health ([`BindingId`],
 //!   [`TriggerEvent`], [`WebhookDelivery`], [`TriggerStatus`]);
@@ -24,6 +26,7 @@ mod commit;
 mod definition;
 mod diagnostic;
 mod ids;
+mod outline;
 mod projection;
 mod run;
 mod script;
@@ -49,6 +52,7 @@ pub use ids::{
     DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
     TaskId, Timestamp,
 };
+pub use outline::outline;
 pub use projection::{
     ClusterKind, EdgeKind, GraphCluster, GraphEdge, GraphNode, NodeStatus, RunGraph, TaskTree,
     TaskTreeNode,

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, StepKey};
+use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, StepKey, outline};
 use bcode_workflow_ui_models::{
     AbortTarget, GateKind, RetryTarget, SignalTarget, StartRun, TaskTarget, approval_value,
 };
@@ -15,7 +15,6 @@ use crate::form::{Field, FieldKind, FormModel, Shape};
 use crate::graph::Selection;
 use crate::host::{HostError, HostFuture};
 use crate::inspector::{self, InspectorContext, Row, RowAction};
-use crate::outline::outline;
 use crate::state::{Area, Modal, Pane};
 
 /// A finished host action.

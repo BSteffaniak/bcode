@@ -1,12 +1,15 @@
-//! Building run graphs and task trees from committed records.
+//! Building run graphs and task trees from committed records, and a definition's static
+//! outline.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
-    Body, ClusterKind, DocumentRecord, DocumentScope, EdgeKind, GraphCluster, GraphEdge, GraphNode,
-    NodeStatus, PlanDocument, RunGraph, RunId, ScriptOutline, Step, StepKey, StepKind, TaskId,
-    TaskRecord, TaskTree, TaskTreeNode, Workflow,
+    ClusterKind, DocumentRecord, DocumentScope, EdgeKind, GraphCluster, GraphEdge, GraphNode,
+    NodeStatus, PlanDocument, RunGraph, RunId, StepKey, TaskId, TaskRecord, TaskTree, TaskTreeNode,
 };
+
+/// A definition's static outline, projected by the models crate so every consumer agrees.
+pub use bcode_workflow_models::outline;
 
 use crate::steps::{LOOP_KIND, MAP_KIND, SCRIPT_KIND};
 
@@ -199,196 +202,5 @@ pub fn task_tree(run: &RunId, seq: u64, tasks: &[TaskRecord]) -> TaskTree {
         run_id: run.clone(),
         seq,
         root,
-    }
-}
-
-/// Build a definition's static outline: the graph a run of it starts from.
-///
-/// No task exists yet. Every step is a `planned` node keyed by its step path; `needs` become edges; a
-/// `map` or `loop` is a cluster whose body steps are keyed under it (`<step>/<body step>`) and
-/// owned by it. A `script` step that declares an outline is a cluster of its declared children,
-/// keyed `<step>/<child key>`.
-#[must_use]
-pub fn outline(workflow: &Workflow) -> RunGraph {
-    let mut builder = GraphBuilder::default();
-    outline_block(&mut builder, &workflow.steps, None, None);
-    RunGraph {
-        run_id: RunId::new(""),
-        seq: 0,
-        nodes: builder.nodes,
-        edges: builder.edges.into_iter().collect(),
-        clusters: builder.clusters.into_values().collect(),
-    }
-}
-
-fn outline_node(builder: &mut GraphBuilder, step: &Step, key: StepKey, cluster: Option<&StepKey>) {
-    let kind = match &step.kind {
-        StepKind::Plugin(plugin) => plugin.task_kind(),
-        other => other.name().to_owned(),
-    };
-    builder.push(GraphNode {
-        step_key: key.clone(),
-        label: step.key.clone(),
-        kind,
-        status: NodeStatus::Planned,
-        task: None,
-        cluster: cluster.cloned(),
-        restarts: 0,
-        attempt: 0,
-        abort_requested: false,
-    });
-    if let Some(cluster) = cluster {
-        builder.edges.insert(GraphEdge {
-            from: cluster.clone(),
-            to: key.clone(),
-            kind: EdgeKind::Owns,
-        });
-    }
-    let (body, cluster_kind) = match &step.kind {
-        StepKind::Map(map) => (&map.body, ClusterKind::Map),
-        StepKind::Loop(looped) => (&looped.body, ClusterKind::Loop),
-        StepKind::Script(script) => {
-            if let Some(declared) = &script.outline {
-                outline_script(builder, declared, key);
-            }
-            return;
-        }
-        _ => return,
-    };
-    let before = builder.nodes.len();
-    match body {
-        Body::Step(inner) => {
-            let inner_key = prefixed(Some(&key), &inner.key);
-            outline_node(builder, inner, inner_key, Some(&key));
-        }
-        Body::Block(block) => outline_block(builder, &block.steps, Some(&key), Some(&key)),
-    }
-    let members: Vec<StepKey> = builder.nodes[before..]
-        .iter()
-        .filter(|node| node.cluster.as_ref() == Some(&key))
-        .map(|node| node.step_key.clone())
-        .collect();
-    let count = members.len() as u64;
-    builder.clusters.insert(
-        key.clone(),
-        GraphCluster {
-            key,
-            kind: cluster_kind,
-            members,
-            summary: BTreeMap::from([(NodeStatus::Planned, count)]),
-        },
-    );
-}
-
-/// A script's declared children as a cluster under its node, keyed as the script keys them.
-fn outline_script(builder: &mut GraphBuilder, declared: &ScriptOutline, key: StepKey) {
-    let mut members = Vec::with_capacity(declared.steps.len());
-    for step in &declared.steps {
-        let child = prefixed(Some(&key), &step.key);
-        builder.push(GraphNode {
-            step_key: child.clone(),
-            label: step.label.clone().unwrap_or_else(|| step.key.clone()),
-            kind: step.kind.clone(),
-            status: NodeStatus::Planned,
-            task: None,
-            cluster: Some(key.clone()),
-            restarts: 0,
-            attempt: 0,
-            abort_requested: false,
-        });
-        builder.edges.insert(GraphEdge {
-            from: key.clone(),
-            to: child.clone(),
-            kind: EdgeKind::Owns,
-        });
-        for need in &step.needs {
-            builder.edges.insert(GraphEdge {
-                from: prefixed(Some(&key), need),
-                to: child.clone(),
-                kind: EdgeKind::Needs,
-            });
-        }
-        members.push(child);
-    }
-    let count = members.len() as u64;
-    builder.clusters.insert(
-        key.clone(),
-        GraphCluster {
-            key,
-            kind: ClusterKind::Script,
-            members,
-            summary: BTreeMap::from([(NodeStatus::Planned, count)]),
-        },
-    );
-}
-
-fn outline_block(
-    builder: &mut GraphBuilder,
-    steps: &[Step],
-    prefix: Option<&StepKey>,
-    cluster: Option<&StepKey>,
-) {
-    for step in steps {
-        let key = prefixed(prefix, &step.key);
-        outline_node(builder, step, key.clone(), cluster);
-        for need in &step.needs {
-            builder.edges.insert(GraphEdge {
-                from: prefixed(prefix, need),
-                to: key.clone(),
-                kind: EdgeKind::Needs,
-            });
-        }
-    }
-}
-
-#[cfg(test)]
-mod outline_tests {
-    use bcode_workflow_models::{Block, Expr, JoinPolicy, MapStep, SleepStep};
-
-    use super::*;
-
-    #[test]
-    fn outlines_steps_needs_and_clusters() {
-        let sleep = |key: &str| Step::new(key.into(), StepKind::Sleep(SleepStep::default()));
-        let workflow = Workflow::new(
-            "outline",
-            vec![
-                sleep("plan"),
-                Step::new(
-                    "fan".into(),
-                    StepKind::Map(MapStep {
-                        over: Expr::new("input.xs"),
-                        body: Body::Block(Block {
-                            steps: vec![sleep("a"), sleep("b").with_needs(["a"])],
-                            output_from: None,
-                        }),
-                        join: JoinPolicy::AllSettled,
-                        concurrency: None,
-                    }),
-                )
-                .with_needs(["plan"]),
-            ],
-        );
-        let graph = outline(&workflow);
-        let keys: Vec<&str> = graph
-            .nodes
-            .iter()
-            .map(|node| node.step_key.as_str())
-            .collect();
-        assert_eq!(keys, ["plan", "fan", "fan/a", "fan/b"]);
-        assert!(
-            graph
-                .nodes
-                .iter()
-                .all(|node| node.status == NodeStatus::Planned)
-        );
-        assert_eq!(graph.clusters.len(), 1);
-        assert_eq!(graph.clusters[0].members.len(), 2);
-        let needs = graph
-            .edges
-            .iter()
-            .filter(|edge| edge.kind == EdgeKind::Needs)
-            .count();
-        assert_eq!(needs, 2);
     }
 }
