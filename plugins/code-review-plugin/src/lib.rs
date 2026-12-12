@@ -51,14 +51,6 @@ pub const OP_REVIEW_COMMENTS_LIST: &str = "review.comments.list";
 pub const OP_REVIEW_THREAD_GET: &str = "review.thread.get";
 /// Operation that returns file diff context.
 pub const OP_REVIEW_DIFF_GET: &str = "review.diff.get";
-/// Read-only workflow operation that validates one typed adversarial review assignment.
-pub const OP_REVIEW_ASSIGNMENT_VALIDATE: &str = "review.assignment.validate";
-/// Read-only workflow operation that materializes deterministic panel assignments.
-pub const OP_REVIEW_ASSIGNMENTS_MATERIALIZE: &str = "review.assignments.materialize";
-/// Read-only workflow operation that validates one typed report against its assignment.
-pub const OP_REVIEW_REPORT_VALIDATE: &str = "review.report.validate";
-/// Read-only workflow operation that validates complete consensus against one exact panel.
-pub const OP_REVIEW_CONSENSUS_VALIDATE: &str = "review.consensus.validate";
 /// Operation that returns a provider-neutral review bundle.
 pub const OP_REVIEW_BUNDLE_GET: &str = "review.bundle.get";
 /// Operation that lists review publishers.
