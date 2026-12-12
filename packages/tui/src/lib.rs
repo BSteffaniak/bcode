@@ -88,10 +88,6 @@ pub(crate) mod plugin_surface_host;
 pub mod plugin_surface_launcher;
 pub mod plugin_tui;
 mod preset_import;
-pub(crate) mod ralph_flow;
-pub mod ralph_launcher;
-pub(crate) mod ralph_start_dialog;
-pub(crate) mod ralph_start_dialog_render;
 pub(crate) mod render;
 mod resurrection;
 mod root_program;
@@ -113,7 +109,6 @@ pub(crate) mod slash_commands;
 pub(crate) mod slash_palette;
 pub(crate) mod slash_palette_render;
 pub(crate) mod slash_registry;
-pub(crate) mod startup_action;
 pub(crate) mod streaming_configurator;
 pub(crate) mod streaming_configurator_render;
 pub(crate) mod streaming_source_scenario;
@@ -238,9 +233,6 @@ pub enum TuiError {
     /// Plugin service error.
     #[error("plugin service error {code}: {message}")]
     PluginService { code: String, message: String },
-    /// Ralph state error.
-    #[error("Ralph state error: {0}")]
-    RalphState(#[from] bcode_ralph::RalphStateError),
     /// Session storage is unavailable for normal runtime access.
     #[error("session unavailable: {session_id}: {reason}")]
     SessionUnavailable {
@@ -453,7 +445,7 @@ fn load_local_plugin_host(
 }
 
 /// The local plugin runtime behind standalone plugin launchers (eval, metrics,
-/// ralph and plugin surfaces): every installed plugin and `static_plugins`, each
+/// plugin surfaces): every installed plugin and `static_plugins`, each
 /// with explicit activation authority from one owned shared runtime scope.
 fn load_launcher_runtime(
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
@@ -529,9 +521,6 @@ pub async fn run_plugin_surface(
     options: std::collections::BTreeMap<String, String>,
 ) -> Result<(), TuiError> {
     let repo = resolved_surface_repo_path(&surface_kind, repo_path)?;
-    if surface_kind == "ralph-home" {
-        return Box::pin(run_ralph_home(repo)).await;
-    }
     if surface_kind == "eval-run-picker" {
         return run_eval_viewer_picker(repo).await;
     }
@@ -574,23 +563,6 @@ fn resolved_surface_repo_path(
             message: format!("plugin surface `{surface_kind}` requires a repository path"),
         }),
     }
-}
-
-/// Run the main terminal user interface and open Ralph on startup.
-///
-/// # Errors
-///
-/// Returns I/O or plugin service errors.
-#[allow(clippy::future_not_send)]
-pub async fn run_ralph_home(repo_path: std::path::PathBuf) -> Result<(), TuiError> {
-    let mut shell = TerminalShell::enter()?;
-    let result = Box::pin(shell.run_plugin_surface(
-        "ralph-home".into(),
-        Some(repo_path),
-        std::collections::BTreeMap::new(),
-    ))
-    .await;
-    terminal_finalization_result(result, shell.finish())
 }
 
 /// Launch-scoped defaults copied into every turn admitted by this TUI.

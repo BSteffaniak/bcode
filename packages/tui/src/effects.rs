@@ -1405,18 +1405,6 @@ pub enum TuiEffect {
         /// Complete command text.
         message: String,
     },
-    /// Execute one non-interactive Ralph action through the root runtime.
-    RalphAction {
-        /// Repository root for the Ralph lifecycle operation.
-        repo_root: std::path::PathBuf,
-        /// Action to execute.
-        action: super::ralph_flow::RalphRootAction,
-    },
-    /// Create a Ralph loop from root-owned dialog input.
-    RalphStart {
-        /// Validated root dialog request.
-        request: super::ralph_flow::RalphStartRequest,
-    },
     /// Open a plugin-owned native surface for root-runtime presentation.
     OpenPluginSurface {
         /// Selected frontend adapters retained for this asynchronous open.
@@ -1897,18 +1885,6 @@ pub enum TuiEffectResult {
         /// Command outcome.
         result: Result<super::slash_commands::SlashCommandOutcome, ClientError>,
     },
-    /// Root Ralph action completed.
-    RalphAction {
-        /// Completed action.
-        action: super::ralph_flow::RalphRootAction,
-        /// Presentation result.
-        result: Result<super::ralph_flow::RalphRootOutput, TuiError>,
-    },
-    /// Root Ralph loop creation completed.
-    RalphStarted {
-        /// Creation result.
-        result: Result<super::ralph_flow::RalphStartOutput, TuiError>,
-    },
     /// Plugin-owned native surface opened.
     PluginSurfaceOpened {
         /// Plugin owner.
@@ -2196,8 +2172,6 @@ impl TuiEffectResult {
             | Self::ThinkingDialogLoaded { .. }
             | Self::MilestonesLoaded { .. }
             | Self::PluginCommandInvoked { .. } => DaemonObservation::None,
-            Self::RalphAction { result, .. } => DaemonObservation::from_tui_result(result),
-            Self::RalphStarted { result } => DaemonObservation::from_tui_result(result),
             Self::PluginSurfaceOpened { result, .. } => DaemonObservation::from_tui_result(result),
             Self::ExternalConnectionsAnnounced { result } => {
                 DaemonObservation::from_client_result(result)
@@ -2337,8 +2311,6 @@ enum EffectKey {
     BulkMigration,
     SearchIndexing,
     SlashCommand,
-    RalphAction,
-    RalphStart,
     PluginSurface,
     ExternalConnectionNotice,
     AuthPoolPicker,
@@ -2643,13 +2615,6 @@ impl TuiEffect {
             Self::WaitSearchIndexing { .. } => TuiEffectResult::SearchIndexingWaited {
                 result: Err(client_error),
             },
-            Self::RalphAction { action, .. } => TuiEffectResult::RalphAction {
-                action,
-                result: Err(client_error.into()),
-            },
-            Self::RalphStart { .. } => TuiEffectResult::RalphStarted {
-                result: Err(client_error.into()),
-            },
             Self::OpenPluginSurface { plugin_id, .. } => TuiEffectResult::PluginSurfaceOpened {
                 plugin_id,
                 result: Err(client_error.into()),
@@ -2782,8 +2747,6 @@ impl TuiEffect {
             | Self::CancelSearchIndexing { .. }
             | Self::WaitSearchIndexing { .. }
             | Self::ExecuteSlashCommand { .. }
-            | Self::RalphAction { .. }
-            | Self::RalphStart { .. }
             | Self::OpenPluginSurface { .. }
             | Self::AnnounceExternalConnections
             | Self::LoadAuthPoolPicker { .. }
@@ -3159,8 +3122,6 @@ impl TuiEffect {
             | Self::CancelSearchIndexing { .. }
             | Self::WaitSearchIndexing { .. } => EffectKey::SearchIndexing,
             Self::ExecuteSlashCommand { .. } => EffectKey::SlashCommand,
-            Self::RalphAction { .. } => EffectKey::RalphAction,
-            Self::RalphStart { .. } => EffectKey::RalphStart,
             Self::OpenPluginSurface { .. } => EffectKey::PluginSurface,
             Self::AnnounceExternalConnections => EffectKey::ExternalConnectionNotice,
             Self::LoadAuthPoolPicker { .. } => EffectKey::AuthPoolPicker,
@@ -3911,13 +3872,6 @@ impl TuiEffect {
                 };
                 TuiEffectResult::SlashCommandExecuted { message, result }
             }
-            Self::RalphAction { repo_root, action } => TuiEffectResult::RalphAction {
-                action,
-                result: super::ralph_flow::execute_root_action(&client, repo_root, action).await,
-            },
-            Self::RalphStart { request } => TuiEffectResult::RalphStarted {
-                result: super::ralph_flow::execute_root_start(&client, request).await,
-            },
             Self::OpenPluginSurface {
                 presentation,
                 plugin_id,

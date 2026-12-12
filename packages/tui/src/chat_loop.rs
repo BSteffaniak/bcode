@@ -470,7 +470,6 @@ pub struct ChatLoopState {
     skill_picker: Option<super::skill_picker::SkillPickerApp>,
     working_directory_dialog: Option<super::working_directory_dialog::WorkingDirectoryDialog>,
     worktree_create_dialog: Option<super::wt_create_dialog::WorktreeCreateDialog>,
-    ralph_start_dialog: Option<super::ralph_start_dialog::RalphStartDialog>,
     pub(super) interactive_surface: Option<InteractiveSurfaceState>,
     interactive_surface_geometry: Option<InteractiveSurfaceGeometry>,
     pinned_interaction_viewport: Option<(String, u16)>,
@@ -575,7 +574,6 @@ impl ChatLoopState {
             skill_picker: None,
             working_directory_dialog: None,
             worktree_create_dialog: None,
-            ralph_start_dialog: None,
             interactive_surface: None,
             interactive_surface_geometry: None,
             pinned_interaction_viewport: None,
@@ -644,7 +642,6 @@ impl ChatLoopState {
         self.skill_picker = None;
         self.working_directory_dialog = None;
         self.worktree_create_dialog = None;
-        self.ralph_start_dialog = None;
         self.session_picker = None;
         let theme_name = chat.app.tui_config().theme.name.clone();
         let preview_inputs = chat
@@ -1440,60 +1437,6 @@ impl ChatLoopState {
         self.slash_completion.dismiss(chat.app.composer().text());
         self.slash_palette = None;
         true
-    }
-
-    pub fn open_ralph_start_dialog(
-        &mut self,
-        launch_working_directory: &std::path::Path,
-        chat: &mut ActiveChat,
-    ) {
-        let default_name = chat
-            .app
-            .session_title()
-            .map_or_else(|| "new-ralph-loop".to_owned(), ToString::to_string);
-        let repo_root = chat.app.working_directory().map_or_else(
-            || launch_working_directory.to_path_buf(),
-            std::path::Path::to_path_buf,
-        );
-        let validation_commands = bcode_ralph::default_validation_commands(&repo_root);
-        self.ralph_start_dialog = Some(super::ralph_start_dialog::RalphStartDialog::new(
-            &default_name,
-            &validation_commands,
-        ));
-        chat.app.set_status("configure Ralph loop".to_owned());
-    }
-
-    pub const fn has_ralph_start_dialog(&self) -> bool {
-        self.ralph_start_dialog.is_some()
-    }
-
-    pub fn handle_ralph_start_dialog_event(
-        &mut self,
-        event: &Event,
-        keymap: &super::keymap::BmuxKeyMap,
-    ) -> Option<super::ralph_start_dialog::RalphStartDialogOutcome> {
-        let dialog = self.ralph_start_dialog.as_mut()?;
-        let outcome = dialog.handle_event(event, keymap);
-        if matches!(
-            outcome,
-            super::ralph_start_dialog::RalphStartDialogOutcome::Canceled
-        ) {
-            self.ralph_start_dialog = None;
-        }
-        Some(outcome)
-    }
-
-    pub const fn take_ralph_start_dialog(
-        &mut self,
-    ) -> Option<super::ralph_start_dialog::RalphStartDialog> {
-        self.ralph_start_dialog.take()
-    }
-
-    pub fn restore_ralph_start_dialog(
-        &mut self,
-        dialog: super::ralph_start_dialog::RalphStartDialog,
-    ) {
-        self.ralph_start_dialog = Some(dialog);
     }
 
     pub const fn has_worktree_create_dialog(&self) -> bool {
@@ -2632,7 +2575,6 @@ impl ChatLoopState {
             (self.auth_pool_picker.is_some(), Foreground::AuthPool),
             (self.model_switcher.is_some(), Foreground::Model),
             (self.skill_picker.is_some(), Foreground::Skill),
-            (self.ralph_start_dialog.is_some(), Foreground::Ralph),
             (
                 self.working_directory_dialog.is_some(),
                 Foreground::WorkingDirectory,
@@ -3221,7 +3163,6 @@ impl ChatLoopState {
             Some(Foreground::AuthPool) => BcodeRuntimeScreen::AuthPool,
             Some(Foreground::Model) => BcodeRuntimeScreen::ModelPicker,
             Some(Foreground::Skill) => BcodeRuntimeScreen::SkillPicker,
-            Some(Foreground::Ralph) => BcodeRuntimeScreen::RalphStart,
             Some(Foreground::WorkingDirectory) => BcodeRuntimeScreen::WorkingDirectory,
             Some(Foreground::Worktree) => BcodeRuntimeScreen::WorktreeCreate,
             Some(Foreground::Permission) => BcodeRuntimeScreen::Permission,
@@ -4185,24 +4126,6 @@ pub fn apply_effect_result_with_frontend(
                 chat.app.set_status("plugin surface opened".to_owned());
             }
             Err(error) => report_nonfatal_tui_error(chat, "Plugin surface unavailable", &error),
-        },
-        TuiEffectResult::RalphStarted { result } => match result {
-            Ok(output) => {
-                chat.push_presentation_markdown("bcode.ralph", output.markdown);
-                chat.app.set_status(output.status);
-            }
-            Err(error) => report_nonfatal_tui_error(chat, "Ralph loop creation failed", &error),
-        },
-        TuiEffectResult::RalphAction { action, result } => match result {
-            Ok(output) => {
-                if let Some(markdown) = output.markdown {
-                    chat.push_presentation_markdown("bcode.ralph", markdown);
-                }
-                chat.app.set_status(output.status);
-            }
-            Err(error) => {
-                report_nonfatal_tui_error(chat, &format!("Ralph {action:?} action failed"), &error);
-            }
         },
         TuiEffectResult::ExternalConnectionsAnnounced { result } => {
             // Optional hint: discovery failures are not worth interrupting the user for.
@@ -5288,16 +5211,6 @@ fn apply_root_slash_command_outcome(
             chat.app
                 .set_status("loading reasoning output settings…".to_owned());
         }
-        SlashCommandOutcome::BuildRalphPrompt(kind) => {
-            if let Err(error) = super::ralph_flow::show_prompt(chat, kind) {
-                report_nonfatal_tui_error(chat, "Ralph prompt unavailable", &error);
-            }
-        }
-        SlashCommandOutcome::OpenRalphProgress => {
-            if let Err(error) = super::ralph_flow::open_progress(chat) {
-                report_nonfatal_tui_error(chat, "Ralph progress unavailable", &error);
-            }
-        }
         SlashCommandOutcome::InvokeSkill {
             skill_id,
             arguments,
@@ -5418,38 +5331,6 @@ fn apply_root_slash_command_outcome(
             chat.replace_effect(TuiEffect::LoadSkillPicker);
             chat.app.set_status("loading skills…".to_owned());
         }
-        SlashCommandOutcome::ShowRalphStatus => {
-            start_root_ralph_action(
-                settings,
-                chat,
-                super::ralph_flow::RalphRootAction::ShowStatus,
-            );
-        }
-        SlashCommandOutcome::RunRalphLoop => {
-            start_root_ralph_action(settings, chat, super::ralph_flow::RalphRootAction::Run);
-        }
-        SlashCommandOutcome::ApproveRalphRun => {
-            start_root_ralph_action(settings, chat, super::ralph_flow::RalphRootAction::Approve);
-        }
-        SlashCommandOutcome::StopRalphLoop => {
-            start_root_ralph_action(settings, chat, super::ralph_flow::RalphRootAction::Stop);
-        }
-        SlashCommandOutcome::ListRalphRuns => {
-            start_root_ralph_action(settings, chat, super::ralph_flow::RalphRootAction::ListRuns);
-        }
-        SlashCommandOutcome::ListRalphIterations => {
-            start_root_ralph_action(
-                settings,
-                chat,
-                super::ralph_flow::RalphRootAction::ListIterations,
-            );
-        }
-        SlashCommandOutcome::ResumeRalphRun => {
-            start_root_ralph_action(settings, chat, super::ralph_flow::RalphRootAction::Resume);
-        }
-        SlashCommandOutcome::OpenRalphStartDialog => {
-            loop_state.open_ralph_start_dialog(settings.launch_working_directory(), chat);
-        }
         SlashCommandOutcome::PickSession => {
             loop_state.open_session_picker(chat);
         }
@@ -5472,39 +5353,11 @@ fn apply_root_slash_command_outcome(
         SlashCommandOutcome::SearchSessions => {
             loop_state.open_session_search(chat);
         }
-        SlashCommandOutcome::OpenRalphHome => {
-            chat.replace_effect(TuiEffect::OpenPluginSurface {
-                presentation: chat.app.shared_plugin_presentation(),
-                plugin_id: "bcode.ralph".to_owned(),
-                surface_kind: "ralph-home".to_owned(),
-                instance_id: "ralph-home".to_owned(),
-                options: serde_json::Value::Null,
-                working_directory: chat.app.working_directory().map_or_else(
-                    || settings.launch_working_directory().to_path_buf(),
-                    std::path::Path::to_path_buf,
-                ),
-                session_id: chat.attached_session_id(),
-            });
-            chat.app.set_status("opening Ralph UI…".to_owned());
-        }
         SlashCommandOutcome::Unknown(_) => {
             chat.app.restore_pending_submission(message);
             chat.app.set_status("unknown slash command".to_owned());
         }
     }
-}
-
-fn start_root_ralph_action(
-    settings: &TuiRuntimeSettings,
-    chat: &mut ActiveChat,
-    action: super::ralph_flow::RalphRootAction,
-) {
-    let repo_root = chat.app.working_directory().map_or_else(
-        || settings.launch_working_directory().to_path_buf(),
-        std::path::Path::to_path_buf,
-    );
-    chat.replace_effect(TuiEffect::RalphAction { repo_root, action });
-    chat.app.set_status("running Ralph action…".to_owned());
 }
 
 fn dispatch_prepared_managed_composer(
@@ -6776,13 +6629,6 @@ fn paint_launch_dialogs(
     theme: &render::TuiTheme,
     effective: &BmuxKeyMap,
 ) {
-    if let Some(dialog) = &mut loop_state.ralph_start_dialog
-        && foreground == Some(super::foreground::Foreground::Ralph)
-    {
-        super::ralph_start_dialog_render::render_dialog_with_keymap(
-            dialog, frame, theme, effective,
-        );
-    }
     if let Some(dialog) = &mut loop_state.working_directory_dialog
         && foreground == Some(super::foreground::Foreground::WorkingDirectory)
     {

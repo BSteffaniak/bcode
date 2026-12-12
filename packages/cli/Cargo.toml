@@ -38,7 +38,6 @@ bcode_presentation_policy = { workspace = true }
 bcode_prompt_cache = { workspace = true }
 bcode_provider_auth = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
-bcode_ralph_models = { workspace = true }
 bcode_server = { workspace = true }
 bcode_session = { workspace = true }
 bcode_session_bridge_models = { workspace = true }

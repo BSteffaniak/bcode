@@ -32,11 +32,6 @@ use bcode_ipc::{
     WorkflowTemplateStartRequest, WorktreeCreateRequest, WorktreeListRequest,
     WorktreeRemoveRequest,
 };
-use bcode_ralph_models::{
-    RalphApproveRequest, RalphCancelRequest, RalphLifecycleRequest, RalphListIterationsRequest,
-    RalphListRunsRequest, RalphResumeRequest, RalphRunRequest, RalphRunStatusRequest,
-    RalphStatusRequest,
-};
 use bcode_session_models::{
     ProjectionWindowRequest, SessionHistoryAroundQuery, SessionHistoryQuery, SessionId,
     SessionInspectionQuery, SessionOpenOperationId, WorkId,
@@ -178,15 +173,6 @@ pub enum SessionLifecycleRequest {
         timeout_ms: u64,
     },
     RemoveWorktree(WorktreeRemoveRequest),
-    RalphStatus(RalphStatusRequest),
-    RunRalphLoop(RalphRunRequest),
-    ApproveRalphRun(RalphApproveRequest),
-    CancelRalphLoop(RalphCancelRequest),
-    ListRalphRuns(Box<RalphListRunsRequest>),
-    ListRalphIterations(Box<RalphListIterationsRequest>),
-    ResumeRalphRun(RalphResumeRequest),
-    RalphRunStatus(RalphRunStatusRequest),
-    RecordRalphLifecycle(RalphLifecycleRequest),
     RenameSession {
         session_id: SessionId,
         name: Option<String>,
@@ -2347,33 +2333,6 @@ impl RoutedRequest {
             Request::RemoveWorktree(payload) => {
                 Self::SessionLifecycle(Box::new(SessionLifecycleRequest::RemoveWorktree(payload)))
             }
-            Request::RalphStatus(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::RalphStatus(payload)))
-            }
-            Request::RunRalphLoop(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::RunRalphLoop(payload)))
-            }
-            Request::CancelRalphLoop(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::CancelRalphLoop(payload)))
-            }
-            Request::ListRalphRuns(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::ListRalphRuns(payload)))
-            }
-            Request::ListRalphIterations(payload) => Self::SessionLifecycle(Box::new(
-                SessionLifecycleRequest::ListRalphIterations(payload),
-            )),
-            Request::ResumeRalphRun(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::ResumeRalphRun(payload)))
-            }
-            Request::ApproveRalphRun(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::ApproveRalphRun(payload)))
-            }
-            Request::RalphRunStatus(payload) => {
-                Self::SessionLifecycle(Box::new(SessionLifecycleRequest::RalphRunStatus(payload)))
-            }
-            Request::RecordRalphLifecycle(payload) => Self::SessionLifecycle(Box::new(
-                SessionLifecycleRequest::RecordRalphLifecycle(payload),
-            )),
             Request::PrepareSessionOpen { session_id } => {
                 Self::SessionSearchAttach(SessionSearchAttachRequest::PrepareSessionOpen {
                     session_id,

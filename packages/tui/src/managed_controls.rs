@@ -85,7 +85,6 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Context
         | BuiltinCommandId::Cwd
         | BuiltinCommandId::Worktree
-        | BuiltinCommandId::Ralph
         | BuiltinCommandId::Skills
         | BuiltinCommandId::Skill
         | BuiltinCommandId::CancelRuntime

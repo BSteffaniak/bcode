@@ -15,7 +15,6 @@ use bmux_tui::terminal::Terminal;
 
 use super::app::{BmuxApp, ManagedExitRequest};
 use super::effects::{TuiEffect, TuiEffectQueue};
-use super::startup_action::StartupTuiAction;
 use super::{TuiError, chat_loop, history_flow, root_program, session_flow};
 
 /// Attach to a session and run the active chat loop.
@@ -24,25 +23,9 @@ pub async fn run_event_loop<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     session_id: Option<SessionId>,
 ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
-    Box::pin(run_event_loop_with_startup(
+    Box::pin(run_event_loop_with_static_bundled(
         terminal,
         session_id,
-        StartupTuiAction::None,
-    ))
-    .await
-}
-
-/// Attach to a session, run an optional startup action, and run the active chat loop.
-#[allow(clippy::future_not_send)]
-pub async fn run_event_loop_with_startup<W: Write + Send>(
-    terminal: &mut Terminal<&mut W>,
-    session_id: Option<SessionId>,
-    startup_action: StartupTuiAction,
-) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
-    Box::pin(run_event_loop_with_startup_and_static_bundled(
-        terminal,
-        session_id,
-        startup_action,
         &[],
         super::TuiLaunchOptions::default(),
     ))
@@ -126,12 +109,11 @@ fn prepare_plugin_surface_model<W: Write>(
     model
 }
 
-/// Attach to a session, run an optional startup action, and run the active chat loop with caller-provided static bundled plugins.
+/// Attach to a session and run the active chat loop with caller-provided static bundled plugins.
 #[allow(clippy::future_not_send)]
-pub async fn run_event_loop_with_startup_and_static_bundled<W: Write + Send>(
+pub async fn run_event_loop_with_static_bundled<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     session_id: Option<SessionId>,
-    startup_action: StartupTuiAction,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
 ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
@@ -139,7 +121,6 @@ pub async fn run_event_loop_with_startup_and_static_bundled<W: Write + Send>(
     Box::pin(run_prepared_chat(
         terminal,
         connection,
-        startup_action,
         static_plugins,
         launch_options,
     ))
@@ -173,7 +154,6 @@ pub async fn prepare_connection(
 pub async fn run_prepared_chat<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     connection: PreparedConnection,
-    startup_action: StartupTuiAction,
     static_plugins: &[bcode_plugin::StaticBundledPlugin],
     launch_options: super::TuiLaunchOptions,
 ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
@@ -187,7 +167,7 @@ pub async fn run_prepared_chat<W: Write + Send>(
     if let Some(warning) = warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(terminal, initialized, startup_action, publisher)).await
+    Box::pin(run_root(terminal, initialized, publisher)).await
 }
 
 /// Configuration and plugin resources prepared without constructing terminal or session state.
@@ -408,13 +388,7 @@ pub async fn run_prepared_chat_with_presentation<W: Write + Send>(
     if let Some(warning) = connection.warning {
         initialized.chat.app.set_status(warning);
     }
-    Box::pin(run_root(
-        terminal,
-        initialized,
-        StartupTuiAction::None,
-        connection.publisher,
-    ))
-    .await
+    Box::pin(run_root(terminal, initialized, connection.publisher)).await
 }
 
 struct InitializedTui {
@@ -1336,20 +1310,16 @@ async fn managed_open_request(
 async fn run_root<W: Write + Send>(
     terminal: &mut Terminal<&mut W>,
     initialized: InitializedTui,
-    startup_action: StartupTuiAction,
     publisher: Option<super::resurrection::Publisher>,
 ) -> Result<Option<crate::ExecutionPickerRequest>, TuiError> {
     let static_plugins = initialized.settings.static_plugins().to_vec();
     let launch_options = initialized.settings.launch_options();
     let mut initialized = initialized;
-    let mut startup_action = startup_action;
     let mut publisher = publisher;
     loop {
         let navigation = if let Some(request) = managed_open_request(
             initialized.client.clone(),
-            matches!(startup_action, StartupTuiAction::None)
-                .then(|| initialized.chat.app.session_id())
-                .flatten(),
+            initialized.chat.app.session_id(),
             initialized.chat.app.composer().text().to_owned(),
         )
         .await
@@ -1361,12 +1331,7 @@ async fn run_root<W: Write + Send>(
         } else {
             run_root_runtime(
                 terminal,
-                Box::pin(build_root_model(
-                    initialized,
-                    publisher.take(),
-                    std::mem::replace(&mut startup_action, StartupTuiAction::None),
-                ))
-                .await?,
+                Box::pin(build_root_model(initialized, publisher.take())).await?,
             )
             .await?
         };
@@ -1407,7 +1372,6 @@ async fn run_root<W: Write + Send>(
 async fn build_root_model(
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
-    startup_action: StartupTuiAction,
 ) -> Result<root_program::BcodeRuntimeModel, TuiError> {
     let passive_client = initialized
         .client
@@ -1423,10 +1387,6 @@ async fn build_root_model(
     let mut model =
         root_program::BcodeRuntimeModel::new(initialized.chat, initialized.settings, loop_state);
     model.resurrection = publisher;
-    if let StartupTuiAction::OpenRalphHome { repo_path } = startup_action {
-        let surface = super::ralph_launcher::open_root_ralph_home_surface(repo_path, None).await?;
-        model.queue_plugin_surface("bcode.ralph", surface);
-    }
     Ok(model)
 }
 

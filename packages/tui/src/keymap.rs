@@ -447,7 +447,6 @@ fn control_defaults<'a>(scope: &str, id: &str, defaults: Vec<&'a str>) -> Option
                 | "command_palette"
                 | "working_directory"
                 | "worktree_create"
-                | "ralph_start"
                 | "session_rename"
                 | "session_search"
                 | "slash_palette"
@@ -581,7 +580,6 @@ fn register_control_actions(
         "quick_onboarding",
         "working_directory",
         "worktree_create",
-        "ralph_start",
         "streaming_configurator",
         "monitor",
         "visual",
@@ -867,7 +865,6 @@ fn register_form_editor_actions(
         "command_palette",
         "working_directory",
         "worktree_create",
-        "ralph_start",
         "session_rename",
         "session_search",
     ] {

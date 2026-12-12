@@ -1364,15 +1364,6 @@ pub enum Request {
         timeout_ms: u64,
     },
     RemoveWorktree(WorktreeRemoveRequest),
-    RalphStatus(RalphStatusRequest),
-    RunRalphLoop(RalphRunRequest),
-    CancelRalphLoop(RalphCancelRequest),
-    ListRalphRuns(Box<RalphListRunsRequest>),
-    ListRalphIterations(Box<RalphListIterationsRequest>),
-    ResumeRalphRun(RalphResumeRequest),
-    ApproveRalphRun(RalphApproveRequest),
-    RalphRunStatus(RalphRunStatusRequest),
-    RecordRalphLifecycle(RalphLifecycleRequest),
     /// Classify a session for open and start or join required legacy migration.
     PrepareSessionOpen {
         session_id: SessionId,
@@ -2305,15 +2296,6 @@ pub use bcode_session_models::PendingToolExchangeSummary;
 /// Compatibility export of the import-domain warning contract.
 pub use bcode_session_import::ImportWarning as SessionImportWarning;
 
-pub use bcode_ralph_models::{
-    RalphApproveRequest, RalphCancelRequest, RalphCancelResponse, RalphIterationSummary,
-    RalphLifecycleRequest, RalphListIterationsRequest, RalphListIterationsResponse,
-    RalphListRunsRequest, RalphListRunsResponse, RalphResumeRequest, RalphResumeResponse,
-    RalphRunRequest, RalphRunResponse, RalphRunStatusRequest, RalphRunStatusResponse,
-    RalphRunSummary, RalphStatusRequest, RalphStatusResponse, RalphStatusSummary,
-    RalphValidationSummary,
-};
-
 /// One unavailable workflow template requirement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowTemplateDiagnostic {
@@ -2863,17 +2845,6 @@ pub enum ResponsePayload {
     },
     WorktreeList(WorktreeListResponse),
     WorktreeRemoved(WorktreeRemoveResponse),
-    RalphStatus(RalphStatusResponse),
-    RalphRunStarted(RalphRunResponse),
-    RalphRunCancelled(RalphCancelResponse),
-    RalphRunsListed(RalphListRunsResponse),
-    RalphIterationsListed(RalphListIterationsResponse),
-    RalphRunResumed(RalphResumeResponse),
-    RalphRunApproved(RalphRunResponse),
-    RalphRunStatus(RalphRunStatusResponse),
-    RalphLifecycleRecorded {
-        event: SessionEvent,
-    },
     ExternalSessionImported {
         session: SessionSummary,
         warnings: Vec<SessionImportWarning>,
@@ -8661,52 +8632,6 @@ mod tests {
         assert!(
             serde_json::from_value::<WorkflowRunGraphEdgeInspection>(missing_revision).is_err()
         );
-    }
-
-    #[test]
-    fn ralph_runner_requests_round_trip() {
-        let requests = [
-            Request::RunRalphLoop(RalphRunRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: Some(PathBuf::from("/repo/.bcode/ralph/state")),
-                max_iterations: Some(5),
-                no_progress_limit: Some(2),
-                require_approval: true,
-            }),
-            Request::ApproveRalphRun(RalphApproveRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: None,
-                run_id: Some("run-1".to_owned()),
-            }),
-            Request::CancelRalphLoop(RalphCancelRequest {
-                repo_root: PathBuf::from("/repo"),
-                run_id: Some("run-1".to_owned()),
-                loop_state_dir: None,
-            }),
-            Request::RalphRunStatus(RalphRunStatusRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: None,
-            }),
-            Request::ListRalphRuns(Box::new(RalphListRunsRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: None,
-            })),
-            Request::ListRalphIterations(Box::new(RalphListIterationsRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: None,
-                run_id: Some("run-1".to_owned()),
-            })),
-            Request::ResumeRalphRun(RalphResumeRequest {
-                repo_root: PathBuf::from("/repo"),
-                loop_state_dir: None,
-                interrupted_run_id: Some("run-1".to_owned()),
-            }),
-        ];
-        for request in requests {
-            let encoded = encode(&request).expect("request should encode");
-            let decoded: Request = decode(&encoded).expect("request should decode");
-            assert_eq!(decoded, request);
-        }
     }
 
     async fn round_trip_envelope(envelope: Envelope) -> Envelope {

@@ -1276,73 +1276,6 @@ impl BcodeRuntimeModel {
             .unwrap_or(active);
     }
 
-    pub fn handle_ralph_surface_action(
-        &mut self,
-        action: super::ralph_launcher::RalphHomeAction,
-    ) -> super::invalidation::UiInvalidation {
-        use super::ralph_flow::RalphRootAction;
-
-        let action = match action {
-            super::ralph_launcher::RalphHomeAction::Plan => RalphRootAction::Plan,
-            super::ralph_launcher::RalphHomeAction::SaveDraft => RalphRootAction::SaveDraft,
-            super::ralph_launcher::RalphHomeAction::ViewDraft => RalphRootAction::ViewDraft,
-            super::ralph_launcher::RalphHomeAction::ReviseDraft => RalphRootAction::ReviseDraft,
-            super::ralph_launcher::RalphHomeAction::ApproveDraft => RalphRootAction::ApproveDraft,
-            super::ralph_launcher::RalphHomeAction::ApplyDraftToLoop => {
-                RalphRootAction::ApplyDraftToLoop
-            }
-            super::ralph_launcher::RalphHomeAction::CreateFromDraft => {
-                RalphRootAction::CreateFromDraft
-            }
-            super::ralph_launcher::RalphHomeAction::Run
-            | super::ralph_launcher::RalphHomeAction::Goal => RalphRootAction::Run,
-            super::ralph_launcher::RalphHomeAction::Approve => RalphRootAction::Approve,
-            super::ralph_launcher::RalphHomeAction::Stop => RalphRootAction::Stop,
-            super::ralph_launcher::RalphHomeAction::Resume => RalphRootAction::Resume,
-            super::ralph_launcher::RalphHomeAction::Status => RalphRootAction::ShowStatus,
-            super::ralph_launcher::RalphHomeAction::Runs => RalphRootAction::ListRuns,
-            super::ralph_launcher::RalphHomeAction::Iterations => RalphRootAction::ListIterations,
-            super::ralph_launcher::RalphHomeAction::Open => RalphRootAction::OpenProgress,
-            super::ralph_launcher::RalphHomeAction::Audit => RalphRootAction::Audit,
-            super::ralph_launcher::RalphHomeAction::Replan => RalphRootAction::Replan,
-            super::ralph_launcher::RalphHomeAction::RebuildLoopContext => {
-                self.chat
-                    .app
-                    .set_status("Ralph rebuild is unavailable from this surface".to_owned());
-                return super::invalidation::UiInvalidation::Structural;
-            }
-            super::ralph_launcher::RalphHomeAction::Start => {
-                self.loop_state.open_ralph_start_dialog(
-                    self.settings.launch_working_directory(),
-                    &mut self.chat,
-                );
-                return super::invalidation::UiInvalidation::Structural;
-            }
-        };
-        if action.requires_client() {
-            let repo_root = self.chat.app.working_directory().map_or_else(
-                || self.settings.launch_working_directory().to_path_buf(),
-                std::path::Path::to_path_buf,
-            );
-            self.chat
-                .replace_effect(super::effects::TuiEffect::RalphAction { repo_root, action });
-            self.chat.app.set_status("running Ralph action…".to_owned());
-        } else if let Err(error) =
-            super::ralph_flow::execute_root_local_action(&mut self.chat, action)
-        {
-            self.chat
-                .app
-                .set_status(format!("Ralph action failed: {error}"));
-        }
-        super::invalidation::UiInvalidation::Structural
-    }
-
-    /// Return whether a root plugin surface is active.
-    #[cfg(test)]
-    pub const fn has_plugin_surface(&self) -> bool {
-        self.loop_state.has_root_plugin_surface()
-    }
-
     /// Queue a plugin-owned surface that should be active when the root runtime starts.
     pub fn queue_plugin_surface(
         &mut self,
@@ -1491,16 +1424,6 @@ impl BcodeRuntimeModel {
             self.exit_requested = true;
             return super::invalidation::UiInvalidation::Structural;
         }
-        if plugin_id == "bcode.ralph" {
-            let action = outcome
-                .and_then(|value| value.get("ralph_action").cloned())
-                .and_then(|value| serde_json::from_value(value).ok());
-            if let Some(action) = action {
-                return self.handle_ralph_surface_action(action);
-            }
-            self.chat.app.set_status("Ralph UI closed".to_owned());
-            return super::invalidation::UiInvalidation::Structural;
-        }
         super::palette_flow::apply_plugin_surface_outcome(&mut self.chat, plugin_id, outcome);
         super::invalidation::UiInvalidation::Structural
     }
@@ -1561,16 +1484,6 @@ impl BcodeRuntimeModel {
             token.recovery_required();
             return;
         };
-        if outcome
-            .as_ref()
-            .is_some_and(|value| value.get("ralph_action").is_some())
-        {
-            token.recovery_required();
-            self.chat
-                .app
-                .set_status("frontend domain close action requires retained follow-up".to_owned());
-            return;
-        }
         let Some((plugin_id, _)) = self.loop_state.close_root_plugin_surface_with_outcome(None)
         else {
             token.recovery_required();
@@ -2153,51 +2066,6 @@ impl BcodeRuntimeModel {
                         skill_id,
                         arguments,
                     );
-                }
-            }
-            return super::invalidation::UiInvalidation::Structural;
-        }
-        if self.loop_state.has_ralph_start_dialog() {
-            match self
-                .loop_state
-                .handle_ralph_start_dialog_event(&event, self.settings.keymap())
-                .expect("Ralph start dialog was present")
-            {
-                super::ralph_start_dialog::RalphStartDialogOutcome::Handled => {}
-                super::ralph_start_dialog::RalphStartDialogOutcome::Canceled => {
-                    self.chat.app.set_status("Ralph start canceled".to_owned());
-                }
-                super::ralph_start_dialog::RalphStartDialogOutcome::Submit => {
-                    let mut dialog = self
-                        .loop_state
-                        .take_ralph_start_dialog()
-                        .expect("Ralph start dialog was present");
-                    if dialog.loop_name_text().is_empty() {
-                        dialog.set_status("Ralph loop name is required");
-                        self.loop_state.restore_ralph_start_dialog(dialog);
-                    } else {
-                        let repo_root = self.chat.app.working_directory().map_or_else(
-                            || self.settings.launch_working_directory().to_path_buf(),
-                            std::path::Path::to_path_buf,
-                        );
-                        self.chat
-                            .start_effect(super::effects::TuiEffect::RalphStart {
-                                request: super::ralph_flow::RalphStartRequest {
-                                    loop_name: dialog.loop_name_text(),
-                                    repo_root,
-                                    session_id: self.chat.attached_session_id(),
-                                    session_title: self
-                                        .chat
-                                        .app
-                                        .session_title()
-                                        .map(ToOwned::to_owned),
-                                    work_area_path: dialog.work_area_path_text(),
-                                    branch: dialog.branch_text(),
-                                    validation_commands: dialog.validation_command_texts(),
-                                },
-                            });
-                        self.chat.app.set_status("creating Ralph loop…".to_owned());
-                    }
                 }
             }
             return super::invalidation::UiInvalidation::Structural;
@@ -5641,7 +5509,7 @@ pub enum BcodeRuntimeScreen {
     /// Normal chat/session presentation.
     #[default]
     Chat,
-    /// Plugin-contributed terminal surface, including Ralph home flows.
+    /// Plugin-contributed terminal surface.
     PluginSurface,
     /// Session catalog and transcript-search picker.
     SessionPicker,
@@ -5653,8 +5521,6 @@ pub enum BcodeRuntimeScreen {
     WorkingDirectory,
     /// Worktree creation flow.
     WorktreeCreate,
-    /// Ralph loop creation flow.
-    RalphStart,
     /// Host/plugin command palette.
     CommandPalette,
     /// Slash completion palette.
@@ -10990,69 +10856,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ralph_surface_effect_updates_root_screen_state() {
-        struct RalphSurface;
-
-        impl bcode_plugin_sdk::tui::PluginTuiSurface for RalphSurface {
-            fn id(&self) -> &'static str {
-                "ralph-home"
-            }
-
-            fn title(&self) -> &'static str {
-                "Ralph"
-            }
-
-            fn render(
-                &mut self,
-                _area: bmux_tui::geometry::Rect,
-                _frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
-            ) {
-            }
-
-            fn handle_event(
-                &mut self,
-                _event: &bmux_tui::event::Event,
-                _host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-            ) -> bcode_plugin_sdk::tui::PluginTuiAction {
-                bcode_plugin_sdk::tui::PluginTuiAction::None
-            }
-        }
-
-        let mut model = {
-            let chat = root_test_chat();
-            let settings = super::super::chat_loop::TuiRuntimeSettings::bootstrap(
-                std::path::PathBuf::from("."),
-                &[],
-            );
-            let client = bcode_client::BcodeClient::default_endpoint();
-            let passive_client = client
-                .clone()
-                .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
-            super::BcodeRuntimeModel::new(
-                chat,
-                settings,
-                super::super::chat_loop::ChatLoopState::new(&client, &passive_client, false),
-            )
-        };
-        bmux_tui_runtime::Program::update(
-            &mut model,
-            bmux_tui_runtime::RuntimeEvent::Message(super::BcodeRuntimeMessage::EffectCompleted(
-                Box::new(
-                    super::super::effects::TuiEffectResult::PluginSurfaceOpened {
-                        plugin_id: "bcode.ralph".to_owned(),
-                        result: Ok(Box::new(RalphSurface)),
-                    },
-                ),
-            )),
-        )
-        .expect("root update");
-
-        assert!(model.has_plugin_surface());
-        assert_eq!(model.screen, super::BcodeRuntimeScreen::PluginSurface);
-        drop(model);
-    }
-
-    #[tokio::test]
     async fn temporary_plugin_navigation_restores_root_route() {
         struct NavigationSurface;
 
@@ -11367,33 +11170,6 @@ mod tests {
             model.take_plugin_surface_result(),
             Some(("test.plugin".to_owned(), Some(expected)))
         );
-        drop(model);
-    }
-
-    #[tokio::test]
-    async fn root_ralph_local_action_returns_to_chat_without_generic_outcome_decode() {
-        let mut model = {
-            let chat = root_test_chat();
-            let settings = super::super::chat_loop::TuiRuntimeSettings::bootstrap(
-                std::path::PathBuf::from("."),
-                &[],
-            );
-            let client = bcode_client::BcodeClient::default_endpoint();
-            let passive_client = client
-                .clone()
-                .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
-            let loop_state =
-                super::super::chat_loop::ChatLoopState::new(&client, &passive_client, false);
-            super::BcodeRuntimeModel::new(chat, settings, loop_state)
-        };
-
-        let invalidation = model.apply_plugin_surface_close(
-            "bcode.ralph",
-            Some(serde_json::json!({"ralph_action": "open"})),
-        );
-
-        assert!(invalidation.needs_render());
-        assert!(model.chat.app.status().contains("no Ralph loops"));
         drop(model);
     }
 

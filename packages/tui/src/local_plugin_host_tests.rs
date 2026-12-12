@@ -48,7 +48,7 @@ async fn assert_runtime_echo(runtime: bcode_plugin::PluginRuntimeHost) {
 }
 
 #[tokio::test]
-async fn eval_metrics_ralph_and_surface_launchers_activate_bundled_plugins() {
+async fn eval_metrics_and_surface_launchers_activate_bundled_plugins() {
     assert_runtime_echo(
         tokio::task::spawn_blocking(|| load_launcher_runtime(&[hello()]))
             .await

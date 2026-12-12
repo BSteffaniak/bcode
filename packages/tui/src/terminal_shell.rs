@@ -543,23 +543,6 @@ impl TerminalShell {
     ) -> Result<(), TuiError> {
         let repo = crate::resolved_surface_repo_path(&surface_kind, repo_path)?;
         match surface_kind.as_str() {
-            "ralph-home" => {
-                let request = Box::pin(crate::runtime::run_event_loop_with_startup(
-                    &mut self.terminal()?,
-                    None,
-                    crate::startup_action::StartupTuiAction::OpenRalphHome { repo_path: repo },
-                ))
-                .await?;
-                if let Some(request) = request {
-                    Box::pin(self.run_execution_selection(
-                        request,
-                        &[],
-                        TuiLaunchOptions::default(),
-                    ))
-                    .await?;
-                }
-                Ok(())
-            }
             "eval-run-picker" => {
                 Box::pin(crate::eval_launcher::run_picker(
                     &mut self.terminal()?,

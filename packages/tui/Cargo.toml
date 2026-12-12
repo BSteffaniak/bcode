@@ -33,8 +33,6 @@ bcode_plugin_sdk = { workspace = true, features = ["tui"] }
 bcode_presentation_policy = { workspace = true }
 bcode_provider_auth = { workspace = true }
 bcode_provider_auth_models = { workspace = true }
-bcode_ralph = { workspace = true }
-bcode_ralph_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_search = { workspace = true }
 bcode_session_view = { workspace = true, features = ["client"] }

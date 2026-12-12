@@ -67,13 +67,6 @@ pub enum CancellationHandle {
     PluginInvocation(PluginInvocationCancelHandle),
     /// Cancel a typed application service operation.
     ServiceCall(bcode_plugin_sdk::ServiceCancellation),
-    /// Cancel a Ralph autonomous runner.
-    RalphRun {
-        /// Store containing the run record.
-        store: bcode_ralph::RalphStateStore,
-        /// Run ID to mark cancellation-requested.
-        run_id: String,
-    },
     /// Cancel a server-hosted durable workflow run.
     WorkflowRun(crate::WorkflowRunCancellationHandle),
     /// Server-hosted workflow node whose active model turn is routed by a child handle.
@@ -105,9 +98,6 @@ impl CancellationHandle {
                 cancel.cancel();
                 Ok(())
             }
-            Self::RalphRun { store, run_id } => store
-                .request_run_cancel(run_id)
-                .map_err(|error| error.to_string()),
             Self::WorkflowRun(cancellation) => cancellation.cancel().await,
             #[cfg(test)]
             Self::Test(count) => {
@@ -133,7 +123,6 @@ impl CancellationHandle {
             Self::SessionTurn(_)
             | Self::ServiceCall(_)
             | Self::PluginInvocation(_)
-            | Self::RalphRun { .. }
             | Self::WorkflowRun(_)
             | Self::WorkflowNode(_) => true,
             #[cfg(test)]

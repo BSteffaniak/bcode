@@ -139,8 +139,7 @@ mod tests {
     #[test]
     fn command_names_always_beat_description_only_matches() {
         let name =
-            completion_match_rank("/workflow.resume", "", "resume", CompletionMatchMode::Fuzzy)
-                .unwrap();
+            completion_match_rank("/run.resume", "", "resume", CompletionMatchMode::Fuzzy).unwrap();
         let description =
             completion_match_rank("/other", "resume", "resume", CompletionMatchMode::Fuzzy)
                 .unwrap();
@@ -156,12 +155,7 @@ mod tests {
             CompletionMatchMode::Fuzzy,
         )
         .unwrap();
-        for command in [
-            "/ralph resume",
-            "/goal.resume",
-            "/loop.resume",
-            "/workflow.resume",
-        ] {
+        for command in ["/plan resume", "/task.resume", "/job.resume", "/run.resume"] {
             assert!(
                 prefix
                     < completion_match_rank(command, "", "resume", CompletionMatchMode::Fuzzy)

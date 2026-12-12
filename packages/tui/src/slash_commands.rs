@@ -125,28 +125,6 @@ pub enum SlashCommandOutcome {
         session_id: SessionId,
         path: PathBuf,
     },
-    /// Open the plugin-owned Ralph home UI.
-    OpenRalphHome,
-    /// Open Ralph loop start dialog.
-    OpenRalphStartDialog,
-    /// Show Ralph loop status.
-    ShowRalphStatus,
-    /// Start a Ralph autonomous run.
-    RunRalphLoop,
-    /// Approve a prepared Ralph autonomous run.
-    ApproveRalphRun,
-    /// Stop the active Ralph autonomous run.
-    StopRalphLoop,
-    /// List recent Ralph runs.
-    ListRalphRuns,
-    /// List iterations for the latest Ralph run.
-    ListRalphIterations,
-    /// Prepare an approval-gated resume run.
-    ResumeRalphRun,
-    /// Show the latest Ralph progress doc path.
-    OpenRalphProgress,
-    /// Build a Ralph work prompt.
-    BuildRalphPrompt(bcode_ralph::RalphPromptKind),
     /// Open skill picker.
     PickSkill,
     /// Invoke a skill after creating an active session if needed.
@@ -529,29 +507,6 @@ fn resolve_working_directory_path(base: &std::path::Path, path: PathBuf) -> Path
         path
     } else {
         base.join(path)
-    }
-}
-
-fn ralph_command(parts: &[&str]) -> SlashCommandOutcome {
-    match parts.get(1).copied() {
-        Some("ui" | "home") => SlashCommandOutcome::OpenRalphHome,
-        Some("start") | None => SlashCommandOutcome::OpenRalphStartDialog,
-        Some("status") => SlashCommandOutcome::ShowRalphStatus,
-        Some("open") => SlashCommandOutcome::OpenRalphProgress,
-        Some("run") => SlashCommandOutcome::RunRalphLoop,
-        Some("approve") => SlashCommandOutcome::ApproveRalphRun,
-        Some("audit") => SlashCommandOutcome::BuildRalphPrompt(bcode_ralph::RalphPromptKind::Audit),
-        Some("replan") => {
-            SlashCommandOutcome::BuildRalphPrompt(bcode_ralph::RalphPromptKind::Replan)
-        }
-        Some("stop") => SlashCommandOutcome::StopRalphLoop,
-        Some("runs") => SlashCommandOutcome::ListRalphRuns,
-        Some("iterations") => SlashCommandOutcome::ListRalphIterations,
-        Some("resume") => SlashCommandOutcome::ResumeRalphRun,
-        Some(_) => SlashCommandOutcome::Handled(
-            "usage: /ralph [ui|start|run|approve|stop|status|runs|iterations|resume|audit|replan|open]"
-                .to_owned(),
-        ),
     }
 }
 
@@ -1105,7 +1060,6 @@ async fn execute_builtin(
         BuiltinCommandId::Worktree => {
             worktree_command(client, session_id, context.working_directory, parts).await
         }
-        BuiltinCommandId::Ralph => Ok(ralph_command(parts)),
         BuiltinCommandId::Skills => Ok(SlashCommandOutcome::PickSkill),
         BuiltinCommandId::Skill => {
             if parts.get(1) == Some(&"describe") {
@@ -1172,7 +1126,6 @@ async fn execute_builtin(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_ralph::RalphPromptKind;
 
     #[test]
     fn version_markdown_contains_detailed_build_facts() {
@@ -1460,74 +1413,6 @@ mod tests {
         assert!(markdown.contains("broken.toml: invalid color"));
     }
 
-    #[test]
-    fn ralph_start_routes_to_start_dialog() {
-        assert_eq!(
-            ralph_command(&["/ralph"]),
-            SlashCommandOutcome::OpenRalphStartDialog
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "start"]),
-            SlashCommandOutcome::OpenRalphStartDialog
-        );
-    }
-
-    #[test]
-    fn ralph_status_and_open_route_to_state_views() {
-        assert_eq!(
-            ralph_command(&["/ralph", "status"]),
-            SlashCommandOutcome::ShowRalphStatus
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "open"]),
-            SlashCommandOutcome::OpenRalphProgress
-        );
-    }
-
-    #[test]
-    fn ralph_run_and_stop_route_to_runner_actions() {
-        assert_eq!(
-            ralph_command(&["/ralph", "run"]),
-            SlashCommandOutcome::RunRalphLoop
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "approve"]),
-            SlashCommandOutcome::ApproveRalphRun
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "stop"]),
-            SlashCommandOutcome::StopRalphLoop
-        );
-    }
-
-    #[test]
-    fn ralph_audit_and_replan_route_to_prompt_builders() {
-        assert_eq!(
-            ralph_command(&["/ralph", "audit"]),
-            SlashCommandOutcome::BuildRalphPrompt(RalphPromptKind::Audit)
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "replan"]),
-            SlashCommandOutcome::BuildRalphPrompt(RalphPromptKind::Replan)
-        );
-    }
-
-    #[test]
-    fn ralph_runs_and_iterations_route_to_list_views() {
-        assert_eq!(
-            ralph_command(&["/ralph", "runs"]),
-            SlashCommandOutcome::ListRalphRuns
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "iterations"]),
-            SlashCommandOutcome::ListRalphIterations
-        );
-        assert_eq!(
-            ralph_command(&["/ralph", "resume"]),
-            SlashCommandOutcome::ResumeRalphRun
-        );
-    }
-
     #[tokio::test]
     async fn cwd_builtin_opens_dialog_and_rejects_direct_arguments() {
         let client = BcodeClient::default_endpoint();
@@ -1563,17 +1448,6 @@ mod tests {
         assert_eq!(
             outcome,
             SlashCommandOutcome::Handled("usage: /cwd".to_owned())
-        );
-    }
-
-    #[test]
-    fn ralph_unknown_subcommand_reports_usage() {
-        assert_eq!(
-            ralph_command(&["/ralph", "wat"]),
-            SlashCommandOutcome::Handled(
-                "usage: /ralph [ui|start|run|approve|stop|status|runs|iterations|resume|audit|replan|open]"
-                    .to_owned()
-            )
         );
     }
 }
