@@ -105,6 +105,9 @@ pub fn event(chat: &mut ActiveChat, state: &mut ChatLoopState, event: &Event) {
         Event::Mouse(_) => open.switcher.mouse(event, &theme),
         Event::Resize(_) | Event::Focus(_) | Event::Tick | Event::User(_) => Outcome::Ignored,
     };
+    if !matches!(&outcome, Outcome::Choose(_) | Outcome::Ignored) {
+        open.switcher.cancel_handoff();
+    }
     act(chat, state, outcome);
 }
 
@@ -128,21 +131,23 @@ fn act(chat: &mut ActiveChat, state: &mut ChatLoopState, outcome: Outcome) {
 }
 
 fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>) {
+    let model = &choice.entry.model;
+    let in_place = chat.app.managed_execution_session().is_none();
+    let same_native = matches!(&model.route, ExecutionRoute::ManagedHarness { instance_id, .. }
+        if !in_place && chat.attached_session_id().is_some()
+            && !matches!(choice.entry.access, Access::Setup { .. })
+            && state.managed_generation().is_some()
+            && chat.app.managed_instance().is_some_and(|(current, _)| current == instance_id));
+    let same_agent = in_place && matches!(&model.route, ExecutionRoute::ModelProvider { .. });
     if let Some(open) = state.model_switcher.as_mut() {
+        if !same_agent && !same_native && !open.switcher.confirm_handoff(&choice) {
+            return;
+        }
         let choices = open.switcher.record_choice(&choice.entry.key);
         state.model_switcher_work.push(Work::Persist(choices));
     }
-    let model = &choice.entry.model;
-    let in_place = chat.app.managed_execution_session().is_none();
     match (&model.route, in_place, chat.attached_session_id()) {
-        (ExecutionRoute::ManagedHarness { instance_id, .. }, false, Some(_))
-            if !matches!(choice.entry.access, Access::Setup { .. })
-                && state.managed_generation().is_some()
-                && chat
-                    .app
-                    .managed_instance()
-                    .is_some_and(|(current_instance, _)| current_instance == instance_id) =>
-        {
+        (ExecutionRoute::ManagedHarness { .. }, false, Some(_)) if same_native => {
             crate::managed_flow::start_configure(
                 chat,
                 state,
@@ -570,6 +575,10 @@ mod tests {
             Access::Direct,
         );
         press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(state.has_model_picker());
+        assert!(state.execution_picker.is_none());
+        assert!(state.model_switcher_work.is_empty());
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
         assert!(!state.has_model_picker());
         let request = state.execution_picker.take().expect("handed off");
         assert_eq!(request.session_id, Some(session_id));
@@ -674,6 +683,8 @@ mod tests {
             Access::Direct,
         );
         state.set_managed_generation_for_test(3);
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(state.execution_picker.is_none());
         press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
         assert!(state.execution_picker.is_some());
         drop(chat);

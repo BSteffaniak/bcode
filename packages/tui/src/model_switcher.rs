@@ -98,6 +98,7 @@ pub struct ModelSwitcher {
     current_effort: Option<String>,
     layout: Layout,
     notice: Option<Notice>,
+    pending_handoff: Option<Box<Choice>>,
     painted: Option<Painted>,
     started: std::time::Instant,
     compare: view::CompareState,
@@ -144,6 +145,7 @@ impl ModelSwitcher {
             current_effort: None,
             layout: Layout::Browse,
             notice: None,
+            pending_handoff: None,
             painted: None,
             started: std::time::Instant::now(),
             compare: view::CompareState::default(),
@@ -177,7 +179,32 @@ impl ModelSwitcher {
 
     /// Show a message about the last action.
     pub fn notify(&mut self, notice: Notice) {
+        self.pending_handoff = None;
         self.notice = Some(notice);
+    }
+
+    /// Require a second activation of the exact route before leaving the conversation.
+    pub(crate) fn confirm_handoff(&mut self, choice: &Choice) -> bool {
+        if self.pending_handoff.take().as_deref() == Some(choice) {
+            self.notice = None;
+            return true;
+        }
+        self.notice = Some(Notice {
+            text: format!(
+                "New conversation · {} again to confirm · {}",
+                self.hint("tui.control.submit"),
+                choice.entry.title()
+            ),
+            error: false,
+        });
+        self.pending_handoff = Some(Box::new(choice.clone()));
+        false
+    }
+
+    pub(crate) fn cancel_handoff(&mut self) {
+        if self.pending_handoff.take().is_some() {
+            self.notice = None;
+        }
     }
 
     /// Whether any source is still being checked.
