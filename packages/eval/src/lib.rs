@@ -13,64 +13,19 @@
 
 mod agent_cleanup;
 mod agent_progress;
-mod capture;
 mod xray_capture;
 pub use xray_capture::{
     CaptureLimits, EvalXrayAggregate, EvalXrayAggregation, EvalXrayCapture, EvalXrayEvidence,
     EvalXraySegment, EvalXraySessionEvidence, ExecutionCapture, ExecutionReadinessReceipt,
     with_xray_capture,
 };
-mod semantic_capture;
 
-/// Capture supported public workflow history collections from verified inspection capabilities.
-/// Finite observation exhaustion does not certify semantic history completeness.
-///
-/// # Errors
-/// Returns an error for mismatched run identity, invalid/unavailable public pages or artifact writes.
-pub fn capture_workflow_history(
-    inspection: &bcode_workflow::WorkflowRunInspection,
-    directory: &std::path::Path,
-    invoke: impl Fn(&[String], &str, std::time::Duration) -> Result<serde_json::Value, EvalError>,
-) -> Result<(), EvalError> {
-    capture_workflow_history_until(
-        inspection,
-        directory,
-        std::time::Instant::now() + std::time::Duration::from_mins(2),
-        invoke,
-    )
-}
-
-/// Capture public history under the caller's shared post-execution deadline.
-/// Scoped semantic exhaustion never certifies unsupported full-history boundaries.
-///
-/// # Errors
-/// Rejects expired allowances, incomplete coverage and inconsistent public pages;
-/// available responses and per-scope failure boundaries are retained.
-pub fn capture_workflow_history_until(
-    inspection: &bcode_workflow::WorkflowRunInspection,
-    directory: &std::path::Path,
-    deadline: std::time::Instant,
-    invoke: impl Fn(&[String], &str, std::time::Duration) -> Result<serde_json::Value, EvalError>,
-) -> Result<(), EvalError> {
-    capture::capture_history_scopes(
-        &inspection.run.run_id,
-        directory,
-        inspection
-            .unavailable_collections
-            .iter()
-            .any(|collection| collection == "events"),
-        deadline,
-        invoke,
-    )
-}
 pub mod diagnosis;
-mod idle_timeout;
 mod introspection;
 /// Independently scored per-feature judgement comparisons.
 pub mod judgement_benchmark;
 /// Bounded public-consumer benchmark capture.
 pub mod judgement_capture;
-mod oracle;
 mod paired;
 mod process;
 /// Offline six-feature acceptance fixtures and measured comparative quality reports.
@@ -78,7 +33,6 @@ pub mod quality;
 mod schedule;
 mod sdk;
 mod statistics;
-mod timing;
 
 /// Explicitly export and validate a bounded retained event window's context observations.
 ///
@@ -99,9 +53,6 @@ pub async fn inspect_session_context_observations(
 }
 
 mod trace_exports;
-mod workflow;
-mod workflow_correlations;
-mod workflow_diagnostics;
 
 pub use sdk::{
     AgentStepCount, LatencyAtMost, NoopSdkEvalObserver, OutputContains, SDK_EVAL_RUN_FILENAME,
@@ -315,12 +266,9 @@ pub fn validate_suite(suite: &EvalSuite) -> Result<(), EvalError> {
             )));
         }
         if let Some(config_toml) = &variant.config_toml {
-            if !matches!(
-                variant.executor,
-                EvalExecutorKind::Agent | EvalExecutorKind::Workflow
-            ) {
+            if variant.executor != EvalExecutorKind::Agent {
                 return Err(EvalError::Validation(format!(
-                    "variant {} sets config_toml but only agent/workflow variants accept a config overlay",
+                    "variant {} sets config_toml but only agent variants accept a config overlay",
                     variant.id
                 )));
             }
@@ -500,21 +448,20 @@ fn budget_allowance(allowance: Duration, reconciliation: bool) -> Duration {
 ///
 /// # Errors
 /// Returns normal suite errors or rejects nested execution and unsupported executors.
-/// Budgeted execution supports synchronous workflow and command executors only.
+/// Budgeted execution supports the synchronous command executor only.
 /// Exhaustion preserves partial evidence; cancellation verification does not imply absence of effects.
 pub fn run_loaded_suite_with_execution_budget(
     options: &EvalRunOptions,
     suite: EvalSuite,
     budget: EvalExecutionBudget,
 ) -> Result<EvalRunResult, EvalError> {
-    if suite.variants.iter().any(|variant| {
-        !matches!(
-            variant.executor,
-            EvalExecutorKind::Workflow | EvalExecutorKind::Command
-        )
-    }) {
+    if suite
+        .variants
+        .iter()
+        .any(|variant| variant.executor != EvalExecutorKind::Command)
+    {
         return Err(EvalError::Validation(
-            "budgeted execution supports workflow and command executors only".into(),
+            "budgeted execution supports the command executor only".into(),
         ));
     }
     with_execution_budget(budget, || {
@@ -979,7 +926,6 @@ fn execute_variant(
         EvalExecutorKind::DirectTool => {
             execute_direct_tool_variant(suite, case, variant, repetition, rep_dir, workspace)
         }
-        EvalExecutorKind::Workflow => workflow::execute(suite, case, variant, rep_dir, workspace),
         EvalExecutorKind::Replay => {
             execute_replay_variant(suite, case, variant, repetition, rep_dir, workspace)
         }
@@ -2123,7 +2069,7 @@ async fn wait_for_agent_turn(
                 session_id,
                 &mut progress_snapshot,
                 &mut idle_since,
-                workflow::activity_scan_allowance(&BTreeMap::new())?,
+                std::time::Duration::from_secs(15),
                 std::time::Duration::from_secs(30),
             )
             .await?;

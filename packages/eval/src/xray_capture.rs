@@ -18,9 +18,7 @@ use serde::Serialize;
 mod budget;
 mod execution_consumer;
 mod segmented;
-mod workflow_watch;
 pub use execution_consumer::ExecutionCapture;
-pub use workflow_watch::WorkflowWatch;
 mod controller_consumer;
 mod session_capture;
 pub use segmented::{
@@ -83,8 +81,6 @@ pub struct EvalXrayEvidence {
     pub evidence_complete: bool,
     /// False after a deliberate daemon restart; no durable replay is implied.
     pub continuity_complete: bool,
-    /// Session-local receipt, never a certificate of workflow subtree coverage.
-    pub workflow_children_complete: bool,
     /// Fixed secret-safe category, never arbitrary transport or payload text.
     pub status: &'static str,
     /// Number of retained envelopes (including control events).
@@ -106,7 +102,6 @@ impl EvalXrayEvidence {
             payloads_complete: false,
             evidence_complete: false,
             continuity_complete: true,
-            workflow_children_complete: false,
             status: "attach_unavailable",
             envelopes: 0,
             observation_released: false,
@@ -305,38 +300,6 @@ impl Capture {
         })
     }
 
-    /// Workflow executors can deliberately target another executable and environment.
-    /// Never bootstrap against this consumer's default daemon in that case.
-    pub(crate) fn start_workflow(
-        session: &str,
-        directory: &Path,
-        binary: &Path,
-        environment: impl Iterator<Item = (String, String)>,
-    ) -> Option<Self> {
-        let config = CONFIG.with(|slot| slot.borrow().clone())?;
-        let matching_environment = environment.into_iter().all(|(key, value)| {
-            std::env::var_os(key).is_some_and(|actual| actual == std::ffi::OsStr::new(&value))
-        });
-        let matching_binary = std::env::current_exe()
-            .ok()
-            .and_then(|path| std::fs::canonicalize(path).ok())
-            .zip(std::fs::canonicalize(binary).ok())
-            .is_some_and(|(consumer, subject)| consumer == subject);
-        if config.client.is_none() && !(matching_binary && matching_environment) {
-            let mut evidence = EvalXrayEvidence::new(session.into());
-            evidence.status = "workflow_exact_daemon_bootstrap_unavailable";
-            if let Ok(bytes) = serde_json::to_vec_pretty(&evidence) {
-                let _ = std::fs::write(directory.join("xray-evidence.json"), bytes);
-            }
-            return None;
-        }
-        Self::start(
-            session,
-            directory,
-            &bcode_client::BcodeClient::default_endpoint(),
-        )
-    }
-
     pub(crate) fn finish_with_restart_gap(mut self) -> Option<EvalXrayEvidence> {
         let mut evidence = self.finish_inner()?;
         evidence.continuity_complete = false;
@@ -520,7 +483,7 @@ mod tests {
         assert_eq!(envelope.event.correlation, correlation);
     }
 
-    pub(super) fn capture_fixture(workflow: bool, restart_gap: bool) -> EvalXrayEvidence {
+    pub(super) fn capture_fixture(restart_gap: bool) -> EvalXrayEvidence {
         use bcode_xray_models::{XrayCapabilities, XrayCorrelation, XrayEnvelope, XrayEvent};
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -607,20 +570,11 @@ mod tests {
                 deep_capture: false,
             },
             || {
-                let capture = if workflow {
-                    Capture::start_workflow(
-                        "session",
-                        &destination,
-                        Path::new("/different-subject"),
-                        std::iter::empty(),
-                    )
-                } else {
-                    Capture::start(
-                        "session",
-                        &destination,
-                        &bcode_client::BcodeClient::default_endpoint(),
-                    )
-                }
+                let capture = Capture::start(
+                    "session",
+                    &destination,
+                    &bcode_client::BcodeClient::default_endpoint(),
+                )
                 .unwrap();
                 if restart_gap {
                     capture.finish_with_restart_gap().unwrap()
@@ -636,26 +590,16 @@ mod tests {
 
     #[test]
     fn direct_submission_path_waits_for_ready_and_records_confirmed_cutoff() {
-        let evidence = capture_fixture(false, false);
+        let evidence = capture_fixture(false);
         assert!(evidence.ready_before_submission);
         assert!(evidence.delivery_complete);
         assert!(evidence.payloads_complete);
         assert!(evidence.evidence_complete);
-        assert!(!evidence.workflow_children_complete);
-    }
-
-    #[test]
-    fn workflow_admission_path_uses_explicit_override_without_guessing_subject_daemon() {
-        let evidence = capture_fixture(true, false);
-        assert!(evidence.ready_before_submission);
-        assert!(evidence.evidence_complete);
-        // Root delivery must never promote unsupported child coverage.
-        assert!(!evidence.workflow_children_complete);
     }
 
     #[test]
     fn restart_boundary_cannot_claim_continuity_or_complete_evidence() {
-        let evidence = capture_fixture(false, true);
+        let evidence = capture_fixture(true);
         assert!(evidence.delivery_complete);
         assert!(!evidence.continuity_complete);
         assert!(!evidence.evidence_complete);

@@ -28,22 +28,6 @@ impl SessionCapture {
         .filter(|capture| capture.active.is_some())
     }
 
-    pub(crate) fn start_workflow(
-        session: &str,
-        directory: &Path,
-        binary: &Path,
-        environment: impl Iterator<Item = (String, String)>,
-    ) -> Option<Self> {
-        Some(Self {
-            active: Capture::start_workflow(session, directory, binary, environment),
-            directory: directory.into(),
-            session: session.into(),
-            segments: Vec::new(),
-            restart_gap: false,
-        })
-        .filter(|capture| capture.active.is_some())
-    }
-
     /// Close and drain observer before the executor stops its isolated daemon.
     pub(crate) fn before_restart(&mut self) {
         self.restart_gap = true;
@@ -174,8 +158,8 @@ mod tests {
 
     #[test]
     fn actual_segment_receipts_are_all_retained_across_restart() {
-        let first = super::super::tests::capture_fixture(false, false);
-        let second = super::super::tests::capture_fixture(false, false);
+        let first = super::super::tests::capture_fixture(false);
+        let second = super::super::tests::capture_fixture(false);
         let directory = tempfile::tempdir().unwrap();
         let capture = SessionCapture {
             active: None,
@@ -201,7 +185,7 @@ mod tests {
     #[test]
     fn one_failed_segment_cannot_be_hidden_by_a_successful_later_segment() {
         let first = EvalXrayEvidence::new("session".into());
-        let second = super::super::tests::capture_fixture(false, false);
+        let second = super::super::tests::capture_fixture(false);
         let directory = tempfile::tempdir().unwrap();
         let capture = SessionCapture {
             active: None,

@@ -118,7 +118,7 @@ fn portable_empty_page_and_final_inventory_do_not_claim_drain() {
 }
 
 fn export_root(reducer: &mut EvalXrayAggregation) {
-    let evidence = super::super::tests::capture_fixture(false, false);
+    let evidence = super::super::tests::capture_fixture(false);
     assert!(evidence.evidence_complete);
     reducer.segment_finished("run", "session", "watch", "observation", Some(evidence));
 }
@@ -214,7 +214,7 @@ fn gap_loss_and_revocation_are_not_repaired_by_later_readiness() {
 fn local_export_failure_is_not_hidden_by_successful_watch_drain() {
     let mut reducer = ready_aggregate();
     reducer.readiness(&root());
-    let mut evidence = super::super::tests::capture_fixture(false, false);
+    let mut evidence = super::super::tests::capture_fixture(false);
     evidence.payloads_complete = false;
     // Check dimensions independently, even if a caller left the combined bit true.
     reducer.segment_finished("run", "session", "watch", "observation", Some(evidence));

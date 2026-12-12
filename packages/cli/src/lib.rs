@@ -10924,23 +10924,9 @@ async fn capture_judgement_benchmark(file: &std::path::Path) -> Result<(), CliEr
     }
     let client = BcodeClient::default_endpoint()
         .with_daemon_availability(DaemonAvailability::RequireRunning);
-    let result = if matches!(
-        &job.consumer,
-        bcode_eval::judgement_capture::ConsumerRequest::EvalRun { .. }
-    ) {
-        // Dedicated CLI process: synchronous eval environment guards must not run
-        // inside the daemon or overlap other admissions in this process.
-        tokio::task::spawn_blocking(move || {
-            bcode_eval::judgement_capture::capture_normal_eval_run(job)
-        })
+    let result = bcode_eval::judgement_capture::execute_capture_job(&client, job)
         .await
-        .map_err(|_| CliError::InvalidArguments("eval capture task failed".into()))?
-        .map_err(|error| CliError::InvalidArguments(error.into()))?
-    } else {
-        bcode_eval::judgement_capture::execute_capture_job(&client, job)
-            .await
-            .map_err(|error| CliError::InvalidArguments(error.into()))?
-    };
+        .map_err(|error| CliError::InvalidArguments(error.into()))?;
     println!(
         "{}",
         serde_json::to_string(&result).map_err(|_| {
