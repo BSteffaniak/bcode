@@ -27,6 +27,8 @@ const MAX_STDERR_BYTES: usize = 64 * 1024;
 /// Grace between a termination request and a forced kill, so the native CLI can finish
 /// `session/close` and flush its own state after stdin closes.
 const KILL_GRACE: Duration = Duration::from_secs(1);
+/// Time allowed for a prompt reply after requesting cancellation.
+const CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// After the child is reaped, how long the stdout reader may keep draining frames that were
 /// already written before the transport is marked closed.
 const READER_DRAIN_GRACE: Duration = Duration::from_millis(500);
@@ -316,7 +318,7 @@ struct SharedState {
     events: VecDeque<(InboundEvent, usize)>,
     event_bytes: usize,
     pending_sync: BTreeMap<u64, Option<Value>>,
-    async_ids: std::collections::BTreeSet<u64>,
+    pending_async: BTreeMap<u64, Option<Instant>>,
     closed: bool,
     overflowed: bool,
     /// The stdout reader reached end of stream (every written frame was read).
@@ -329,7 +331,7 @@ impl SharedState {
             events: VecDeque::new(),
             event_bytes: 0,
             pending_sync: BTreeMap::new(),
-            async_ids: std::collections::BTreeSet::new(),
+            pending_async: BTreeMap::new(),
             closed: false,
             overflowed: false,
             reader_done: false,
@@ -687,7 +689,7 @@ impl AcpServer {
             if state.closed || state.overflowed {
                 return Err(AcpError::Disconnected);
             }
-            state.async_ids.insert(id);
+            state.pending_async.insert(id, None);
         }
         if let Err(err) = self.write_json(&json!({
             "jsonrpc": "2.0",
@@ -696,11 +698,22 @@ impl AcpServer {
             "params": params,
         })) {
             if let Ok(mut state) = self.shared.0.lock() {
-                state.async_ids.remove(&id);
+                state.pending_async.remove(&id);
             }
             return Err(err);
         }
         Ok(id)
+    }
+
+    /// Arm before writing so even a stalled cancel write has a supervisor. The reader
+    /// removes this deadline on reply, without waiting for the host to observe it.
+    pub(crate) fn arm_cancel(&self, id: u64) -> Result<(), AcpError> {
+        let mut state = self.shared.0.lock().map_err(|_| AcpError::Disconnected)?;
+        if let Some(deadline) = state.pending_async.get_mut(&id) {
+            deadline.get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        }
+        drop(state);
+        Ok(())
     }
 
     /// Send a JSON-RPC notification (no `id`, no reply expected).
@@ -909,7 +922,7 @@ fn dispatch_inbound(
                 shared.1.notify_all();
                 return;
             }
-            if state.async_ids.remove(&id) {
+            if state.pending_async.remove(&id).is_some() {
                 overflow =
                     !state.push_event(InboundEvent::AsyncReply { id, message: msg }, frame_bytes);
                 shared.1.notify_all();
@@ -984,10 +997,27 @@ fn supervise_child(
     wake: &Wake,
 ) {
     let mut kill_requested_at: Option<Instant> = None;
-    loop {
+    let did_reap = loop {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => break,
+            Ok(Some(_)) => break true,
+            Err(_) => break false,
             Ok(None) => {}
+        }
+        // Serialize expiry with receipt of the matching reply. Fence this transport
+        // before killing only the child owned by this supervisor.
+        if let Ok(mut state) = shared.0.lock()
+            && state
+                .pending_async
+                .values()
+                .flatten()
+                .any(|deadline| Instant::now() >= *deadline)
+        {
+            state.closed = true;
+            shared.1.notify_all();
+            drop(state);
+            wake.notify();
+            let _ = child.kill();
+            break child.wait().is_ok();
         }
         if kill_requested_at.is_none() && kill_rx.try_recv().is_ok() {
             kill_requested_at = Some(Instant::now());
@@ -996,12 +1026,11 @@ fn supervise_child(
             && since.elapsed() >= KILL_GRACE
         {
             let _ = child.kill();
-            let _ = child.wait();
-            break;
+            break child.wait().is_ok();
         }
         std::thread::sleep(Duration::from_millis(15));
-    }
-    reaped.store(true, Ordering::SeqCst);
+    };
+    reaped.store(did_reap, Ordering::SeqCst);
     // Frames written before exit may still sit in the pipe; let the reader drain them before
     // the transport is closed, otherwise a final reply could be rejected as post-close input.
     // A bounded grace covers descendants that keep the pipe open after the child exits.

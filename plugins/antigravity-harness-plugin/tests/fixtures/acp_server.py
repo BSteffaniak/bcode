@@ -39,6 +39,7 @@ def main():
     # Set by session/cancel while a permission is pending: like a spec-compliant ACP agent,
     # the prompt only ends once the client answers that permission with `cancelled`.
     cancel_requested = False
+    pending_cancel = None
     modes = {
         "currentModeId": "default",
         "availableModes": [
@@ -240,6 +241,8 @@ def main():
                         ],
                     },
                 })
+            elif prompt_text in ("IGNORE_CANCEL", "FINISH_ON_CANCEL"):
+                pending_cancel = (req_id, prompt_text)
             elif prompt_text == "TRIGGER_CRASH":
                 send({
                     "jsonrpc": "2.0",
@@ -316,6 +319,13 @@ def main():
                     },
                 })
         elif method == "session/cancel":
+            if pending_cancel is not None:
+                prompt_id, text = pending_cancel
+                if text == "IGNORE_CANCEL":
+                    open(os.path.join(gemini_dir, "cancel_seen"), "w").close()
+                    continue
+                send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+                pending_cancel = None
             if pending_perm is not None:
                 cancel_requested = True
         elif method == "session/close":

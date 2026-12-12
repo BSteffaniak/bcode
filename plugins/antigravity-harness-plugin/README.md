@@ -25,7 +25,9 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
 ## Native protocol behaviour
 
 * Interrupt sends `session/cancel` and answers every pending `session/request_permission` with
-  the `cancelled` outcome, as ACP requires.
+  the `cancelled` outcome, as ACP requires. If the prompt remains unanswered after two
+  seconds, the supervisor shuts down only that session's ACP child. Losing the transport
+  reports a gap and disconnected/unknown activity, not a terminal prompt outcome.
 * Approvals use only one-shot (`allow_once` / `reject_once`) options; `*_always` options are
   never selected on the user's behalf.
 * Permission modes are matched against the session's advertised `modes.availableModes`.

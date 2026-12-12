@@ -329,6 +329,47 @@ fn drain_until_disconnect(
 }
 
 #[test]
+fn ignored_cancel_reaps_only_the_unresponsive_child_without_observation_or_settlement() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let open =
+        || AcpSession::open_with_model(&launch, initial_binding(), false, None).expect("open");
+    let mut stuck = open();
+    let mut responsive = open();
+    responsive
+        .submit(&submission("finish", "FINISH_ON_CANCEL"))
+        .expect("prompt");
+    responsive.interrupt_active(1).expect("cancel");
+    stuck
+        .submit(&submission("stuck", "IGNORE_CANCEL"))
+        .expect("prompt");
+    let reaped = stuck.reap_flag();
+    stuck.interrupt_active(1).expect("cancel");
+    assert_eq!(stuck.status().activity, HarnessActivity::Running);
+
+    // Neither session is pumped until both cancellation deadlines have passed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(launch.gemini_dir.join("cancel_seen").exists());
+    assert!(reaped.load(std::sync::atomic::Ordering::SeqCst));
+    assert_lost_turn(&mut stuck);
+
+    let (events, _) = responsive.observe(16).expect("observe reply");
+    assert!(events.iter().any(|o| matches!(
+        o.kind,
+        HarnessObservationKind::Execution {
+            event: HarnessExecutionEvent::SubmissionTerminal {
+                disposition: HarnessTerminalDisposition::Completed,
+                ..
+            }
+        }
+    )));
+    assert!(responsive.is_connected());
+}
+
+#[test]
 fn process_loss_mid_turn_reports_a_gap_and_no_invented_outcome() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let launch = test_launch(tmp.path());
@@ -338,7 +379,11 @@ fn process_loss_mid_turn_reports_a_gap_and_no_invented_outcome() {
         .submit(&submission("crash", "TRIGGER_CRASH"))
         .expect("submit");
 
-    let (observations, completeness) = drain_until_disconnect(&mut session);
+    assert_lost_turn(&mut session);
+}
+
+fn assert_lost_turn(session: &mut AcpSession) {
+    let (observations, completeness) = drain_until_disconnect(session);
     assert!(observations.iter().any(is_disconnect_status));
     assert!(completeness.contains(&HarnessCompleteness::Gap));
     assert!(!observations.iter().any(|o| matches!(

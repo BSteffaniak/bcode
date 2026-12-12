@@ -30,7 +30,7 @@ const MAX_PUMPED_EVENTS_PER_CYCLE: usize = 512;
 struct ActiveTurn {
     attempt: HarnessAttemptIdentity,
     rpc_id: u64,
-    interrupted: bool,
+    cancel_requested: bool,
 }
 
 struct PendingPermission {
@@ -385,7 +385,7 @@ impl AcpSession {
                 attempt_id: submission.attempt_id.clone(),
             },
             rpc_id,
-            interrupted: false,
+            cancel_requested: false,
         });
         Ok(receipt)
     }
@@ -480,7 +480,8 @@ impl AcpSession {
             return Err(AcpError::Disconnected);
         }
         if let Some(turn) = self.active_turn.as_mut() {
-            turn.interrupted = true;
+            self.server.arm_cancel(turn.rpc_id)?;
+            turn.cancel_requested = true;
         }
         self.server.notify(
             "session/cancel",
@@ -617,15 +618,12 @@ impl AcpSession {
             HarnessConnectivity::Connected
         };
         let activity = if connectivity == HarnessConnectivity::Connected {
-            self.active_turn
-                .as_ref()
-                .map_or(HarnessActivity::Idle, |turn| {
-                    if turn.interrupted {
-                        HarnessActivity::Interrupted
-                    } else {
-                        HarnessActivity::Running
-                    }
-                })
+            // Sending session/cancel does not settle the prompt.
+            if self.active_turn.is_some() {
+                HarnessActivity::Running
+            } else {
+                HarnessActivity::Idle
+            }
         } else {
             // Without the native process nothing proves what an in-flight turn did.
             HarnessActivity::Unknown
@@ -811,6 +809,14 @@ impl AcpSession {
             self.push_observation(flushed, Vec::new());
         }
 
+        if self
+            .active_turn
+            .as_ref()
+            .is_some_and(|turn| turn.cancel_requested)
+        {
+            self.cancel_permission(&id);
+            return;
+        }
         let tool_call = params.get("toolCall").unwrap_or(&Value::Null);
         let tool_name = native_tool_name(tool_call);
         let input_preview = format_permission_preview(tool_call);
@@ -871,9 +877,7 @@ impl AcpSession {
             input_preview,
         };
         if interaction.validate().is_err() {
-            let _ = self
-                .server
-                .reply_result(&id, &json!({ "outcome": { "outcome": "cancelled" } }));
+            self.cancel_permission(&id);
             return;
         }
         self.pending_permissions.insert(
@@ -923,11 +927,7 @@ impl AcpSession {
                         attempt: turn.attempt,
                         native_turn_id: None,
                         native_frame_id: Some(frame_id.clone()),
-                        disposition: if turn.interrupted {
-                            HarnessTerminalDisposition::Interrupted
-                        } else {
-                            HarnessTerminalDisposition::Failed
-                        },
+                        disposition: HarnessTerminalDisposition::Failed,
                         output: None,
                     },
                 },
@@ -947,7 +947,7 @@ impl AcpSession {
             .get("stopReason")
             .and_then(Value::as_str)
             .unwrap_or("end_turn");
-        let disposition = if turn.interrupted || stop_reason == "cancelled" {
+        let disposition = if stop_reason == "cancelled" {
             HarnessTerminalDisposition::Interrupted
         } else {
             HarnessTerminalDisposition::Completed
@@ -988,15 +988,18 @@ impl AcpSession {
         }
     }
 
+    fn cancel_permission(&mut self, id: &Value) {
+        let _ = self
+            .server
+            .reply_result(id, &json!({ "outcome": { "outcome": "cancelled" } }));
+    }
+
     /// Answer every pending permission request with the ACP `cancelled` outcome and withdraw
     /// the matching host interactions.
     fn cancel_pending_permissions(&mut self) {
         let pending = std::mem::take(&mut self.pending_permissions);
         for (request_id, permission) in pending {
-            let _ = self.server.reply_result(
-                &permission.rpc_id,
-                &json!({ "outcome": { "outcome": "cancelled" } }),
-            );
+            self.cancel_permission(&permission.rpc_id);
             self.push_observation(
                 HarnessObservationKind::InteractionWithdrawn { request_id },
                 Vec::new(),
