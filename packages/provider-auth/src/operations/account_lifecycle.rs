@@ -357,42 +357,14 @@ pub fn reload_local_account(
         .ok_or(CredentialsUnavailable)?;
     let lifecycle = AuthVaultLifecycle::new(resolved, &contribution.provider_id, owner, method)
         .map_err(|_| CredentialsUnavailable)?;
-    let keys = lifecycle
-        .credential_storage_keys()
+    let auth = lifecycle
+        .materialize_exact()
         .map_err(|_| CredentialsUnavailable)?;
-    let values = lifecycle.read().map_err(|_| CredentialsUnavailable)?;
-    local_context(resolved, keys, values)
-}
-
-fn local_context(
-    resolved: &ResolvedAuthProfile,
-    keys: std::collections::BTreeMap<String, String>,
-    values: std::collections::BTreeMap<String, String>,
-) -> Result<bcode_model::ProviderRequestContext, AccountLifecycleError> {
-    let profile = resolved.profile_name.as_str();
-    let env = values
-        .into_iter()
-        .filter_map(|(id, value)| Some((keys.get(&id)?.clone(), value)))
+    let env = auth
+        .credentials
+        .iter()
+        .map(|(id, credential)| (auth.storage[id].key.clone(), credential.value.clone()))
         .collect();
-    let vault = resolved.profile.settings.get("vault").map_or_else(
-        bcode_config::default_auth_vault_path,
-        std::path::PathBuf::from,
-    );
-    let auth = crate::provider_auth_context(
-        profile,
-        &resolved.profile,
-        resolved
-            .profile
-            .settings
-            .get("profile")
-            .map_or(profile, String::as_str),
-        vault.to_str(),
-        &env,
-        Vec::new(),
-    );
-    if auth.credentials.is_empty() {
-        return Err(AccountLifecycleError::CredentialsUnavailable);
-    }
     Ok(bcode_model::ProviderRequestContext {
         auth_profile: Some(profile.into()),
         auth: Some(auth),
@@ -913,22 +885,30 @@ mod tests {
 
     #[test]
     fn local_reload_requires_registered_material_not_configuration_hints() {
-        let (_, _, _, mut planned) = fixture(AccountLifecycleAction::Logout);
+        let (_, provider, _, mut planned) = fixture(AccountLifecycleAction::Logout);
         planned
             .resolved
             .profile
             .settings
             .insert("api_key_env".into(), "TEST_KEY".into());
-        let keys = BTreeMap::from([("api_key".into(), "TEST_KEY".into())]);
-        assert!(local_context(&planned.resolved, keys.clone(), BTreeMap::new()).is_err());
-        let fresh = local_context(
+        let lifecycle = AuthVaultLifecycle::new(
             &planned.resolved,
-            keys,
-            BTreeMap::from([("api_key".into(), "synthetic".into())]),
+            &provider.provider_id,
+            "test.plugin",
+            &provider.methods[0],
         )
         .unwrap();
-        assert_eq!(fresh.auth_profile.as_deref(), Some("account"));
-        assert_eq!(fresh.env["TEST_KEY"], "synthetic");
+        assert!(lifecycle.materialize_values(BTreeMap::new()).is_err());
+        assert!(
+            lifecycle
+                .materialize_values(BTreeMap::from([("api_key".into(), "  ".into())]))
+                .is_err()
+        );
+        let fresh = lifecycle
+            .materialize_values(BTreeMap::from([("api_key".into(), "synthetic".into())]))
+            .unwrap();
+        assert_eq!(fresh.profile.as_deref(), Some("account"));
+        assert_eq!(fresh.storage["api_key"].key, "TEST_KEY");
     }
 
     #[test]

@@ -315,6 +315,9 @@ pub async fn refresh_invalidated_context(
                 .ok()
             });
         match fresh {
+            // Required routes carry no pool or environment. Dispatch reopens the exact
+            // account after this readiness check, so do not turn it into a candidate.
+            Some(_) if context.account_reference.is_some() => {}
             Some(fresh) => {
                 if selected {
                     context.auth.clone_from(&fresh.auth);

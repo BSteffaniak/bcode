@@ -59,12 +59,20 @@ impl AuthVaultLifecycle<'_> {
     pub fn materialize_exact(
         &self,
     ) -> Result<bcode_model::ProviderAuthContext, AuthVaultLifecycleError> {
+        self.materialize_values(self.read()?)
+    }
+
+    pub(crate) fn materialize_values(
+        &self,
+        mut values: BTreeMap<String, String>,
+    ) -> Result<bcode_model::ProviderAuthContext, AuthVaultLifecycleError> {
         let keys = self.credential_storage_keys()?;
-        let mut values = self.read()?;
-        if !matches!(
-            readiness(self.method, &values),
-            AuthReadiness::Ready | AuthReadiness::Unknown
-        ) {
+        if values.keys().any(|id| !keys.contains_key(id))
+            || !matches!(
+                readiness(self.method, &values),
+                AuthReadiness::Ready | AuthReadiness::Unknown
+            )
+        {
             for value in values.values_mut() {
                 value.zeroize();
             }

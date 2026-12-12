@@ -41,7 +41,10 @@ pub fn plan_intent(
         intent,
         EnrollmentIntent::AddNamed | EnrollmentIntent::Reconnect
     ) && profile.is_none_or(|name| {
-        name.is_empty() || name.trim() != name || name.contains(char::is_control)
+        name.is_empty()
+            || name.len() > 256
+            || name.trim() != name
+            || name.contains(char::is_control)
     }) {
         return Err(EnrollmentError::ExplicitAccountRequired);
     }
