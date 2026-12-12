@@ -26,7 +26,7 @@ fn metadata(
     provider: &str,
     account: &str,
 ) -> Result<bcode_provider_auth::ResolvedAuthProfile, String> {
-    if account.trim().is_empty() || account.len() > 256 {
+    if account.trim().is_empty() || account.len() > 256 || account.chars().any(char::is_control) {
         return Err("invalid account reference".into());
     }
     let resolved = bcode_provider_auth::resolve_owned_profile_metadata(config, provider, account)
@@ -266,13 +266,21 @@ pub async fn discover(
             &registered.contribution.provider_id,
             &registered.plugin_id,
             &runtime,
-            MAX_ACCOUNTS.saturating_sub(inspected),
+            // The source budget is checked once above. Each provider must scan the
+            // whole bounded source: earlier providers may own its first entries.
+            MAX_ACCOUNTS,
         )
         .into_values()
         .filter_map(Result::ok)
         {
             if inspected >= MAX_ACCOUNTS {
-                return Ok(result);
+                return Err("account discovery exceeds the account limit".into());
+            }
+            if resolved.profile_name.chars().any(char::is_control)
+                || resolved.profile_name.len() > 256
+                || resolved.profile_name.trim().is_empty()
+            {
+                return Err("account discovery encountered an invalid account reference".into());
             }
             inspected += 1;
             if tokio::time::Instant::now() >= deadline {

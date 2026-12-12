@@ -167,7 +167,11 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
 
 fn config(root: &std::path::Path) -> bcode_config::BcodeConfig {
     let mut config = bcode_config::BcodeConfig::default();
-    for (name, provider) in [("sol", "openai"), ("go", "opencode-go")] {
+    for (name, provider) in [
+        ("sol", "openai"),
+        ("go", "opencode-go"),
+        ("work", "opencode-go"),
+    ] {
         config.auth.profiles.insert(
             name.into(),
             bcode_config::AuthProfileConfig {
@@ -314,8 +318,17 @@ async fn assert_account_discovery_and_dispatch(
     session_id: SessionId,
 ) -> bcode_model::ModelTurnRequest {
     let discovered = discover(state, ClientId::new()).await.unwrap();
-    assert_eq!(discovered.len(), 2);
+    assert_eq!(discovered.len(), 3);
+    let work = materialize(state, config, PROVIDER, "glm-5", "work")
+        .await
+        .unwrap();
+    assert_eq!(work.account_reference.as_deref(), Some("work"));
+    assert_eq!(
+        work.auth.unwrap().credentials["api_key"].value,
+        "fixture-work-secret"
+    );
     let public = serde_json::to_string(&discovered).unwrap();
+    assert!(!public.contains("fixture-work-secret"));
     assert!(!public.contains("fixture-go-secret"));
     assert!(!public.contains("fixture-sol-secret"));
     assert!(!public.contains(config.auth.profiles["go"].settings["vault"].as_str()));
