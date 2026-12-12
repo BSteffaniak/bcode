@@ -76,10 +76,10 @@ pub struct Notice {
 }
 
 /// Layout retained from the last paint, used for pointer routing and paging.
-#[derive(Debug, Clone)]
 struct Painted {
     area: Rect,
     layout: LayoutNode,
+    frame: view::Frame,
 }
 
 /// The switcher's state.
@@ -90,7 +90,8 @@ pub struct ModelSwitcher {
     query: RefCell<TextInputState>,
     input_policy: TextInputPolicy,
     rows: Vec<Row>,
-    active: Option<String>,
+    active: Option<usize>,
+    count: usize,
     /// The user placed the selection; until then it follows the best default as sources report.
     placed: bool,
     list: Cell<SelectableListState>,
@@ -139,6 +140,7 @@ impl ModelSwitcher {
             input_policy,
             rows: Vec::new(),
             active: None,
+            count: 0,
             placed: false,
             list: Cell::new(SelectableListState::new(None)),
             efforts: BTreeMap::new(),
@@ -242,13 +244,17 @@ impl ModelSwitcher {
     /// The entry under the selection, if any.
     #[must_use]
     pub fn active_entry(&self) -> Option<&Entry> {
-        let id = self.active.as_deref()?;
-        self.rows.iter().find_map(|row| match row {
-            Row::Choice {
-                id: row_id, entry, ..
-            } if row_id == id => self.inventory.entries().get(*entry),
-            _ => None,
-        })
+        let Row::Choice { entry, .. } = self.rows.get(self.active?)? else {
+            return None;
+        };
+        self.inventory.entries().get(*entry)
+    }
+
+    fn active_id(&self) -> Option<&str> {
+        match self.rows.get(self.active?)? {
+            Row::Choice { id, .. } => Some(id),
+            Row::Heading { .. } => None,
+        }
     }
 
     fn query_text(&self) -> String {
@@ -268,65 +274,56 @@ impl ModelSwitcher {
     /// Keep a manually chosen row, or its route when filtering hides the section.
     fn rebuild_rows(&mut self, previous_key: Option<String>) {
         self.painted = None;
+        let previous_id = self.active_id().map(str::to_owned);
+        let query = self.query_text();
         self.rows = self.inventory.rows(
-            &self.query_text(),
+            &query,
             &self.current,
             &self.choices.favorites,
             &self.choices.recent,
         );
         if self.layout == Layout::Compare {
-            let rows = view::ordered_models(self);
-            let selected = rows
+            view::order_models(self);
+            self.count = self.rows.len();
+        } else {
+            // Source sections contain each match exactly once, unlike shortcuts.
+            self.count = self
+                .rows
                 .iter()
-                .find(|(_, entry)| Some(&entry.key) == previous_key.as_ref());
-            let placed = selected.is_some();
-            self.active = selected
-                .or_else(|| rows.iter().find(|(_, entry)| entry.readiness.selectable()))
-                .or_else(|| rows.first())
-                .map(|(id, _)| id.clone());
-            self.placed = placed;
-            return;
+                .filter(|row| matches!(row, Row::Choice { id, .. } if id.starts_with("source/")))
+                .count();
         }
-        let keeps_row = self.placed
-            && self.active.as_ref().is_some_and(|active| {
-                self.rows
-                    .iter()
-                    .any(|row| matches!(row, Row::Choice { id, .. } if id == active))
-            });
-        if keeps_row {
-            return;
-        }
-        let by_key = previous_key.and_then(|key| {
-            self.rows.iter().find_map(|row| match row {
-                Row::Choice { id, entry, .. } if self.inventory.entries()[*entry].key == key => {
-                    Some(id.clone())
-                }
-                _ => None,
-            })
-        });
-        let searching = !self.query_text().trim().is_empty();
-        self.placed = by_key.is_some();
-        self.active = by_key.or_else(|| {
-            // Start on the current model; otherwise (and while searching) on the best ready
-            // choice.
-            let choices = || {
-                self.rows.iter().filter_map(|row| match row {
+        let choices = || {
+            self.rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, row)| match row {
                     Row::Choice {
                         id, entry, current, ..
-                    } => Some((id, *entry, *current)),
+                    } => Some((index, id, &self.inventory.entries()[*entry], *current)),
                     Row::Heading { .. } => None,
                 })
-            };
+        };
+        let retained = previous_key.and_then(|key| {
             choices()
-                .find(|(_, _, current)| *current && !searching)
-                .or_else(|| {
-                    choices().find(|(_, entry, _)| {
-                        self.inventory.entries()[*entry].readiness.selectable()
-                    })
-                })
-                .or_else(|| choices().next())
-                .map(|(id, _, _)| id.clone())
+                .find(|(_, id, _, _)| Some(id.as_str()) == previous_id.as_deref())
+                .or_else(|| choices().find(|(_, _, entry, _)| entry.key == key))
         });
+        self.placed = retained.is_some();
+        self.active = retained
+            .or_else(|| {
+                (self.layout == Layout::Browse && query.trim().is_empty())
+                    .then(|| choices().find(|(_, _, _, current)| *current))
+                    .flatten()
+            })
+            .or_else(|| choices().find(|(_, _, entry, _)| entry.readiness.selectable()))
+            .or_else(|| choices().next())
+            .map(|(index, ..)| index);
+    }
+
+    fn resort(&mut self) {
+        let key = self.active_entry().map(|entry| entry.key.clone());
+        self.rebuild_rows(key);
     }
 
     fn toggle_layout(&mut self) -> Outcome {
@@ -339,49 +336,34 @@ impl ModelSwitcher {
         Outcome::Redraw
     }
 
-    fn choice_ids(&self) -> Vec<String> {
-        if self.layout == Layout::Compare {
-            return view::ordered_models(self)
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-        }
-        self.rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Choice { id, .. } => Some(id.clone()),
-                Row::Heading { .. } => None,
-            })
-            .collect()
-    }
-
     fn move_selection(&mut self, key: KeyCode) -> Outcome {
-        let ids = self.choice_ids();
-        if ids.is_empty() {
+        let Some(current) = self.active else {
             return Outcome::Ignored;
-        }
+        };
         let page = self
             .painted
             .as_ref()
             .and_then(|painted| view::list_rows(&painted.layout))
             .unwrap_or(10)
             .max(1);
-        let current = self
-            .active
-            .as_ref()
-            .and_then(|active| ids.iter().position(|id| id == active))
-            .unwrap_or(0);
-        let last = ids.len() - 1;
+        let choice = |index: &usize| matches!(self.rows[*index], Row::Choice { .. });
+        let distance = match key {
+            KeyCode::PageUp | KeyCode::PageDown => page,
+            _ => 1,
+        };
         let next = match key {
-            KeyCode::Up => current.saturating_sub(1),
-            KeyCode::Down => (current + 1).min(last),
-            KeyCode::PageUp => current.saturating_sub(page),
-            KeyCode::PageDown => (current + page).min(last),
-            KeyCode::Home => 0,
-            KeyCode::End => last,
+            KeyCode::Up | KeyCode::PageUp => {
+                (0..current).rev().filter(choice).take(distance).last()
+            }
+            KeyCode::Down | KeyCode::PageDown => (current + 1..self.rows.len())
+                .filter(choice)
+                .take(distance)
+                .last(),
+            KeyCode::Home => (0..self.rows.len()).find(choice),
+            KeyCode::End => (0..self.rows.len()).rfind(choice),
             _ => return Outcome::Ignored,
         };
-        self.active = Some(ids[next].clone());
+        self.active = next.or(self.active);
         self.placed = true;
         Outcome::Redraw
     }
@@ -557,10 +539,12 @@ impl ModelSwitcher {
             Some("tui.model.favorite") => return self.toggle_favorite(),
             Some("tui.model.sort") if self.layout == Layout::Compare => {
                 self.compare.cycle(false);
+                self.resort();
                 return Outcome::Redraw;
             }
             Some("tui.model.reverseSort") if self.layout == Layout::Compare => {
                 self.compare.cycle(true);
+                self.resort();
                 return Outcome::Redraw;
             }
             Some("tui.control.up") => return self.move_selection(KeyCode::Up),
@@ -597,7 +581,7 @@ impl ModelSwitcher {
 
     /// Route a pointer event through the layout last painted.
     pub fn mouse(&mut self, event: &Event, theme: &view::SwitcherTheme) -> Outcome {
-        let Some(painted) = self.painted.clone() else {
+        let Some(painted) = self.painted.as_ref() else {
             return Outcome::Ignored;
         };
         let Event::Mouse(mouse) = event else {
@@ -617,19 +601,20 @@ impl ModelSwitcher {
                 }
                 Some(view::Target::SortColumn(column)) => {
                     self.compare.sort_by(column);
+                    self.resort();
                     return Outcome::Redraw;
                 }
                 Some(view::Target::Outside) => return Outcome::Close,
                 None => {}
             }
         }
-        let routed = view::route_list_event(self, theme, &painted, event);
-        if let Some(id) = routed.pressed {
+        let routed = view::route_list_event(self, theme, painted, event);
+        if let Some(index) = routed.pressed {
             // A press selects a row; a press on the row already selected uses it.
-            if self.active.as_deref() == Some(id.as_str()) {
+            if self.active == Some(index) {
                 return self.activate();
             }
-            self.active = Some(id);
+            self.active = Some(index);
             self.placed = true;
             return Outcome::Redraw;
         }
@@ -651,8 +636,7 @@ impl ModelSwitcher {
             self.painted = None;
             return;
         }
-        let layout = view::paint(self, theme, area, cx);
-        self.painted = Some(Painted { area, layout });
+        self.painted = Some(view::paint(self, theme, area, cx));
     }
 
     /// When the next animation frame is due, while a source is still loading.

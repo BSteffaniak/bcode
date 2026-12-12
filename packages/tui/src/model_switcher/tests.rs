@@ -526,7 +526,7 @@ fn browse_distinguishes_route_access_and_explains_empty_search() {
 fn long_unicode_source_keeps_access_visible_across_resize() {
     let mut switcher = switcher(None, ModelChoices::default());
     let mut update = provider_update();
-    update.source.title = "研究🧭é".repeat(40);
+    update.source.title = "研究🧭e\u{301}".repeat(40);
     switcher.apply(update);
     switcher.paste("gpt");
     for width in [140, 70, 140] {

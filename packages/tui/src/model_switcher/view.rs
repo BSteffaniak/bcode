@@ -230,39 +230,46 @@ impl CompareState {
 /// What a pointer event did to the list or table.
 #[derive(Debug, Default)]
 pub struct Routed {
-    /// Row id under a left-button press, when the press landed on a choice.
-    pub pressed: Option<String>,
+    /// Absolute row index under a left-button press, when the press landed on a choice.
+    pub pressed: Option<usize>,
     /// Whether the event changed presentation (hover, scroll).
     pub handled: bool,
 }
 
 /// Everything one frame draws, owned so components can borrow it.
-struct Frame {
+pub(super) struct Frame {
+    start: usize,
     items: Vec<SelectableListItem>,
-    item_rows: Vec<String>,
     active_index: Option<usize>,
     details: Vec<DetailItem>,
     table_columns: Vec<TableColumn<'static>>,
     table_rows: Vec<TableRow>,
-    table_ids: Vec<String>,
     table_state: RefCell<TableState>,
     hints: Vec<(String, String)>,
 }
 
 fn frame(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> Frame {
-    let (items, item_rows) = list_items(switcher, theme);
-    let active_index = switcher
-        .active
-        .as_ref()
-        .and_then(|active| item_rows.iter().position(|id| id == active));
-    let (table_columns, table_rows, table_ids) = compare_table(switcher, theme);
-    let selected = switcher
-        .active
-        .as_ref()
-        .and_then(|active| table_ids.iter().position(|id| id == active));
+    // BMUX measures, reveals and hit-tests a bounded neighborhood of the
+    // selection. Search and keyboard navigation still span the entire catalog.
+    let margin = usize::from(MAX_HEIGHT);
+    let limit = margin * 3;
+    let active = switcher.active.unwrap_or_default();
+    let start = active
+        .saturating_sub(margin)
+        .min(switcher.rows.len().saturating_sub(limit));
+    let rows = &switcher.rows[start..switcher.rows.len().min(start + limit)];
+    let active_index = switcher.active.map(|index| index - start);
+    let items = match switcher.layout {
+        Layout::Browse => list_items(switcher, theme, rows, start),
+        Layout::Compare => Vec::new(),
+    };
+    let (table_columns, table_rows) = match switcher.layout {
+        Layout::Compare => compare_table(switcher, theme, rows),
+        Layout::Browse => Default::default(),
+    };
     Frame {
+        start,
         items,
-        item_rows,
         active_index,
         details: switcher
             .active_entry()
@@ -270,8 +277,7 @@ fn frame(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> Frame {
             .unwrap_or_default(),
         table_columns,
         table_rows,
-        table_ids,
-        table_state: RefCell::new(TableState::new(selected)),
+        table_state: RefCell::new(TableState::new(active_index)),
         hints: hints(switcher),
     }
 }
@@ -279,12 +285,14 @@ fn frame(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> Frame {
 fn list_items(
     switcher: &ModelSwitcher,
     theme: &SwitcherTheme,
-) -> (Vec<SelectableListItem>, Vec<String>) {
+    rows: &[Row],
+    start: usize,
+) -> Vec<SelectableListItem> {
     let mut items = Vec::new();
-    let mut ids = Vec::new();
-    let sources = source_index(switcher);
+
     let spinner = spinner_glyph(switcher.started.elapsed());
-    for (index, row) in switcher.rows.iter().enumerate() {
+    for (offset, row) in rows.iter().enumerate() {
+        let index = start + offset;
         match row {
             Row::Heading {
                 title,
@@ -317,7 +325,6 @@ fn list_items(
                 items.push(
                     SelectableListItem::multiline(format!("heading.{index}"), lines).disabled(true),
                 );
-                ids.push(format!("heading.{index}"));
             }
             Row::Choice {
                 id,
@@ -329,22 +336,21 @@ fn list_items(
                 items.push(choice_item(
                     id,
                     entry,
-                    compare_source(&sources, entry),
+                    &compare_source(switcher, entry),
                     *current,
                     *favorite,
                     theme,
                 ));
-                ids.push(id.clone());
             }
         }
     }
-    (items, ids)
+    items
 }
 
 fn choice_item(
     id: &str,
     entry: &Entry,
-    route: String,
+    route: &str,
     current: bool,
     favorite: bool,
     theme: &SwitcherTheme,
@@ -384,10 +390,7 @@ fn choice_item(
 fn detail_items(switcher: &ModelSwitcher, entry: &Entry) -> Vec<DetailItem> {
     let model = &entry.model.model;
     let mut items = Vec::new();
-    let source = switcher
-        .inventory
-        .sources()
-        .find(|source| source.key == entry.source);
+    let source = switcher.inventory.source(&entry.source);
     match &entry.access {
         Access::Connect(candidate) => {
             items.push(DetailItem::new(
@@ -467,35 +470,20 @@ const fn use_label(entry: &Entry) -> &'static str {
     }
 }
 
-fn source_index(
-    switcher: &ModelSwitcher,
-) -> std::collections::BTreeMap<SourceKey, &inventory::Source> {
-    switcher
-        .inventory
-        .sources()
-        .map(|source| (source.key.clone(), source))
-        .collect()
-}
-
-/// Keyboard navigation follows the same deduplication and ordering as the table.
-pub(super) fn ordered_models(switcher: &ModelSwitcher) -> Vec<(String, &Entry)> {
-    let sources = source_index(switcher);
-    compare_rows(switcher, &|entry| compare_source(&sources, entry))
-}
-
 fn compare_table(
     switcher: &ModelSwitcher,
     theme: &SwitcherTheme,
-) -> (Vec<TableColumn<'static>>, Vec<TableRow>, Vec<String>) {
-    let sources = source_index(switcher);
-    let source_label = |entry: &Entry| compare_source(&sources, entry);
-    let rows = compare_rows(switcher, &source_label);
+    rows: &[Row],
+) -> (Vec<TableColumn<'static>>, Vec<TableRow>) {
+    let source_label = |entry: &Entry| compare_source(switcher, entry);
     let columns = compare_columns(switcher);
-    let mut ids = Vec::new();
     let table_rows = rows
-        .into_iter()
-        .map(|(id, entry)| {
-            ids.push(id);
+        .iter()
+        .filter_map(|row| match row {
+            Row::Choice { entry, .. } => Some(&switcher.inventory.entries()[*entry]),
+            Row::Heading { .. } => None,
+        })
+        .map(|entry| {
             let model = &entry.model.model;
             let currency = model
                 .pricing
@@ -522,31 +510,34 @@ fn compare_table(
             ])
         })
         .collect();
-    (columns, table_rows, ids)
+    (columns, table_rows)
 }
 
 /// Unique model rows of the compare table, in the chosen sort order.
-fn compare_rows<'a>(
-    switcher: &'a ModelSwitcher,
-    source_label: &dyn Fn(&Entry) -> String,
-) -> Vec<(String, &'a Entry)> {
-    let mut rows: Vec<(String, &Entry)> = switcher
-        .rows
-        .iter()
-        .filter_map(|row| match row {
-            Row::Choice { id, entry, .. } => {
-                Some((id.clone(), &switcher.inventory.entries()[*entry]))
-            }
-            Row::Heading { .. } => None,
-        })
-        .filter(|(_, entry)| !matches!(entry.access, Access::Connect(_) | Access::Setup { .. }))
-        .collect();
-    // A model listed in several sections (current, favorite, its source) appears once.
+pub(super) fn order_models(switcher: &mut ModelSwitcher) {
+    let inventory = &switcher.inventory;
+    let model = |row: &Row| match row {
+        Row::Choice { entry, .. } => Some(&inventory.entries()[*entry]),
+        Row::Heading { .. } => None,
+    };
     let mut seen = std::collections::BTreeSet::new();
-    rows.retain(|(_, entry)| seen.insert(entry.key.clone()));
+    switcher.rows.retain(|row| {
+        model(row).is_some_and(|entry| {
+            !matches!(entry.access, Access::Connect(_) | Access::Setup { .. })
+                && seen.insert(&entry.key)
+        })
+    });
     if let Some(column) = switcher.compare.column.and_then(|index| COLUMNS.get(index)) {
         let descending = switcher.compare.descending;
-        rows.sort_by(|(_, left), (_, right)| {
+        let source_label = |entry: &Entry| {
+            inventory
+                .source(&entry.source)
+                .map_or_else(String::new, route_label)
+        };
+        switcher.rows.sort_by(|left, right| {
+            let (Some(left), Some(right)) = (model(left), model(right)) else {
+                return std::cmp::Ordering::Equal;
+            };
             let (left_model, right_model) = (&left.model.model, &right.model.model);
             let ordering = match column {
                 Column_::Model => left.title().cmp(right.title()),
@@ -569,17 +560,14 @@ fn compare_rows<'a>(
             }
         });
     }
-    rows
 }
 
 /// The source column of a compare row.
-fn compare_source(
-    sources: &std::collections::BTreeMap<SourceKey, &inventory::Source>,
-    entry: &Entry,
-) -> String {
-    sources
-        .get(&entry.source)
-        .map_or_else(String::new, |source| route_label(source))
+fn compare_source(switcher: &ModelSwitcher, entry: &Entry) -> String {
+    switcher
+        .inventory
+        .source(&entry.source)
+        .map_or_else(String::new, route_label)
 }
 
 fn route_label(source: &inventory::Source) -> String {
@@ -816,11 +804,7 @@ fn summary(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> TextBlock {
         },
         |entry| {
             let mut facts = Vec::new();
-            if let Some(source) = switcher
-                .inventory
-                .sources()
-                .find(|source| source.key == entry.source)
-            {
+            if let Some(source) = switcher.inventory.source(&entry.source) {
                 facts.push(route_label(source));
             }
             if let Some(summary) = entry.summary() {
@@ -900,18 +884,7 @@ fn tree<'a>(
     let content_width = modal
         .content_area(Rect::new(0, 0, area.width, area.height))
         .width;
-    let count = match switcher.layout {
-        Layout::Compare => frame.table_rows.len(),
-        Layout::Browse => switcher
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Choice { entry, .. } => Some(*entry),
-                Row::Heading { .. } => None,
-            })
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-    };
+    let count = switcher.count;
     let label = if switcher.query_text().trim().is_empty() {
         if count == 1 { "choice" } else { "choices" }
     } else if count == 1 {
@@ -1145,8 +1118,17 @@ pub(super) fn paint(
     theme: &SwitcherTheme,
     area: Rect,
     cx: &mut PaintCx<'_, '_>,
-) -> LayoutNode {
+) -> Painted {
     let frame = frame(switcher, theme);
+    if switcher
+        .painted
+        .as_ref()
+        .is_some_and(|old| old.frame.start != frame.start)
+    {
+        let mut state = switcher.list.get();
+        state.clear_hover();
+        switcher.list.set(state);
+    }
     let tree = tree(switcher, &frame, theme, area.size());
     let layout = tree.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
     cx.with_child(
@@ -1155,7 +1137,12 @@ pub(super) fn paint(
         LocalRect::new(0, 0, area.width, area.height),
         |cx| tree.paint(&layout, cx),
     );
-    layout
+    drop(tree);
+    Painted {
+        area,
+        layout,
+        frame,
+    }
 }
 
 /// Route a pointer event to the list or table, through the layout last painted.
@@ -1165,8 +1152,8 @@ pub(super) fn route_list_event(
     painted: &Painted,
     event: &Event,
 ) -> Routed {
-    let frame = frame(switcher, theme);
-    let tree = tree(switcher, &frame, theme, painted.area.size());
+    let frame = &painted.frame;
+    let tree = tree(switcher, frame, theme, painted.area.size());
     let area = painted.area;
     let press = matches!(
         event,
@@ -1184,25 +1171,22 @@ pub(super) fn route_list_event(
         tree.event(event, &painted.layout, cx)
     });
     let pressed = match (press, switcher.layout, event) {
-        (true, Layout::Browse, _) => switcher
-            .list
-            .get()
-            .focused()
-            .and_then(|index| frame.item_rows.get(index).cloned())
-            .filter(|id| !id.starts_with("heading.")),
+        (true, Layout::Browse, _) => switcher.list.get().focused(),
         (true, Layout::Compare, Event::Mouse(mouse)) => {
-            compare_row_at(&frame, &painted.layout, area, mouse.position)
+            compare_row_at(frame, &painted.layout, area, mouse.position)
         }
         _ => None,
     };
     Routed {
-        pressed,
+        pressed: pressed
+            .map(|offset| frame.start + offset)
+            .filter(|index| matches!(switcher.rows.get(*index), Some(Row::Choice { .. }))),
         handled: outcome != bmux_tui::event::EventOutcome::Ignored,
     }
 }
 
 /// The compare row under `point`, using the table's own geometry.
-fn compare_row_at(frame: &Frame, layout: &LayoutNode, area: Rect, point: Point) -> Option<String> {
+fn compare_row_at(frame: &Frame, layout: &LayoutNode, area: Rect, point: Point) -> Option<usize> {
     let local = Point::new(
         point.x.saturating_sub(area.x),
         point.y.saturating_sub(area.y),
@@ -1213,7 +1197,7 @@ fn compare_row_at(frame: &Frame, layout: &LayoutNode, area: Rect, point: Point) 
         .policy(compare_policy())
         .hit_test(table, &state, local)?
     {
-        TableHit::Row { row } | TableHit::Cell { row, .. } => frame.table_ids.get(row).cloned(),
+        TableHit::Row { row } | TableHit::Cell { row, .. } => Some(row),
         TableHit::Header { .. } => None,
     }
 }

@@ -100,6 +100,53 @@ fn offscreen_match_survives_resize_but_not_source_removal() {
     assert_eq!(picker.key(key(KeyCode::Enter)), Outcome::Ignored);
 }
 
+#[test]
+fn filtering_keeps_unicode_subsequences_and_description_hits() {
+    let mut picker = empty_picker();
+    let mut update = catalog(0, 3);
+    update.entries[0].model.model.display_name = "Ωmega   模型".into();
+    update.entries[1].model.model.display_name = "Tools".into();
+    picker.apply(update);
+    for (query, expected) in [
+        ("/ωg 模", "model-00000"),
+        ("tls", "model-00001"),
+        ("00000 tools", "model-00000"),
+    ] {
+        picker.paste(query);
+        assert_eq!(
+            picker.active_entry().unwrap().model.model.model_id,
+            expected
+        );
+        picker.key(key(KeyCode::Escape));
+    }
+}
+
+#[test]
+fn last_page_clicks_use_the_painted_slice_in_both_layouts() {
+    let mut picker = empty_picker();
+    picker.apply(catalog(0, 512));
+    for _ in 0..2 {
+        picker.key(key(KeyCode::End));
+        let (rows, theme) = paint(&mut picker, 140, 40);
+        assert!(rows.iter().any(|row| row.contains("512 choices")));
+        let y = super::row_of(&rows, "model-00510");
+        let x = u16::try_from(rows[usize::from(y)].find("model-00510").unwrap()).unwrap();
+        // An intervening key must not rebase an already painted pointer target.
+        picker.key(key(KeyCode::Home));
+        assert_eq!(picker.mouse(&super::click(x, y), &theme), Outcome::Redraw);
+        assert_eq!(
+            picker.active_entry().unwrap().model.model.model_id,
+            "model-00510"
+        );
+        picker.key(key(KeyCode::Down));
+        assert_eq!(
+            picker.active_entry().unwrap().model.model.model_id,
+            "zircon"
+        );
+        picker.key(key(KeyCode::Tab));
+    }
+}
+
 #[derive(Default)]
 struct Samples(BTreeMap<&'static str, Vec<u128>>);
 
@@ -118,7 +165,7 @@ impl Samples {
         {
             let mut frame = Frame::new(&mut buffer);
             self.time(phase, || {
-                picker.paint(theme, area, &mut PaintCx::new(&mut frame))
+                picker.paint(theme, area, &mut PaintCx::new(&mut frame));
             });
         }
         std::hint::black_box(&buffer);

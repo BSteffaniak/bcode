@@ -5,7 +5,9 @@
 //! latest report of each and derives the sections the switcher shows: the current choice,
 //! favorites, recent choices, then each source in a fixed order.
 
-use bcode_command::completion::{CompletionMatchMode, completion_match_rank};
+use bcode_command::completion::{
+    CompletionMatchMode, CompletionMatchRank, completion_match_rank, normalize_completion,
+};
 use bcode_model::execution::{
     ExecutionBillingRoute, ExecutionModel, ExecutionModelAccess, ExecutionModelReadiness,
     ExecutionRoute,
@@ -223,13 +225,53 @@ impl Entry {
             })
     }
 
-    fn search_text(&self) -> String {
-        let mut text = vec![self.model.model.model_id.clone()];
-        text.extend(capability_labels(&self.model.model).map(str::to_owned));
-        if let Access::Connection { application, .. } = &self.access {
-            text.push(application.clone());
+    fn rank(&self, source: &Source, query: &str, needle: &str) -> Option<CompletionMatchRank> {
+        // Every fuzzy hit is a subsequence. Reject misses before allocating the
+        // scorer's dynamic-programming state. Keep scoring and ties command-owned.
+        let possible = |text: &str| {
+            let lower = text.to_lowercase();
+            let mut rest = lower.as_str();
+            // A normalized space must consume at least one whitespace character.
+            // Matching the whole run also bounds work for long pasted queries.
+            needle.chars().all(|ch| {
+                let suffix = if ch == ' ' {
+                    rest.split_once(char::is_whitespace)
+                        .map(|(_, tail)| tail.trim_start())
+                } else {
+                    rest.split_once(ch).map(|(_, tail)| tail)
+                };
+                if let Some(suffix) = suffix {
+                    rest = suffix;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        let name = format!("{} {}", self.title(), source.title);
+        if (name.starts_with(needle) || possible(&name))
+            && let Some(rank) = completion_match_rank(&name, "", query, CompletionMatchMode::Fuzzy)
+        {
+            return Some(rank);
         }
-        text.join(" ")
+        let description = self.search_text();
+        if !possible(&description) {
+            return None;
+        }
+        completion_match_rank("", &description, query, CompletionMatchMode::Fuzzy)
+    }
+
+    fn search_text(&self) -> String {
+        let mut text = self.model.model.model_id.clone();
+        for label in capability_labels(&self.model.model) {
+            text.push(' ');
+            text.push_str(label);
+        }
+        if let Access::Connection { application, .. } = &self.access {
+            text.push(' ');
+            text.push_str(application);
+        }
+        text
     }
 }
 
@@ -358,6 +400,9 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    pub(super) fn source(&self, key: &SourceKey) -> Option<&Source> {
+        self.sources.get(key)
+    }
     /// Seed non-executable previews before any discovery reports arrive.
     pub(super) fn local(cache: &InventoryCache) -> Self {
         use bcode_model::execution::ExecutionModelProvenance;
@@ -495,6 +540,7 @@ impl Inventory {
         recent: &[String],
     ) -> Vec<Row> {
         let query = query.trim();
+        let needle = normalize_completion(query);
         let mut rows = Vec::new();
         let choice = |section: &str, index: usize| Row::Choice {
             id: format!("{section}/{}", self.entries[index].key),
@@ -553,14 +599,9 @@ impl Inventory {
                         return Some((None, index));
                     }
                     let entry = &self.entries[index];
-                    let name = format!("{} {}", entry.title(), source.title);
-                    completion_match_rank(
-                        &name,
-                        &entry.search_text(),
-                        query,
-                        CompletionMatchMode::Fuzzy,
-                    )
-                    .map(|rank| (Some(rank), index))
+                    entry
+                        .rank(source, query, &needle)
+                        .map(|rank| (Some(rank), index))
                 })
                 .collect();
             if !query.is_empty() && indexes.is_empty() {

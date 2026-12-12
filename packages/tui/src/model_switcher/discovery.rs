@@ -43,7 +43,7 @@ struct Context {
 /// Discover everything the switcher can offer, sending each source's report to `updates`.
 /// Returns when every source has reported or the receiver is gone.
 pub async fn discover(updates: Sender<SourceUpdate>) {
-    while_open(&updates, discover_sources(&updates)).await;
+    Box::pin(while_open(&updates, discover_sources(&updates))).await;
 }
 
 async fn while_open(updates: &Sender<SourceUpdate>, work: impl Future<Output = ()>) {
@@ -88,8 +88,11 @@ async fn report_sources(
         );
         reported.then_some(setup)
     };
-    let (setup, connections) =
-        parallel_sources(native, report_routes(context, config, updates)).await;
+    let (setup, connections) = Box::pin(parallel_sources(
+        native,
+        report_routes(context, config, updates),
+    ))
+    .await;
     let (Some(setup), Some(connections)) = (setup, connections) else {
         return;
     };
