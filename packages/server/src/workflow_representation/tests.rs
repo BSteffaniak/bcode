@@ -1123,89 +1123,6 @@ fn parallel_provider_definition() -> bcode_workflow::WorkflowDefinition {
 }
 
 #[tokio::test]
-async fn authentic_loop_start_executes_plugin_judgement_and_two_provider_rounds() {
-    let _workflow_runtime_guard = crate::tests::WORKFLOW_RUNTIME_TEST_LOCK.lock().await;
-    let root = tempfile::tempdir().expect("root");
-    let sessions = crate::SessionManager::persistent_lazy(root.path());
-    let parent = sessions
-        .create_session(None, root.path().into())
-        .await
-        .expect("parent");
-    let store = bcode_workflow_store::WorkflowStore::create_coexistence_baseline(root.path())
-        .expect("baseline");
-    let state = authentic_loop_server(sessions, store);
-    state.start_workflow_driver().await;
-    let mut cleanup = FixtureCleanup::new(&state);
-    let request = bcode_loop_plugin::test_loop_start_request(parent.id, 2).expect("authentic loop");
-    let run_id = request.run_id.clone().expect("run identity");
-    let response = crate::workflow_operations::start(
-        &state,
-        bcode_workflow::WorkflowStartRequest {
-            identity: request.identity,
-            definition: request.definition,
-            run_id: request.run_id,
-            parent_session_id: parent.id,
-            workspace_snapshot: Some("fixture".into()),
-            input: request.input,
-            binding: bcode_workflow::WorkflowRunBinding {
-                owner_plugin_id: request.binding.owner_plugin_id,
-                workflow_kind: request.binding.workflow_kind,
-                scope_key: request.binding.scope_key,
-                display_label: request.binding.display_label,
-                single_active: request.binding.single_active,
-            },
-            limits: bcode_workflow::WorkflowRunLimits {
-                concurrency_cap: None,
-                cycle_cap: 2,
-                ..Default::default()
-            },
-        },
-    )
-    .await
-    .expect("normal plugin start");
-    assert_eq!(response.run.run_id, run_id);
-    Box::pin(async {
-        let mut progress = crate::workflow_test_support::Progress::subscribe(&state);
-        loop {
-            crate::drive_workflow_run(&state, &run_id)
-                .await
-                .expect("production drive");
-            progress.drove();
-            if status(&state, &run_id)
-                .await
-                .expect("status")
-                .expect("run")
-                .status
-                == bcode_workflow::RunStatus::Completed
-            {
-                break;
-            }
-            progress.changed().await;
-        }
-    })
-    .await;
-    let db = open(&crate::workflow_store_path(&state), false).expect("db");
-    assert_eq!(
-        representation::attempts::pending(&db, &run_id, None, 100)
-            .await
-            .expect("settled"),
-        [] as [bcode_workflow_store::representation::attempts::PendingAttempt; 0]
-    );
-    assert!(
-        state
-            .workflow_store
-            .lock()
-            .expect("legacy")
-            .run_summary(&run_id)
-            .expect("legacy lookup")
-            .is_none()
-    );
-    cleanup.finish().await;
-    drop(cleanup);
-    drop(state);
-}
-
-#[tokio::test]
 async fn failed_receipt_is_terminal_not_repeated_scheduler_progress() {
     let _workflow_runtime_guard = crate::tests::WORKFLOW_RUNTIME_TEST_LOCK.lock().await;
     let (_root, _sessions_root, state, _) = typed_provider_fixture().await;
@@ -1345,43 +1262,6 @@ async fn synchronous_owner_completion_precedes_receipt_write_but_not_admission()
             .expect("output"),
         Some(output)
     );
-}
-
-fn authentic_loop_server(
-    sessions: crate::SessionManager,
-    store: bcode_workflow_store::WorkflowStore,
-) -> std::sync::Arc<ServerState> {
-    let mut configured =
-        crate::tests::test_server_state_with_workflow_authorization(sessions, store);
-    configured
-        .selected_provider_context
-        .settings
-        .insert("fake_structured_output_json".into(), "loop_until:1".into());
-    configured.plugins = crate::tests::load_test_plugins(
-        &bcode_plugin::PluginSelection {
-            mode: bcode_plugin::PluginSelectionMode::Explicit,
-            enabled: std::collections::BTreeSet::from([
-                "bcode.loop".into(),
-                "bcode.fake-provider".into(),
-                "bcode.default-agents".into(),
-            ]),
-            disabled: std::collections::BTreeSet::new(),
-        },
-        &[
-            bcode_bundled_plugins::static_loop_plugin(),
-            crate::tests::shared_test_plugin(
-                include_str!("../../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
-                bcode_fake_provider_plugin::plugin_definition,
-            ),
-            crate::tests::shared_test_plugin(
-                include_str!("../../../../plugins/default-agents-plugin/bcode-plugin.toml"),
-                bcode_default_agents_plugin::plugin_definition,
-            ),
-        ],
-    )
-    .expect("plugins");
-    configured.selected_provider_plugin_id = Some("bcode.fake-provider".into());
-    std::sync::Arc::new(configured)
 }
 
 fn configure_delegation_fixture(state: &mut ServerState) {

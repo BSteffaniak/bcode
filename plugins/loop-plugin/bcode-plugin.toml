@@ -4,146 +4,15 @@ version = "0.0.1"
 
 [[services]]
 class        = "service"
-description  = "Bounded advisory progress for ordinary sessions and applicable workflow executions"
+description  = "Bounded advisory progress for ordinary sessions"
 interface_id = "bcode.loop.progress-monitoring/v1"
-name         = "Session and Workflow Progress Monitoring"
+name         = "Session Progress Monitoring"
 
 [[services]]
 class        = "service"
 description  = "Optional advisory tool result triage"
 interface_id = "bcode.loop.tool-result-triage/v1"
 name         = "Loop Tool Result Triage"
-
-[[services]]
-class                 = "service"
-description           = "Prompt loop commands"
-interface_id          = "bcode.command/v1"
-invocation_operations = ["invoke"]
-name                  = "Loop Commands"
-
-[[services]]
-class        = "service"
-description  = "Active prompt loop session status"
-interface_id = "bcode.session-status/v1"
-name         = "Loop Session Status"
-
-[[services]]
-class        = "service"
-description  = "Read-only loop iteration activity projection"
-interface_id = "bcode.activity-presentation/v1"
-name         = "Loop Activity Presentation"
-
-[[services]]
-class        = "service"
-description  = "Read-only judgement-backed loop evaluation"
-interface_id = "bcode.workflow-block/v1"
-name         = "Loop Judgement Evaluation"
-
-[[services.workflow_blocks]]
-block_id               = "loop.judgement.evaluate"
-block_version          = 6
-cancellation_supported = true
-effect                 = "read_only"
-operation              = "loop.judgement.evaluate"
-plugin_id              = "bcode.loop"
-reconciliation         = "repair_required"
-timeout_ms             = 60000
-
-[services.workflow_blocks.input]
-schema = { "$defs" = { "EvaluationConfig" = { "additionalProperties" = false, "properties" = { "auth_profile" = { "type" = "string" }, "model_id" = { "type" = "string" }, "on_failure" = { "$ref" = "#/$defs/FailurePolicy", "description" = "The existing read-only agent evaluator can be retained on service failure." }, "provider_plugin_id" = { "type" = "string" }, "threshold_percent" = { "description" = "Completion requires at least this probability, plus concrete agent-collected evidence.", "format" = "uint8", "maximum" = 255, "minimum" = 0, "type" = "integer" } }, "required" = [
-    "provider_plugin_id",
-    "model_id",
-    "auth_profile",
-    "threshold_percent",
-    "on_failure",
-], "type" = "object" }, "FailurePolicy" = { "enum" = [
-    "pause",
-    "agent_fallback",
-], "type" = "string" }, "LoopExternalBlocker" = { "enum" = [
-    "none",
-    "approval_required",
-    "input_required",
-    "dependency_required",
-], "type" = "string" }, "ProgressFeedback" = { "additionalProperties" = false, "properties" = { "attempted_action" = { "maxLength" = 4096, "minLength" = 1, "type" = "string" }, "made_progress" = { "type" = "boolean" }, "next_action" = { "maxLength" = 4096, "minLength" = 1, "type" = "string" } }, "required" = [
-    "attempted_action",
-    "made_progress",
-    "next_action",
-], "type" = "object" } }, "$schema" = "https://json-schema.org/draft/2020-12/schema", "additionalProperties" = false, "properties" = { "condition_met" = { "type" = "boolean" }, "evidence" = { "items" = { "type" = "string" }, "type" = "array" }, "external_blocker" = { "$ref" = "#/$defs/LoopExternalBlocker", "default" = "none" }, "feedback" = { "anyOf" = [
-    { "$ref" = "#/$defs/ProgressFeedback" },
-    { "type" = "null" },
-], "description" = "Bounded corrective handoff; historical states without one remain readable." }, "implementation_prompt" = { "type" = "string" }, "iteration" = { "format" = "uint32", "minimum" = 0, "type" = "integer" }, "judgement_evaluation" = { "anyOf" = [
-    { "$ref" = "#/$defs/EvaluationConfig" },
-    { "type" = "null" },
-] }, "max_iterations" = { "format" = "uint32", "minimum" = 0, "type" = "integer" }, "planning_ready" = { "default" = false, "type" = "boolean" }, "stop_condition" = { "type" = "string" }, "summary" = { "type" = "string" } }, "required" = [
-    "implementation_prompt",
-    "stop_condition",
-    "max_iterations",
-    "iteration",
-    "condition_met",
-    "evidence",
-    "summary",
-], "title" = "LoopWorkflowIteration", "type" = "object" }
-type_name = "bcode_loop_plugin::LoopWorkflowIteration"
-
-[services.workflow_blocks.output]
-schema = { "$defs" = { "EvaluationConfig" = { "additionalProperties" = false, "properties" = { "auth_profile" = { "type" = "string" }, "model_id" = { "type" = "string" }, "on_failure" = { "$ref" = "#/$defs/FailurePolicy", "description" = "The existing read-only agent evaluator can be retained on service failure." }, "provider_plugin_id" = { "type" = "string" }, "threshold_percent" = { "description" = "Completion requires at least this probability, plus concrete agent-collected evidence.", "format" = "uint8", "maximum" = 255, "minimum" = 0, "type" = "integer" } }, "required" = [
-    "provider_plugin_id",
-    "model_id",
-    "auth_profile",
-    "threshold_percent",
-    "on_failure",
-], "type" = "object" }, "FailurePolicy" = { "enum" = [
-    "pause",
-    "agent_fallback",
-], "type" = "string" }, "LoopExternalBlocker" = { "enum" = [
-    "none",
-    "approval_required",
-    "input_required",
-    "dependency_required",
-], "type" = "string" }, "ProgressFeedback" = { "additionalProperties" = false, "properties" = { "attempted_action" = { "maxLength" = 4096, "minLength" = 1, "type" = "string" }, "made_progress" = { "type" = "boolean" }, "next_action" = { "maxLength" = 4096, "minLength" = 1, "type" = "string" } }, "required" = [
-    "attempted_action",
-    "made_progress",
-    "next_action",
-], "type" = "object" } }, "$schema" = "https://json-schema.org/draft/2020-12/schema", "additionalProperties" = false, "properties" = { "condition_met" = { "type" = "boolean" }, "evidence" = { "items" = { "type" = "string" }, "type" = "array" }, "external_blocker" = { "$ref" = "#/$defs/LoopExternalBlocker", "default" = "none" }, "feedback" = { "anyOf" = [
-    { "$ref" = "#/$defs/ProgressFeedback" },
-    { "type" = "null" },
-], "description" = "Bounded corrective handoff; historical states without one remain readable." }, "implementation_prompt" = { "type" = "string" }, "iteration" = { "format" = "uint32", "minimum" = 0, "type" = "integer" }, "judgement_evaluation" = { "anyOf" = [
-    { "$ref" = "#/$defs/EvaluationConfig" },
-    { "type" = "null" },
-] }, "max_iterations" = { "format" = "uint32", "minimum" = 0, "type" = "integer" }, "planning_ready" = { "default" = false, "type" = "boolean" }, "stop_condition" = { "type" = "string" }, "summary" = { "type" = "string" } }, "required" = [
-    "implementation_prompt",
-    "stop_condition",
-    "max_iterations",
-    "iteration",
-    "condition_met",
-    "evidence",
-    "summary",
-], "title" = "LoopWorkflowIteration", "type" = "object" }
-type_name = "bcode_loop_plugin::LoopWorkflowIteration"
-
-[services.workflow_blocks.authorization]
-capability              = "read_only"
-explicit_grant_required = false
-
-[[tui_surfaces]]
-description = "Configure and start a deterministic prompt loop"
-kind        = "loop.start"
-title       = "Start Loop"
-
-[[tui_surfaces]]
-description = "Generate loop prompts from an objective and start the existing loop"
-kind        = "goal.start"
-title       = "Start Goal"
-
-[[tui_surfaces]]
-description = "View the live goal progress document"
-kind        = "goal.progress.live"
-title       = "Goal Progress"
-
-[[tui_surfaces]]
-description = "Watch goal execution and inspect worker sessions"
-kind        = "goal.watch"
-title       = "Watch Goal"
 
 [concurrency]
 max  = 1

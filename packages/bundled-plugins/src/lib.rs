@@ -34,8 +34,6 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.filesystem" => Some(bcode_filesystem_plugin::filesystem_tui_registry()),
         #[cfg(feature = "static-bundled-git-plugin")]
         "bcode.git" => Some(bcode_git_plugin::git_tui_registry()),
-        #[cfg(feature = "static-bundled-loop-plugin")]
-        "bcode.loop" => Some(bcode_loop_plugin::tui_registry()),
         #[cfg(feature = "static-bundled-usage-plugin")]
         "bcode.usage" => Some(bcode_usage_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-metrics-plugin")]
@@ -508,7 +506,6 @@ pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
         include_str!("../../../plugins/loop-plugin/bcode-plugin.toml"),
         bcode_loop_plugin::plugin_definition,
     )
-    .with_cli_registration(bcode_loop_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-read-plugin")]
@@ -1162,26 +1159,6 @@ mod tests {
         );
         let mut host = super::test_host::load_selected(&selected)
             .expect("enabled static plugin host should load");
-        assert!(host
-            .registered_command_contributions(&bcode_command::CommandSurface::Palette)
-            .iter()
-            .any(|contribution| matches!(
-                &contribution.action,
-                bcode_command::CommandAction::Plugin { plugin_id, .. } if plugin_id == "bcode.loop"
-            )));
-        assert!(
-            host.registered_command_contributions(&bcode_command::CommandSurface::Slash)
-                .iter()
-                .any(|contribution| {
-                    contribution.id == "loop"
-                        && matches!(
-                            &contribution.action,
-                            bcode_command::CommandAction::Plugin { plugin_id, .. }
-                                if plugin_id == "bcode.loop"
-                        )
-                })
-        );
-
         host.deactivate_all()
             .expect("enabled loop host deactivates");
         let selection = bcode_plugin::PluginSelection {
@@ -1200,20 +1177,6 @@ mod tests {
         );
         let mut host = super::test_host::load_selected(&selected)
             .expect("disabled static plugin host should load");
-        assert!(host
-            .registered_command_contributions(&bcode_command::CommandSurface::Palette)
-            .iter()
-            .all(|contribution| !matches!(
-                &contribution.action,
-                bcode_command::CommandAction::Plugin { plugin_id, .. } if plugin_id == "bcode.loop"
-            )));
-        assert!(host
-            .registered_command_contributions(&bcode_command::CommandSurface::Slash)
-            .iter()
-            .all(|contribution| !matches!(
-                &contribution.action,
-                bcode_command::CommandAction::Plugin { plugin_id, .. } if plugin_id == "bcode.loop"
-            )));
         assert!(
             host.loaded_plugins()
                 .iter()

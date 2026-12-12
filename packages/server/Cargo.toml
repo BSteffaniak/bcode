@@ -126,7 +126,7 @@ bcode_hyperchad = { workspace = true, features = [
 ] }
 bcode_hyperchad_ui = { workspace = true }
 bcode_jev_provider_plugin = { workspace = true }
-bcode_loop_plugin = { workspace = true, features = ["test-fixtures"] }
+bcode_loop_plugin = { workspace = true }
 bcode_pi_session_import_plugin = { workspace = true }
 bcode_prompt_profile_plugin = { workspace = true }
 bcode_question_plugin = { workspace = true, features = ["tui"] }

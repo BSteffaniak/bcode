@@ -1,11 +1,14 @@
-//! Advisory progress for ordinary sessions and applicable workflow activations.
+//! Advisory progress for ordinary sessions.
 //!
 //! The application supplies at most eight recent settled observations. This module has no
 //! history reader, durable state, execution control, provider transport, or completion authority.
 
-use bcode_model::judgement::{self, Feature, OptionalRequest, OptionalResponse, Question, State};
+use bcode_model::judgement::{
+    self, Answer, Feature, OptionalRequest, OptionalResponse, Question, State,
+};
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Versioned plugin-owned bounded-observation service.
 pub const INTERFACE_ID: &str = "bcode.loop.progress-monitoring/v1";
@@ -23,11 +26,6 @@ pub enum ProgressScope {
     /// An ordinary conversational session, independent of goals or loops.
     Session {
         /// Canonical session identity.
-        id: String,
-    },
-    /// An applicable workflow execution with an existing explicit objective.
-    Workflow {
-        /// Canonical run identity.
         id: String,
     },
 }
@@ -54,7 +52,7 @@ pub struct ProgressObservation {
 pub struct ProgressRequest {
     /// Compatibility version; only one is supported.
     pub version: u32,
-    /// Session or workflow owning these observations.
+    /// Session owning these observations.
     pub scope: ProgressScope,
     /// Current explicit user objective; this service never invents or rewrites it.
     pub objective: String,
@@ -114,7 +112,7 @@ fn bounded_text(text: &str, limit: usize) -> bool {
 }
 
 fn valid(input: &ProgressRequest) -> bool {
-    let (ProgressScope::Session { id } | ProgressScope::Workflow { id }) = &input.scope;
+    let ProgressScope::Session { id } = &input.scope;
     input.version == 1
         && bounded_text(id, 256)
         && bounded_text(&input.objective, 4096)
@@ -207,7 +205,7 @@ fn prepare(input: &ProgressRequest) -> Option<OptionalRequest> {
 }
 
 fn apply(input: &ProgressRequest, response: &judgement::Response) -> Option<ProgressAdvice> {
-    let values = super::progress_monitoring::probabilities(response)?;
+    let values = probabilities(response)?;
     let progress = values["progress"];
     let stall = values["stall"];
     let drift = values["drift"];
@@ -274,7 +272,7 @@ fn query(
         .request(&ServiceBridgeRequest::InvokeService(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: identity.into(),
-                request_id: "session-workflow-progress".into(),
+                request_id: "session-progress".into(),
                 route_id: Some(judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into()),
                 interface_id: judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into(),
                 operation: judgement::OP_OPTIONAL_JUDGE.into(),
@@ -317,7 +315,7 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
     let mut response = if context.cancellation.is_cancelled() {
         None
     } else {
-        let (ProgressScope::Session { id } | ProgressScope::Workflow { id }) = &input.scope;
+        let ProgressScope::Session { id } = &input.scope;
         observe(&context.bridge, id, &input)
     }
     .unwrap_or(ProgressResponse {
@@ -332,10 +330,25 @@ pub(crate) fn invoke(context: &NativeServiceContext) -> ServiceResponse {
     super::json_response(&response)
 }
 
+fn probabilities(response: &judgement::Response) -> Option<BTreeMap<&str, f64>> {
+    if response.answers.len() != 3 {
+        return None;
+    }
+    ["progress", "stall", "drift"]
+        .into_iter()
+        .map(|id| {
+            let Answer::YesNo { probability } = response.answers.get(id)? else {
+                return None;
+            };
+            (probability.is_finite() && (0.0..=1.0).contains(probability))
+                .then_some((id, *probability))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bcode_model::judgement::Answer;
 
     fn input(scope: ProgressScope) -> ProgressRequest {
         ProgressRequest {
@@ -386,13 +399,11 @@ mod tests {
     }
 
     #[test]
-    fn repeated_failure_applies_to_sessions_and_workflows_without_mutation() {
-        for scope in [
-            ProgressScope::Session {
+    fn repeated_failure_applies_to_sessions_without_mutation() {
+        {
+            let scope = ProgressScope::Session {
                 id: "session".into(),
-            },
-            ProgressScope::Workflow { id: "run".into() },
-        ] {
+            };
             let input = input(scope);
             let before = input.clone();
             assert_eq!(
@@ -512,7 +523,9 @@ mod tests {
 
     #[test]
     fn changed_work_can_detect_drift_without_failures() {
-        let mut input = input(ProgressScope::Workflow { id: "run".into() });
+        let mut input = input(ProgressScope::Session {
+            id: "session".into(),
+        });
         for observation in &mut input.observations {
             observation.failure_key = None;
         }
@@ -698,12 +711,10 @@ mod tests {
     #[test]
     fn service_routes_central_optional_access_and_returns_transient_advice() {
         for mut mode in [0_u8, 1] {
-            for scope in [
-                ProgressScope::Session {
+            {
+                let scope = ProgressScope::Session {
                     id: "session".into(),
-                },
-                ProgressScope::Workflow { id: "run".into() },
-            ] {
+                };
                 let input = input(scope);
                 let context = NativeServiceContext {
                     plugin_id: super::super::PLUGIN_ID.into(),
@@ -768,5 +779,31 @@ mod tests {
         assert!(apply(&input, &response).is_none());
         assert!(apply(&input, &answers(f64::NAN, 0.9, 0.1)).is_none());
         assert!(apply(&input, &answers(0.1, 1.1, 0.1)).is_none());
+    }
+
+    #[test]
+    fn rejects_partial_unknown_and_nonfinite_answers() {
+        let mut response = judgement::Response {
+            answers: ["progress", "stall", "drift"]
+                .into_iter()
+                .map(|id| (id.into(), Answer::YesNo { probability: 0.5 }))
+                .collect(),
+            usage: None,
+        };
+        assert!(probabilities(&response).is_some());
+        response
+            .answers
+            .insert("completion".into(), Answer::YesNo { probability: 1.0 });
+        assert!(probabilities(&response).is_none());
+        response.answers.remove("completion");
+        response.answers.insert(
+            "drift".into(),
+            Answer::YesNo {
+                probability: f64::NAN,
+            },
+        );
+        assert!(probabilities(&response).is_none());
+        response.answers.remove("drift");
+        assert!(probabilities(&response).is_none());
     }
 }
