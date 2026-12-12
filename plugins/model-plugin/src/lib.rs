@@ -9,10 +9,6 @@ use bcode_command::{
     CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
 };
 use bcode_plugin_sdk::prelude::*;
-use bcode_provider_auth_models::{
-    AUTH_HOST_INTERFACE_ID, AUTH_SECURITY_INSPECTION_SCHEMA_VERSION, AuthSecurityInspectionRequest,
-    AuthSecurityInspectionResponse, OP_INSPECT_SECURITY,
-};
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::composition::{Column, TextBlock};
 use bmux_tui::event::Event;
@@ -24,86 +20,7 @@ use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextViewStyles};
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthSecurityInspectRequest {
-    provider_id: String,
-    profile: String,
-}
-
-fn invoke_workflow_block(context: &NativeServiceContext) -> ServiceResponse {
-    if context.request.operation != "provider_auth.security.inspect" {
-        return ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported provider-auth security workflow block operation",
-        );
-    }
-    let invocation = match context
-        .request
-        .payload_json::<bcode_workflow::WorkflowBlockInvocation>()
-    {
-        Ok(invocation) => invocation,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
-    };
-    let request = match invocation.typed_input::<AuthSecurityInspectRequest>() {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_request", error),
-    };
-    let host_request = AuthSecurityInspectionRequest {
-        schema_version: AUTH_SECURITY_INSPECTION_SCHEMA_VERSION,
-        provider_id: request.provider_id,
-        profile: request.profile,
-    };
-    let payload = match serde_json::to_value(&host_request) {
-        Ok(payload) => payload,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
-    };
-    let response = match context.bridge.request(&ServiceBridgeRequest::InvokeService(
-        bcode_tool::ToolInvocationServiceRequest {
-            invocation_id: invocation.dispatch_identity,
-            request_id: "provider-auth-security-inspection".to_owned(),
-            route_id: None,
-            interface_id: AUTH_HOST_INTERFACE_ID.to_owned(),
-            operation: OP_INSPECT_SECURITY.to_owned(),
-            payload,
-        },
-    )) {
-        Ok(ServiceBridgeResponse::Service(response)) => response,
-        Ok(_) => {
-            return ServiceResponse::error(
-                "host_contract_error",
-                "provider-auth host returned an unexpected response",
-            );
-        }
-        Err(error) => return ServiceResponse::error("host_operation_failed", error.to_string()),
-    };
-    match response {
-        bcode_tool::ToolInvocationServiceResolution::Responded { payload } => {
-            serde_json::from_value::<AuthSecurityInspectionResponse>(payload).map_or_else(
-                |_| {
-                    ServiceResponse::error(
-                        "host_contract_error",
-                        "provider-auth host returned an invalid inspection response",
-                    )
-                },
-                |response| json_response(&response),
-            )
-        }
-        bcode_tool::ToolInvocationServiceResolution::Cancelled => ServiceResponse::error(
-            "cancelled",
-            "provider-auth security inspection was cancelled",
-        ),
-        bcode_tool::ToolInvocationServiceResolution::Unsupported => ServiceResponse::error(
-            "unsupported_operation",
-            "provider-auth security inspection is not supported by this host",
-        ),
-        bcode_tool::ToolInvocationServiceResolution::Failed { code, message } => {
-            ServiceResponse::error(code, message)
-        }
-    }
-}
+use serde::Serialize;
 
 /// model command plugin.
 #[derive(Default)]
@@ -124,9 +41,6 @@ impl RustPlugin for ModelPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID {
-            return invoke_workflow_block(&context);
-        }
         if context.request.interface_id != COMMAND_INTERFACE_ID {
             return ServiceResponse::error(
                 "unsupported_interface",
@@ -764,118 +678,6 @@ mod tests {
                 .iter()
                 .any(|cell| cell.symbol == "P" && cell.style.fg == Some(Color::Green))
         );
-    }
-
-    extern "C" fn inspection_bridge(
-        request_ptr: *const u8,
-        request_len: usize,
-        output_ptr: *mut u8,
-        output_capacity: usize,
-        output_len: *mut usize,
-        user_data: *mut std::ffi::c_void,
-    ) -> i32 {
-        let request = unsafe { std::slice::from_raw_parts(request_ptr, request_len) };
-        let request: ServiceBridgeRequest =
-            serde_json::from_slice(request).expect("bridge request");
-        let ServiceBridgeRequest::InvokeService(request) = request else {
-            panic!("expected nested service request");
-        };
-        assert_eq!(request.invocation_id, "test-dispatch");
-        assert_eq!(request.interface_id, AUTH_HOST_INTERFACE_ID);
-        assert_eq!(request.operation, OP_INSPECT_SECURITY);
-        let inspection: AuthSecurityInspectionRequest =
-            serde_json::from_value(request.payload).expect("inspection request");
-        assert_eq!(inspection.provider_id, "openai");
-        assert_eq!(inspection.profile, "openai");
-        assert_eq!(
-            inspection.schema_version,
-            AUTH_SECURITY_INSPECTION_SCHEMA_VERSION
-        );
-        let (response, calls) = unsafe {
-            &*user_data.cast::<(AuthSecurityInspectionResponse, std::cell::Cell<usize>)>()
-        };
-        calls.set(calls.get() + 1);
-        let encoded = serde_json::to_vec(&ServiceBridgeResponse::Service(
-            bcode_tool::ToolInvocationServiceResolution::Responded {
-                payload: serde_json::to_value(response).expect("response"),
-            },
-        ))
-        .expect("bridge response");
-        assert!(encoded.len() <= output_capacity);
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), output_ptr, encoded.len());
-            *output_len = encoded.len();
-        }
-        0
-    }
-
-    #[test]
-    fn provider_auth_security_block_routes_semantic_host_inspection() {
-        let manifest: bcode_plugin::PluginManifest =
-            toml::from_str(include_str!("../bcode-plugin.toml")).expect("manifest");
-        let block = manifest
-            .services
-            .iter()
-            .find(|service| service.interface_id == bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID)
-            .and_then(|service| {
-                service
-                    .workflow_blocks
-                    .iter()
-                    .find(|block| block.block_id == "provider_auth.security.inspect")
-            })
-            .expect("provider-auth security workflow block is declared");
-        assert_eq!(block.block_id, "provider_auth.security.inspect");
-        assert_eq!(block.effect, bcode_workflow::WorkflowBlockEffect::ReadOnly);
-        assert_eq!(
-            block.authorization.capability,
-            bcode_workflow::WorkflowToolCapability::Disabled
-        );
-        let expected = AuthSecurityInspectionResponse {
-            schema_version: AUTH_SECURITY_INSPECTION_SCHEMA_VERSION,
-            provider_id: "openai".to_owned(),
-            profile: "openai".to_owned(),
-            policy: "required".to_owned(),
-            vault_exists: false,
-            profile_keys_enabled: false,
-            profile_exists: false,
-            profile_device_sealed: false,
-            policy_satisfied: false,
-            diagnostics: Vec::new(),
-        };
-        let captured = (expected.clone(), std::cell::Cell::new(0usize));
-        let context = NativeServiceContext {
-            plugin_id: "bcode.model".to_owned(),
-            request: ServiceRequest {
-                interface_id: bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID.to_string(),
-                operation: "provider_auth.security.inspect".to_string(),
-                payload: serde_json::to_vec(&bcode_workflow::WorkflowBlockInvocation {
-                    version: bcode_workflow::WorkflowBlockInvocation::VERSION,
-                    dispatch_identity: "test-dispatch".to_string(),
-                    workspace_root: std::env::temp_dir(),
-                    input: serde_json::json!({
-                        "provider_id": "openai",
-                        "profile": "openai",
-                    }),
-                    preparation: None,
-                })
-                .expect("request"),
-            },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
-            bridge: ServiceBridge::new(
-                Some(inspection_bridge),
-                (&raw const captured).cast_mut().cast::<std::ffi::c_void>(),
-                bcode_plugin_sdk::ServiceCancellation::default(),
-            ),
-            transient_progress_limits: TransientProgressLimits::default(),
-        };
-        let response = invoke_workflow_block(&context);
-        assert_eq!(response.error, None);
-        let status: AuthSecurityInspectionResponse =
-            serde_json::from_slice(&response.payload).expect("status");
-        assert_eq!(status, expected);
-        assert_eq!(captured.1.get(), 1, "exactly one semantic host inspection");
     }
 
     #[test]

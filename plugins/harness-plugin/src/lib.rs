@@ -10,9 +10,7 @@ mod delegation;
 mod native;
 mod protocol;
 mod tools;
-mod workflow;
 pub use delegation::{CONTINUE_TOOL, DELEGATE_TOOL, RESULT_TOOL, SIMPLE_TOOLS};
-pub use workflow::{EXECUTE_OPERATION, ManagedWorkflowExecution};
 
 pub use protocol::{
     MANAGED_SESSION_INTERFACE_ID, MAX_REQUEST_BYTES, ManagedSessionRequest, OPERATIONS,
@@ -77,7 +75,6 @@ impl ConcurrentRustPlugin for HarnessPlugin {
         ) {
             (configuration::INTERFACE_ID, _) => configuration::invoke(&context),
             (bcode_tool::TOOL_SERVICE_INTERFACE_ID, _) => tools::invoke(&context),
-            (bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID, _) => workflow::invoke(&context),
             (COMMAND_INTERFACE_ID, OP_INVOKE_COMMAND) => invoke_command(&context),
             _ => ServiceResponse::error(
                 "unsupported_operation",
