@@ -175,6 +175,13 @@ impl ModelSwitcher {
         let previous_key = self.selected_key();
         self.inventory.apply(update);
         self.rebuild_rows(previous_key);
+        if self
+            .pending_handoff
+            .as_ref()
+            .is_some_and(|pending| self.active_entry() != Some(&pending.entry))
+        {
+            self.cancel_handoff();
+        }
     }
 
     /// Show a message about the last action.
@@ -201,6 +208,7 @@ impl ModelSwitcher {
         false
     }
 
+    /// Disarm a handoff when focus or the selected route changes.
     pub(crate) fn cancel_handoff(&mut self) {
         if self.pending_handoff.take().is_some() {
             self.notice = None;
@@ -478,7 +486,7 @@ impl ModelSwitcher {
                 },
             )),
             (_, inventory::Readiness::Unavailable(reason)) => {
-                self.notice = Some(Notice {
+                self.notify(Notice {
                     text: reason.clone(),
                     error: true,
                 });
@@ -507,7 +515,7 @@ impl ModelSwitcher {
         let key = entry.key.clone();
         let favorite = self.choices.toggle_favorite(&key);
         self.placed = true;
-        self.notice = Some(Notice {
+        self.notify(Notice {
             text: if favorite {
                 "Added to favorites".into()
             } else {

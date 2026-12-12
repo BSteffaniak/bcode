@@ -4,7 +4,7 @@ use bcode_config::preferences::{
 };
 use std::path::Path;
 
-const USAGE: &str = "`/model-defaults ask|last|fixed|pin-last` or `/model-defaults project directory|worktree|repository`. Pin-last copies the last successful choice into Fixed. Changes affect future starts, not this conversation.";
+const USAGE: &str = "`/model-defaults ask|last|fixed|pin-last` or `/model-defaults project directory|worktree|repository`. Pin-last copies the last successful choice into Fixed. Changes affect future starts, not this conversation. Explicit configuration takes precedence.";
 
 fn describe(choice: Option<&Preference>) -> String {
     match choice {
@@ -38,7 +38,7 @@ fn summary(state: &SelectionPreferences, cwd: &Path) -> String {
         |key| describe(state.projects.get(&key)),
     );
     format!(
-        "### Startup defaults\n\nPolicy: {:?}\n\n* Fixed: {}\n* Last: {}\n* Project ({:?}): {project}\n\n{USAGE}",
+        "### Startup defaults\n\nPolicy: {:?}\n\n* Fixed: {}\n* Last: {}\n* Exact project slot ({:?}): {project}\n\n{USAGE}",
         state.mode,
         describe(state.fixed.as_ref()),
         describe(state.last.as_ref()),
@@ -76,6 +76,7 @@ fn edit(state: &mut SelectionPreferences, cwd: &Path, args: &[&str]) -> Result<(
     Ok(())
 }
 
+/// Inspect or edit startup preferences away from the terminal runtime thread.
 pub(super) async fn command(cwd: &Path, args: &[&str]) -> String {
     let cwd = cwd.to_owned();
     let args: Vec<_> = args.iter().map(|s| (*s).to_owned()).collect();
