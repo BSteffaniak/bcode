@@ -178,6 +178,11 @@ enum AttemptError {
         session_id: String,
         reason: String,
     },
+    /// Another Bcode daemon owns the intake session right now.
+    OwnedElsewhere {
+        session_id: String,
+        reason: String,
+    },
 }
 
 /// Deliver into the intake session, applying the configured policy once when this Bcode
@@ -190,6 +195,9 @@ async fn attempt(
     let (session_id, reason) = match attempt_once(client, lease, claim, None).await {
         Ok(receipt) => return Ok(receipt),
         Err(AttemptError::Failed(failure)) => return Err(failure),
+        Err(AttemptError::OwnedElsewhere { session_id, reason }) => {
+            return Err(owned_elsewhere_failure(lease, &session_id, &reason));
+        }
         Err(AttemptError::Unwritable { session_id, reason }) => (session_id, reason),
     };
     let policy: IntakePolicy = call(client, OP_INTAKE_POLICY, &())
@@ -218,6 +226,9 @@ async fn attempt(
             match attempt_once(client, lease, claim, Some(fresh)).await {
                 Ok(receipt) => Ok(receipt),
                 Err(AttemptError::Failed(failure)) => Err(failure),
+                Err(AttemptError::OwnedElsewhere { session_id, reason }) => {
+                    Err(owned_elsewhere_failure(lease, &session_id, &reason))
+                }
                 Err(AttemptError::Unwritable { reason, .. }) => Err(AttemptFailure {
                     reason: format!("the new intake session cannot be written either: {reason}"),
                     retry: true,
@@ -242,6 +253,15 @@ async fn attempt_once(
                 message,
             }) => {
                 return Err(AttemptError::Unwritable {
+                    session_id,
+                    reason: message,
+                });
+            }
+            Err(FeedbackClientError::IntakeOwnedElsewhere {
+                session_id,
+                message,
+            }) => {
+                return Err(AttemptError::OwnedElsewhere {
                     session_id,
                     reason: message,
                 });
@@ -286,7 +306,45 @@ async fn attempt_once(
             session_id: session_id.to_string(),
             reason,
         },
+        SubmitFailure::OwnedElsewhere(reason) => AttemptError::OwnedElsewhere {
+            session_id: session_id.to_string(),
+            reason,
+        },
     })
+}
+
+/// Failed attempts, counting this one, after which an item whose intake session another daemon
+/// owns is blocked rather than retried. Brief contention, such as another daemon observing the
+/// session, clears within the first retries; an owner that holds on needs someone to act.
+const OWNED_ELSEWHERE_ATTEMPTS: u32 = 3;
+
+/// The failure for an intake session owned by another daemon: retried a few times, then
+/// blocked with the steps that free the session, instead of retrying indefinitely.
+fn owned_elsewhere_failure(lease: &TriageLease, session_id: &str, reason: &str) -> AttemptFailure {
+    let attempts = lease
+        .item
+        .triage_dispatch
+        .as_ref()
+        .map_or(0, |dispatch| dispatch.attempts)
+        .saturating_add(1);
+    let retry = attempts < OWNED_ELSEWHERE_ATTEMPTS;
+    let outcome = if retry {
+        format!("retrying (attempt {attempts} of {OWNED_ELSEWHERE_ATTEMPTS})")
+    } else {
+        format!(
+            "stopped after {attempts} attempts; run `bcode feedback triage {}` once it is free",
+            lease.item.id
+        )
+    };
+    AttemptFailure {
+        reason: format!(
+            "the intake session {session_id} is open in another Bcode daemon, often a different \
+             Bcode build sharing this state directory ({reason}); {outcome}. Find its owner with \
+             `bcode session diagnose {session_id}` and release it with `bcode session \
+             release-owner {session_id}` run from the owner's own Bcode build"
+        ),
+        retry,
+    }
 }
 
 /// A dispatcher name unique to this process and call site.
@@ -306,4 +364,95 @@ pub fn holder(kind: &str) -> String {
 
 fn lease_ms() -> u64 {
     u64::try_from(DELIVERY_LEASE.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use bcode_feedback_models::{
+        FeedbackId, FeedbackItem, FeedbackStatus, TriageDispatch, TriageDispatchState, TriageLease,
+        TriageState,
+    };
+
+    use super::{OWNED_ELSEWHERE_ATTEMPTS, owned_elsewhere_failure};
+
+    fn lease(attempts: u32) -> TriageLease {
+        TriageLease {
+            item: FeedbackItem {
+                id: FeedbackId(23),
+                app: "bcode".into(),
+                text: "intake stuck".into(),
+                facets: Vec::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                triage_state: TriageState::Pending,
+                triage: None,
+                status: FeedbackStatus::Open,
+                status_change: None,
+                links: Vec::new(),
+                attachments: Vec::new(),
+                triage_dispatch: Some(TriageDispatch {
+                    state: TriageDispatchState::Queued,
+                    generation: 1,
+                    attempts,
+                    requested_at_ms: 0,
+                    updated_at_ms: 0,
+                    next_attempt_at_ms: None,
+                    last_error: None,
+                    blocked_reason: None,
+                    session_id: None,
+                    turn_id: None,
+                }),
+                overrides: bcode_feedback_models::TriageOverrides::default(),
+                answers: Vec::new(),
+                history: Vec::new(),
+                reporter: None,
+                fingerprint: None,
+                occurrence_summary: None,
+                merged_into: None,
+                suspected_regression: false,
+                occurrences: Vec::new(),
+            },
+            generation: 1,
+            instructions: None,
+            holder: "test".into(),
+        }
+    }
+
+    #[test]
+    fn an_intake_session_owned_elsewhere_is_retried_briefly_then_blocked_with_recovery_steps() {
+        let session = "5508658a-c4b6-4ef4-a4ae-086d71babd79";
+        let first = owned_elsewhere_failure(&lease(0), session, "owned by another daemon");
+        assert!(first.retry, "brief contention must be retried");
+
+        let last = owned_elsewhere_failure(
+            &lease(OWNED_ELSEWHERE_ATTEMPTS - 1),
+            session,
+            "owned by another daemon",
+        );
+        assert!(
+            !last.retry,
+            "a held intake session must not be retried forever"
+        );
+        for step in [
+            format!("bcode session diagnose {session}"),
+            format!("bcode session release-owner {session}"),
+            "bcode feedback triage fb-23".to_owned(),
+            "owned by another daemon".to_owned(),
+        ] {
+            assert!(
+                last.reason.contains(&step),
+                "{step} missing: {}",
+                last.reason
+            );
+        }
+    }
+
+    #[test]
+    fn ownership_codes_are_told_apart_from_unwritable_ones() {
+        for code in ["session_active_elsewhere", "session_database_locked"] {
+            assert!(crate::is_owned_elsewhere_session_code(code));
+            assert!(!crate::is_unwritable_session_code(code));
+        }
+        assert!(!crate::is_owned_elsewhere_session_code("session_not_found"));
+    }
 }

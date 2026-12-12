@@ -70,6 +70,14 @@ pub async fn ensure_intake_session(client: &BcodeClient) -> Result<SessionId, Fe
                     message,
                 });
             }
+            Err(ClientError::Server { code, message })
+                if is_owned_elsewhere_session_code(&code) =>
+            {
+                return Err(FeedbackClientError::IntakeOwnedElsewhere {
+                    session_id: id.to_string(),
+                    message,
+                });
+            }
             Err(error) => {
                 return Err(FeedbackClientError::Intake(format!(
                     "intake session unavailable: {error}"
@@ -104,6 +112,13 @@ pub fn is_unwritable_session_code(code: &str) -> bool {
             | "session_degraded_read_only"
             | "session_format_incompatible"
     )
+}
+
+/// Whether a daemon error code means another Bcode daemon owns the session right now, so this
+/// daemon can neither read its canonical storage nor write to it until that owner releases it.
+#[must_use]
+pub fn is_owned_elsewhere_session_code(code: &str) -> bool {
+    matches!(code, "session_active_elsewhere" | "session_database_locked")
 }
 
 async fn claim_new_intake_session(
@@ -158,6 +173,10 @@ pub async fn submit_to_intake(
         .await
         .map_err(|failure| match failure {
             SubmitFailure::Invalid(message) => FeedbackClientError::Invalid(message),
+            SubmitFailure::OwnedElsewhere(message) => FeedbackClientError::IntakeOwnedElsewhere {
+                session_id: session_id.to_string(),
+                message,
+            },
             SubmitFailure::Transient(message)
             | SubmitFailure::Refused(message)
             | SubmitFailure::Unwritable(message) => FeedbackClientError::Intake(message),
@@ -175,6 +194,8 @@ pub enum SubmitFailure {
     Refused(String),
     /// This Bcode cannot write the intake session; it uses storage features this build lacks.
     Unwritable(String),
+    /// Another Bcode daemon owns the intake session; it is usable here once that owner releases it.
+    OwnedElsewhere(String),
 }
 
 /// Submit `generation` of an item's delivery to the intake session as a follow-up turn.
@@ -216,6 +237,9 @@ pub async fn submit_generation(
         .map_err(|error| match error {
             ClientError::Server { code, message } if is_unwritable_session_code(&code) => {
                 SubmitFailure::Unwritable(message)
+            }
+            ClientError::Server { code, message } if is_owned_elsewhere_session_code(&code) => {
+                SubmitFailure::OwnedElsewhere(message)
             }
             error => SubmitFailure::Transient(format!("submitting to the intake session: {error}")),
         })? {

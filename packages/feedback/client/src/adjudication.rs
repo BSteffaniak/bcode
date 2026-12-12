@@ -113,9 +113,9 @@ pub async fn deliver_reports(
         }
         Err(failure) => {
             let (reason, retry) = match failure {
-                SubmitFailure::Transient(reason) | SubmitFailure::Unwritable(reason) => {
-                    (reason, true)
-                }
+                SubmitFailure::Transient(reason)
+                | SubmitFailure::Unwritable(reason)
+                | SubmitFailure::OwnedElsewhere(reason) => (reason, true),
                 SubmitFailure::Invalid(reason) | SubmitFailure::Refused(reason) => (reason, false),
             };
             let () = call(

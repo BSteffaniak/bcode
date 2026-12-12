@@ -40,8 +40,8 @@ pub use dispatch::{
 };
 pub use intake::{
     IntakeReceipt, SubmitFailure, ensure_intake_session, final_reply, intake_context,
-    is_unwritable_session_code, replace_intake_session, submit_generation, submit_to_intake,
-    turn_text, wait_for_reply,
+    is_owned_elsewhere_session_code, is_unwritable_session_code, replace_intake_session,
+    submit_generation, submit_to_intake, turn_text, wait_for_reply,
 };
 pub use reports::{clear_regression, detach_occurrence, merge, report, reports, stats, unmerge};
 pub use work::{
@@ -79,6 +79,14 @@ pub enum FeedbackClientError {
         /// The daemon's explanation, naming the missing features.
         message: String,
     },
+    /// Another Bcode daemon currently owns the intake session, so this daemon cannot use it.
+    #[error("intake session {session_id} is open in another Bcode daemon: {message}")]
+    IntakeOwnedElsewhere {
+        /// The stored intake session.
+        session_id: String,
+        /// The daemon's explanation.
+        message: String,
+    },
     /// A session working on feedback could not be created or started.
     #[error("{0}")]
     Work(String),
@@ -94,6 +102,7 @@ impl FeedbackClientError {
             Self::Invalid(_) => "invalid_request",
             Self::Intake(_) => "feedback_intake_failed",
             Self::IntakeIncompatible { .. } => "feedback_intake_incompatible",
+            Self::IntakeOwnedElsewhere { .. } => "feedback_intake_owned_elsewhere",
             Self::Work(_) => "feedback_work_failed",
         }
     }

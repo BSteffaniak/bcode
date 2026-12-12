@@ -18005,13 +18005,112 @@ async fn session_owner_record(
         .collect::<Vec<_>>();
     match matching.as_slice() {
         [record] => Ok(record.clone()),
-        [] => Err(CliError::InvalidArguments(format!(
-            "no verified live Bcode daemon owner was found for session {session_id}"
-        ))),
+        [] => Err(no_verified_session_owner(session_id)),
         _ => Err(CliError::InvalidArguments(format!(
             "session {session_id} has multiple verified daemon owners; refusing to target an arbitrary process"
         ))),
     }
+}
+
+const NO_VERIFIED_SESSION_OWNER: &str = "no verified live Bcode daemon owner was found";
+
+/// Holder classification for this build's daemon, verified through its pinned endpoint.
+const PINNED_ENDPOINT_VERIFIED: &str = "PinnedEndpointVerified";
+
+fn no_verified_session_owner(session_id: SessionId) -> CliError {
+    CliError::InvalidArguments(format!(
+        "{NO_VERIFIED_SESSION_OWNER} for session {session_id}"
+    ))
+}
+
+fn is_no_verified_session_owner(error: &CliError) -> bool {
+    matches!(error, CliError::InvalidArguments(message) if message.contains(NO_VERIFIED_SESSION_OWNER))
+}
+
+/// A live daemon whose identity was verified to hold a session's lease.
+struct VerifiedSessionOwner {
+    instance_id: String,
+    client: BcodeClient,
+}
+
+/// Resolve the verified live daemon that owns a session, for non-destructive requests.
+///
+/// The daemon registry is consulted first. A registry entry is disposable and can be missing for a
+/// daemon that is still running, so when it names no owner this falls back to the daemon on this
+/// build's own pinned endpoint: its executable, build, and state location are verified, and it
+/// counts as the owner only when every live lease record names its exact instance and pid.
+/// Destructive controls (`stop-owner`, `kill-owner`) do not use this fallback.
+async fn verified_session_owner(session_id: SessionId) -> Result<VerifiedSessionOwner, CliError> {
+    match session_owner_record(session_id).await {
+        Ok(record) => {
+            let endpoint = bcode_daemon_lifecycle::pinned_daemon_endpoint(&record)?;
+            let client = BcodeClient::new(endpoint)
+                .with_daemon_availability(DaemonAvailability::RequireRunning);
+            let status = client.server_status().await?;
+            if !daemon_status_matches(&record, &status.daemon) {
+                return Err(CliError::InvalidArguments(format!(
+                    "refusing to contact the owner of session {session_id} because its daemon identity changed"
+                )));
+            }
+            Ok(VerifiedSessionOwner {
+                instance_id: record.instance_id,
+                client,
+            })
+        }
+        Err(error) if is_no_verified_session_owner(&error) => {
+            pinned_endpoint_session_owner(session_id)
+                .await?
+                .ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The daemon on this build's pinned endpoint, when it is verifiably the session's sole owner.
+async fn pinned_endpoint_session_owner(
+    session_id: SessionId,
+) -> Result<Option<VerifiedSessionOwner>, CliError> {
+    let owners = bcode_session::lease::active_session_owners(
+        &bcode_config::default_session_store_dir(),
+        session_id,
+    )?;
+    if owners.is_empty() {
+        return Ok(None);
+    }
+    let Some((client, status)) = pinned_endpoint_daemon_status().await else {
+        return Ok(None);
+    };
+    Ok(
+        sole_lease_owner_instance(&owners, &status).map(|instance_id| VerifiedSessionOwner {
+            instance_id,
+            client,
+        }),
+    )
+}
+
+/// The running daemon on this build's pinned endpoint, with its identity verified against this
+/// executable and state location. Never starts a daemon.
+async fn pinned_endpoint_daemon_status() -> Option<(BcodeClient, bcode_ipc::DaemonStatus)> {
+    let client = BcodeClient::default_endpoint()
+        .with_request_timeout(Duration::from_secs(2))
+        .with_daemon_availability(DaemonAvailability::RequireRunning);
+    let status = client.verified_server_status().await.ok()?;
+    Some((client, status.daemon))
+}
+
+/// The daemon instance that holds every live lease record, when that is the given daemon.
+///
+/// Lease records from any other instance, or a record without an instance, make ownership
+/// ambiguous, so they yield no owner rather than an arbitrary one.
+fn sole_lease_owner_instance(
+    owners: &[bcode_session::lease::SessionLeaseOwner],
+    daemon: &bcode_ipc::DaemonStatus,
+) -> Option<String> {
+    let names_daemon = |owner: &bcode_session::lease::SessionLeaseOwner| {
+        owner.daemon_instance_id.as_deref() == Some(daemon.instance_id.as_str())
+            && daemon.pid == Some(owner.pid)
+    };
+    (!owners.is_empty() && owners.iter().all(names_daemon)).then(|| daemon.instance_id.clone())
 }
 
 const fn session_ownership_blocker_label(
@@ -18054,13 +18153,10 @@ fn session_ownership_release_message(
 }
 
 async fn release_session_owner(session_id: SessionId) -> Result<(), CliError> {
-    let record = session_owner_record(session_id).await?;
-    let endpoint = bcode_daemon_lifecycle::pinned_daemon_endpoint(&record)?;
-    let client =
-        BcodeClient::new(endpoint).with_daemon_availability(DaemonAvailability::RequireRunning);
+    let owner = verified_session_owner(session_id).await?;
     let message = session_ownership_release_message(
-        &record.instance_id,
-        client.release_session_ownership(session_id).await?,
+        &owner.instance_id,
+        owner.client.release_session_ownership(session_id).await?,
     )?;
     println!("{message}");
     Ok(())
@@ -18447,27 +18543,13 @@ async fn run_new_session_tui_in_shell(
 }
 
 async fn session_owner_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
-    let record = session_owner_record(session_id).await?;
-    let endpoint = bcode_daemon_lifecycle::pinned_daemon_endpoint(&record)?;
-    let client =
-        BcodeClient::new(endpoint).with_daemon_availability(DaemonAvailability::RequireRunning);
-    let status = client.server_status().await?;
-    if !daemon_status_matches(&record, &status.daemon) {
-        return Err(CliError::InvalidArguments(format!(
-            "refusing session read because daemon identity changed for session {session_id}"
-        )));
-    }
-    Ok(client)
+    Ok(verified_session_owner(session_id).await?.client)
 }
 
 async fn session_read_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
     match session_owner_client(session_id).await {
         Ok(client) => Ok(client),
-        Err(CliError::InvalidArguments(message))
-            if message.contains("no verified live Bcode daemon owner was found") =>
-        {
-            Ok(BcodeClient::default_endpoint())
-        }
+        Err(error) if is_no_verified_session_owner(&error) => Ok(BcodeClient::default_endpoint()),
         Err(error) => Err(error),
     }
 }
@@ -20998,7 +21080,7 @@ async fn collect_session_locked_diagnosis(
         .collect::<BTreeSet<_>>();
     let classified_records =
         bcode_daemon_lifecycle::classified_records(&bcode_config::default_state_dir()).await;
-    let holder_candidates = classified_records
+    let mut holder_candidates = classified_records
         .iter()
         .filter(|(_, _, classification)| {
             // Only verified-identity live daemons are reportable. Ambiguous or stale evidence must
@@ -21021,6 +21103,24 @@ async fn collect_session_locked_diagnosis(
             named_by_lease_record: lease_named_instance_ids.contains(&record.instance_id),
         })
         .collect::<Vec<_>>();
+    // A running daemon can be missing from the disposable registry. This build's own daemon is
+    // still verifiable through its pinned endpoint, so report it when no record already did.
+    if let Some((_, daemon)) = pinned_endpoint_daemon_status().await
+        && !holder_candidates
+            .iter()
+            .any(|candidate| candidate.daemon_instance_id == daemon.instance_id)
+    {
+        holder_candidates.push(SessionLockHolderCandidate {
+            namespace: daemon.namespace.clone(),
+            artifact_id: daemon.artifact_id.as_ref().map(ToString::to_string),
+            daemon_instance_id: daemon.instance_id.clone(),
+            pid: daemon.pid,
+            build_fingerprint: daemon.build_fingerprint.clone(),
+            storage_writer_epoch: daemon.storage_writer_epoch,
+            classification: PINNED_ENDPOINT_VERIFIED.to_owned(),
+            named_by_lease_record: lease_named_instance_ids.contains(&daemon.instance_id),
+        });
+    }
     Ok(SessionLockedDiagnosis {
         session_id,
         database_path: bcode_session::db::session_db_path(root, session_id),
@@ -27892,6 +27992,69 @@ mod web_command_tests {
         ));
     }
 
+    #[test]
+    fn pinned_daemon_owns_a_session_only_when_every_live_lease_names_its_instance_and_pid() {
+        let daemon = bcode_ipc::DaemonStatus {
+            namespace: "owner".to_owned(),
+            protocol_version: 15,
+            artifact_id: Some(bcode_ipc::ArtifactId::current()),
+            build_fingerprint: "build".to_owned(),
+            executable_digest: Some("digest".to_owned()),
+            storage_writer_epoch: Some(5),
+            state_location_id: Some(bcode_ipc::state_location_id()),
+            session_event_schema_version: Some(
+                bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            ),
+            pid: Some(42),
+            instance_id: "42-1".to_owned(),
+            started_at_unix_ms: 1,
+        };
+        let session_id = SessionId::new();
+        let lease = |token: &str, pid: u32, instance: Option<&str>| {
+            bcode_session::lease::SessionLeaseOwner {
+                schema_version: 3,
+                session_id,
+                lease_token: token.to_owned(),
+                pid,
+                storage_writer_epoch: Some(5),
+                daemon_namespace: Some("owner".to_owned()),
+                build_fingerprint: Some("build".to_owned()),
+                protocol_version: Some(15),
+                endpoint: None,
+                executable_path: None,
+                daemon_instance_id: instance.map(ToOwned::to_owned),
+                acquired_at_ms: 1,
+                last_seen_ms: 1,
+            }
+        };
+        let own = lease("own", 42, Some("42-1"));
+        let reentrant = lease("own-again", 42, Some("42-1"));
+
+        assert_eq!(
+            sole_lease_owner_instance(&[own.clone(), reentrant], &daemon).as_deref(),
+            Some("42-1")
+        );
+        // No lease, another instance in the same process, a reused pid, a record without an
+        // instance, or a second owner beside this daemon is never this daemon's ownership.
+        assert_eq!(sole_lease_owner_instance(&[], &daemon), None);
+        assert_eq!(
+            sole_lease_owner_instance(&[lease("other", 42, Some("process-42"))], &daemon),
+            None
+        );
+        assert_eq!(
+            sole_lease_owner_instance(&[lease("reused", 7, Some("42-1"))], &daemon),
+            None
+        );
+        assert_eq!(
+            sole_lease_owner_instance(&[lease("anonymous", 42, None)], &daemon),
+            None
+        );
+        assert_eq!(
+            sole_lease_owner_instance(&[own, lease("foreign", 9, Some("9-1"))], &daemon),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn destructive_server_commands_require_explicit_confirmation() {
         let unconfirmed = Cli::try_parse_from(["bcode", "server", "stop", "--force"])
@@ -28134,6 +28297,7 @@ mod web_command_tests {
                     "CurrentHealthy"
                         | "HistoricalExactResponsive"
                         | "HistoricalProcessVerifiedProtocolUnsupported"
+                        | PINNED_ENDPOINT_VERIFIED
                 ),
                 "unverified daemon evidence must not be reported as a holder: {}",
                 candidate.classification

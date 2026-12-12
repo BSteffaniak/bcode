@@ -1120,6 +1120,13 @@ artifact, instance id, pid, build fingerprint, writer epoch, classification, and
 record names it), without opening or mutating canonical storage. Only daemons with verified identity
 evidence are reported, so unverifiable ownership still fails closed.
 
+Daemon registry records are disposable and can be missing for a daemon that is still running. Owner
+resolution therefore also accepts the running daemon on the invoking build's own pinned endpoint,
+after verifying its executable, build, and state location, but only when every live lease record
+for the session names that daemon's exact instance id and pid. Diagnosis reports it as a
+`PinnedEndpointVerified` candidate. This fallback serves the non-destructive `release-owner` and
+owner-routed reads; `stop-owner` and `kill-owner` still require a verified registry record.
+
 ## Historical daemon record classification
 
 Daemon registry cleanup uses one conservative classification based on four independent facts:
