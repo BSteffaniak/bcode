@@ -48,6 +48,7 @@ pub use milestones::MilestonesConfig;
 pub use page::PageConfig;
 pub use permissions::PermissionsConfig;
 /// Versioned remembered startup choices and optional fallback support.
+pub mod preferences;
 pub mod startup;
 pub use judgement::{JudgementConfig, JudgementMode};
 

@@ -117,6 +117,8 @@ fn check_preset_keys(bytes: &[u8]) -> Result<(), String> {
     struct Keys {
         #[serde(default, rename = "presets", deserialize_with = "unique")]
         _presets: (),
+        #[serde(default, rename = "projects", deserialize_with = "unique")]
+        _projects: (),
     }
     fn unique<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
         struct Unique;
@@ -270,7 +272,7 @@ mod tests {
         (root, path)
     }
 
-    fn selection(model: &str) -> crate::StartupSelection {
+    fn selection(model: &str) -> crate::startup::StartupSelection {
         serde_json::from_value(serde_json::json!({
             "provider_plugin_id": "example.provider", "model_id": model
         }))

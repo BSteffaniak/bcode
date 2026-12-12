@@ -144,7 +144,7 @@ pub fn load_from(path: &Path) -> Result<Option<StartupSelection>, StartupStateEr
     Ok(state.selection)
 }
 
-fn validate(selection: &StartupSelection) -> Result<(), StartupStateError> {
+pub(crate) fn validate(selection: &StartupSelection) -> Result<(), StartupStateError> {
     let reference = |value: &str| {
         !value.is_empty()
             && value.len() <= 1024
