@@ -212,7 +212,9 @@ impl QuickProgram {
     fn footer_rows(&self, width: u16) -> Vec<Line> {
         let mut footer = Vec::new();
         if let Some(choice) = self.input.choices.get(self.selected) {
-            footer.extend(wrapped_rows(&choice.detail, width, self.theme.muted));
+            if !choice.detail.trim().is_empty() {
+                footer.extend(wrapped_rows(&choice.detail, width, self.theme.text));
+            }
             footer.extend(wrapped_rows(
                 &format!(
                     "{}: Use this and start",
@@ -221,13 +223,7 @@ impl QuickProgram {
                 width,
                 self.theme.focused,
             ));
-        } else if self.backend_selection {
-            footer.extend(wrapped_rows(
-                "No execution backend is selected.",
-                width,
-                self.theme.muted,
-            ));
-        } else {
+        } else if !self.backend_selection {
             footer.extend(wrapped_rows(
                 &format!(
                     "{}: Sign in / Add key",
@@ -237,7 +233,7 @@ impl QuickProgram {
                 self.theme.focused,
             ));
         }
-        if self.backend_selection {
+        if self.backend_selection || self.input.choices.is_empty() {
             footer.extend(wrapped_rows(
                 &format!(
                     "{}: Advanced",
@@ -257,11 +253,18 @@ impl QuickProgram {
                 self.theme.text,
             ));
         }
+        let navigation = if self.input.choices.len() > 1 {
+            format!(
+                "{}/{}: choose • ",
+                self.keymap.hint("quick_onboarding", "tui.control.up"),
+                self.keymap.hint("quick_onboarding", "tui.control.down")
+            )
+        } else {
+            String::new()
+        };
         footer.extend(wrapped_rows(
             &format!(
-                "{}/{}: choose • {}: Close",
-                self.keymap.hint("quick_onboarding", "tui.control.up"),
-                self.keymap.hint("quick_onboarding", "tui.control.down"),
+                "{navigation}{}: Close",
                 self.keymap.hint("quick_onboarding", "tui.control.cancel")
             ),
             width,
@@ -280,25 +283,36 @@ impl QuickProgram {
         }
         self.confirmation_visible = false;
         let width = self.area.width;
-        let mut header = wrapped_rows("Welcome to Bcode", width, self.theme.focused);
-        header.extend(wrapped_rows(
-            self.input
-                .recovery
-                .as_deref()
-                .unwrap_or(if self.backend_selection {
-                    "Choose how this conversation will execute."
-                } else {
-                    "Choose an account and model to start coding."
-                }),
-            width,
-            self.theme.text,
-        ));
-        if self.input.choices.is_empty() {
+        let title = if self.backend_selection {
+            "Execution backend"
+        } else if self.input.choices.is_empty() {
+            "Connect an account"
+        } else {
+            "Account and model"
+        };
+        let heading = if self.input.choices.len() > 1 {
+            format!(
+                "{title} • {} of {}",
+                self.selected + 1,
+                self.input.choices.len()
+            )
+        } else {
+            title.to_owned()
+        };
+        let mut header = wrapped_rows(&heading, width, self.theme.focused);
+        if let Some(recovery) = self
+            .input
+            .recovery
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        {
+            header.extend(wrapped_rows(recovery, width, self.theme.text));
+        } else if self.input.choices.is_empty() {
             header.extend(wrapped_rows(
                 if self.backend_selection {
-                    "No execution backend is available."
+                    "Open Advanced to configure a backend."
                 } else {
-                    "No usable account is available."
+                    "Sign in or add an API key, then choose a model."
                 },
                 width,
                 self.theme.text,
@@ -841,6 +855,37 @@ mod tests {
     }
 
     #[test]
+    fn recovery_keeps_caller_order_and_tracks_the_highlighted_account() {
+        let mut program = program();
+        program.input.recovery = Some("Review your account".into());
+        program.input.choices.push(QuickConnectionChoice {
+            label: program.input.choices[0].label.clone(),
+            detail: "Work account".into(),
+        });
+        for (position, detail, other) in [
+            ("1 of 2", "Ready", "Work account"),
+            ("2 of 2", "Work account", "Ready"),
+        ] {
+            let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 60, 14));
+            program.render(&mut PaintCx::new(&mut bmux_tui::frame::Frame::new(
+                &mut buffer,
+            )));
+            let text = (0..14)
+                .filter_map(|row| buffer.row_symbols(row))
+                .collect::<String>();
+            assert!(text.contains(position));
+            assert!(text.contains("Review your account"));
+            assert!(text.contains(detail));
+            assert!(!text.contains(other));
+            if program.selected == 0 {
+                program.key(KeyCode::Down);
+            }
+        }
+        assert_eq!(program.key(KeyCode::Enter), Lifecycle::Exit);
+        assert_eq!(program.outcome, QuickOnboardingOutcome::Selected(1));
+    }
+
+    #[test]
     fn no_account_visibly_offers_sign_in_without_implicitly_enrolling() {
         let mut program = program();
         program.input.choices.clear();
@@ -853,7 +898,11 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows.contains("Sign in / Add key"));
+        assert!(!rows.contains("Connect another"));
+        assert!(!rows.contains(": choose"));
         assert!(program.form.is_none());
+        assert_eq!(program.key(KeyCode::Enter), Lifecycle::Continue);
+        assert!(program.form.is_some());
     }
 
     #[test]
