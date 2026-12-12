@@ -294,35 +294,10 @@ async fn serve_managed_composer_scenario(
     }
 }
 
-#[tokio::test]
-async fn managed_composer_shared_actions_capture_then_dispatch_exact_uncertain_attempt() {
-    use bcode_harness_models::HarnessDeliveryState;
-    let (_socket, endpoint, listener) = private_queue_ipc_fixture();
-    let session_id = SessionId::new();
-    let backend = tokio::spawn(serve_managed_composer_scenario(
-        listener,
-        managed_composer_target(session_id),
-    ));
-    let client = BcodeClient::new(endpoint);
-    // Older callers without a captured native envelope fail closed instead of invoking a model.
-    assert!(
-        execute_session_view_action(
-            &client,
-            SessionViewAction::SubmitMessage {
-                submission_id: SubmissionId("legacy".into()),
-                session_id: Some(session_id),
-                launch_working_directory: None,
-                text: "must not execute".into(),
-                placement: PromptPlacement::FollowUp,
-                execution: Box::default(),
-            }
-        )
-        .await
-        .is_err()
-    );
+async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId) {
     // Without a selected turn, retain the input for the next turn rather than guessing a target.
     let untargeted = execute_session_view_action(
-        &client,
+        client,
         SessionViewAction::PrepareComposerSubmission {
             session_id,
             submission_id: "missing-turn".into(),
@@ -350,6 +325,35 @@ async fn managed_composer_shared_actions_capture_then_dispatch_exact_uncertain_a
         submission.placement,
         bcode_harness_models::HarnessPlacement::NextTurn
     );
+}
+
+#[tokio::test]
+async fn managed_composer_shared_actions_capture_then_dispatch_exact_uncertain_attempt() {
+    use bcode_harness_models::HarnessDeliveryState;
+    let (_socket, endpoint, listener) = private_queue_ipc_fixture();
+    let session_id = SessionId::new();
+    let backend = tokio::spawn(serve_managed_composer_scenario(
+        listener,
+        managed_composer_target(session_id),
+    ));
+    let client = BcodeClient::new(endpoint);
+    // Older callers without a captured native envelope fail closed instead of invoking a model.
+    assert!(
+        execute_session_view_action(
+            &client,
+            SessionViewAction::SubmitMessage {
+                submission_id: SubmissionId("legacy".into()),
+                session_id: Some(session_id),
+                launch_working_directory: None,
+                text: "must not execute".into(),
+                placement: PromptPlacement::FollowUp,
+                execution: Box::default(),
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_untargeted_steering(&client, session_id).await;
     let prepared = execute_session_view_action(
         &client,
         SessionViewAction::PrepareComposerSubmission {
