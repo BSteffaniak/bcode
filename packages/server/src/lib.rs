@@ -34009,8 +34009,8 @@ async fn invoke_optional_feature_service(
                 };
                 let response = match call.request {
                     ServiceBridgeRequest::InvokeService(request)
-                        if request.interface_id == bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID
-                            && request.route_id.as_deref() == Some(bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID)
+                        if request.interface_id == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
+                            && request.route_id.as_deref() == Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID)
                             && request.operation == "optional_judge" => {
                         let resolution = if call.cancellation.is_cancelled() {
                             ToolInvocationServiceResolution::Cancelled
@@ -35931,8 +35931,8 @@ fn server_workflow_judgement_resolution(
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> ToolInvocationServiceResolution {
     if request.route_id.as_deref()
-        != Some(bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID)
-        || request.interface_id != bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID
+        != Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID)
+        || request.interface_id != bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
     {
         return ToolInvocationServiceResolution::Unsupported;
     }
@@ -36215,7 +36215,7 @@ fn server_workflow_plugin_bridge_observed(
         ServiceBridgeRequest::InvokeService(request)
             if request.invocation_id == dispatch_identity
                 && request.interface_id
-                    == bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID =>
+                    == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID =>
         {
             Ok(ServiceBridgeResponse::Service(
                 server_workflow_judgement_resolution(
@@ -36574,8 +36574,9 @@ impl InvocationServiceRouter for ServerServiceRouter<'_> {
             if let Some(refusal) = managed_callback_route_refusal(route_id) {
                 return refusal;
             }
-            if route_id == bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID
-                && request.interface_id == bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID
+            if route_id == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
+                && request.interface_id
+                    == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
                 && request.operation == "optional_judge"
             {
                 let authenticated_scope = self
@@ -89694,8 +89695,8 @@ library = "libbcode_test_workflow_block.dylib"
         let request = || bcode_tool::ToolInvocationServiceRequest {
             invocation_id: "judgement-workflow".into(),
             request_id: "completion".into(),
-            route_id: Some(bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into()),
-            interface_id: bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into(),
+            route_id: Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
+            interface_id: bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
             operation: bcode_model::judgement::OP_WORKFLOW_JUDGE.into(),
             payload: serde_json::to_value(bcode_model::judgement::WorkflowJudgementRequest {
                 provider_plugin_id: "bcode.fake-provider".into(),

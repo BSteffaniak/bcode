@@ -565,9 +565,9 @@ async fn drive_service_bridge_owned<T>(
                 } else if let bcode_plugin_sdk::ServiceBridgeRequest::InvokeService(request) =
                     &bridge_call.request
                     && request.route_id.as_deref()
-                        == Some(bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID)
+                        == Some(bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID)
                     && request.interface_id
-                        == bcode_model::judgement::WORKFLOW_APPLICATION_INTERFACE_ID
+                        == bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
                     && request.operation == bcode_model::judgement::OP_OPTIONAL_JUDGE
                 {
                     let cancel = super::TurnCancelState::default();
@@ -980,8 +980,8 @@ mod tests {
                     bcode_tool::ToolInvocationServiceRequest {
                         invocation_id: "optional-test".into(),
                         request_id: "optional-test-request".into(),
-                        route_id: Some(judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into()),
-                        interface_id: judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into(),
+                        route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
+                        interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
                         operation: operation.into(),
                         payload: serde_json::json!({"feature":"recommendations",
                             "request":{"model_id":"jev-1.13.0","state":{"kind":"text","value":"bounded"},

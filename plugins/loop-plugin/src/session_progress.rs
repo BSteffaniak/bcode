@@ -273,8 +273,8 @@ fn query(
             bcode_tool::ToolInvocationServiceRequest {
                 invocation_id: identity.into(),
                 request_id: "session-progress".into(),
-                route_id: Some(judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into()),
-                interface_id: judgement::WORKFLOW_APPLICATION_INTERFACE_ID.into(),
+                route_id: Some(judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into()),
+                interface_id: judgement::JUDGEMENT_APPLICATION_INTERFACE_ID.into(),
                 operation: judgement::OP_OPTIONAL_JUDGE.into(),
                 payload,
             },
@@ -675,7 +675,7 @@ mod tests {
         };
         assert_eq!(
             request.interface_id,
-            judgement::WORKFLOW_APPLICATION_INTERFACE_ID
+            judgement::JUDGEMENT_APPLICATION_INTERFACE_ID
         );
         assert_eq!(request.operation, judgement::OP_OPTIONAL_JUDGE);
         let optional: OptionalRequest = serde_json::from_value(request.payload).unwrap();

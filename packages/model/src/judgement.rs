@@ -783,9 +783,9 @@ impl Default for OptionalOperationObservation {
     }
 }
 
-/// Host application service for bounded, non-conversational judgement from authorized workflow
-/// blocks. This is not a provider plugin interface and must not be routed to providers directly.
-pub const WORKFLOW_APPLICATION_INTERFACE_ID: &str = "bcode.judgement-application/v1";
+/// Host application service for bounded, non-conversational judgement from authorized plugins.
+/// This is not a provider plugin interface and must not be routed to providers directly.
+pub const JUDGEMENT_APPLICATION_INTERFACE_ID: &str = "bcode.judgement-application/v1";
 /// Evaluate one request through the application's catalog and credential resolution.
 pub const OP_WORKFLOW_JUDGE: &str = "judge";
 
