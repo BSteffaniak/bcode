@@ -2748,7 +2748,8 @@ pub trait ProviderRequestExtension: Serialize + DeserializeOwned {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderRequestContext {
     /// Explicit session account; host revalidates and materializes it at dispatch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Positional IPC requires the option discriminant even when no account is selected.
+    #[serde(default)]
     pub account_reference: Option<String>,
     #[serde(default)]
     pub model_profile: Option<String>,

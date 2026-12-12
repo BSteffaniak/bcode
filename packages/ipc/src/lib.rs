@@ -2016,6 +2016,7 @@ mod catalog_contract_tests {
         );
         let payload = serde_json::json!({
             "agent_id": "build", "provider_plugin_id": "provider",
+            "account_reference": "account",
             "requested_model_id": "alias", "effective_model_id": "concrete",
             "model_id": "compatibility", "reasoning_effort": "high",
             "reasoning_summary": "auto"
@@ -5229,7 +5230,7 @@ mod tests {
             "effective_model_id": "concrete", "model_id": "concrete",
             "display_name": "Model", "context_window": 128_000,
             "context_occupancy": null, "request_context_error": null,
-            "auth_profile": "work", "context_format_version": 1,
+            "account_reference": null, "auth_profile": "work", "context_format_version": 1,
             "compatibility_key": "format", "max_output_tokens": 8192,
             "reasoning": null, "reasoning_effort": "high", "reasoning_summary": "auto",
             "prompt_cache_mode": "auto", "conversation_reuse_mode": "auto",
@@ -7636,7 +7637,7 @@ mod tests {
 
     #[test]
     fn runtime_context_with_semantic_auth_round_trips() {
-        let request = Request::Hello {
+        let hello = |account_reference| Request::Hello {
             client_name: "test".to_string(),
             daemon_namespace: daemon_namespace(),
             artifact_id: Some(ArtifactId::current()),
@@ -7650,6 +7651,7 @@ mod tests {
                 selected_model_id: Some("model".to_string()),
                 requested_model_id: None,
                 provider_context: bcode_model::ProviderRequestContext {
+                    account_reference,
                     auth_profile: Some("openrouter".to_string()),
                     auth: Some(bcode_model::ProviderAuthContext {
                         profile: Some("openrouter".to_string()),
@@ -7697,10 +7699,12 @@ mod tests {
             }),
         };
 
-        let encoded = encode(&request).expect("request should encode");
-        let decoded: Request = decode(&encoded).expect("request should decode");
-
-        assert_eq!(decoded, request);
+        for account in [None, Some("account".to_owned())] {
+            let request = hello(account);
+            let encoded = encode(&request).expect("request should encode");
+            let decoded: Request = decode(&encoded).expect("request should decode");
+            assert_eq!(decoded, request);
+        }
     }
 
     #[test]

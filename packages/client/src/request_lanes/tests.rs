@@ -186,14 +186,15 @@ async fn session_model_writes_preserve_selection_and_surface_conflicts_without_r
     let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
     let session_id = bcode_session_models::SessionId::new();
     let server = tokio::spawn(async move {
-        let mut stream = listener.accept().await.unwrap();
-        let _ = handshake(&mut stream).await;
         for (revision, account, binding) in [
             (INITIAL, None, None),
             (INITIAL + 1, None, None),
             (INITIAL + 2, None, Some("connection")),
             (INITIAL + 3, Some("account"), None),
         ] {
+            // Revision reads and checked mutations each use a dedicated connection.
+            let mut stream = listener.accept().await.unwrap();
+            let _ = handshake(&mut stream).await;
             let read = crate::recv_envelope(&mut stream).await.unwrap();
             assert!(matches!(bcode_ipc::decode_request(&read.payload).unwrap(),
                 Request::SessionModelRevision { session_id: id } if id == session_id));
@@ -204,6 +205,9 @@ async fn session_model_writes_preserve_selection_and_surface_conflicts_without_r
             )
             .await
             .unwrap();
+            drop(stream);
+            let mut stream = listener.accept().await.unwrap();
+            let _ = handshake(&mut stream).await;
             let write = crate::recv_envelope(&mut stream).await.unwrap();
             assert_eq!(
                 bcode_ipc::decode_request(&write.payload).unwrap(),
@@ -233,7 +237,6 @@ async fn session_model_writes_preserve_selection_and_surface_conflicts_without_r
             .await
             .unwrap();
         }
-        assert!(crate::recv_envelope(&mut stream).await.is_err());
     });
     let client = BcodeClient::new(endpoint).with_request_timeout(Duration::from_secs(2));
     let provider = Some(String::from("provider"));
