@@ -173,6 +173,105 @@ async fn announce_idle_shutdown(stream: &mut bcode_ipc::LocalIpcStream) {
     let _ = crate::send_envelope(stream, &bcode_ipc::event_envelope(&event).unwrap()).await;
 }
 
+#[tokio::test]
+async fn session_model_writes_preserve_selection_and_surface_conflicts_without_retry() {
+    const INITIAL: u64 = 1 << 40;
+    let directory = tempfile::Builder::new()
+        .prefix("bcm-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket_dir = directory.path().join("private");
+    crate::ipc_test_support::create_socket_directory(&socket_dir).unwrap();
+    let endpoint = bcode_ipc::IpcEndpoint::unix_socket(socket_dir.join("model.sock"));
+    let listener = bcode_ipc::LocalIpcListener::bind(&endpoint).unwrap();
+    let session_id = bcode_session_models::SessionId::new();
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.unwrap();
+        let _ = handshake(&mut stream).await;
+        for (revision, account, binding) in [
+            (INITIAL, None, None),
+            (INITIAL + 1, None, None),
+            (INITIAL + 2, None, Some("connection")),
+            (INITIAL + 3, Some("account"), None),
+        ] {
+            let read = crate::recv_envelope(&mut stream).await.unwrap();
+            assert!(matches!(bcode_ipc::decode_request(&read.payload).unwrap(),
+                Request::SessionModelRevision { session_id: id } if id == session_id));
+            let response = Response::Ok(ResponsePayload::SessionModelRevision { revision });
+            crate::send_envelope(
+                &mut stream,
+                &bcode_ipc::response_envelope(read.request_id, &response).unwrap(),
+            )
+            .await
+            .unwrap();
+            let write = crate::recv_envelope(&mut stream).await.unwrap();
+            assert_eq!(
+                bcode_ipc::decode_request(&write.payload).unwrap(),
+                Request::SetSessionModelChecked {
+                    session_id,
+                    expected_revision: revision,
+                    provider_plugin_id: Some("provider".into()),
+                    model_id: "model".into(),
+                    account_reference: account.map(String::from),
+                    external_auth_binding: binding.map(String::from),
+                }
+            );
+            let response = if account.is_some() {
+                Response::Err(bcode_ipc::ErrorResponse::new(
+                    "revision_conflict",
+                    "stale revision",
+                ))
+            } else {
+                Response::Ok(ResponsePayload::SessionModelRevision {
+                    revision: revision + 1,
+                })
+            };
+            crate::send_envelope(
+                &mut stream,
+                &bcode_ipc::response_envelope(write.request_id, &response).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        assert!(crate::recv_envelope(&mut stream).await.is_err());
+    });
+    let client = BcodeClient::new(endpoint).with_request_timeout(Duration::from_secs(2));
+    let provider = Some(String::from("provider"));
+    let revision = client.session_model_revision(session_id).await.unwrap();
+    assert_eq!(revision, INITIAL);
+    let committed = client
+        .set_session_model_checked(
+            session_id,
+            revision,
+            provider.clone(),
+            "model".into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed, INITIAL + 1);
+    client
+        .set_session_model(session_id, provider.clone(), "model".into())
+        .await
+        .unwrap();
+    client
+        .set_session_model_with_connection(
+            session_id,
+            provider.clone(),
+            "model".into(),
+            Some("connection".into()),
+        )
+        .await
+        .unwrap();
+    let result = client
+        .set_session_model_with_account(session_id, provider, "model".into(), "account".into())
+        .await;
+    assert!(matches!(result, Err(ClientError::Server { code, .. }) if code == "revision_conflict"));
+    drop(client);
+    server.await.unwrap();
+}
+
 fn lifecycle_reply(request: Request, plans: &mut std::collections::BTreeSet<String>) -> Response {
     use bcode_provider_auth_models::{account_lifecycle::*, application::*};
     let payload = match request {

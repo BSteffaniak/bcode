@@ -157,7 +157,8 @@ const MAX_CHUNK_DATA_SIZE: usize = MAX_FRAME_PAYLOAD_SIZE / 2;
 /// views.
 /// Version 69 adds the runtime session permission mode: reading and setting it, and its live
 /// change event.
-pub const CURRENT_PROTOCOL_VERSION: u16 = 69;
+/// Version 70 adds session model revision reads and checked model writes.
+pub const CURRENT_PROTOCOL_VERSION: u16 = 70;
 
 /// Durable session-storage writer epoch expected by this IPC build.
 pub const CURRENT_SESSION_STORAGE_WRITER_EPOCH: u32 =
@@ -1160,6 +1161,19 @@ pub enum Request {
     },
     CompactSession {
         session_id: SessionId,
+    },
+    /// Read the current revision for a checked session model change.
+    SessionModelRevision {
+        session_id: SessionId,
+    },
+    /// Change the session model only if its revision still matches.
+    SetSessionModelChecked {
+        session_id: SessionId,
+        expected_revision: u64,
+        provider_plugin_id: Option<String>,
+        model_id: String,
+        account_reference: Option<String>,
+        external_auth_binding: Option<String>,
     },
     SetSessionModel {
         session_id: SessionId,
@@ -2702,6 +2716,10 @@ pub enum ResponsePayload {
     SessionCompacted {
         compacted: bool,
         message: String,
+    },
+    /// Current revision on read, or the resulting revision after a checked write.
+    SessionModelRevision {
+        revision: u64,
     },
     SessionModelSet,
     SessionModelStatus {
@@ -5043,7 +5061,8 @@ mod tests {
             panic!("typed discovery response");
         };
         assert_eq!(actual, page);
-        assert_eq!(CURRENT_PROTOCOL_VERSION, 69);
+        assert_eq!(CURRENT_PROTOCOL_VERSION, 70);
+        assert_ne!(ProtocolVersion(69), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(66), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(65), ProtocolVersion::current());
         assert_ne!(ProtocolVersion(56), ProtocolVersion::current());

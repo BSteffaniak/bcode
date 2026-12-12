@@ -6172,6 +6172,50 @@ impl BcodeClient {
         )
     }
 
+    /// Read the revision to supply to [`Self::set_session_model_checked`].
+    ///
+    /// # Errors
+    /// Returns an error on transport failure, daemon rejection or an unexpected response.
+    pub async fn session_model_revision(&self, session_id: SessionId) -> Result<u64, ClientError> {
+        match self
+            .send_request(Request::SessionModelRevision { session_id })
+            .await?
+        {
+            ResponsePayload::SessionModelRevision { revision } => Ok(revision),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
+    /// Set the model at the expected revision and return the resulting revision.
+    ///
+    /// # Errors
+    /// Returns conflicts without retrying. Also fails on transport errors, other daemon
+    /// rejections or an unexpected response.
+    pub async fn set_session_model_checked(
+        &self,
+        session_id: SessionId,
+        expected_revision: u64,
+        provider_plugin_id: Option<String>,
+        model_id: String,
+        account_reference: Option<String>,
+        external_auth_binding: Option<String>,
+    ) -> Result<u64, ClientError> {
+        match self
+            .send_request(Request::SetSessionModelChecked {
+                session_id,
+                expected_revision,
+                provider_plugin_id,
+                model_id,
+                account_reference,
+                external_auth_binding,
+            })
+            .await?
+        {
+            ResponsePayload::SessionModelRevision { revision } => Ok(revision),
+            _ => Err(ClientError::UnexpectedResponse),
+        }
+    }
+
     /// Set a session-specific model selection.
     ///
     /// # Errors
@@ -6201,18 +6245,17 @@ impl BcodeClient {
         model_id: String,
         external_auth_binding: Option<String>,
     ) -> Result<(), ClientError> {
-        match self
-            .send_request(Request::SetSessionModel {
-                session_id,
-                provider_plugin_id,
-                model_id,
-                external_auth_binding,
-            })
-            .await?
-        {
-            ResponsePayload::SessionModelSet => Ok(()),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
+        let revision = self.session_model_revision(session_id).await?;
+        self.set_session_model_checked(
+            session_id,
+            revision,
+            provider_plugin_id,
+            model_id,
+            None,
+            external_auth_binding,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Read a session's runtime permission mode.
@@ -6292,18 +6335,17 @@ impl BcodeClient {
         model_id: String,
         account_reference: String,
     ) -> Result<(), ClientError> {
-        match self
-            .send_request(Request::SetSessionModelWithAccount {
-                session_id,
-                provider_plugin_id,
-                model_id,
-                account_reference,
-            })
-            .await?
-        {
-            ResponsePayload::SessionModelSet => Ok(()),
-            _ => Err(ClientError::UnexpectedResponse),
-        }
+        let revision = self.session_model_revision(session_id).await?;
+        self.set_session_model_checked(
+            session_id,
+            revision,
+            provider_plugin_id,
+            model_id,
+            Some(account_reference),
+            None,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Apply/read account routing bound to this session's effective configuration.

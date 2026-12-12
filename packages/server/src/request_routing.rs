@@ -923,6 +923,17 @@ pub enum CoreRuntimeRequest {
         session_id: SessionId,
         mode: bcode_session_models::TurnPermissionMode,
     },
+    SessionModelRevision {
+        session_id: SessionId,
+    },
+    SetSessionModelChecked {
+        session_id: SessionId,
+        expected_revision: u64,
+        provider_plugin_id: Option<String>,
+        model_id: String,
+        account_reference: Option<String>,
+        external_auth_binding: Option<String>,
+    },
     SetSessionModelWithAccount {
         session_id: SessionId,
         provider_plugin_id: Option<String>,
@@ -2030,6 +2041,26 @@ impl RoutedRequest {
             Request::ProviderAccountModels => {
                 Self::CoreRuntime(Box::new(CoreRuntimeRequest::ProviderAccountModels))
             }
+            Request::SessionModelRevision { session_id } => {
+                Self::CoreRuntime(Box::new(CoreRuntimeRequest::SessionModelRevision {
+                    session_id,
+                }))
+            }
+            Request::SetSessionModelChecked {
+                session_id,
+                expected_revision,
+                provider_plugin_id,
+                model_id,
+                account_reference,
+                external_auth_binding,
+            } => Self::CoreRuntime(Box::new(CoreRuntimeRequest::SetSessionModelChecked {
+                session_id,
+                expected_revision,
+                provider_plugin_id,
+                model_id,
+                account_reference,
+                external_auth_binding,
+            })),
             Request::SetSessionModelWithAccount {
                 session_id,
                 provider_plugin_id,
