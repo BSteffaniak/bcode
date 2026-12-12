@@ -238,6 +238,10 @@ impl ModelCatalog {
 
     /// Look up display metadata only for the exact normalized target. Never infer a
     /// provider from catalog order when a saved choice follows the application default.
+    #[expect(
+        clippy::must_use_candidate,
+        reason = "Option already signals absence to callers"
+    )]
     pub fn find_account(
         &self,
         provider: Option<&str>,
