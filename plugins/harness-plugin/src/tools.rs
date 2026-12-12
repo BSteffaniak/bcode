@@ -77,10 +77,11 @@ fn delegate_description(native: bool, instances: Option<&str>) -> String {
 
 fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefinition> {
     let mut delegate_properties = json!({
-        "instance_id": {"type":"string", "description": if native {
-            "\"bcode\" for a Bcode child, or a configured external agent instance; omit for the default."
-        } else {
-            "Configured instance reference; omit for the default."
+        "instance_id": {"type":"string", "description": match (native, instances) {
+            (true, Some(_)) => "\"bcode\" for a Bcode child, or a configured external agent instance; omit for the default.",
+            // Never invite external agent names when none are configured.
+            (true, None) => "Omit for a Bcode child. No external agents are configured, so \"bcode\" is the only target.",
+            (false, _) => "Configured instance reference; omit for the default.",
         }},
         "prompt": {"type":"string", "description":"Complete, standalone task for the child."},
     });
@@ -236,7 +237,8 @@ const fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> &
 ///
 /// # Errors
 ///
-/// * Native-only options for an external target, or a disabled native target.
+/// * An external target that is not configured, native-only options for an external
+///   target, or a disabled native target.
 fn delegates_natively(
     config: &Value,
     native: crate::native::NativeSettings,
@@ -252,6 +254,20 @@ fn delegates_natively(
     };
     if native_target && !native.enabled {
         return Err("Bcode child delegation is disabled".into());
+    }
+    // An unknown target is the real reason a call fails; report it before option checks.
+    if !native_target {
+        let configured = crate::configuration::catalog_value(config)
+            .is_ok_and(|catalog| !catalog.instances.is_empty());
+        if !configured {
+            return Err(if native.enabled {
+                "no external coding agent instance is configured; omit instance_id for a Bcode child"
+            } else {
+                "no external coding agent instance is configured"
+            }
+            .into());
+        }
+        crate::delegation::resolve_instance(config, input.instance_id.as_deref())?;
     }
     if !native_target && !input.native_options().is_empty() {
         return Err("title, agent, model, cwd, worktree, permissions and cancel_with_turn apply only to Bcode children (instance_id \"bcode\")".into());
@@ -721,6 +737,68 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn delegate_definition(config: &Value) -> ToolDefinition {
+        definitions(config)
+            .into_iter()
+            .find(|definition| definition.name == crate::delegation::DELEGATE_TOOL)
+            .unwrap()
+    }
+
+    #[test]
+    fn delegate_schema_offers_only_bcode_without_external_agents() {
+        let delegate = delegate_definition(&Value::Null);
+        let instance_id = delegate.input_schema["properties"]["instance_id"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !instance_id.contains("external agent instance"),
+            "{instance_id}"
+        );
+        assert!(
+            instance_id.contains("\"bcode\" is the only target"),
+            "{instance_id}"
+        );
+        let external = json!({"enabled":true, "default_instance":"claude", "instances":{"claude":{
+            "enabled":true, "instance":{"instance_id":"claude","plugin_id":"bcode.claude-code",
+            "executable":"/explicit/claude","config_namespace":"/isolated",
+            "auth":{"provider_id":"claude-code","profile":"native","credential_namespace":"/isolated",
+            "custody":"native_managed"}}}}});
+        let delegate = delegate_definition(&external);
+        assert!(
+            delegate.input_schema["properties"]["instance_id"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("configured external agent instance")
+        );
+    }
+
+    #[test]
+    fn unconfigured_external_targets_are_reported_before_native_options() {
+        let native = crate::native::NativeSettings::default();
+        let error = delegates_natively(
+            &Value::Null,
+            native,
+            &delegate_input(json!({"prompt":"t","instance_id":"claude","title":"bg","permissions":"always_ask"})),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "no external coding agent instance is configured; omit instance_id for a Bcode child"
+        );
+        let external = json!({"enabled":true, "default_instance":"claude", "instances":{"claude":{
+            "enabled":true, "instance":{"instance_id":"claude","plugin_id":"bcode.claude-code",
+            "executable":"/explicit/claude","config_namespace":"/isolated",
+            "auth":{"provider_id":"claude-code","profile":"native","credential_namespace":"/isolated",
+            "custody":"native_managed"}}}}});
+        let error = delegates_natively(
+            &external,
+            native,
+            &delegate_input(json!({"prompt":"t","instance_id":"codex","title":"bg"})),
+        )
+        .unwrap_err();
+        assert_eq!(error, "external agent instance \"codex\" is not configured");
     }
 
     #[test]
