@@ -34,6 +34,7 @@ pub mod edit;
 pub mod execution;
 pub mod external_notices;
 pub mod host_environment;
+mod invocation_selection;
 pub mod model_choices;
 pub use execution::{ExecutionConfig, ExecutionPreference};
 pub mod bypass_confirmation;
@@ -10504,6 +10505,7 @@ pub fn load_composed_config_value_with_overrides(
     let raw = merged_raw_config_value_with_overrides(&default_config_paths(), overrides)?;
     let (mut resolved, _resolution) = resolve_composed_config_value(&raw)?;
     contexts::apply_profile_override(&mut resolved, overrides)?;
+    invocation_selection::apply(&mut resolved, overrides)?;
     Ok(resolved)
 }
 
@@ -10568,7 +10570,11 @@ fn load_config_reporting_startup_fallback(
         let raw = merged_raw_config_value_with_overrides(paths, overrides)?;
         let (mut resolved, _resolution) = resolve_composed_config_value(&raw)?;
         contexts::apply_profile_override(&mut resolved, overrides)?;
+        let invocation = invocation_selection::apply(&mut resolved, overrides)?;
         let mut config = validate_config_value(resolved, "composed config")?;
+        if let Some(selection) = invocation {
+            selection.validate(&config, environment)?;
+        }
         // Optional domain damage does not block core startup. Onboarding inspects the typed
         // startup::load API and must obtain explicit repair before replacing invalid bytes.
         let applied = preferences::apply(&mut config, overrides, environment);

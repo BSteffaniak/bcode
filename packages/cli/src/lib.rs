@@ -843,9 +843,13 @@ fn config_override_from_matches(
 ) -> Option<bcode_config::ConfigOverrideGuard> {
     let context = matches.get_one::<String>("context");
     let profile = matches.get_one::<String>("profile");
+    let model = matches.get_one::<String>("model");
+    let account = matches.get_one::<String>("account");
     let request_timeout_secs = matches.get_one::<u64>("request_timeout_secs");
     let config_only = matches.get_one::<PathBuf>("config_only");
     if profile.is_none()
+        && model.is_none()
+        && account.is_none()
         && request_timeout_secs.is_none()
         && context.is_none()
         && config_only.is_none()
@@ -855,6 +859,20 @@ fn config_override_from_matches(
     let mut override_toml = String::new();
     if let Some(profile) = profile {
         override_toml.push_str(&bcode_config::model_profile_override_toml(profile));
+    }
+    if model.is_some() || account.is_some() {
+        override_toml.push_str("[invocation_selection]\n");
+    }
+    for (key, value) in [("model_id", model), ("auth_profile", account)] {
+        if let Some(value) = value {
+            use std::fmt::Write as _;
+            writeln!(
+                override_toml,
+                "{key} = {}",
+                toml::Value::String(value.clone())
+            )
+            .expect("writing to string should not fail");
+        }
     }
     if let Some(timeout) = request_timeout_secs {
         use std::fmt::Write as _;
@@ -5459,6 +5477,12 @@ struct Cli {
     /// Select a model profile from configuration for this client connection.
     #[arg(long, value_name = "MODEL_PROFILE")]
     profile: Option<String>,
+    /// Override the selected provider's model ID or alias for this invocation.
+    #[arg(long, value_name = "MODEL", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    model: Option<String>,
+    /// Pin a declared auth profile in the selected context; disables pool fallback.
+    #[arg(long, value_name = "ACCOUNT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    account: Option<String>,
     /// Override the local client/daemon IPC request timeout in seconds.
     #[arg(
         long,
@@ -34057,6 +34081,57 @@ mod client_timeout_cli_tests {
         std::fs::remove_file(config).expect("remove config");
         assert!(bcode_config::load_config().is_err());
         drop(guard);
+    }
+
+    #[test]
+    fn invocation_overrides_use_only_host_arguments_and_round_trip_context() {
+        let _lock = CONFIG_OVERRIDE_LOCK.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let raw = r#"
+[contexts.entries.work.model.profiles.fast]
+provider_plugin_id = 'example.provider'
+model_id = 'original'
+auth_pool = 'shared'
+[contexts.entries.work.model.aliases.quick]
+model_id = 'resolved'
+[contexts.entries.work.auth.profiles.mine]
+backend = 'sshenv'
+owner_plugin_id = 'example.provider'
+[contexts.entries.work.auth.pools.shared]
+profiles = ['mine']
+"#;
+        std::fs::write(&path, raw).unwrap();
+        let args = [
+            "bcode",
+            "--config-only",
+            path.to_str().unwrap(),
+            "--context=work",
+            "--profile",
+            "fast",
+            "--model=quick",
+            "--account",
+            "mine",
+            "plugin-command",
+            "--model=other",
+            "--account=other",
+        ];
+        let matches = super::plugin_cli::selection_matches(args.map(Into::into)).unwrap();
+        let _guard = config_override_from_matches(&matches).unwrap();
+        let config = bcode_config::load_config_from_paths_with_environment(
+            &[],
+            &bcode_config::ConfigEnvironmentSnapshot::isolated(root.path()),
+        )
+        .unwrap();
+        let decoded = bcode_config::decode_effective_config(
+            &bcode_config::encode_effective_config(&config).unwrap(),
+        )
+        .unwrap();
+        let target = decoded.resolved_model_profile("fast").unwrap();
+        assert_eq!(target.model_id.as_deref(), Some("resolved"));
+        assert_eq!(target.auth_profile.as_deref(), Some("ctx-4-work-mine"));
+        assert!(target.auth_pool.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), raw);
     }
 
     #[test]

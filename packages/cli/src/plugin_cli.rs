@@ -118,7 +118,14 @@ pub fn selection_matches(
     let argv = argv.into_iter().collect::<Vec<_>>();
     let mut command = crate::root_command();
     command.build();
-    let ids = ["context", "profile", "request_timeout_secs", "config_only"];
+    let ids = [
+        "context",
+        "profile",
+        "model",
+        "account",
+        "request_timeout_secs",
+        "config_only",
+    ];
     let arguments = command
         .get_arguments()
         .filter(|arg| ids.contains(&arg.get_id().as_str()))
