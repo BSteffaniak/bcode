@@ -680,6 +680,7 @@ async fn managed_slash_command(
                     },
                     &message,
                     super::slash_registry::SlashResolution::Builtin(command),
+                    None,
                 )
                 .await;
             }
@@ -740,6 +741,7 @@ async fn managed_slash_command(
                     },
                     &message,
                     super::slash_registry::SlashResolution::Builtin(command),
+                    None,
                 )
                 .await
             }
@@ -1068,6 +1070,8 @@ pub enum TuiEffect {
     },
     /// Execute a resolved slash command without terminal navigation.
     ExecuteSlashCommand {
+        /// Window-local review shared only by its slash effects.
+        preset_import: std::sync::Arc<super::preset_import::Pending>,
         /// Current session.
         session_id: Option<SessionId>,
         /// Working directory context.
@@ -3063,6 +3067,7 @@ impl TuiEffect {
                 current_agent_id,
                 reasoning_display_mode,
                 reasoning_visible,
+                ..
             } if owner == Some(session_id) => {
                 Box::pin(managed_slash_command(
                     &commands,
@@ -3561,6 +3566,7 @@ impl TuiEffect {
                 reasoning_display_mode,
                 reasoning_visible,
                 message,
+                preset_import,
             } => {
                 let result = match super::slash_registry::resolve(&client, &message).await {
                     Ok(resolution) => {
@@ -3575,6 +3581,7 @@ impl TuiEffect {
                             },
                             &message,
                             resolution,
+                            Some(&preset_import),
                         )
                         .await
                     }

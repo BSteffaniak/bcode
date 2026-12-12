@@ -3086,6 +3086,7 @@ impl BcodeRuntimeModel {
                     .to_path_buf();
                 self.chat
                     .replace_effect(super::effects::TuiEffect::ExecuteSlashCommand {
+                        preset_import: self.loop_state.preset_import.clone(),
                         session_id: self.chat.attached_session_id(),
                         working_directory,
                         current_agent_id: self.chat.app.current_agent_id().to_owned(),

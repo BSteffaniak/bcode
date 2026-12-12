@@ -22,6 +22,8 @@ pub struct SlashExecutionContext<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlashCommandOutcome {
+    /// Local-only preset review; never append account references to session history.
+    PresetImport(String),
     /// Command was handled in-place.
     Handled(String),
     /// Execute a plugin-owned slash command.
@@ -771,9 +773,20 @@ pub async fn execute_resolved(
     context: SlashExecutionContext<'_>,
     message: &str,
     resolution: slash_registry::SlashResolution,
+    preset_import: Option<&super::preset_import::Pending>,
 ) -> Result<SlashCommandOutcome, bcode_client::ClientError> {
     let parts = message.split_whitespace().collect::<Vec<_>>();
     let outcome = match resolution {
+        slash_registry::SlashResolution::Builtin(command)
+            if command.id() == slash_registry::BuiltinCommandId::PresetImport =>
+        {
+            Ok(SlashCommandOutcome::PresetImport(
+                preset_import.map_or_else(
+                    || "Preset import unavailable in this conversation.".into(),
+                    |pending| pending.execute(message, session_id),
+                ),
+            ))
+        }
         slash_registry::SlashResolution::Builtin(command) => {
             execute_builtin(client, session_id, context, message, &parts, command.id()).await
         }
@@ -1202,6 +1215,32 @@ mod tests {
         assert_eq!(
             format_unix_timestamp_utc(1_735_689_600),
             "2025-01-01T00:00:00Z"
+        );
+    }
+
+    #[tokio::test]
+    async fn preset_import_is_a_local_review_not_a_model_switch() {
+        let client = BcodeClient::default_endpoint();
+        let message = "/preset-import cancel";
+        let resolution = slash_registry::resolve(&client, message).await.unwrap();
+        let pending = crate::preset_import::Pending::default();
+        let outcome = execute_resolved(
+            &client,
+            None,
+            SlashExecutionContext {
+                working_directory: std::path::Path::new("."),
+                current_agent_id: "build",
+                reasoning_display_mode: bcode_config::TuiThinkingMode::All,
+                reasoning_visible: true,
+            },
+            message,
+            resolution,
+            Some(&pending),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, SlashCommandOutcome::PresetImport(text) if text.contains("discarded"))
         );
     }
 

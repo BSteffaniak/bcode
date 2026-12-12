@@ -25,6 +25,7 @@ pub enum BuiltinCommandId {
     Model,
     ModelStatus,
     ModelDefaults,
+    PresetImport,
     AuthPool,
     Provider,
     Context,
@@ -254,6 +255,21 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
             "/model-defaults",
             "Inspect defaults for new sessions"
         )],
+    },
+    BuiltinCommandSpec {
+        id: BuiltinCommandId::PresetImport,
+        names: &["preset-import"],
+        completions: &[
+            completion!(
+                "/preset-import active ",
+                "Review the configured target as a named preset"
+            ),
+            completion!(
+                "/preset-import profile ",
+                "Review a model profile as a named preset"
+            ),
+            completion!("/preset-import cancel", "Discard the pending preset review"),
+        ],
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::AuthPool,

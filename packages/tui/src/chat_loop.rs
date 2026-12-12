@@ -421,6 +421,7 @@ pub struct ChatLoopState {
     palette: Option<BmuxCommandPalette>,
     pub(crate) composer_interaction: super::composer_interaction::ComposerInteraction,
     slash_palette: Option<slash_palette::SlashPalette>,
+    pub(crate) preset_import: std::sync::Arc<super::preset_import::Pending>,
     slash_completion: slash_palette::SlashCompletionState,
     xray_inspectors: super::xray_inspectors::Inspectors,
     foreground_client: Option<BcodeClient>,
@@ -539,6 +540,7 @@ impl ChatLoopState {
             palette: None,
             slash_palette: None,
             composer_interaction: super::composer_interaction::ComposerInteraction::default(),
+            preset_import: std::sync::Arc::default(),
             slash_completion: slash_palette::SlashCompletionState::default(),
             managed_commands,
             managed_generation: None,
@@ -5070,6 +5072,7 @@ fn apply_root_slash_command_outcome(
                 chat.app.set_status("Native composer placement selected; ordinary Send uses it. /native composer next or /native composer steer <native-turn>".into());
             }
         }
+        SlashCommandOutcome::PresetImport(text) => chat.app.push_ephemeral_system_plain(text),
         SlashCommandOutcome::Handled(status) => chat.app.set_status(status),
         SlashCommandOutcome::SystemMarkdown(text) => chat.append_durable_presentation_note(
             "bcode.host",

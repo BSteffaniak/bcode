@@ -78,6 +78,7 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::AuthPool
         | BuiltinCommandId::ModelStatus
         | BuiltinCommandId::ModelDefaults
+        | BuiltinCommandId::PresetImport
         | BuiltinCommandId::Provider
         | BuiltinCommandId::Context
         | BuiltinCommandId::Cwd

@@ -99,6 +99,7 @@ impl ShellEffects {
             reasoning_display_mode,
             reasoning_visible,
             message,
+            preset_import,
         }) = self.slash.take()
         else {
             panic!("the scenario ran no slash command");
@@ -118,6 +119,7 @@ impl ShellEffects {
                 },
                 &message,
                 resolution,
+                Some(&preset_import),
             )
             .await
         });
