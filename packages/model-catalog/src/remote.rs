@@ -4,8 +4,10 @@ use crate::{Error, Result, merge_live_snapshots, stamp_missing_pricing_revisions
 use bcode_model_catalog_models::{
     CatalogDocument, LiveCatalogSnapshot, LiveModelMetadata, ModelCatalogEntry, ProviderCatalog,
 };
+use reqwest::{StatusCode, header};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -112,6 +114,7 @@ impl RemoteCatalogClient {
     /// Returns an error if the HTTP client cannot be constructed.
     pub fn new(options: RemoteCatalogOptions) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(options.timeout)
             .user_agent(concat!("bcode/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -122,14 +125,7 @@ impl RemoteCatalogClient {
     /// Inspect a cached catalog without performing network I/O.
     #[must_use]
     pub fn inspect_cached_catalog(&self) -> CachedValue<CatalogDocument> {
-        self.inspect_cache("catalog.json")
-    }
-
-    fn inspect_cache<T>(&self, cache_name: &str) -> CachedValue<T>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let path = self.options.cache_dir.join(cache_name);
+        let path = self.options.cache_dir.join("catalog.json");
         if self.options.disabled {
             return CachedValue {
                 value: None,
@@ -150,7 +146,7 @@ impl RemoteCatalogClient {
                 path,
             };
         };
-        let state = if age <= self.options.fresh_for {
+        let state = if age <= self.options.fresh_for.min(self.options.max_stale) {
             CatalogCacheState::Fresh
         } else if age <= self.options.max_stale {
             CatalogCacheState::Stale
@@ -165,7 +161,7 @@ impl RemoteCatalogClient {
                 path,
             };
         }
-        match read_cached_json(&path) {
+        match self.read_catalog().map(|cache| cache.document) {
             Ok(value) => CachedValue {
                 value: Some(value),
                 state,
@@ -187,7 +183,9 @@ impl RemoteCatalogClient {
     ///
     /// Returns an error if no usable cache exists or cached JSON is invalid.
     pub fn cached_catalog(&self) -> Result<CatalogDocument> {
-        self.read_usable_cache("catalog.json")
+        self.inspect_cached_catalog()
+            .value
+            .ok_or_else(|| unavailable("no usable catalog cache"))
     }
 
     /// Read a cached provider-live snapshot without performing network I/O.
@@ -196,34 +194,131 @@ impl RemoteCatalogClient {
     ///
     /// Returns an error if no usable cache exists or cached JSON is invalid.
     pub fn cached_live_snapshot(&self, provider_id: &str) -> Result<LiveCatalogSnapshot> {
-        self.read_usable_cache(&format!("live-{provider_id}.json"))
+        check_provider(provider_id)?;
+        let path = self
+            .options
+            .cache_dir
+            .join(format!("live-{provider_id}.json"));
+        if self.options.disabled || !cache_is_usable_stale(&path, self.options.max_stale) {
+            return Err(unavailable("no usable live cache"));
+        }
+        decode_live(&read_cache(&path)?, provider_id)
     }
 
-    fn read_usable_cache<T>(&self, cache_name: &str) -> Result<T>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        if self.options.disabled {
-            return Err(Error::RemoteCatalog(
-                "remote model catalog is disabled".to_string(),
-            ));
+    fn read_catalog(&self) -> Result<CachedCatalog> {
+        let cache: CachedCatalog =
+            serde_json::from_slice(&read_cache(&self.options.cache_dir.join("catalog.json"))?)
+                .map_err(Error::Json)?;
+        // Legacy catalog.json documents have no validators. They remain readable offline,
+        // but can never justify a conditional request.
+        if let Some(http) = &cache.http
+            && http.url != self.catalog_url()?.as_str()
+        {
+            return Err(unavailable("catalog cache endpoint changed"));
         }
-        let path = self.options.cache_dir.join(cache_name);
-        if !cache_is_usable_stale(&path, self.options.max_stale) {
-            return Err(Error::RemoteCatalog(
-                "no usable remote model catalog cache".to_string(),
-            ));
+        check_catalog(&cache.document)?;
+        Ok(cache)
+    }
+
+    fn catalog_url(&self) -> Result<reqwest::Url> {
+        self.endpoint("/api/v1/catalog")
+    }
+
+    fn endpoint(&self, path: &str) -> Result<reqwest::Url> {
+        let url = reqwest::Url::parse(&format!(
+            "{}{path}",
+            self.options.base_url.trim_end_matches('/')
+        ))
+        .map_err(|_| unavailable("invalid catalog endpoint"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(unavailable("expected a public catalog endpoint"));
         }
-        read_cached_json(&path)
+        Ok(url)
     }
 
     /// Fetch the merged remote catalog, using a bounded cache fallback.
     ///
     /// # Errors
     ///
-    /// Returns an error if no usable remote response or cache entry is available.
+    /// Returns an error if neither the endpoint nor the cache supplies usable metadata.
     pub async fn fetch_catalog(&self) -> Result<CatalogDocument> {
-        self.fetch_json("catalog.json", "/api/v1/catalog").await
+        if self.options.disabled {
+            return Err(unavailable("remote model catalog is disabled"));
+        }
+        if cache_is_fresh(
+            &self.options.cache_dir.join("catalog.json"),
+            self.options.fresh_for.min(self.options.max_stale),
+        ) && let Ok(document) = self.cached_catalog()
+        {
+            return Ok(document);
+        }
+        self.refresh_catalog()
+            .await
+            .or_else(|error| self.cached_catalog().map_err(|_| error))
+    }
+
+    /// Revalidate the catalog even if fresh. Never report offline reuse as a refresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when disabled, revalidation fails, or the cache cannot be published.
+    pub async fn refresh_catalog(&self) -> Result<CatalogDocument> {
+        if self.options.disabled {
+            return Err(unavailable("remote model catalog is disabled"));
+        }
+        let url = self.catalog_url()?;
+        let mut request = self.http.get(url.clone());
+        let cached = self.read_catalog().ok();
+        let mut conditional = false;
+        if let Some(http) = cached.as_ref().and_then(|cache| cache.http.as_ref()) {
+            for (name, value) in [
+                (header::IF_NONE_MATCH, &http.etag),
+                (header::IF_MODIFIED_SINCE, &http.modified),
+            ] {
+                if let Some(value) = value.as_deref().filter(|value| valid_validator(value)) {
+                    request = request.header(name, value);
+                    conditional = true;
+                }
+            }
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| unavailable("catalog request failed"))?;
+        let mut http = Validators::new(url, response.headers());
+        let document = if response.status() == StatusCode::NOT_MODIFIED && conditional {
+            // Use exactly the representation whose validators were sent, not a second disk read.
+            let cache = cached.ok_or_else(|| unavailable("missing conditional cache"))?;
+            if let Some(previous) = cache.http {
+                if let (Some(sent), Some(received)) = (&previous.etag, &http.etag)
+                    && sent.trim_start_matches("W/") != received.trim_start_matches("W/")
+                {
+                    return Err(unavailable("catalog validator mismatch"));
+                }
+                http.etag = http.etag.or(previous.etag);
+                http.modified = http.modified.or(previous.modified);
+            }
+            cache.document
+        } else {
+            let document = serde_json::from_slice(&bounded_body(response).await?)
+                .map_err(|_| unavailable("invalid catalog JSON"))?;
+            check_catalog(&document)?;
+            document
+        };
+        let cache = CachedCatalog {
+            document,
+            http: Some(http),
+        };
+        publish(
+            &self.options.cache_dir.join("catalog.json"),
+            &serde_json::to_vec(&cache).map_err(Error::Json)?,
+        )?;
+        Ok(cache.document)
     }
 
     /// Fetch a provider live snapshot, using a bounded cache fallback.
@@ -232,65 +327,170 @@ impl RemoteCatalogClient {
     ///
     /// Returns an error if no usable remote response or cache entry is available.
     pub async fn fetch_live_snapshot(&self, provider_id: &str) -> Result<LiveCatalogSnapshot> {
-        self.fetch_json(
-            &format!("live-{provider_id}.json"),
-            &format!("/api/v1/live/{provider_id}"),
-        )
-        .await
-    }
-
-    async fn fetch_json<T>(&self, cache_name: &str, path: &str) -> Result<T>
-    where
-        T: serde::de::DeserializeOwned,
-    {
         if self.options.disabled {
-            return Err(Error::RemoteCatalog(
-                "remote model catalog is disabled".to_string(),
-            ));
+            return Err(unavailable("remote model catalog is disabled"));
         }
-
-        let cache_path = self.options.cache_dir.join(cache_name);
-        if cache_is_fresh(&cache_path, self.options.fresh_for) {
-            return read_cached_json(&cache_path);
+        check_provider(provider_id)?;
+        let path = self
+            .options
+            .cache_dir
+            .join(format!("live-{provider_id}.json"));
+        if cache_is_fresh(&path, self.options.fresh_for)
+            && let Ok(snapshot) = self.cached_live_snapshot(provider_id)
+        {
+            return Ok(snapshot);
         }
+        let result: Result<LiveCatalogSnapshot> = async {
+            let url = self.endpoint(&format!("/api/v1/live/{provider_id}"))?;
+            let response = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|_| unavailable("live catalog request failed"))?;
+            let body = bounded_body(response).await?;
+            let snapshot = decode_live(&body, provider_id)?;
+            publish(&path, &body)?;
+            Ok(snapshot)
+        }
+        .await;
+        result.or_else(|error| self.cached_live_snapshot(provider_id).map_err(|_| error))
+    }
+}
 
-        match self.fetch_remote(path).await {
-            Ok(body) => {
-                let parsed = serde_json::from_str(&body).map_err(Error::Json)?;
-                if let Some(parent) = cache_path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let temporary = cache_path.with_extension("json.tmp");
-                fs::write(&temporary, body.as_bytes())?;
-                fs::rename(&temporary, &cache_path)?;
-                Ok(parsed)
-            }
-            Err(error) if cache_is_usable_stale(&cache_path, self.options.max_stale) => {
-                read_cached_json(&cache_path).map_err(|cache_error| {
-                    Error::RemoteCatalog(format!(
-                        "remote fetch failed ({error}); stale cache was unreadable ({cache_error})"
-                    ))
-                })
-            }
-            Err(error) => Err(error),
+// Keep catalog.json readable as a bare CatalogDocument. The private field is written
+// only from response headers, never from the network JSON. One rename commits both.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct CachedCatalog {
+    #[serde(rename = "_bcode_http_v1", default)]
+    http: Option<Validators>,
+    #[serde(flatten)]
+    document: CatalogDocument,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Validators {
+    url: String,
+    etag: Option<String>,
+    modified: Option<String>,
+}
+
+impl Validators {
+    fn new(url: reqwest::Url, headers: &header::HeaderMap) -> Self {
+        let get = |name: header::HeaderName| {
+            headers
+                .get(name)?
+                .to_str()
+                .ok()
+                .filter(|value| valid_validator(value))
+                .map(str::to_owned)
+        };
+        Self {
+            url: url.into(),
+            etag: get(header::ETAG),
+            modified: get(header::LAST_MODIFIED),
         }
     }
+}
 
-    async fn fetch_remote(&self, path: &str) -> Result<String> {
-        let url = format!("{}{}", self.options.base_url.trim_end_matches('/'), path);
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|error| Error::RemoteCatalog(error.to_string()))?
-            .error_for_status()
-            .map_err(|error| Error::RemoteCatalog(error.to_string()))?;
-        response
-            .text()
-            .await
-            .map_err(|error| Error::RemoteCatalog(error.to_string()))
+fn valid_validator(value: &str) -> bool {
+    !value.trim().is_empty()
+        && value.trim() != "*"
+        && value.len() <= 1024
+        && header::HeaderValue::from_str(value).is_ok()
+}
+
+fn unavailable(reason: &str) -> Error {
+    Error::RemoteCatalog(reason.to_owned())
+}
+
+fn check_provider(id: &str) -> Result<()> {
+    if id.is_empty()
+        || matches!(id, "." | "..")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(unavailable("invalid provider id"));
     }
+    Ok(())
+}
+
+fn check_catalog(document: &CatalogDocument) -> Result<()> {
+    if document.schema_version != bcode_model_catalog_models::SCHEMA_VERSION
+        || document.catalog_revision.trim().is_empty()
+    {
+        return Err(unavailable(
+            "unsupported catalog schema or missing revision",
+        ));
+    }
+    for id in document.providers.keys() {
+        check_provider(id)?;
+    }
+    crate::validate_catalog(document).map_err(|_| unavailable("invalid catalog metadata"))
+}
+
+fn decode_live(body: &[u8], provider_id: &str) -> Result<LiveCatalogSnapshot> {
+    let snapshot: LiveCatalogSnapshot =
+        serde_json::from_slice(body).map_err(|_| unavailable("invalid live snapshot"))?;
+    if snapshot.schema_version != bcode_model_catalog_models::LIVE_SNAPSHOT_SCHEMA_VERSION
+        || snapshot.provider_id != provider_id
+    {
+        return Err(unavailable("incompatible live snapshot"));
+    }
+    Ok(snapshot)
+}
+
+async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    if response.status() != StatusCode::OK {
+        return Err(unavailable("unexpected catalog response status"));
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_CACHED_JSON_BYTES)
+    {
+        return Err(unavailable("catalog exceeds size limit"));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| unavailable("catalog body read failed"))?
+    {
+        if chunk.len() as u64 > MAX_CACHED_JSON_BYTES - body.len() as u64 {
+            return Err(unavailable("catalog exceeds size limit"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if bytes.len() as u64 > MAX_CACHED_JSON_BYTES {
+        return Err(unavailable("catalog exceeds size limit"));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| unavailable("missing cache directory"))?;
+    fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(
+        ".catalog-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&temporary)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result.map_err(Error::from)
 }
 
 /// Overlay remote catalog data onto a bundled catalog document.
@@ -301,9 +501,11 @@ pub fn overlay_remote_catalog(local: &mut CatalogDocument, remote: &CatalogDocum
         match local.providers.get_mut(provider_id) {
             Some(local_provider) => overlay_provider(local_provider, remote_provider),
             None => {
-                local
-                    .providers
-                    .insert(provider_id.clone(), remote_provider.clone());
+                let mut provider = remote_provider.clone();
+                for entry in provider.models.values_mut() {
+                    mark_remote_only(entry);
+                }
+                local.providers.insert(provider_id.clone(), provider);
             }
         }
     }
@@ -407,14 +609,12 @@ fn alias_match_specificity(alias: &str, model_id: &str) -> Option<usize> {
 }
 
 fn overlay_entry(local: &mut ModelCatalogEntry, remote: &ModelCatalogEntry) {
-    let local_supported_by = local.supported_by.clone();
-    let local_deployments = local.deployments.clone();
     let local_aliases = local.aliases.clone();
     local.display_name.clone_from(&remote.display_name);
     local.aliases.clone_from(&remote.aliases);
     local.aliases.extend(local_aliases);
     local.status = remote.status;
-    local.bcode_support = remote.bcode_support;
+    // Inventory is not evidence of support. Keep local decisions and target membership.
     local.context_window = remote.context_window.or(local.context_window);
     local.max_output_tokens = remote.max_output_tokens.or(local.max_output_tokens);
     if remote.family.is_some() {
@@ -443,14 +643,7 @@ fn overlay_entry(local: &mut ModelCatalogEntry, remote: &ModelCatalogEntry) {
     if let Some(remote_reasoning) = &remote.reasoning {
         local.reasoning = Some(merge_reasoning(local.reasoning.as_ref(), remote_reasoning));
     }
-    local
-        .unsupported_by
-        .extend(remote.unsupported_by.iter().cloned());
-    local.supported_by.clone_from(&remote.supported_by);
-    local.supported_by.extend(local_supported_by);
-    local.deployments = local_deployments;
     for deployment in &remote.deployments {
-        local.unsupported_by.remove(&deployment.target);
         if let Some(existing) = local
             .deployments
             .iter_mut()
@@ -476,8 +669,6 @@ fn overlay_entry(local: &mut ModelCatalogEntry, remote: &ModelCatalogEntry) {
             if deployment.pricing.is_some() {
                 existing.pricing.clone_from(&deployment.pricing);
             }
-        } else {
-            local.deployments.push(deployment.clone());
         }
     }
     local.live = Some(remote_live_metadata(
@@ -516,6 +707,10 @@ fn merge_reasoning(
 }
 
 fn mark_remote_only(entry: &mut ModelCatalogEntry) {
+    entry.bcode_support = bcode_model_catalog_models::BcodeSupportStatus::Unknown;
+    entry.supported_by.clear();
+    entry.unsupported_by.clear();
+    entry.deployments.clear();
     entry.live = Some(remote_live_metadata(entry.live.clone().unwrap_or_default()));
 }
 
@@ -529,10 +724,10 @@ fn remote_live_metadata(mut live: LiveModelMetadata) -> LiveModelMetadata {
     live
 }
 
-fn read_cached_json<T>(path: &PathBuf) -> Result<T>
-where
-    T: serde::de::DeserializeOwned,
-{
+fn read_cache(path: &Path) -> Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(unavailable("invalid cache file"));
+    }
     let file = fs::File::open(path)?;
     if file.metadata()?.len() > MAX_CACHED_JSON_BYTES {
         return Err(Error::RemoteCatalog(
@@ -547,18 +742,18 @@ where
             "cached catalog exceeds size limit".to_string(),
         ));
     }
-    serde_json::from_slice(&bytes).map_err(Error::Json)
+    Ok(bytes)
 }
 
-fn cache_is_fresh(path: &PathBuf, fresh_for: Duration) -> bool {
+fn cache_is_fresh(path: &Path, fresh_for: Duration) -> bool {
     cache_age(path).is_some_and(|age| age <= fresh_for)
 }
 
-fn cache_is_usable_stale(path: &PathBuf, max_stale: Duration) -> bool {
+fn cache_is_usable_stale(path: &Path, max_stale: Duration) -> bool {
     cache_age(path).is_some_and(|age| age <= max_stale)
 }
 
-fn cache_age(path: &PathBuf) -> Option<Duration> {
+fn cache_age(path: &Path) -> Option<Duration> {
     let modified = fs::metadata(path).ok()?.modified().ok()?;
     modified.elapsed().ok()
 }
@@ -576,3 +771,6 @@ fn default_cache_dir() -> PathBuf {
     }
     std::env::temp_dir().join("bcode/model-catalog/remote")
 }
+
+#[cfg(test)]
+mod tests;
