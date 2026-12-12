@@ -2082,7 +2082,16 @@ mod tests {
             ..Default::default()
         };
         let reference = super::capture(&actual, Some(&launch)).unwrap();
-        assert_eq!(resolve(&reference, &roots).unwrap(), actual);
+        assert_eq!(
+            actual.startup_source,
+            crate::preferences::StartupSource::Configured
+        );
+        // Recovery restores the layers without rerunning request-local startup policy.
+        let expected = BcodeConfig {
+            startup_source: crate::preferences::StartupSource::Unset,
+            ..actual.clone()
+        };
+        assert_eq!(resolve(&reference, &roots).unwrap(), expected);
         assert_eq!(reference.source_presence, vec![true; 4]);
         assert_eq!(
             super::capture(&actual, None),

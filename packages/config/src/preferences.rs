@@ -1,4 +1,5 @@
-//! User selection policy. Only confirmed interactive choices may update history.
+//!
+//! Only confirmed interactive choices may update history.
 //! No project file or declarative configuration is a preference store.
 
 mod resolution;

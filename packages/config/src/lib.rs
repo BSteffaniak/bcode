@@ -12732,6 +12732,8 @@ enabled = false
 
     #[test]
     fn removed_shorthand_agent_tool_ids_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = ConfigEnvironmentSnapshot::isolated(dir.path());
         for (tool_id, replacement) in [
             ("bash", "shell.run"),
             ("command", "shell.run"),
@@ -12744,12 +12746,13 @@ enabled = false
             ("edit", "filesystem.edit"),
             ("worktree.read", "worktree.list"),
         ] {
-            let result = load_config_from_paths_with_overrides(
+            let result = super::load_config_from_paths_with_overrides_and_environment(
                 &[],
-                &ConfigLoadOverrides::from_env_with_cli(
-                    None,
-                    Some(format!("[agent.plan.tools]\n\"{tool_id}\" = true\n")),
-                ),
+                &ConfigLoadOverrides {
+                    cli_config_toml: Some(format!("[agent.plan.tools]\n\"{tool_id}\" = true\n")),
+                    ..ConfigLoadOverrides::default()
+                },
+                &env,
             );
 
             assert!(

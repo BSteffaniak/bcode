@@ -227,7 +227,7 @@ fn decide(
     Ok((source, Some(selection)))
 }
 
-pub(crate) fn apply(
+pub fn apply(
     config: &mut BcodeConfig,
     overrides: &ConfigLoadOverrides,
     environment: &impl ConfigEnvironment,

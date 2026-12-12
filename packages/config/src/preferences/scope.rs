@@ -91,7 +91,7 @@ fn checkout(cwd: &Path) -> Result<Option<(&Path, PathBuf)>, String> {
     for root in cwd.ancestors() {
         let marker = root.join(".git");
         match marker.symlink_metadata() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Ok(meta) if meta.is_dir() => return Ok(Some((root, marker))),
             Ok(meta) if meta.is_file() => {
                 let common = linked_common(root, &marker)

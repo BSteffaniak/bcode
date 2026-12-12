@@ -7,7 +7,7 @@ use toml::Value;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Invocation {
+pub struct Invocation {
     model_id: Option<String>,
     auth_profile: Option<String>,
 }
@@ -20,7 +20,7 @@ fn invalid(message: &str) -> ConfigError {
 
 /// Patch the local context definition first: the transported snapshot must still agree
 /// with its context, including account qualification. Never interpret a file as CLI input.
-pub(super) fn apply(
+pub fn apply(
     value: &mut Value,
     overrides: &ConfigLoadOverrides,
 ) -> Result<Option<Invocation>, ConfigError> {
@@ -114,9 +114,11 @@ impl Invocation {
         environment: &impl ConfigEnvironment,
     ) -> Result<(), ConfigError> {
         let effective = config.resolved_model_selection_with_environment(environment);
-        let intended = config.resolved_model_selection_with_environment(
-            &ConfigEnvironmentSnapshot::new(Default::default(), Default::default()),
-        );
+        let intended =
+            config.resolved_model_selection_with_environment(&ConfigEnvironmentSnapshot::new(
+                std::collections::BTreeMap::new(),
+                std::path::PathBuf::new(),
+            ));
         let provider = effective.provider_plugin_id.as_deref().ok_or_else(|| {
             invalid("select a provider or model profile before overriding the model or account")
         })?;
@@ -181,7 +183,7 @@ model_id = "ignored"
             env_config_toml: Some(raw.to_owned()),
             ..ConfigLoadOverrides::default()
         };
-        let load = |layers| {
+        let load = |layers: &ConfigLoadOverrides| {
             crate::load_config_from_paths_with_overrides_and_environment(&[], layers, &env)
         };
         assert_eq!(

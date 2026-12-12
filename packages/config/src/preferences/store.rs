@@ -1,5 +1,6 @@
-//! Versioned user state, separate from declarative configuration. Writers lock a
-//! stable sibling, not the inode replaced by publication. Readers need no lock.
+//! Versioned user state, separate from declarative configuration.
+//!
+//! Writers lock a stable sibling, not the inode replaced by publication. Readers need no lock.
 
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
@@ -26,7 +27,7 @@ struct Envelope {
     preferences: SelectionPreferences,
 }
 
-fn storage_error(error: io::Error) -> String {
+fn storage_error(error: &io::Error) -> String {
     format!("Cannot access selection preferences: {}", error.kind())
 }
 
@@ -65,10 +66,10 @@ fn directory(parent: &Path, create: bool) -> io::Result<Dir> {
 fn check_file(file: &File, snapshot: bool) -> Result<(), String> {
     // A concurrent rename may already have unlinked a reader's open snapshot.
     let links = bcode_confined_fs::file_metadata(file)
-        .map_err(storage_error)?
+        .map_err(|e| storage_error(&e))?
         .link_count();
     if (links != 1 && !(snapshot && links == 0))
-        || !bcode_confined_fs::is_private(file).map_err(storage_error)?
+        || !bcode_confined_fs::is_private(file).map_err(|e| storage_error(&e))?
     {
         return Err(PRIVATE.into());
     }
@@ -79,16 +80,16 @@ fn load(dir: &Dir, name: &OsStr) -> Result<SelectionPreferences, String> {
     let file = match dir.open_file(name, OpenOptions::new().read(true)) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SelectionPreferences::default()),
-        Err(e) => return Err(storage_error(e)),
+        Err(e) => return Err(storage_error(&e)),
     };
-    if !dir.is_private().map_err(storage_error)? {
+    if !dir.is_private().map_err(|e| storage_error(&e))? {
         return Err(PRIVATE.into());
     }
     check_file(&file, true)?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(storage_error)?;
+        .map_err(|e| storage_error(&e))?;
     if bytes.len() > MAX_BYTES {
         return Err("Selection preferences exceed the size limit".into());
     }
@@ -156,19 +157,19 @@ fn lock(dir: &Dir, name: &OsStr) -> Result<File, String> {
                 .private(true)
                 .creation(Creation::IfMissing),
         )
-        .map_err(storage_error)?;
+        .map_err(|e| storage_error(&e))?;
     check_file(&file, false)?;
     let start = Instant::now();
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(10))
+                std::thread::sleep(Duration::from_millis(10));
             }
             Err(TryLockError::WouldBlock) => {
                 return Err("Selection preferences are busy; retry the change".into());
             }
-            Err(TryLockError::Error(e)) => return Err(storage_error(e)),
+            Err(TryLockError::Error(e)) => return Err(storage_error(&e)),
         }
     }
 }
@@ -180,29 +181,30 @@ fn publish(dir: &Dir, name: &OsStr, state: &Envelope) -> Result<(), String> {
     serde_json::to_writer(&mut remaining, state)
         .map_err(|_| "Cannot encode selection preferences within the size limit")?;
     let len = MAX_BYTES - remaining.len();
-    let mut stage = name.to_owned();
+    let mut temp_name = name.to_owned();
     // Exclusive creation protects the target even on a collision. A stale stage
     // from a crash must not block future writes, including after PID reuse.
-    stage.push(format!(".{:016x}.tmp", RandomState::new().hash_one(name)));
+    temp_name.push(format!(".{:016x}.tmp", RandomState::new().hash_one(name)));
     let mut file = dir
         .open_file(
-            &stage,
+            &temp_name,
             OpenOptions::new()
                 .write(true)
                 .private(true)
                 .creation(Creation::New),
         )
-        .map_err(storage_error)?;
+        .map_err(|e| storage_error(&e))?;
     let result = (|| {
         check_file(&file, false)?;
-        file.write_all(&bytes[..len]).map_err(storage_error)?;
-        file.sync_all().map_err(storage_error)?;
+        file.write_all(&bytes[..len])
+            .map_err(|e| storage_error(&e))?;
+        file.sync_all().map_err(|e| storage_error(&e))?;
         drop(file);
-        dir.rename(&stage, dir, name, RenameMode::Replace)
-            .map_err(storage_error)
+        dir.rename(&temp_name, dir, name, RenameMode::Replace)
+            .map_err(|e| storage_error(&e))
     })();
     if let Err(error) = result {
-        let _ = dir.remove_file(&stage);
+        let _ = dir.remove_file(&temp_name);
         return Err(error);
     }
     dir.sync().map_err(|_| {
@@ -225,7 +227,7 @@ pub(super) fn read(path: &Path) -> Result<SelectionPreferences, String> {
     match directory(parent, false) {
         Ok(dir) => load(&dir, name),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(SelectionPreferences::default()),
-        Err(e) => Err(storage_error(e)),
+        Err(e) => Err(storage_error(&e)),
     }
 }
 
@@ -239,8 +241,8 @@ pub(super) fn update(
     edit: impl FnOnce(&mut SelectionPreferences) -> Result<(), String>,
 ) -> Result<(), String> {
     let (parent, name) = split(path)?;
-    let dir = directory(parent, true).map_err(storage_error)?;
-    if !dir.is_private().map_err(storage_error)? {
+    let dir = directory(parent, true).map_err(|e| storage_error(&e))?;
+    if !dir.is_private().map_err(|e| storage_error(&e))? {
         return Err(PRIVATE.into());
     }
     let _lock = lock(&dir, name)?;
@@ -282,7 +284,7 @@ mod tests {
     #[test]
     fn missing_read_is_pure_and_updates_round_trip() {
         let (_root, path) = location();
-        assert!(read(&path).unwrap() == SelectionPreferences::default());
+        assert_eq!(read(&path).unwrap(), SelectionPreferences::default());
         assert!(!path.parent().unwrap().exists());
         update(&path, |prefs| {
             prefs.favorites.push(selection("one"));
