@@ -150,7 +150,53 @@ pub fn validate_route(
     Ok(())
 }
 
+/// Check a host-materialized request against the account required before dispatch.
+/// The host must obtain the credentials from the selected account's vault.
+///
+/// # Errors
+/// Rejects missing or changed identity, competing auth sources, and absent credentials.
+pub fn validate_required_account(
+    context: &bcode_model::ProviderRequestContext,
+    required: &str,
+) -> Result<(), &'static str> {
+    validate_required_route(context, required)?;
+    if context.auth.is_none() {
+        return Err("required account credentials are unavailable");
+    }
+    Ok(())
+}
+
+// Session selections may carry only metadata until the host materializes the vault at dispatch.
+fn validate_required_route(
+    context: &bcode_model::ProviderRequestContext,
+    required: &str,
+) -> Result<(), &'static str> {
+    if required.trim().is_empty()
+        || context.account_reference.as_deref() != Some(required)
+        || context.auth_profile.as_deref() != Some(required)
+        || context.auth_pool.is_some()
+        || !context.auth_candidates.is_empty()
+        || context.external_auth_binding.is_some()
+        || !context.env.is_empty()
+    {
+        return Err("required account conflicts with request authentication");
+    }
+    if let Some(auth) = &context.auth
+        && (auth.profile.as_deref() != Some(required)
+            || auth.credentials.is_empty()
+            || auth
+                .credentials
+                .values()
+                .any(|credential| credential.value.trim().is_empty()))
+    {
+        return Err("required account credentials are unavailable");
+    }
+    Ok(())
+}
+
 /// Freeze account eligibility into the credential candidates sent to provider plugins.
+/// A required account stays standalone; metadata-only selections require host materialization
+/// and [`validate_required_account`] before dispatch.
 ///
 /// No settings reads happen inside provider retries. Only/prefer never inherit implicit
 /// environment fallback, pool priming, or candidates outside the explicit list.
@@ -175,6 +221,23 @@ pub fn freeze(
                 && entry.pause != AccountPauseState::Eligible
         })
     };
+    if let Some(required) = context.account_reference.as_deref() {
+        validate_required_route(context, required)?;
+        let owner = provider.ok_or("required account provider is unavailable")?;
+        crate::resolve_owned_profile_metadata_with(config, registry, owner, required)?;
+        if let AccountRoute::Only { account } | AccountRoute::Prefer { account, .. } = route
+            && (account.provider_id != owner || account.profile != required)
+        {
+            return Err("required account conflicts with session routing");
+        }
+        if !eligible(Some(required)) {
+            return Err("required account is paused");
+        }
+        context.auth_pool_routing = bcode_model::ProviderAuthPoolRouting::default();
+        context.auth_pool_selection_reason = Some("explicit_account_route".into());
+        context.account_routing_frozen = true;
+        return Ok(());
+    }
     match route {
         AccountRoute::FollowConfiguration => {
             let had_candidates = !context.auth_candidates.is_empty();
@@ -291,6 +354,126 @@ fn retained_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn required_context() -> bcode_model::ProviderRequestContext {
+        bcode_model::ProviderRequestContext {
+            account_reference: Some("one".into()),
+            auth_profile: Some("one".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn required_account_never_inherits_preferred_alternatives() {
+        let (config, mut settings, _) = fixture();
+        let registry = bcode_config::RuntimeAuthSubscriptions::default();
+        let account = |profile: &str| AccountId {
+            provider_id: "test.plugin".into(),
+            profile: profile.into(),
+        };
+        let preferred = AccountRoute::Prefer {
+            account: account("one"),
+            alternatives: vec![account("two")],
+        };
+        let select = |settings: &AccountSettings,
+                      route: &AccountRoute,
+                      context: &mut bcode_model::ProviderRequestContext| {
+            freeze(
+                &config,
+                &registry,
+                settings,
+                route,
+                Some("test.plugin"),
+                context,
+                1,
+            )
+        };
+        let mut context = required_context();
+        select(&settings, &preferred, &mut context).unwrap();
+        assert!(context.account_routing_frozen);
+        assert!(context.auth_candidates.is_empty());
+        assert!(context.auth.is_none());
+        assert!(validate_required_account(&context, "one").is_err());
+        let mut original = required_context();
+        assert!(
+            select(
+                &settings,
+                &AccountRoute::Only {
+                    account: account("two")
+                },
+                &mut original
+            )
+            .is_err()
+        );
+        settings
+            .accounts
+            .push(bcode_config::account_settings::AccountMetadata {
+                account: account("one"),
+                label: None,
+                pause: AccountPauseState::Manual,
+            });
+        for route in [preferred, AccountRoute::FollowConfiguration] {
+            assert!(select(&settings, &route, &mut original).is_err());
+            assert_eq!(original, required_context());
+        }
+    }
+
+    #[test]
+    fn required_account_rejects_pool_before_priming_or_session_failover() {
+        let (config, settings, mut context) = fixture();
+        context.account_reference = Some("one".into());
+        context.auth_pool = Some("pool".into());
+        context.auth_pool_routing.priming_enabled = true;
+        context.auth_pool_routing.priming_provider_windows = true;
+        let original = context.clone();
+        assert!(crate::auth_pool_routing::prepare_auth_pool_usage(&mut context).is_empty());
+        crate::auth_pool_routing::apply_auth_pool_selection(&mut context);
+        assert!(
+            crate::session_routing::prepare_session_auth_pool("session", &mut context).is_err()
+        );
+        assert!(
+            freeze(
+                &config,
+                &bcode_config::RuntimeAuthSubscriptions::default(),
+                &settings,
+                &AccountRoute::FollowConfiguration,
+                Some("test.plugin"),
+                &mut context,
+                1
+            )
+            .is_err()
+        );
+        assert_eq!(context, original);
+    }
+
+    #[test]
+    fn dispatch_requires_exact_standalone_material() {
+        let mut context = required_context();
+        context.auth = Some(bcode_model::ProviderAuthContext {
+            profile: Some("one".into()),
+            credentials: BTreeMap::from([(
+                "token".into(),
+                bcode_model::ProviderAuthCredential {
+                    value: "synthetic".into(),
+                    source: None,
+                },
+            )]),
+            ..Default::default()
+        });
+        validate_required_account(&context, "one").unwrap();
+        assert!(validate_required_account(&context, "two").is_err());
+        context.external_auth_binding = Some("other".into());
+        assert!(validate_required_account(&context, "one").is_err());
+        context.external_auth_binding = None;
+        context.env.insert("TOKEN".into(), "synthetic".into());
+        assert!(validate_required_account(&context, "one").is_err());
+        context.env.clear();
+        context.auth.as_mut().unwrap().profile = Some("two".into());
+        assert!(validate_required_account(&context, "one").is_err());
+        context.auth.as_mut().unwrap().profile = Some("one".into());
+        context.auth.as_mut().unwrap().credentials.clear();
+        assert!(validate_required_account(&context, "one").is_err());
+    }
+
     #[test]
     fn explicit_only_uses_retained_credentials_and_removes_implicit_fallback() {
         let (config, settings, mut context) = fixture();

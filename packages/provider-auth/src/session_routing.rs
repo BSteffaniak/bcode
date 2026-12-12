@@ -105,11 +105,14 @@ fn record_failure(
 /// profiles are unaffected. If every candidate failed, do not silently retry a rejected credential.
 ///
 /// # Errors
-/// Returns a reconnect-required explanation when no eligible member remains in this session.
+/// Returns an error for invalid required-account material or when no eligible pool member remains.
 pub fn prepare_session_auth_pool(
     session: &str,
     context: &mut ProviderRequestContext,
 ) -> Result<(), &'static str> {
+    if let Some(required) = context.account_reference.as_deref() {
+        return crate::account_routing::validate_required_account(context, required);
+    }
     prepare_with_state(session, context, &crate::auth_pool_state::load_state())
 }
 
