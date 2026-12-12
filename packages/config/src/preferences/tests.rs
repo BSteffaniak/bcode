@@ -119,6 +119,85 @@ fn authentication_recheck_detects_changed_source_even_for_same_model() {
 }
 
 #[test]
+fn directory_account_pins_are_isolated_and_never_fall_back_to_a_pool() {
+    let root = tempfile::tempdir().unwrap();
+    let mut env = ConfigEnvironmentSnapshot::isolated(root.path());
+    let mut config = BcodeConfig::default();
+    config.model.profiles.insert(
+        "coding".into(),
+        ModelProfileConfig {
+            provider_plugin_id: "example.provider".into(),
+            model_id: Some("m".into()),
+            auth_pool: Some("pool".into()),
+            ..Default::default()
+        },
+    );
+    let path = path_with_environment(&env);
+    for name in ["home", "work"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        config.auth.profiles.insert(
+            name.into(),
+            AuthProfileConfig {
+                backend: "env".into(),
+                owner_plugin_id: Some("example.provider".into()),
+                ..Default::default()
+            },
+        );
+        store::update(&path, |prefs| {
+            prefs.mode = StartupMode::PerProject;
+            prefs.projects.insert(
+                ProjectScope::Directory.key(&dir)?,
+                Preference::account(&config, "coding", name)?,
+            );
+            prefs.remember(&dir, choice("old-session").into())
+        })
+        .unwrap();
+    }
+    for name in ["home", "work"] {
+        env.set_current_dir(root.path().join(name));
+        let mut local = config.clone();
+        let _ = apply(&mut local, &ConfigLoadOverrides::default(), &env);
+        let selected = local.resolved_model_selection_with_environment(&env);
+        assert_eq!(selected.auth_profile.as_deref(), Some(name));
+        assert_eq!(selected.auth_pool, None);
+        assert_eq!(selected.model_id.as_deref(), Some("m"));
+    }
+    let mut explicit = config.clone();
+    explicit.model.profile = Some("coding".into());
+    let _ = apply(&mut explicit, &ConfigLoadOverrides::default(), &env);
+    assert_eq!(explicit.startup_source, StartupSource::Configured);
+    assert_eq!(
+        explicit.model.profiles["coding"].auth_pool.as_deref(),
+        Some("pool")
+    );
+    config
+        .auth
+        .profiles
+        .get_mut("work")
+        .unwrap()
+        .owner_plugin_id = Some("different".into());
+    assert!(Preference::account(&config, "coding", "work").is_err());
+    let _ = apply(&mut config, &ConfigLoadOverrides::default(), &env);
+    assert_eq!(config.startup_source, StartupSource::Unavailable);
+    assert_eq!(config.model.profile, None);
+}
+
+#[test]
+fn explicit_execution_default_precedes_ask() {
+    let root = tempfile::tempdir().unwrap();
+    let env = ConfigEnvironmentSnapshot::isolated(root.path());
+    store::update(&path_with_environment(&env), |prefs| {
+        prefs.mode = StartupMode::Ask;
+        Ok(())
+    })
+    .unwrap();
+    let mut config: BcodeConfig = toml::from_str("[execution.default_selection]\nmodel_id = 'chosen'\n[execution.default_selection.route]\nkind = 'managed_harness'\ninstance_id = 'primary'\nplugin_id = 'example.native'").unwrap();
+    let _ = apply(&mut config, &ConfigLoadOverrides::default(), &env);
+    assert_eq!(config.startup_source, StartupSource::Configured);
+}
+
+#[test]
 fn partial_requests_require_one_unambiguous_profile_and_account() {
     let root = tempfile::tempdir().unwrap();
     let env = ConfigEnvironmentSnapshot::isolated(root.path());

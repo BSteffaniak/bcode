@@ -84,7 +84,9 @@ fn exact(
     match choice {
         Preference::Legacy => startup::load_from(&startup::path_with_environment(environment)),
         Preference::Exact(value) => Ok(Some((**value).clone())),
-        Preference::Partial { .. } => Err(StartupStateError::InvalidState),
+        Preference::Partial { .. } | Preference::Account { .. } => {
+            Err(StartupStateError::InvalidState)
+        }
     }
 }
 
@@ -183,6 +185,78 @@ fn resolve_profile(config: &BcodeConfig, preference: &Preference) -> Option<Stri
     }
 }
 
+impl Preference {
+    /// Choose a declared provider-owned account for a named model preset.
+    /// # Errors
+    /// Returns an error for scoped, missing, incomplete or incompatible choices.
+    pub fn account(config: &BcodeConfig, profile: &str, account: &str) -> Result<Self, String> {
+        const ERROR: &str = "Choose a complete model profile and an account owned by its provider outside an active context.";
+        let target = config.resolved_model_profile(profile).ok_or(ERROR)?;
+        let choice = Self::Account {
+            model_profile: profile.into(),
+            provider_plugin_id: target.provider_plugin_id.ok_or(ERROR)?,
+            model_id: target.model_id.ok_or(ERROR)?,
+            auth_profile: account.into(),
+        };
+        choice.account_target(config).ok_or(ERROR)?;
+        Ok(choice)
+    }
+
+    fn account_target(&self, config: &BcodeConfig) -> Option<()> {
+        let Self::Account {
+            model_profile,
+            provider_plugin_id,
+            auth_profile,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let profile = config.model.profiles.get(model_profile)?;
+        let account = config.auth.profiles.get(auth_profile)?;
+        (self.valid()
+            && config.active_context.is_none()
+            && profile.provider_plugin_id == *provider_plugin_id
+            && account.owner_plugin_id.as_ref() == Some(provider_plugin_id)
+            && super::reference(&account.backend))
+        .then_some(())
+    }
+
+    fn apply_account(
+        &self,
+        config: &mut BcodeConfig,
+        environment: &impl ConfigEnvironment,
+    ) -> Option<()> {
+        let Self::Account {
+            model_profile,
+            provider_plugin_id,
+            model_id,
+            auth_profile,
+        } = self
+        else {
+            return None;
+        };
+        self.account_target(config)?;
+        // Change the invocation snapshot, never the declarative profile on disk.
+        let mut candidate = config.clone();
+        let profile = candidate.model.profiles.get_mut(model_profile)?;
+        profile.auth_pool = None;
+        profile.auth_profile = Some(auth_profile.clone());
+        candidate.model.profile = Some(model_profile.clone());
+        let effective = candidate.resolved_model_selection_with_environment(environment);
+        if effective.provider_plugin_id.as_ref() != Some(provider_plugin_id)
+            || effective.model_id.as_ref() != Some(model_id)
+            || effective.auth_profile.as_ref() != Some(auth_profile)
+            || effective.auth_pool.is_some()
+            || effective.external_auth_binding.is_some()
+        {
+            return None;
+        }
+        *config = candidate;
+        Some(())
+    }
+}
+
 fn decide(
     config: &mut BcodeConfig,
     overrides: &ConfigLoadOverrides,
@@ -190,6 +264,7 @@ fn decide(
 ) -> Result<(StartupSource, Option<StartupSelection>), StartupSource> {
     if !overrides.is_empty()
         || config.active_context.is_some()
+        || config.execution.default_selection.is_some()
         || startup::has_selection(config, environment)
     {
         return Err(StartupSource::Configured);
@@ -197,6 +272,20 @@ fn decide(
     let prefs =
         store::read(&path_with_environment(environment)).map_err(|_| StartupSource::Unavailable)?;
     let (source, choice) = prefs.slot(environment)?;
+    if let Preference::Account {
+        provider_plugin_id, ..
+    } = choice
+    {
+        if crate::model_id_and_source_from_config_environment(environment, provider_plugin_id)
+            .is_some()
+        {
+            return Err(StartupSource::Configured);
+        }
+        choice
+            .apply_account(config, environment)
+            .ok_or(StartupSource::Unavailable)?;
+        return Ok((source, None));
+    }
     if let Preference::Partial {
         provider_plugin_id, ..
     } = choice

@@ -41,6 +41,18 @@ pub enum Preference {
     Legacy,
     /// Complete onboarding-compatible choice, including endpoint and source.
     Exact(Box<StartupSelection>),
+    /// Exact account for a named preset. Older readers reject this variant rather
+    /// than silently reverting to the preset's pool.
+    Account {
+        /// Preset supplying request settings and endpoint.
+        model_profile: String,
+        /// Provider owning the account.
+        provider_plugin_id: String,
+        /// Effective model at the time of the choice.
+        model_id: String,
+        /// Account to use without fallback.
+        auth_profile: String,
+    },
     /// Require exactly one matching complete, authenticated model profile.
     Partial {
         /// Provider identity is always required.
@@ -108,6 +120,14 @@ impl Preference {
         match self {
             Self::Legacy => false,
             Self::Exact(choice) => startup::validate(choice).is_ok(),
+            Self::Account {
+                model_profile,
+                provider_plugin_id,
+                model_id,
+                auth_profile,
+            } => [model_profile, provider_plugin_id, model_id, auth_profile]
+                .into_iter()
+                .all(|id| reference(id)),
             Self::Partial {
                 provider_plugin_id,
                 model_id,
@@ -175,8 +195,11 @@ impl SelectionPreferences {
             return Err("invalid interactive choice".into());
         }
         if self.mode == StartupMode::PerProject {
-            self.projects
-                .insert(self.project_scope.key(cwd)?, choice.clone());
+            let key = self.project_scope.key(cwd)?;
+            // A deliberate account pin must survive turns in the old session.
+            if !matches!(self.projects.get(&key), Some(Preference::Account { .. })) {
+                self.projects.insert(key, choice.clone());
+            }
         }
         self.last = Some(choice);
         Ok(())

@@ -4,7 +4,7 @@ use bcode_config::preferences::{
 };
 use std::path::Path;
 
-const USAGE: &str = "`/model-defaults ask|last|fixed|pin-last` or `/model-defaults project directory|worktree|repository`. Pin-last copies the last successful choice into Fixed. Changes affect future starts, not this conversation. Explicit configuration takes precedence.";
+const USAGE: &str = "`/model-defaults ask|last|fixed|pin-last` or `/model-defaults project directory|worktree|repository`. Add `MODEL_PROFILE AUTH_PROFILE` to pin an account here, or `clear` to remove this scope's entry. Pin-last copies the last successful choice into Fixed. Changes affect future starts, not this conversation. Explicit configuration takes precedence.";
 
 fn describe(choice: Option<&Preference>) -> String {
     match choice {
@@ -18,6 +18,14 @@ fn describe(choice: Option<&Preference>) -> String {
                 .auth_profile
                 .as_deref()
                 .unwrap_or("configured source")
+        ),
+        Some(Preference::Account {
+            model_profile,
+            provider_plugin_id,
+            model_id,
+            auth_profile,
+        }) => format!(
+            "{provider_plugin_id} / {model_id} · profile: {model_profile} · only account: {auth_profile}"
         ),
         Some(Preference::Partial {
             provider_plugin_id,
@@ -46,7 +54,12 @@ fn summary(state: &SelectionPreferences, cwd: &Path) -> String {
     )
 }
 
-fn edit(state: &mut SelectionPreferences, cwd: &Path, args: &[&str]) -> Result<(), String> {
+fn edit(
+    state: &mut SelectionPreferences,
+    cwd: &Path,
+    args: &[&str],
+    pin: Option<Preference>,
+) -> Result<(), String> {
     state.mode = match args {
         ["ask"] => StartupMode::Ask,
         ["last"] => StartupMode::Last,
@@ -60,14 +73,24 @@ fn edit(state: &mut SelectionPreferences, cwd: &Path, args: &[&str]) -> Result<(
             );
             StartupMode::Fixed
         }
-        ["project", scope] => {
+        ["project", scope, tail @ ..] => {
             let scope = match *scope {
                 "directory" => ProjectScope::Directory,
                 "repository" => ProjectScope::Repository,
                 "worktree" => ProjectScope::Worktree,
                 _ => return Err(USAGE.into()),
             };
-            scope.key(cwd)?;
+            let key = scope.key(cwd)?;
+            match tail {
+                [] => {}
+                ["clear"] => {
+                    state.projects.remove(&key);
+                }
+                [_, _] => {
+                    state.projects.insert(key, pin.ok_or(USAGE)?);
+                }
+                _ => return Err(USAGE.into()),
+            }
             state.project_scope = scope;
             StartupMode::PerProject
         }
@@ -85,9 +108,18 @@ pub(super) async fn command(cwd: &Path, args: &[&str]) -> String {
         if args.is_empty() {
             return preferences::load().map(|state| summary(&state, &cwd));
         }
+        // Resolve the preset before taking the writer lock: config loading may
+        // itself read preferences. Launch revalidates the account and model.
+        let pin = if let ["project", _, profile, account] = args.as_slice() {
+            let config =
+                bcode_config::load_config().map_err(|_| "Could not load model profiles.")?;
+            Some(Preference::account(&config, profile, account)?)
+        } else {
+            None
+        };
         let mut result = String::new();
         preferences::update(|state| {
-            edit(state, &cwd, &args)?;
+            edit(state, &cwd, &args, pin)?;
             result = summary(state, &cwd);
             Ok(())
         })?;
@@ -115,19 +147,46 @@ mod tests {
             &["project", "unknown"],
             &["ask", "extra"],
         ] {
-            assert!(edit(&mut prefs, Path::new("."), args).is_err());
+            assert!(edit(&mut prefs, Path::new("."), args, None).is_err());
             assert_eq!(prefs, before);
         }
+    }
+
+    #[test]
+    fn directory_pin_is_visible_and_clear_keeps_other_entries() {
+        let cwd = Path::new(".");
+        let mut prefs = SelectionPreferences::default();
+        let key = ProjectScope::Directory.key(cwd).unwrap();
+        let pin = Preference::Account {
+            model_profile: "coding".into(),
+            provider_plugin_id: "example".into(),
+            model_id: "model".into(),
+            auth_profile: "work".into(),
+        };
+        edit(
+            &mut prefs,
+            cwd,
+            &["project", "directory", "coding", "work"],
+            Some(pin.clone()),
+        )
+        .unwrap();
+        prefs
+            .projects
+            .insert(ProjectScope::Directory.key(Path::new("..")).unwrap(), pin);
+        assert!(summary(&prefs, cwd).contains("only account: work"));
+        edit(&mut prefs, cwd, &["project", "directory", "clear"], None).unwrap();
+        assert!(!prefs.projects.contains_key(&key));
+        assert_eq!(prefs.projects.len(), 1);
     }
 
     #[test]
     fn changing_policy_preserves_history_and_pin() {
         let mut prefs = SelectionPreferences::default();
         let fixed = prefs.fixed.clone();
-        edit(&mut prefs, Path::new("."), &["project", "directory"]).unwrap();
+        edit(&mut prefs, Path::new("."), &["project", "directory"], None).unwrap();
         assert_eq!(prefs.mode, StartupMode::PerProject);
         assert_eq!(prefs.project_scope, ProjectScope::Directory);
-        edit(&mut prefs, Path::new("."), &["ask"]).unwrap();
+        edit(&mut prefs, Path::new("."), &["ask"], None).unwrap();
         assert_eq!(prefs.mode, StartupMode::Ask);
         assert_eq!(prefs.fixed, fixed);
         assert!(prefs.last.is_none());

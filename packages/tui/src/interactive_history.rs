@@ -8,6 +8,9 @@ use std::path::PathBuf;
 #[derive(Clone, Debug)]
 pub(crate) struct InteractiveHistory {
     selection: Box<StartupSelection>,
+    // A live change is proof only for its session. Never infer an endpoint
+    // or account for another provider from the startup snapshot.
+    switched: Option<(SessionId, Option<String>)>,
     cwd: PathBuf,
     pending: VecDeque<(SubmissionId, Option<SessionId>)>,
     active: Option<(SessionId, TurnId)>,
@@ -18,6 +21,7 @@ impl InteractiveHistory {
     pub(crate) const fn new(selection: Box<StartupSelection>, cwd: PathBuf) -> Self {
         Self {
             selection,
+            switched: None,
             cwd,
             pending: VecDeque::new(),
             active: None,
@@ -30,6 +34,13 @@ impl InteractiveHistory {
             self.pending.pop_front();
         }
         self.pending.push_back((id, session));
+    }
+
+    fn model(&self, session: SessionId) -> Option<&str> {
+        match &self.switched {
+            Some((id, model)) if *id == session => model.as_deref(),
+            _ => Some(&self.selection.model_id),
+        }
     }
 
     fn observe(&mut self, session: SessionId, event: &SessionEventKind) -> bool {
@@ -62,13 +73,19 @@ impl InteractiveHistory {
                 account_reference,
                 external_auth_binding,
                 ..
-            } if provider != &self.selection.provider_plugin_id
-                || model != &self.selection.model_id
-                || account_reference.is_some()
-                || external_auth_binding != &self.selection.external_auth_binding =>
-            {
-                self.active = None;
-                self.pending.clear();
+            } => {
+                let same_route = provider == &self.selection.provider_plugin_id
+                    && account_reference.is_none()
+                    && external_auth_binding == &self.selection.external_auth_binding;
+                if !same_route {
+                    self.pending.clear();
+                }
+                // An initial model event can precede activation of a local draft.
+                // Only a turn already in flight is ambiguous across a model switch.
+                if !same_route || self.model(session) != Some(model.as_str()) {
+                    self.active = None;
+                }
+                self.switched = Some((session, same_route.then(|| model.clone())));
             }
             _ => {}
         }
@@ -84,7 +101,11 @@ impl crate::app::BmuxApp {
         if !history.observe(session, event) {
             return;
         }
-        let selection = history.selection.clone();
+        let Some(model) = history.model(session) else {
+            return;
+        };
+        let mut selection = history.selection.clone();
+        model.clone_into(&mut selection.model_id);
         let cwd = history.cwd.clone();
         if self.managed_execution_session().is_some()
             || self.selected_account_reference().is_some()
@@ -168,6 +189,35 @@ mod tests {
             }
         ));
         assert!(!history.observe(session, &finished(ModelTurnOutcome::Completed)));
+        history.submitted(SubmissionId("local".into()), Some(session));
+        assert!(!history.observe(session, &activation()));
+        assert!(history.observe(session, &finished(ModelTurnOutcome::Completed)));
+        assert_eq!(history.model(session), Some("other"));
+        assert_eq!(history.model(SessionId::new()), Some("model"));
+    }
+
+    #[test]
+    fn incompatible_switch_never_reuses_startup_credentials() {
+        let mut history = history();
+        let session = SessionId::new();
+        for (provider, account, binding) in [
+            ("other", None, None),
+            ("provider", Some("work"), None),
+            ("provider", None, Some("binding")),
+        ] {
+            history.observe(
+                session,
+                &SessionEventKind::ModelChanged {
+                    provider: provider.into(),
+                    model: "model".into(),
+                    selection_source: bcode_session_models::ModelSelectionSource::ConfigDefault,
+                    account_reference: account.map(str::to_owned),
+                    external_auth_binding: binding.map(str::to_owned),
+                    execution_fingerprint: None,
+                },
+            );
+            assert_eq!(history.model(session), None);
+        }
     }
 
     #[test]
