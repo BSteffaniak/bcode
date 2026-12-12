@@ -36,6 +36,7 @@ pub mod hash;
 pub mod plan;
 pub mod projection;
 pub mod registry;
+pub mod representation;
 pub mod runtime;
 pub mod schema;
 pub mod steps;

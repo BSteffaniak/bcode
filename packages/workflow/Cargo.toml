@@ -19,14 +19,18 @@ hex                         = { workspace = true }
 jsonschema                  = { workspace = true }
 serde                       = { workspace = true, features = ["derive", "std"] }
 serde_json                  = { workspace = true, features = ["std"] }
+serde_path_to_error         = { workspace = true }
 sha2                        = { workspace = true }
 switchy_database            = { workspace = true }
 switchy_database_connection = { workspace = true }
 thiserror                   = { workspace = true }
 tokio                       = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+toml                        = { workspace = true, features = ["display", "parse", "serde", "std"] }
 uuid                        = { workspace = true, features = ["v4"] }
+yaml_serde                  = { workspace = true }
 
 [dev-dependencies]
+proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
