@@ -6852,6 +6852,77 @@ mod tests {
     }
 
     #[test]
+    fn session_event_kind_binary_model_fingerprint_compatibility() {
+        use bcode_session_models::ModelSelectionSource;
+
+        #[derive(Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum BeforeFingerprint {
+            ModelChanged {
+                provider: String,
+                model: String,
+                selection_source: ModelSelectionSource,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                external_auth_binding: Option<String>,
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                account_reference: Option<String>,
+            },
+        }
+
+        for account in [None, Some("account".to_owned())] {
+            let old = BeforeFingerprint::ModelChanged {
+                provider: "provider".to_owned(),
+                model: "model".to_owned(),
+                selection_source: ModelSelectionSource::UserExplicit,
+                external_auth_binding: None,
+                account_reference: account.clone(),
+            };
+            let event = |execution_fingerprint| SessionEventKind::ModelChanged {
+                provider: "provider".to_owned(),
+                model: "model".to_owned(),
+                selection_source: ModelSelectionSource::UserExplicit,
+                external_auth_binding: None,
+                account_reference: account.clone(),
+                execution_fingerprint,
+            };
+            let bytes = bmux_codec::to_vec(&old).unwrap();
+            assert_eq!(bmux_codec::to_vec(&event(None)).unwrap(), bytes);
+            assert_eq!(
+                bmux_codec::from_bytes::<SessionEventKind>(&bytes).unwrap(),
+                event(None)
+            );
+
+            // Positional BMUX has no field names or lengths. Pin the pre-fingerprint
+            // bytes (including the original model_changed tag) when nothing was added.
+            let mut positional = bmux_codec::to_positional_vec(&(
+                9_u32,
+                "provider",
+                "model",
+                ModelSelectionSource::UserExplicit,
+            ))
+            .unwrap();
+            if account.is_some() {
+                positional.extend(bmux_codec::to_positional_vec(&account).unwrap());
+            }
+            assert_eq!(
+                bmux_codec::to_positional_vec(&event(None)).unwrap(),
+                positional
+            );
+
+            // A present fingerprint must not shift into an absent binding or account.
+            let checked = (event(Some("digest".to_owned())), 91_u64);
+            let bytes = bmux_codec::to_vec(&checked).unwrap();
+            assert_eq!(
+                bmux_codec::from_bytes::<(SessionEventKind, u64)>(&bytes).unwrap(),
+                checked
+            );
+            // BMUX stable cannot skip unknown field values. A pre-fingerprint reader
+            // must reject this frame rather than report a different following value.
+            assert!(bmux_codec::from_bytes::<(BeforeFingerprint, u64)>(&bytes).is_err());
+        }
+    }
+
+    #[test]
     fn session_trace_phase_binary_tags_are_append_only() {
         let cases = session_trace_phase_tag_cases();
         for (expected_tag, name, phase) in cases {
@@ -11316,6 +11387,18 @@ mod tests {
                             payload: serde_json::json!({"path": "src/lib.rs"}),
                         },
                     ),
+                },
+            ),
+            (
+                76,
+                "PageResourcesResolved",
+                SessionEventKind::PageResourcesResolved {
+                    page_id: "page".to_owned(),
+                    source_digest: "digest".to_owned(),
+                    message_sequence: 1,
+                    page: None,
+                    pending: Vec::new(),
+                    not_fetched: Vec::new(),
                 },
             ),
         ]

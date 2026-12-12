@@ -5321,27 +5321,6 @@ pub enum SessionEventKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         owner: Option<PermissionOwner>,
     },
-    /// The external resources of a `page` fence changed state: fetched into a new page version,
-    /// waiting for approval, or denied (storage feature
-    /// [`storage_features::PAGE_RESOURCES_RESOLVED`]). Renderers show its `page` in place of
-    /// the fence.
-    PageResourcesResolved {
-        /// Page identity.
-        page_id: String,
-        /// SHA-256 (hex) of the fence's sanitized HTML.
-        source_digest: String,
-        /// Canonical sequence of the message that holds the fence.
-        message_sequence: u64,
-        /// The page with its fetched resources, when a version was stored.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        page: Option<Box<bcode_page_models::PageRef>>,
-        /// URLs waiting for the user's approval.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        pending: Vec<String>,
-        /// URLs not fetched (denied by policy or the user, or failed), with the reason.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        not_fetched: Vec<PageResourceIssue>,
-    },
     PermissionResolved {
         permission_id: String,
         approved: bool,
@@ -5781,6 +5760,27 @@ pub enum SessionEventKind {
         version: u16,
         interaction: Box<bcode_harness_models::HarnessInteraction>,
         response: Box<bcode_harness_models::HarnessResponse>,
+    },
+    /// The external resources of a `page` fence changed state: fetched into a new page version,
+    /// waiting for approval, or denied (storage feature
+    /// [`storage_features::PAGE_RESOURCES_RESOLVED`]). Renderers show its `page` in place of
+    /// the fence.
+    PageResourcesResolved {
+        /// Page identity.
+        page_id: String,
+        /// SHA-256 (hex) of the fence's sanitized HTML.
+        source_digest: String,
+        /// Canonical sequence of the message that holds the fence.
+        message_sequence: u64,
+        /// The page with its fetched resources, when a version was stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<Box<bcode_page_models::PageRef>>,
+        /// URLs waiting for the user's approval.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pending: Vec<String>,
+        /// URLs not fetched (denied by policy or the user, or failed), with the reason.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_fetched: Vec<PageResourceIssue>,
     },
 }
 
