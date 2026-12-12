@@ -107,14 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn migrated_workflow_rejects_driver_edges_in_every_dependency_kind() {
+    fn typed_store_rejects_driver_edges_in_every_dependency_kind() {
         for kind in [None, Some("dev"), Some("build")] {
             let mut failures = Vec::new();
-            graph("bcode_workflow_store", kind, "schema").check_sql(false, "test", &mut failures);
+            graph("bcode_fixture_store", kind, "schema").check_sql(false, "test", &mut failures);
             assert_eq!(failures.len(), 1);
         }
         let mut failures = Vec::new();
-        graph("bcode_workflow_store", None, "raw-sql").check_sql(true, "test", &mut failures);
+        graph("bcode_fixture_store", None, "raw-sql").check_sql(true, "test", &mut failures);
         assert_eq!(failures.len(), 2);
     }
 
