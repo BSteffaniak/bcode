@@ -56,7 +56,7 @@ pub(super) fn application_content(
         div #bcode-application-content {
             (header)
             (notices)
-            div #application-layout direction=(if_responsive("tablet").then(LayoutDirection::Column).or_else(LayoutDirection::Row)) gap=(space::S18) align-items=start {
+            div #application-layout direction=(if_responsive("tablet").then::<LayoutDirection>(LayoutDirection::Column).or_else(LayoutDirection::Row)) gap=(space::S18) align-items=start {
                 (navigation)
                 main #conversation-main flex=1 min-width=0 max-width=(if_responsive("tablet").then::<i32>(width::FLUID).or_else(width::CONTENT)) {
                     (content)

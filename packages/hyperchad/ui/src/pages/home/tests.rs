@@ -1353,8 +1353,11 @@ fn responsive_targets(
     targets: &mut BTreeSet<String>,
 ) {
     for config in &container.overrides {
-        let hyperchad_transformer::OverrideCondition::ResponsiveTarget { name } = &config.condition;
-        targets.insert(name.clone());
+        if let hyperchad_transformer::OverrideCondition::ResponsiveTarget { name } =
+            &config.condition
+        {
+            targets.insert(name.clone());
+        }
     }
     for child in &container.children {
         responsive_targets(child, targets);

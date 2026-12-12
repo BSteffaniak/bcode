@@ -40,7 +40,7 @@ pub(super) fn runtime_state_section(snapshot: &SessionViewSnapshot) -> Container
     );
     container! {
         section background=(surface::PANEL) border=((1, surface::BORDER)) border-radius=((radius::PANEL)) padding=((space::MD)) margin-bottom=((space::S18)) {
-            div #runtime-summary direction=(if_responsive("narrow").then(LayoutDirection::Column).or_else(LayoutDirection::Row)) gap=((space::S18)) font-size=((typeface::LABEL)) {
+            div #runtime-summary direction=(if_responsive("narrow").then::<LayoutDirection>(LayoutDirection::Column).or_else(LayoutDirection::Row)) gap=((space::S18)) font-size=((typeface::LABEL)) {
                 div { span color=(color::MUTED) { "provider " } span color=(color::TEXT) { (provider) } }
                 div { span color=(color::MUTED) { "model " } span color=(color::TEXT) { (model) } }
                 div { span color=(color::MUTED) { "agent " } span color=(color::TEXT) { (agent) } }
