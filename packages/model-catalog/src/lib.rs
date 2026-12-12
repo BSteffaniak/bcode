@@ -240,12 +240,7 @@ impl ModelCatalogResolver {
                 remote_revision = Some(remote.catalog_revision.clone());
                 overlay_remote_catalog(&mut document, &remote);
             }
-            let provider_ids = document.providers.keys().cloned().collect::<Vec<_>>();
-            let snapshots = provider_ids
-                .iter()
-                .filter_map(|provider_id| client.cached_live_snapshot(provider_id).ok())
-                .collect::<Vec<_>>();
-            overlay_remote_live(&mut document, &snapshots);
+            overlay_cached_live(&mut document, &client);
         }
         Ok(Self {
             catalog: std::sync::Arc::new(tokio::sync::RwLock::new(std::sync::Arc::new(
@@ -384,17 +379,12 @@ impl ModelCatalogResolver {
     async fn fetch_refreshed_catalog(&self) -> Result<(ModelCatalog, String)> {
         let client = RemoteCatalogClient::new(self.options.clone())?;
         let mut document = load_embedded_catalog()?;
-        let remote = client.fetch_catalog().await?;
+        let remote = client.refresh_catalog().await?;
         let revision = remote.catalog_revision.clone();
         overlay_remote_catalog(&mut document, &remote);
-        let provider_ids = document.providers.keys().cloned().collect::<Vec<_>>();
-        let mut snapshots = Vec::new();
-        for provider_id in &provider_ids {
-            if let Ok(snapshot) = client.fetch_live_snapshot(provider_id).await {
-                snapshots.push(snapshot);
-            }
-        }
-        overlay_remote_live(&mut document, &snapshots);
+        // A static refresh is one revalidation, not one probe for every provider
+        // named by the response. Preserve only bounded, already-local live data.
+        overlay_cached_live(&mut document, &client);
         Ok((ModelCatalog::new(document), revision))
     }
 
@@ -970,16 +960,7 @@ async fn apply_remote_overlay_best_effort(
     if let Ok(remote_catalog) = client.fetch_catalog().await {
         overlay_remote_catalog(document, &remote_catalog);
     }
-    let provider_ids = document.providers.keys().cloned().collect::<Vec<_>>();
-    let mut snapshots = Vec::new();
-    for provider_id in &provider_ids {
-        if let Ok(snapshot) = client.fetch_live_snapshot(provider_id).await {
-            snapshots.push(snapshot);
-        }
-    }
-    if !snapshots.is_empty() {
-        overlay_remote_live(document, &snapshots);
-    }
+    overlay_cached_live(document, &client);
     // Also apply local live snapshots
     apply_local_live_overlay_best_effort(document);
 }
@@ -1784,7 +1765,6 @@ pub fn load_cached_catalog(options: RemoteCatalogOptions) -> Result<CatalogDocum
     if options.disabled {
         return Ok(document);
     }
-    let provider_ids = document.providers.keys().cloned().collect::<Vec<_>>();
     let Ok(client) = RemoteCatalogClient::new(options) else {
         return Ok(document);
     };
@@ -1794,15 +1774,18 @@ pub fn load_cached_catalog(options: RemoteCatalogOptions) -> Result<CatalogDocum
     {
         overlay_remote_catalog(&mut document, &remote);
     }
-    for provider_id in provider_ids {
-        if let Ok(snapshot) = client.cached_live_snapshot(&provider_id)
-            && snapshot.schema_version == bcode_model_catalog_models::LIVE_SNAPSHOT_SCHEMA_VERSION
-            && snapshot.provider_id == provider_id
+    overlay_cached_live(&mut document, &client);
+    Ok(document)
+}
+
+fn overlay_cached_live(document: &mut CatalogDocument, client: &RemoteCatalogClient) {
+    for (name, _) in EMBEDDED_PROVIDER_CATALOGS {
+        if let Some(provider_id) = name.strip_suffix(".toml")
+            && let Ok(snapshot) = client.cached_live_snapshot(provider_id)
         {
-            overlay_remote_live(&mut document, &[snapshot]);
+            overlay_remote_live(document, &[snapshot]);
         }
     }
-    Ok(document)
 }
 
 /// Load a catalog from provider TOML files in a source directory.

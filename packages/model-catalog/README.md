@@ -88,6 +88,17 @@ Each cache file is limited to 16 MiB; expired, malformed, oversized and unknown-
 are ignored. Partial remote fallback lists append to, rather than replace, the embedded baseline.
 The worker publishes xAI as curated data; only Bedrock currently has scheduled live discovery.
 
+The default refresh reads `/v1/catalog.json` with HTTP validators. For a static mirror, set
+`BCODE_MODEL_CATALOG_URL` to the full URL ending in `/v1/catalog.json`; custom API roots retain
+`/api/v1/catalog`. `BCODE_DISABLE_REMOTE_MODEL_CATALOG=1` disables remote overlays. Refresh
+never probes live endpoints for providers named in a download. Failed revalidation leaves the
+current resolver snapshot intact and does not advance its successful-refresh timestamp.
+
+The picker separately stores `model-inventory-v1.json` under the state directory. This disposable
+24-hour preview contains direct plugin/model IDs and token limits only (16 providers, 128 models
+per provider, 512 KiB total). Account, native and connection listings are excluded. Local rows
+are searchable before discovery but never grant access or become executable on a failed check.
+
 ## Provider inventory audit
 
 The registered provider plugins are OpenAI-compatible, Bedrock, JEV and fake. OpenAI-compatible

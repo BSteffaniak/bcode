@@ -3,6 +3,29 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::thread;
 
+#[test]
+fn default_and_explicit_static_urls_use_the_generated_artifact() {
+    for base in [
+        DEFAULT_REMOTE_CATALOG_URL,
+        "https://example.org/models/v1/catalog.json",
+    ] {
+        let client = RemoteCatalogClient::new(RemoteCatalogOptions {
+            base_url: base.into(),
+            disabled: false,
+            ..RemoteCatalogOptions::disabled()
+        })
+        .unwrap();
+        assert_eq!(
+            client.catalog_url().unwrap().as_str(),
+            if base == DEFAULT_REMOTE_CATALOG_URL {
+                "https://models.bmux.dev/v1/catalog.json"
+            } else {
+                base
+            }
+        );
+    }
+}
+
 fn serve(
     responses: Vec<String>,
 ) -> (

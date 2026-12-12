@@ -221,7 +221,15 @@ impl RemoteCatalogClient {
     }
 
     fn catalog_url(&self) -> Result<reqwest::Url> {
-        self.endpoint("/api/v1/catalog")
+        let base = self.options.base_url.trim_end_matches('/');
+        if base.ends_with("/v1/catalog.json") {
+            self.endpoint("")
+        } else if base == DEFAULT_REMOTE_CATALOG_URL {
+            self.endpoint("/v1/catalog.json")
+        } else {
+            // Existing custom API roots retain their historical contract.
+            self.endpoint("/api/v1/catalog")
+        }
     }
 
     fn endpoint(&self, path: &str) -> Result<reqwest::Url> {
