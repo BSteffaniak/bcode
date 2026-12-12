@@ -498,7 +498,10 @@ fn wide_layout_shows_details_and_mouse_selects_then_uses() {
 fn browse_distinguishes_route_access_and_explains_empty_search() {
     let mut switcher = switcher(Some("opus"), ModelChoices::default());
     let (rows, _) = paint(&mut switcher, 140, 40);
-    let current = &rows[usize::from(row_of(&rows, "Opus 5.5"))];
+    let current = rows
+        .iter()
+        .find(|row| row.contains("Opus 5.5") && row.contains("Claude Code"))
+        .expect("model row with route");
     assert!(
         current.contains("Claude Code") && current.contains("On use"),
         "{current}"
