@@ -16,9 +16,13 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | --- | --- | ---: | --- | --- |
 | `system_prompt.repository_instructions_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates `AGENTS.md` only when configured. |
 | `system_prompt.repository_invariants_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates `INVARIANTS.md` only when configured. |
+| `system_prompt.user_instructions_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates the user `AGENTS.md` in the Bcode configuration directory with a visible marker only when configured. |
+| User instructions file size | Prompt assembly | 256 KiB | Hard read bound shared with repository instructions | Leaves an oversized user instructions file out rather than reading it. |
+| `system_prompt.sections.user_instructions` | Prompt assembly | `true` | Feature control | Stops loading the user instructions file when false. |
 | `system_prompt.git_status_max_chars` | Prompt assembly | 4,000 chars | Configurable bounded default | Truncates generated Git status with a visible marker. |
 | `system_prompt.sections.model_profile` | Prompt profiles | `true` | Feature control | Disables model-scoped system-prompt and tool-description text when false. |
 | `system_prompt.sections.plugin_contributions` | Prompt assembly | `true` | Feature control | Leaves out system-prompt sections contributed by enabled plugins when false; contributions are bounded to 4 sections of 2 KiB per plugin and 8 KiB in total. |
+| Git hook disclosure | Git plugin | 1 section of 2 KiB | Contract bound (`bcode.prompt-contribution/v1`) | Lists hooks until the section bound, then states how many more were omitted; probes stop after 1 s. |
 | `prompt_profile.*` | Prompt profiles | Bundled Claude family profile | Declarative text policy | Exact model layers compose bounded model-facing text; see `docs/model-prompt-profiles.md`. |
 | `skills.max_context_bytes` | Skills | Unlimited | Optional prompt limit | Truncates model-visible skill context only when configured. |
 | `skills.prompt.max_bytes` | Skills | Unlimited | Optional prompt limit | Truncates the available-skill catalog only when configured. |

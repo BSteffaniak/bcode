@@ -1429,6 +1429,10 @@ pub struct SystemPromptConfig {
     /// Omitted values load the complete file.
     #[serde(default)]
     pub repository_invariants_max_chars: Option<std::num::NonZeroUsize>,
+    /// Optional maximum characters loaded from the user instructions file (`AGENTS.md` in the
+    /// Bcode configuration directory). Omitted values load the complete file.
+    #[serde(default)]
+    pub user_instructions_max_chars: Option<std::num::NonZeroUsize>,
     /// Maximum characters of Git status included in dynamic repository context.
     #[serde(default = "default_git_status_max_chars")]
     pub git_status_max_chars: std::num::NonZeroUsize,
@@ -1445,6 +1449,7 @@ impl Default for SystemPromptConfig {
             text: None,
             repository_instructions_max_chars: None,
             repository_invariants_max_chars: None,
+            user_instructions_max_chars: None,
             git_status_max_chars: default_git_status_max_chars(),
             sections: SystemPromptSectionsConfig::default(),
         }
@@ -1505,6 +1510,10 @@ pub struct SystemPromptSectionsConfig {
     /// Include static repository context.
     #[serde(default = "default_true")]
     pub repository_context: bool,
+    /// Include the user instructions file (`AGENTS.md` in the Bcode configuration directory),
+    /// which describes the user's environment across every repository.
+    #[serde(default = "default_true")]
+    pub user_instructions: bool,
     /// Include dynamic repository context.
     #[serde(default = "default_true")]
     pub dynamic_repository_context: bool,
@@ -1540,6 +1549,7 @@ impl Default for SystemPromptSectionsConfig {
             config_selection: true,
             repository_invariants: true,
             repository_context: true,
+            user_instructions: true,
             dynamic_repository_context: true,
             agent_suffix: true,
             user_authority: true,
@@ -9232,6 +9242,9 @@ fn write_system_prompt_toml(output: &mut String, system_prompt: &SystemPromptCon
     if let Some(max_chars) = system_prompt.repository_invariants_max_chars {
         writeln!(output, "repository_invariants_max_chars = {max_chars}").expect("write to string");
     }
+    if let Some(max_chars) = system_prompt.user_instructions_max_chars {
+        writeln!(output, "user_instructions_max_chars = {max_chars}").expect("write to string");
+    }
     if system_prompt.git_status_max_chars != default_git_status_max_chars() {
         writeln!(
             output,
@@ -9278,6 +9291,9 @@ fn write_system_prompt_toml(output: &mut String, system_prompt: &SystemPromptCon
         }
         if !system_prompt.sections.repository_context {
             output.push_str("repository_context = false\n");
+        }
+        if !system_prompt.sections.user_instructions {
+            output.push_str("user_instructions = false\n");
         }
         if !system_prompt.sections.dynamic_repository_context {
             output.push_str("dynamic_repository_context = false\n");
@@ -13541,6 +13557,8 @@ disabled = ["vim_edit.apply"]
         config.system_prompt.sections.worktree_context = false;
         config.system_prompt.sections.config_profile = false;
         config.system_prompt.sections.repository_invariants = false;
+        config.system_prompt.user_instructions_max_chars = std::num::NonZeroUsize::new(3_000);
+        config.system_prompt.sections.user_instructions = false;
         config.skills.max_skill_file_bytes = std::num::NonZeroU64::new(512_000).unwrap();
         config.skills.preview_max_chars = std::num::NonZeroUsize::new(4_000).unwrap();
         config.model.tool_output.fallback_argument_chars =
@@ -13615,6 +13633,11 @@ disabled = ["vim_edit.apply"]
         assert!(parsed.system_prompt.sections.toolchain_context);
         assert!(!parsed.system_prompt.sections.worktree_context);
         assert!(!parsed.system_prompt.sections.config_profile);
+        assert_eq!(
+            parsed.system_prompt.user_instructions_max_chars,
+            std::num::NonZeroUsize::new(3_000)
+        );
+        assert!(!parsed.system_prompt.sections.user_instructions);
     }
 
     #[test]

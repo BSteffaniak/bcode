@@ -120,6 +120,7 @@ mod trace_operations;
 mod turn_context;
 #[cfg(all(test, unix))]
 mod turn_context_tests;
+mod user_instructions;
 #[cfg(test)]
 mod workflow_admission_tests;
 mod workflow_contributor_events;
@@ -31308,6 +31309,11 @@ async fn prepare_static_model_turn_context_inner(
             .and_then(|context| context.system_prompt_suffix.as_deref()),
         plugin_guidance.as_deref(),
         Some(&skill_catalog),
+    );
+    let system_prompt = user_instructions::append(
+        system_prompt,
+        &config.system_prompt,
+        user_instructions::config_dir().as_deref(),
     );
     #[cfg(test)]
     drop(stage_timer);

@@ -2,12 +2,14 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Confined, deterministic discovery of repository project instructions.
+//! Confined, deterministic discovery of repository project instructions and the user-scoped
+//! instructions file.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 /// Project-instruction discovery contract version.
@@ -172,6 +174,107 @@ pub fn discover_project_instructions(
     })
 }
 
+/// File name of the user-scoped instructions file inside the Bcode configuration directory.
+///
+/// It shares the repository `AGENTS.md` name and format so the same content conventions apply
+/// to both scopes.
+pub const USER_INSTRUCTIONS_FILE_NAME: &str = "AGENTS.md";
+
+/// The user-scoped instructions file: environment facts and preferences that apply across
+/// every repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserInstructionFile {
+    /// SHA-256 of the complete UTF-8 content.
+    pub sha256: String,
+    /// Complete bounded UTF-8 content.
+    pub content: String,
+}
+
+/// Load the user-scoped instructions file from `config_dir`.
+///
+/// Returns `Ok(None)` when the directory or the file does not exist, or when the file holds only
+/// whitespace. The file may be a symlink only when its canonical target stays inside the canonical
+/// configuration directory. Reads are bounded by `max_file_bytes`.
+///
+/// # Errors
+///
+/// * [`ProjectInstructionError::SymlinkEscape`] when the file is a symlink resolving outside the
+///   configuration directory.
+/// * [`ProjectInstructionError::AmbiguousPath`] when the path is not a regular file.
+/// * [`ProjectInstructionError::Oversized`] when the file exceeds `max_file_bytes`.
+/// * [`ProjectInstructionError::InvalidEncoding`] when the content is not valid UTF-8.
+/// * [`ProjectInstructionError::Io`] for any other I/O failure.
+pub fn load_user_instructions(
+    config_dir: &Path,
+    max_file_bytes: u64,
+) -> Result<Option<UserInstructionFile>, ProjectInstructionError> {
+    let io_error = |source| ProjectInstructionError::Io {
+        path: USER_INSTRUCTIONS_FILE_NAME.to_owned(),
+        source,
+    };
+    let root = match config_dir.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(source)),
+    };
+    let candidate = root.join(USER_INSTRUCTIONS_FILE_NAME);
+    let metadata = match fs::symlink_metadata(&candidate) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error(source)),
+    };
+    let resolved = if metadata.file_type().is_symlink() {
+        let resolved = match candidate.canonicalize() {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(io_error(source)),
+        };
+        if !resolved.starts_with(&root) {
+            return Err(ProjectInstructionError::SymlinkEscape(
+                USER_INSTRUCTIONS_FILE_NAME.to_owned(),
+            ));
+        }
+        resolved
+    } else {
+        candidate
+    };
+    // Check the type before opening so a FIFO or device never blocks or streams.
+    if !fs::metadata(&resolved).map_err(io_error)?.is_file() {
+        return Err(ProjectInstructionError::AmbiguousPath);
+    }
+    let file = fs::File::open(&resolved).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(ProjectInstructionError::AmbiguousPath);
+    }
+    let oversized = || ProjectInstructionError::Oversized {
+        path: USER_INSTRUCTIONS_FILE_NAME.to_owned(),
+        limit: max_file_bytes,
+    };
+    if metadata.len() > max_file_bytes {
+        return Err(oversized());
+    }
+    // The file may grow between the size check and the read; never read past the bound.
+    let mut bytes = Vec::new();
+    file.take(max_file_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() as u64 > max_file_bytes {
+        return Err(oversized());
+    }
+    let content = String::from_utf8(bytes).map_err(|_| {
+        ProjectInstructionError::InvalidEncoding(USER_INSTRUCTIONS_FILE_NAME.to_owned())
+    })?;
+    if content.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(UserInstructionFile {
+        sha256: sha256_hex(content.as_bytes()),
+        content,
+    }))
+}
+
 fn normalize_target(root: &Path, target: &Path) -> Result<PathBuf, ProjectInstructionError> {
     let relative = if target.is_absolute() {
         target
@@ -282,5 +385,75 @@ mod tests {
             discover_project_instructions(temp.path(), &[PathBuf::from("file")], 10),
             Err(ProjectInstructionError::SymlinkEscape(_))
         ));
+    }
+    #[test]
+    fn user_instructions_load_when_present_and_are_absent_otherwise() {
+        let temp = tempfile::tempdir().expect("temp");
+        assert_eq!(
+            load_user_instructions(&temp.path().join("missing"), 64).expect("missing dir"),
+            None
+        );
+        assert_eq!(
+            load_user_instructions(temp.path(), 64).expect("missing file"),
+            None
+        );
+        fs::write(temp.path().join(USER_INSTRUCTIONS_FILE_NAME), " \n").expect("blank");
+        assert_eq!(
+            load_user_instructions(temp.path(), 64).expect("blank"),
+            None
+        );
+        fs::write(temp.path().join(USER_INSTRUCTIONS_FILE_NAME), "hooks amend").expect("file");
+        let loaded = load_user_instructions(temp.path(), 64)
+            .expect("present")
+            .expect("content");
+        assert_eq!(loaded.content, "hooks amend");
+        assert_eq!(loaded.sha256.len(), 64);
+    }
+
+    #[test]
+    fn user_instructions_fail_closed_for_oversize_encoding_and_directories() {
+        let temp = tempfile::tempdir().expect("temp");
+        let file = temp.path().join(USER_INSTRUCTIONS_FILE_NAME);
+        fs::write(&file, "too long").expect("oversized");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 4),
+            Err(ProjectInstructionError::Oversized { limit: 4, .. })
+        ));
+        fs::write(&file, [0xff]).expect("invalid");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 4),
+            Err(ProjectInstructionError::InvalidEncoding(_))
+        ));
+        fs::remove_file(&file).expect("remove");
+        fs::create_dir(&file).expect("directory");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 4),
+            Err(ProjectInstructionError::AmbiguousPath)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_instruction_symlinks_must_stay_inside_the_config_directory() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().expect("temp");
+        let outside = tempfile::NamedTempFile::new().expect("outside");
+        fs::write(outside.path(), "outside").expect("outside content");
+        let link = temp.path().join(USER_INSTRUCTIONS_FILE_NAME);
+        symlink(outside.path(), &link).expect("symlink");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 64),
+            Err(ProjectInstructionError::SymlinkEscape(_))
+        ));
+        fs::remove_file(&link).expect("remove");
+        fs::create_dir(temp.path().join("dotfiles")).expect("dotfiles");
+        fs::write(temp.path().join("dotfiles/agents.md"), "inside").expect("inside");
+        symlink(temp.path().join("dotfiles/agents.md"), &link).expect("inner symlink");
+        assert_eq!(
+            load_user_instructions(temp.path(), 64)
+                .expect("inside")
+                .map(|file| file.content),
+            Some("inside".to_owned())
+        );
     }
 }

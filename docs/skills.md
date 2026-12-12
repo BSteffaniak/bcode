@@ -193,6 +193,7 @@ mode = "default" # default | replace
 text = ""
 # repository_instructions_max_chars = 6000 # optional; omitted means unlimited
 # repository_invariants_max_chars = 16000 # optional; omitted means unlimited
+# user_instructions_max_chars = 6000 # optional; omitted means unlimited
 git_status_max_chars = 4000 # bounded by default; configurable
 
 [system_prompt.sections]
@@ -207,6 +208,7 @@ worktree_context = true
 config_profile = true
 repository_invariants = true
 repository_context = true
+user_instructions = true # AGENTS.md in the Bcode configuration directory
 dynamic_repository_context = true
 agent_suffix = true
 user_authority = true # explicit user overrides of contextual workflow guidance
@@ -227,7 +229,8 @@ Behavior:
 * Git status is generated repository context and remains bounded by default through configurable `system_prompt.git_status_max_chars`. There is no hidden aggregate cap on dynamic repository context.
 * Historical tool-call fallback text remains bounded through configurable `model.tool_output.fallback_argument_chars` (default `6000`) without changing canonical stored arguments.
 * `system_prompt.sections.skill_catalog = false` disables catalog injection even if `[skills.prompt]` is enabled.
-* `system_prompt.sections.plugin_contributions` adds sections that enabled plugins contribute through `bcode.prompt-contribution/v1`, such as when to use their tools, after the agent's own instructions and in plugin-id order. Only loaded, enabled plugins contribute; each is told the turn's agent profile and offered tools and may decline, and sections over their size bounds are dropped. Set it to `false` to leave all plugin sections out.
+* `system_prompt.sections.user_instructions` loads the user instructions file, `AGENTS.md` in the Bcode configuration directory (`$XDG_CONFIG_HOME/bcode/AGENTS.md`, else `~/.config/bcode/AGENTS.md`, next to the user `skills/` directory). Use it for facts about your own environment that apply in every repository and do not belong in any one repository's `AGENTS.md`, such as global Git hooks that intentionally amend or re-date commits, or direnv expectations. It is appended to the stable system prompt under a `User instructions:` heading that labels it as the user's own, so editing it invalidates provider prompt caches only once. It uses the same safety rules as repository instructions: reads are bounded to 256 KiB, an oversized, non-UTF-8, or non-regular file is left out (with a daemon warning), and a symlink is followed only when its target stays inside the configuration directory. Set `system_prompt.user_instructions_max_chars` to truncate it with a visible marker, or set the section to `false` to stop loading it.
+* `system_prompt.sections.plugin_contributions` adds sections that enabled plugins contribute through `bcode.prompt-contribution/v1`, such as when to use their tools, after the agent's own instructions and in plugin-id order. Only loaded, enabled plugins contribute; each is told the turn's agent profile and offered tools and may decline, and sections over their size bounds are dropped. Set it to `false` to leave all plugin sections out. The request also carries the session's working directory, so a plugin can describe the workspace: the Git plugin discloses the repository's active hooks directory, the configuration that sets `core.hooksPath`, and its executable non-sample hooks, and explains that hooks may rewrite commits after Git commands (so `git rev-parse HEAD` or `git reflog` show the final state). It contributes nothing outside a repository or when no hook is active, and disabling `bcode.git` removes it.
 * `skills.enabled = false` disables skill discovery and therefore disables the skill catalog.
 * `skills.prompt.catalog = "off"` disables only the prompt catalog while keeping skills available elsewhere.
 
