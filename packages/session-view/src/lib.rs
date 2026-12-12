@@ -24447,6 +24447,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: Some("opaque-account-ref".into()),
+                execution_fingerprint: None,
             },
         ));
         assert_eq!(
@@ -24462,6 +24463,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
         assert!(view.snapshot().runtime.account_reference.is_none());
@@ -24486,6 +24488,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
 
@@ -24503,6 +24506,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
 

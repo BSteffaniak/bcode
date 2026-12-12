@@ -36,6 +36,7 @@ fn model_changed(model: &str, account_reference: Option<&str>) -> SessionEventKi
         selection_source: ModelSelectionSource::UserExplicit,
         external_auth_binding: None,
         account_reference: account_reference.map(Into::into),
+        execution_fingerprint: None,
     }
 }
 

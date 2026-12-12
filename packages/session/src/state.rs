@@ -427,6 +427,7 @@ impl SessionState {
                 selection_source,
                 external_auth_binding,
                 account_reference,
+                ..
             } => {
                 self.memory_model_revision = event.sequence;
                 self.current_provider = Some(provider.clone());

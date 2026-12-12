@@ -6395,6 +6395,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
 
@@ -6445,6 +6446,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
         assert_eq!(app.selected_provider_plugin_id(), None);
@@ -6465,6 +6467,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: Some("enrolled-account".into()),
+                execution_fingerprint: None,
             },
         ));
         assert_eq!(app.selected_account_reference(), Some("enrolled-account"));
@@ -6476,6 +6479,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ));
         assert_eq!(app.selected_account_reference(), None);

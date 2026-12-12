@@ -4392,6 +4392,7 @@ mod tests {
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                     external_auth_binding: None,
                     account_reference: Some("go-account".into()),
+                    execution_fingerprint: None,
                 },
             )
             .await
@@ -4431,6 +4432,7 @@ mod tests {
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                     external_auth_binding: None,
                     account_reference: Some("go-account".into()),
+                    execution_fingerprint: None,
                 },
             )
             .await
@@ -10910,6 +10912,7 @@ mod tests {
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                     external_auth_binding: None,
                     account_reference: None,
+                    execution_fingerprint: None,
                 },
             ),
             (

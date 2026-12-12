@@ -408,6 +408,7 @@ impl SessionManager {
                 selection_source,
                 external_auth_binding,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         )
         .await
@@ -444,6 +445,34 @@ impl SessionManager {
         account_reference: Option<String>,
         expected_revision: u64,
     ) -> Result<u64, SessionError> {
+        self.append_model_changed_checked(
+            session_id,
+            provider,
+            model,
+            external_auth_binding,
+            account_reference,
+            None,
+            expected_revision,
+        )
+        .await
+        .map(|event| event.sequence)
+    }
+
+    /// Commit and return the canonical event, including the authorized execution identity.
+    ///
+    /// # Errors
+    /// Fails on stale revision, competing credential routes or session persistence errors.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_model_changed_checked(
+        &self,
+        session_id: SessionId,
+        provider: String,
+        model: String,
+        external_auth_binding: Option<String>,
+        account_reference: Option<String>,
+        execution_fingerprint: Option<String>,
+        expected_revision: u64,
+    ) -> Result<SessionEvent, SessionError> {
         if external_auth_binding.is_some() && account_reference.is_some() {
             return Err(SessionError::AmbiguousModelAccount);
         }
@@ -457,15 +486,14 @@ impl SessionManager {
                     external_auth_binding,
                     account_reference,
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                    execution_fingerprint,
                 },
                 actor::AppendGuard::ModelRevision(expected_revision),
                 self.next_activity_timestamp_ms(),
             )
             .await;
-        let revision = result.map(|event| {
-            let revision = event.sequence;
-            self.publish_committed_mutation(event, handle.snapshot().summary);
-            revision
+        let revision = result.inspect(|event| {
+            self.publish_committed_mutation(event.clone(), handle.snapshot().summary);
         });
         self.release_persistent_idle_session_resources(session_id)
             .await;

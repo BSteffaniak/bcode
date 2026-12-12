@@ -23813,6 +23813,7 @@ fn print_non_trace_session_event(event: &SessionEvent) {
             selection_source,
             external_auth_binding,
             account_reference,
+            ..
         } => {
             println!(
                 "#{} model changed: {provider}/{model} (source={}{})",

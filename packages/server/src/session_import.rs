@@ -614,6 +614,7 @@ fn imported_session_event_kind(
                 selection_source: bcode_session_models::ModelSelectionSource::ConfigDefault,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             }
         }
         ImportableSessionEventKind::AgentChanged { agent_id } => {

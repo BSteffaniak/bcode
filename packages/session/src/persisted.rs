@@ -811,6 +811,8 @@ enum PersistedSessionEventKind {
         external_auth_binding: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_reference: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_fingerprint: Option<String>,
     },
     SystemMessage {
         text: String,
@@ -1370,12 +1372,14 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                 selection_source,
                 external_auth_binding,
                 account_reference,
+                execution_fingerprint,
             } => Self::ModelChanged {
                 provider: provider.clone(),
                 model: model.clone(),
                 selection_source: *selection_source,
                 external_auth_binding: external_auth_binding.clone(),
                 account_reference: account_reference.clone(),
+                execution_fingerprint: execution_fingerprint.clone(),
             },
             SessionEventKind::SystemMessage { text } => Self::SystemMessage { text: text.clone() },
             SessionEventKind::AgentChanged { agent_id } => Self::AgentChanged {
@@ -1916,12 +1920,14 @@ impl PersistedSessionEventKind {
                 selection_source,
                 external_auth_binding,
                 account_reference,
+                execution_fingerprint,
             } => SessionEventKind::ModelChanged {
                 provider,
                 model,
                 selection_source,
                 external_auth_binding,
                 account_reference,
+                execution_fingerprint,
             },
             Self::SystemMessage { text } => SessionEventKind::SystemMessage { text },
             Self::AgentChanged { agent_id } => SessionEventKind::AgentChanged { agent_id },

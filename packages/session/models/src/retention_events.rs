@@ -1128,12 +1128,14 @@ pub fn inspect_durable(
             model,
             external_auth_binding,
             account_reference,
+            execution_fingerprint,
             ..
         } => {
             i.text(provider, 3)?;
             i.text(model, 3)?;
             i.optional_text(external_auth_binding.as_ref(), 3)?;
             i.optional_text(account_reference.as_ref(), 3)?;
+            i.optional_text(execution_fingerprint.as_ref(), 3)?;
             i.nodes(1, 3)?;
         }
         SessionEventKind::PermissionResolved { permission_id, .. } => {

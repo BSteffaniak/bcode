@@ -8095,6 +8095,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
             SessionEventKind::SystemMessage {
                 text: "system".to_string(),

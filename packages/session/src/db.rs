@@ -7423,6 +7423,7 @@ async fn project_event(
             selection_source,
             external_auth_binding,
             account_reference,
+            ..
         } => {
             // Restore the reasoning selection remembered for the incoming provider/model pair so
             // the projection matches in-memory state without replaying history.
@@ -14770,6 +14771,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ))
         .await
@@ -14816,6 +14818,7 @@ mod tests {
                 selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                 external_auth_binding: None,
                 account_reference: None,
+                execution_fingerprint: None,
             },
         ))
         .await

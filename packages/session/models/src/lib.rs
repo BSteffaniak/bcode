@@ -5362,6 +5362,9 @@ pub enum SessionEventKind {
         /// Exact selected provider account reference, never credentials or routing settings.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_reference: Option<String>,
+        /// Digest of the authorized execution configuration, never credentials.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_fingerprint: Option<String>,
     },
     SystemMessage {
         text: String,
