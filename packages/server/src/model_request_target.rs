@@ -77,7 +77,7 @@ pub fn resolve_model_request_target<'a>(
     Box::pin(resolve_model_request_target_inner(state, input, None))
 }
 
-pub(crate) async fn resolve_model_request_target_inner(
+pub async fn resolve_model_request_target_inner(
     state: &ServerState,
     input: ModelRequestTargetInput<'_>,
     turn_config: Option<&bcode_config::BcodeConfig>,

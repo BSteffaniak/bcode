@@ -649,12 +649,20 @@ pub async fn cancel(
 mod tests {
     #[tokio::test]
     async fn restart_rejects_profile_only_recovery_for_a_durable_exact_account() {
-        assert_recovery_rejected(Some("private-account".into()), None).await;
+        Box::pin(assert_recovery_rejected(
+            Some("private-account".into()),
+            None,
+        ))
+        .await;
     }
 
     #[tokio::test]
     async fn restart_rejects_profile_only_recovery_for_external_approval() {
-        assert_recovery_rejected(None, Some("private-binding".into())).await;
+        Box::pin(assert_recovery_rejected(
+            None,
+            Some("private-binding".into()),
+        ))
+        .await;
     }
 
     async fn assert_recovery_rejected(
@@ -691,7 +699,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, "recovery_context_unavailable");
         assert!(!error.message.contains("private-"));
-        assert!(state.session_model_selections.lock().await.is_empty());
+        let empty = state.session_model_selections.lock().await.is_empty();
+        assert!(empty);
         state.sessions.shutdown_catalog_updates().await;
+        drop(state);
     }
 }

@@ -1893,6 +1893,10 @@ mod tests {
         };
         assert_eq!(rejected.code, "model_revision_conflict");
         assert_eq!(
+            first.session_model_revision(session).await.unwrap(),
+            committed
+        );
+        assert_eq!(
             second.session_model_revision(session).await.unwrap(),
             committed
         );

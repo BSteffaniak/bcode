@@ -19,7 +19,7 @@ pub async fn caller_config(
     explicit_config(runtime.as_ref())
 }
 
-pub(crate) fn explicit_config(
+pub fn explicit_config(
     runtime: Option<&crate::ClientRuntimeContext>,
 ) -> Result<bcode_config::BcodeConfig, String> {
     let contents = runtime
@@ -31,7 +31,7 @@ pub(crate) fn explicit_config(
 
 /// Read exactly one canonical event. Cached provider contexts, attached clients and
 /// startup configuration cannot authorize a persisted selection after reconnect.
-pub(crate) async fn authorized_turn_config(
+pub async fn authorized_turn_config(
     state: &ServerState,
     session: SessionId,
     runtime: Option<&crate::ClientRuntimeContext>,
@@ -66,15 +66,16 @@ pub(crate) async fn authorized_turn_config(
     else {
         return Err(UNAVAILABLE.into());
     };
+    if revision > trigger_sequence || event.sequence != revision {
+        return Err(UNAVAILABLE.into());
+    }
     let Some(expected) = execution_fingerprint else {
-        if account_reference.is_some() {
+        if account_reference.is_some() || external_auth_binding.is_some() {
             return Err(UNAVAILABLE.into());
         }
         return Ok(None);
     };
-    if revision > trigger_sequence
-        || event.sequence != revision
-        || selection.provider_context.account_reference != account_reference
+    if selection.provider_context.account_reference != account_reference
         || selection.provider_context.external_auth_binding != external_auth_binding
         || (account_reference.is_some() && external_auth_binding.is_some())
     {
@@ -514,7 +515,7 @@ pub async fn set(
     .map_err(|error| error.to_string())
 }
 
-pub(crate) async fn preflight(
+pub async fn preflight(
     state: &ServerState,
     config: &bcode_config::BcodeConfig,
     provider: Option<&str>,

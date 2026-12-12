@@ -108,12 +108,12 @@ async fn session_spawn_runtime_context(
         })
 }
 
-async fn prepare_runtime_context(
+async fn child_config(
     state: &ServerState,
-    runtime: Option<crate::ClientRuntimeContext>,
+    runtime: Option<&crate::ClientRuntimeContext>,
     request: &SessionSpawnRequest,
-) -> Result<Option<crate::ClientRuntimeContext>, &'static str> {
-    let config = match runtime.as_ref() {
+) -> Result<bcode_config::BcodeConfig, &'static str> {
+    let config = match runtime {
         Some(context) => {
             let contents = context
                 .effective_config_toml
@@ -144,6 +144,54 @@ async fn prepare_runtime_context(
     {
         return Err("requested agent profile is unavailable");
     }
+    Ok(config)
+}
+
+fn child_selection(
+    config: &bcode_config::BcodeConfig,
+    runtime: Option<&crate::ClientRuntimeContext>,
+    request: &SessionSpawnRequest,
+) -> bcode_config::ResolvedModelSelection {
+    let mut selected_config = config.clone();
+    let environment = bcode_config::ConfigEnvironmentSnapshot::new(
+        std::collections::BTreeMap::new(),
+        request.creation.working_directory.clone(),
+    );
+    let baseline = config.resolved_model_selection_with_environment(&environment);
+    // Flatten the selected profile before explicit overrides: profile values must not override
+    // a caller's requested model/provider when the canonical resolver applies profile precedence.
+    selected_config.model.profile = None;
+    selected_config.model.provider_plugin_id = runtime
+        .and_then(|context| context.selected_provider_plugin_id.clone())
+        .or(baseline.provider_plugin_id);
+    selected_config.model.model_id = runtime
+        .and_then(|context| context.selected_model_id.clone())
+        .or(baseline.model_id);
+    selected_config.model.auth_profile = baseline.auth_profile;
+    selected_config.model.auth_pool = baseline.auth_pool;
+    selected_config.model.settings = baseline.settings;
+    selected_config.model.reasoning = baseline.reasoning;
+    if let Some(provider) = &request.admission.execution.provider_plugin_id {
+        if selected_config.model.provider_plugin_id.as_ref() != Some(provider) {
+            selected_config.model.auth_profile = None;
+            selected_config.model.auth_pool = None;
+            selected_config.model.external_auth_binding = None;
+            selected_config.model.settings.clear();
+        }
+        selected_config.model.provider_plugin_id = Some(provider.clone());
+    }
+    if let Some(model) = &request.admission.execution.model_id {
+        selected_config.model.model_id = Some(model.clone());
+    }
+    selected_config.resolved_model_selection_with_environment(&environment)
+}
+
+async fn prepare_runtime_context(
+    state: &ServerState,
+    runtime: Option<crate::ClientRuntimeContext>,
+    request: &SessionSpawnRequest,
+) -> Result<Option<crate::ClientRuntimeContext>, &'static str> {
+    let config = child_config(state, runtime.as_ref(), request).await?;
     // A pinned session route is not a profile hint. Recheck membership with the
     // caller configuration, even when the child inherits the model unchanged.
     if let Some(context) = runtime.as_ref()
@@ -192,46 +240,7 @@ async fn prepare_runtime_context(
     {
         return Ok(runtime);
     }
-    let mut selected_config = config.clone();
-    let environment = bcode_config::ConfigEnvironmentSnapshot::new(
-        std::collections::BTreeMap::new(),
-        request.creation.working_directory.clone(),
-    );
-    let baseline = config.resolved_model_selection_with_environment(&environment);
-    // Flatten the selected profile before explicit overrides: profile values must not override
-    // a caller's requested model/provider when the canonical resolver applies profile precedence.
-    selected_config.model.profile = None;
-    selected_config.model.provider_plugin_id = runtime
-        .as_ref()
-        .and_then(|context| context.selected_provider_plugin_id.clone())
-        .or(baseline.provider_plugin_id);
-    selected_config.model.model_id = runtime
-        .as_ref()
-        .and_then(|context| context.selected_model_id.clone())
-        .or(baseline.model_id);
-    selected_config.model.auth_profile = baseline.auth_profile;
-    selected_config.model.auth_pool = baseline.auth_pool;
-    selected_config.model.settings = baseline.settings;
-    selected_config.model.reasoning = baseline.reasoning;
-    if let Some(provider) = &request.admission.execution.provider_plugin_id {
-        if selected_config.model.provider_plugin_id.as_ref() != Some(provider) {
-            selected_config.model.auth_profile = None;
-            selected_config.model.auth_pool = None;
-            selected_config.model.external_auth_binding = None;
-            selected_config.model.settings.clear();
-        }
-        selected_config.model.provider_plugin_id = Some(provider.clone());
-    }
-    if let Some(model) = &request.admission.execution.model_id {
-        selected_config.model.model_id = Some(model.clone());
-    }
-    // Use the canonical configuration selection/alias path, without ambient daemon overrides.
-    let mut selection = selected_config.resolved_model_selection_with_environment(
-        &bcode_config::ConfigEnvironmentSnapshot::new(
-            std::collections::BTreeMap::new(),
-            request.creation.working_directory.clone(),
-        ),
-    );
+    let mut selection = child_selection(&config, runtime.as_ref(), request);
     selection
         .validate_selection()
         .map_err(|_| "requested provider/model selection is incomplete")?;

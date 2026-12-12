@@ -92,7 +92,7 @@ struct Context {
 
 async fn context(state: &ServerState, session: SessionId) -> Result<Context, String> {
     let config = state.session_config(session).await;
-    let selection = session_model_selection(state, session).await;
+    let selection = Box::pin(session_model_selection(state, session)).await;
     let launch = state
         .session_config_launches
         .lock()
@@ -100,7 +100,10 @@ async fn context(state: &ServerState, session: SessionId) -> Result<Context, Str
         .get(&session)
         .cloned()
         .unwrap_or_else(|| bcode_config::config_launch_context(&state.state_root));
-    snapshot_context(state, session, config, &selection, &launch).await
+    Box::pin(snapshot_context(
+        state, session, config, &selection, &launch,
+    ))
+    .await
 }
 
 async fn snapshot_context(
@@ -419,7 +422,7 @@ pub async fn freeze_for_turn(
             .config_launch
             .as_deref()
             .ok_or("configuration provenance unavailable")?;
-        snapshot_context(state, session, config, selection, launch).await?
+        Box::pin(snapshot_context(state, session, config, selection, launch)).await?
     } else {
         context(state, session).await?
     };
@@ -490,7 +493,7 @@ async fn freeze_exact(
         .model_id
         .as_deref()
         .ok_or("account model unavailable")?;
-    let snapshot = snapshot_context(state, session, config, selection, launch).await?;
+    let snapshot = Box::pin(snapshot_context(state, session, config, selection, launch)).await?;
     let writer = routing_writer(&state.state_root, &snapshot.key).await?;
     let settings = account_settings::load(&state.state_root, &snapshot.key)
         .map_err(|_| "account settings unavailable")?;

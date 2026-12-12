@@ -46,7 +46,7 @@ fn inherited_account(
 
 /// Recheck the provider target against the actual submission context, before child
 /// creation. A detached or changed caller must not turn an exact route into a default.
-pub(crate) fn check_submission(
+pub fn check_submission(
     resolved: &ResolvedExecutionModel,
     runtime: Option<&crate::ClientRuntimeContext>,
 ) -> Result<(), WorkflowStoreError> {
@@ -176,6 +176,21 @@ fn require_explicit_route(
     Ok(())
 }
 
+async fn selection_parent(
+    state: &std::sync::Arc<crate::ServerState>,
+    request: &bcode_workflow_store::PreparedActivationDispatch,
+) -> Result<bcode_session_models::SessionId, WorkflowStoreError> {
+    let run = crate::workflow_representation::status(state, &request.activation.run_id)
+        .await
+        .map_err(|_| invalid("workflow selection run unavailable"))?
+        .ok_or_else(|| invalid("workflow selection run missing"))?;
+    run.parent_session_id
+        .as_deref()
+        .ok_or_else(|| invalid("workflow selection parent missing"))?
+        .parse()
+        .map_err(|_| invalid("invalid workflow selection parent"))
+}
+
 /// Resolve selection during canonical prompt planning, before child creation or native mutation.
 /// Host discovery retains this workflow caller; it must not substitute an attached client.
 pub async fn plan(
@@ -195,16 +210,7 @@ pub async fn plan(
         return Ok(None);
     };
     require_explicit_route(selection)?;
-    let run = crate::workflow_representation::status(state, &activation.run_id)
-        .await
-        .map_err(|_| invalid("workflow selection run unavailable"))?
-        .ok_or_else(|| invalid("workflow selection run missing"))?;
-    let parent = run
-        .parent_session_id
-        .as_deref()
-        .ok_or_else(|| invalid("workflow selection parent missing"))?
-        .parse()
-        .map_err(|_| invalid("invalid workflow selection parent"))?;
+    let parent = selection_parent(state, request).await?;
     let guard = crate::harness_workflow::authorize_selected_discovery(
         state,
         &activation.run_id,
@@ -213,8 +219,14 @@ pub async fn plan(
     )
     .await?;
     if let Some(ExecutionRoute::ModelProvider { provider_plugin_id }) = &selection.route {
-        let result =
-            plan_provider(state, parent, configuration, selection, provider_plugin_id).await;
+        let result = Box::pin(plan_provider(
+            state,
+            parent,
+            configuration,
+            selection,
+            provider_plugin_id,
+        ))
+        .await;
         drop(guard);
         return result;
     }

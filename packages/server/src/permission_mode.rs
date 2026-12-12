@@ -26,8 +26,9 @@ fn set_mode(state: &ServerState, session_id: SessionId) -> Option<TurnPermission
     state
         .session_permission_modes
         .lock()
-        .ok()
-        .and_then(|modes| modes.get(&session_id).copied())
+        .map_or(Some(TurnPermissionMode::Enforce), |modes| {
+            modes.get(&session_id).copied()
+        })
 }
 
 /// The session's runtime permission mode: what turns admitted from now on run with.

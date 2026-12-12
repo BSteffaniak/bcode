@@ -293,7 +293,10 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
     drop(state);
     let sessions = bcode_session::SessionManager::persistent(&sessions_root).unwrap();
     let restored = fixture_state(sessions, config.clone());
-    assert_account_resume(&restored, &config, session.id, &request).await;
+    Box::pin(assert_account_resume(
+        &restored, &config, session.id, &request,
+    ))
+    .await;
     Box::pin(assert_account_rejections(&restored, config, session.id)).await;
     restored.sessions.shutdown_catalog_updates().await;
     drop(restored);
@@ -325,11 +328,7 @@ async fn assert_live_only_models_are_selectable(
     );
 }
 
-async fn assert_account_discovery_and_dispatch(
-    state: &std::sync::Arc<ServerState>,
-    config: &bcode_config::BcodeConfig,
-    session_id: SessionId,
-) -> bcode_model::ModelTurnRequest {
+async fn assert_account_discovery(state: &ServerState, config: &bcode_config::BcodeConfig) {
     let client = ClientId::new();
     state
         .set_client_runtime_context(client, Some(caller(config)))
@@ -365,6 +364,14 @@ async fn assert_account_discovery_and_dispatch(
             .iter()
             .any(|model| model.model_id == "grok-4.7")
     );
+}
+
+async fn assert_account_discovery_and_dispatch(
+    state: &ServerState,
+    config: &bcode_config::BcodeConfig,
+    session_id: SessionId,
+) -> bcode_model::ModelTurnRequest {
+    assert_account_discovery(state, config).await;
     let sol = route(state, config, PROVIDER, "sol", Some("gpt-5"))
         .await
         .unwrap();

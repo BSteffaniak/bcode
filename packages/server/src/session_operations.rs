@@ -1897,7 +1897,7 @@ pub async fn set_model(
     .map(|_| ())
 }
 
-pub(crate) struct ModelChange {
+pub struct ModelChange {
     pub provider_plugin_id: Option<String>,
     pub model_id: String,
     pub external_auth_binding: Option<String>,
@@ -1905,7 +1905,23 @@ pub(crate) struct ModelChange {
     pub expected_revision: u64,
 }
 
-pub(crate) async fn set_model_checked(
+async fn check_model_override(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    config: &bcode_config::BcodeConfig,
+) -> Result<(), SetModelError> {
+    if let Some(blocking_skill_id) = super::required_model_active_skill(state, session_id).await
+        && super::required_model_override_behavior(&config.skills.model_policy, &blocking_skill_id)
+            == bcode_config::SkillRequiredModelOverride::Deny
+    {
+        return Err(SetModelError::SkillRequiredModelActive(
+            blocking_skill_id.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub async fn set_model_checked(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
     config: &bcode_config::BcodeConfig,
@@ -1918,14 +1934,7 @@ pub(crate) async fn set_model_checked(
         account_reference,
         expected_revision,
     } = change;
-    if let Some(blocking_skill_id) = super::required_model_active_skill(state, session_id).await
-        && super::required_model_override_behavior(&config.skills.model_policy, &blocking_skill_id)
-            == bcode_config::SkillRequiredModelOverride::Deny
-    {
-        return Err(SetModelError::SkillRequiredModelActive(
-            blocking_skill_id.to_string(),
-        ));
-    }
+    check_model_override(state, session_id, config).await?;
     let provider = provider_plugin_id.unwrap_or_else(|| "<auto>".to_owned());
     let selected_provider = super::provider_to_selection(&provider);
     let selected_model = super::model_to_selection(&model_id);

@@ -19694,7 +19694,7 @@ async fn begin_current_turn(
     client_id: ClientId,
     turn_id: String,
     cancel_state: Arc<TurnCancelState>,
-    execution: TurnExecutionOptions,
+    prepare_execution: impl FnOnce(&TurnCancelState) -> TurnExecutionOptions,
 ) {
     let _activity_change = context.queued_followups.change_guard();
     let mut current_turn = context.current_turn.lock().await;
@@ -19702,6 +19702,9 @@ async fn begin_current_turn(
         current_turn.is_none(),
         "begin_current_turn requires no active current turn"
     );
+    // Check bypass under the same lock used by immediate step-out. Revocation
+    // must either precede this check or observe the published turn.
+    let execution = prepare_execution(&cancel_state);
     *current_turn = Some(RuntimeCurrentTurn {
         interaction_route: execution.interaction_route.clone(),
         kind: RuntimeOperationKind::ModelTurn,
@@ -23594,14 +23597,16 @@ async fn prepare_turn_lifecycle(
         )
         .await;
     }
-    let mut execution = turn_execution_options(trigger_event);
-    permission_mode::start_turn(state, session_id, recovering, &cancel_state, &mut execution);
     begin_current_turn(
         command_context,
         client_id,
         turn_id.clone(),
         Arc::clone(&cancel_state),
-        execution,
+        |cancel| {
+            let mut execution = turn_execution_options(trigger_event);
+            permission_mode::start_turn(state, session_id, recovering, cancel, &mut execution);
+            execution
+        },
     )
     .await;
     if !recovering {
@@ -23914,7 +23919,10 @@ async fn prepare_model_turn_setup(
     command_context: &mut RuntimeCommandContext<'_>,
     recovering: bool,
 ) -> Result<PreparedModelTurnSetup, ModelTurnCompletion> {
-    let execution = turn_execution_options(trigger_event);
+    let mut execution = turn_execution_options(trigger_event);
+    if cancel_state.bypass_revoked() {
+        execution.permission_mode = bcode_session_models::TurnPermissionMode::Enforce;
+    }
     let turn_id = execution_turn_id(trigger_event);
     let setup_labels = model_turn_metric_labels(session_id, &turn_id);
     let selection_timer = state.metrics.timer();
@@ -77202,7 +77210,7 @@ library = "libbcode_shell_plugin.dylib"
             client,
             "active".into(),
             Arc::new(TurnCancelState::default()),
-            execution.clone(),
+            |_| execution.clone(),
         )
         .await;
         current.lock().await.as_mut().unwrap().selection = Some(selection);
@@ -77344,7 +77352,7 @@ library = "libbcode_shell_plugin.dylib"
             ClientId::new(),
             "durable-target".into(),
             Arc::new(TurnCancelState::default()),
-            TurnExecutionOptions::default(),
+            |_| TurnExecutionOptions::default(),
         )
         .await;
         for index in 0..40 {

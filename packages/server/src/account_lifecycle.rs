@@ -1184,7 +1184,7 @@ mod tests {
         assert!(context.account_routing_frozen);
         assert!(forget_material(&mut context, "backup"));
         assert!(!context.account_routing_frozen);
-        assert!(context.auth_candidates.is_empty());
+        assert_eq!(context.auth_candidates.len(), 0);
         assert_eq!(context.env.len(), 1);
         assert_eq!(context.env["TOKEN"], "work-value");
     }
