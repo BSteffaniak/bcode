@@ -23869,6 +23869,14 @@ async fn submission_bound_model_selection(
                 ..Default::default()
             });
         }
+        // A descriptor-less queue item cannot be retargeted by a later picker write.
+        if state.sessions.session_model_revision(session_id).await?
+            > record.receipt.accepted_event_sequence
+        {
+            return Err(bcode_session::SessionError::EventSerialization(
+                "session model changed after acceptance; execution requires confirmation".into(),
+            ));
+        }
     }
     let mut selection =
         session_model_selection_with_runtime_context(state, session_id, runtime_context).await;
