@@ -144,6 +144,48 @@ async fn prepare_runtime_context(
     {
         return Err("requested agent profile is unavailable");
     }
+    // A pinned session route is not a profile hint. Recheck membership with the
+    // caller configuration, even when the child inherits the model unchanged.
+    if let Some(context) = runtime.as_ref()
+        && let Some(account) = context.provider_context.account_reference.as_deref()
+        && request.auth_profile.is_none()
+        && request
+            .admission
+            .execution
+            .provider_plugin_id
+            .as_ref()
+            .is_none_or(|provider| Some(provider) == context.selected_provider_plugin_id.as_ref())
+    {
+        let provider = context
+            .selected_provider_plugin_id
+            .as_deref()
+            .ok_or("missing child account provider")?;
+        let model = request
+            .admission
+            .execution
+            .model_id
+            .as_deref()
+            .or(context.selected_model_id.as_deref())
+            .ok_or("missing child account model")?;
+        if context.provider_context.external_auth_binding.is_some()
+            || context.provider_context.auth_pool.is_some()
+            || !context.provider_context.auth_candidates.is_empty()
+        {
+            return Err("ambiguous child account selection");
+        }
+        let mut checked =
+            crate::provider_accounts::validate(state, &config, provider, model, account)
+                .await
+                .map_err(|_| "child account model unavailable")?;
+        crate::provider_accounts::preserve_request_context(&mut checked, &context.provider_context);
+        let mut child = context.clone();
+        if request.admission.execution.model_id.is_some() {
+            child.requested_model_id = Some(model.to_owned());
+            child.selected_model_id = Some(model.to_owned());
+        }
+        child.provider_context = checked;
+        return Ok(Some(child));
+    }
     if request.auth_profile.is_none()
         && request.admission.execution.provider_plugin_id.is_none()
         && request.admission.execution.model_id.is_none()
@@ -175,6 +217,7 @@ async fn prepare_runtime_context(
         if selected_config.model.provider_plugin_id.as_ref() != Some(provider) {
             selected_config.model.auth_profile = None;
             selected_config.model.auth_pool = None;
+            selected_config.model.external_auth_binding = None;
             selected_config.model.settings.clear();
         }
         selected_config.model.provider_plugin_id = Some(provider.clone());
@@ -859,6 +902,36 @@ mod tests {
             )
             .await;
         let result = Box::pin(spawn(&state, client_id, request.clone())).await;
+        assert_eq!(
+            result.failure.unwrap().stage,
+            SessionSpawnStage::Preparation
+        );
+        assert!(
+            state
+                .sessions
+                .session_summary_non_owning(request.creation.child_id)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn inherited_account_is_checked_before_creating_a_child() {
+        let (_root, state, request) = fixture().await;
+        let client = ClientId::new();
+        let mut runtime = crate::ClientRuntimeContext {
+            effective_config_toml: Some(Box::new(
+                bcode_config::encode_effective_config(&state.startup_config).unwrap(),
+            )),
+            selected_provider_plugin_id: Some("bcode.fake-provider".into()),
+            selected_model_id: Some("fake-echo".into()),
+            ..Default::default()
+        };
+        runtime.provider_context.account_reference = Some("not-owned".into());
+        state
+            .set_client_runtime_context(client, Some(runtime))
+            .await;
+        let result = Box::pin(spawn(&state, client, request.clone())).await;
         assert_eq!(
             result.failure.unwrap().stage,
             SessionSpawnStage::Preparation
