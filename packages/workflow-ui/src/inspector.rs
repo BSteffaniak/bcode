@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::graph::Selection;
 use crate::state::{Area, Author, Catalog, Runs};
-use crate::styles::{Styles, readiness_glyph, run_glyph, status_glyph, status_name};
+use crate::styles::{Styles, readiness_glyph, run_glyph, status_glyph};
 
 /// Rows of a JSON value shown at most, so a huge value cannot stall a frame.
 const MAX_JSON_ROWS: usize = 400;
@@ -260,7 +260,7 @@ fn task_status_line(b: &mut Builder<'_>, detail: &TaskDetail) {
     b.line(Line::from_spans(vec![
         Span::styled("status: ", b.styles.muted()),
         Span::styled(
-            format!("{} {}", status_glyph(status), status_name(status)),
+            format!("{} {}", status_glyph(status), status.as_str()),
             Style::new().fg(b.styles.status_ink(status)),
         ),
     ]));
@@ -460,7 +460,7 @@ fn node_overview(
     b.line(Line::from_spans(vec![
         Span::styled("status: ", b.styles.muted()),
         Span::styled(
-            format!("{} {}", status_glyph(node.status), status_name(node.status)),
+            format!("{} {}", status_glyph(node.status), node.status.as_str()),
             Style::new().fg(b.styles.status_ink(node.status)),
         ),
     ]));
@@ -504,7 +504,7 @@ fn cluster_overview(open: &crate::state::RunView, key: &StepKey, b: &mut Builder
     for (status, count) in &cluster.summary {
         b.line(Line::from_spans(vec![
             Span::styled(
-                format!("{} {:<10}", status_glyph(*status), status_name(*status)),
+                format!("{} {:<10}", status_glyph(*status), status.as_str()),
                 Style::new().fg(b.styles.status_ink(*status)),
             ),
             Span::styled(count.to_string(), b.styles.text()),

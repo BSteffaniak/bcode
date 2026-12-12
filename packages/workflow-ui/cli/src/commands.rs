@@ -114,23 +114,6 @@ fn line(out: &mut (dyn Write + Send), text: &str) -> Result<()> {
     writeln!(out, "{text}").map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))
 }
 
-const fn status_name(status: NodeStatus) -> &'static str {
-    match status {
-        NodeStatus::Planned => "planned",
-        NodeStatus::Skipped => "skipped",
-        NodeStatus::Pending => "pending",
-        NodeStatus::Running => "running",
-        NodeStatus::Waiting => "waiting",
-        NodeStatus::Sleeping => "sleeping",
-        NodeStatus::Completing => "completing",
-        NodeStatus::Completed => "completed",
-        NodeStatus::Failed => "failed",
-        NodeStatus::Aborted => "aborted",
-        NodeStatus::Orphaned => "orphaned",
-        NodeStatus::Faulted => "faulted",
-    }
-}
-
 fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Result<()> {
     let summary = &snapshot.summary;
     line(
@@ -145,7 +128,7 @@ fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Resul
     for node in &snapshot.graph.nodes {
         line(
             out,
-            &format!("  {:<12} {}", status_name(node.status), node.step_key),
+            &format!("  {:<12} {}", node.status.as_str(), node.step_key),
         )?;
     }
     for gate in &snapshot.gates {
@@ -188,10 +171,7 @@ async fn follow(
         } else if !quiet {
             for node in &snapshot.graph.nodes {
                 if seen.insert(node.step_key.clone(), node.status) != Some(node.status) {
-                    line(
-                        err,
-                        &format!("{} {}", node.step_key, status_name(node.status)),
-                    )?;
+                    line(err, &format!("{} {}", node.step_key, node.status.as_str()))?;
                 }
             }
         }

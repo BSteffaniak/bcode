@@ -65,6 +65,25 @@ impl NodeStatus {
         }
     }
 
+    /// Stable lowercase name, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Skipped => "skipped",
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Sleeping => "sleeping",
+            Self::Completing => "completing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::Orphaned => "orphaned",
+            Self::Faulted => "faulted",
+        }
+    }
+
     /// Whether the node has finished.
     #[must_use]
     pub const fn is_final(self) -> bool {
@@ -139,6 +158,18 @@ pub enum ClusterKind {
     Loop,
     /// The children a script created or declares.
     Script,
+}
+
+impl ClusterKind {
+    /// Stable lowercase name, as serialized.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Loop => "loop",
+            Self::Script => "script",
+        }
+    }
 }
 
 /// A foldable group of nodes produced by a `map`, `loop` or `script`.

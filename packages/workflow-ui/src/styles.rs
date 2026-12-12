@@ -206,25 +206,6 @@ pub const fn status_glyph(status: NodeStatus) -> &'static str {
     }
 }
 
-/// The stable name of a node status.
-#[must_use]
-pub const fn status_name(status: NodeStatus) -> &'static str {
-    match status {
-        NodeStatus::Planned => "planned",
-        NodeStatus::Skipped => "skipped",
-        NodeStatus::Pending => "pending",
-        NodeStatus::Running => "running",
-        NodeStatus::Waiting => "waiting",
-        NodeStatus::Sleeping => "sleeping",
-        NodeStatus::Completing => "completing",
-        NodeStatus::Completed => "completed",
-        NodeStatus::Failed => "failed",
-        NodeStatus::Aborted => "aborted",
-        NodeStatus::Orphaned => "orphaned",
-        NodeStatus::Faulted => "faulted",
-    }
-}
-
 /// The glyph of a run status.
 #[must_use]
 pub const fn run_glyph(status: RunStatus) -> &'static str {

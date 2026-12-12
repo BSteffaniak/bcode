@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use bcode_workflow_models::{ClusterKind, EdgeKind, NodeStatus, StepKey};
+use bcode_workflow_models::{EdgeKind, NodeStatus, StepKey};
 use bmux_color::Rgb;
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
@@ -19,7 +19,7 @@ use bmux_tui_components::plane::{
 };
 
 use super::{GraphModel, GraphView};
-use crate::styles::{Styles, status_glyph, status_name};
+use crate::styles::{Styles, status_glyph};
 
 /// What one paint of a plane needs besides the view.
 #[derive(Debug, Clone, Copy)]
@@ -135,7 +135,7 @@ impl PlaneItems for Scene<'_> {
                 on_card(self.styles.text().add_modifier(Modifier::BOLD)),
             )]),
             Line::from_spans(vec![Span::styled(
-                format!("{} {}", status_glyph(node.status), status_name(node.status)),
+                format!("{} {}", status_glyph(node.status), node.status.as_str()),
                 on_card(Style::new().fg(self.ink(&node.step_key, node.status))),
             )]),
             Line::from_spans(vec![Span::styled(detail, on_card(self.styles.muted()))]),
@@ -186,7 +186,7 @@ fn cluster_summary<'a>(model: &GraphModel, key: &StepKey, styles: &Styles) -> Cl
         .summary
         .iter()
         .filter(|(_, n)| **n > 0)
-        .map(|(status, n)| format!("{n} {}", status_name(*status)))
+        .map(|(status, n)| format!("{n} {}", status.as_str()))
         .collect::<Vec<_>>()
         .join(" · ");
     ClusterSummary::new(name, count)
@@ -342,11 +342,7 @@ impl GraphView {
         let moving = transitions.items(&clustered, styles.canvas(), now);
         let zones = plane.zones(|zone| {
             zone.path.last().map_or(Cow::Borrowed(""), |key| {
-                let kind = model.cluster(key).map_or("", |c| match c.kind {
-                    ClusterKind::Map => "map",
-                    ClusterKind::Loop => "loop",
-                    ClusterKind::Script => "script",
-                });
+                let kind = model.cluster(key).map_or("", |c| c.kind.as_str());
                 let label = model.node(key).map_or(key.as_str(), |n| n.label.as_str());
                 Cow::Owned(format!("{kind} {label}"))
             })
