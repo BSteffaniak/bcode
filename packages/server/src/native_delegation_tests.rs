@@ -534,3 +534,39 @@ async fn detached_parents_delegate_with_their_own_model_and_auth_profile() {
     }
     drop(fixture);
 }
+
+#[tokio::test]
+async fn detached_account_does_not_delegate_using_daemon_credentials() {
+    let fixture = Fixture::new().await;
+    fixture.state.session_model_selections.lock().await.insert(
+        fixture.parent.id,
+        SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: Some("fake-echo".into()),
+            provider_context: bcode_model::ProviderRequestContext {
+                account_reference: Some("work".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let child = SessionId::new();
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(delegate_request(child)).unwrap()
+            )
+            .await,
+        "native_delegation_account_unavailable"
+    );
+    assert!(
+        fixture
+            .state
+            .sessions
+            .session_summary_non_owning(child)
+            .await
+            .is_err()
+    );
+}

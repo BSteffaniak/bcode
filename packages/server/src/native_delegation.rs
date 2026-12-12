@@ -546,6 +546,36 @@ fn spawn_request(
     }
 }
 
+// A detached parent may use ordinary startup defaults, but those defaults cannot
+// authorize a pinned account. Do not let a matching model on an attached client
+// replace the account selected by the parent, either.
+async fn child_runtime(
+    state: &ServerState,
+    parent: SessionId,
+    selection: &crate::SessionModelSelection,
+) -> Result<Option<crate::ClientRuntimeContext>, Failure> {
+    let Some(account) = selection.provider_context.account_reference.as_ref() else {
+        return Ok(crate::delegation_runtime_context(state, parent).await);
+    };
+    let unavailable = || {
+        Failure::new(
+            "native_delegation_account_unavailable",
+            "delegation requires the parent account and caller configuration",
+        )
+    };
+    let context = crate::attached_client_runtime_context(state, parent, selection)
+        .await
+        .ok_or_else(unavailable)?;
+    if context.effective_config_toml.is_none()
+        || context.provider_context.account_reference.as_ref() != Some(account)
+        || context.selected_provider_plugin_id != selection.provider_plugin_id
+        || context.selected_model_id != selection.model_id
+    {
+        return Err(unavailable());
+    }
+    Ok(Some(context))
+}
+
 async fn delegate(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
@@ -607,7 +637,7 @@ async fn delegate(
     let mut request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
     let selection = crate::session_model_selection(state, caller.session_id).await;
     request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
-    let runtime = crate::delegation_runtime_context(state, caller.session_id).await;
+    let runtime = child_runtime(state, caller.session_id, &selection).await?;
     let spawned = Box::pin(crate::session_spawning::spawn_delegated(
         state, runtime, request,
     ))
@@ -655,6 +685,8 @@ async fn continue_child(
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
     let (summary, intent) =
         require_delegated_child(state, caller.session_id, input.session_id).await?;
+    let selection = crate::session_model_selection(state, caller.session_id).await;
+    let runtime = child_runtime(state, caller.session_id, &selection).await?;
     let turn = delegating_turn(state, caller).await;
     let mode = child_permission_mode(
         intent.permissions,
@@ -684,7 +716,6 @@ async fn continue_child(
         execution: execution_options(caller.session_id, mode, None, None),
         ..TurnAdmissionMetadata::default()
     };
-    let runtime = crate::delegation_runtime_context(state, caller.session_id).await;
     let mut ownership = None;
     let admitted = Box::pin(crate::session_operations::submit_turn_with_runtime_context(
         state,
