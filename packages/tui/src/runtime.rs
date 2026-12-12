@@ -550,6 +550,12 @@ fn apply_initial_config(
         return (bcode_config::PresentationStreamingConfig::default(), None);
     };
     if chat.app.managed_execution_session().is_none() {
+        chat.app.interactive_history = config.startup_snapshot.clone().map(|selection| {
+            crate::interactive_history::InteractiveHistory::new(
+                selection,
+                launch_working_directory.to_path_buf(),
+            )
+        });
         let description = config
             .startup_source
             .launch_description()

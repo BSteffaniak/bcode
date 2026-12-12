@@ -326,6 +326,7 @@ pub struct BmuxApp {
     /// Composer editor state, including source selection and scrolling.
     composer_input: TextInputState,
     pub(crate) composer_submit: super::composer_submit::ComposerSubmit,
+    pub(crate) interactive_history: Option<crate::interactive_history::InteractiveHistory>,
     pub(crate) managed_composer: ManagedComposerState,
     /// Native input the daemon holds for this conversation, oldest first.
     managed_queue: Vec<bcode_session_models::external_harness::QueuedNativeInput>,
@@ -520,6 +521,7 @@ impl BmuxApp {
             token_usage: TokenUsageMeter::default(),
             composer_input: TextInputState::new(TextEditBuffer::new()),
             composer_submit: super::composer_submit::ComposerSubmit::default(),
+            interactive_history: None,
             managed_composer: ManagedComposerState::default(),
             managed_queue: Vec::new(),
             native_agent_announced: None,

@@ -67,6 +67,7 @@ pub use quick_onboarding::{
 pub mod browser_presentation;
 pub(crate) mod composer_interaction;
 pub(crate) mod composer_interaction_render;
+mod interactive_history;
 pub(crate) mod managed_controls;
 pub(crate) mod managed_flow;
 #[cfg(test)]

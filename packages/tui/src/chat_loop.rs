@@ -7281,6 +7281,8 @@ fn absorb_bcode_event(
 ) -> bool {
     match event {
         BcodeEvent::Session(event) if Some(event.session_id) == chat.viewing_session_id() => {
+            chat.app
+                .observe_interactive_use(event.session_id, &event.kind);
             let presentation = chat.app.plugin_presentation();
             if let Some(stream) = &mut loop_state.artifact_stream {
                 stream.observe_finalized_artifact(

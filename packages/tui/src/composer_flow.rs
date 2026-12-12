@@ -174,20 +174,25 @@ pub fn stage_session_message(
     } else {
         None
     };
+    let submission_id = chat
+        .app
+        .pending_submissions()
+        .last()
+        .expect("staged submission")
+        .id()
+        .clone();
+    let managed_only = chat.app.managed_execution_session().is_some()
+        || chat.app.managed_composer.placement.is_some();
+    if !managed_only && let Some(history) = &mut chat.app.interactive_history {
+        history.submitted(submission_id.clone(), session_id);
+    }
     chat.start_effect(TuiEffect::SubmitMessage {
         request: Box::new(SubmitMessageRequest {
             managed: None,
-            managed_only: chat.app.managed_execution_session().is_some()
-                || chat.app.managed_composer.placement.is_some(),
+            managed_only,
             attempt_id: bcode_session_models::SessionId::new().to_string(),
             expected_native_turn_id,
-            submission_id: chat
-                .app
-                .pending_submissions()
-                .last()
-                .expect("staged submission")
-                .id()
-                .clone(),
+            submission_id,
             session_id,
             launch_working_directory: launch_working_directory.to_path_buf(),
             message,
