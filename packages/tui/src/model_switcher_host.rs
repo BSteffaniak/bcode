@@ -82,6 +82,7 @@ pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
             .unwrap_or_default();
     let keymap = crate::keymap::BmuxKeyMap::from_registry(chat.app.shared_effective_keymap());
     let mut switcher = ModelSwitcher::new(current, choices, keymap);
+    switcher.seed_local();
     switcher.set_current_effort(chat.app.reasoning_effort().map(ToOwned::to_owned));
     state.model_switcher_generation = state.model_switcher_generation.wrapping_add(1);
     state.model_switcher = Some(ChatModelSwitcher {
@@ -308,7 +309,10 @@ pub fn commands(
                         let (updates, mut received) = tokio::sync::mpsc::channel(16);
                         let discover =
                             tokio::spawn(crate::model_switcher::discovery::discover(updates));
+                        let mut listings =
+                            crate::model_switcher::inventory::ListingRecorder::load().await;
                         while let Some(update) = received.recv().await {
+                            listings.observe(&update);
                             let message = BcodeRuntimeMessage::ModelSwitcher {
                                 generation,
                                 message: Message::Source(Box::new(update)),
@@ -318,6 +322,7 @@ pub fn commands(
                                 return None;
                             }
                         }
+                        listings.finish().await;
                         wrap(Message::Discovered)
                     },
                 )

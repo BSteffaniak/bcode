@@ -153,6 +153,15 @@ impl ModelSwitcher {
         switcher
     }
 
+    /// Populate a newly opened picker without invoking any provider or remote client.
+    pub(crate) fn seed_local(&mut self) {
+        let cache = bcode_model_catalog::inventory::InventoryCache::load(
+            &bcode_config::default_state_dir(),
+        );
+        self.inventory = Inventory::local(&cache);
+        self.refresh();
+    }
+
     /// Effort the conversation currently uses; preselected for the current model.
     pub fn set_current_effort(&mut self, effort: Option<String>) {
         self.current_effort = effort;

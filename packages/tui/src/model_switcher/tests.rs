@@ -263,6 +263,77 @@ fn search_ranks_matches_and_drops_personal_sections() {
 }
 
 #[test]
+fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
+    let report = provider_update();
+    let mut cache = bcode_model_catalog::inventory::InventoryCache::default();
+    cache.record(
+        "openai",
+        report.entries.iter().map(|entry| &entry.model.model),
+    );
+    let mut switcher =
+        ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
+    switcher.inventory = super::inventory::Inventory::local(&cache);
+    switcher.refresh();
+    assert!(
+        switcher
+            .inventory()
+            .entries()
+            .iter()
+            .any(|entry| entry.model.model.model_id == "gpt-6.3-astra")
+    );
+    assert!(
+        switcher
+            .inventory()
+            .entries()
+            .iter()
+            .all(|entry| !entry.readiness.selectable())
+    );
+    switcher.paste("gpt-5.5");
+    let key = &report.entries[0].key;
+    for state in [SourceState::Loading, SourceState::Failed("offline".into())] {
+        switcher.apply(SourceUpdate {
+            source: Source {
+                state,
+                ..report.source.clone()
+            },
+            entries: Vec::new(),
+        });
+        assert!(
+            !switcher
+                .inventory()
+                .entry(key)
+                .unwrap()
+                .readiness
+                .selectable()
+        );
+        assert!(!matches!(switcher.activate(), Outcome::Choose(_)));
+    }
+    switcher.apply(report.clone());
+    assert!(
+        switcher
+            .inventory()
+            .entry(key)
+            .unwrap()
+            .readiness
+            .selectable()
+    );
+    assert_eq!(
+        switcher
+            .inventory()
+            .entries()
+            .iter()
+            .filter(|entry| entry.key == *key)
+            .count(),
+        1
+    );
+    switcher.apply(SourceUpdate {
+        source: report.source.clone(),
+        entries: Vec::new(),
+    });
+    assert!(switcher.inventory().entry(key).is_none());
+}
+
+#[test]
 fn selection_survives_sources_reporting_later() {
     let mut switcher =
         ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());

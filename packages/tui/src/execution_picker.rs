@@ -47,7 +47,9 @@ fn discovery() -> Subscription<Message> {
     Subscription::new(SubscriptionKey::new(DISCOVERY), |sender| async move {
         let (updates, mut received) = tokio::sync::mpsc::channel(16);
         let discover = tokio::spawn(crate::model_switcher::discovery::discover(updates));
+        let mut listings = crate::model_switcher::inventory::ListingRecorder::load().await;
         while let Some(update) = received.recv().await {
+            listings.observe(&update);
             if sender
                 .send(Message::Source(Box::new(update)))
                 .await
@@ -57,6 +59,7 @@ fn discovery() -> Subscription<Message> {
                 return;
             }
         }
+        listings.finish().await;
         let _ = sender.send(Message::Discovered).await;
     })
 }
@@ -223,6 +226,7 @@ pub async fn run_model_switcher_in_shell(
             .unwrap_or_default();
     let keymap = crate::keymap::BmuxKeyMap::from_config(&config.tui);
     let mut switcher = ModelSwitcher::new(current, choices, keymap);
+    switcher.seed_local();
     switcher.set_current_effort(current_effort);
     let program = SwitcherScreen {
         switcher,

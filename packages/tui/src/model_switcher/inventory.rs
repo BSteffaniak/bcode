@@ -348,17 +348,112 @@ pub enum Row {
     },
 }
 
+/// Keep only normalized direct listings; never persist account or connection reports.
+#[derive(Default)]
+pub(crate) struct ListingRecorder {
+    cache: bcode_model_catalog::inventory::InventoryCache,
+    dirty: bool,
+}
+
+impl ListingRecorder {
+    pub(crate) async fn load() -> Self {
+        tokio::task::spawn_blocking(|| Self {
+            cache: bcode_model_catalog::inventory::InventoryCache::load(
+                &bcode_config::default_state_dir(),
+            ),
+            dirty: false,
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    pub(crate) fn observe(&mut self, update: &SourceUpdate) {
+        if let SourceKey::Provider { plugin_id } = &update.source.key
+            && update.source.state == SourceState::Ready
+        {
+            self.cache.record(plugin_id, update.entries.iter().filter(|entry| {
+                matches!(entry.access, Access::Direct) && entry.model.account_reference.is_none()
+                    && matches!(&entry.model.route, ExecutionRoute::ModelProvider { provider_plugin_id } if provider_plugin_id == plugin_id)
+            }).map(|entry| &entry.model.model));
+            self.dirty = true;
+        }
+    }
+
+    pub(crate) async fn finish(self) {
+        if self.dirty {
+            let _ = tokio::task::spawn_blocking(move || {
+                self.cache.save(&bcode_config::default_state_dir())
+            })
+            .await;
+        }
+    }
+}
+
 /// Everything discovered so far.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
+    previews: BTreeSet<SourceKey>,
     sources: BTreeMap<SourceKey, Source>,
     entries: Vec<Entry>,
 }
 
 impl Inventory {
-    /// Replace one source's report.
+    /// Seed non-executable previews before any discovery reports arrive.
+    pub(super) fn local(cache: &bcode_model_catalog::inventory::InventoryCache) -> Self {
+        use bcode_model::execution::ExecutionModelProvenance;
+        let mut inventory = Self::default();
+        for (plugin_id, models) in cache.with_bundled() {
+            let key = SourceKey::Provider {
+                plugin_id: plugin_id.clone(),
+            };
+            inventory.sources.insert(
+                key.clone(),
+                Source {
+                    key: key.clone(),
+                    title: plugin_id.clone(),
+                    detail: "Local catalog · access not checked".into(),
+                    state: SourceState::Ready,
+                },
+            );
+            inventory.entries.extend(models.into_iter().map(|model| {
+                let preview = ExecutionModel {
+                    route: ExecutionRoute::ModelProvider {
+                        provider_plugin_id: plugin_id.clone(),
+                    },
+                    native_model_id: model.model_id.clone(),
+                    model,
+                    confirmed_model_id: None,
+                    account_reference: None,
+                    billing_route: ExecutionBillingRoute::ProviderApi,
+                    provenance: ExecutionModelProvenance::ProviderCatalog,
+                    readiness: ExecutionModelReadiness::Unavailable,
+                };
+                Entry::new(
+                    key.clone(),
+                    preview,
+                    Access::Direct,
+                    Readiness::Unavailable(
+                        "Local catalog only; provider access has not been verified".into(),
+                    ),
+                )
+            }));
+            inventory.previews.insert(key);
+        }
+        inventory
+    }
+
+    /// Replace one source's report. Loading and failed checks may retain only
+    /// display-only previews, never earlier executable choices.
     pub fn apply(&mut self, update: SourceUpdate) {
         let key = update.source.key.clone();
+        if update.entries.is_empty()
+            && self.previews.contains(&key)
+            && update.source.state != SourceState::Ready
+        {
+            self.sources.insert(key, update.source);
+            return;
+        }
+        self.previews.remove(&key);
         self.entries.retain(|entry| entry.source != key);
         self.entries.extend(update.entries);
         self.sources.insert(key, update.source);
