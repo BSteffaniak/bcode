@@ -35,7 +35,6 @@ struct Context {
     discovery_enabled: bool,
     client: bcode_client::BcodeClient,
     managed: bcode_client::ManagedSessionClient,
-    providers: BTreeMap<String, String>,
 }
 
 /// Discover everything the switcher can offer, sending each source's report to `updates`.
@@ -43,7 +42,6 @@ struct Context {
 pub async fn discover(updates: Sender<SourceUpdate>) {
     let config = bcode_config::load_config().ok();
     let client = bcode_client::BcodeClient::default_endpoint();
-    let providers = provider_names(&client, config.as_ref()).await;
     let context = Context {
         discovery_enabled: config.as_ref().is_some_and(|config| {
             config
@@ -52,39 +50,31 @@ pub async fn discover(updates: Sender<SourceUpdate>) {
         }),
         client,
         managed: bcode_client::ManagedSessionClient::default_endpoint(),
-        providers,
     };
-    for (plugin_id, name) in &context.providers {
-        let source = provider_source(plugin_id, name, SourceState::Loading);
-        if !send(&updates, source, Vec::new()).await {
-            return;
-        }
+    tokio::select! {
+        biased;
+        () = updates.closed() => {},
+        () = discover_sources(&context, config.as_ref(), &updates) => {},
     }
-    let (instances, setup) = native_instances(&context.managed, context.discovery_enabled).await;
-    if !report_native(&context, &instances, &updates).await {
-        return;
-    }
-    let (providers, accounts) = tokio::join!(
-        report_providers(&context, &updates),
-        report_accounts(&context, &updates),
-    );
-    let Some(mut provider_models) = providers else {
+}
+
+async fn discover_sources(
+    context: &Context,
+    config: Option<&bcode_config::BcodeConfig>,
+    updates: &Sender<SourceUpdate>,
+) {
+    let native = async {
+        let (instances, setup) =
+            native_instances(&context.managed, context.discovery_enabled).await;
+        report_native(context, &instances, updates)
+            .await
+            .then_some(setup)
+    };
+    let (setup, connections) = tokio::join!(native, report_routes(context, config, updates));
+    let (Some(setup), Some(connections)) = (setup, connections) else {
         return;
     };
-    let Some(account_models) = accounts else {
-        return;
-    };
-    provider_models.extend(account_models);
-    let connections = bounded(context.client.external_auth_status())
-        .await
-        .unwrap_or_default();
-    for connection in &connections {
-        let update = connection_update(connection, &context.providers, &provider_models);
-        if updates.send(update).await.is_err() {
-            return;
-        }
-    }
-    let offers = offers(&context, &connections, setup).await;
+    let offers = offers(context, &connections, setup).await;
     if !offers.is_empty() {
         let source = Source {
             key: SourceKey::Connect,
@@ -92,8 +82,39 @@ pub async fn discover(updates: Sender<SourceUpdate>) {
             detail: String::new(),
             state: SourceState::Ready,
         };
-        let _ = send(&updates, source, offers).await;
+        let _ = send(updates, source, offers).await;
     }
+}
+
+async fn report_routes(
+    context: &Context,
+    config: Option<&bcode_config::BcodeConfig>,
+    updates: &Sender<SourceUpdate>,
+) -> Option<Vec<ExternalAuthConnection>> {
+    let providers = async {
+        let names = provider_names(&context.client, config).await;
+        for (plugin_id, name) in &names {
+            let source = provider_source(plugin_id, name, SourceState::Loading);
+            if !send(updates, source, Vec::new()).await {
+                return None;
+            }
+        }
+        let models = report_providers(context, &names, updates).await?;
+        Some((names, models))
+    };
+    let (providers, accounts, connections) = tokio::join!(
+        providers,
+        report_accounts(context, updates),
+        bounded(context.client.external_auth_status())
+    );
+    let (names, mut provider_models) = providers?;
+    provider_models.extend(accounts?);
+    let connections = connections.unwrap_or_default();
+    for connection in &connections {
+        let update = connection_update(connection, &names, &provider_models);
+        updates.send(update).await.ok()?;
+    }
+    Some(connections)
 }
 
 async fn send(updates: &Sender<SourceUpdate>, source: Source, entries: Vec<Entry>) -> bool {
@@ -167,10 +188,11 @@ async fn report_native(
 /// Report each provider's models; returns every provider model, for connection rows.
 async fn report_providers(
     context: &Context,
+    providers: &BTreeMap<String, String>,
     updates: &Sender<SourceUpdate>,
 ) -> Option<Vec<ExecutionModel>> {
     let mut provider_models = Vec::new();
-    for (plugin_id, name) in &context.providers {
+    for (plugin_id, name) in providers {
         let inventory = bounded(context.managed.discover_execution_catalog(
             bcode_ipc::harness::ManagedExecutionCatalogRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -326,8 +348,7 @@ async fn provider_names(
     client: &bcode_client::BcodeClient,
     config: Option<&bcode_config::BcodeConfig>,
 ) -> BTreeMap<String, String> {
-    let mut providers: BTreeMap<String, String> = client
-        .plugin_services()
+    let mut providers: BTreeMap<String, String> = bounded(client.plugin_services())
         .await
         .unwrap_or_default()
         .into_iter()
