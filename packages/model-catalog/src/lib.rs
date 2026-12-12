@@ -1768,10 +1768,8 @@ pub fn load_cached_catalog(options: RemoteCatalogOptions) -> Result<CatalogDocum
     let Ok(client) = RemoteCatalogClient::new(options) else {
         return Ok(document);
     };
-    if let Ok(remote) = client.cached_catalog()
-        && remote.schema_version == document.schema_version
-        && validate_catalog(&remote).is_ok()
-    {
+    // The cache reader validates schema and metadata before returning the document.
+    if let Ok(remote) = client.cached_catalog() {
         overlay_remote_catalog(&mut document, &remote);
     }
     overlay_cached_live(&mut document, &client);

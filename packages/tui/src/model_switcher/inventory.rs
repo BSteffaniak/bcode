@@ -11,6 +11,7 @@ use bcode_model::execution::{
     ExecutionRoute,
 };
 use bcode_model::{ModelCapability, ModelInfo, ModelTokenPrice};
+use bcode_model_catalog::inventory::InventoryCache;
 use bcode_provider_auth_models::external::ExternalAuthCandidate;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -348,47 +349,6 @@ pub enum Row {
     },
 }
 
-/// Keep only normalized direct listings; never persist account or connection reports.
-#[derive(Default)]
-pub(crate) struct ListingRecorder {
-    cache: bcode_model_catalog::inventory::InventoryCache,
-    dirty: bool,
-}
-
-impl ListingRecorder {
-    pub(crate) async fn load() -> Self {
-        tokio::task::spawn_blocking(|| Self {
-            cache: bcode_model_catalog::inventory::InventoryCache::load(
-                &bcode_config::default_state_dir(),
-            ),
-            dirty: false,
-        })
-        .await
-        .unwrap_or_default()
-    }
-
-    pub(crate) fn observe(&mut self, update: &SourceUpdate) {
-        if let SourceKey::Provider { plugin_id } = &update.source.key
-            && update.source.state == SourceState::Ready
-        {
-            self.cache.record(plugin_id, update.entries.iter().filter(|entry| {
-                matches!(entry.access, Access::Direct) && entry.model.account_reference.is_none()
-                    && matches!(&entry.model.route, ExecutionRoute::ModelProvider { provider_plugin_id } if provider_plugin_id == plugin_id)
-            }).map(|entry| &entry.model.model));
-            self.dirty = true;
-        }
-    }
-
-    pub(crate) async fn finish(self) {
-        if self.dirty {
-            let _ = tokio::task::spawn_blocking(move || {
-                self.cache.save(&bcode_config::default_state_dir())
-            })
-            .await;
-        }
-    }
-}
-
 /// Everything discovered so far.
 #[derive(Debug, Clone, Default)]
 pub struct Inventory {
@@ -399,7 +359,7 @@ pub struct Inventory {
 
 impl Inventory {
     /// Seed non-executable previews before any discovery reports arrive.
-    pub(super) fn local(cache: &bcode_model_catalog::inventory::InventoryCache) -> Self {
+    pub(super) fn local(cache: &InventoryCache) -> Self {
         use bcode_model::execution::ExecutionModelProvenance;
         let mut inventory = Self::default();
         for (plugin_id, models) in cache.with_bundled() {
@@ -459,9 +419,44 @@ impl Inventory {
         self.sources.insert(key, update.source);
     }
 
-    /// Mark a source as loading, keeping what it reported before.
+    /// Keep only local previews while refreshing a source.
     pub fn loading(&mut self, source: Source) {
-        self.sources.insert(source.key.clone(), source);
+        self.apply(SourceUpdate {
+            source,
+            entries: Vec::new(),
+        });
+    }
+
+    /// Only an explicit direct choice may refresh its provider's display cache.
+    pub(crate) fn chosen_listing(&self, key: &str) -> Option<InventoryCache> {
+        let chosen = self.entry(key)?;
+        let SourceKey::Provider { plugin_id } = &chosen.source else {
+            return None;
+        };
+        let direct = |entry: &Entry| {
+            entry.source == chosen.source
+                && matches!(entry.access, Access::Direct)
+                && entry.model.account_reference.is_none()
+                && matches!(&entry.model.route, ExecutionRoute::ModelProvider { provider_plugin_id } if provider_plugin_id == plugin_id)
+        };
+        if self.previews.contains(&chosen.source)
+            || self.sources.get(&chosen.source)?.state != SourceState::Ready
+            || !chosen.readiness.selectable()
+            || !direct(chosen)
+        {
+            return None;
+        }
+        let mut cache = InventoryCache::default();
+        cache.record(
+            plugin_id,
+            std::iter::once(&chosen.model.model).chain(
+                self.entries
+                    .iter()
+                    .filter(|entry| entry.key != key && direct(entry))
+                    .map(|entry| &entry.model.model),
+            ),
+        );
+        Some(cache)
     }
 
     /// All sources, in listing order.
@@ -543,9 +538,16 @@ impl Inventory {
                 rows.extend(indexes.into_iter().map(|index| choice(section, index)));
             }
         }
+        // Group once per rebuild instead of rescanning every entry for every source.
+        let mut groups = BTreeMap::<&SourceKey, Vec<usize>>::new();
+        for (index, entry) in self.entries.iter().enumerate() {
+            groups.entry(&entry.source).or_default().push(index);
+        }
         for source in self.sources.values() {
-            let mut indexes: Vec<_> = (0..self.entries.len())
-                .filter(|index| self.entries[*index].source == source.key)
+            let mut indexes: Vec<_> = groups
+                .remove(&source.key)
+                .unwrap_or_default()
+                .into_iter()
                 .filter_map(|index| {
                     if query.is_empty() {
                         return Some((None, index));

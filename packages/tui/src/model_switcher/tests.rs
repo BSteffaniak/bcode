@@ -292,6 +292,7 @@ fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
     );
     switcher.paste("gpt-5.5");
     let key = &report.entries[0].key;
+    assert!(switcher.inventory().chosen_listing(key).is_none());
     for state in [SourceState::Loading, SourceState::Failed("offline".into())] {
         switcher.apply(SourceUpdate {
             source: Source {
@@ -333,6 +334,27 @@ fn local_inventory_is_searchable_but_only_discovery_can_make_it_selectable() {
         entries: Vec::new(),
     });
     assert!(switcher.inventory().entry(key).is_none());
+}
+
+#[test]
+fn only_a_ready_direct_choice_can_refresh_its_listing() {
+    let mut inventory = super::inventory::Inventory::default();
+    let mut report = provider_update();
+    let key = report.entries[0].key.clone();
+    report.entries[1].model.account_reference = Some("other".into());
+    inventory.apply(report.clone());
+    let groups = inventory.chosen_listing(&key).unwrap().with_bundled();
+    assert_eq!(groups["openai"].len(), 1);
+    assert_eq!(groups["openai"][0].model_id, "gpt-5.5");
+    inventory.loading(Source {
+        state: SourceState::Loading,
+        ..report.source.clone()
+    });
+    assert!(inventory.entry(&key).is_none());
+    assert!(inventory.chosen_listing(&key).is_none());
+    report.entries[0].model.account_reference = Some("private".into());
+    inventory.apply(report);
+    assert!(inventory.chosen_listing(&key).is_none());
 }
 
 #[test]

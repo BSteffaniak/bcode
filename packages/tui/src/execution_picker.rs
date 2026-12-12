@@ -47,9 +47,7 @@ fn discovery() -> Subscription<Message> {
     Subscription::new(SubscriptionKey::new(DISCOVERY), |sender| async move {
         let (updates, mut received) = tokio::sync::mpsc::channel(16);
         let discover = tokio::spawn(crate::model_switcher::discovery::discover(updates));
-        let mut listings = crate::model_switcher::inventory::ListingRecorder::load().await;
         while let Some(update) = received.recv().await {
-            listings.observe(&update);
             if sender
                 .send(Message::Source(Box::new(update)))
                 .await
@@ -59,7 +57,6 @@ fn discovery() -> Subscription<Message> {
                 return;
             }
         }
-        listings.finish().await;
         let _ = sender.send(Message::Discovered).await;
     })
 }
@@ -87,7 +84,10 @@ impl SwitcherScreen {
             }
             Outcome::Choose(choice) => {
                 let choices = self.switcher.record_choice(&choice.entry.key);
-                save_choices(choices);
+                save_choices(
+                    choices,
+                    self.switcher.inventory().chosen_listing(&choice.entry.key),
+                );
                 self.exit = SwitcherExit::Chose(choice);
                 Update::exit()
             }
@@ -107,7 +107,7 @@ impl SwitcherScreen {
                 }))
             }
             Outcome::SaveChoices(choices) => {
-                save_choices(choices);
+                save_choices(choices, None);
                 Update::redraw()
             }
         }
@@ -115,8 +115,14 @@ impl SwitcherScreen {
 }
 
 /// Persist recent and favorite choices off the input path; failure only loses the change.
-fn save_choices(choices: bcode_config::model_choices::ModelChoices) {
+fn save_choices(
+    choices: bcode_config::model_choices::ModelChoices,
+    listing: Option<bcode_model_catalog::inventory::InventoryCache>,
+) {
     tokio::task::spawn_blocking(move || {
+        if let Some(listing) = listing {
+            let _ = listing.save_merged(&bcode_config::default_state_dir());
+        }
         let _ = bcode_config::model_choices::update_at(
             &bcode_config::model_choices::default_path(),
             |stored| *stored = choices,

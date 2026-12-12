@@ -37,7 +37,10 @@ pub enum Work {
     /// Approve credentials, then rediscover.
     Approve(Box<bcode_provider_auth_models::external::ExternalAuthCandidate>),
     /// Persist recent and favorite choices.
-    Persist(bcode_config::model_choices::ModelChoices),
+    Persist(
+        bcode_config::model_choices::ModelChoices,
+        Option<bcode_model_catalog::inventory::InventoryCache>,
+    ),
     /// Advance the loading animation.
     Tick,
 }
@@ -129,7 +132,9 @@ fn act(chat: &mut ActiveChat, state: &mut ChatLoopState, outcome: Outcome) {
     match outcome {
         Outcome::Ignored | Outcome::Redraw => {}
         Outcome::Close => state.model_switcher = None,
-        Outcome::SaveChoices(choices) => state.model_switcher_work.push(Work::Persist(choices)),
+        Outcome::SaveChoices(choices) => {
+            state.model_switcher_work.push(Work::Persist(choices, None))
+        }
         Outcome::Connect(candidate) => {
             if let Some(open) = state.model_switcher.as_mut() {
                 open.switcher.notify(Notice {
@@ -184,7 +189,10 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
         return;
     }
     let choices = open.switcher.record_choice(&choice.entry.key);
-    state.model_switcher_work.push(Work::Persist(choices));
+    let listing = open.switcher.inventory().chosen_listing(&choice.entry.key);
+    state
+        .model_switcher_work
+        .push(Work::Persist(choices, listing));
     match (&model.route, in_place, chat.attached_session_id()) {
         (ExecutionRoute::ManagedHarness { .. }, false, Some(_)) if same_native => {
             crate::managed_flow::start_configure(
@@ -360,10 +368,7 @@ pub fn commands(
                         let (updates, mut received) = tokio::sync::mpsc::channel(16);
                         let discover =
                             tokio::spawn(crate::model_switcher::discovery::discover(updates));
-                        let mut listings =
-                            crate::model_switcher::inventory::ListingRecorder::load().await;
                         while let Some(update) = received.recv().await {
-                            listings.observe(&update);
                             let message = BcodeRuntimeMessage::ModelSwitcher {
                                 generation,
                                 message: Message::Source(Box::new(update)),
@@ -373,7 +378,6 @@ pub fn commands(
                                 return None;
                             }
                         }
-                        listings.finish().await;
                         wrap(Message::Discovered)
                     },
                 )
@@ -390,10 +394,13 @@ pub fn commands(
                     wrap(Message::Approved(result))
                 },
             ),
-            Work::Persist(choices) => bmux_tui_runtime::Command::queue_latest(
+            Work::Persist(choices, listing) => bmux_tui_runtime::Command::queue_latest(
                 bmux_tui_runtime::CommandKey::new("bcode.model_switcher.persist"),
                 async move {
                     let _ = tokio::task::spawn_blocking(move || {
+                        if let Some(listing) = listing {
+                            let _ = listing.save_merged(&bcode_config::default_state_dir());
+                        }
                         bcode_config::model_choices::update_at(
                             &bcode_config::model_choices::default_path(),
                             |stored| *stored = choices,
@@ -624,7 +631,7 @@ mod tests {
         ));
         assert!(matches!(
             state.model_switcher_work.as_slice(),
-            [Work::Persist(_)]
+            [Work::Persist(_, None)]
         ));
 
         // The effort follows once the model change lands, and only then.

@@ -50,7 +50,7 @@ pub fn bundled() -> &'static Inventory {
     &BASELINE
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Listing {
     observed: u64,
@@ -59,7 +59,7 @@ struct Listing {
 
 // Do not serialize ModelInfo wholesale: provider display strings, reasoning choices,
 // pricing and capabilities are neither necessary nor trusted for cached discovery.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Limits {
     context_window: Option<u32>,
@@ -77,7 +77,7 @@ fn identifier(id: &str) -> bool {
 }
 
 /// A bounded snapshot of previously listed default provider routes only.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct InventoryCache(BTreeMap<String, Listing>);
 
 fn now() -> u64 {
@@ -157,6 +157,31 @@ impl InventoryCache {
         }
     }
 
+    /// Merge newly chosen provider listings with other unexpired previews.
+    ///
+    /// # Errors
+    /// Returns an error if the merged snapshot cannot be published.
+    pub fn save_merged(self, directory: &Path) -> io::Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let mut cache = Self::load(directory);
+        for (plugin, listing) in self.0 {
+            if cache.0.len() == MAX_PROVIDERS
+                && !cache.0.contains_key(&plugin)
+                && let Some(oldest) = cache
+                    .0
+                    .iter()
+                    .min_by_key(|(_, row)| row.observed)
+                    .map(|(key, _)| key.clone())
+            {
+                cache.0.remove(&oldest);
+            }
+            cache.0.insert(plugin, listing);
+        }
+        cache.save(directory)
+    }
+
     /// Atomically replace the private, versioned snapshot.
     ///
     /// # Errors
@@ -208,6 +233,22 @@ impl InventoryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_a_choice_retains_unrelated_providers_and_replaces_old_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = bundled()["bcode.openai-compatible"][0].clone();
+        for (plugin, id) in [("alpha", "old"), ("beta", "other"), ("alpha", "new")] {
+            let mut choice = InventoryCache::default();
+            model.model_id = id.into();
+            choice.record(plugin, std::iter::once(&model));
+            choice.save_merged(dir.path()).unwrap();
+        }
+        let groups = InventoryCache::load(dir.path()).with_bundled();
+        assert_eq!(groups["alpha"].len(), 1);
+        assert_eq!(groups["alpha"][0].model_id, "new");
+        assert_eq!(groups["beta"][0].model_id, "other");
+    }
 
     #[test]
     fn only_normalized_listing_survives_and_expires() {

@@ -94,7 +94,8 @@ The default refresh reads `/v1/catalog.json` with HTTP validators. For a static 
 never probes live endpoints for providers named in a download. Failed revalidation leaves the
 current resolver snapshot intact and does not advance its successful-refresh timestamp.
 
-The picker separately stores `model-inventory-v1.json` under the state directory. This disposable
+Browsing does not write the picker cache. Choosing a direct provider model saves that provider's
+normalized listing in `model-inventory-v1.json` under the state directory. This disposable
 24-hour preview contains direct plugin/model IDs and token limits only (16 providers, 128 models
 per provider, 512 KiB total). Account, native and connection listings are excluded. Local rows
 are searchable before discovery but never grant access or become executable on a failed check.

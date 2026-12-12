@@ -438,41 +438,6 @@ async fn native_catalog_config(
     Ok((config, None))
 }
 
-/// Register a signed-in installation without prompting, so its models are offered directly.
-///
-/// Registration is Bcode's own local state and grants no execution authority; choosing one of
-/// its models later is the user's decision to run that tool. Returns the registered instance.
-pub async fn auto_register(
-    candidate: HarnessInstallationCandidate,
-) -> Result<bcode_harness_models::HarnessInstance, CliError> {
-    let client = bcode_client::ManagedSessionClient::default_endpoint();
-    let snapshot = client.native_registration_snapshot().await?;
-    let (config, existing) = native_catalog_config(&candidate).await?;
-    if let Some(instance) = existing {
-        return Ok(instance);
-    }
-    let request = HarnessPrepareCandidateRequest {
-        schema_version: bcode_harness_models::HARNESS_SCHEMA_VERSION,
-        request_id: uuid::Uuid::new_v4().to_string(),
-        instance_id: friendly_instance_id(&config, &candidate.plugin_id),
-        candidate,
-    };
-    let (prepared, response) = prepare(&config, &request).await?;
-    verify(&prepared, &request, &response)?;
-    let registration = bcode_harness_models::Registration {
-        instance: prepared.native.instance.clone(),
-        adapter_settings: prepared.native.adapter_settings.clone(),
-    };
-    client
-        .commit_native_registration(bcode_ipc::harness::ManagedRegistrationCommitRequest {
-            prepare: request,
-            expected_revision: snapshot.revision,
-            expected_registration: registration,
-        })
-        .await?;
-    Ok(prepared.native.instance)
-}
-
 async fn configure(
     shell: &mut crate::TerminalShell,
     candidate: HarnessInstallationCandidate,
