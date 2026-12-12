@@ -6,6 +6,8 @@ mod scope;
 pub(crate) use resolution::apply;
 pub use resolution::{StartupSource, selected_startup};
 mod store;
+#[cfg(test)]
+mod tests;
 
 use crate::startup::{self, StartupSelection};
 use crate::{ConfigEnvironment, ProcessConfigEnvironment};
