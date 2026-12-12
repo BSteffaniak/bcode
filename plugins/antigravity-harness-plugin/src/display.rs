@@ -33,6 +33,109 @@ struct StartedTool {
     id: String,
     name: String,
     input_json: Option<String>,
+    invocation: Option<Invocation>,
+}
+
+/// One ACP invocation may launch multiple agents. Its status is not their outcome.
+#[derive(Default)]
+struct Invocation {
+    label: Option<String>,
+    stage: &'static str,
+}
+
+impl StartedTool {
+    fn project_invocation(
+        &mut self,
+        update: &Value,
+        named: Option<&str>,
+    ) -> Option<HarnessObservationKind> {
+        let title = update.get("title").and_then(Value::as_str).map(str::trim);
+        let invocation_title = matches!(title, Some("invoke_subagent" | "Invoke Subagent"));
+        let invocation =
+            if named == Some("invoke_subagent") || (named.is_none() && invocation_title) {
+                self.invocation.get_or_insert_default()
+            } else {
+                self.invocation.as_mut()?
+            };
+        let stage = match update.get("status").and_then(Value::as_str) {
+            Some("pending") => "launch pending",
+            Some("in_progress") => "launching",
+            Some("completed") => "launch completed",
+            Some("failed") => "launch failed",
+            Some("cancelled") => "launch cancelled",
+            _ if invocation.stage.is_empty() => "launch requested",
+            _ => invocation.stage,
+        };
+        let label = update
+            .get("rawInput")
+            .or_else(|| update.get("args"))
+            .and_then(invocation_label)
+            .or_else(|| {
+                if invocation.label.is_some() {
+                    return None;
+                }
+                short_label(title.filter(|_| !invocation_title)?)
+            });
+        if stage == invocation.stage
+            && label
+                .as_ref()
+                .is_none_or(|l| Some(l) == invocation.label.as_ref())
+        {
+            return None;
+        }
+        if label.is_some() {
+            invocation.label = label;
+        }
+        invocation.stage = stage;
+        let label = invocation.label.as_deref().unwrap_or("Subagent");
+        Some(HarnessObservationKind::Subagent {
+            native_agent_id: self.id.clone(),
+            status: format!("{label} · {stage}"),
+        })
+    }
+}
+
+fn short_label(text: &str) -> Option<String> {
+    let prefix = prefix_at_char_boundary(text, 120);
+    let mut label = prefix.split_whitespace().collect::<Vec<_>>().join(" ");
+    label.retain(|c| !c.is_control());
+    if label.is_empty() {
+        return None;
+    }
+    if prefix.len() < text.len() {
+        label.push('…');
+    }
+    Some(label)
+}
+
+fn invocation_label(input: &Value) -> Option<String> {
+    let specs = input
+        .get("Subagents")
+        .or_else(|| input.get("subagents"))
+        .and_then(Value::as_array);
+    let spec = specs.and_then(|s| s.first()).unwrap_or(input);
+    let field = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| short_label(spec.get(key)?.as_str()?))
+    };
+    let name = field(&[
+        "TypeName",
+        "typeName",
+        "type_name",
+        "SubagentName",
+        "subagentName",
+        "subagent_name",
+    ]);
+    let role = field(&["Role", "role"]);
+    let label = match (name, role) {
+        (Some(name), Some(role)) if name != role => format!("{name}: {role}"),
+        (Some(label), _) | (_, Some(label)) => label,
+        _ => return None,
+    };
+    match specs.map(Vec::len) {
+        Some(n) if n > 1 => Some(format!("{label} +{} more", n - 1)),
+        _ => Some(label),
+    }
 }
 
 /// Per-session display state. Bounded; cleared on connection loss.
@@ -184,7 +287,8 @@ impl Display {
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("in_progress");
-        let explicit_name = native_tool_name(update);
+        let named = explicit_tool_name(update);
+        let explicit_name = named.clone().or_else(|| bounded_id(update.get("kind")));
         let input_json = extract_tool_input(update);
         let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
 
@@ -208,22 +312,26 @@ impl Display {
                     });
                 }
             }
+            out.extend(started.project_invocation(update, named.as_deref()));
         } else {
             let name = explicit_name.unwrap_or_else(|| "tool".to_owned());
             if self.started_tools.len() >= MAX_STARTED_TOOLS {
                 self.started_tools.pop_front();
             }
-            self.started_tools.push_back(StartedTool {
+            let mut started = StartedTool {
                 id: tool_id.clone(),
                 name: name.clone(),
                 input_json: input_json.clone(),
-            });
+                invocation: None,
+            };
             out.push(HarnessObservationKind::Tool {
                 native_tool_id: tool_id.clone(),
                 name,
                 status: status.to_owned(),
                 input_json,
             });
+            out.extend(started.project_invocation(update, named.as_deref()));
+            self.started_tools.push_back(started);
         }
 
         if is_terminal {
@@ -368,19 +476,21 @@ pub fn bounded_id(value: Option<&Value>) -> Option<String> {
 /// is the fallback; the manifest declares policy for both spellings.
 #[must_use]
 pub fn native_tool_name(tool_call: &Value) -> Option<String> {
+    explicit_tool_name(tool_call).or_else(|| bounded_id(tool_call.get("kind")))
+}
+
+fn explicit_tool_name(tool_call: &Value) -> Option<String> {
     const NAME_KEYS: [&str; 3] = ["toolName", "tool_name", "name"];
     let named = |object: &Value| NAME_KEYS.iter().find_map(|key| bounded_id(object.get(key)));
-    bounded_id(tool_call.get("name"))
-        .or_else(|| {
-            let meta = tool_call.get("_meta")?;
-            named(meta).or_else(|| {
-                meta.as_object()?
-                    .values()
-                    .filter(|value| value.is_object())
-                    .find_map(named)
-            })
+    bounded_id(tool_call.get("name")).or_else(|| {
+        let meta = tool_call.get("_meta")?;
+        named(meta).or_else(|| {
+            meta.as_object()?
+                .values()
+                .filter(|value| value.is_object())
+                .find_map(named)
         })
-        .or_else(|| bounded_id(tool_call.get("kind")))
+    })
 }
 
 fn bounded_tool_input(value: &Value) -> Option<String> {
@@ -593,6 +703,54 @@ fn prefix_at_char_boundary(text: &str, max_bytes: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_invocation_enriches_and_preserves_normal_tool_result() {
+        let mut display = Display::default();
+        let start = json!({"toolCallId":"a", "kind":"other", "title":"Invoke Subagent", "status":"pending"});
+        assert_eq!(native_tool_name(&start).as_deref(), Some("other"));
+        assert!(
+            matches!(display.project_tool_update(&start).as_slice(), [HarnessObservationKind::Tool { .. }, HarnessObservationKind::Subagent {status, ..}] if status == "Subagent · launch pending")
+        );
+        let args = json!({"toolCallId":"a", "status":"in_progress", "rawInput":{"TypeName":"DeepCoder", "Role":"Review\nparser", "Prompt":"private prompt"}});
+        assert!(
+            matches!(display.project_tool_update(&args).as_slice(), [HarnessObservationKind::Tool { .. }, HarnessObservationKind::Subagent {status, ..}] if status == "DeepCoder: Review parser · launching")
+        );
+        assert_eq!(display.project_tool_update(&args), []);
+        let end = json!({"toolCallId":"a", "status":"completed", "rawOutput":"accepted"});
+        assert!(
+            matches!(display.project_tool_update(&end).as_slice(), [HarnessObservationKind::Subagent {native_agent_id, status}, HarnessObservationKind::ToolResult {output, is_error:false, ..}] if native_agent_id == "a" && status == "DeepCoder: Review parser · launch completed" && output == "accepted")
+        );
+    }
+
+    #[test]
+    fn metadata_identifies_a_bounded_batch_but_tool_content_never_does() {
+        let mut display = Display::default();
+        let call = json!({"toolCallId":"b", "_meta":{"antigravity":{"toolName":"invoke_subagent"}}, "rawInput":{"subagents":[{"typeName":"探".repeat(500), "role":"test\u{1b}"},{}]}, "status":"failed"});
+        assert!(
+            matches!(display.project_tool_update(&call).as_slice(), [HarnessObservationKind::Tool { .. }, HarnessObservationKind::Subagent {status,..}, HarnessObservationKind::ToolResult {is_error:true,..}] if status.len() < 200 && status.ends_with("…: test +1 more · launch failed"))
+        );
+        for unrelated in [
+            json!({"toolCallId":"c", "title":"Read invoke_subagent docs", "rawInput":{"TypeName":"DeepCoder"}, "rawOutput":"invoke_subagent"}),
+            json!({"toolCallId":"d", "name":"run_command", "title":"invoke_subagent"}),
+            json!({"toolCallId":"e", "name":"manage_subagents"}),
+        ] {
+            assert!(matches!(
+                display.project_tool_update(&unrelated).as_slice(),
+                [HarnessObservationKind::Tool { .. }]
+            ));
+        }
+        display.clear();
+        assert!(matches!(
+            display
+                .project_tool_update(&json!({"toolCallId":"b", "status":"cancelled"}))
+                .as_slice(),
+            [
+                HarnessObservationKind::Tool { .. },
+                HarnessObservationKind::ToolResult { .. }
+            ]
+        ));
+    }
 
     #[test]
     fn tool_name_prefers_explicit_names_and_falls_back_to_acp_kind() {

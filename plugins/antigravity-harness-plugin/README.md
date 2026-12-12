@@ -16,6 +16,11 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   * `bcode.harness.recovery/v1` — exact resume preflight (`session/resume`) and physical process
     release evidence;
   * `bcode.harness.terminal-auth/v1` — client-terminal `agy acp --login` preparation.
+* `invoke_subagent` calls also show a bounded launch status keyed by ACP `toolCallId`.
+  Recognition requires an explicit tool name or, absent one, an exact `invoke_subagent`
+  or `Invoke Subagent` title. The CLI's launch parameters (`TypeName`, `Role`) or ACP title
+  label the call; batches show the first label and remaining count. Launch completion is
+  not child completion. Other titles without a name remain ordinary tools.
 * Native tools (`run_command`, `read_file`, `write_file`, `edit_file`, `grep_search`,
   `find_by_name`, `list_dir`, `read_url_content`, `search_web`) are declared via `[[native_tools]]`
   and `[[presentation.tools]]`. Standard ACP tool calls carry only a coarse `kind`; when no
