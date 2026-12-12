@@ -437,7 +437,45 @@ async fn assert_account_resume(
     session_id: SessionId,
     request: &bcode_model::ModelTurnRequest,
 ) {
-    let selected = crate::session_model_selection(restored, session_id).await;
+    let mut selected = crate::session_model_selection(restored, session_id).await;
+    assert!(selected.provider_context.settings.is_empty());
+    assert!(
+        authorized_turn_config(restored, session_id, None, &mut selected, u64::MAX)
+            .await
+            .is_err()
+    );
+    let mut changed = config.clone();
+    changed.auth.profiles.remove("go");
+    let caller = |config: &bcode_config::BcodeConfig| crate::ClientRuntimeContext {
+        effective_config_toml: Some(Box::new(
+            bcode_config::encode_effective_config(config).unwrap(),
+        )),
+        ..Default::default()
+    };
+    assert!(
+        authorized_turn_config(
+            restored,
+            session_id,
+            Some(&caller(&changed)),
+            &mut selected,
+            u64::MAX
+        )
+        .await
+        .is_err()
+    );
+    let verified = authorized_turn_config(
+        restored,
+        session_id,
+        Some(&caller(config)),
+        &mut selected,
+        u64::MAX,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    selected.provider_context = validate(restored, &verified, PROVIDER, "glm-5", "go")
+        .await
+        .unwrap();
     assert_eq!(
         selected.provider_context.account_reference.as_deref(),
         Some("go")

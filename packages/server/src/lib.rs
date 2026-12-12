@@ -562,6 +562,7 @@ pub struct ServerState {
     /// recompute activity watches.
     client_presence: tokio::sync::watch::Sender<u64>,
     activity_watches: activity_watch::ActivityWatchRegistry,
+    model_selection_gates: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     turn_admission_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     workflow_prompt_admissions: StdMutex<BTreeMap<String, std::sync::Weak<Mutex<()>>>>,
     workflow_store: Arc<StdMutex<bcode_workflow_store::WorkflowStore>>,
@@ -2824,6 +2825,7 @@ impl ServerState {
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
             activity_changes: activity_changes.clone(),
             client_presence: tokio::sync::watch::channel(0).0,
+            model_selection_gates: Mutex::default(),
             turn_admission_locks: Mutex::default(),
             workflow_prompt_admissions: StdMutex::default(),
             workflow_store: StdMutex::new(workflow_store).into(),
@@ -7350,6 +7352,8 @@ const fn request_session_id(request: &Request) -> Option<SessionId> {
         | Request::CancelSessionTurn { session_id, .. }
         | Request::CancelRuntimeWork { session_id, .. }
         | Request::CompactSession { session_id }
+        | Request::SessionModelRevision { session_id }
+        | Request::SetSessionModelChecked { session_id, .. }
         | Request::SetSessionModelWithAccount { session_id, .. }
         | Request::SetSessionModel { session_id, .. }
         | Request::SessionPermissionMode { session_id }
@@ -7649,6 +7653,8 @@ const fn request_kind(request: &Request) -> &'static str {
         Request::RebuildSessionSummary { .. } => "rebuild_session_summary",
         Request::RestartSessionCompaction { .. } => "restart_session_compaction",
         Request::ProviderAccountModels => "provider_account_models",
+        Request::SessionModelRevision { .. } => "session_model_revision",
+        Request::SetSessionModelChecked { .. } => "set_session_model_checked",
         Request::SetSessionModelWithAccount { .. } => "set_session_model_with_account",
         Request::SetSessionModel { .. } => "set_session_model",
         Request::SessionPermissionMode { .. } => "session_permission_mode",
@@ -11502,6 +11508,49 @@ async fn handle_core_runtime_request(
                         Response::Err(ErrorResponse::new("provider_accounts_unavailable", message))
                     },
                     |accounts| Response::Ok(ResponsePayload::ProviderAccountModels { accounts }),
+                ),
+            )
+            .await
+        }
+        CoreRuntimeRequest::SessionModelRevision { session_id } => {
+            let result = SessionApplicationHandle::new(state, client_id)
+                .session_model_revision(session_id)
+                .await;
+            send_response(
+                writer,
+                request_id,
+                result.map_or_else(
+                    |error| Response::Err(ErrorResponse::new(error.code, error.message)),
+                    |revision| Response::Ok(ResponsePayload::SessionModelRevision { revision }),
+                ),
+            )
+            .await
+        }
+        CoreRuntimeRequest::SetSessionModelChecked {
+            session_id,
+            expected_revision,
+            provider_plugin_id,
+            model_id,
+            account_reference,
+            external_auth_binding,
+        } => {
+            let result = Box::pin(
+                SessionApplicationHandle::new(state, client_id).set_session_model_checked(
+                    session_id,
+                    expected_revision,
+                    provider_plugin_id,
+                    model_id,
+                    account_reference,
+                    external_auth_binding,
+                ),
+            )
+            .await;
+            send_response(
+                writer,
+                request_id,
+                result.map_or_else(
+                    |error| Response::Err(ErrorResponse::new(error.code, error.message)),
+                    |revision| Response::Ok(ResponsePayload::SessionModelRevision { revision }),
                 ),
             )
             .await
@@ -17378,7 +17427,12 @@ fn submission_execution_descriptor_with_recipe(
     launch: Option<&bcode_config::ConfigLaunchContext>,
 ) -> Option<bcode_session_models::SubmissionExecutionDescriptor> {
     // Request-only context has no durable source and is never persisted implicitly.
-    if execution.request_context_id.is_some() {
+    // V2 recipes cannot encode an exact account or external approval. Do not silently
+    // reconstruct either as a model profile on replay.
+    if execution.request_context_id.is_some()
+        || selection.provider_context.account_reference.is_some()
+        || selection.provider_context.external_auth_binding.is_some()
+    {
         return None;
     }
     let reference = match bcode_config::recovery::capture(config, launch) {
@@ -23501,7 +23555,6 @@ async fn prepare_turn_lifecycle(
     state
         .set_session_config_from_runtime_context(session_id, runtime_context)
         .await;
-    let turn_config = state.session_config(session_id).await;
     let turn_id = execution_turn_id(trigger_event);
     if let Ok(mut candidates) = state.optional_context.lock() {
         candidates.remove(&session_id);
@@ -23850,7 +23903,6 @@ async fn prepare_model_turn_setup(
     recovering: bool,
 ) -> Result<PreparedModelTurnSetup, ModelTurnCompletion> {
     let execution = turn_execution_options(trigger_event);
-    let turn_config = state.session_config(session_id).await;
     let turn_id = execution_turn_id(trigger_event);
     let setup_labels = model_turn_metric_labels(session_id, &turn_id);
     let selection_timer = state.metrics.timer();
@@ -23866,6 +23918,24 @@ async fn prepare_model_turn_setup(
             ModelTurnOutcome::ProviderUnavailable,
             "accepted execution context is unavailable or changed",
         ));
+    };
+    let turn_config = match Box::pin(provider_accounts::authorized_turn_config(
+        state,
+        session_id,
+        runtime_context.as_ref(),
+        &mut selection,
+        trigger_event.sequence,
+    ))
+    .await
+    {
+        Ok(Some(config)) => config,
+        Ok(None) => state.session_config(session_id).await,
+        Err(message) => {
+            return Err(ModelTurnCompletion::with_message(
+                ModelTurnOutcome::ProviderUnavailable,
+                message,
+            ));
+        }
     };
     let _activity_change = command_context.queued_followups.change_guard();
     if let Some(turn) = command_context.current_turn.lock().await.as_mut() {
@@ -23910,7 +23980,13 @@ async fn prepare_model_turn_setup(
             turn.selection = Some(selection.clone());
         }
     }
-    if let Err(error) = account_routing::freeze(state, session_id, &mut selection).await {
+    let frozen = match runtime_context.as_ref() {
+        Some(runtime) => {
+            account_routing::freeze_for_turn(state, session_id, &mut selection, Some(runtime)).await
+        }
+        None => account_routing::freeze(state, session_id, &mut selection).await,
+    };
+    if let Err(error) = frozen {
         return Err(ModelTurnCompletion::with_message(
             ModelTurnOutcome::ProviderUnavailable,
             error,
@@ -29987,6 +30063,17 @@ fn provider_context_for_selection(
     if state.selected_provider_plugin_id.as_deref() == Some(provider_plugin_id) {
         return state.selected_provider_context.clone();
     }
+    configured_provider_context(config, Some(provider_plugin_id), model_id)
+}
+
+fn configured_provider_context(
+    config: &bcode_config::BcodeConfig,
+    provider_plugin_id: Option<&str>,
+    model_id: Option<&str>,
+) -> bcode_model::ProviderRequestContext {
+    let Some(provider_plugin_id) = provider_plugin_id else {
+        return bcode_model::ProviderRequestContext::default();
+    };
     let mut profiles = config
         .model
         .profiles
@@ -30199,10 +30286,23 @@ async fn cache_session_model_selection(
     selection
 }
 
+async fn model_selection_gate(state: &ServerState, session_id: SessionId) -> Arc<Mutex<()>> {
+    Arc::clone(
+        state
+            .model_selection_gates
+            .lock()
+            .await
+            .entry(session_id)
+            .or_default(),
+    )
+}
+
 async fn session_model_selection(
     state: &ServerState,
     session_id: SessionId,
 ) -> SessionModelSelection {
+    let gate = model_selection_gate(state, session_id).await;
+    let _guard = gate.lock().await;
     if let Some(selection) = state.session_model_selections.lock().await.get(&session_id) {
         return selection.clone();
     }
@@ -30261,14 +30361,7 @@ async fn session_model_selection(
         .as_deref()
         .filter(|_| honor_persisted_model)
     {
-        restored_account_context(
-            state,
-            session_id,
-            provider_plugin_id.as_deref(),
-            model_id.as_deref(),
-            account,
-        )
-        .await
+        restored_account_context(account)
     } else {
         restored_provider_context(
             state,
@@ -111001,27 +111094,11 @@ mod external_admission_contract_tests {
     }
 }
 
-async fn restored_account_context(
-    state: &ServerState,
-    session_id: SessionId,
-    provider: Option<&str>,
-    model: Option<&str>,
-    account: &str,
-) -> bcode_model::ProviderRequestContext {
-    let unavailable = || bcode_model::ProviderRequestContext {
+// Reopening a session restores identity, not authority. Only the submitting caller can
+// authorize endpoint resolution, and only against the bound configuration.
+fn restored_account_context(account: &str) -> bcode_model::ProviderRequestContext {
+    bcode_model::ProviderRequestContext {
         account_reference: Some(account.to_owned()),
         ..Default::default()
-    };
-    match (provider, model) {
-        (Some(provider), Some(model)) => provider_accounts::validate(
-            state,
-            &state.session_config(session_id).await,
-            provider,
-            model,
-            account,
-        )
-        .await
-        .unwrap_or_else(|_| unavailable()),
-        _ => unavailable(),
     }
 }

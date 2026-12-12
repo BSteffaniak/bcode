@@ -1855,6 +1855,9 @@ pub async fn set_reasoning(
 /// Application-level failure while selecting a session model.
 #[derive(Debug, thiserror::Error)]
 pub enum SetModelError {
+    /// The selected account is unavailable or incompatible.
+    #[error("{0}")]
+    Account(String),
     /// An active skill requires retaining its model selection.
     #[error("skill {0} declares a required model; deactivate it before changing the session model")]
     SkillRequiredModelActive(String),
@@ -1868,6 +1871,7 @@ pub enum SetModelError {
 
 /// Persist one explicit session model selection, optionally with an approved external
 /// credential connection. The connection applies from the next turn, like the model.
+#[cfg(test)]
 pub async fn set_model(
     state: &ServerState,
     session_id: bcode_session_models::SessionId,
@@ -1875,11 +1879,48 @@ pub async fn set_model(
     model_id: String,
     external_auth_binding: Option<String>,
 ) -> Result<(), SetModelError> {
+    let expected_revision = state.sessions.session_model_revision(session_id).await?;
+    let config = state.session_config(session_id).await;
+    set_model_checked(
+        state,
+        session_id,
+        &config,
+        ModelChange {
+            provider_plugin_id,
+            model_id,
+            external_auth_binding,
+            account_reference: None,
+            expected_revision,
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) struct ModelChange {
+    pub provider_plugin_id: Option<String>,
+    pub model_id: String,
+    pub external_auth_binding: Option<String>,
+    pub account_reference: Option<String>,
+    pub expected_revision: u64,
+}
+
+pub(crate) async fn set_model_checked(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    config: &bcode_config::BcodeConfig,
+    change: ModelChange,
+) -> Result<u64, SetModelError> {
+    let ModelChange {
+        provider_plugin_id,
+        model_id,
+        external_auth_binding,
+        account_reference,
+        expected_revision,
+    } = change;
     if let Some(blocking_skill_id) = super::required_model_active_skill(state, session_id).await
-        && super::required_model_override_behavior(
-            &state.session_config(session_id).await.skills.model_policy,
-            &blocking_skill_id,
-        ) == bcode_config::SkillRequiredModelOverride::Deny
+        && super::required_model_override_behavior(&config.skills.model_policy, &blocking_skill_id)
+            == bcode_config::SkillRequiredModelOverride::Deny
     {
         return Err(SetModelError::SkillRequiredModelActive(
             blocking_skill_id.to_string(),
@@ -1902,23 +1943,21 @@ pub async fn set_model(
         }
         (None, _, _) => None,
     };
-    let event = state
-        .sessions
-        .append_model_changed_with_connection(
-            session_id,
-            provider.clone(),
-            model_id.clone(),
-            bcode_session_models::ModelSelectionSource::UserExplicit,
-            external_auth_binding,
-        )
-        .await?;
     // Provider auth is provider-scoped: resolve the context for the provider the user picked
     // rather than inheriting whatever the daemon's default model profile authenticated against.
     let provider_context = match connection_context {
         Some(context) => context,
-        None => super::provider_context_for_selection(
+        None if account_reference.is_some() => crate::provider_accounts::preflight(
             state,
-            &state.session_config(session_id).await,
+            config,
+            selected_provider.as_deref(),
+            &model_id,
+            account_reference.as_deref().unwrap_or_default(),
+        )
+        .await
+        .map_err(SetModelError::Account)?,
+        None => super::configured_provider_context(
+            config,
             selected_provider.as_deref(),
             selected_model.as_deref(),
         ),
@@ -1953,6 +1992,23 @@ pub async fn set_model(
         provider_context,
         native_default: false,
     };
+    // Serialize publication and cache fills per session. The actor, not this gate, owns CAS.
+    let gate = super::model_selection_gate(state, session_id).await;
+    let _guard = gate.lock().await;
+    let fingerprint = bcode_config::recovery::execution_fingerprint(config)
+        .map_err(|_| SetModelError::Account("cannot verify execution configuration".into()))?;
+    let event = state
+        .sessions
+        .append_model_changed_checked(
+            session_id,
+            provider,
+            model_id,
+            external_auth_binding,
+            account_reference,
+            Some(fingerprint),
+            expected_revision,
+        )
+        .await?;
     state
         .session_model_selections
         .lock()
@@ -1964,7 +2020,7 @@ pub async fn set_model(
         .await
         .insert(session_id, super::SessionModelSelectionOrigin::User);
     super::publish_session_event(state, &event).await;
-    Ok(())
+    Ok(event.sequence)
 }
 
 /// Application-level failure while selecting a session agent.

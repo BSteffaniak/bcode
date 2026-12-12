@@ -16,8 +16,96 @@ pub async fn caller_config(
     client: ClientId,
 ) -> Result<bcode_config::BcodeConfig, String> {
     let runtime = state.client_runtime_context(client).await;
-    crate::submission_admission_config(state, runtime.as_ref())
+    explicit_config(runtime.as_ref())
+}
+
+pub(crate) fn explicit_config(
+    runtime: Option<&crate::ClientRuntimeContext>,
+) -> Result<bcode_config::BcodeConfig, String> {
+    let contents = runtime
+        .and_then(|context| context.effective_config_toml.as_deref())
+        .ok_or("account selection requires caller configuration")?;
+    bcode_config::decode_effective_config(contents)
         .map_err(|_| "caller configuration is unavailable".into())
+}
+
+/// Read exactly one canonical event. Cached provider contexts, attached clients and
+/// startup configuration cannot authorize a persisted selection after reconnect.
+pub(crate) async fn authorized_turn_config(
+    state: &ServerState,
+    session: SessionId,
+    runtime: Option<&crate::ClientRuntimeContext>,
+    selection: &mut crate::SessionModelSelection,
+    trigger_sequence: u64,
+) -> Result<Option<bcode_config::BcodeConfig>, String> {
+    const UNAVAILABLE: &str =
+        "session execution binding changed or unavailable; reselect the model";
+    let revision = state
+        .sessions
+        .session_model_revision(session)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if revision == 0 {
+        return Ok(None);
+    }
+    let event = state
+        .sessions
+        .session_events_range(session, revision, revision, 1)
+        .await
+        .map_err(|_| UNAVAILABLE)?
+        .pop()
+        .ok_or(UNAVAILABLE)?;
+    let bcode_session_models::SessionEventKind::ModelChanged {
+        provider,
+        model,
+        account_reference,
+        external_auth_binding,
+        execution_fingerprint,
+        ..
+    } = event.kind
+    else {
+        return Err(UNAVAILABLE.into());
+    };
+    let Some(expected) = execution_fingerprint else {
+        if account_reference.is_some() {
+            return Err(UNAVAILABLE.into());
+        }
+        return Ok(None);
+    };
+    if revision > trigger_sequence
+        || event.sequence != revision
+        || selection.provider_context.account_reference != account_reference
+        || selection.provider_context.external_auth_binding != external_auth_binding
+        || (account_reference.is_some() && external_auth_binding.is_some())
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let config = explicit_config(runtime)?;
+    if bcode_config::recovery::execution_fingerprint(&config).map_err(|_| UNAVAILABLE)? != expected
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    let defaults = config.resolved_model_selection();
+    let bound_provider = crate::provider_to_selection(&provider).or(defaults.provider_plugin_id);
+    let bound_model = crate::model_to_selection(&model).or(defaults.model_id);
+    if bound_provider.is_none()
+        || bound_model.is_none()
+        || selection.provider_plugin_id != bound_provider
+        || selection.model_id != bound_model
+    {
+        return Err(UNAVAILABLE.into());
+    }
+    if account_reference.is_none() && external_auth_binding.is_none() {
+        // Re-resolve the selected provider from this caller's verified configuration.
+        // Never use the daemon's same-provider credentials as a shortcut.
+        selection.provider_context = crate::configured_provider_context(
+            &config,
+            bound_provider.as_deref(),
+            bound_model.as_deref(),
+        );
+    }
+    selection.native_default = false;
+    Ok(Some(config))
 }
 
 fn metadata(
@@ -395,6 +483,7 @@ pub fn preserve_request_context(
     context.api_surface = context.api_surface.or(original.api_surface);
 }
 
+#[cfg(test)]
 pub async fn set(
     state: &ServerState,
     session: SessionId,
@@ -403,47 +492,44 @@ pub async fn set(
     model: String,
     account: String,
 ) -> Result<(), String> {
+    let expected_revision = state
+        .sessions
+        .session_model_revision(session)
+        .await
+        .map_err(|error| error.to_string())?;
+    crate::session_operations::set_model_checked(
+        state,
+        session,
+        config,
+        crate::session_operations::ModelChange {
+            provider_plugin_id: provider,
+            model_id: model,
+            account_reference: Some(account),
+            external_auth_binding: None,
+            expected_revision,
+        },
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn preflight(
+    state: &ServerState,
+    config: &bcode_config::BcodeConfig,
+    provider: Option<&str>,
+    model: &str,
+    account: &str,
+) -> Result<ProviderRequestContext, String> {
     let provider = provider.ok_or("an explicit provider is required for an account")?;
     // Explicit selection preflights the complete owned credential set, then discards it.
     // Discovery never performs this unlock; no credentials enter the model-change event.
-    let mut preflight = materialize(state, config, &provider, &model, &account).await?;
+    let mut preflight = materialize(state, config, provider, model, account).await?;
     if let Some(auth) = &mut preflight.auth {
         for credential in auth.credentials.values_mut() {
             zeroize::Zeroize::zeroize(&mut credential.value);
         }
     }
-    drop(preflight);
-    if let Some(skill) = crate::required_model_active_skill(state, session).await
-        && crate::required_model_override_behavior(&config.skills.model_policy, &skill)
-            == bcode_config::SkillRequiredModelOverride::Deny
-    {
-        return Err("an active skill requires its model".into());
-    }
-    let event = state
-        .sessions
-        .append_event(
-            session,
-            bcode_session_models::SessionEventKind::ModelChanged {
-                provider,
-                model,
-                selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
-                external_auth_binding: None,
-                account_reference: Some(account),
-            },
-        )
-        .await
-        .map_err(|_| "session selection could not be persisted")?;
-    state
-        .session_configs
-        .lock()
-        .await
-        .insert(session, config.clone());
-    state.session_model_selections.lock().await.remove(&session);
-    state
-        .session_model_selection_origins
-        .lock()
-        .await
-        .remove(&session);
-    crate::publish_session_event(state, &event).await;
-    Ok(())
+    preflight.auth = None;
+    Ok(preflight)
 }

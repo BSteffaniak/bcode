@@ -64,6 +64,73 @@ impl<'a> SessionApplicationHandle<'a> {
         self.require_running()
     }
 
+    pub(crate) async fn session_model_revision(
+        &self,
+        session_id: SessionId,
+    ) -> Result<u64, SessionApplicationFailure> {
+        self.selected_location(session_id).await?;
+        self.state
+            .sessions
+            .session_model_revision(session_id)
+            .await
+            .map_err(|error| session_failure(&error))
+    }
+
+    pub(crate) async fn set_session_model_checked(
+        &self,
+        session_id: SessionId,
+        expected_revision: u64,
+        provider_plugin_id: Option<String>,
+        model_id: String,
+        account_reference: Option<String>,
+        external_auth_binding: Option<String>,
+    ) -> Result<u64, SessionApplicationFailure> {
+        if self.session_model_revision(session_id).await? != expected_revision {
+            return Err(model_revision_conflict());
+        }
+        if model_id.trim().is_empty()
+            || provider_plugin_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            || (account_reference.is_some() && external_auth_binding.is_some())
+        {
+            return Err(failure(
+                "invalid_model_selection",
+                "select one model and at most one credential source",
+            ));
+        }
+        let runtime = self.state.client_runtime_context(self.client_id).await;
+        let config = crate::provider_accounts::explicit_config(runtime.as_ref()).map_err(|_| {
+            failure(
+                "model_configuration_unavailable",
+                "model selection requires caller configuration",
+            )
+        })?;
+        if account_reference.is_some()
+            && runtime
+                .as_ref()
+                .and_then(|context| context.config_launch.as_ref())
+                .is_none()
+        {
+            return Err(failure(
+                "provider_account_unavailable",
+                "caller configuration provenance unavailable",
+            ));
+        }
+        session_operations::set_model_checked(self.state, session_id, &config, session_operations::ModelChange { provider_plugin_id, model_id, external_auth_binding, account_reference, expected_revision }).await
+        .map_err(|error| match error {
+                session_operations::SetModelError::Account(message) => failure("provider_account_unavailable", &message),
+                session_operations::SetModelError::ExternalConnection(error) => {
+                    failure("external_connection_unavailable", &error.to_string())
+                }
+                session_operations::SetModelError::SkillRequiredModelActive(_) => failure(
+                    "skill_required_model_active",
+                    "an active skill declares a required model; deactivate it before changing the session model",
+                ),
+                session_operations::SetModelError::Session(error) => session_failure(&error),
+            })
+    }
+
     async fn require_draft_scope(
         &self,
         scope: &bcode_session_models::ComposerDraftScope,
@@ -1291,20 +1358,17 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         model_id: String,
         account_reference: String,
     ) -> Result<(), SessionApplicationFailure> {
-        self.selected_location(session_id).await?;
-        let config = crate::provider_accounts::caller_config(self.state, self.client_id)
-            .await
-            .map_err(|message| failure("provider_account_unavailable", &message))?;
-        crate::provider_accounts::set(
-            self.state,
+        let revision = self.session_model_revision(session_id).await?;
+        self.set_session_model_checked(
             session_id,
-            &config,
+            revision,
             provider_plugin_id,
             model_id,
-            account_reference,
+            Some(account_reference),
+            None,
         )
         .await
-        .map_err(|message| failure("provider_account_unavailable", &message))
+        .map(|_| ())
     }
 
     async fn set_session_model(
@@ -1314,25 +1378,17 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         model_id: String,
         external_auth_binding: Option<String>,
     ) -> Result<(), SessionApplicationFailure> {
-        self.selected_location(session_id).await?;
-        session_operations::set_model(
-            self.state,
+        let revision = self.session_model_revision(session_id).await?;
+        self.set_session_model_checked(
             session_id,
+            revision,
             provider_plugin_id,
             model_id,
+            None,
             external_auth_binding,
         )
         .await
-        .map_err(|error| match error {
-                session_operations::SetModelError::ExternalConnection(error) => {
-                    failure("external_connection_unavailable", &error.to_string())
-                }
-                session_operations::SetModelError::SkillRequiredModelActive(_) => failure(
-                    "skill_required_model_active",
-                    "an active skill declares a required model; deactivate it before changing the session model",
-                ),
-                session_operations::SetModelError::Session(error) => session_failure(&error),
-            })
+        .map(|_| ())
     }
 
     async fn session_permission_mode(
@@ -1540,8 +1596,18 @@ fn turn_admission_failure(
     Some(failure(code, &admission.to_string()))
 }
 
+fn model_revision_conflict() -> SessionApplicationFailure {
+    failure(
+        "model_revision_conflict",
+        "session model changed; refresh the selection before trying again",
+    )
+}
+
 fn session_failure(error: &bcode_session::SessionError) -> SessionApplicationFailure {
     use bcode_session::SessionError;
+    if matches!(error, SessionError::ModelRevisionConflict { .. }) {
+        return model_revision_conflict();
+    }
     if let Some(failure) = turn_admission_failure(error) {
         return failure;
     }
@@ -1761,6 +1827,88 @@ mod tests {
         SessionApplicationHandle::new(state, caller)
     }
 
+    async fn configured_application(state: &Arc<ServerState>) -> SessionApplicationHandle<'_> {
+        let caller = connected_caller(state);
+        state
+            .set_client_runtime_context(
+                caller,
+                Some(crate::ClientRuntimeContext {
+                    effective_config_toml: Some(Box::new(
+                        bcode_config::encode_effective_config(&state.startup_config).unwrap(),
+                    )),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        application_for(state, caller)
+    }
+
+    #[tokio::test]
+    async fn clients_cannot_overwrite_a_new_selection_or_use_daemon_authority() {
+        let state = state();
+        let dir = tempfile::tempdir().unwrap();
+        let session = state
+            .sessions
+            .create_session(None, dir.path().to_path_buf())
+            .await
+            .unwrap()
+            .id;
+        let first = configured_application(&state).await;
+        let second = configured_application(&state).await;
+        let revision = first.session_model_revision(session).await.unwrap();
+        let missing = application(&state)
+            .set_session_model_checked(
+                session,
+                revision,
+                Some("test.provider".into()),
+                "ignored".into(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, "model_configuration_unavailable");
+        let (left, right) = tokio::join!(
+            first.set_session_model_checked(
+                session,
+                revision,
+                Some("test.provider".into()),
+                "first".into(),
+                None,
+                None
+            ),
+            second.set_session_model_checked(
+                session,
+                revision,
+                Some("test.provider".into()),
+                "second".into(),
+                None,
+                None
+            )
+        );
+        let (committed, rejected, model) = match (left, right) {
+            (Ok(revision), Err(error)) => (revision, error, "first"),
+            (Err(error), Ok(revision)) => (revision, error, "second"),
+            _ => panic!("expected one winner"),
+        };
+        assert_eq!(rejected.code, "model_revision_conflict");
+        assert_eq!(
+            second.session_model_revision(session).await.unwrap(),
+            committed
+        );
+        let selected = crate::session_model_selection(&state, session).await;
+        assert_eq!(selected.model_id.as_deref(), Some(model));
+        assert_eq!(
+            state
+                .sessions
+                .current_runtime_selection(session)
+                .await
+                .unwrap()
+                .model_id,
+            selected.model_id
+        );
+    }
+
     #[tokio::test]
     async fn typed_lifecycle_updates_canonical_state_and_bounded_inspection() {
         // Structured canonical inspection requires a DB; in-memory actors intentionally
@@ -1797,7 +1945,8 @@ mod tests {
                 changed.session.working_directory,
                 directory.path().canonicalize().unwrap()
             );
-            application(&state)
+            configured_application(&state)
+                .await
                 .set_session_model(
                     summary.id,
                     Some("test.provider".to_owned()),

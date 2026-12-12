@@ -660,6 +660,7 @@ mod tests {
                     model: "model".into(),
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
                     external_auth_binding: None,
+                    execution_fingerprint: None,
                     account_reference: Some("private-account".into()),
                 },
             )
