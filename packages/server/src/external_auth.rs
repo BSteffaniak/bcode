@@ -190,6 +190,9 @@ pub async fn context_for_dispatch(
     let Some(binding_id) = request.provider_context.external_auth_binding.clone() else {
         return Ok(None);
     };
+    if request.provider_context.account_reference.is_some() {
+        return Err(ExternalAuthError::DestinationRejected);
+    }
     let store = ExternalAuthStore::new(&state.state_root);
     let lookup = store.clone();
     let target = tokio::task::spawn_blocking(move || lookup.approved_target(&binding_id))

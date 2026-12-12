@@ -410,6 +410,12 @@ async fn assert_account_discovery_and_dispatch(
         "provider_context": context,
     }))
     .unwrap();
+    let mut conflicting = request.clone();
+    conflicting.provider_context.external_auth_binding = Some("other".into());
+    assert!(matches!(
+        crate::external_auth::context_for_dispatch(state, PROVIDER, &conflicting, None).await,
+        Err(bcode_provider_auth_models::external::ExternalAuthError::DestinationRejected)
+    ));
     let response = crate::invoke_model_provider_start_turn_at_home(
         state,
         Some(PROVIDER.into()),

@@ -382,6 +382,7 @@ async fn materialize_inner(
         .and_then(|lifecycle| lifecycle.materialize_exact())
         .map_err(|_| "account credentials are unavailable")?,
     );
+    bcode_provider_auth::account_routing::validate_required_account(&context, account)?;
     Ok(context)
 }
 
