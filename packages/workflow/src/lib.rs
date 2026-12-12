@@ -56,3 +56,5 @@ pub use crate::runtime::{
 pub use crate::storage::{MemoryStorage, SqliteStorage, Storage, StorageReader};
 pub use crate::watch::{RunView, RunWatch};
 
+#[cfg(test)]
+mod tests;
