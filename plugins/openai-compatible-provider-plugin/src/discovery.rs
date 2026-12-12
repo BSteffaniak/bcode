@@ -460,7 +460,16 @@ mod tests {
             .iter()
             .find(|model| model.model_id == "fixture-cached-responses")
             .unwrap();
-        assert!(cached.is_default);
+        // A cache can advertise a model and its price, but cannot grant deployment support.
+        assert!(!cached.is_default);
+        assert_eq!(
+            models
+                .iter()
+                .find(|model| model.is_default)
+                .unwrap()
+                .model_id,
+            original_id
+        );
         assert_eq!(
             cached
                 .pricing
@@ -483,9 +492,15 @@ mod tests {
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].model_id, original_id);
         assert!(explicit[0].is_default);
+        // With trusted deployment metadata, only Responses can use the fixture default.
+        let trusted = ModelCatalog::new(document);
+        assert_eq!(
+            recommended_xai_model(&trusted, settings.dialect).as_deref(),
+            Some("fixture-cached-responses")
+        );
         settings.dialect = crate::OpenAiCompatibleDialect::ChatCompletions;
         assert_ne!(
-            recommended_xai_model(&catalog, settings.dialect).as_deref(),
+            recommended_xai_model(&trusted, settings.dialect).as_deref(),
             Some("fixture-cached-responses")
         );
         assert_eq!(std::fs::read(&path).unwrap(), contents);
