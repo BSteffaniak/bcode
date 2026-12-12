@@ -62,6 +62,20 @@ fn revision_follows(stored: Option<u64>, next: u64) -> bool {
     stored.map_or(next == 1, |stored| stored.checked_add(1) == Some(next))
 }
 
+/// Pin a definition under its identity unless it is pinned. Returns whether it was new.
+pub async fn pin<T: Txn + ?Sized>(
+    txn: &mut T,
+    definition: &DefinitionRef,
+    workflow: &Workflow,
+    at: Timestamp,
+) -> StorageResult<bool> {
+    if txn.has_definition(definition).await? {
+        return Ok(false);
+    }
+    txn.put_definition(definition, workflow, at).await?;
+    Ok(true)
+}
+
 /// Create a run with its first commit.
 pub async fn admit<T: Txn + ?Sized>(
     txn: &mut T,

@@ -343,6 +343,15 @@ impl Storage for CrashStorage {
     async fn admit(&self, admission: Admission) -> StorageResult<AdmitOutcome> {
         self.write(self.inner.admit(admission)).await
     }
+    async fn pin_definition(
+        &self,
+        definition: &DefinitionRef,
+        workflow: &Workflow,
+        at: Timestamp,
+    ) -> StorageResult<bool> {
+        self.write(self.inner.pin_definition(definition, workflow, at))
+            .await
+    }
     async fn commit(&self, batch: CommitBatch) -> StorageResult<CommitOutcome> {
         self.write(self.inner.commit(batch)).await
     }

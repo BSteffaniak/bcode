@@ -223,4 +223,14 @@ pub trait Storage: StorageReader {
 
     /// Store a trigger binding's cursor.
     async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()>;
+
+    /// Pin `workflow` under `definition` unless a definition with that identity is pinned.
+    /// Returns whether it was newly pinned. The caller computes `definition` from the
+    /// workflow's content hash.
+    async fn pin_definition(
+        &self,
+        definition: &DefinitionRef,
+        workflow: &Workflow,
+        at: Timestamp,
+    ) -> StorageResult<bool>;
 }

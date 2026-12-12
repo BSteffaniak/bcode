@@ -557,6 +557,17 @@ impl Storage for MemoryStorage {
         })
     }
 
+    async fn pin_definition(
+        &self,
+        definition: &DefinitionRef,
+        workflow: &Workflow,
+        at: Timestamp,
+    ) -> StorageResult<bool> {
+        let mut txn = self.begin().await;
+        let outcome = apply::pin(&mut txn, definition, workflow, at).await;
+        finish(txn, outcome, |_| true)
+    }
+
     async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()> {
         self.state
             .lock()

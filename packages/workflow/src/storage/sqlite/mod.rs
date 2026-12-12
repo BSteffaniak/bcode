@@ -373,6 +373,17 @@ impl Storage for SqliteStorage {
         .await
     }
 
+    async fn pin_definition(
+        &self,
+        definition: &DefinitionRef,
+        workflow: &Workflow,
+        at: Timestamp,
+    ) -> StorageResult<bool> {
+        let mut txn = self.begin().await?;
+        let outcome = apply::pin(&mut txn, definition, workflow, at).await;
+        Self::finish(txn, outcome, |_| true).await
+    }
+
     async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()> {
         let _writer = self.writer.lock().await;
         let tx = self

@@ -26,8 +26,12 @@
 //! * [`steps`]: the built-in control-flow kinds (`block`, `map`, `loop`, `wait`, `sleep`,
 //!   `call`);
 //! * [`ExpressionEvaluator`]: the expression boundary, implemented with CEL;
-//! * [`RunWatch`]: read-only subscriptions with live graph and tree projections.
+//! * [`RunWatch`]: read-only subscriptions with live graph and tree projections;
+//! * [`representation`]: TOML, YAML and JSON codecs for definitions;
+//! * [`validate`]: definition validation with diagnostics;
+//! * [`catalog`]: bounded discovery of definitions, packages and templates.
 
+pub mod catalog;
 pub mod clock;
 mod engine;
 pub mod error;
