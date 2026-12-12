@@ -2,7 +2,7 @@
 //!
 //! The pass derives, from committed state alone, every transition the scheduler owns:
 //!
-//! * abort requests and the wall-time limit mark tasks;
+//! * abort requests, the wall-time limit and passed step timeouts mark tasks;
 //! * cancellation intent (an abort mark, or a held non-`completed` outcome) cascades abort
 //!   marks down the ownership tree;
 //! * a `fail_fast` wait marks the rest of its tasks once one fails;
@@ -89,6 +89,33 @@ impl Pass<'_> {
         task.abort_reason = reason;
         self.changed.insert(id);
         true
+    }
+
+    /// Mark parked and pending tasks whose timeout passed. Running tasks are timed out by
+    /// their invocation.
+    fn timeouts(&mut self) {
+        let expired: Vec<TaskId> = self
+            .tasks
+            .values()
+            .filter(|task| {
+                !task.timed_out
+                    && matches!(
+                        task.state,
+                        TaskState::Pending { .. }
+                            | TaskState::Waiting { .. }
+                            | TaskState::Sleeping { .. }
+                    )
+                    && task.deadline().is_some_and(|deadline| deadline <= self.now)
+            })
+            .map(|task| task.id)
+            .collect();
+        for id in expired {
+            if let Some(task) = self.tasks.get_mut(&id) {
+                task.timed_out = true;
+                self.changed.insert(id);
+            }
+            self.mark(id, Some("timeout".into()));
+        }
     }
 
     fn set_state(&mut self, id: TaskId, state: TaskState) {
@@ -346,6 +373,7 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
     {
         pass.mark(input.run.root_task, Some("wall_time_exceeded".into()));
     }
+    pass.timeouts();
     let bound = pass.tasks.len() * 4 + 8;
     for _ in 0..bound {
         let progressed = pass.cascade() | pass.fail_fast() | pass.finish_holds() | pass.wake();
@@ -364,11 +392,20 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
     let next_wake = pass
         .tasks
         .values()
-        .filter_map(|task| match &task.state {
-            TaskState::Sleeping {
-                until: Some(until), ..
-            } => Some(*until),
-            _ => None,
+        .filter_map(|task| {
+            let sleep = match &task.state {
+                TaskState::Sleeping {
+                    until: Some(until), ..
+                } => Some(*until),
+                _ => None,
+            };
+            let deadline = task
+                .deadline()
+                .filter(|_| task.is_live() && !task.timed_out);
+            match (sleep, deadline) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (left, right) => left.or(right),
+            }
         })
         .min();
     Reconciled {

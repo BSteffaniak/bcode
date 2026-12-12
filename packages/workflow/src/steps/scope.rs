@@ -210,6 +210,7 @@ async fn task_for_kind(
                     "key": signal_key,
                     "timeout_ms": step.timeout_ms,
                     "on_timeout": wait.on_timeout,
+                    "schema": wait.schema,
                 }),
             )
         }
@@ -298,6 +299,14 @@ pub async fn instantiate(
     spec.partition_key = partition_key;
     spec.upstream = upstream;
     spec.effect = step.effect;
-    spec.retry.clone_from(&step.retry);
+    spec.retry = step
+        .retry
+        .clone()
+        .or_else(|| runtime.run().policy.retry.clone());
+    spec.output_schema.clone_from(&step.output);
+    // A `wait` step's timeout is its own deadline, with its own `on_timeout` behavior.
+    if !matches!(step.kind, StepKind::Wait(_)) {
+        spec.timeout_ms = step.timeout_ms;
+    }
     Ok(Some(spec))
 }

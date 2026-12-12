@@ -177,18 +177,25 @@ impl Engine {
 
     /// Admit a run. A submission whose idempotency key names an existing run returns it.
     ///
+    /// The definition is validated, and the input and parameters are checked against its
+    /// schemas, before anything is stored.
+    ///
     /// # Errors
     ///
     /// * [`EngineError::DefinitionNotFound`] for an unknown definition reference.
+    /// * [`EngineError::Validation`] when the definition has errors or the input or parameters
+    ///   do not match its schemas.
     /// * [`EngineError::Refused`] and [`EngineError::Storage`].
     pub async fn submit(&self, submission: Submission) -> Result<Submitted, EngineError> {
         admission::submit(&self.core, submission).await
     }
 
-    /// Deliver a signal to a task. Needs no lease.
+    /// Deliver a signal to a task. Needs no lease. A value for a `wait` step is checked against
+    /// the step's signal schema first.
     ///
     /// # Errors
     ///
+    /// * [`EngineError::Validation`] when the value does not match the wait's schema.
     /// * [`EngineError::Storage`].
     pub async fn signal(
         &self,
@@ -204,7 +211,7 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// * [`EngineError::Storage`].
+    /// * As [`Self::signal`].
     pub async fn signal_step(
         &self,
         run: &RunId,
@@ -268,6 +275,7 @@ impl Engine {
     ///
     /// * [`EngineError::NotOwner`] when this engine does not hold the run's lease.
     /// * [`EngineError::PlanEdit`] when the edit touches started work or is inconsistent.
+    /// * [`EngineError::Validation`] when the edited plan fails definition validation.
     /// * [`EngineError::Storage`].
     pub async fn edit_plan(&self, run: &RunId, edit: PlanEdit) -> Result<(), EngineError> {
         plan_edit::edit_plan(&self.core, run, edit).await
@@ -304,6 +312,11 @@ impl Engine {
 
     /// Drive owned and adoptable runs until `shutdown` resolves, then release every lease.
     ///
+    /// While driving, a heartbeat renews owned leases on its own schedule, so a phase that
+    /// runs longer than a lease's lifetime does not lose its run. Work that waits on the
+    /// outside world for long should still not hold a phase open: commit an external handle
+    /// as a memo, then park on a durable sleep and poll through the handle when woken.
+    ///
     /// # Errors
     ///
     /// * [`EngineError::Storage`].
@@ -311,26 +324,46 @@ impl Engine {
         &self,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> Result<(), EngineError> {
-        let mut shutdown = std::pin::pin!(shutdown);
-        let mut commits = self.core.commits.subscribe();
-        loop {
-            let report = self.tick().await?;
-            if report.progressed() {
-                continue;
+        let driving = async {
+            let mut shutdown = std::pin::pin!(shutdown);
+            let mut commits = self.core.commits.subscribe();
+            loop {
+                let report = self.tick().await?;
+                if report.progressed() {
+                    continue;
+                }
+                let renew_at = self
+                    .core
+                    .clock
+                    .now()
+                    .plus_millis((self.core.config.lease_ttl_ms / 3).max(1));
+                let wake_at = report.next_wake.map_or(renew_at, |wake| wake.min(renew_at));
+                tokio::select! {
+                    () = &mut shutdown => return Ok::<(), EngineError>(()),
+                    () = self.core.clock.sleep_until(wake_at) => {}
+                    _ = commits.changed() => {}
+                }
             }
-            let renew_at = self
+        };
+        tokio::select! {
+            result = driving => result?,
+            () = self.heartbeat() => {}
+        }
+        self.shutdown().await
+    }
+
+    /// Renew owned leases every third of their lifetime, forever. Storage failures are retried
+    /// on the next beat; the scheduler reports them.
+    async fn heartbeat(&self) {
+        loop {
+            let beat = self
                 .core
                 .clock
                 .now()
                 .plus_millis((self.core.config.lease_ttl_ms / 3).max(1));
-            let wake_at = report.next_wake.map_or(renew_at, |wake| wake.min(renew_at));
-            tokio::select! {
-                () = &mut shutdown => break,
-                () = self.core.clock.sleep_until(wake_at) => {}
-                _ = commits.changed() => {}
-            }
+            self.core.clock.sleep_until(beat).await;
+            let _ = scheduler::renew_leases(&self.core).await;
         }
-        self.shutdown().await
     }
 
     /// Release every lease this engine holds, writing running tasks back as pending.

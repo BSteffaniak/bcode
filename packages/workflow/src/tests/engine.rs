@@ -409,7 +409,7 @@ fn wait_workflow(timeout_ms: Option<u64>) -> Workflow {
         StepKind::Wait(WaitStep {
             signal: "approval".into(),
             signal_key: None,
-            schema: None,
+            schema: Some(bcode_workflow_models::Schema(serde_json::json!({}))),
             on_timeout: bcode_workflow_models::TimeoutBehavior::Fail,
         }),
     );

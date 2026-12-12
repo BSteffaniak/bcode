@@ -21,7 +21,9 @@ macro_rules! both_backends {
 
 mod conformance;
 mod crash;
+mod definitions;
 mod engine;
+mod gaps;
 mod kinds;
 mod leases;
 mod steps;

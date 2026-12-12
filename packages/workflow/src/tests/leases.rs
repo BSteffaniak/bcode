@@ -24,7 +24,7 @@ fn gate() -> Workflow {
             StepKind::Wait(WaitStep {
                 signal: "approval".into(),
                 signal_key: None,
-                schema: None,
+                schema: Some(bcode_workflow_models::Schema(serde_json::json!({}))),
                 on_timeout: TimeoutBehavior::Fail,
             }),
         )],

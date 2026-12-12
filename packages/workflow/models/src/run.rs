@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    DefinitionRef, IdempotencyKey, OwnerId, PartitionKey, RunId, TaskId, TaskOutcome, Timestamp,
-    Workflow,
+    DefinitionRef, IdempotencyKey, OwnerId, PartitionKey, RetryPolicy, RunId, TaskId, TaskOutcome,
+    Timestamp, Workflow,
 };
 
 /// A run's lifecycle status.
@@ -169,6 +169,9 @@ pub struct AdmissionPolicy {
     /// The permission profile pinned for the run and its children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<String>,
+    /// Retry policy for steps that set none. A called run uses its own definition's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
 }
 
 /// The task in another run that started this run through a `call` step.

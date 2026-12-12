@@ -9,7 +9,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{DefinitionRef, OutputRef, PartitionKey, RunId, SignalKey, StepKey, TaskId, Timestamp};
+use crate::{
+    DefinitionRef, OutputRef, PartitionKey, RunId, Schema, SignalKey, StepKey, TaskId, Timestamp,
+};
 
 /// How a waiting task resumes once the tasks it waits on settle.
 #[derive(
@@ -423,6 +425,17 @@ pub struct TaskRecord {
     /// Retries used so far.
     #[serde(default)]
     pub attempt: u32,
+    /// Schema a `completed` result must match; a result that does not is a terminal
+    /// `output_schema_violation` failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Schema>,
+    /// Maximum time from first start to outcome, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// The timeout passed. The task was marked for abort, and an outcome other than
+    /// `completed` becomes a `timeout` failure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
     /// An abort was requested. Abort marks are never cleared.
     #[serde(default)]
     pub abort_requested: bool,
@@ -460,6 +473,12 @@ impl TaskRecord {
     #[must_use]
     pub const fn is_live(&self) -> bool {
         self.status().is_live()
+    }
+
+    /// When the task's timeout passes: its first start plus its timeout.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Timestamp> {
+        Some(self.started_at?.plus_millis(self.timeout_ms?))
     }
 
     /// The outcome of a terminal record.

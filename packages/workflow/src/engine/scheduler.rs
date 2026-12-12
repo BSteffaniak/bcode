@@ -86,6 +86,16 @@ pub async fn tick(core: &Arc<Core>) -> Result<TickReport, EngineError> {
 }
 
 async fn maintain_leases(core: &Arc<Core>) -> Result<(), EngineError> {
+    renew_leases(core).await?;
+    if core.config.adopt_runs {
+        adopt_runs(core, core.clock.now()).await?;
+    }
+    Ok(())
+}
+
+/// Renew every owned lease last renewed a third of its lifetime ago or earlier. Runs whose
+/// renewal is refused are no longer driven.
+pub async fn renew_leases(core: &Core) -> Result<(), EngineError> {
     let now = core.clock.now();
     let owned: Vec<Arc<OwnedRun>> = core.owned.lock().await.values().cloned().collect();
     let interval = core.config.lease_ttl_ms / 3;
@@ -101,9 +111,6 @@ async fn maintain_leases(core: &Arc<Core>) -> Result<(), EngineError> {
             LeaseOutcome::Held(_) => run.renewed_at.store(now.0, Ordering::SeqCst),
             LeaseOutcome::Refused(_) => core.forget(&run.run.id).await,
         }
-    }
-    if core.config.adopt_runs {
-        adopt_runs(core, now).await?;
     }
     Ok(())
 }

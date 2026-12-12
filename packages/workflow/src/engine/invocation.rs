@@ -8,7 +8,10 @@
 //!    pass starts its abort handler once its owned work drained;
 //! 3. an uncaught panic faults the task;
 //! 4. a failure is retried by its retry policy when transient, and otherwise fails the task;
-//! 5. a phase that returned without changing the checkpoint faults the task.
+//! 5. a phase that returned without changing the checkpoint faults the task;
+//! 6. a phase still running when the task's timeout passes is dropped, and the task is marked
+//!    timed out and handed back as `pending`, so its abort handler runs once its owned work
+//!    drained and it then fails with `timeout`.
 
 use std::sync::Arc;
 
@@ -52,12 +55,30 @@ pub async fn invoke(core: Arc<Core>, invocation: Invocation) {
     };
     loop {
         let before = runtime.record.state.checkpoint().cloned();
+        let deadline = runtime
+            .record
+            .deadline()
+            .filter(|_| !abort_mode && !runtime.record.timed_out);
+        let clock = Arc::clone(&core.clock);
         let phase = if abort_mode {
             kind.abort(&mut runtime)
         } else {
             kind.run_phase(&mut runtime)
         };
-        let result = std::panic::AssertUnwindSafe(phase).catch_unwind().await;
+        let phase = std::panic::AssertUnwindSafe(phase).catch_unwind();
+        let result = match deadline {
+            Some(deadline) => {
+                tokio::select! {
+                    result = phase => Some(result),
+                    () = clock.sleep_until(deadline) => None,
+                }
+            }
+            None => Some(phase.await),
+        };
+        let Some(result) = result else {
+            time_out(&mut runtime).await;
+            return;
+        };
         let step = match result {
             Err(panic) => {
                 let message = panic
@@ -222,6 +243,48 @@ async fn fail(runtime: &mut TaskRuntime, error: TaskError) {
             None,
         )
         .await;
+    }
+}
+
+/// Mark a running task timed out and hand it back as `pending` for its abort handler.
+async fn time_out(runtime: &mut TaskRuntime) {
+    for _ in 0..4 {
+        if runtime.reload().await.is_err() {
+            return;
+        }
+        let mut record = runtime.record.clone();
+        let TaskState::Running { checkpoint, wake } = record.state.clone() else {
+            return;
+        };
+        record.state = TaskState::Pending { checkpoint, wake };
+        record.timed_out = true;
+        if !record.abort_requested {
+            record.abort_requested = true;
+            record.abort_reason = Some("timeout".into());
+        }
+        record.revision += 1;
+        let batch = CommitBatch {
+            run_id: runtime.owned.run.id.clone(),
+            authority: Authority::Lease(runtime.owned.lease.clone()),
+            preconditions: Vec::new(),
+            records: vec![bcode_workflow_models::CommitRecord::Task(Box::new(
+                record.clone(),
+            ))],
+            deliveries: Vec::new(),
+            at: runtime.core.clock.now(),
+        };
+        match runtime.core.commit(batch).await {
+            Ok(CommitOutcome::Stored { .. }) => {
+                runtime.record = record;
+                return;
+            }
+            Ok(CommitOutcome::Refused(Refusal::Conflict(_))) => {}
+            Ok(CommitOutcome::Refused(Refusal::StaleLease { .. } | Refusal::RunEnded)) => {
+                runtime.core.forget(&runtime.owned.run.id).await;
+                return;
+            }
+            Ok(CommitOutcome::Refused(_)) | Err(_) => return,
+        }
     }
 }
 

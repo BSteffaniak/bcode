@@ -9,9 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bcode_workflow_models::{
-    AdmissionPolicy, CommitRecord, DefinitionRef, EffectClass, IdempotencyKey, LeaseState, RunId,
-    RunParent, RunRecord, RunStatus, SignalDelivery, SignalKey, SignalRecord, SignalState,
-    Submission, SubmissionTarget, TaskError, TaskId, TaskRecord, TaskState, Timestamp, Workflow,
+    AdmissionPolicy, CommitRecord, DefinitionRef, Diagnostic, EffectClass, IdempotencyKey,
+    LeaseState, RunId, RunParent, RunRecord, RunStatus, Schema, SignalDelivery, SignalKey,
+    SignalRecord, SignalState, Submission, SubmissionTarget, TaskError, TaskId, TaskRecord,
+    TaskState, Timestamp, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -19,10 +20,11 @@ use super::core::{Core, OwnedRun};
 use crate::error::{EngineError, Refusal};
 use crate::hash::definition_ref;
 use crate::runtime::PhaseError;
-use crate::steps::BLOCK_KIND;
+use crate::steps::{BLOCK_KIND, WAIT_KIND};
 use crate::storage::{
     Admission, AdmitOutcome, Authority, CommitBatch, CommitOutcome, Precondition,
 };
+use crate::validate;
 
 /// The result of a submission.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +39,13 @@ fn new_run_id() -> RunId {
     RunId::new(format!("run-{}", uuid::Uuid::new_v4().simple()))
 }
 
-fn root_task(run: &RunId, definition: &DefinitionRef, scope: &Value, now: Timestamp) -> TaskRecord {
+fn root_task(
+    run: &RunId,
+    definition: &DefinitionRef,
+    workflow: &Workflow,
+    scope: &Value,
+    now: Timestamp,
+) -> TaskRecord {
     TaskRecord {
         run_id: run.clone(),
         id: TaskId(1),
@@ -55,6 +63,9 @@ fn root_task(run: &RunId, definition: &DefinitionRef, scope: &Value, now: Timest
         effect_open: None,
         retry: None,
         attempt: 0,
+        output_schema: workflow.output.clone(),
+        timeout_ms: None,
+        timed_out: false,
         abort_requested: false,
         abort_reason: None,
         aborting: false,
@@ -77,6 +88,7 @@ fn pin_policy(
         pool: defaults.pool.clone(),
         priority: defaults.priority,
         permissions: defaults.permissions.clone(),
+        retry: defaults.retry.clone(),
     };
     if let Some(submitted) = submitted {
         policy.limits = submitted.limits.or(&policy.limits);
@@ -85,6 +97,7 @@ fn pin_policy(
             policy.priority = submitted.priority;
         }
         policy.permissions = submitted.permissions.or(policy.permissions);
+        policy.retry = submitted.retry.or(policy.retry);
     }
     policy
 }
@@ -135,11 +148,24 @@ pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, En
             created: false,
         });
     }
+    let mut diagnostics: Vec<Diagnostic> =
+        validate::validate_workflow(&workflow, &*core.expressions)
+            .into_iter()
+            .filter(Diagnostic::is_error)
+            .collect();
+    diagnostics.extend(validate::check_run_values(
+        &workflow,
+        &submission.input,
+        &submission.params,
+    ));
+    if !diagnostics.is_empty() {
+        return Err(EngineError::Validation(diagnostics));
+    }
     let now = core.clock.now();
     let id = new_run_id();
     let policy = pin_policy(core, submission.policy, &workflow);
     let scope = json!({ "input": submission.input, "params": submission.params });
-    let mut root = root_task(&id, &pinned, &scope, now);
+    let mut root = root_task(&id, &pinned, &workflow, &scope, now);
     root.partition_key = submission.partition_key;
     let run = RunRecord {
         id: id.clone(),
@@ -220,10 +246,25 @@ pub async fn admit_child(
                 format!("definition {definition} is not pinned"),
             ))
         })?;
+    let invalid = validate::check_run_values(&workflow, &input, &params);
+    if !invalid.is_empty() {
+        return Err(PhaseError::Task(
+            TaskError::terminal(
+                "invalid_call_input",
+                format!(
+                    "the called workflow {definition} rejects its input: {}",
+                    validate::summarize(&invalid)
+                ),
+            )
+            .with_detail(serde_json::to_value(&invalid).unwrap_or(Value::Null)),
+        ));
+    }
     let now = core.clock.now();
     let id = new_run_id();
     let scope = json!({ "input": input, "params": params });
-    let root = root_task(&id, &definition, &scope, now);
+    let root = root_task(&id, &definition, &workflow, &scope, now);
+    let mut policy = parent.run.policy.clone();
+    policy.retry.clone_from(&workflow.policy.retry);
     let run = RunRecord {
         id,
         definition,
@@ -235,7 +276,7 @@ pub async fn admit_child(
         }),
         root_run: parent.run.root_run.clone(),
         depth,
-        policy: parent.run.policy.clone(),
+        policy,
         idempotency_key: Some(key),
         session: None,
         lease: Some(lease_for(core, now)),
@@ -301,6 +342,19 @@ pub async fn deliver_signal(
 ) -> Result<SignalDelivery, EngineError> {
     if key.signal.is_empty() || key.key.is_empty() || key.signal.contains('/') {
         return Ok(SignalDelivery::Invalid);
+    }
+    if let Some(record) = core.storage.task(run, task).await?
+        && record.kind == WAIT_KIND
+        && let Some(schema) = record
+            .input
+            .get("schema")
+            .filter(|schema| !schema.is_null())
+    {
+        let schema = Schema(schema.clone());
+        let invalid = validate::check_value(Some(&schema), &value, "invalid_signal_value", "value");
+        if !invalid.is_empty() {
+            return Err(EngineError::Validation(invalid));
+        }
     }
     let now = core.clock.now();
     let outcome = core

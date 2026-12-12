@@ -1,8 +1,8 @@
 //! Committing typed plan edits to a block task's plan.
 
 use bcode_workflow_models::{
-    CommitRecord, DocumentRecord, DocumentScope, PlanDocument, PlanEdit, RunId, TaskState,
-    WakeReason,
+    CommitRecord, Diagnostic, DocumentRecord, DocumentScope, PlanDocument, PlanEdit, RunId,
+    StepKey, TaskRecord, TaskState, WakeReason,
 };
 
 use super::core::Core;
@@ -10,8 +10,36 @@ use crate::error::{EngineError, Refusal};
 use crate::plan::apply_edit;
 use crate::steps::{BLOCK_KIND, block};
 use crate::storage::{Authority, CommitBatch, CommitOutcome};
+use crate::validate::{Scope, validate_plan};
 
 const MAX_ATTEMPTS: usize = 8;
+
+/// Validate an edited plan of `task` as the definition validator validates a block.
+fn validate_edited(
+    core: &Core,
+    task: &TaskRecord,
+    edited: &PlanDocument,
+) -> Result<(), EngineError> {
+    let scope = task
+        .input
+        .get("scope")
+        .map_or_else(Scope::root, Scope::of_block_scope);
+    let invalid: Vec<Diagnostic> = validate_plan(
+        &edited.steps,
+        edited.output_from.as_ref(),
+        task.step_key.as_ref().map(StepKey::as_str),
+        &scope,
+        &*core.expressions,
+    )
+    .into_iter()
+    .filter(Diagnostic::is_error)
+    .collect();
+    if invalid.is_empty() {
+        Ok(())
+    } else {
+        Err(EngineError::Validation(invalid))
+    }
+}
 
 /// Apply `edit` to the plan of its target block, waking the block if it waits.
 pub async fn edit_plan(core: &Core, run: &RunId, edit: PlanEdit) -> Result<(), EngineError> {
@@ -57,6 +85,7 @@ pub async fn edit_plan(core: &Core, run: &RunId, edit: PlanEdit) -> Result<(), E
             ),
         };
         let edited = apply_edit(&plan, &edit.ops).map_err(EngineError::PlanEdit)?;
+        validate_edited(core, &task, &edited)?;
         let mut records = vec![
             CommitRecord::Document(DocumentRecord {
                 run_id: run.clone(),

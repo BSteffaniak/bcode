@@ -5,15 +5,18 @@
 //! and the final terminal record retires task documents, writes the step's output record and,
 //! for a root task, ends the run and notifies a calling task.
 
+use std::collections::BTreeSet;
+
 use bcode_workflow_models::{
     CommitRecord, DocumentRecord, DocumentScope, OutputRecord, RunRecord, RunStatus, SignalRecord,
-    SignalState, TaskOutcome, TaskRecord, TaskState, Timestamp,
+    SignalState, TaskError, TaskId, TaskOutcome, TaskRecord, TaskState, Timestamp,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::core::{Core, OwnedRun};
 use crate::hash::content_hash;
 use crate::runtime::{DocumentWrite, NextState, RuntimeError, call_done_key};
+use crate::schema;
 use crate::storage::{Authority, CommitBatch};
 
 /// Writes a commit closure described.
@@ -41,6 +44,7 @@ pub fn finalize(
     run: &RunRecord,
     documents: &[DocumentRecord],
 ) -> Finalized {
+    let outcome = timed_out_outcome(record, outcome);
     let mut finalized = Finalized::default();
     if let (TaskOutcome::Completed { result }, Some(step_key), Some(definition)) =
         (&outcome, &record.step_key, &record.definition)
@@ -90,6 +94,75 @@ pub fn finalize(
     record.effect_open = None;
     record.ended_at = Some(now);
     finalized
+}
+
+/// A timed-out task that did not complete fails with `timeout`, whatever its abort handler
+/// decided.
+fn timed_out_outcome(record: &TaskRecord, outcome: TaskOutcome) -> TaskOutcome {
+    if !record.timed_out || outcome.is_completed() {
+        return outcome;
+    }
+    TaskOutcome::Failed {
+        error: TaskError::terminal(
+            "timeout",
+            format!(
+                "the step did not finish within its timeout of {} ms",
+                record.timeout_ms.unwrap_or_default()
+            ),
+        )
+        .with_detail(serde_json::to_value(&outcome).unwrap_or(Value::Null)),
+    }
+}
+
+/// A `completed` outcome whose result violates the task's output schema becomes a terminal
+/// `output_schema_violation` failure.
+fn checked_outcome(record: &TaskRecord, outcome: TaskOutcome) -> TaskOutcome {
+    let (TaskOutcome::Completed { result }, Some(schema)) = (&outcome, &record.output_schema)
+    else {
+        return outcome;
+    };
+    match schema::check_value(&schema.0, result) {
+        Ok(()) => outcome,
+        Err(violations) => TaskOutcome::Failed {
+            error: TaskError::terminal(
+                "output_schema_violation",
+                format!(
+                    "the output does not match the declared schema: {}",
+                    violations.join("; ")
+                ),
+            )
+            .with_detail(json!({ "output": result, "violations": violations })),
+        },
+    }
+}
+
+/// Fail with `wait_cycle` when waiting on `on` would make `current` wait on itself through
+/// other waiting tasks. `created` are tasks created in the same commit, which wait on nothing.
+async fn check_wait_cycle(
+    core: &Core,
+    run_id: &bcode_workflow_models::RunId,
+    current: TaskId,
+    on: &[TaskId],
+    created: &[TaskRecord],
+) -> Result<(), RuntimeError> {
+    let mut stack: Vec<TaskId> = on.to_vec();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if id == current {
+            return Err(RuntimeError::Invalid(format!(
+                "waiting on {on:?} would make task {current} wait on itself"
+            )));
+        }
+        if !seen.insert(id) || created.iter().any(|task| task.id == id) {
+            continue;
+        }
+        if let Some(task) = core.storage.task(run_id, id).await?
+            && let TaskState::Waiting { on, .. } = task.state
+        {
+            stack.extend(on);
+        }
+    }
+    Ok(())
 }
 
 /// Hold `outcome` as `completing`, dropping memos.
@@ -179,6 +252,7 @@ async fn transition(
                     return Err(RuntimeError::Invalid(format!("wait on unknown task {id}")));
                 }
             }
+            check_wait_cycle(core, run_id, current.id, &on, children).await?;
             record.state = TaskState::Waiting {
                 checkpoint,
                 on,
@@ -215,6 +289,7 @@ async fn transition(
             record.effect_open = None;
         }
         Some(NextState::Finish(outcome)) => {
+            let outcome = checked_outcome(current, outcome);
             let live_children = !children.is_empty()
                 || core
                     .storage

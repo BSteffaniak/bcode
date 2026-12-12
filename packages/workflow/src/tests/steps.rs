@@ -315,7 +315,7 @@ async fn aborting_a_call_aborts_the_child_run_first(backend: Backend) {
             StepKind::Wait(WaitStep {
                 signal: "approval".into(),
                 signal_key: None,
-                schema: None,
+                schema: Some(bcode_workflow_models::Schema(serde_json::json!({}))),
                 on_timeout: bcode_workflow_models::TimeoutBehavior::Fail,
             }),
         )],

@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use bcode_workflow_models::{
     DefinitionRef, DocumentId, DocumentRecord, DocumentScope, EffectClass, JoinPolicy, OutputRef,
-    PartitionKey, RetryPolicy, RunId, RunRecord, SignalKey, SignalRecord, StepKey, TaskError,
-    TaskId, TaskOutcome, TaskRecord, TaskState, Timestamp, Workflow,
+    PartitionKey, RetryPolicy, RunId, RunRecord, Schema, SignalKey, SignalRecord, StepKey,
+    TaskError, TaskId, TaskOutcome, TaskRecord, TaskState, Timestamp, Workflow,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -107,6 +107,10 @@ pub struct ChildSpec {
     pub effect: Option<EffectClass>,
     /// Retry policy.
     pub retry: Option<RetryPolicy>,
+    /// Schema a `completed` result must match.
+    pub output_schema: Option<Schema>,
+    /// Maximum time from first start to outcome, in milliseconds.
+    pub timeout_ms: Option<u64>,
 }
 
 impl ChildSpec {
@@ -122,6 +126,8 @@ impl ChildSpec {
             upstream: Vec::new(),
             effect: None,
             retry: None,
+            output_schema: None,
+            timeout_ms: None,
         }
     }
 
@@ -143,6 +149,13 @@ impl ChildSpec {
     #[must_use]
     pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
         self.retry = Some(retry);
+        self
+    }
+
+    /// Set the timeout.
+    #[must_use]
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
         self
     }
 }
@@ -208,6 +221,9 @@ impl Tx<'_> {
             effect_open: None,
             retry: spec.retry,
             attempt: 0,
+            output_schema: spec.output_schema,
+            timeout_ms: spec.timeout_ms,
+            timed_out: false,
             abort_requested: false,
             abort_reason: None,
             aborting: false,

@@ -1,6 +1,6 @@
 //! Engine and storage errors.
 
-use bcode_workflow_models::{Lease, RunId, SignalState, TaskId};
+use bcode_workflow_models::{Diagnostic, Lease, RunId, SignalState, TaskId};
 use thiserror::Error;
 
 /// A failure of the storage backend itself. It is never a refusal: refusals are ordinary
@@ -104,4 +104,7 @@ pub enum EngineError {
     /// A plan edit was rejected.
     #[error("plan edit rejected: {0}")]
     PlanEdit(String),
+    /// A definition, plan, input or signal value failed validation.
+    #[error("validation failed: {}", crate::validate::summarize(.0))]
+    Validation(Vec<Diagnostic>),
 }

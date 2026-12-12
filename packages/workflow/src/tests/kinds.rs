@@ -50,6 +50,8 @@ pub fn test_registry(world: &World) -> TaskRegistry {
         .register(Arc::new(Join))
         .register(Arc::new(Stall))
         .register(Arc::new(Panics))
+        .register(Arc::new(Hang))
+        .register(Arc::new(WaitOwner))
         .register(Arc::new(Effect {
             world: world.clone(),
         }));
@@ -223,6 +225,50 @@ impl TaskKind for Panics {
 
     async fn run_phase(&self, _runtime: &mut TaskRuntime) -> PhaseResult {
         panic!("test kind panicked");
+    }
+}
+
+/// `test.hang`: one phase that holds until the clock reaches `config.until` (forever when
+/// absent), then completes with `"done"`.
+struct Hang;
+
+#[async_trait]
+impl TaskKind for Hang {
+    fn name(&self) -> &'static str {
+        "test.hang"
+    }
+
+    async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
+        let until = config(runtime)["until"].as_u64().unwrap_or(u64::MAX);
+        runtime
+            .core
+            .clock
+            .sleep_until(bcode_workflow_models::Timestamp(until))
+            .await;
+        runtime.complete(json!("done")).await
+    }
+}
+
+/// `test.wait_owner`: waits on its own owner, which waits on it.
+struct WaitOwner;
+
+#[async_trait]
+impl TaskKind for WaitOwner {
+    fn name(&self) -> &'static str {
+        "test.wait_owner"
+    }
+
+    async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
+        let owner = runtime.record().owner.into_iter().collect::<Vec<_>>();
+        runtime
+            .commit(move |_, _| {
+                Ok(Some(NextState::Wait {
+                    on: owner.clone(),
+                    policy: JoinPolicy::AllSettled,
+                    checkpoint: json!("waiting"),
+                }))
+            })
+            .await
     }
 }
 
