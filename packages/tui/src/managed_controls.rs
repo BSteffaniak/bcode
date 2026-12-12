@@ -76,6 +76,8 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         BuiltinCommandId::Compact => ManagedCommandSupport::NativePassthrough,
         BuiltinCommandId::RescanImports
         | BuiltinCommandId::AuthPool
+        | BuiltinCommandId::ModelStatus
+        | BuiltinCommandId::ModelDefaults
         | BuiltinCommandId::Provider
         | BuiltinCommandId::Context
         | BuiltinCommandId::Cwd

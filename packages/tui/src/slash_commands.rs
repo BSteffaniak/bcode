@@ -424,6 +424,22 @@ const fn thinking_mode_label(mode: bcode_config::TuiThinkingMode) -> &'static st
     }
 }
 
+fn selection_status(status: &bcode_model::SessionModelStatus, scope: &str) -> String {
+    let provider = status.provider_plugin_id.as_deref().unwrap_or("auto");
+    let requested = status.requested_model_id.as_deref().unwrap_or("default");
+    let effective = status
+        .effective_model_id
+        .as_deref()
+        .or(status.model_id.as_deref())
+        .unwrap_or("unknown");
+    let account = status.account_reference.as_deref().unwrap_or("not pinned");
+    let profile = status.auth_profile.as_deref().unwrap_or("not reported");
+    let effort = status.reasoning_effort.as_deref().unwrap_or("default");
+    format!(
+        "{scope}: {provider} / {effective} (requested: {requested})\nAccount: {account} · Auth profile: {profile} · Reasoning: {effort}"
+    )
+}
+
 fn thinking_status(
     status: &bcode_model::SessionModelStatus,
     display_mode: bcode_config::TuiThinkingMode,
@@ -956,6 +972,23 @@ async fn execute_builtin(
         BuiltinCommandId::Profile => Ok(profile_command(parts)),
         BuiltinCommandId::Appearance => Ok(appearance_command(parts)),
         BuiltinCommandId::Streaming => Ok(SlashCommandOutcome::OpenStreamingConfigurator),
+        BuiltinCommandId::ModelStatus | BuiltinCommandId::ModelDefaults => {
+            if parts.len() != 1 {
+                return Ok(SlashCommandOutcome::Handled(
+                    "Use /model-status or /model-defaults without arguments".to_owned(),
+                ));
+            }
+            let text = match (command, session_id) {
+                (BuiltinCommandId::ModelStatus, Some(id)) => {
+                    selection_status(&client.session_model_status(id).await?, "Current session")
+                }
+                _ => selection_status(
+                    &client.default_model_status().await?,
+                    "Application defaults for new sessions",
+                ),
+            };
+            Ok(SlashCommandOutcome::Handled(text))
+        }
         BuiltinCommandId::Model if parts.len() == 1 => Ok(SlashCommandOutcome::PickModel),
         BuiltinCommandId::AuthPool if parts.len() == 1 => Ok(SlashCommandOutcome::PickAuthPool),
         BuiltinCommandId::Model if parts.len() > 1 => {
@@ -1245,6 +1278,18 @@ mod tests {
             Some("unsupported reasoning effort 'turbo' (supported: none, low, high)")
         );
         assert!(unsupported_reasoning_value("effort", "low", Some(&supported)).is_none());
+    }
+
+    #[test]
+    fn selection_explains_alias_and_distinguishes_pin_from_profile() {
+        let mut status: bcode_model::SessionModelStatus = serde_json::from_str(r#"{"provider_plugin_id":"p","requested_model_id":"fast","effective_model_id":"v2","auth_profile":"work"}"#).unwrap();
+        let defaults = selection_status(&status, "Defaults");
+        assert!(defaults.contains("Defaults: p / v2 (requested: fast)"));
+        assert!(defaults.contains("Account: not pinned · Auth profile: work"));
+        status.account_reference = Some("team".into());
+        assert!(
+            selection_status(&status, "Session").contains("Account: team · Auth profile: work")
+        );
     }
 
     #[test]

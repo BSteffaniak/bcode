@@ -23,6 +23,8 @@ pub enum BuiltinCommandId {
     Appearance,
     Streaming,
     Model,
+    ModelStatus,
+    ModelDefaults,
     AuthPool,
     Provider,
     Context,
@@ -236,6 +238,22 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
             completion!("/models", "Open model picker"),
             completion!("/set-model ", "Set model by id"),
         ],
+    },
+    BuiltinCommandSpec {
+        id: BuiltinCommandId::ModelStatus,
+        names: &["model-status"],
+        completions: &[completion!(
+            "/model-status",
+            "Explain model and account selection"
+        )],
+    },
+    BuiltinCommandSpec {
+        id: BuiltinCommandId::ModelDefaults,
+        names: &["model-defaults"],
+        completions: &[completion!(
+            "/model-defaults",
+            "Inspect defaults for new sessions"
+        )],
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::AuthPool,
