@@ -277,11 +277,11 @@ impl QuickProgram {
         let local = frame.area();
         self.area = Rect::new(0, 0, local.width, local.height);
         self.choice_area = Rect::new(0, 0, 0, 0);
+        self.confirmation_visible = false;
         if let Some(form) = &mut self.form {
             form.render_with_keymap(frame, &self.theme, &self.keymap);
             return;
         }
-        self.confirmation_visible = false;
         let width = self.area.width;
         let title = if self.backend_selection {
             "Execution backend"
@@ -320,7 +320,15 @@ impl QuickProgram {
         }
         let footer = self.footer_rows(width);
         let reserved = header.len().saturating_add(footer.len());
-        let minimum = reserved.saturating_add(usize::from(!self.input.choices.is_empty()));
+        let items = self.items();
+        let required_rows = items.get(self.selected).map_or(0, |item| {
+            if self.require_visible_confirmation {
+                usize::try_from(item.height()).unwrap_or(usize::MAX)
+            } else {
+                1
+            }
+        });
+        let minimum = reserved.saturating_add(required_rows);
         if width == 0 || minimum > usize::from(self.area.height) {
             // Explicit tiny-layout degradation: no invisible choice hit regions.
             paint_rows(
@@ -328,14 +336,7 @@ impl QuickProgram {
                 0,
                 &wrapped_rows(
                     &format!(
-                        "Resize to choose • {}: continue • {}: {} • {}: Advanced • {}: close",
-                        self.keymap.hint("quick_onboarding", "tui.control.submit"),
-                        self.keymap.hint("quick_onboarding", "tui.quick.connect"),
-                        if self.backend_selection {
-                            "unavailable"
-                        } else {
-                            "connect"
-                        },
+                        "Resize to review • {}: Advanced • {}: Close",
                         self.keymap.hint("quick_onboarding", "tui.quick.advanced"),
                         self.keymap.hint("quick_onboarding", "tui.control.cancel")
                     ),
@@ -358,8 +359,7 @@ impl QuickProgram {
         );
         self.confirmation_visible = width > 0 && self.choice_area.height > 0;
         paint_rows(frame, 0, &header);
-        if !self.input.choices.is_empty() {
-            let items = self.items();
+        if !items.is_empty() {
             choice_list(&items)
                 .styles(SelectableListStyles {
                     normal: self.theme.text,
@@ -507,7 +507,7 @@ pub async fn run_quick_onboarding_in_shell(
     shell: &mut crate::TerminalShell,
     input: QuickOnboardingInput,
 ) -> Result<QuickOnboardingOutcome, TuiError> {
-    Box::pin(run_picker_in_shell(shell, input, false, false)).await
+    Box::pin(run_picker_in_shell(shell, input, false, true)).await
 }
 
 /// Select an execution backend without offering provider enrollment.
@@ -678,6 +678,34 @@ mod tests {
             &mut buffer,
         )));
         assert_eq!(program.key(KeyCode::Enter), Lifecycle::Exit);
+    }
+
+    #[test]
+    fn account_review_needs_room_for_the_selected_label_after_navigation() {
+        let mut program = program();
+        program.require_visible_confirmation = true;
+        program.input.choices.push(QuickConnectionChoice {
+            label: "Long account name and model ".repeat(20),
+            detail: "Work".into(),
+        });
+        let mut buffer = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 80, 9));
+        program.render(&mut PaintCx::new(&mut bmux_tui::frame::Frame::new(
+            &mut buffer,
+        )));
+        assert!(program.confirmation_visible);
+        program.key(KeyCode::Down);
+        assert_eq!(program.key(KeyCode::Enter), Lifecycle::Continue);
+        program.render(&mut PaintCx::new(&mut bmux_tui::frame::Frame::new(
+            &mut buffer,
+        )));
+        assert!(buffer.row_symbols(0).unwrap().contains("Resize to review"));
+        assert_eq!(program.key(KeyCode::Enter), Lifecycle::Continue);
+        let mut larger = bmux_tui::buffer::Buffer::empty(Rect::new(0, 0, 80, 24));
+        program.render(&mut PaintCx::new(&mut bmux_tui::frame::Frame::new(
+            &mut larger,
+        )));
+        assert_eq!(program.key(KeyCode::Enter), Lifecycle::Exit);
+        assert_eq!(program.outcome, QuickOnboardingOutcome::Selected(1));
     }
 
     #[test]
