@@ -1,0 +1,8 @@
+# An internal member: not exported, but callable by the exports.
+name = "release-verify"
+output_from = "steps.test.output"
+
+[[steps]]
+key = "test"
+kind = "shell.exec"
+config = { command = "cargo test --workspace" }

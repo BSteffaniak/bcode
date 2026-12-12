@@ -1,0 +1,17 @@
+name: greet
+description: The same definition in TOML, YAML and JSON
+input:
+  type: object
+  properties:
+    who: {type: string}
+steps:
+  - key: hello
+    kind: shell.exec
+    input: "{'who': input.who}"
+    retry: 3
+    config: {command: echo hello}
+  - key: pause
+    kind: sleep
+    needs: hello
+    duration: 1s
+output_from: steps.hello.output

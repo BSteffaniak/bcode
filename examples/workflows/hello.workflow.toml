@@ -1,0 +1,23 @@
+# A shell step feeds an agent step.
+name = "hello"
+description = "List the repository and ask an agent to summarize it"
+output_from = "steps.summarize.output"
+
+[input]
+type = "object"
+properties = { path = { type = "string" } }
+
+[[steps]]
+key = "list"
+kind = "shell.exec"
+input = "{'cwd': has(input.path) ? input.path : '.'}"
+timeout = "30s"
+config = { command = "ls -la" }
+
+[[steps]]
+key = "summarize"
+kind = "agent"
+needs = "list"
+prompt = "Summarize what this directory contains."
+input = "steps.list.output"
+response = "text"

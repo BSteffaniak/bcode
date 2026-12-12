@@ -1,0 +1,17 @@
+name: release-tag
+description: Verify, then tag a release
+input:
+  type: object
+  required: [version]
+  properties:
+    version: {type: string}
+steps:
+  - key: verify
+    kind: call
+    workflow: release-verify
+  - key: tag
+    kind: shell.exec
+    needs: verify
+    input: "{'version': input.version}"
+    config: {command: git tag}
+output_from: "{'tagged': input.version}"

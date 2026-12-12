@@ -1,0 +1,27 @@
+# Repeat a fix-and-check iteration until the checks pass, at most five times.
+name = "loop-until-done"
+description = "Fix, check, repeat until green"
+output_from = "steps.attempts.output"
+
+[[steps]]
+key = "attempts"
+kind = "loop"
+max = 5
+on_exhausted = "fail"
+until = "output.passed"
+
+[steps.body]
+output_from = "{'passed': steps.check.output.exit_code == 0, 'log': steps.check.output.stdout}"
+
+[[steps.body.steps]]
+key = "fix"
+kind = "agent"
+prompt = "Fix the failing checks. The previous attempt's log is in the input."
+input = "iteration == 0 ? null : previous.log"
+
+[[steps.body.steps]]
+key = "check"
+kind = "shell.exec"
+needs = "fix"
+timeout = "10m"
+config = { command = "cargo test" }

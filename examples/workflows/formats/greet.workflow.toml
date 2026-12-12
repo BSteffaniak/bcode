@@ -1,0 +1,20 @@
+name = "greet"
+description = "The same definition in TOML, YAML and JSON"
+output_from = "steps.hello.output"
+
+[input]
+type = "object"
+properties = { who = { type = "string" } }
+
+[[steps]]
+key = "hello"
+kind = "shell.exec"
+input = "{'who': input.who}"
+retry = 3
+config = { command = "echo hello" }
+
+[[steps]]
+key = "pause"
+kind = "sleep"
+needs = "hello"
+duration = "1s"

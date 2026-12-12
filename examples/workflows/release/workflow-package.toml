@@ -1,0 +1,8 @@
+name = "release"
+version = "0.1.0"
+description = "Changelog and tagging procedures"
+members = ["changelog.workflow.toml", "tag.workflow.yaml", "verify.workflow.toml"]
+
+[exports]
+changelog = "changelog.workflow.toml"
+tag = "tag.workflow.yaml"

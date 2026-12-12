@@ -1,0 +1,20 @@
+name = "release-changelog"
+description = "Draft a changelog entry from recent commits"
+output_from = "steps.draft.output"
+
+[params]
+type = "object"
+properties = { since = { type = "string" } }
+
+[[steps]]
+key = "log"
+kind = "shell.exec"
+input = "{'since': has(params.since) ? params.since : 'HEAD~20'}"
+config = { command = "git log --oneline" }
+
+[[steps]]
+key = "draft"
+kind = "agent"
+needs = "log"
+prompt = "Write a changelog entry for these commits."
+input = "steps.log.output"

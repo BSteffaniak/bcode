@@ -1,0 +1,25 @@
+# Pause for a typed approval before deploying; give up after a day.
+name: approval
+description: Ask for approval, then deploy
+steps:
+  - key: plan
+    kind: shell.exec
+    config: {command: ./deploy --plan}
+  - key: approve
+    kind: wait
+    needs: plan
+    signal: approval
+    timeout: 1d
+    on_timeout: fail
+    schema:
+      type: object
+      required: [approved]
+      properties:
+        approved: {type: boolean}
+        note: {type: string}
+  - key: deploy
+    kind: shell.exec
+    needs: approve
+    when: steps.approve.output.approved
+    config: {command: ./deploy --apply}
+output_from: "{'approved': steps.approve.output.approved}"

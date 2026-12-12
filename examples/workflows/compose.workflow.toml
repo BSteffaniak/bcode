@@ -1,0 +1,16 @@
+# Run two other workflows as child runs and combine their outputs.
+name = "compose"
+description = "Summarize the repository, then gate a deploy on approval"
+output_from = "{'summary': steps.summary.output, 'release': steps.release.output}"
+
+[[steps]]
+key = "summary"
+kind = "call"
+workflow = "hello"
+input = "{'path': '.'}"
+
+[[steps]]
+key = "release"
+kind = "call"
+workflow = "approval"
+needs = "summary"

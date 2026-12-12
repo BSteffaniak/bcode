@@ -1,0 +1,37 @@
+# Review every file in parallel, then report on all of them, failed or not.
+name: parallel-review
+description: Review each changed file with its own agent
+input:
+  type: object
+  required: [files]
+  properties:
+    files:
+      type: array
+      items: {type: string}
+policy:
+  limits: {max_concurrency: 8}
+  retry: 2
+steps:
+  - key: reviews
+    kind: map
+    over: input.files
+    join: all_settled
+    concurrency: 4
+    body:
+      kind: agent
+      prompt: Review this file for correctness problems.
+      input: "{'file': item, 'position': index}"
+      response:
+        type: schema
+        schema:
+          type: object
+          required: [file, findings]
+          properties:
+            file: {type: string}
+            findings: {type: array, items: {type: string}}
+  - key: report
+    kind: agent
+    needs: reviews
+    prompt: Merge these reviews into one report. Mention files whose review failed.
+    input: steps.reviews.output
+output_from: steps.report.output
