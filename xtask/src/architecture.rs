@@ -418,6 +418,50 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         ],
     ),
     (
+        // The workflow UI component reaches bcode only through its host trait, so the plugin
+        // surface, the in-process command and the standalone binary can all host it.
+        "bcode_workflow_ui",
+        "packages/workflow-ui",
+        "",
+        &[
+            "bcode_workflow_models",
+            "bcode_workflow_ui_models",
+            "bmux_tui_components",
+        ],
+        &[
+            "bcode_plugin_sdk",
+            "bcode_plugin",
+            "bcode_client",
+            "bcode_server",
+            "bcode_tui",
+            "bcode_session",
+            "bcode_agent_runtime",
+            "bcode_model",
+            "bcode_bundled_plugins",
+            "bcode_workflow_plugin",
+        ],
+    ),
+    (
+        // The one workflows command line runs over a host trait too: in-process or over the
+        // daemon client, implemented by the binaries that embed it.
+        "bcode_workflow_ui_cli",
+        "packages/workflow-ui/cli",
+        "",
+        &["bcode_workflow_ui"],
+        &[
+            "bcode_plugin_sdk",
+            "bcode_plugin",
+            "bcode_client",
+            "bcode_server",
+            "bcode_tui",
+            "bcode_session",
+            "bcode_agent_runtime",
+            "bcode_model",
+            "bcode_bundled_plugins",
+            "bcode_workflow_plugin",
+        ],
+    ),
+    (
         // The review CLI library runs its own terminal loop over the review data layer and
         // the daemon client, without the chat interface or in-process plugin hosting.
         "bcode_code_review_ui_cli",
