@@ -1163,6 +1163,10 @@ pub enum TuiEffect {
     },
     /// Set the active model for a session.
     SetSessionModel {
+        /// Revision observed before making this choice.
+        expected_revision: u64,
+        /// Reasoning change bound to this write only.
+        effort: Option<String>,
         /// Session to update.
         session_id: SessionId,
         /// Provider plugin id, when explicitly selected.
@@ -1655,6 +1659,8 @@ pub enum TuiEffectResult {
     },
     /// Session model selection completed.
     SetSessionModel {
+        /// Only apply this effort on success.
+        effort: Option<String>,
         /// Session that was updated.
         session_id: SessionId,
         /// Provider plugin id, when explicitly selected.
@@ -2140,11 +2146,13 @@ impl TuiEffect {
                 result: Box::new(Err(client_error)),
             },
             Self::SetSessionModel {
+                effort,
                 session_id,
                 provider_plugin_id,
                 model_id,
                 ..
             } => TuiEffectResult::SetSessionModel {
+                effort,
                 session_id,
                 provider_plugin_id,
                 model_id,
@@ -3694,37 +3702,29 @@ impl TuiEffect {
             }
             Self::SkillAction { request } => run_skill_action(&client, *request).await,
             Self::SetSessionModel {
+                effort,
                 session_id,
                 provider_plugin_id,
                 model_id,
+                expected_revision,
                 external_auth_binding,
                 account_reference,
             } => TuiEffectResult::SetSessionModel {
+                effort,
                 session_id,
                 provider_plugin_id: provider_plugin_id.clone(),
                 model_id: model_id.clone(),
-                result: if let Some(account) = account_reference {
-                    client
-                        .set_session_model_with_account(
-                            session_id,
-                            provider_plugin_id,
-                            model_id,
-                            account,
-                        )
-                        .await
-                } else {
-                    execute_session_view_action(
-                        &client,
-                        SessionViewAction::SetModel {
-                            session_id,
-                            provider_plugin_id,
-                            model_id,
-                            external_auth_binding,
-                        },
+                result: client
+                    .set_session_model_checked(
+                        session_id,
+                        expected_revision,
+                        provider_plugin_id,
+                        model_id,
+                        account_reference,
+                        external_auth_binding,
                     )
                     .await
-                    .map(|_| ())
-                },
+                    .map(|_| ()),
             },
             Self::PermissionMode { session_id, set } => TuiEffectResult::PermissionMode {
                 session_id,
@@ -4102,21 +4102,18 @@ pub async fn apply_submit_runtime_selections(
         model_id,
         account_reference,
     } = model;
-    if let (Some(model_id), Some(account)) = (model_id.clone(), account_reference) {
+    if let Some(model_id) = model_id {
+        let revision = client.session_model_revision(session_id).await?;
         client
-            .set_session_model_with_account(session_id, provider_plugin_id, model_id, account)
-            .await?;
-    } else if let Some(model_id) = model_id {
-        execute_session_view_action(
-            client,
-            SessionViewAction::SetModel {
+            .set_session_model_checked(
                 session_id,
+                revision,
                 provider_plugin_id,
                 model_id,
-                external_auth_binding: None,
-            },
-        )
-        .await?;
+                account_reference,
+                None,
+            )
+            .await?;
     }
     if let Some(agent_id) = agent_id {
         execute_session_view_action(

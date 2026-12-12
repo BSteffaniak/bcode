@@ -23,11 +23,15 @@ pub struct ChatModelSwitcher {
     pub generation: u64,
     /// Switcher state.
     pub switcher: ModelSwitcher,
+    session_id: Option<SessionId>,
+    revision: Option<u64>,
 }
 
 /// Background work the root runtime runs for the switcher.
 #[derive(Debug)]
 pub enum Work {
+    /// Pin the session revision independently of catalog discovery.
+    Revision(SessionId),
     /// Discover every source.
     Discover,
     /// Approve credentials, then rediscover.
@@ -41,6 +45,8 @@ pub enum Work {
 /// Results of switcher work, fenced by generation.
 #[derive(Debug)]
 pub enum Message {
+    /// A failed read never permits a blind write.
+    Revision(SessionId, Option<u64>),
     /// One source reported.
     Source(Box<SourceUpdate>),
     /// Every source has reported.
@@ -85,7 +91,15 @@ pub fn open(chat: &ActiveChat, state: &mut ChatLoopState) {
     switcher.seed_local();
     switcher.set_current_effort(chat.app.reasoning_effort().map(ToOwned::to_owned));
     state.model_switcher_generation = state.model_switcher_generation.wrapping_add(1);
+    let session_id = chat.attached_session_id();
+    if let Some(id) = session_id
+        && chat.app.managed_execution_session().is_none()
+    {
+        state.model_switcher_work.push(Work::Revision(id));
+    }
     state.model_switcher = Some(ChatModelSwitcher {
+        session_id,
+        revision: None,
         generation: state.model_switcher_generation,
         switcher,
     });
@@ -139,13 +153,38 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
             && state.managed_generation().is_some()
             && chat.app.managed_instance().is_some_and(|(current, _)| current == instance_id));
     let same_agent = in_place && matches!(&model.route, ExecutionRoute::ModelProvider { .. });
-    if let Some(open) = state.model_switcher.as_mut() {
-        if !same_agent && !same_native && !open.switcher.confirm_handoff(&choice) {
-            return;
-        }
-        let choices = open.switcher.record_choice(&choice.entry.key);
-        state.model_switcher_work.push(Work::Persist(choices));
+    let Some(open) = state.model_switcher.as_mut() else {
+        return;
+    };
+    if open.session_id != chat.attached_session_id() {
+        state.model_switcher = None;
+        return;
     }
+    let (account_reference, external_auth_binding) = match &choice.entry.access {
+        Access::Account { account_reference } => (Some(account_reference.clone()), None),
+        Access::Connection { binding_id, .. } => (None, Some(binding_id.clone())),
+        Access::Connect(_) | Access::Setup { .. } if same_agent => return,
+        Access::Direct | Access::Connect(_) | Access::Setup { .. } => (None, None),
+    };
+    if same_agent && open.session_id.is_none() && external_auth_binding.is_some() {
+        open.switcher.notify(Notice {
+            text: "Start a conversation before selecting a credential connection.".into(),
+            error: true,
+        });
+        return;
+    }
+    if same_agent && open.session_id.is_some() && open.revision.is_none() {
+        open.switcher.notify(Notice {
+            text: "Session revision unavailable. Wait or reopen /model.".into(),
+            error: true,
+        });
+        return;
+    }
+    if !same_agent && !same_native && !open.switcher.confirm_handoff(&choice) {
+        return;
+    }
+    let choices = open.switcher.record_choice(&choice.entry.key);
+    state.model_switcher_work.push(Work::Persist(choices));
     match (&model.route, in_place, chat.attached_session_id()) {
         (ExecutionRoute::ManagedHarness { .. }, false, Some(_)) if same_native => {
             crate::managed_flow::start_configure(
@@ -158,28 +197,21 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
             state.model_switcher = None;
         }
         (ExecutionRoute::ModelProvider { provider_plugin_id }, true, Some(session_id)) => {
-            let external_auth_binding = match &choice.entry.access {
-                Access::Connection { binding_id, .. } => Some(binding_id.clone()),
-                Access::Direct
-                | Access::Account { .. }
-                | Access::Connect(_)
-                | Access::Setup { .. } => None,
+            let Some(expected_revision) = open.revision else {
+                return;
             };
             chat.start_effect(TuiEffect::SetSessionModel {
+                expected_revision,
+                effort: choice
+                    .effort
+                    .clone()
+                    .filter(|effort| Some(effort.as_str()) != chat.app.reasoning_effort()),
                 session_id,
                 provider_plugin_id: Some(provider_plugin_id.clone()),
                 model_id: model.model.model_id.clone(),
                 external_auth_binding,
-                account_reference: match &choice.entry.access {
-                    Access::Account { account_reference } => Some(account_reference.clone()),
-                    _ => None,
-                },
+                account_reference,
             });
-            state.pending_switch_effort = choice
-                .effort
-                .clone()
-                .filter(|effort| Some(effort.as_str()) != chat.app.reasoning_effort())
-                .map(|effort| (session_id, effort));
             chat.app
                 .set_status(format!("Switching to {}…", choice.entry.title()));
             state.model_switcher = None;
@@ -188,10 +220,7 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
             chat.app.apply_local_model_selection(
                 Some(provider_plugin_id.clone()),
                 &model.model.model_id,
-                match &choice.entry.access {
-                    Access::Account { account_reference } => Some(account_reference.clone()),
-                    _ => None,
-                },
+                account_reference,
             );
             state.model_switcher = None;
         }
@@ -200,16 +229,9 @@ fn choose(chat: &mut ActiveChat, state: &mut ChatLoopState, choice: Box<Choice>)
 }
 
 /// Apply the effort chosen with a model once that model change has landed.
-pub fn model_set(
-    chat: &mut ActiveChat,
-    state: &mut ChatLoopState,
-    session_id: SessionId,
-    ok: bool,
-) {
-    let Some((pending, effort)) = state.pending_switch_effort.take() else {
-        return;
-    };
-    if !ok || pending != session_id {
+pub fn model_set(chat: &mut ActiveChat, session_id: SessionId, effort: Option<String>) {
+    let Some(effort) = effort else { return };
+    if chat.attached_session_id() != Some(session_id) {
         return;
     }
     chat.start_effect(TuiEffect::SetSessionReasoning {
@@ -267,6 +289,17 @@ pub fn message(state: &mut ChatLoopState, generation: u64, message: Message) {
         return;
     };
     match message {
+        Message::Revision(id, revision) => {
+            if open.session_id == Some(id) {
+                open.revision = revision;
+                if revision.is_none() {
+                    open.switcher.notify(Notice {
+                        text: "Could not read the session revision. Reopen /model to retry.".into(),
+                        error: true,
+                    });
+                }
+            }
+        }
         Message::Source(update) => open.switcher.apply(*update),
         Message::Discovered => {}
         Message::Approved(result) => {
@@ -306,6 +339,19 @@ pub fn commands(
     std::mem::take(&mut state.model_switcher_work)
         .into_iter()
         .map(|work| match work {
+            Work::Revision(id) => {
+                let client = state.foreground_client();
+                bmux_tui_runtime::Command::replace(
+                    bmux_tui_runtime::CommandKey::new("bcode.model_switcher.revision"),
+                    async move {
+                        let revision = match client {
+                            Some(client) => client.session_model_revision(id).await.ok(),
+                            None => None,
+                        };
+                        wrap(Message::Revision(id, revision))
+                    },
+                )
+            }
             Work::Discover => {
                 let handle = handle.clone();
                 bmux_tui_runtime::Command::replace(
@@ -437,10 +483,13 @@ mod tests {
         assert!(state.has_model_picker());
         assert!(matches!(
             state.model_switcher_work.as_slice(),
-            [Work::Discover, Work::Tick]
+            [Work::Revision(_), Work::Discover, Work::Tick] | [Work::Discover, Work::Tick]
         ));
         state.model_switcher_work.clear();
         let generation = state.model_switcher_generation;
+        if let Some(id) = chat.attached_session_id() {
+            message(&mut state, generation, Message::Revision(id, Some(17)));
+        }
         message(
             &mut state,
             generation,
@@ -463,6 +512,41 @@ mod tests {
             state,
             &Event::Key(bmux_keyboard::KeyStroke::simple(code)),
         );
+    }
+
+    #[test]
+    fn stale_or_missing_revision_never_authorizes_a_switch() {
+        let id = SessionId::new();
+        let mut chat = chat(id);
+        let mut state = open_with(
+            &mut chat,
+            SourceKey::Account {
+                plugin_id: "bcode.openai-compatible".into(),
+                account_reference: "go".into(),
+            },
+            model(ExecutionRoute::ModelProvider {
+                provider_plugin_id: "bcode.openai-compatible".into(),
+            }),
+            Access::Account {
+                account_reference: "go".into(),
+            },
+        );
+        let generation = state.model_switcher_generation;
+        message(&mut state, generation, Message::Revision(id, None));
+        message(
+            &mut state,
+            generation.wrapping_sub(1),
+            Message::Revision(id, Some(23)),
+        );
+        message(
+            &mut state,
+            generation,
+            Message::Revision(SessionId::new(), Some(42)),
+        );
+        press(&mut chat, &mut state, bmux_keyboard::KeyCode::Enter);
+        assert!(state.has_model_picker());
+        assert!(state.model_switcher_work.is_empty());
+        assert!(chat.pending_effects.drain_runtime().0.is_empty());
     }
 
     #[test]
@@ -494,7 +578,7 @@ mod tests {
         assert!(state.execution_picker.is_none());
         drop(state);
         assert!(matches!(effects.as_slice(), [TuiEffect::SetSessionModel {
-            account_reference: Some(account), external_auth_binding: None, ..
+            expected_revision: 17, account_reference: Some(account), external_auth_binding: None, ..
         }] if account == "go"));
     }
 
@@ -535,7 +619,7 @@ mod tests {
             .collect();
         assert!(matches!(
             effects.as_slice(),
-            [TuiEffect::SetSessionModel { external_auth_binding: Some(binding), .. }]
+            [TuiEffect::SetSessionModel { expected_revision: 17, account_reference: None, external_auth_binding: Some(binding), .. }]
                 if binding == "binding"
         ));
         assert!(matches!(
@@ -544,7 +628,10 @@ mod tests {
         ));
 
         // The effort follows once the model change lands, and only then.
-        model_set(&mut chat, &mut state, session_id, true);
+        let [TuiEffect::SetSessionModel { effort, .. }] = effects.as_slice() else {
+            unreachable!()
+        };
+        model_set(&mut chat, session_id, effort.clone());
         let effects: Vec<_> = chat
             .pending_effects
             .drain_runtime()

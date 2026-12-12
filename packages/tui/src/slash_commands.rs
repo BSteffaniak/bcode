@@ -96,6 +96,8 @@ pub enum SlashCommandOutcome {
     },
     /// Set the active model for a session.
     SetSessionModel {
+        account_reference: Option<String>,
+        expected_revision: u64,
         session_id: SessionId,
         provider_plugin_id: Option<String>,
         model_id: String,
@@ -1002,9 +1004,17 @@ async fn execute_builtin(
         BuiltinCommandId::Model if parts.len() > 1 => {
             let model_id = parts[1].to_owned();
             if let Some(session_id) = session_id {
+                let expected_revision = client.session_model_revision(session_id).await?;
+                let status = client.session_model_status(session_id).await?;
+                // A model-only change must not silently switch an enrolled account to default access.
                 Ok(SlashCommandOutcome::SetSessionModel {
+                    expected_revision,
                     session_id,
-                    provider_plugin_id: None,
+                    provider_plugin_id: status
+                        .account_reference
+                        .as_ref()
+                        .and(status.provider_plugin_id),
+                    account_reference: status.account_reference,
                     model_id,
                 })
             } else {
@@ -1016,19 +1026,24 @@ async fn execute_builtin(
         }
         BuiltinCommandId::Provider if parts.len() > 1 => {
             let provider = parts[1].to_owned();
-            let status = if let Some(session_id) = session_id {
-                client.session_model_status(session_id).await?
-            } else {
-                client.default_model_status().await?
-            };
-            let model_id = status.model_id.unwrap_or_else(|| "default".to_owned());
             if let Some(session_id) = session_id {
+                let expected_revision = client.session_model_revision(session_id).await?;
+                let status = client.session_model_status(session_id).await?;
+                let model_id = status.model_id.unwrap_or_else(|| "default".to_owned());
                 Ok(SlashCommandOutcome::SetSessionModel {
                     session_id,
+                    expected_revision,
+                    account_reference: if status.provider_plugin_id.as_ref() == Some(&provider) {
+                        status.account_reference
+                    } else {
+                        None
+                    },
                     provider_plugin_id: Some(provider),
                     model_id,
                 })
             } else {
+                let status = client.default_model_status().await?;
+                let model_id = status.model_id.unwrap_or_else(|| "default".to_owned());
                 Ok(SlashCommandOutcome::SetLocalModel {
                     provider_plugin_id: Some(provider),
                     model_id,

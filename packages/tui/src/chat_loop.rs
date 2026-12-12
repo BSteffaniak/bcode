@@ -465,8 +465,6 @@ pub struct ChatLoopState {
     pub(crate) model_switcher_generation: u64,
     /// Switcher work for the root runtime to run.
     pub(crate) model_switcher_work: Vec<super::model_switcher_host::Work>,
-    /// Effort to apply once a model chosen in the switcher has been applied.
-    pub(crate) pending_switch_effort: Option<(bcode_session_models::SessionId, String)>,
     auth_pool_picker: Option<super::auth_pool_picker::AuthPoolPickerApp>,
     skill_picker: Option<super::skill_picker::SkillPickerApp>,
     working_directory_dialog: Option<super::working_directory_dialog::WorkingDirectoryDialog>,
@@ -571,7 +569,6 @@ impl ChatLoopState {
             model_switcher: None,
             model_switcher_generation: 0,
             model_switcher_work: Vec::new(),
-            pending_switch_effort: None,
             auth_pool_picker: None,
             skill_picker: None,
             working_directory_dialog: None,
@@ -4468,12 +4465,15 @@ pub fn apply_effect_result_with_frontend(
             apply_skill_action_result(chat, action, &skill_id, *result);
         }
         TuiEffectResult::SetSessionModel {
+            effort,
             session_id,
             provider_plugin_id,
             model_id,
             result,
         } => {
-            super::model_switcher_host::model_set(chat, loop_state, session_id, result.is_ok());
+            if result.is_ok() {
+                super::model_switcher_host::model_set(chat, session_id, effort);
+            }
             apply_set_session_model_result(
                 chat,
                 session_id,
@@ -5141,15 +5141,19 @@ fn apply_root_slash_command_outcome(
                 .apply_local_model_selection(provider_plugin_id, &model_id, None);
         }
         SlashCommandOutcome::SetSessionModel {
+            account_reference,
+            expected_revision,
             session_id,
             provider_plugin_id,
             model_id,
         } => chat.start_effect(TuiEffect::SetSessionModel {
+            expected_revision,
+            effort: None,
             session_id,
             provider_plugin_id,
             model_id,
             external_auth_binding: None,
-            account_reference: None,
+            account_reference,
         }),
         SlashCommandOutcome::SetSessionReasoning {
             session_id,
@@ -5869,6 +5873,14 @@ fn apply_set_session_model_result(
             || format!("model set to {model_id}"),
             |provider| format!("model set to {provider}/{model_id}"),
         )),
+        Err(ClientError::Server { code, .. })
+            if code == "model_revision_conflict" || code == "revision_conflict" =>
+        {
+            chat.app.set_status(
+                "Model changed elsewhere. Refreshing; reopen /model to choose again.".to_owned(),
+            );
+            chat.replace_effect(TuiEffect::LoadSessionStatus { session_id });
+        }
         Err(error) => {
             daemon_issue::report_client_issue(&mut chat.app, "model selection failed", &error);
         }
@@ -7661,6 +7673,32 @@ mod scheduler_tests {
             event_task: None,
             opening_session_progress: None,
             pending_effects: super::super::effects::TuiEffectQueue::default(),
+        }
+    }
+
+    #[test]
+    fn model_conflict_only_refreshes_the_visible_session_without_retry() {
+        let mut chat = managed_test_chat();
+        let current = chat.attached_session_id().unwrap();
+        for id in [bcode_session_models::SessionId::new(), current] {
+            apply_set_session_model_result(
+                &mut chat,
+                id,
+                None,
+                "other",
+                Err(ClientError::Server {
+                    code: "model_revision_conflict".into(),
+                    message: "conflict".into(),
+                }),
+            );
+            let (scheduled, _) = chat.pending_effects.drain_runtime();
+            if id == current {
+                assert!(
+                    matches!(scheduled.as_slice(), [super::super::effects::ScheduledEffect { effect: TuiEffect::LoadSessionStatus { session_id }, .. }] if *session_id == current)
+                );
+            } else {
+                assert!(scheduled.is_empty());
+            }
         }
     }
 

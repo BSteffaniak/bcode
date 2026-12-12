@@ -115,38 +115,6 @@ pub async fn run_native_setup_in_shell(
     crate::native_setup::run(shell, no_discovery).await
 }
 
-async fn select_provider_choice(
-    client: &bcode_client::BcodeClient,
-    session_id: SessionId,
-    provider: &str,
-    model: &str,
-    access: &Access,
-) -> Result<(), bcode_client::ClientError> {
-    if let Access::Account { account_reference } = access {
-        client
-            .set_session_model_with_account(
-                session_id,
-                Some(provider.to_owned()),
-                model.to_owned(),
-                account_reference.clone(),
-            )
-            .await
-    } else {
-        let connection = match access {
-            Access::Connection { binding_id, .. } => Some(binding_id.clone()),
-            _ => None,
-        };
-        client
-            .set_session_model_with_connection(
-                session_id,
-                Some(provider.to_owned()),
-                model.to_owned(),
-                connection,
-            )
-            .await
-    }
-}
-
 impl TerminalShell {
     pub(crate) async fn run_execution_selection(
         &mut self,
@@ -173,11 +141,19 @@ impl TerminalShell {
         request: &ExecutionPickerRequest,
     ) -> Result<Option<SessionId>, TuiError> {
         let mut pending = request.pending.clone();
+        let mut revision = None;
         loop {
             let exit = match pending.take() {
                 Some(PendingSwitch::Apply(choice)) => crate::SwitcherExit::Chose(choice),
                 Some(PendingSwitch::Setup) => crate::SwitcherExit::Setup,
                 None => {
+                    if let Some(id) = request.session_id {
+                        revision = Some(
+                            bcode_client::BcodeClient::default_endpoint()
+                                .session_model_revision(id)
+                                .await?,
+                        );
+                    }
                     Box::pin(crate::run_model_switcher_in_shell(
                         self,
                         request.current.clone(),
@@ -198,7 +174,10 @@ impl TerminalShell {
                         &label,
                         Box::pin(async {
                             let instances = configured_instances().await?;
-                            Box::pin(apply_execution(request, &choice, &instances, area)).await
+                            Box::pin(apply_execution(
+                                request, &choice, &instances, area, revision,
+                            ))
+                            .await
                         }),
                     ))
                     .await?;
@@ -228,6 +207,7 @@ async fn apply_execution(
     choice: &crate::model_switcher::Choice,
     instances: &BTreeMap<String, HarnessInstance>,
     area: bmux_tui::geometry::Rect,
+    revision: Option<u64>,
 ) -> Result<Option<SessionId>, TuiError> {
     let model = &choice.entry.model;
     let native_model_id = model.native_model_id.clone();
@@ -244,26 +224,42 @@ async fn apply_execution(
             } else {
                 false
             };
-            let session_id = match (managed, request.session_id) {
-                (false, Some(id)) => id,
+            let (account, binding) = match &choice.entry.access {
+                Access::Account { account_reference } => (Some(account_reference.clone()), None),
+                Access::Connection { binding_id, .. } => (None, Some(binding_id.clone())),
+                Access::Direct => (None, None),
+                Access::Connect(_) | Access::Setup { .. } => {
+                    return Err(unavailable("Complete setup before choosing this model"));
+                }
+            };
+            let (session_id, expected_revision) = match (managed, request.session_id) {
+                (false, Some(id)) => (
+                    id,
+                    revision.ok_or_else(|| {
+                        unavailable("Reopen the model picker to refresh the session")
+                    })?,
+                ),
                 _ => {
-                    client
+                    let id = client
                         .create_session_in_working_directory(
                             None,
                             request.working_directory.clone(),
                         )
                         .await?
-                        .id
+                        .id;
+                    (id, client.session_model_revision(id).await?)
                 }
             };
-            select_provider_choice(
-                &client,
-                session_id,
-                provider_plugin_id,
-                &selection.model_id,
-                &choice.entry.access,
-            )
-            .await?;
+            client
+                .set_session_model_checked(
+                    session_id,
+                    expected_revision,
+                    Some(provider_plugin_id.clone()),
+                    selection.model_id.clone(),
+                    account,
+                    binding,
+                )
+                .await?;
             if choice.effort.is_some() {
                 client
                     .set_session_reasoning(session_id, choice.effort.clone(), None)
