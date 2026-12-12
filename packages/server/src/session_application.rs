@@ -2920,8 +2920,8 @@ mod tests {
         session_id: SessionId,
         submission_id: &bcode_session_models::SubmissionId,
     ) {
+        use bcode_session_models::SessionProgressApplication as _;
         use bcode_session_models::application::RuntimeWorkApplication as _;
-        use bcode_workflow_view_models::application::SessionProgressApplication as _;
 
         let reader_client = ClientId::new();
         let queue = crate::submission_recovery::status(state, session_id)

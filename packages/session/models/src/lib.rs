@@ -176,6 +176,9 @@ pub use activity_watch::*;
 pub mod application;
 pub use application::*;
 
+pub mod progress;
+pub use progress::*;
+
 pub mod spawning;
 pub use spawning::*;
 

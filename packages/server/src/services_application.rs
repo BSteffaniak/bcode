@@ -641,24 +641,22 @@ impl bcode_usage_models::application::UsageApplication for ServicesApplicationHa
     }
 }
 
-impl bcode_workflow_view_models::application::SessionProgressApplication
-    for ServicesApplicationHandle<'_>
-{
+impl bcode_session_models::SessionProgressApplication for ServicesApplicationHandle<'_> {
     async fn session_progress(
         &self,
         session_id: SessionId,
     ) -> Result<
-        bcode_workflow_view_models::SessionProgressSnapshot,
-        bcode_workflow_view_models::application::SessionProgressApplicationFailure,
+        bcode_session_models::SessionProgressSnapshot,
+        bcode_session_models::SessionProgressApplicationFailure,
     > {
         self.selected_session(session_id)
             .await
-            .map_err(|(code, message)| {
-                bcode_workflow_view_models::application::SessionProgressApplicationFailure {
+            .map_err(
+                |(code, message)| bcode_session_models::SessionProgressApplicationFailure {
                     code,
                     message,
-                }
-            })?;
+                },
+            )?;
         let mut snapshot = self
             .state
             .progress_observations
@@ -666,8 +664,8 @@ impl bcode_workflow_view_models::application::SessionProgressApplication
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .snapshot(session_id);
         if !self.state.sessions.session_is_owned(session_id).await {
-            snapshot.observation = bcode_workflow_view_models::SessionProgressObservation::Unavailable {
-                reason: bcode_workflow_view_models::SessionProgressUnavailableReason::CoverageUnavailable,
+            snapshot.observation = bcode_session_models::SessionProgressObservation::Unavailable {
+                reason: bcode_session_models::SessionProgressUnavailableReason::CoverageUnavailable,
             };
         }
         Ok(snapshot)

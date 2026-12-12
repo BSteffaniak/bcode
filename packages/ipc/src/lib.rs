@@ -11,6 +11,7 @@ use bcode_agent_profile::{AgentInfo, PolicyStatusResponse};
 use bcode_metrics::MetricsSnapshot;
 #[cfg(unix)]
 use bcode_plugin_sdk::path::display_from_current_dir;
+pub use bcode_session_models::SessionProgressSnapshot;
 use bcode_session_models::{
     ClientId, ProjectionWindowRequest, SessionDerivationPromptPage, SessionDerivationPromptQuery,
     SessionDerivationRequest, SessionDerivationSourceSnapshot, SessionDerivationTerminalOutcome,
@@ -21,7 +22,7 @@ use bcode_session_models::{
 };
 use bcode_skill_models::{SkillContextResponse, SkillId, SkillList, SkillManifest};
 pub use bcode_workflow_view_models::{
-    AttemptObservation, SessionProgressSnapshot, WORKFLOW_ACTIVITY_VERSION, WorkflowActivityPage,
+    AttemptObservation, WORKFLOW_ACTIVITY_VERSION, WorkflowActivityPage,
     WorkflowActivityPageRequest, WorkflowActivitySection, WorkflowStageProgress,
 };
 pub use bcode_worktree_models::{

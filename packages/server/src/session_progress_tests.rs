@@ -1,4 +1,4 @@
-//! Behavioral tests for ephemeral own-session progress, independent of workflow topology.
+//! Behavioral tests for ephemeral own-session progress.
 
 use super::*;
 

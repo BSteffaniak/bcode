@@ -83,6 +83,7 @@ mod session_bulk_migration;
 mod session_compression;
 pub use session_application::SessionApplicationHandle;
 mod session_observation;
+mod session_progress;
 pub mod xray_application;
 pub mod xray_bootstrap;
 mod xray_context;
@@ -144,10 +145,10 @@ use bcode_daemon_lifecycle::application::RuntimeApplication as _;
 use bcode_model_catalog::application::ModelApplication as _;
 use bcode_plugin_sdk::application::PluginApplication as _;
 use bcode_session_import::application::ImportApplication as _;
+use bcode_session_models::SessionProgressApplication as _;
 use bcode_session_models::{SessionApplication as _, application::RuntimeWorkApplication as _};
 use bcode_session_search::application::SearchApplication as _;
 use bcode_skill_models::application::SkillApplication as _;
-use bcode_workflow_view_models::application::SessionProgressApplication as _;
 use bcode_worktree_models::application::WorktreeApplication as _;
 
 use judgement::invoke_judgement_model;
@@ -555,7 +556,7 @@ pub struct ServerState {
     session_runtimes: ActivityMutex<BTreeMap<SessionId, SessionRuntimeHandle>>,
     // Disposable bounded observations of successfully committed terminal work.
     workflow_activity_scans: workflow_representation::workflow_activity::WorkflowActivityScans,
-    progress_observations: StdMutex<workflow_representation::activity::SessionProgressRegistry>,
+    progress_observations: StdMutex<session_progress::SessionProgressRegistry>,
     activity_observations: Mutex<session_activity::ActivityObservations>,
     activity_changes: ActivityChanges,
     /// Bumped when a client connects or disconnects. Only runtime quiescence (which counts
@@ -2820,11 +2821,9 @@ impl ServerState {
                     std::time::Duration::from_mins(2),
                 )
                 .expect("positive scan lifetime"),
-            progress_observations: StdMutex::new(
-                workflow_representation::activity::SessionProgressRegistry::new(
-                    std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
-                ),
-            ),
+            progress_observations: StdMutex::new(session_progress::SessionProgressRegistry::new(
+                std::num::NonZeroUsize::new(4096).expect("positive retention budget"),
+            )),
             activity_observations: Mutex::new(activity_observations),
             activity_watches: activity_watch::ActivityWatchRegistry::default(),
             activity_changes: activity_changes.clone(),

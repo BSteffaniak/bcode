@@ -6,7 +6,7 @@
 //! A retained marker does not certify complete live-hook coverage.
 
 use bcode_session_models::SessionId;
-use bcode_workflow_view_models::{
+use bcode_session_models::{
     SESSION_PROGRESS_VERSION, SessionProgressObservation, SessionProgressSnapshot,
     SessionProgressUnavailableReason,
 };
@@ -24,7 +24,7 @@ struct Progress {
     dedup_complete: bool,
 }
 
-/// Bounded session-scoped observations, reusable by standalone agents and workflows.
+/// Bounded session-scoped observations, reusable by any session observer.
 ///
 /// The caller owns synchronization and chooses the retention budget. FIFO eviction
 /// discards observation continuity, not session state. Snapshot reads neither insert
@@ -50,7 +50,7 @@ impl SessionProgressRegistry {
 
     /// Create a registry with independent positive session and per-session tool budgets.
     ///
-    /// These are retention budgets, not limits on workflow size or lifetime. Tool
+    /// These are retention budgets, not limits on session size or lifetime. Tool
     /// identities are bounded to 256 UTF-8 bytes; invalid identities fail closed.
     #[must_use]
     pub const fn with_tool_capacity(capacity: NonZeroUsize, tool_capacity: NonZeroUsize) -> Self {
@@ -206,5 +206,5 @@ impl SessionProgressRegistry {
 }
 
 #[cfg(test)]
-#[path = "activity_tests.rs"]
+#[path = "session_progress_tests.rs"]
 mod tests;

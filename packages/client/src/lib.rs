@@ -72,7 +72,7 @@ fn decode_session_progress_response(
 ) -> Result<SessionProgressSnapshot, ClientError> {
     match payload {
         ResponsePayload::SessionProgressSnapshot { snapshot }
-            if snapshot.version == bcode_workflow_view_models::SESSION_PROGRESS_VERSION
+            if snapshot.version == bcode_session_models::SESSION_PROGRESS_VERSION
                 && snapshot.session_id == session_id.to_string() =>
         {
             Ok(snapshot)
@@ -953,19 +953,19 @@ impl bcode_daemon_lifecycle::application::RuntimeApplication for BcodeClient {
     }
 }
 
-impl bcode_workflow_view_models::application::SessionProgressApplication for BcodeClient {
+impl bcode_session_models::SessionProgressApplication for BcodeClient {
     async fn session_progress(
         &self,
         session_id: SessionId,
     ) -> Result<
-        bcode_workflow_view_models::SessionProgressSnapshot,
-        bcode_workflow_view_models::application::SessionProgressApplicationFailure,
+        bcode_session_models::SessionProgressSnapshot,
+        bcode_session_models::SessionProgressApplicationFailure,
     > {
         Self::session_progress(self, session_id)
             .await
             .map_err(|error| {
                 let error = session_application_failure(error);
-                bcode_workflow_view_models::application::SessionProgressApplicationFailure {
+                bcode_session_models::SessionProgressApplicationFailure {
                     code: error.code,
                     message: error.message,
                 }
@@ -11680,7 +11680,7 @@ fn select_pending_tool_exchange(
 #[cfg(test)]
 mod session_progress_tests {
     use super::*;
-    use bcode_workflow_view_models::{
+    use bcode_session_models::{
         SESSION_PROGRESS_VERSION, SessionProgressObservation, SessionProgressUnavailableReason,
     };
 

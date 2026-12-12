@@ -70,25 +70,32 @@ fn temporarily_unavailable(error: &bcode_client::ClientError, code: &str) -> boo
 }
 
 const fn missing_progress_observation(snapshot: &SessionProgressSnapshot) -> bool {
-    snapshot.version == bcode_workflow_view_models::SESSION_PROGRESS_VERSION
+    snapshot.version == bcode_session_models::SESSION_PROGRESS_VERSION
         && matches!(
-        snapshot.observation,
-        bcode_workflow_view_models::SessionProgressObservation::Unavailable {
-            reason: bcode_workflow_view_models::SessionProgressUnavailableReason::NotObservedOrEvicted
-        }
-    )
+            snapshot.observation,
+            bcode_session_models::SessionProgressObservation::Unavailable {
+                reason:
+                    bcode_session_models::SessionProgressUnavailableReason::NotObservedOrEvicted
+            }
+        )
 }
 
 const fn progress_unavailable_category(snapshot: &SessionProgressSnapshot) -> &'static str {
-    if snapshot.version != bcode_workflow_view_models::SESSION_PROGRESS_VERSION {
+    if snapshot.version != bcode_session_models::SESSION_PROGRESS_VERSION {
         return "unsupported_progress_version";
     }
     match &snapshot.observation {
-        bcode_workflow_view_models::SessionProgressObservation::Unavailable { reason } => match reason {
-            bcode_workflow_view_models::SessionProgressUnavailableReason::NotObservedOrEvicted => "not_observed_or_evicted",
-            bcode_workflow_view_models::SessionProgressUnavailableReason::CoverageUnavailable => "coverage_unavailable",
+        bcode_session_models::SessionProgressObservation::Unavailable { reason } => match reason {
+            bcode_session_models::SessionProgressUnavailableReason::NotObservedOrEvicted => {
+                "not_observed_or_evicted"
+            }
+            bcode_session_models::SessionProgressUnavailableReason::CoverageUnavailable => {
+                "coverage_unavailable"
+            }
         },
-        bcode_workflow_view_models::SessionProgressObservation::Available { .. } => "invalid_progress_marker",
+        bcode_session_models::SessionProgressObservation::Available { .. } => {
+            "invalid_progress_marker"
+        }
     }
 }
 

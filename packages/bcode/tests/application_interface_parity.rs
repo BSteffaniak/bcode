@@ -738,7 +738,7 @@ async fn host_fixture() {
             let _callback_phase = Phase::start("embedded-ready-callback");
             use bcode_daemon_lifecycle::application::RuntimeApplication as _;
             use bcode_model_catalog::application::ModelApplication as _;
-            use bcode_workflow_view_models::application::SessionProgressApplication as _;
+            use bcode_session_models::SessionProgressApplication as _;
             let services = application.services_application();
             let models = services.model_catalog_snapshot().await.unwrap();
             assert!(
@@ -837,16 +837,20 @@ async fn host_fixture() {
             assert!(
                 matches!(
                     &progress.observation,
-                    bcode_workflow_view_models::SessionProgressObservation::Unavailable { .. }
+                    bcode_session_models::SessionProgressObservation::Unavailable { .. }
                 ),
                 "unowned session coverage must not be reported idle"
             );
             let missing_progress = services.session_progress(direct.missing_id).await.unwrap();
             assert_eq!(missing_progress.session_id, direct.missing_id.to_string());
-            assert_eq!(missing_progress.observation,
-                bcode_workflow_view_models::SessionProgressObservation::Unavailable {
-                    reason: bcode_workflow_view_models::SessionProgressUnavailableReason::CoverageUnavailable,
-                }, "nonowning observation must not manufacture coverage for a missing identity");
+            assert_eq!(
+                missing_progress.observation,
+                bcode_session_models::SessionProgressObservation::Unavailable {
+                    reason:
+                        bcode_session_models::SessionProgressUnavailableReason::CoverageUnavailable,
+                },
+                "nonowning observation must not manufacture coverage for a missing identity"
+            );
             // The borrowed application stays in the startup callback. IPC starts only
             // after returning to the host's accept loop, using owned result evidence.
             let consumer = tokio::spawn(async move {
@@ -856,14 +860,24 @@ async fn host_fixture() {
                 };
                 use bcode_model_catalog::application::ModelApplication as _;
                 use bcode_provider_auth_models::application::AuthPoolApplication as _;
-                let ipc_progress = bcode_workflow_view_models::application::SessionProgressApplication::session_progress(
-                    &ipc, direct.note_request.session_id).await.unwrap();
+                let ipc_progress =
+                    bcode_session_models::SessionProgressApplication::session_progress(
+                        &ipc,
+                        direct.note_request.session_id,
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(
                     progress, ipc_progress,
                     "content-free unavailable observation parity"
                 );
-                let ipc_missing_progress = bcode_workflow_view_models::application::SessionProgressApplication::session_progress(
-                    &ipc, direct.missing_id).await.unwrap();
+                let ipc_missing_progress =
+                    bcode_session_models::SessionProgressApplication::session_progress(
+                        &ipc,
+                        direct.missing_id,
+                    )
+                    .await
+                    .unwrap();
                 assert_eq!(
                     missing_progress, ipc_missing_progress,
                     "missing-identity unavailable progress parity"
@@ -1159,10 +1173,16 @@ fn cli_catalog_refresh_note_and_progress_preserve_canonical_history() {
     let missing_id = "00000000-0000-4000-8000-000000000099";
     let missing_progress = fixture.json(&["session", "progress", missing_id, "--json"]);
     assert_eq!(missing_progress["session_id"], missing_id);
-    assert_eq!(missing_progress["observation"], serde_json::to_value(
-        bcode_workflow_view_models::SessionProgressObservation::Unavailable {
-            reason: bcode_workflow_view_models::SessionProgressUnavailableReason::CoverageUnavailable,
-        }).unwrap(), "CLI preserves the same portable unavailable coverage observation as direct/IPC");
+    assert_eq!(
+        missing_progress["observation"],
+        serde_json::to_value(
+            bcode_session_models::SessionProgressObservation::Unavailable {
+                reason: bcode_session_models::SessionProgressUnavailableReason::CoverageUnavailable,
+            }
+        )
+        .unwrap(),
+        "CLI preserves the same portable unavailable coverage observation as direct/IPC"
+    );
     let history = fixture.json(&["session", "history", id, "--limit", "100", "--json"]);
     let refresh = fixture.json(&["session", "refresh", "--json"]);
     assert_eq!(refresh["schema_version"], 1);
