@@ -215,6 +215,9 @@ fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
                 "native_delegation_conflict" => {
                     "This exact delegation was already used with different settings; change the prompt or options."
                 }
+                "native_delegation_spawn_failed" => {
+                    "The child could not be started, even after automatic identical retries; the daemon log records the cause. Delegating again starts a new child."
+                }
                 _ => "The request was not accepted.",
             }
             .to_owned(),

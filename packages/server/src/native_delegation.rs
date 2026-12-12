@@ -576,6 +576,55 @@ async fn child_runtime(
     Ok(Some(context))
 }
 
+/// Spawn failures whose identical retry reconciles with the same child.
+///
+/// Creation is idempotent by child identity and the initial turn by its admission identity, so
+/// retrying the identical request never creates a second child or turn. Dispatch failures are not
+/// retried: their turn may already be admitted.
+const RECONCILABLE_SPAWN_FAILURES: [&str; 2] = [
+    "session_spawn_creation_failed",
+    "session_spawn_admission_failed",
+];
+
+/// Delays before each identical retry of a reconcilable spawn failure.
+const SPAWN_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(400)];
+
+/// Spawn the child, retrying the identical request after transient creation or admission
+/// failures so contention between parallel delegations does not orphan a created child.
+async fn spawn_reconciling(
+    state: &Arc<ServerState>,
+    caller: Caller<'_>,
+    runtime: Option<crate::ClientRuntimeContext>,
+    request: SessionSpawnRequest,
+) -> bcode_session_models::SessionSpawnResult {
+    let mut delays = SPAWN_RETRY_DELAYS.iter();
+    loop {
+        let spawned = Box::pin(crate::session_spawning::spawn_delegated(
+            state,
+            runtime.clone(),
+            request.clone(),
+        ))
+        .await;
+        let Some(failure) = spawned.failure.as_ref() else {
+            return spawned;
+        };
+        if !RECONCILABLE_SPAWN_FAILURES.contains(&failure.code.as_str())
+            || caller.cancel_state.is_cancelled()
+        {
+            return spawned;
+        }
+        let Some(delay) = delays.next() else {
+            return spawned;
+        };
+        tracing::warn!(
+            child_id = %request.creation.child_id,
+            code = %failure.code,
+            "delegated child spawn failed; retrying the identical request"
+        );
+        tokio::time::sleep(*delay).await;
+    }
+}
+
 async fn delegate(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
@@ -638,10 +687,7 @@ async fn delegate(
     let selection = crate::session_model_selection(state, caller.session_id).await;
     request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
     let runtime = child_runtime(state, caller.session_id, &selection).await?;
-    let spawned = Box::pin(crate::session_spawning::spawn_delegated(
-        state, runtime, request,
-    ))
-    .await;
+    let spawned = Box::pin(spawn_reconciling(state, caller, runtime, request)).await;
     if let Some(failure) = spawned.failure {
         return Err(Failure {
             code: "native_delegation_spawn_failed",

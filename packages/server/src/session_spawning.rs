@@ -500,25 +500,38 @@ async fn spawn_with_admission(
             );
         }
     };
-    let Ok(session) = Box::pin(state.sessions.create_spawning_session(request.clone())).await
-    else {
-        let mut result = failed(
-            SessionSpawnStage::Creation,
-            "session_spawn_creation_failed",
-            "canonical child creation could not be verified; inspect the retained child identity before retrying the identical request",
-        );
-        result.session = state
-            .sessions
-            .session_summary_non_owning(request.creation.child_id)
-            .await
-            .ok();
-        return result;
+    let session = match Box::pin(state.sessions.create_spawning_session(request.clone())).await {
+        Ok(session) => session,
+        Err(error) => {
+            // Callers receive a fixed code; the daemon log keeps the cause for diagnosis.
+            tracing::warn!(
+                child_id = %request.creation.child_id,
+                parent_id = %request.creation.parent_id,
+                error = %error,
+                "composed child creation could not be verified"
+            );
+            return creation_failed(state, &request).await;
+        }
     };
     state
         .session_catalog
         .upsert_native_session(session.clone())
         .await;
     admit_spawned_session(state, client_id, request, session, runtime_context).await
+}
+
+async fn creation_failed(state: &ServerState, request: &SessionSpawnRequest) -> SessionSpawnResult {
+    let mut result = failed(
+        SessionSpawnStage::Creation,
+        "session_spawn_creation_failed",
+        "canonical child creation could not be verified; inspect the retained child identity before retrying the identical request",
+    );
+    result.session = state
+        .sessions
+        .session_summary_non_owning(request.creation.child_id)
+        .await
+        .ok();
+    result
 }
 
 async fn admit_spawned_session(
@@ -578,16 +591,20 @@ async fn admit_spawned_session(
                     .flatten()
                     .map(TurnAdmission::Existing);
             }
-            let (code, message) = match error {
-                session_operations::SubmitTurnError::Admission(_) => (
+            let (code, message, cause) = match error {
+                session_operations::SubmitTurnError::Admission(error) => (
                     "session_spawn_admission_failed",
                     "initial turn admission failed; inspect the canonical child and admission identity",
+                    error.to_string(),
                 ),
-                session_operations::SubmitTurnError::Dispatch(_) => (
+                session_operations::SubmitTurnError::Dispatch(error) => (
                     "session_spawn_dispatch_failed",
                     "initial turn dispatch failed; durable admission may exist; inspect the exact receipt before retrying",
+                    error.to_string(),
                 ),
             };
+            // Callers receive a fixed code; the daemon log keeps the cause for diagnosis.
+            tracing::warn!(child_id = %session.id, code, error = %cause, "composed child initial turn was not admitted");
             result.failure = Some(SessionSpawnFailure {
                 stage: SessionSpawnStage::Admission,
                 code: code.into(),

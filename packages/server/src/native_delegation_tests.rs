@@ -570,3 +570,51 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
             .is_err()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_parallel_delegations_all_spawn_their_children() {
+    const PARALLEL: usize = 24;
+    let fixture = Arc::new(Fixture::new().await);
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..PARALLEL {
+        let fixture = Arc::clone(&fixture);
+        tasks.spawn(async move {
+            let invocation_id = format!("call-parallel-{index}");
+            let request = delegate_request(SessionId::new());
+            let child_id = request.child_id;
+            let resolution = native_delegation::invocation(
+                &fixture.state,
+                native_delegation::Caller {
+                    session_id: fixture.parent.id,
+                    plugin_id: PLUGIN,
+                    invocation_id: &invocation_id,
+                    cancel_state: &fixture.cancel_state,
+                },
+                bcode_tool::ToolInvocationServiceRequest {
+                    request_id: invocation_id.clone(),
+                    invocation_id: invocation_id.clone(),
+                    route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
+                    interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+                    operation: NATIVE_DELEGATION_DELEGATE_OPERATION.into(),
+                    payload: serde_json::to_value(request).unwrap(),
+                },
+            )
+            .await;
+            (child_id, resolution)
+        });
+    }
+    let mut children = BTreeSet::new();
+    while let Some(joined) = tasks.join_next().await {
+        let (child_id, resolution) = joined.unwrap();
+        match resolution {
+            ToolInvocationServiceResolution::Responded { payload } => {
+                let admitted: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
+                assert_eq!(admitted.child.session_id, child_id);
+                assert!(!admitted.reused);
+                children.insert(child_id);
+            }
+            other => panic!("parallel delegation {child_id} failed: {other:?}"),
+        }
+    }
+    assert_eq!(children.len(), PARALLEL);
+}
