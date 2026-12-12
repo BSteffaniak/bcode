@@ -90,6 +90,35 @@ fn explicit_layers_and_environment_win_even_when_incomplete() {
 }
 
 #[test]
+fn authentication_recheck_detects_changed_source_even_for_same_model() {
+    let root = tempfile::tempdir().unwrap();
+    let env = ConfigEnvironmentSnapshot::isolated(root.path());
+    let path = path_with_environment(&env);
+    let mut selected = choice("m");
+    selected.environment_variable = Some("FIRST_KEY".into());
+    selected.environment_auth_provider = Some("example.auth".into());
+    selected.environment_method = Some("api_key".into());
+    selected.environment_credential = Some("key".into());
+    store::update(&path, |p| {
+        p.fixed = Some(selected.clone().into());
+        Ok(())
+    })
+    .unwrap();
+    let config = load_in(&env);
+    assert_eq!(
+        resolution::recheck(&config, &env).unwrap(),
+        Some(selected.clone())
+    );
+    selected.environment_variable = Some("SECOND_KEY".into());
+    store::update(&path, |p| {
+        p.fixed = Some(selected.into());
+        Ok(())
+    })
+    .unwrap();
+    assert!(resolution::recheck(&config, &env).is_err());
+}
+
+#[test]
 fn partial_requests_require_one_unambiguous_profile_and_account() {
     let root = tempfile::tempdir().unwrap();
     let env = ConfigEnvironmentSnapshot::isolated(root.path());

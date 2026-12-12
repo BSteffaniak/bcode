@@ -73,17 +73,25 @@ fn exact(
 pub fn selected_startup(
     config: &BcodeConfig,
 ) -> Result<Option<StartupSelection>, StartupStateError> {
+    recheck(config, &ProcessConfigEnvironment)
+}
+
+pub(super) fn recheck(
+    config: &BcodeConfig,
+    environment: &impl ConfigEnvironment,
+) -> Result<Option<StartupSelection>, StartupStateError> {
     if !config.startup_selection_applied {
         return Ok(None);
     }
-    let prefs = super::load().map_err(|_| StartupStateError::InvalidState)?;
+    let prefs = store::read(&path_with_environment(environment))
+        .map_err(|_| StartupStateError::InvalidState)?;
     let (source, choice) = prefs
-        .slot(&ProcessConfigEnvironment)
+        .slot(environment)
         .map_err(|_| StartupStateError::InvalidState)?;
     if source != config.startup_source {
         return Err(StartupStateError::InvalidState);
     }
-    let selection = exact(choice, &ProcessConfigEnvironment)?;
+    let selection = exact(choice, environment)?;
     if selection.as_ref() != config.startup_snapshot.as_deref() {
         return Err(StartupStateError::InvalidState);
     }
@@ -126,9 +134,29 @@ fn resolve_profile(config: &BcodeConfig, preference: &Preference) -> Option<Stri
         return None;
     }
     let target = config.resolved_model_profile(name)?;
+    let account_exists = |id: &str| {
+        config
+            .auth
+            .profiles
+            .get(id)
+            .is_some_and(|account| super::reference(id) && super::reference(&account.backend))
+    };
     match (target.auth_profile, target.auth_pool) {
-        (Some(id), None) if config.auth.profiles.contains_key(&id) => Some(name.clone()),
-        (None, Some(id)) if config.auth.pools.contains_key(&id) => Some(name.clone()),
+        (Some(id), None) if account_exists(&id) => Some(name.clone()),
+        (None, Some(id)) => {
+            let pool = config.auth.pools.get(&id)?;
+            // A named pool is itself a choice. Never turn a single-account
+            // constraint into consent for a pool or accept an unrelated pool.
+            (auth_profile.is_none()
+                && super::reference(&id)
+                && pool
+                    .provider_plugin_id
+                    .as_ref()
+                    .is_none_or(|owner| owner == provider_plugin_id)
+                && !pool.profiles.is_empty()
+                && pool.profiles.iter().all(|member| account_exists(member)))
+            .then(|| name.clone())
+        }
         _ => None,
     }
 }
