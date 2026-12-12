@@ -234,6 +234,7 @@ impl ReviewSurface {
     pub(super) fn toggle_resolved(&mut self) {
         self.hide_resolved = !self.hide_resolved;
         self.sync_notes();
+        self.persist_presentation(true);
         self.set_status(
             if self.hide_resolved {
                 "resolved threads hidden"

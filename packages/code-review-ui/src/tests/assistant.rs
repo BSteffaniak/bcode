@@ -927,25 +927,27 @@ fn viewed_marks_a_tool_wrote_survive_the_open_reviews_own_saves() {
     tools
         .mark_viewed(&opened, std::slice::from_ref(&paths[0]), true)
         .expect("marked");
-    // Before the review hears of it, the reviewer changes something the review saves, and
-    // marks the second file viewed.
+    // Before the review hears of it, the reviewer saves a change to the resolved filter.
     setup.scenario.key("shift+h");
     setup.settle();
-    let stored = |setup: &Setup| {
-        setup
-            .backend
-            .call_now(bcode_code_review_models::GetReviewWorkspaceRequest {
-                repo_path: setup.review.repo_root.clone(),
-                workspace_id: setup.review.id.clone(),
-            })
-            .workspace
-            .expect("stored")
-            .viewed_files
-    };
+    let stored = setup
+        .backend
+        .call_now(bcode_code_review_models::GetReviewWorkspaceRequest {
+            repo_path: setup.review.repo_root.clone(),
+            workspace_id: setup.review.id.clone(),
+        })
+        .workspace
+        .expect("stored");
     assert!(
-        stored(&setup).contains(&paths[0]),
+        stored
+            .presentation
+            .expect("saved filter")
+            .hide_resolved_threads
+    );
+    assert!(
+        stored.viewed_files.contains(&paths[0]),
         "the review's save kept the tool's mark: {:?}",
-        stored(&setup)
+        stored.viewed_files
     );
     // The review shows the tool's mark once it has saved (it merged the stored state in).
     let shown = |setup: &Setup| {
