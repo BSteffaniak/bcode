@@ -2,8 +2,7 @@
 //!
 //! Sources are announced as loading first, so the switcher can show their headings while
 //! their models are checked. A source that fails is reported with a user-facing reason; other
-//! sources are unaffected. Discovery never selects, launches, or persists anything except
-//! registering native tools that are already signed in, so their models can be offered.
+//! sources are unaffected. Browsing never registers an installation, even if signed in.
 
 use super::inventory::{
     Access, Entry, Fix, Readiness, Source, SourceKey, SourceState, SourceUpdate,
@@ -64,11 +63,14 @@ async fn discover_sources(
     updates: &Sender<SourceUpdate>,
 ) {
     let native = async {
-        let (instances, setup) =
-            native_instances(&context.managed, context.discovery_enabled).await;
-        report_native(context, &instances, updates)
+        let instances = bounded(crate::execution_flow::configured_instances())
             .await
-            .then_some(setup)
+            .unwrap_or_default();
+        let (reported, setup) = tokio::join!(
+            report_native(context, &instances, updates),
+            native_setup_offers(&context.managed, &instances),
+        );
+        reported.then_some(setup)
     };
     let (setup, connections) = tokio::join!(native, report_routes(context, config, updates));
     let (Some(setup), Some(connections)) = (setup, connections) else {
@@ -371,18 +373,11 @@ async fn provider_names(
     providers
 }
 
-/// Configured native instances, after registering installations that are already signed in,
-/// plus the tools that still need setup, by plugin.
-async fn native_instances(
+/// Only explicit setup may turn a candidate into a configured instance.
+async fn native_setup_offers(
     managed: &bcode_client::ManagedSessionClient,
-    discovery_enabled: bool,
-) -> (
-    BTreeMap<String, bcode_harness_models::HarnessInstance>,
-    BTreeMap<String, String>,
-) {
-    let mut instances = crate::execution_flow::configured_instances()
-        .await
-        .unwrap_or_default();
+    instances: &BTreeMap<String, bcode_harness_models::HarnessInstance>,
+) -> BTreeMap<String, String> {
     let mut setup = BTreeMap::new();
     let Some(found) = bounded(managed.discover_candidates(
         bcode_ipc::harness::ManagedCandidatesRequest {
@@ -391,7 +386,7 @@ async fn native_instances(
     ))
     .await
     else {
-        return (instances, setup);
+        return setup;
     };
     for plugin in found.plugins {
         let bcode_harness_models::HarnessCandidatesResponseKind::Candidates { candidates, .. } =
@@ -400,23 +395,7 @@ async fn native_instances(
             continue;
         };
         for candidate in candidates {
-            if instances.values().any(|instance| {
-                instance.plugin_id == candidate.plugin_id
-                    && instance.executable == candidate.executable.invocation()
-                    && instance.config_namespace == candidate.config_namespace
-            }) {
-                continue;
-            }
-            // An installation that is already signed in is offered directly: its models
-            // appear as rows, and choosing one is the decision to run it.
-            if discovery_enabled
-                && candidate.readiness
-                    == bcode_harness_models::HarnessCandidateReadiness::ExistingNativeLogin
-                && let Ok(instance) =
-                    Box::pin(crate::native_setup::auto_register(candidate.clone())).await
-            {
-                instances.insert(instance.instance_id.clone(), instance);
-            } else if !instances
+            if !instances
                 .values()
                 .any(|instance| instance.plugin_id == candidate.plugin_id)
             {
@@ -427,7 +406,7 @@ async fn native_instances(
             }
         }
     }
-    (instances, setup)
+    setup
 }
 
 fn native_source(
