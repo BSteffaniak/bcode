@@ -71,6 +71,14 @@ pub enum EnrollmentError {
         "Declare this context's authentication profile before enrollment; unscoped account creation is not permitted"
     )]
     ContextProfileRequired,
+    /// Named account management cannot infer a target from routing.
+    #[error("Select an explicit authentication account")]
+    ExplicitAccountRequired,
+    /// The name is unsafe, already occupied, or referenced by routing metadata.
+    #[error(
+        "Choose an explicit, unused account name distinct from the provider default and existing routing targets"
+    )]
+    InvalidAccountName,
     /// Reusing a profile cannot silently change its credential destination.
     #[error(
         "Existing account uses a different vault; choose a new profile or explicitly migrate the account"

@@ -38,9 +38,19 @@ pub enum PoolEnrollment {
     Standalone,
 }
 
+mod named;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Publication {
+    Legacy,
+    ProfileOnly,
+    Reconnect,
+    None,
+}
+
 /// Read-only plan; callers must save credentials before invoking completion.
 pub struct EnrollmentPlan {
-    pub(super) preserve_memberships: bool,
+    pub(super) publication: Publication,
     /// Ownership-checked custody destination.
     pub prepared: PreparedEnrollment,
     expected: RuntimeAuthSubscriptions,
@@ -184,7 +194,7 @@ pub fn plan(
     }
     let original = prepared.resolved.clone();
     Ok(EnrollmentPlan {
-        preserve_memberships: false,
+        publication: Publication::Legacy,
         original,
         prepared,
         expected: runtime.clone(),
@@ -540,6 +550,22 @@ fn validate_completion(
     if authorization(current_config).ok().as_ref() != Some(&plan.authorization) {
         return Err(bcode_config::ConfigError::Composition { message: "Authentication configuration changed during enrollment; credentials saved but metadata not published. Replan before attaching.".to_owned() });
     }
+    if plan.publication == Publication::ProfileOnly {
+        super::intent::validate_new_name(
+            current_config,
+            &plan.expected,
+            &plan.original.provider_id,
+            &plan.result.profile,
+        )
+        .map_err(|_| bcode_config::ConfigError::Composition {
+            message: "Account name became a routing target; metadata not published".into(),
+        })?;
+    }
+    if plan.publication == Publication::Reconnect && plan.prepared.resolved != plan.original {
+        return Err(bcode_config::ConfigError::Composition {
+            message: "Reconnect cannot change account policy or destination".into(),
+        });
+    }
     let mut current = plan.prepared.resolved.clone();
     let device_seal = current.profile.settings.get("device_seal").cloned();
     if device_seal.as_deref() != Some("disabled")
@@ -567,8 +593,17 @@ fn validate_completion(
 pub fn complete(plan: &EnrollmentPlan) -> Result<EnrollmentResult, bcode_config::ConfigError> {
     let config = bcode_config::load_config()?;
     validate_completion(plan, &config)?;
-    if plan.preserve_memberships {
+    if plan.publication == Publication::ProfileOnly {
+        plan.publish_named(&mut bcode_config::RuntimeAuthTransaction::acquire()?)?;
+        return Ok(plan.result.clone());
+    }
+    if matches!(plan.publication, Publication::None | Publication::Reconnect) {
         let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
+        if plan.publication == Publication::Reconnect && runtime != plan.expected {
+            return Err(bcode_config::ConfigError::Composition {
+                message: "Registry changed during reconnect; routing metadata preserved".into(),
+            });
+        }
         let current = crate::resolve_auth_provider_profile(
             &config, &plan.original.provider_id, &plan.original.owner_plugin_id,
             Some(&plan.original.profile_name), &runtime,

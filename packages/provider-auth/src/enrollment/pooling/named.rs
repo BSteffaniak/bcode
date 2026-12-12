@@ -1,0 +1,134 @@
+//! Account management never publishes routing decisions.
+
+use super::{
+    AuthProviderContribution, BcodeConfig, EnrollmentError, EnrollmentPlan, metadata_for_primary,
+};
+use crate::ResolvedAuthProfile;
+use bcode_config::{ConfigError, RuntimeAuthTransaction};
+
+impl EnrollmentPlan {
+    pub(in crate::enrollment) fn validate_named(
+        &self,
+        config: &BcodeConfig,
+        provider: &AuthProviderContribution,
+        existing: Option<&ResolvedAuthProfile>,
+    ) -> Result<(), EnrollmentError> {
+        let target = &self.metadata;
+        let name = &self.result.profile;
+        if self.prepared.publish_runtime != existing.is_none()
+            || existing.is_some_and(|profile| profile != &self.original)
+            || target.storage_profile.trim().is_empty()
+            || target.vault.as_os_str().is_empty()
+        {
+            return Err(EnrollmentError::DestinationConflict);
+        }
+        // An account with a different display name can still write to the same
+        // vault slot. Check declarative, registry and pool-only accounts alike.
+        let aliases = |other: &str, storage: &str, vault: &std::path::Path| {
+            other != name && storage == target.storage_profile && vault == target.vault
+        };
+        for (other, profile) in &config.auth.profiles {
+            let storage = profile.settings.get("profile").unwrap_or(other);
+            let vault = profile.settings.get("vault").map_or_else(
+                bcode_config::default_auth_vault_path,
+                std::path::PathBuf::from,
+            );
+            if aliases(other, storage, &vault) {
+                return Err(EnrollmentError::DestinationConflict);
+            }
+        }
+        if self
+            .expected
+            .profiles
+            .iter()
+            .any(|(other, profile)| aliases(other, &profile.storage_profile, &profile.vault))
+        {
+            return Err(EnrollmentError::DestinationConflict);
+        }
+        let primary = metadata_for_primary(&self.original);
+        for pool in self.expected.pools.values() {
+            for member in &pool.profiles {
+                if aliases(&member.auth_profile, &member.storage_profile, &member.vault) {
+                    return Err(EnrollmentError::DestinationConflict);
+                }
+                if member.auth_profile == *name {
+                    let mut effective = member.clone();
+                    effective.owner_plugin_id =
+                        crate::owned_pool_member_config(pool, member).owner_plugin_id;
+                    if pool
+                        .provider_id
+                        .as_ref()
+                        .is_some_and(|id| id != &target.provider_id)
+                        || [
+                            pool.owner_plugin_id.as_ref(),
+                            pool.provider_plugin_id.as_ref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|id| id != &target.owner_plugin_id)
+                        || !super::super::effective_mapping::members_match(
+                            &effective, &primary, provider,
+                        )
+                    {
+                        return Err(EnrollmentError::DestinationConflict);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reject a stale named-account plan before initiating or saving credentials.
+    /// Pass freshly loaded effective configuration and a strict registry snapshot.
+    /// This is not a lock on the vault; callers must also enforce create-only
+    /// custody for additions. Completion checks metadata again after custody.
+    ///
+    /// # Errors
+    /// Rejects legacy plans, changed registry/configuration or modified destinations.
+    pub fn validate_account(
+        &self,
+        config: &BcodeConfig,
+        runtime: &bcode_config::RuntimeAuthSubscriptions,
+    ) -> Result<(), ConfigError> {
+        if !matches!(
+            self.publication,
+            super::Publication::ProfileOnly | super::Publication::Reconnect
+        ) || runtime != &self.expected
+            || self.prepared.publish_runtime
+                != (self.publication == super::Publication::ProfileOnly)
+            || self.prepared.resolved != self.original
+        {
+            return Err(ConfigError::Composition { message: "Account selection or metadata changed; review the account again before authentication".into() });
+        }
+        super::validate_completion(self, config).map_err(|_| ConfigError::Composition {
+            message:
+                "Account configuration changed; review the account again before authentication"
+                    .into(),
+        })
+    }
+
+    pub(super) fn publish_named(
+        &self,
+        transaction: &mut RuntimeAuthTransaction,
+    ) -> Result<(), ConfigError> {
+        let mut next = self.expected.clone();
+        let mut profile = self.metadata.clone();
+        profile.device_seal = self
+            .prepared
+            .resolved
+            .profile
+            .settings
+            .get("device_seal")
+            .cloned();
+        if next
+            .profiles
+            .insert(self.result.profile.clone(), profile)
+            .is_some()
+        {
+            return Err(ConfigError::Composition {
+                message: "Named account already exists; metadata preserved".into(),
+            });
+        }
+        transaction.commit(&self.expected, &next)
+    }
+}

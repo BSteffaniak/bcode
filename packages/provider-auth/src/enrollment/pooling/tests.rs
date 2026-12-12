@@ -1,4 +1,6 @@
 #[cfg(test)]
+mod accounts;
+#[cfg(test)]
 mod effective_mapping;
 #[cfg(test)]
 mod fixes;
@@ -363,7 +365,7 @@ fn reauthentication_does_not_validate_or_mutate_conflicting_pool_membership() {
         Some(&capability()),
     )
     .unwrap();
-    assert!(renewal.preserve_memberships);
+    assert_eq!(renewal.publication, Publication::None);
     assert!(renewal.pool.is_none());
     assert_eq!(runtime, before);
     assert!(complete_with_config(&renewal, &config).is_ok());

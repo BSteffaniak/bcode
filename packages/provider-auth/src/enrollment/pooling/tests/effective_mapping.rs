@@ -107,7 +107,7 @@ fn reauthentication_accepts_omitted_defaults_without_rewriting_destination() {
             None,
         )
         .unwrap();
-        assert!(plan.preserve_memberships);
+        assert_eq!(plan.publication, super::Publication::None);
         assert!(plan.prepared.resolved.profile.map.is_empty());
         assert_eq!(plan.metadata.map, runtime.profiles["one"].map);
         assert!(complete_with_config(&plan, &config).is_ok());
