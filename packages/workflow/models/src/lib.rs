@@ -10,17 +10,26 @@
 //! * durable records ([`TaskRecord`], [`RunRecord`], [`Commit`], [`SignalRecord`],
 //!   [`DocumentRecord`], [`OutputRecord`]);
 //! * the canonical, format-neutral definition model ([`Workflow`], [`Step`], [`StepKind`]);
-//! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]).
+//! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]);
+//! * definition sources, packages, templates and the discovered [`Catalog`];
+//! * [`Diagnostic`]s about definitions and sources.
 //!
 //! The engine that executes these lives in `bcode_workflow`.
 
+mod catalog;
 mod commit;
 mod definition;
+mod diagnostic;
 mod ids;
 mod projection;
 mod run;
 mod task;
 
+pub use catalog::{
+    Catalog, CatalogEntry, CatalogPackage, DiscoveryRoot, Format, PACKAGE_MANIFEST_STEM,
+    PackageExport, PackageLock, PackageManifest, PackageMember, Readiness, RootKind, Template,
+    TemplateSource, WORKFLOW_FILE_INFIX,
+};
 pub use commit::{
     Commit, CommitAuthor, CommitRecord, DocumentRecord, DocumentScope, OutputRecord, OutputRef,
     PlanDocument, PlanEdit, PlanOp, SignalDelivery, SignalRecord, SignalState, TriggerCursor,
@@ -30,6 +39,7 @@ pub use definition::{
     MapStep, PartitionMapping, PluginStep, Schema, ScriptStep, SleepStep, Step, StepKind,
     TimeoutBehavior, ToolPolicy, TriggerBinding, WaitStep, Workflow, WorkflowPolicy,
 };
+pub use diagnostic::{Diagnostic, Severity, SourceLocation, has_errors};
 pub use ids::{
     DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
     TaskId, Timestamp,
