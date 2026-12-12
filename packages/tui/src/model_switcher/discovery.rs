@@ -16,7 +16,11 @@ use bcode_provider_auth_models::external::{
 };
 use bcode_session_view::external_projection::harness_display_label;
 use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
+use std::task::Poll;
 use tokio::sync::mpsc::Sender;
+
+const MAX_PROVIDER_REQUESTS: usize = 4;
 
 /// Longest a single source may take to answer before it is reported as not responding.
 const SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -193,8 +197,7 @@ async fn report_providers(
     providers: &BTreeMap<String, String>,
     updates: &Sender<SourceUpdate>,
 ) -> Option<Vec<ExecutionModel>> {
-    let mut provider_models = Vec::new();
-    for (plugin_id, name) in providers {
+    let requests = providers.iter().map(|(plugin_id, name)| async move {
         let inventory = bounded(context.managed.discover_execution_catalog(
             bcode_ipc::harness::ManagedExecutionCatalogRequest {
                 request_id: uuid::Uuid::new_v4().to_string(),
@@ -238,19 +241,47 @@ async fn report_providers(
             }
         };
         let source = provider_source(plugin_id, name, state);
-        provider_models.extend(models.iter().cloned());
         let entries = models
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|model| {
                 let readiness = Readiness::from_execution(model.readiness, false);
                 Entry::new(source.key.clone(), model, Access::Direct, readiness)
             })
             .collect();
-        if !send(updates, source, entries).await {
-            return None;
+        send(updates, source, entries).await.then_some(models)
+    });
+    collect_providers(requests).await
+}
+
+/// Keep a rolling window of borrowed requests. Dropping this future cancels the
+/// whole window without leaving detached tasks or starting queued requests.
+async fn collect_providers<T>(
+    mut pending: impl Iterator<Item = impl Future<Output = Option<Vec<T>>>>,
+) -> Option<Vec<T>> {
+    let mut active: Vec<_> = pending
+        .by_ref()
+        .take(MAX_PROVIDER_REQUESTS)
+        .map(Box::pin)
+        .collect();
+    let mut models = Vec::new();
+    while !active.is_empty() {
+        let (index, result) = poll_fn(|cx| {
+            for (index, request) in active.iter_mut().enumerate() {
+                if let Poll::Ready(result) = request.as_mut().poll(cx) {
+                    return Poll::Ready((index, result));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        drop(active.swap_remove(index));
+        models.extend(result?);
+        if let Some(request) = pending.next() {
+            active.push(Box::pin(request));
         }
     }
-    Some(provider_models)
+    Some(models)
 }
 
 /// Enrolled accounts are discovered independently of default provider routes.
