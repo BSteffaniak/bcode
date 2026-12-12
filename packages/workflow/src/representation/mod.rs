@@ -26,6 +26,7 @@ use self::locate::Positions;
 use self::lower::Lowered;
 use crate::expr::ExpressionEvaluator;
 use crate::hash::content_hash;
+use crate::trigger::TriggerKinds;
 use crate::validate;
 
 /// Sources larger than this are refused.
@@ -99,10 +100,25 @@ impl Document {
 
     /// Validate the definition and return every finding, reading findings included, with
     /// source positions where known.
+    /// Trigger bindings are checked against the built-in trigger kinds.
     #[must_use]
     pub fn validate(&self, expressions: &dyn ExpressionEvaluator) -> Vec<Diagnostic> {
+        self.validate_with(expressions, TriggerKinds::builtins())
+    }
+
+    /// Validate as [`Self::validate`] does, checking trigger bindings against `triggers`.
+    #[must_use]
+    pub fn validate_with(
+        &self,
+        expressions: &dyn ExpressionEvaluator,
+        triggers: &TriggerKinds,
+    ) -> Vec<Diagnostic> {
         let mut diagnostics = self.diagnostics.clone();
-        diagnostics.extend(self.locate(validate::validate_workflow(&self.workflow, expressions)));
+        diagnostics.extend(self.locate(validate::validate_workflow_with(
+            &self.workflow,
+            expressions,
+            triggers,
+        )));
         diagnostics
     }
 }

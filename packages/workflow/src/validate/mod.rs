@@ -8,7 +8,9 @@
 //! * expressions: that each compiles, and that it reads only variables in scope: `input`,
 //!   `params`, `steps.<key>` for steps it needs (directly or transitively), and the variables
 //!   its enclosing `map` (`item`, `index`) or `loop` (`iteration`, `previous`) binds;
-//! * schemas: that every JSON Schema in the definition is itself valid.
+//! * schemas: that every JSON Schema in the definition is itself valid;
+//! * trigger bindings: that each kind is known, its configuration matches the kind's schema,
+//!   and its input mapping compiles and reads only `event` and `trigger`.
 //!
 //! The engine runs the same checks when it admits a run and when it applies a plan edit, and
 //! checks run inputs, step outputs and signal values against the declared schemas with
@@ -25,9 +27,10 @@ use serde_json::Value;
 pub use self::structure::key_problem;
 use crate::expr::{ExpressionError, ExpressionEvaluator};
 use crate::schema;
+use crate::trigger::{self, TriggerKinds};
 
 /// Identifiers an expression may use that are not variables: CEL type names.
-const TYPE_NAMES: [&str; 12] = [
+pub(crate) const TYPE_NAMES: [&str; 12] = [
     "bool",
     "bytes",
     "double",
@@ -116,15 +119,27 @@ struct ExprSite<'a> {
 /// Validates definitions.
 pub struct Validator<'a> {
     expressions: &'a dyn ExpressionEvaluator,
+    triggers: &'a TriggerKinds,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Validator<'a> {
-    /// A validator that compiles expressions with `expressions`.
+    /// A validator that compiles expressions with `expressions` and knows the built-in trigger
+    /// kinds.
     #[must_use]
     pub fn new(expressions: &'a dyn ExpressionEvaluator) -> Self {
+        Self::with_triggers(expressions, TriggerKinds::builtins())
+    }
+
+    /// A validator that checks trigger bindings against `triggers`.
+    #[must_use]
+    pub fn with_triggers(
+        expressions: &'a dyn ExpressionEvaluator,
+        triggers: &'a TriggerKinds,
+    ) -> Self {
         Self {
             expressions,
+            triggers,
             diagnostics: Vec::new(),
         }
     }
@@ -174,18 +189,11 @@ impl<'a> Validator<'a> {
                     .on_field("policy.pool"),
             );
         }
-        for (index, trigger) in workflow.triggers.iter().enumerate() {
-            let field = format!("triggers[{index}]");
-            if trigger.kind.trim().is_empty() {
-                self.push(
-                    Diagnostic::error("invalid_trigger", "a trigger needs a kind")
-                        .on_field(format!("{field}.kind")),
-                );
-            }
-            if let Some(input) = &trigger.input {
-                self.compiles(None, &format!("{field}.input"), input);
-            }
-        }
+        self.diagnostics.extend(trigger::validate_bindings(
+            &workflow.triggers,
+            self.triggers,
+            self.expressions,
+        ));
         self.block(
             &workflow.steps,
             workflow.output_from.as_ref(),
@@ -256,13 +264,6 @@ impl<'a> Validator<'a> {
                 Some(step) => diagnostic.at_step(step),
                 None => diagnostic,
             });
-        }
-    }
-
-    /// Check that `expr` compiles, without scope checks.
-    fn compiles(&mut self, step: Option<&str>, field: &str, expr: &Expr) {
-        if let Err(error) = self.expressions.analyze(expr.source()) {
-            self.push(expression_diagnostic(step, field, &error));
         }
     }
 
@@ -354,13 +355,23 @@ pub fn name_problem(name: &str) -> Option<String> {
     None
 }
 
-/// Check a definition.
+/// Check a definition, with the built-in trigger kinds.
 #[must_use]
 pub fn validate_workflow(
     workflow: &Workflow,
     expressions: &dyn ExpressionEvaluator,
 ) -> Vec<Diagnostic> {
-    let mut validator = Validator::new(expressions);
+    validate_workflow_with(workflow, expressions, TriggerKinds::builtins())
+}
+
+/// Check a definition, with the trigger kinds in `triggers`.
+#[must_use]
+pub fn validate_workflow_with(
+    workflow: &Workflow,
+    expressions: &dyn ExpressionEvaluator,
+    triggers: &TriggerKinds,
+) -> Vec<Diagnostic> {
+    let mut validator = Validator::with_triggers(expressions, triggers);
     validator.workflow(workflow);
     validator.finish()
 }

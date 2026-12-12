@@ -23,6 +23,7 @@ mod resolve;
 mod scan;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bcode_workflow_models::{
     Catalog, CatalogEntry, CatalogPackage, DefinitionRef, Diagnostic, DiscoveryRoot, Readiness,
@@ -35,6 +36,7 @@ use crate::expr::ExpressionEvaluator;
 use crate::hash::definition_ref;
 use crate::representation::MAX_SOURCE_BYTES;
 use crate::storage::Storage;
+use crate::trigger::TriggerKinds;
 
 /// Bounds on one discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,8 @@ pub struct DiscoveryRequest {
     pub templates: Vec<Template>,
     /// Scan bounds.
     pub limits: ScanLimits,
+    /// Trigger kinds bindings are validated against; the built-in kinds when absent.
+    pub triggers: Option<Arc<TriggerKinds>>,
 }
 
 /// The standard roots in precedence order:
@@ -115,6 +119,10 @@ pub fn discover(request: &DiscoveryRequest, expressions: &dyn ExpressionEvaluato
     let mut scanner = scan::Scanner {
         limits: request.limits,
         expressions,
+        triggers: request
+            .triggers
+            .as_deref()
+            .unwrap_or_else(|| TriggerKinds::builtins()),
         catalog: &mut catalog,
     };
     for root in &roots {

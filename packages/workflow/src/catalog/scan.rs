@@ -14,6 +14,7 @@ use super::ScanLimits;
 use crate::expr::ExpressionEvaluator;
 use crate::projection::outline;
 use crate::representation::{self, Document};
+use crate::trigger::TriggerKinds;
 use crate::validate;
 
 /// A source that was read: its definition, if it parsed, and every finding.
@@ -42,6 +43,7 @@ impl Loaded {
 pub struct Scanner<'a> {
     pub limits: ScanLimits,
     pub expressions: &'a dyn ExpressionEvaluator,
+    pub triggers: &'a TriggerKinds,
     pub catalog: &'a mut Catalog,
 }
 
@@ -111,7 +113,7 @@ impl Scanner<'_> {
         };
         match representation::parse(&text, format) {
             Ok(document) => {
-                let diagnostics = document.validate(self.expressions);
+                let diagnostics = document.validate_with(self.expressions, self.triggers);
                 Loaded {
                     document: Some(document),
                     diagnostics,
@@ -368,7 +370,8 @@ impl Scanner<'_> {
     }
 
     pub fn template(&mut self, template: &Template, tier: u32) {
-        let mut diagnostics = validate::validate_workflow(&template.workflow, self.expressions);
+        let mut diagnostics =
+            validate::validate_workflow_with(&template.workflow, self.expressions, self.triggers);
         if template.workflow.params.is_none() {
             diagnostics.push(
                 Diagnostic::error(

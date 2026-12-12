@@ -7,6 +7,7 @@ mod invocation;
 mod plan_edit;
 mod reconcile;
 mod scheduler;
+mod triggers;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -22,12 +23,14 @@ use tokio::sync::{Mutex, watch};
 pub use self::admission::Submitted;
 use self::core::Core;
 pub use self::scheduler::TickReport;
+pub use self::triggers::EmittedEvent;
 use crate::clock::{Clock, SystemClock};
 use crate::error::EngineError;
 use crate::expr::{CelEvaluator, ExpressionEvaluator};
 use crate::projection;
 use crate::registry::TaskRegistry;
 use crate::storage::{Storage, StorageReader};
+use crate::trigger::{TriggerBackoff, TriggerKinds, TriggerState};
 use crate::watch::RunWatch;
 
 /// Engine configuration.
@@ -50,6 +53,8 @@ pub struct EngineConfig {
     pub watch_poll: Duration,
     /// Upper bound on passes in [`Engine::run_until_idle`].
     pub max_idle_passes: usize,
+    /// Restart backoff for failed triggers. Trigger binding leases use `lease_ttl_ms`.
+    pub trigger_backoff: TriggerBackoff,
 }
 
 impl EngineConfig {
@@ -65,6 +70,7 @@ impl EngineConfig {
             adopt_runs: true,
             watch_poll: Duration::from_millis(250),
             max_idle_passes: 100_000,
+            trigger_backoff: TriggerBackoff::default(),
         }
     }
 }
@@ -89,9 +95,17 @@ pub struct EngineBuilder {
     clock: Arc<dyn Clock>,
     registry: TaskRegistry,
     expressions: Arc<dyn ExpressionEvaluator>,
+    triggers: TriggerKinds,
 }
 
 impl EngineBuilder {
+    /// Use `triggers` instead of the built-in trigger kinds alone.
+    #[must_use]
+    pub fn triggers(mut self, triggers: TriggerKinds) -> Self {
+        self.triggers = triggers;
+        self
+    }
+
     /// Use `clock` instead of the system clock.
     #[must_use]
     pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
@@ -117,8 +131,10 @@ impl EngineBuilder {
     #[must_use]
     pub fn build(self) -> Engine {
         let (commits, _) = watch::channel(0);
+        let triggers = TriggerState::new(Arc::new(self.triggers), self.config.trigger_backoff);
         Engine {
             core: Arc::new(Core {
+                triggers,
                 storage: self.storage,
                 clock: self.clock,
                 registry: self.registry,
@@ -160,6 +176,7 @@ impl Engine {
             clock: Arc::new(SystemClock),
             registry: TaskRegistry::with_builtins(),
             expressions: Arc::new(CelEvaluator::default()),
+            triggers: TriggerKinds::with_builtins(),
         }
     }
 

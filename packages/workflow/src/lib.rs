@@ -29,7 +29,9 @@
 //! * [`RunWatch`]: read-only subscriptions with live graph and tree projections;
 //! * [`representation`]: TOML, YAML and JSON codecs for definitions;
 //! * [`validate`]: definition validation with diagnostics;
-//! * [`catalog`]: bounded discovery of definitions, packages and templates.
+//! * [`catalog`]: bounded discovery of definitions, packages and templates;
+//! * [`trigger`]: the trigger contract, its supervisor and the `manual`, `cron` and `signal`
+//!   kinds.
 
 pub mod catalog;
 pub mod clock;
@@ -45,6 +47,7 @@ pub mod runtime;
 pub mod schema;
 pub mod steps;
 pub mod storage;
+pub mod trigger;
 pub mod validate;
 pub mod watch;
 
@@ -52,7 +55,7 @@ pub use bcode_workflow_models as models;
 
 pub use crate::clock::{Clock, ManualClock, SystemClock};
 pub use crate::engine::{
-    Engine, EngineBuilder, EngineConfig, RunInspection, Submitted, TickReport,
+    EmittedEvent, Engine, EngineBuilder, EngineConfig, RunInspection, Submitted, TickReport,
 };
 pub use crate::error::{EngineError, Refusal, StorageError};
 pub use crate::expr::{
@@ -63,6 +66,10 @@ pub use crate::runtime::{
     ChildSpec, DocumentWrite, NextState, PhaseError, RuntimeError, TaskRuntime, Tx,
 };
 pub use crate::storage::{MemoryStorage, SqliteStorage, Storage, StorageReader};
+pub use crate::trigger::{
+    BoundTrigger, TriggerError, TriggerHandle, TriggerKind, TriggerKinds, TriggerSink,
+    TriggerSource,
+};
 pub use crate::watch::{RunView, RunWatch};
 
 #[cfg(test)]

@@ -122,13 +122,16 @@ async fn adopt(core: &Core, run: &RunRecord, now: Timestamp) {
     core.announce();
 }
 
-/// Admit a submission.
-pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, EngineError> {
-    let (workflow, pinned) = match submission.target {
+/// The definition a submission runs, and its pinned identity.
+async fn resolve(
+    core: &Core,
+    target: SubmissionTarget,
+) -> Result<(Workflow, DefinitionRef), EngineError> {
+    match target {
         SubmissionTarget::Definition { workflow } => {
             let definition = definition_ref(&workflow)
                 .map_err(|error| EngineError::Invalid(error.to_string()))?;
-            (*workflow, definition)
+            Ok((*workflow, definition))
         }
         SubmissionTarget::Reference { definition } => {
             let workflow = core
@@ -136,20 +139,20 @@ pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, En
                 .definition(&definition)
                 .await?
                 .ok_or_else(|| EngineError::DefinitionNotFound(definition.to_string()))?;
-            (workflow, definition)
+            Ok((workflow, definition))
         }
-    };
-    if let Some(key) = &submission.idempotency_key
-        && let Some(existing) = core.storage.submission(key).await?
-        && let Some(run) = core.storage.run(&existing).await?
-    {
-        return Ok(Submitted {
-            run,
-            created: false,
-        });
     }
+}
+
+/// Validate a resolved submission and build its admission.
+fn build(
+    core: &Core,
+    submission: Submission,
+    workflow: Workflow,
+    pinned: DefinitionRef,
+) -> Result<Admission, EngineError> {
     let mut diagnostics: Vec<Diagnostic> =
-        validate::validate_workflow(&workflow, &*core.expressions)
+        validate::validate_workflow_with(&workflow, &*core.expressions, &core.triggers.kinds)
             .into_iter()
             .filter(Diagnostic::is_error)
             .collect();
@@ -183,21 +186,47 @@ pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, En
         created_at: now,
         ended_at: None,
     };
-    match core
-        .storage
-        .admit(Admission {
-            run,
-            workflow: Some(workflow),
-            root_task: root,
-            max_descendants: None,
-            trigger: None,
-        })
-        .await?
+    Ok(Admission {
+        run,
+        workflow: Some(workflow),
+        root_task: root,
+        max_descendants: None,
+        trigger: None,
+    })
+}
+
+/// Resolve and validate a submission into an admission, without consulting its idempotency
+/// key.
+pub async fn prepare(core: &Core, submission: Submission) -> Result<Admission, EngineError> {
+    let (workflow, pinned) = resolve(core, submission.target.clone()).await?;
+    build(core, submission, workflow, pinned)
+}
+
+/// Store an admission, taking the lease of a newly admitted run.
+pub async fn store(core: &Core, admission: Admission) -> Result<AdmitOutcome, EngineError> {
+    let now = admission.run.created_at;
+    let outcome = core.storage.admit(admission).await?;
+    if let AdmitOutcome::Admitted(run) = &outcome {
+        adopt(core, run, now).await;
+    }
+    Ok(outcome)
+}
+
+/// Admit a submission.
+pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, EngineError> {
+    let (workflow, pinned) = resolve(core, submission.target.clone()).await?;
+    if let Some(key) = &submission.idempotency_key
+        && let Some(existing) = core.storage.submission(key).await?
+        && let Some(run) = core.storage.run(&existing).await?
     {
-        AdmitOutcome::Admitted(run) => {
-            adopt(core, &run, now).await;
-            Ok(Submitted { run, created: true })
-        }
+        return Ok(Submitted {
+            run,
+            created: false,
+        });
+    }
+    let admission = build(core, submission, workflow, pinned)?;
+    match store(core, admission).await? {
+        AdmitOutcome::Admitted(run) => Ok(Submitted { run, created: true }),
         AdmitOutcome::Existing(run) => Ok(Submitted {
             run,
             created: false,

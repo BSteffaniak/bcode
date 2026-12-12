@@ -13,6 +13,7 @@ use crate::error::StorageError;
 use crate::expr::ExpressionEvaluator;
 use crate::registry::TaskRegistry;
 use crate::storage::{CommitBatch, CommitOutcome, Storage};
+use crate::trigger::TriggerState;
 
 /// A run this engine holds the lease of.
 #[derive(Debug)]
@@ -54,6 +55,7 @@ pub struct Core {
     pub config: EngineConfig,
     pub owned: Mutex<BTreeMap<RunId, Arc<OwnedRun>>>,
     pub commits: watch::Sender<u64>,
+    pub triggers: TriggerState,
 }
 
 impl Core {
