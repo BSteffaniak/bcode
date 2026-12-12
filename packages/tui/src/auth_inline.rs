@@ -171,7 +171,7 @@ impl Choice {
             KeyCode::Home => self.selected = 0,
             KeyCode::End => self.selected = self.indices.len().saturating_sub(1),
             KeyCode::Char(character) if !key.modifiers.ctrl && !key.modifiers.alt => {
-                if self.filter.len() < 1024 {
+                if !character.is_control() && self.filter.chars().count() < 256 {
                     self.filter.push(character);
                 }
                 self.refilter(labels);
@@ -185,10 +185,7 @@ impl Choice {
         None
     }
     fn refilter(&mut self, labels: &[String]) {
-        let focused = self
-            .checked
-            .as_ref()
-            .and_then(|_| self.indices.get(self.selected).copied());
+        let focused = self.indices.get(self.selected).copied();
         let query = self.filter.to_lowercase();
         self.indices = labels
             .iter()
@@ -276,6 +273,11 @@ fn render(
             )
         },
     );
+    let filter = if choice.indices.is_empty() {
+        format!("No matches · {filter}")
+    } else {
+        filter
+    };
     let list = SelectableListComponent::new("auth.choices", &rows, &state).styles(styles);
     let root = Column::new()
         .child(TextBlock::new(Text::from_lines(vec![Line::from_spans(
@@ -301,6 +303,19 @@ mod tests {
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyStroke::simple(code))
     }
+    #[test]
+    fn editing_filter_keeps_the_highlighted_account_even_with_duplicate_labels() {
+        let labels = vec!["Personal".to_owned(), "Work".to_owned(), "Work".to_owned()];
+        let mut choice = Choice::new(&labels);
+        for code in [KeyCode::End, KeyCode::Char('w'), KeyCode::Backspace] {
+            assert_eq!(choice.update(&key(code), &labels), None);
+        }
+        assert_eq!(
+            choice.update(&key(KeyCode::Enter), &labels),
+            Some(AuthChoiceOutcome::Selected(2))
+        );
+    }
+
     #[test]
     fn filtering_and_navigation_preserve_original_choice_identity() {
         let labels = vec!["first".to_owned(), "second".to_owned()];
