@@ -169,8 +169,10 @@ impl ModelSwitcher {
 
     /// Apply one discovery report.
     pub fn apply(&mut self, update: SourceUpdate) {
+        // Source replacement can shift every index referenced by the old rows.
+        let previous_key = self.selected_key();
         self.inventory.apply(update);
-        self.refresh();
+        self.rebuild_rows(previous_key);
     }
 
     /// Show a message about the last action.
@@ -218,9 +220,19 @@ impl ModelSwitcher {
         self.query.borrow().buffer().text().to_owned()
     }
 
-    /// Rebuild rows, keeping the selection on the same row (or the same model) when it remains.
+    fn selected_key(&self) -> Option<String> {
+        self.active_entry()
+            .filter(|_| self.placed)
+            .map(|entry| entry.key.clone())
+    }
+
     fn refresh(&mut self) {
-        let previous_key = self.active_entry().map(|entry| entry.key.clone());
+        self.rebuild_rows(self.selected_key());
+    }
+
+    /// Keep a manually chosen row, or its route when filtering hides the section.
+    fn rebuild_rows(&mut self, previous_key: Option<String>) {
+        self.painted = None;
         self.rows = self.inventory.rows(
             &self.query_text(),
             &self.current,
@@ -236,7 +248,7 @@ impl ModelSwitcher {
         if keeps_row {
             return;
         }
-        let by_key = previous_key.filter(|_| self.placed).and_then(|key| {
+        let by_key = previous_key.and_then(|key| {
             self.rows.iter().find_map(|row| match row {
                 Row::Choice { id, entry, .. } if self.inventory.entries()[*entry].key == key => {
                     Some(id.clone())
@@ -245,6 +257,7 @@ impl ModelSwitcher {
             })
         });
         let searching = !self.query_text().trim().is_empty();
+        self.placed = by_key.is_some();
         self.active = by_key.or_else(|| {
             // Start on the current model; otherwise (and while searching) on the best ready
             // choice.
@@ -324,7 +337,10 @@ impl ModelSwitcher {
             return None;
         }
         let current = self.current.route.is_some()
-            && self.current.model_id.as_deref() == Some(entry.model.model.model_id.as_str());
+            && self.rows.iter().any(|row| {
+                matches!(row, Row::Choice { entry: index, current: true, .. }
+                if self.inventory.entries()[*index].key == entry.key)
+            });
         let picked = self
             .efforts
             .get(&entry.key)
@@ -352,6 +368,7 @@ impl ModelSwitcher {
         } else {
             index.saturating_sub(1)
         };
+        self.placed = true;
         self.efforts.insert(entry.key, values[next].clone());
         Outcome::Redraw
     }
@@ -365,6 +382,7 @@ impl ModelSwitcher {
             .efforts_of(&entry)
             .is_some_and(|(values, _)| values.iter().any(|known| known == value))
         {
+            self.placed = true;
             self.efforts.insert(entry.key, value.to_owned());
             return Outcome::Redraw;
         }
@@ -463,7 +481,7 @@ impl ModelSwitcher {
                 }
                 self.query
                     .replace(TextInputState::new(bmux_text_edit::TextEditBuffer::new()));
-                self.placed = false;
+                self.notice = None;
                 self.refresh();
                 return Outcome::Redraw;
             }
@@ -500,7 +518,6 @@ impl ModelSwitcher {
             .handle_key(&mut self.query.borrow_mut(), stroke);
         if self.query_text() != before {
             self.notice = None;
-            self.placed = false;
             self.refresh();
             return Outcome::Redraw;
         }
@@ -515,7 +532,7 @@ impl ModelSwitcher {
         let single_line = text.lines().next().unwrap_or_default();
         TextInputControl::new(&self.input_policy)
             .handle_paste(&mut self.query.borrow_mut(), single_line);
-        self.placed = false;
+        self.notice = None;
         self.refresh();
         Outcome::Redraw
     }

@@ -346,6 +346,30 @@ fn selection_survives_sources_reporting_later() {
 }
 
 #[test]
+fn explicit_route_survives_filter_edits_and_clearing_search() {
+    let mut switcher = switcher(None, ModelChoices::default());
+    switcher.key(key(KeyCode::Down));
+    switcher.paste("claud");
+    assert_eq!(switcher.active_entry().unwrap().title(), "Haiku 5.5");
+    type_text(&mut switcher, "e");
+    assert_eq!(switcher.active_entry().unwrap().title(), "Haiku 5.5");
+    switcher.key(key(KeyCode::Escape));
+    assert_eq!(switcher.active_entry().unwrap().title(), "Haiku 5.5");
+    type_text(&mut switcher, "gpt");
+    assert_eq!(switcher.active_entry().unwrap().title(), "GPT-5.5");
+}
+
+#[test]
+fn replaced_source_cannot_transfer_selection_through_a_reused_index() {
+    let mut switcher = switcher(None, ModelChoices::default());
+    switcher.key(key(KeyCode::Down));
+    let mut update = native_update();
+    update.entries.truncate(1);
+    switcher.apply(update);
+    assert_eq!(switcher.active_entry().unwrap().key, opus_key());
+}
+
+#[test]
 fn choosing_uses_ready_models_with_effort_and_starts_fixes_for_others() {
     let mut switcher = switcher(None, ModelChoices::default());
     assert_eq!(switcher.active_entry().unwrap().title(), "Opus 5.5");
