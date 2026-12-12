@@ -239,6 +239,19 @@ impl ModelSwitcher {
             &self.choices.favorites,
             &self.choices.recent,
         );
+        if self.layout == Layout::Compare {
+            let rows = view::ordered_models(self);
+            let selected = rows
+                .iter()
+                .find(|(_, entry)| Some(&entry.key) == previous_key.as_ref());
+            let placed = selected.is_some();
+            self.active = selected
+                .or_else(|| rows.iter().find(|(_, entry)| entry.readiness.selectable()))
+                .or_else(|| rows.first())
+                .map(|(id, _)| id.clone());
+            self.placed = placed;
+            return;
+        }
         let keeps_row = self.placed
             && self.active.as_ref().is_some_and(|active| {
                 self.rows
@@ -281,7 +294,23 @@ impl ModelSwitcher {
         });
     }
 
+    fn toggle_layout(&mut self) -> Outcome {
+        let key = self.active_entry().map(|entry| entry.key.clone());
+        self.layout = match self.layout {
+            Layout::Browse => Layout::Compare,
+            Layout::Compare => Layout::Browse,
+        };
+        self.rebuild_rows(key);
+        Outcome::Redraw
+    }
+
     fn choice_ids(&self) -> Vec<String> {
+        if self.layout == Layout::Compare {
+            return view::ordered_models(self)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+        }
         self.rows
             .iter()
             .filter_map(|row| match row {
@@ -486,13 +515,7 @@ impl ModelSwitcher {
                 return Outcome::Redraw;
             }
             Some("tui.control.submit") => return self.activate(),
-            Some("tui.model.compare") => {
-                self.layout = match self.layout {
-                    Layout::Browse => Layout::Compare,
-                    Layout::Compare => Layout::Browse,
-                };
-                return Outcome::Redraw;
-            }
+            Some("tui.model.compare") => return self.toggle_layout(),
             Some("tui.model.setup") => return Outcome::Setup,
             Some("tui.control.left") => return self.step_effort(false),
             Some("tui.control.right") => return self.step_effort(true),
@@ -553,13 +576,7 @@ impl ModelSwitcher {
                         view::Action::Use => self.activate(),
                         view::Action::Favorite => self.toggle_favorite(),
                         view::Action::Setup => Outcome::Setup,
-                        view::Action::Compare => {
-                            self.layout = match self.layout {
-                                Layout::Browse => Layout::Compare,
-                                Layout::Compare => Layout::Browse,
-                            };
-                            Outcome::Redraw
-                        }
+                        view::Action::Compare => self.toggle_layout(),
                         view::Action::Close => Outcome::Close,
                     };
                 }

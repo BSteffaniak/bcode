@@ -469,15 +469,27 @@ const fn use_label(entry: &Entry) -> &'static str {
     }
 }
 
+fn source_index(
+    switcher: &ModelSwitcher,
+) -> std::collections::BTreeMap<SourceKey, &inventory::Source> {
+    switcher
+        .inventory
+        .sources()
+        .map(|source| (source.key.clone(), source))
+        .collect()
+}
+
+/// Keyboard navigation follows the same deduplication and ordering as the table.
+pub(super) fn ordered_models(switcher: &ModelSwitcher) -> Vec<(String, &Entry)> {
+    let sources = source_index(switcher);
+    compare_rows(switcher, &|entry| compare_source(&sources, entry))
+}
+
 fn compare_table(
     switcher: &ModelSwitcher,
     theme: &SwitcherTheme,
 ) -> (Vec<TableColumn<'static>>, Vec<TableRow>, Vec<String>) {
-    let sources: std::collections::BTreeMap<_, _> = switcher
-        .inventory
-        .sources()
-        .map(|source| (source.key.clone(), source))
-        .collect();
+    let sources = source_index(switcher);
     let source_label = |entry: &Entry| compare_source(&sources, entry);
     let rows = compare_rows(switcher, &source_label);
     let columns = compare_columns(switcher);

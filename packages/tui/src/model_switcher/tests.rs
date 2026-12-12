@@ -533,6 +533,26 @@ fn compare_lists_each_model_once_and_sorts_by_clicked_heading() {
     let (rows, _) = paint(&mut switcher, 140, 40);
     let first = row_of(&rows, "GPT-5.5");
     assert!(first < row_of(&rows, "Opus 5.5"), "{rows:#?}");
+    switcher.key(key(KeyCode::Home));
+    assert_eq!(switcher.active_entry().unwrap().title(), "GPT Old");
+    switcher.key(key(KeyCode::Down));
+    assert_eq!(switcher.active_entry().unwrap().title(), "GPT-5.5");
+    switcher.key(key(KeyCode::Tab));
+    assert_eq!(switcher.active_entry().unwrap().title(), "GPT-5.5");
+}
+
+#[test]
+fn compare_never_activates_a_hidden_connect_offer() {
+    let mut switcher =
+        ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
+    switcher.apply(connect_update());
+    assert!(matches!(
+        switcher.active_entry().unwrap().access,
+        Access::Connect(_)
+    ));
+    switcher.key(key(KeyCode::Tab));
+    type_text(&mut switcher, "pi");
+    assert_eq!(switcher.key(key(KeyCode::Enter)), Outcome::Ignored);
 }
 
 #[test]
