@@ -43,7 +43,23 @@ struct Context {
 /// Discover everything the switcher can offer, sending each source's report to `updates`.
 /// Returns when every source has reported or the receiver is gone.
 pub async fn discover(updates: Sender<SourceUpdate>) {
-    let config = bcode_config::load_config().ok();
+    while_open(&updates, discover_sources(&updates)).await;
+}
+
+async fn while_open(updates: &Sender<SourceUpdate>, work: impl Future<Output = ()>) {
+    tokio::select! {
+        biased;
+        () = updates.closed() => {},
+        () = work => {},
+    }
+}
+
+async fn discover_sources(updates: &Sender<SourceUpdate>) {
+    let config = bounded(tokio::task::spawn_blocking(|| {
+        bcode_config::load_config().ok()
+    }))
+    .await
+    .flatten();
     let client = bcode_client::BcodeClient::default_endpoint();
     let context = Context {
         discovery_enabled: config.as_ref().is_some_and(|config| {
@@ -54,14 +70,10 @@ pub async fn discover(updates: Sender<SourceUpdate>) {
         client,
         managed: bcode_client::ManagedSessionClient::default_endpoint(),
     };
-    tokio::select! {
-        biased;
-        () = updates.closed() => {},
-        () = discover_sources(&context, config.as_ref(), &updates) => {},
-    }
+    report_sources(&context, config.as_ref(), updates).await;
 }
 
-async fn discover_sources(
+async fn report_sources(
     context: &Context,
     config: Option<&bcode_config::BcodeConfig>,
     updates: &Sender<SourceUpdate>,
@@ -76,7 +88,8 @@ async fn discover_sources(
         );
         reported.then_some(setup)
     };
-    let (setup, connections) = tokio::join!(native, report_routes(context, config, updates));
+    let (setup, connections) =
+        parallel_sources(native, report_routes(context, config, updates)).await;
     let (Some(setup), Some(connections)) = (setup, connections) else {
         return;
     };
@@ -90,6 +103,11 @@ async fn discover_sources(
         };
         let _ = send(updates, source, offers).await;
     }
+}
+
+/// Only the combined setup row needs both branches to finish.
+async fn parallel_sources<N: Future, R: Future>(native: N, routes: R) -> (N::Output, R::Output) {
+    tokio::join!(native, routes)
 }
 
 async fn report_routes(
@@ -621,5 +639,93 @@ fn placeholder(route: ExecutionRoute, model_id: &str) -> ExecutionModel {
         confirmed_model_id: None,
         provenance: ExecutionModelProvenance::Configuration,
         readiness: ExecutionModelReadiness::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use tokio::sync::{mpsc, oneshot};
+
+    #[tokio::test]
+    async fn neither_branch_waits_for_the_other_to_finish() {
+        let (native, native_started) = oneshot::channel();
+        let (routes, routes_started) = oneshot::channel();
+        let discovery = parallel_sources(
+            async {
+                native.send(()).unwrap();
+                routes_started.await.unwrap();
+            },
+            async {
+                routes.send(()).unwrap();
+                native_started.await.unwrap();
+            },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(1), discovery)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn later_providers_finish_while_first_is_stalled() {
+        let count = MAX_PROVIDER_REQUESTS + 2;
+        let (release, wait) = oneshot::channel();
+        let mut wait = Some(wait);
+        let requests = (0..count).map(|id| {
+            let gate = wait.take();
+            async move {
+                if let Some(gate) = gate {
+                    gate.await.unwrap();
+                }
+                Some(vec![id])
+            }
+        });
+        let mut work = Box::pin(collect_providers(requests));
+        tokio::select! {
+            biased;
+            _ = &mut work => panic!("first provider is still blocked"),
+            () = std::future::ready(()) => {},
+        }
+        release.send(()).unwrap();
+        let models = work.await.unwrap();
+        assert_eq!(models.len(), count);
+        assert_eq!(models.last(), Some(&0));
+    }
+
+    #[tokio::test]
+    async fn closing_switcher_drops_active_requests_without_starting_queue() {
+        let (updates, receiver) = mpsc::channel(1);
+        let started = Cell::new(0);
+        let (guard, mut guards) = mpsc::channel::<()>(1);
+        let requests = (0..MAX_PROVIDER_REQUESTS + 3).map(|_| {
+            let held = guard.clone();
+            started.set(started.get() + 1);
+            async move {
+                let _held = held;
+                std::future::pending::<Option<Vec<()>>>().await
+            }
+        });
+        let mut discovery = Box::pin(while_open(&updates, async {
+            assert!(collect_providers(requests).await.is_some());
+        }));
+        tokio::select! {
+            biased;
+            () = &mut discovery => panic!("requests should be pending"),
+            () = std::future::ready(()) => {},
+        }
+        assert_eq!(started.get(), MAX_PROVIDER_REQUESTS);
+        drop(receiver);
+        tokio::select! {
+            biased;
+            () = discovery => {},
+            () = std::future::ready(()) => panic!("receiver close did not cancel discovery"),
+        }
+        drop(guard);
+        assert_eq!(
+            guards.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        );
+        assert_eq!(started.get(), MAX_PROVIDER_REQUESTS);
     }
 }
