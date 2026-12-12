@@ -17,6 +17,8 @@ pub mod compact;
 pub mod composer;
 #[cfg(feature = "diff-viewer")]
 pub mod diff_viewer;
+#[cfg(feature = "inline-text")]
+pub mod inline_text;
 #[cfg(feature = "permission")]
 pub mod permission;
 #[cfg(feature = "plugin-visual")]

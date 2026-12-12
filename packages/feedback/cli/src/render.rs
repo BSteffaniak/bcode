@@ -174,7 +174,9 @@ pub fn inbox(inbox: &Inbox<'_>, json: bool) -> Result<(), String> {
         if !resolved.is_empty() {
             println!();
         }
-        println!("Questions from triage; answer with `feedback answer <id> [-q N] <answer>`:");
+        println!(
+            "Questions from triage; `feedback answer <id>` asks each one (or pass `-q N <answer>`):"
+        );
         for item in questions {
             println!("  {}", line(item));
             for (number, question) in item.unanswered_questions().iter().enumerate() {
@@ -289,8 +291,8 @@ pub fn next_step(item: &FeedbackItem) -> Option<String> {
     let id = item.id;
     match item.status {
         FeedbackStatus::Open if !item.unanswered_questions().is_empty() => Some(format!(
-            "answer triage's questions with `feedback answer {id} [-q N] <answer>`, or start an \
-             agent now with `feedback fix {id}`"
+            "answer triage's questions with `feedback answer {id}` (it asks each one), or start \
+             an agent now with `feedback fix {id}`"
         )),
         FeedbackStatus::Open => Some(format!(
             "`feedback fix {id}` starts an agent that fixes it (`feedback investigate {id}` only \

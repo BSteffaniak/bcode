@@ -12,6 +12,7 @@ use bcode_feedback_models::{
     EditFeedbackRequest, Facet, FeedbackId, FeedbackItem, GetFeedbackRequest,
     MAX_ATTACHMENT_NAME_BYTES, NoteFeedbackRequest, Severity, TriageField, UpdateFeedbackRequest,
 };
+use bcode_tui_components::inline_text;
 use clap::{Args, ValueEnum};
 
 use crate::{parse_facet, render, text};
@@ -97,7 +98,8 @@ pub struct AnswerArgs {
     /// Print JSON.
     #[arg(long)]
     pub json: bool,
-    /// The answer; read from stdin when absent.
+    /// The answer. When absent in a terminal, the unanswered questions are shown and asked one
+    /// at a time; when stdin is piped, the answer is read from it.
     #[arg(trailing_var_arg = true)]
     pub text: Vec<String>,
 }
@@ -368,6 +370,9 @@ pub async fn resolve(client: &BcodeClient, args: ResolveArgs) -> Result<(), Stri
 }
 
 pub async fn answer(client: &BcodeClient, args: AnswerArgs) -> Result<(), String> {
+    if args.text.is_empty() && std::io::stdin().is_terminal() {
+        return answer_interactively(client, &args).await;
+    }
     let answer = text_or_stdin(&args.text)?;
     let item = feedback::answer(
         client,
@@ -381,6 +386,166 @@ pub async fn answer(client: &BcodeClient, args: AnswerArgs) -> Result<(), String
     .await
     .map_err(text)?;
     render::changed(&item, args.json)
+}
+
+/// `feedback answer <id>` in a terminal without an answer: show the item's unanswered questions
+/// (or the one `-q` picks) and ask for each answer in turn, then submit them, triaging again
+/// once, after the last.
+async fn answer_interactively(client: &BcodeClient, args: &AnswerArgs) -> Result<(), String> {
+    let item = feedback::get(client, &GetFeedbackRequest { id: args.id })
+        .await
+        .map_err(text)?;
+    let questions = item.unanswered_questions();
+    if questions.is_empty() {
+        return Err(format!("{} has no unanswered question", item.id));
+    }
+    let asked: Vec<usize> = match args.question {
+        None => (0..questions.len()).collect(),
+        Some(number) => vec![
+            usize::try_from(number)
+                .ok()
+                .and_then(|number| number.checked_sub(1))
+                .filter(|index| *index < questions.len())
+                .ok_or_else(|| {
+                    format!(
+                        "{} has {} unanswered question(s); -q takes 1 to {}",
+                        item.id,
+                        questions.len(),
+                        questions.len()
+                    )
+                })?,
+        ],
+    };
+    let heading = format!("{}  {}", item.id, item.headline());
+    let answers = if inline_text::supported() {
+        ask_inline(&heading, &questions, &asked)
+    } else {
+        println!("{heading}");
+        ask_questions(
+            &questions,
+            &asked,
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+        )
+        .map(Some)
+    }
+    .map_err(|error| format!("reading the answer: {error}"))?;
+    let Some(answers) = answers else {
+        println!("{}: cancelled, nothing saved", item.id);
+        return Ok(());
+    };
+    if answers.is_empty() {
+        println!("{}: nothing answered", item.id);
+        return Ok(());
+    }
+    // Answering removes a question from the unanswered list and renumbers the ones after it,
+    // so submit from the last question back. Only the final submission triages again.
+    let mut changed = None;
+    let last = answers.len() - 1;
+    for (position, (index, answer)) in answers.into_iter().rev().enumerate() {
+        let retriage = if position == last && !args.no_retriage {
+            None
+        } else {
+            Some(false)
+        };
+        changed = Some(
+            feedback::answer(
+                client,
+                &AnswerFeedbackRequest {
+                    id: item.id,
+                    question: u32::try_from(index + 1).ok(),
+                    answer,
+                    retriage,
+                },
+            )
+            .await
+            .map_err(text)?,
+        );
+    }
+    changed.map_or(Ok(()), |item| render::changed(&item, args.json))
+}
+
+/// Ask `questions[index]` for each of `asked` with BMUX's inline text input, one at a time.
+/// Esc (or an empty answer) skips a question; Ctrl-C returns `None`, saving nothing. Each answer
+/// is echoed under the questions so the scrollback keeps what was said.
+fn ask_inline(
+    heading: &str,
+    questions: &[&str],
+    asked: &[usize],
+) -> std::io::Result<Option<Vec<(usize, String)>>> {
+    let theme = inline_text::terminal_theme();
+    let mut answers = Vec::new();
+    for &index in asked {
+        let Some(question) = questions.get(index) else {
+            continue;
+        };
+        let question = format!("{}. {question}", index + 1);
+        let outcome = inline_text::ask(
+            &inline_text::InlineTextPrompt {
+                heading,
+                question: &question,
+                placeholder: "Your answer",
+                escape_label: "Skip",
+            },
+            &theme,
+        )?;
+        match outcome {
+            inline_text::InlineTextOutcome::Submitted(answer) => {
+                eprintln!("{question}\n  {}", answer.replace('\n', "\n  "));
+                answers.push((index, answer));
+            }
+            inline_text::InlineTextOutcome::Escaped => eprintln!("{question}\n  (skipped)"),
+            inline_text::InlineTextOutcome::Cancelled => return Ok(None),
+        }
+    }
+    Ok(Some(answers))
+}
+
+/// Ask `questions[index]` for each of `asked` on `output`, reading each answer from `input` up to
+/// an empty line. An empty answer skips the question. Returns the answered questions' indexes
+/// with their answers, in the order asked.
+fn ask_questions(
+    questions: &[&str],
+    asked: &[usize],
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> std::io::Result<Vec<(usize, String)>> {
+    writeln!(
+        output,
+        "Type each answer, then press Enter on an empty line. An empty answer skips the question; \
+         Ctrl-C cancels without saving."
+    )?;
+    let mut answers = Vec::new();
+    for &index in asked {
+        let Some(question) = questions.get(index) else {
+            continue;
+        };
+        writeln!(output, "\n{}. {question}", index + 1)?;
+        write!(output, "> ")?;
+        output.flush()?;
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\n', '\r']);
+            if trimmed.trim().is_empty() {
+                break;
+            }
+            lines.push(trimmed.to_owned());
+            write!(output, "> ")?;
+            output.flush()?;
+        }
+        let answer = lines.join("\n").trim().to_owned();
+        if answer.is_empty() {
+            writeln!(output, "(skipped)")?;
+        } else {
+            answers.push((index, answer));
+        }
+    }
+    Ok(answers)
 }
 
 pub async fn set(client: &BcodeClient, args: SetArgs) -> Result<(), String> {
@@ -550,4 +715,53 @@ fn write_private(path: &Path, contents: &str) -> Result<(), String> {
         .open(path)
         .and_then(|mut file| file.write_all(contents.as_bytes()))
         .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::ask_questions;
+
+    fn ask(questions: &[&str], asked: &[usize], typed: &str) -> (Vec<(usize, String)>, String) {
+        let mut output = Vec::new();
+        let answers = ask_questions(questions, asked, &mut typed.as_bytes(), &mut output)
+            .expect("in-memory io");
+        (answers, String::from_utf8(output).expect("utf-8"))
+    }
+
+    #[test]
+    fn each_question_is_shown_and_answered_up_to_an_empty_line() {
+        let (answers, shown) = ask(
+            &["Which way is it cut?", "What happened before?"],
+            &[0, 1],
+            "horizontally\n\nafter a resize\nof the split\n\n",
+        );
+        assert_eq!(
+            answers,
+            [
+                (0, "horizontally".to_owned()),
+                (1, "after a resize\nof the split".to_owned())
+            ]
+        );
+        assert!(shown.contains("1. Which way is it cut?"), "{shown}");
+        assert!(shown.contains("2. What happened before?"), "{shown}");
+        assert!(shown.contains("empty line"), "{shown}");
+    }
+
+    #[test]
+    fn an_empty_answer_skips_and_end_of_input_finishes() {
+        let (answers, shown) = ask(&["First?", "Second?", "Third?"], &[0, 1, 2], "\nonly two");
+        assert_eq!(answers, [(1, "only two".to_owned())]);
+        assert!(shown.contains("(skipped)"), "{shown}");
+        assert!(shown.contains("3. Third?"), "{shown}");
+    }
+
+    #[test]
+    fn a_chosen_question_keeps_its_number() {
+        let (answers, shown) = ask(&["First?", "Second?"], &[1], "yes\n\n");
+        assert_eq!(answers, [(1, "yes".to_owned())]);
+        assert!(
+            shown.contains("2. Second?") && !shown.contains("First?"),
+            "{shown}"
+        );
+    }
 }

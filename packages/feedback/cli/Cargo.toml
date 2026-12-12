@@ -19,6 +19,7 @@ bcode_client = { workspace = true }
 bcode_feedback_client = { workspace = true }
 bcode_feedback_models = { workspace = true }
 bcode_session_models = { workspace = true }
+bcode_tui_components = { workspace = true, features = ["inline-text"] }
 clap = { workspace = true, features = [
     "derive",
     "std",
