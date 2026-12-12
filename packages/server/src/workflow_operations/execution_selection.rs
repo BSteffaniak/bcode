@@ -44,6 +44,35 @@ fn inherited_account(
     Ok(context.account_reference.clone())
 }
 
+/// Recheck the provider target against the actual submission context, before child
+/// creation. A detached or changed caller must not turn an exact route into a default.
+pub(crate) fn check_submission(
+    resolved: &ResolvedExecutionModel,
+    runtime: Option<&crate::ClientRuntimeContext>,
+) -> Result<(), WorkflowStoreError> {
+    let ExecutionRoute::ModelProvider { provider_plugin_id } = &resolved.target.route else {
+        return Ok(());
+    };
+    let expected = resolved.target.account_reference.as_deref();
+    let actual = runtime.and_then(|context| context.provider_context.account_reference.as_deref());
+    if actual != expected {
+        return Err(invalid("workflow account changed before submission"));
+    }
+    if let Some(context) = runtime
+        && expected.is_some()
+    {
+        inherited_account(&context.provider_context, expected)?;
+        if context.selected_provider_plugin_id.as_ref() != Some(provider_plugin_id)
+            || context.effective_config_toml.is_none()
+        {
+            return Err(invalid(
+                "workflow account caller unavailable before submission",
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn plan_provider(
     state: &std::sync::Arc<crate::ServerState>,
     parent: bcode_session_models::SessionId,
@@ -59,7 +88,7 @@ async fn plan_provider(
 > {
     let runtime = crate::workflow_runtime_context(state, parent).await;
     let inherited =
-        crate::session_model_selection_with_runtime_context(state, parent, runtime).await;
+        crate::session_model_selection_with_runtime_context(state, parent, runtime.clone()).await;
     if inherited.provider_plugin_id.as_deref() != Some(provider_plugin_id) {
         return Err(invalid(
             "selected provider workflow requires an authenticated context for that provider",
@@ -71,17 +100,38 @@ async fn plan_provider(
         &inherited.provider_context,
         selection.account_reference.as_deref(),
     )?;
-    let list = crate::resolved_provider_models_view(
-        state,
-        Some(provider_plugin_id.to_owned()),
-        bcode_model::ModelListRequest {
-            provider_context: inherited.provider_context,
-            selected_model_id: inherited.model_id,
-        },
-        bcode_model_catalog::ModelListView::UserVisible,
-    )
-    .await
-    .map_err(|_| invalid("selected provider catalog unavailable"))?;
+    let list = if let Some(account) = account_reference.as_deref() {
+        // Account discovery must use the caller configuration, not the daemon catalog
+        // or a profile with a coincidentally matching display name.
+        let contents = runtime
+            .as_ref()
+            .and_then(|context| context.effective_config_toml.as_deref())
+            .ok_or_else(|| invalid("workflow account caller configuration unavailable"))?;
+        let config = bcode_config::decode_effective_config(contents)
+            .map_err(|_| invalid("workflow account caller configuration invalid"))?;
+        crate::provider_accounts::route(
+            state,
+            &config,
+            provider_plugin_id,
+            account,
+            Some(&selection.model_id),
+        )
+        .await
+        .map_err(|_| invalid("workflow account catalog unavailable"))?
+        .1
+    } else {
+        crate::resolved_provider_models_view(
+            state,
+            Some(provider_plugin_id.to_owned()),
+            bcode_model::ModelListRequest {
+                provider_context: inherited.provider_context,
+                selected_model_id: inherited.model_id,
+            },
+            bcode_model_catalog::ModelListView::UserVisible,
+        )
+        .await
+        .map_err(|_| invalid("selected provider catalog unavailable"))?
+    };
     let readiness = list
         .models
         .iter()
@@ -488,6 +538,35 @@ mod tests {
             provenance: ExecutionModelProvenance::HarnessDiscovery,
             readiness: ExecutionModelReadiness::Ready,
         }
+    }
+
+    #[test]
+    fn pinned_provider_rejects_missing_or_substituted_submission_account() {
+        let mut target = entry();
+        target.route = ExecutionRoute::ModelProvider {
+            provider_plugin_id: "provider".into(),
+        };
+        target.provenance = ExecutionModelProvenance::ProviderCatalog;
+        let configuration = WorkflowPromptConfiguration::preserve_input("build", "task")
+            .with_execution_model_selection(ExecutionModelSelection {
+                model_id: target.model.model_id.clone(),
+                route: Some(target.route.clone()),
+                account_reference: target.account_reference.clone(),
+            });
+        let resolved = resolve(&configuration, &[target]).unwrap().unwrap();
+        assert!(check_submission(&resolved, None).is_err());
+        let mut context = crate::ClientRuntimeContext {
+            selected_provider_plugin_id: Some("provider".into()),
+            effective_config_toml: Some(Box::new(String::new())),
+            ..Default::default()
+        };
+        context.provider_context.account_reference = Some("different".into());
+        assert!(check_submission(&resolved, Some(&context)).is_err());
+        context
+            .provider_context
+            .account_reference
+            .clone_from(&resolved.target.account_reference);
+        assert!(check_submission(&resolved, Some(&context)).is_ok());
     }
 
     #[test]

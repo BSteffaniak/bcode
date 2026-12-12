@@ -45296,6 +45296,12 @@ where
         None => parent_session_id,
     };
     let workflow_runtime_context = workflow_runtime_context(state, parent_session_id).await;
+    if let Some((resolved, None)) = &selected_execution {
+        workflow_operations::execution_selection::check_submission(
+            resolved,
+            workflow_runtime_context.as_ref(),
+        )?;
+    }
     let provenance = ExecutionSessionProvenance {
         version: bcode_session_models::EXECUTION_SESSION_PROVENANCE_VERSION,
         owner: "bcode.workflow".to_string(),
