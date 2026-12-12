@@ -576,8 +576,12 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let _ownership = self.store.acquire(owner).await?;
         let session = self.store.load(owner).await?;
-        let interruption_supported =
-            session.capabilities.interrupt.support == HarnessSupportLevel::Supported;
+        // The plugin enforces native constraints (e.g. a retained active turn).
+        // Permission to send an interrupt does not imply settlement.
+        let interruption_supported = matches!(
+            session.capabilities.interrupt.support,
+            HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained
+        );
         let target = session.target.ok_or(ManagedHarnessError::Conflict)?;
         let (_, request) = self
             .request(

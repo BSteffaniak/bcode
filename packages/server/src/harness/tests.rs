@@ -124,7 +124,11 @@ impl Store {
                 assistance: cap.clone(),
                 interrupt: HarnessCapability {
                     support: self.interrupt_support,
-                    constraints: vec![],
+                    constraints: if self.interrupt_support == HarnessSupportLevel::Constrained {
+                        vec!["Acknowledgement is not settlement".into()]
+                    } else {
+                        vec![]
+                    },
                 },
                 authoritative_settlement: cap.clone(),
                 background_continuation: cap.clone(),
@@ -618,46 +622,57 @@ async fn stale_owner_and_generation_do_not_reach_native_transport() {
 }
 
 #[tokio::test]
-async fn unsupported_interrupt_still_revokes_assistance_without_claim_or_native_ack() {
-    let mut store = Store::new();
-    store.interrupt_support = HarnessSupportLevel::Unsupported;
-    let owner = store.owner.clone();
-    let native = LostAck::default();
-    let runtime = ManagedHarnessRuntime::new(store.clone(), native.clone());
-    assert_eq!(
-        runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
-        ManagedHarnessError::Unsupported
-    );
-    assert_eq!(store.revocations.load(Ordering::SeqCst), 1);
-    assert!(store.claims.lock().unwrap().is_empty());
-    assert_eq!(native.0.load(Ordering::SeqCst), 0);
-    let mut stale = owner;
-    stale.generation += 1;
-    assert_eq!(
-        runtime
-            .cancel(&stale, "cancel-stale".into())
-            .await
-            .unwrap_err(),
-        ManagedHarnessError::StaleOwner
-    );
-    assert_eq!(store.revocations.load(Ordering::SeqCst), 1);
+async fn unavailable_interrupt_still_revokes_assistance_without_claim_or_native_ack() {
+    for support in [
+        HarnessSupportLevel::Unsupported,
+        HarnessSupportLevel::Unknown,
+    ] {
+        let mut store = Store::new();
+        store.interrupt_support = support;
+        let owner = store.owner.clone();
+        let native = LostAck::default();
+        let runtime = ManagedHarnessRuntime::new(store.clone(), native.clone());
+        assert_eq!(
+            runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
+            ManagedHarnessError::Unsupported
+        );
+        assert_eq!(store.revocations.load(Ordering::SeqCst), 1);
+        assert!(store.claims.lock().unwrap().is_empty());
+        assert_eq!(native.0.load(Ordering::SeqCst), 0);
+        let mut stale = owner;
+        stale.generation += 1;
+        assert_eq!(
+            runtime
+                .cancel(&stale, "cancel-stale".into())
+                .await
+                .unwrap_err(),
+            ManagedHarnessError::StaleOwner
+        );
+        assert_eq!(store.revocations.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]
 async fn interruption_uncertainty_does_not_become_settlement_or_repeat_signal() {
-    let store = Store::new();
-    let owner = store.owner.clone();
-    let native = LostAck::default();
-    let runtime = ManagedHarnessRuntime::new(store, native.clone());
-    assert_eq!(
-        runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
-        ManagedHarnessError::Uncertain
-    );
-    assert_eq!(
-        runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
-        ManagedHarnessError::Uncertain
-    );
-    assert_eq!(native.0.load(Ordering::SeqCst), 1);
+    for support in [
+        HarnessSupportLevel::Supported,
+        HarnessSupportLevel::Constrained,
+    ] {
+        let mut store = Store::new();
+        store.interrupt_support = support;
+        let owner = store.owner.clone();
+        let native = LostAck::default();
+        let runtime = ManagedHarnessRuntime::new(store, native.clone());
+        assert_eq!(
+            runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
+            ManagedHarnessError::Uncertain
+        );
+        assert_eq!(
+            runtime.cancel(&owner, "cancel".into()).await.unwrap_err(),
+            ManagedHarnessError::Uncertain
+        );
+        assert_eq!(native.0.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[derive(Clone)]
