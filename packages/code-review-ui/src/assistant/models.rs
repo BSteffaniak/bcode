@@ -123,7 +123,11 @@ impl ModelState {
         let known = self.session(session)?;
         let catalog = self.listed()?;
         let provider = known.model.provider.as_deref();
-        let listed = |id: &str| catalog.find(provider, id).is_some();
+        let listed = |id: &str| {
+            catalog
+                .find_account(provider, id, known.model.account_reference.as_deref())
+                .is_some()
+        };
         if listed(&known.model.model_id) || known.requested.as_deref().is_some_and(listed) {
             return None;
         }
@@ -148,11 +152,13 @@ impl ModelState {
     #[must_use]
     pub fn runs(&self, session: &str, option: &ModelOption) -> bool {
         self.session(session).is_some_and(|known| {
-            option.is(known.model.provider.as_deref(), &known.model.model_id)
-                || known
-                    .requested
-                    .as_deref()
-                    .is_some_and(|requested| option.is(known.model.provider.as_deref(), requested))
+            option.same_target(&known.model)
+                || (option.provider == known.model.provider
+                    && option.account_reference == known.model.account_reference
+                    && known
+                        .requested
+                        .as_deref()
+                        .is_some_and(|requested| option.model_id == requested))
         })
     }
 
@@ -178,10 +184,17 @@ impl ModelState {
         let model = settings.model_id.as_deref()?;
         Some(
             self.listed()
-                .and_then(|catalog| catalog.find(settings.provider_plugin_id.as_deref(), model))
+                .and_then(|catalog| {
+                    catalog.find_account(
+                        settings.provider_plugin_id.as_deref(),
+                        model,
+                        settings.account_reference.as_deref(),
+                    )
+                })
                 .cloned()
                 .unwrap_or_else(|| ModelOption {
                     provider: settings.provider_plugin_id.clone(),
+                    account_reference: settings.account_reference.clone(),
                     model_id: model.to_owned(),
                     display_name: model.to_owned(),
                     ..ModelOption::default()
@@ -221,9 +234,9 @@ impl ModelState {
             .map(|model| model.model.clone())
             .filter(|model| {
                 self.default_model().is_some()
-                    || !self.bcode_default().is_some_and(|default| {
-                        default.is(model.provider.as_deref(), &model.model_id)
-                    })
+                    || !self
+                        .bcode_default()
+                        .is_some_and(|default| default.same_target(model))
             })
             .or_else(|| self.default_model());
         chosen.map_or_else(
@@ -292,8 +305,7 @@ pub fn default_with_effort(
     effort: String,
 ) -> ReviewAssistantSettings {
     let follows_bcode = current.model_id.is_none()
-        && bcode_default
-            .is_some_and(|default| default.is(model.provider.as_deref(), &model.model_id));
+        && bcode_default.is_some_and(|default| default.same_target(model));
     let (provider_plugin_id, model_id) = if follows_bcode {
         (None, None)
     } else {
@@ -301,6 +313,11 @@ pub fn default_with_effort(
     };
     ReviewAssistantSettings {
         provider_plugin_id,
+        account_reference: if follows_bcode {
+            None
+        } else {
+            model.account_reference.clone()
+        },
         model_id,
         effort: Some(effort),
         ..current.clone()
@@ -363,13 +380,19 @@ pub async fn apply_default(
     repo: PathBuf,
     session: &str,
 ) -> Result<(), String> {
-    let settings = load_default(services, repo).await.unwrap_or_default();
+    let settings = load_default(services, repo).await?;
+    if settings.account_reference.is_some()
+        && (settings.provider_plugin_id.is_none() || settings.model_id.is_none())
+    {
+        return Err("incomplete review account selection".into());
+    }
     let host = services.host();
     if let Some(model) = settings.model_id.clone() {
         host.set_session_model(
             session.to_owned(),
             settings.provider_plugin_id.clone(),
             model,
+            settings.account_reference.clone(),
         )
         .await
         .map_err(|error| {

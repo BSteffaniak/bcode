@@ -1296,9 +1296,7 @@ async fn ask_in_session(
         .await
         .map_err(|error| error.message)?;
     crate::bypass::start_session(services, &session, crate::bypass::AgentKind::Guide).await;
-    drop(
-        crate::assistant::models::apply_default(services, scope.repo_path.clone(), &session).await,
-    );
+    crate::assistant::models::apply_default(services, scope.repo_path.clone(), &session).await?;
     services
         .call(bcode_code_review_models::BindReviewAssistantRequest {
             repo_path: scope.repo_path.clone(),

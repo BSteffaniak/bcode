@@ -1708,6 +1708,7 @@ impl Assistant {
                     crate::bypass::AgentKind::Assistant,
                 )
                 .await;
+                super::models::apply_default(&services, repo.clone(), &session).await?;
                 push(
                     &inbox,
                     Done::Created {
@@ -1715,20 +1716,6 @@ impl Assistant {
                         session: session.clone(),
                     },
                 );
-                // The app default applies before the first message; a refused model leaves
-                // Bcode's default and says why.
-                if let Err(error) =
-                    super::models::apply_default(&services, repo.clone(), &session).await
-                {
-                    push(
-                        &inbox,
-                        Done::Chosen {
-                            session: Some(session.clone()),
-                            default: None,
-                            result: Err(error),
-                        },
-                    );
-                }
                 if let Some(mut binding) = template {
                     binding.session_id.clone_from(&session);
                     services
@@ -3408,7 +3395,7 @@ impl Assistant {
             }
             _ => current
                 .as_ref()
-                .is_some_and(|current| current.is(model.provider.as_deref(), &model.model_id)),
+                .is_some_and(|current| current.same_target(model)),
         };
         let mut entries = Vec::new();
         if let Some(error) = session
@@ -3515,6 +3502,7 @@ impl Assistant {
             bcode_code_review_models::ReviewAssistantSettings::default,
             |choice| bcode_code_review_models::ReviewAssistantSettings {
                 provider_plugin_id: choice.provider.clone(),
+                account_reference: choice.account_reference.clone(),
                 model_id: Some(choice.model_id.clone()),
                 effort: effort.clone(),
                 updated_at_ms: 0,
@@ -3535,6 +3523,7 @@ impl Assistant {
                         session.clone(),
                         model.provider.clone(),
                         model.model_id.clone(),
+                        model.account_reference.clone(),
                     )
                     .await
                     .map_err(|error| {

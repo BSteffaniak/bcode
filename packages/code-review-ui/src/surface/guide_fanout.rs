@@ -1831,7 +1831,11 @@ async fn prepare(
     let price = match &model {
         Some(model) => host.model_catalog().await.ok().and_then(|catalog| {
             catalog
-                .find(model.model.provider.as_deref(), &model.model.model_id)
+                .find_account(
+                    model.model.provider.as_deref(),
+                    &model.model.model_id,
+                    model.model.account_reference.as_deref(),
+                )
                 .and_then(|option| option.price.clone())
                 .or_else(|| model.model.price.clone())
         }),
@@ -2451,27 +2455,30 @@ async fn spawn_child(
     context: Vec<ContextBlock>,
 ) -> Result<String, String> {
     let host = services.host();
-    let model = host.session_model(parent.to_owned()).await.ok();
+    let model = host
+        .session_model(parent.to_owned())
+        .await
+        .map_err(|error| error.message)?;
+    if model.model.model_id.is_empty() {
+        return Err("parent model unavailable for fan-out".into());
+    }
     let child = host
         .create_child_session(parent.to_owned(), title, repo.to_path_buf())
         .await
         .map_err(|error| error.message)?;
     crate::bypass::start_session(services, &child, crate::bypass::AgentKind::Guide).await;
-    if let Some(model) = model {
-        let id = model
-            .requested
-            .clone()
-            .unwrap_or_else(|| model.model.model_id.clone());
-        if !id.is_empty() {
-            host.set_session_model(child.clone(), model.model.provider.clone(), id)
-                .await
-                .map_err(|error| error.message)?;
-        }
-        if model.effort.is_some() {
-            host.set_session_reasoning(child.clone(), model.effort)
-                .await
-                .map_err(|error| error.message)?;
-        }
+    host.set_session_model(
+        child.clone(),
+        model.model.provider,
+        model.model.model_id,
+        model.model.account_reference,
+    )
+    .await
+    .map_err(|error| error.message)?;
+    if model.effort.is_some() {
+        host.set_session_reasoning(child.clone(), model.effort)
+            .await
+            .map_err(|error| error.message)?;
     }
     services
         .call(BindReviewAssistantRequest {

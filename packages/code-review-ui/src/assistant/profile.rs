@@ -399,6 +399,7 @@ impl AssistantConfig {
         };
         bcode_code_review_models::ReviewAssistantSettings {
             provider_plugin_id: provider,
+            account_reference: None,
             model_id: model,
             effort: self.effort.clone(),
             updated_at_ms: 0,

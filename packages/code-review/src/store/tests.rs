@@ -2053,6 +2053,7 @@ fn assistant_settings_are_one_record_shared_by_every_repository_of_the_store() {
         bcode_code_review_models::SaveReviewAssistantSettingsRequest {
             repo_path: first.clone(),
             settings: bcode_code_review_models::ReviewAssistantSettings {
+                account_reference: Some("work".into()),
                 provider_plugin_id: Some("bcode.fake-provider".to_owned()),
                 model_id: Some("fake-echo".to_owned()),
                 effort: Some("high".to_owned()),

@@ -348,6 +348,9 @@ pub const OP_REVIEW_ASSISTANT_SETTINGS_SAVE: &str = "review.assistant.settings.s
 /// card sessions: the latest choice made anywhere in the app. One record per review store.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewAssistantSettings {
+    /// Opaque account reference for this provider and model, not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_reference: Option<String>,
     /// Model-provider plugin of the model; Bcode's default provider when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_plugin_id: Option<String>,
@@ -366,7 +369,7 @@ impl ReviewAssistantSettings {
     /// Whether the record chooses nothing (Bcode's default model and its default effort).
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.model_id.is_none() && self.effort.is_none()
+        self.account_reference.is_none() && self.model_id.is_none() && self.effort.is_none()
     }
 }
 

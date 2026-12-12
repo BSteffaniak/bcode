@@ -60,8 +60,9 @@ fn conversation(setup: &mut Setup) -> String {
         .block_on(crate::host::ReviewHost::set_session_model(
             host.as_ref(),
             session.clone(),
-            None,
+            Some("bcode.fake-provider".into()),
             PARENT_MODEL.to_owned(),
+            Some("review-work".into()),
         ))
         .expect("model");
     runtime
@@ -276,6 +277,10 @@ fn children_write_only_their_areas_one_at_a_time_and_the_conversation_synthesize
                 .contains(&format!("submit {child} {PARENT_MODEL} {PARENT_EFFORT}")),
             "the child runs the conversation's model and effort: {:?}",
             host.model_log()
+        );
+        assert_eq!(
+            host.session_choice(&child).account_reference.as_deref(),
+            Some("review-work")
         );
         let bound = setup.binding(&child).expect("the child is bound");
         assert_eq!(
@@ -635,7 +640,13 @@ fn a_stack_of_three_layers_gets_one_layer_guide_each_linked_from_the_stack_guide
     );
     let mut scenario = resume(&fixture, &backend, &workspace.id);
     let host = backend.host();
-    host.set_model_catalog(Ok(crate::host::ModelCatalog::default()));
+    host.set_model_catalog(Ok(crate::host::ModelCatalog {
+        default: Some(Ok(crate::host::ModelOption {
+            model_id: PARENT_MODEL.into(),
+            ..Default::default()
+        })),
+        providers: Vec::new(),
+    }));
     scenario.key("ctrl+k");
     settled(&mut scenario);
     scenario.paste("Hello");
@@ -1765,7 +1776,13 @@ fn a_second_fan_out_reuses_unchanged_layer_guides_and_synthesis_reads_them_in_on
     );
     let mut scenario = resume(&fixture, &backend, &workspace.id);
     let host = backend.host();
-    host.set_model_catalog(Ok(crate::host::ModelCatalog::default()));
+    host.set_model_catalog(Ok(crate::host::ModelCatalog {
+        default: Some(Ok(crate::host::ModelOption {
+            model_id: PARENT_MODEL.into(),
+            ..Default::default()
+        })),
+        providers: Vec::new(),
+    }));
     scenario.key("ctrl+k");
     settled(&mut scenario);
     scenario.paste("Hello");

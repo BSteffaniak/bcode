@@ -629,7 +629,6 @@ pub async fn ask(
         bypass,
     } = question;
     let follow_up = exchange.session_id.clone();
-    let mut refused = None;
     let linked = async {
         if let Some(session) = follow_up {
             services
@@ -654,7 +653,8 @@ pub async fn ask(
             .map_err(|error| error.message)?;
         crate::bypass::start_question(&services, &session, bypass).await;
         // The app default applies before the question; the card says why Bcode refused one.
-        refused = refused_default(&services, scope.repo_path.clone(), &session).await;
+        crate::assistant::models::apply_default(&services, scope.repo_path.clone(), &session)
+            .await?;
         services
             .call(bcode_code_review_models::BindReviewAssistantRequest {
                 repo_path: scope.repo_path.clone(),
@@ -687,7 +687,7 @@ pub async fn ask(
         Ok(session) => {
             exchange.session_id = Some(session);
             exchange.status = ReviewAiExchangeStatus::Linked;
-            exchange.error = refused;
+            exchange.error = None;
             exchange.updated_at_ms = now_ms;
             save(exchange.clone())
                 .await
@@ -701,18 +701,6 @@ pub async fn ask(
             Err(Box::new((recorded, error)))
         }
     }
-}
-
-/// Give the new card session `session` the app default; why Bcode refused it, when it did.
-async fn refused_default(
-    services: &ReviewServices,
-    repo: PathBuf,
-    session: &str,
-) -> Option<String> {
-    crate::assistant::models::apply_default(services, repo, session)
-        .await
-        .err()
-        .map(|error| format!("{error}; this question runs Bcode's default"))
 }
 
 /// Phase of a linked session's answer.

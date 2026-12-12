@@ -24,6 +24,7 @@ const PROVIDER: &str = "bcode.fake-provider";
 
 fn model(id: &str, name: &str, efforts: &[&str], default: Option<&str>) -> ModelOption {
     ModelOption {
+        account_reference: None,
         provider: Some(PROVIDER.to_owned()),
         provider_name: Some("Fake provider".to_owned()),
         model_id: id.to_owned(),
@@ -981,8 +982,16 @@ fn a_card_whose_default_bcode_refuses_says_why() {
         .backend
         .host()
         .refuse_model("fake-smart", "not allowed for this account");
-    ask_at_a_line(&mut setup, "why this line?");
+    to_a_line(&mut setup);
+    setup.scenario.key("a");
+    setup.settle();
+    setup.scenario.paste("why this line?");
+    setup.scenario.key("enter");
     let screen = setup.settle();
+    assert!(
+        setup.backend.host().messages().is_empty(),
+        "no default-account retry"
+    );
     assert!(
         screen.contains("not allowed for this account"),
         "{}",
@@ -1444,4 +1453,32 @@ fn title_row(screen: &crate::testing::harness::Screen) -> u16 {
         || panic!("no assistant title:\n{}", screen.text()),
         |at| at.y,
     )
+}
+
+#[test]
+fn same_model_on_another_account_remains_distinct_through_card_creation() {
+    let mut setup = setup(160, 44, true);
+    let mut listed = catalog();
+    let mut work = model("fake-echo", "Workspace echo", &[], None);
+    work.account_reference = Some("work".into());
+    listed.providers[0]
+        .models
+        .as_mut()
+        .unwrap()
+        .push(work.clone());
+    let ordinary = listed.find(Some(PROVIDER), "fake-echo").unwrap();
+    assert!(!ordinary.same_target(&work));
+    assert!(
+        listed
+            .find_account(Some(PROVIDER), "fake-echo", Some("foreign"))
+            .is_none()
+    );
+    assert!(listed.find(None, "fake-echo").is_none());
+    setup.backend.host().set_model_catalog(Ok(listed));
+    choose_default(&mut setup, "workspace");
+    let card = ask_at_a_line(&mut setup, "which account?");
+    let choice = setup.backend.host().session_choice(&card);
+    assert_eq!(choice.account_reference.as_deref(), Some("work"));
+    assert_eq!(choice.provider.as_deref(), Some(PROVIDER));
+    assert_eq!(choice.model.as_deref(), Some("fake-echo"));
 }

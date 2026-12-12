@@ -179,6 +179,8 @@ pub struct TurnRequest {
 /// A model Bcode offers, as the review app lists it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ModelOption {
+    /// Exact account from daemon discovery or session status. None means ordinary routing.
+    pub account_reference: Option<String>,
     /// Model-provider plugin serving it; Bcode's default provider when `None`.
     pub provider: Option<String>,
     /// Display name of the provider, when known.
@@ -198,13 +200,12 @@ pub struct ModelOption {
 }
 
 impl ModelOption {
-    /// Whether this option is `provider`'s `model_id` (a missing provider matches any).
+    /// Compare normalized identities, never display labels or an implicit provider wildcard.
     #[must_use]
-    pub fn is(&self, provider: Option<&str>, model_id: &str) -> bool {
-        self.model_id == model_id
-            && (provider.is_none()
-                || self.provider.is_none()
-                || self.provider.as_deref() == provider)
+    pub fn same_target(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.account_reference == other.account_reference
+            && self.model_id == other.model_id
     }
 }
 
@@ -232,17 +233,39 @@ impl ModelCatalog {
     /// The listed option for `provider`'s `model_id`, when listed.
     #[must_use]
     pub fn find(&self, provider: Option<&str>, model_id: &str) -> Option<&ModelOption> {
-        self.providers
+        self.find_account(provider, model_id, None)
+    }
+
+    /// Look up display metadata only for the exact normalized target. Never infer a
+    /// provider from catalog order when a saved choice follows the application default.
+    pub fn find_account(
+        &self,
+        provider: Option<&str>,
+        model_id: &str,
+        account: Option<&str>,
+    ) -> Option<&ModelOption> {
+        let matches = |option: &ModelOption| {
+            option.provider.as_deref() == provider
+                && option.model_id == model_id
+                && option.account_reference.as_deref() == account
+        };
+        let mut options = self
+            .providers
             .iter()
             .filter_map(|listed| listed.models.as_ref().ok())
             .flatten()
-            .find(|option| option.is(provider, model_id))
-            .or_else(|| {
-                self.default
-                    .as_ref()
-                    .and_then(|default| default.as_ref().ok())
-                    .filter(|option| option.is(provider, model_id))
-            })
+            .filter(|option| matches(option));
+        let first = options.next();
+        if options.next().is_some() {
+            return None;
+        }
+        first.or_else(|| {
+            self.default
+                .as_ref()?
+                .as_ref()
+                .ok()
+                .filter(|option| matches(option))
+        })
     }
 }
 
@@ -509,8 +532,9 @@ pub trait ReviewHost: Send + Sync {
         session_id: String,
         provider: Option<String>,
         model_id: String,
+        account_reference: Option<String>,
     ) -> HostFuture<()> {
-        let _ = (session_id, provider, model_id);
+        let _ = (session_id, provider, model_id, account_reference);
         Box::pin(async { Err(HostError::failed("this host cannot choose models")) })
     }
 
@@ -911,6 +935,7 @@ fn model_option_of_info(
     provider_name: &str,
 ) -> ModelOption {
     ModelOption {
+        account_reference: None,
         provider: Some(provider.to_owned()),
         provider_name: Some(provider_name.to_owned()),
         model_id: model.model_id.clone(),
@@ -938,6 +963,7 @@ fn model_option_of_status(status: &bcode_model::SessionModelStatus) -> ModelOpti
         .or_else(|| status.model_id.clone())
         .unwrap_or_default();
     ModelOption {
+        account_reference: status.account_reference.clone(),
         provider: status.provider_plugin_id.clone(),
         provider_name: None,
         display_name: status
@@ -1236,6 +1262,40 @@ impl ReviewHost for StandaloneHost {
                     models,
                 });
             }
+            match tokio::time::timeout(MODEL_LIST_TIMEOUT, client.provider_account_models()).await {
+                Ok(Ok(accounts)) => {
+                    for account in accounts {
+                        let provider = account.provider_plugin_id;
+                        let name = account.display_name;
+                        let models = account
+                            .models
+                            .models
+                            .iter()
+                            .filter(|model| {
+                                model.visibility == bcode_model::ModelVisibility::Visible
+                            })
+                            .map(|info| {
+                                let mut option = model_option_of_info(info, &provider, &name);
+                                option.account_reference = Some(account.account_reference.clone());
+                                option
+                            })
+                            .collect();
+                        listed.push(ProviderModels {
+                            provider,
+                            name,
+                            models: Ok(models),
+                        });
+                    }
+                }
+                failure => listed.push(ProviderModels {
+                    provider: String::new(),
+                    name: "Provider accounts".into(),
+                    models: Err(match failure {
+                        Ok(Err(error)) => bcode.failure(&error).message,
+                        _ => "account discovery timed out".into(),
+                    }),
+                }),
+            }
             Ok(ModelCatalog {
                 default,
                 providers: listed,
@@ -1266,16 +1326,21 @@ impl ReviewHost for StandaloneHost {
         session_id: String,
         provider: Option<String>,
         model_id: String,
+        account_reference: Option<String>,
     ) -> HostFuture<()> {
         let bcode = Arc::clone(&self.bcode);
         Box::pin(async move {
             let id = parse_session(&session_id)?;
-            bcode
-                .client()
-                .await?
-                .set_session_model(id, provider, model_id)
-                .await
-                .map_err(|error| bcode.failure(&error))
+            let client = bcode.client().await?;
+            match account_reference {
+                Some(account) => {
+                    client
+                        .set_session_model_with_account(id, provider, model_id, account)
+                        .await
+                }
+                None => client.set_session_model(id, provider, model_id).await,
+            }
+            .map_err(|error| bcode.failure(&error))
         })
     }
 

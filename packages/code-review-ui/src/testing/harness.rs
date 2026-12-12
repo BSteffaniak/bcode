@@ -125,6 +125,8 @@ pub struct ScriptedHost {
 /// A session's model choice in the fake daemon.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionChoice {
+    /// Exact account, when selected.
+    pub account_reference: Option<String>,
     /// Chosen provider.
     pub provider: Option<String>,
     /// Chosen model; Bcode's default when `None`.
@@ -1019,10 +1021,15 @@ impl ReviewHost for ScriptedHost {
             // Like Bcode, the session runs the resolved id it was given, listed or not.
             let model = match &resolved {
                 Some(model) => catalog
-                    .find(choice.provider.as_deref(), model)
+                    .find_account(
+                        choice.provider.as_deref(),
+                        model,
+                        choice.account_reference.as_deref(),
+                    )
                     .cloned()
                     .unwrap_or_else(|| crate::host::ModelOption {
                         provider: choice.provider.clone(),
+                        account_reference: choice.account_reference.clone(),
                         model_id: model.clone(),
                         display_name: model.clone(),
                         ..crate::host::ModelOption::default()
@@ -1042,6 +1049,7 @@ impl ReviewHost for ScriptedHost {
         session_id: String,
         provider: Option<String>,
         model_id: String,
+        account_reference: Option<String>,
     ) -> HostFuture<()> {
         let refused = self
             .refused_models
@@ -1056,6 +1064,7 @@ impl ReviewHost for ScriptedHost {
         let mut models = self.session_models.lock().expect("models lock");
         let choice = models.entry(session_id).or_default();
         choice.provider = provider;
+        choice.account_reference = account_reference;
         choice.model = Some(model_id);
         drop(models);
         Box::pin(async { Ok(()) })
