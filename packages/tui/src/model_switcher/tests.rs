@@ -361,7 +361,10 @@ fn explicit_route_survives_filter_edits_and_clearing_search() {
 
 #[test]
 fn replaced_source_cannot_transfer_selection_through_a_reused_index() {
-    let mut switcher = switcher(None, ModelChoices::default());
+    let mut switcher =
+        ModelSwitcher::new(CurrentChoice::default(), ModelChoices::default(), keymap());
+    switcher.apply(native_update());
+    switcher.apply(provider_update());
     switcher.key(key(KeyCode::Down));
     let mut update = native_update();
     update.entries.truncate(1);
@@ -465,6 +468,60 @@ fn wide_layout_shows_details_and_mouse_selects_then_uses() {
         switcher.mouse(&click(column, haiku), &theme),
         Outcome::Choose(choice) if choice.entry.model.model.model_id == "haiku"
     ));
+}
+
+#[test]
+fn browse_distinguishes_route_access_and_explains_empty_search() {
+    let mut switcher = switcher(Some("opus"), ModelChoices::default());
+    let (rows, _) = paint(&mut switcher, 140, 40);
+    let current = &rows[usize::from(row_of(&rows, "Opus 5.5"))];
+    assert!(
+        current.contains("Claude Code") && current.contains("On use"),
+        "{current}"
+    );
+    let text = rows.join("\n");
+    assert!(
+        text.contains("Confirmed") && text.contains("Unavailable"),
+        "{text}"
+    );
+    switcher.paste("zzzzzzzzzzzzzz");
+    for width in [70, 140] {
+        let text = paint(&mut switcher, width, 32).0.join("\n");
+        assert!(
+            text.contains("0 matches") && text.contains("Clear search"),
+            "{text}"
+        );
+    }
+    assert_eq!(switcher.key(key(KeyCode::Enter)), Outcome::Ignored);
+}
+
+#[test]
+fn long_unicode_source_keeps_access_visible_across_resize() {
+    let mut switcher = switcher(None, ModelChoices::default());
+    let mut update = provider_update();
+    update.source.title = "研究🧭é".repeat(40);
+    switcher.apply(update);
+    switcher.paste("gpt");
+    for width in [140, 70, 140] {
+        let rows = paint(&mut switcher, width, 30).0;
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("GPT-5.5") && row.contains("Confirmed")),
+            "{rows:?}"
+        );
+        assert_eq!(switcher.active_entry().unwrap().title(), "GPT-5.5");
+    }
+}
+
+#[test]
+fn same_model_on_another_provider_does_not_inherit_current_effort() {
+    let mut switcher = switcher(Some("gpt-5.5"), ModelChoices::default());
+    switcher.set_current_effort(Some("high".into()));
+    type_text(&mut switcher, "gpt");
+    let Outcome::Choose(choice) = switcher.key(key(KeyCode::Enter)) else {
+        panic!("provider model should be selectable");
+    };
+    assert_eq!(choice.effort.as_deref(), Some("medium"));
 }
 
 #[test]

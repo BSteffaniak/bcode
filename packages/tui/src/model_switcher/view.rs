@@ -107,8 +107,8 @@ impl SwitcherTheme {
 
     fn readiness(&self, readiness: &Readiness) -> Span {
         match readiness {
-            Readiness::Confirmed => Span::styled("✓", self.component.success),
-            Readiness::Available => Span::styled("✓", self.component.muted),
+            Readiness::Confirmed => Span::styled("Confirmed", self.component.success),
+            Readiness::Available => Span::styled("On use", self.component.muted),
             Readiness::Action { fix, .. } => Span::styled(
                 match fix {
                     Fix::Connect => "Connect ›",
@@ -117,7 +117,7 @@ impl SwitcherTheme {
                 },
                 self.component.warning,
             ),
-            Readiness::Unavailable(_) => Span::styled("✕", self.component.error),
+            Readiness::Unavailable(_) => Span::styled("Unavailable", self.component.error),
         }
     }
 }
@@ -282,6 +282,7 @@ fn list_items(
 ) -> (Vec<SelectableListItem>, Vec<String>) {
     let mut items = Vec::new();
     let mut ids = Vec::new();
+    let sources = source_index(switcher);
     let spinner = spinner_glyph(switcher.started.elapsed());
     for (index, row) in switcher.rows.iter().enumerate() {
         match row {
@@ -325,7 +326,14 @@ fn list_items(
                 favorite,
             } => {
                 let entry = &switcher.inventory.entries()[*entry];
-                items.push(choice_item(id, entry, *current, *favorite, theme));
+                items.push(choice_item(
+                    id,
+                    entry,
+                    compare_source(&sources, entry),
+                    *current,
+                    *favorite,
+                    theme,
+                ));
                 ids.push(id.clone());
             }
         }
@@ -336,6 +344,7 @@ fn list_items(
 fn choice_item(
     id: &str,
     entry: &Entry,
+    route: String,
     current: bool,
     favorite: bool,
     theme: &SwitcherTheme,
@@ -353,17 +362,17 @@ fn choice_item(
         theme.text()
     };
     let mut spans = vec![marker, Span::styled(entry.title().to_owned(), title_style)];
+    if !route.is_empty() && !matches!(entry.access, Access::Connect(_) | Access::Setup { .. }) {
+        spans.push(Span::styled(format!(" · {route}"), theme.muted()));
+    }
     if let Some(identifier) = entry.identifier() {
         spans.push(Span::styled(format!("  {identifier}"), theme.muted()));
     }
-    let mut trailing = Vec::new();
     if let Some(summary) = entry.summary() {
-        trailing.push(Span::styled(summary, theme.muted()));
-        trailing.push(Span::raw("  "));
+        spans.push(Span::styled(format!("  {summary}"), theme.muted()));
     }
-    trailing.push(theme.readiness(&entry.readiness));
     SelectableListItem::rich(id.to_owned(), Line::from_spans(spans)).trailing(
-        Line::from_spans(trailing),
+        Line::from_spans(vec![theme.readiness(&entry.readiness)]),
         TrailingPlacement {
             align: TrailingAlign::Right,
             keep_visible: true,
@@ -394,14 +403,7 @@ fn detail_items(switcher: &ModelSwitcher, entry: &Entry) -> Vec<DetailItem> {
         Access::Direct | Access::Account { .. } | Access::Connection { .. } => {}
     }
     if let Some(source) = source {
-        let runs = match &entry.source {
-            SourceKey::Native { .. } => format!("{} (runs the tool)", source.title),
-            SourceKey::Connection { .. } => format!("{} {}", source.title, source.detail),
-            SourceKey::Provider { .. } | SourceKey::Account { .. } | SourceKey::Connect => {
-                source.title.clone()
-            }
-        };
-        items.push(DetailItem::new("Runs in", runs));
+        items.push(DetailItem::new("Runs in", route_label(source)));
     }
     if let Some(billing) = inventory::billing_label(entry.model.billing_route) {
         items.push(DetailItem::new("Billed to", billing));
@@ -437,12 +439,7 @@ fn detail_items(switcher: &ModelSwitcher, entry: &Entry) -> Vec<DetailItem> {
 fn readiness_text(entry: &Entry) -> Option<(String, bool)> {
     match &entry.readiness {
         Readiness::Confirmed => None,
-        Readiness::Available => matches!(entry.source, SourceKey::Native { .. }).then(|| {
-            (
-                "Signed in. The tool checks access to this model when you start.".to_owned(),
-                false,
-            )
-        }),
+        Readiness::Available => Some(("Model access is checked on first use.".to_owned(), false)),
         Readiness::Action { reason, .. } => Some((reason.clone(), false)),
         Readiness::Unavailable(reason) => Some((reason.clone(), true)),
     }
@@ -465,6 +462,7 @@ const fn use_label(entry: &Entry) -> &'static str {
                 ..
             },
         ) => "Approve again",
+        (_, Readiness::Unavailable(_)) => "Show reason",
         _ => "Use model",
     }
 }
@@ -581,13 +579,25 @@ fn compare_source(
 ) -> String {
     sources
         .get(&entry.source)
-        .map_or_else(String::new, |source| {
-            if source.detail.is_empty() || matches!(entry.source, SourceKey::Provider { .. }) {
-                source.title.clone()
-            } else {
-                format!("{} · {}", source.title, source.detail)
-            }
-        })
+        .map_or_else(String::new, |source| route_label(source))
+}
+
+fn route_label(source: &inventory::Source) -> String {
+    match &source.key {
+        SourceKey::Provider { plugin_id } if !plugin_id.eq_ignore_ascii_case(&source.title) => {
+            format!("{} · {plugin_id}", source.title)
+        }
+        SourceKey::Native { instance_id } => format!("{} · {instance_id}", source.title),
+        SourceKey::Account {
+            account_reference, ..
+        } if account_reference != &source.title => {
+            format!("{} · {account_reference}", source.title)
+        }
+        SourceKey::Connection { .. } if !source.detail.is_empty() => {
+            format!("{} · {}", source.title, source.detail)
+        }
+        _ => source.title.clone(),
+    }
 }
 
 /// Input or output price per million tokens, in micro-units.
@@ -615,7 +625,7 @@ fn compare_columns(switcher: &ModelSwitcher) -> Vec<TableColumn<'static>> {
                 Column_::Output => ("Max out", TableAlign::Right, 8),
                 Column_::InputPrice => ("In $/M", TableAlign::Right, 10),
                 Column_::OutputPrice => ("Out $/M", TableAlign::Right, 10),
-                Column_::Status => ("Ready", TableAlign::Center, 11),
+                Column_::Status => ("Access", TableAlign::Center, 11),
             };
             let sort = (switcher.compare.column == Some(index)).then_some(
                 if switcher.compare.descending {
@@ -635,7 +645,13 @@ fn compare_columns(switcher: &ModelSwitcher) -> Vec<TableColumn<'static>> {
 }
 
 fn hints(switcher: &ModelSwitcher) -> Vec<(String, String)> {
-    let mut hints = vec![(switcher.hint("tui.control.submit"), "use".to_owned())];
+    let mut hints = Vec::new();
+    if let Some(entry) = switcher.active_entry() {
+        hints.push((
+            switcher.hint("tui.control.submit"),
+            use_label(entry).to_lowercase(),
+        ));
+    }
     if switcher
         .active_entry()
         .is_some_and(|entry| switcher.efforts_of(entry).is_some())
@@ -692,14 +708,7 @@ fn details_pane<'a>(
     let Some(entry) = switcher.active_entry() else {
         return Column::new().child(
             TextBlock::new(Text::from_lines(vec![Line::from_spans(vec![
-                Span::styled(
-                    if switcher.loading() {
-                        "Checking what you can use…"
-                    } else {
-                        "No models match."
-                    },
-                    theme.muted(),
-                ),
+                Span::styled(empty_message(switcher), theme.muted()),
             ])]))
             .wrap(TextWrap::Word),
         );
@@ -786,35 +795,60 @@ fn details_pane<'a>(
         .child(buttons)
 }
 
+fn empty_message(switcher: &ModelSwitcher) -> &'static str {
+    if switcher.loading() {
+        "Checking sources…"
+    } else if switcher.query_text().trim().is_empty() {
+        "No models found. Check setup."
+    } else {
+        "No matches. Clear search to see all."
+    }
+}
+
 /// A two-line summary of the selection, shown under the list when there is no room beside it.
 fn summary(switcher: &ModelSwitcher, theme: &SwitcherTheme) -> TextBlock {
-    let lines = switcher.active_entry().map_or_else(Vec::new, |entry| {
-        let mut facts = Vec::new();
-        if let Some(summary) = entry.summary() {
-            facts.push(summary);
-        }
-        if let Some((_, picked)) = switcher.efforts_of(entry) {
-            facts.push(format!("effort {picked}"));
-        }
-        let mut lines = vec![Line::from_spans(vec![
-            Span::styled(
-                entry.title().to_owned(),
-                theme.text().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("  {}", facts.join(" · ")), theme.muted()),
-        ])];
-        if let Some((text, error)) = readiness_text(entry) {
-            lines.push(Line::from_spans(vec![Span::styled(
-                text,
-                if error {
-                    theme.component.error
-                } else {
-                    theme.component.warning
-                },
-            )]));
-        }
-        lines
-    });
+    let lines = switcher.active_entry().map_or_else(
+        || {
+            vec![Line::from_spans(vec![Span::styled(
+                empty_message(switcher),
+                theme.muted(),
+            )])]
+        },
+        |entry| {
+            let mut facts = Vec::new();
+            if let Some(source) = switcher
+                .inventory
+                .sources()
+                .find(|source| source.key == entry.source)
+            {
+                facts.push(route_label(source));
+            }
+            if let Some(summary) = entry.summary() {
+                facts.push(summary);
+            }
+            if let Some((_, picked)) = switcher.efforts_of(entry) {
+                facts.push(format!("effort {picked}"));
+            }
+            let mut lines = vec![Line::from_spans(vec![
+                Span::styled(
+                    entry.title().to_owned(),
+                    theme.text().add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  {}", facts.join(" · ")), theme.muted()),
+            ])];
+            if let Some((text, error)) = readiness_text(entry) {
+                lines.push(Line::from_spans(vec![Span::styled(
+                    text,
+                    if error {
+                        theme.component.error
+                    } else {
+                        theme.component.warning
+                    },
+                )]));
+            }
+            lines
+        },
+    );
     TextBlock::new(Text::from_lines(lines)).wrap(TextWrap::None)
 }
 
@@ -866,16 +900,26 @@ fn tree<'a>(
     let content_width = modal
         .content_area(Rect::new(0, 0, area.width, area.height))
         .width;
-    let count = switcher
-        .rows
-        .iter()
-        .filter_map(|row| match row {
-            Row::Choice { entry, .. } => Some(*entry),
-            Row::Heading { .. } => None,
-        })
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    let mut status = vec![Span::styled(format!("{count} models"), theme.muted())];
+    let count = match switcher.layout {
+        Layout::Compare => frame.table_rows.len(),
+        Layout::Browse => switcher
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Choice { entry, .. } => Some(*entry),
+                Row::Heading { .. } => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+    };
+    let label = if switcher.query_text().trim().is_empty() {
+        if count == 1 { "choice" } else { "choices" }
+    } else if count == 1 {
+        "match"
+    } else {
+        "matches"
+    };
+    let mut status = vec![Span::styled(format!("{count} {label}"), theme.muted())];
     if switcher.loading() {
         status.push(Span::styled(
             format!("  {}", spinner_glyph(switcher.started.elapsed())),
@@ -888,7 +932,7 @@ fn tree<'a>(
             1,
             TextInputComponent::new(SEARCH_ID, &switcher.query, &switcher.input_policy)
                 .style(theme.text())
-                .placeholder("Search models, tools, and providers", theme.muted())
+                .placeholder("Search model, source or capability", theme.muted())
                 .focused(true),
         ))
         .child(TextBlock::new(Text::from_lines(vec![Line::from_spans(
@@ -981,7 +1025,7 @@ fn body<'a>(
             )
             .policy(compare_policy())
             .styles(compare_styles(theme))
-            .empty("No models match."),
+            .empty(empty_message(switcher)),
         )),
     }
 }
