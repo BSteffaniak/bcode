@@ -1276,20 +1276,24 @@ fn compact_key_hints(hints: &str) -> String {
 }
 
 fn foreground_label(app: &BmuxApp) -> String {
-    if let Some(quiet) = app.native_quiet_period() {
-        return format!(
-            "{} No update for {}s · {} · /stop",
-            spinner_frame(app.spinner_step()),
-            quiet.as_secs(),
-            app.managed_label().unwrap_or("native agent")
-        );
-    }
-    activity_label(
+    let mut label = activity_label(
         app.activity(),
         app.activity_elapsed(),
         app.daemon_connection(),
         app.spinner_step(),
-    )
+    );
+    if let Some(age) = app.native_update_age() {
+        use std::fmt::Write as _;
+        let seconds = age.as_secs();
+        if seconds == 0 {
+            label.push_str(" · updated now");
+        } else if seconds < 60 {
+            let _ = write!(label, " · updated {seconds}s ago");
+        } else {
+            let _ = write!(label, " · updated {}m {}s ago", seconds / 60, seconds % 60);
+        }
+    }
+    label
 }
 
 fn activity_label(
@@ -1419,7 +1423,7 @@ fn activity_line(app: &BmuxApp, theme: &TuiTheme, now: std::time::Instant) -> Li
     let verb = chrome
         .verbs
         .cycled(busy_periods)
-        .filter(|_| app.native_quiet_period().is_none());
+        .filter(|_| app.managed_execution_session().is_none());
     let text = verb.map_or_else(
         || {
             let label = foreground_label(app);

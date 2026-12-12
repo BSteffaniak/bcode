@@ -3620,21 +3620,7 @@ impl BmuxApp {
                     self.apply_external_activity(&activity);
                 }
                 self.managed_composer.turn.observe(event);
-                // Only live background work is worth a status line; the lifecycle's evidence
-                // detail stays available through the session's execution view.
-                let lifecycle = &self.session_view_snapshot().execution_lifecycle;
-                let running = lifecycle.live_background_work();
-                if lifecycle.session_id.is_some() && running > 0 {
-                    self.set_status(format!(
-                        "{running} background task{} running",
-                        if running == 1 { "" } else { "s" }
-                    ));
-                } else if self.status.ends_with(" running")
-                    && self.status.contains(" background task")
-                {
-                    // The work it reported has finished.
-                    self.status.clear();
-                }
+                self.update_native_background_status();
             }
             SessionEventKind::SubmissionAccepted { submission } => {
                 self.pending_submissions.remove_id(&submission.id);
@@ -4220,18 +4206,55 @@ impl BmuxApp {
         }
     }
 
+    fn update_native_background_status(&mut self) {
+        let lifecycle = &self.session_view_snapshot().execution_lifecycle;
+        let count = lifecycle.live_background_work();
+        if lifecycle.session_id.is_none() || count == 0 {
+            if self.status.starts_with("Background · ") {
+                self.status.clear();
+            }
+            return;
+        }
+        let mut names = lifecycle
+            .background
+            .iter()
+            .chain(&lifecycle.continuations)
+            .filter(|item| !item.state.terminal())
+            .take(2)
+            .map(|item| format!("{} ({:?})", item.label, item.state))
+            .collect::<Vec<_>>();
+        if count > names.len() {
+            names.push(format!("+{} more", count - names.len()));
+        }
+        let coverage = if lifecycle.uncertain || lifecycle.truncated {
+            "partial · "
+        } else {
+            ""
+        };
+        self.set_status(format!("Background · {coverage}{}", names.join(" · ")));
+    }
+
     /// Show a managed native turn's foreground progress through the shared activity surface.
     fn apply_external_activity(
         &mut self,
         activity: &bcode_session_view::external_projection::ExternalActivity,
     ) {
         use bcode_session_view::external_projection::ExternalActivity;
+        if matches!(activity, ExternalActivity::RunningSnapshot) && self.busy_since().is_some() {
+            // A poll must not replace the last reported task or refresh its timestamp.
+            return;
+        }
         let label = self.managed_label().unwrap_or("native agent");
         let state = match activity {
-            ExternalActivity::Working => ActivityState::WaitingForProvider {
-                provider: label.to_owned(),
-                round: None,
+            ExternalActivity::Subagent { detail } => ActivityState::ProviderStream {
+                detail: format!("Subagent · {detail}"),
             },
+            ExternalActivity::RunningSnapshot | ExternalActivity::Working => {
+                ActivityState::WaitingForProvider {
+                    provider: label.to_owned(),
+                    round: None,
+                }
+            }
             ExternalActivity::Thinking => ActivityState::ProviderStream {
                 detail: format!("{label} thinking"),
             },
@@ -4247,20 +4270,22 @@ impl BmuxApp {
         self.set_activity(state);
         self.last_native_update = (!matches!(
             activity,
-            ExternalActivity::Idle | ExternalActivity::Attention
+            ExternalActivity::Idle
+                | ExternalActivity::Attention
+                | ExternalActivity::RunningSnapshot
         ))
         .then(Instant::now);
     }
 
     /// Silence is measured on accepted animation frames, not during drawing.
-    pub(crate) fn native_quiet_period(&self) -> Option<Duration> {
+    pub(crate) fn native_update_age(&self) -> Option<Duration> {
         self.managed_execution_session()?;
         let last = self.last_native_update?;
-        let quiet = self
-            .activity_started_at
-            .checked_add(self.activity_elapsed)?
-            .saturating_duration_since(last);
-        (quiet >= Duration::from_secs(60)).then_some(quiet)
+        Some(
+            self.activity_started_at
+                .checked_add(self.activity_elapsed)?
+                .saturating_duration_since(last),
+        )
     }
 
     /// Name the native executor in chrome (header, composer prompt).
@@ -6096,12 +6121,13 @@ mod tests {
             &[InvalidationKey::new(ACTIVITY_ANIMATION_INVALIDATION_KEY)],
             now,
         );
-        assert_eq!(app.native_quiet_period(), Some(Duration::from_secs(61)));
+        app.apply_external_activity(&ExternalActivity::RunningSnapshot);
+        assert_eq!(app.native_update_age(), Some(Duration::from_secs(61)));
         assert!(app.busy_since().is_some());
         app.apply_external_activity(&ExternalActivity::Responding);
-        assert_eq!(app.native_quiet_period(), None);
+        assert_eq!(app.native_update_age(), Some(Duration::ZERO));
         app.apply_external_activity(&ExternalActivity::Idle);
-        assert_eq!(app.native_quiet_period(), None);
+        assert_eq!(app.native_update_age(), None);
         assert!(app.busy_since().is_none());
         drop(app);
     }

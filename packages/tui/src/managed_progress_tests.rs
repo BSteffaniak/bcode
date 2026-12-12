@@ -233,6 +233,44 @@ fn a_managed_turn_replaces_its_sending_row_and_shows_native_progress() {
     assert_eq!(app.activity(), &ActivityState::Idle);
 }
 
+#[test]
+fn native_worker_name_survives_polls_but_not_foreground_completion() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut app = BmuxApp::new_with_history(Some(session.id), &[], &[]);
+    app.set_managed_execution(session.id);
+    app.absorb_session_event(&session.event(ExternalHarnessOperationRecord::Configured {
+        instance: instance(),
+        capabilities: Box::new(capabilities()),
+        open_request: None,
+    }));
+    app.absorb_session_event(&session.page(vec![HarnessObservationKind::Subagent {
+        native_agent_id: "worker-1".into(),
+        status: "Phase 1 界 👩‍💻 e\u{301} · launching".into(),
+    }]));
+    app.absorb_session_event(&session.page(vec![]));
+    for width in [120, 1, 0, 120] {
+        let mut buffer =
+            bmux_tui::buffer::Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, width, 30));
+        let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+        crate::render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
+        if width == 120 {
+            assert!(
+                (0..30)
+                    .filter_map(|row| buffer.row_symbols(row))
+                    .any(|row| row.contains("Phase 1") && row.contains("updated"))
+            );
+        }
+    }
+    app.absorb_session_event(&session.page(vec![HarnessObservationKind::Result {
+        text: "Done".into(),
+    }]));
+    assert_eq!(app.activity(), &ActivityState::Idle);
+    drop(app);
+}
+
 fn header_row(app: &mut BmuxApp) -> String {
     let mut buffer = bmux_tui::buffer::Buffer::empty(bmux_tui::geometry::Rect::new(0, 0, 120, 30));
     let mut frame = bmux_tui::frame::Frame::new(&mut buffer);

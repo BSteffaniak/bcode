@@ -292,47 +292,49 @@ impl Display {
         let input_json = extract_tool_input(update);
         let is_terminal = matches!(status, "completed" | "failed" | "cancelled");
 
-        if let Some(started) = self.started_tools.iter_mut().find(|t| t.id == tool_id) {
-            // Update an already-started tool when a follow-up `tool_call_update` supplies a
-            // more specific tool name or newly populated input arguments / locations / title.
-            let next_name = explicit_name.unwrap_or_else(|| started.name.clone());
-            let name_improved = started.name == "tool" && next_name != "tool";
-            let input_changed = input_json.is_some() && input_json != started.input_json;
-            if name_improved || input_changed {
-                started.name.clone_from(&next_name);
-                if let Some(new_input) = &input_json {
-                    started.input_json = Some(new_input.clone());
+        let invocation =
+            if let Some(started) = self.started_tools.iter_mut().find(|t| t.id == tool_id) {
+                // Update an already-started tool when a follow-up `tool_call_update` supplies a
+                // more specific tool name or newly populated input arguments / locations / title.
+                let next_name = explicit_name.unwrap_or_else(|| started.name.clone());
+                let name_improved = started.name == "tool" && next_name != "tool";
+                let input_changed = input_json.is_some() && input_json != started.input_json;
+                if name_improved || input_changed {
+                    started.name.clone_from(&next_name);
+                    if let Some(new_input) = &input_json {
+                        started.input_json = Some(new_input.clone());
+                    }
+                    if !is_terminal {
+                        out.push(HarnessObservationKind::Tool {
+                            native_tool_id: tool_id.clone(),
+                            name: started.name.clone(),
+                            status: status.to_owned(),
+                            input_json: started.input_json.clone(),
+                        });
+                    }
                 }
-                if !is_terminal {
-                    out.push(HarnessObservationKind::Tool {
-                        native_tool_id: tool_id.clone(),
-                        name: started.name.clone(),
-                        status: status.to_owned(),
-                        input_json: started.input_json.clone(),
-                    });
+                started.project_invocation(update, named.as_deref())
+            } else {
+                let name = explicit_name.unwrap_or_else(|| "tool".to_owned());
+                if self.started_tools.len() >= MAX_STARTED_TOOLS {
+                    self.started_tools.pop_front();
                 }
-            }
-            out.extend(started.project_invocation(update, named.as_deref()));
-        } else {
-            let name = explicit_name.unwrap_or_else(|| "tool".to_owned());
-            if self.started_tools.len() >= MAX_STARTED_TOOLS {
-                self.started_tools.pop_front();
-            }
-            let mut started = StartedTool {
-                id: tool_id.clone(),
-                name: name.clone(),
-                input_json: input_json.clone(),
-                invocation: None,
+                let mut started = StartedTool {
+                    id: tool_id.clone(),
+                    name: name.clone(),
+                    input_json: input_json.clone(),
+                    invocation: None,
+                };
+                out.push(HarnessObservationKind::Tool {
+                    native_tool_id: tool_id.clone(),
+                    name,
+                    status: status.to_owned(),
+                    input_json,
+                });
+                let invocation = started.project_invocation(update, named.as_deref());
+                self.started_tools.push_back(started);
+                invocation
             };
-            out.push(HarnessObservationKind::Tool {
-                native_tool_id: tool_id.clone(),
-                name,
-                status: status.to_owned(),
-                input_json,
-            });
-            out.extend(started.project_invocation(update, named.as_deref()));
-            self.started_tools.push_back(started);
-        }
 
         if is_terminal {
             let is_error = status != "completed"
@@ -350,6 +352,8 @@ impl Display {
                 truncated,
             });
         }
+        // Keep specific launch evidence visible after its generic tool result.
+        out.extend(invocation);
         out
     }
 
@@ -719,7 +723,7 @@ mod tests {
         assert_eq!(display.project_tool_update(&args), []);
         let end = json!({"toolCallId":"a", "status":"completed", "rawOutput":"accepted"});
         assert!(
-            matches!(display.project_tool_update(&end).as_slice(), [HarnessObservationKind::Subagent {native_agent_id, status}, HarnessObservationKind::ToolResult {output, is_error:false, ..}] if native_agent_id == "a" && status == "DeepCoder: Review parser · launch completed" && output == "accepted")
+            matches!(display.project_tool_update(&end).as_slice(), [HarnessObservationKind::ToolResult {output, is_error:false, ..}, HarnessObservationKind::Subagent {native_agent_id, status}] if native_agent_id == "a" && status == "DeepCoder: Review parser · launch completed" && output == "accepted")
         );
     }
 
@@ -728,7 +732,7 @@ mod tests {
         let mut display = Display::default();
         let call = json!({"toolCallId":"b", "_meta":{"antigravity":{"toolName":"invoke_subagent"}}, "rawInput":{"subagents":[{"typeName":"探".repeat(500), "role":"test\u{1b}"},{}]}, "status":"failed"});
         assert!(
-            matches!(display.project_tool_update(&call).as_slice(), [HarnessObservationKind::Tool { .. }, HarnessObservationKind::Subagent {status,..}, HarnessObservationKind::ToolResult {is_error:true,..}] if status.len() < 200 && status.ends_with("…: test +1 more · launch failed"))
+            matches!(display.project_tool_update(&call).as_slice(), [HarnessObservationKind::Tool { .. }, HarnessObservationKind::ToolResult {is_error:true,..}, HarnessObservationKind::Subagent {status,..}] if status.len() < 200 && status.ends_with("…: test +1 more · launch failed"))
         );
         for unrelated in [
             json!({"toolCallId":"c", "title":"Read invoke_subagent docs", "rawInput":{"TypeName":"DeepCoder"}, "rawOutput":"invoke_subagent"}),

@@ -344,6 +344,13 @@ pub enum ExternalActivity {
         /// Native tool name.
         name: String,
     },
+    /// A native worker reported activity during the foreground turn, not a new owned session.
+    Subagent {
+        /// Bounded display evidence; never interpret this text as a lifecycle transition.
+        detail: String,
+    },
+    /// Running snapshot without new work evidence.
+    RunningSnapshot,
     /// The native harness is waiting for the user to answer a prompt.
     Attention,
     /// The foreground native turn ended or the native process stopped.
@@ -396,11 +403,22 @@ pub fn external_activity(event: &SessionEvent) -> Option<ExternalActivity> {
                     {
                         Some(ExternalActivity::Working)
                     }
+                    HarnessObservationKind::Subagent { status: detail, .. }
+                        if status.activity == HarnessActivity::Running =>
+                    {
+                        Some(ExternalActivity::Subagent {
+                            detail: detail
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(160)
+                                .collect(),
+                        })
+                    }
                     kind => observation_activity(kind),
                 })
                 .or_else(|| {
                     (status.activity == HarnessActivity::Running)
-                        .then_some(ExternalActivity::Working)
+                        .then_some(ExternalActivity::RunningSnapshot)
                 })
         }
         Record::Configured { .. } | Record::RecoveryPrepared { .. } => None,
@@ -425,11 +443,10 @@ fn observation_activity(kind: &HarnessObservationKind) -> Option<ExternalActivit
         | HarnessObservationKind::NativeTurnTerminal { .. }
         | HarnessObservationKind::Settlement { .. } => Some(ExternalActivity::Idle),
         HarnessObservationKind::Status { status } => match status.activity {
-            HarnessActivity::Running => Some(ExternalActivity::Working),
             HarnessActivity::Idle | HarnessActivity::Settled | HarnessActivity::Interrupted => {
                 Some(ExternalActivity::Idle)
             }
-            HarnessActivity::Unknown => None,
+            HarnessActivity::Running | HarnessActivity::Unknown => None,
         },
         HarnessObservationKind::Execution { .. }
         | HarnessObservationKind::BindingConfirmed { .. }

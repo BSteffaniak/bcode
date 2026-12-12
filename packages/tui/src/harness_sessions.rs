@@ -119,7 +119,8 @@ mod tests {
                 .contains("Reply complete + 2 background")
         );
         // Lifecycle evidence adds no transcript rows; live work stays visible in the status.
-        assert_eq!(app.status(), "3 background tasks running");
+        assert!(app.status().contains("界 task (Running)"));
+        assert!(app.status().contains("+1 more"));
         app.absorb_session_event(&coverage_loss_event(session_id));
         assert!(
             app.session_view_snapshot()
@@ -188,7 +189,7 @@ mod tests {
             });
         }
         assert!(
-            !app.status().contains("background task"),
+            !app.status().starts_with("Background · "),
             "{}",
             app.status()
         );
