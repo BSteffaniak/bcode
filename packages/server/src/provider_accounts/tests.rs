@@ -167,6 +167,7 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
 
 fn config(root: &std::path::Path) -> bcode_config::BcodeConfig {
     let mut config = bcode_config::BcodeConfig::default();
+    config.plugins.enabled.insert(PROVIDER.into());
     for (name, provider) in [
         ("sol", "openai"),
         ("go", "opencode-go"),
@@ -210,6 +211,16 @@ fn config(root: &std::path::Path) -> bcode_config::BcodeConfig {
     config
 }
 
+fn caller(config: &bcode_config::BcodeConfig) -> crate::ClientRuntimeContext {
+    crate::ClientRuntimeContext {
+        config_launch: Some(Box::default()),
+        effective_config_toml: Some(Box::new(
+            bcode_config::encode_effective_config(config).unwrap(),
+        )),
+        ..Default::default()
+    }
+}
+
 fn fixture_state(
     sessions: bcode_session::SessionManager,
     config: bcode_config::BcodeConfig,
@@ -231,6 +242,8 @@ fn fixture_state(
     )
     .unwrap();
     let mut state = crate::tests::test_server_state_with_plugins(sessions, plugins);
+    state.startup_plugin_selection =
+        bcode_config::plugin_selection_with_default_plugin_ids(&config, &state.default_plugin_ids);
     state.startup_config = config;
     state
 }
@@ -274,7 +287,7 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
         .create_session(None, root.path().to_path_buf())
         .await
         .unwrap();
-    let state = fixture_state(sessions, config.clone());
+    let state = std::sync::Arc::new(fixture_state(sessions, config.clone()));
     let request = assert_account_discovery_and_dispatch(&state, &config, session.id).await;
     state.sessions.shutdown_catalog_updates().await;
     drop(state);
@@ -313,11 +326,15 @@ async fn assert_live_only_models_are_selectable(
 }
 
 async fn assert_account_discovery_and_dispatch(
-    state: &ServerState,
+    state: &std::sync::Arc<ServerState>,
     config: &bcode_config::BcodeConfig,
     session_id: SessionId,
 ) -> bcode_model::ModelTurnRequest {
-    let discovered = discover(state, ClientId::new()).await.unwrap();
+    let client = ClientId::new();
+    state
+        .set_client_runtime_context(client, Some(caller(config)))
+        .await;
+    let discovered = discover(state, client).await.unwrap();
     assert_eq!(discovered.len(), 3);
     let work = materialize(state, config, PROVIDER, "glm-5", "work")
         .await
@@ -446,12 +463,6 @@ async fn assert_account_resume(
     );
     let mut changed = config.clone();
     changed.auth.profiles.remove("go");
-    let caller = |config: &bcode_config::BcodeConfig| crate::ClientRuntimeContext {
-        effective_config_toml: Some(Box::new(
-            bcode_config::encode_effective_config(config).unwrap(),
-        )),
-        ..Default::default()
-    };
     assert!(
         authorized_turn_config(
             restored,

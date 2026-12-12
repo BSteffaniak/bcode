@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use bcode_client::{BcodeClient, ClientConnection, ClientError};
 use bcode_config::BcodeConfig;
-use bcode_ipc::{ClientRuntimeContext, Event, IpcEndpoint, LocalIpcListener};
+use bcode_ipc::{Event, IpcEndpoint, LocalIpcListener};
 use bcode_session::SessionManager;
 use bcode_session_models::{SessionEventKind, SessionId};
 use tokio::{sync::oneshot, task::JoinSet};
@@ -39,13 +39,7 @@ fn serve(
 }
 
 fn client(endpoint: &IpcEndpoint, config: &BcodeConfig) -> BcodeClient {
-    BcodeClient::new(endpoint.clone()).with_runtime_context(Some(ClientRuntimeContext {
-        config_launch: Some(Box::default()),
-        effective_config_toml: Some(Box::new(
-            bcode_config::encode_effective_config(config).unwrap(),
-        )),
-        ..Default::default()
-    }))
+    BcodeClient::new(endpoint.clone()).with_runtime_context(Some(super::caller(config)))
 }
 
 async fn switch(
