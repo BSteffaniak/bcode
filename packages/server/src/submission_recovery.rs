@@ -158,6 +158,30 @@ pub async fn prepare(
     Box::pin(prepare_inner(state, session_id, client_id, id, expected)).await
 }
 
+// A v2 recipe can name an auth profile, but it cannot express an exact account
+// binding. Never authorize a replay that silently weakens that binding to a profile.
+async fn require_representable_account(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<(), ErrorResponse> {
+    let durable = state
+        .sessions
+        .current_runtime_selection(session_id)
+        .await
+        .map_err(|error| session_failure(&error))?;
+    if durable.account_reference.is_some() {
+        return Err(exact_account_unavailable());
+    }
+    Ok(())
+}
+
+fn exact_account_unavailable() -> ErrorResponse {
+    rejected(
+        "recovery_context_unavailable",
+        "submission recovery cannot reproduce an exact account selection",
+    )
+}
+
 async fn prepare_inner(
     state: &ServerState,
     session_id: SessionId,
@@ -173,6 +197,7 @@ async fn prepare_inner(
             "pending steering cannot be redirected to another turn",
         ));
     }
+    require_representable_account(state, session_id).await?;
     let runtime = state
         .client_runtime_context(client_id)
         .await
@@ -182,6 +207,9 @@ async fn prepare_inner(
                 "client configuration provenance is unavailable",
             )
         })?;
+    if runtime.provider_context.account_reference.is_some() {
+        return Err(exact_account_unavailable());
+    }
     let config = runtime
         .effective_config_toml
         .as_deref()
@@ -195,6 +223,9 @@ async fn prepare_inner(
     let mut selection =
         session_model_selection_with_runtime_context(state, session_id, Some(runtime.clone()))
             .await;
+    if selection.provider_context.account_reference.is_some() {
+        return Err(exact_account_unavailable());
+    }
     apply_turn_model_selection(&mut selection, &record.submission.admission.execution);
     let descriptor = capture_submission_execution_descriptor(
         state,
@@ -322,6 +353,7 @@ async fn resume_inner(
     let handle = live_submission_runtime(state, session_id).await;
     let lock = turn_admission_lock(state, session_id).await;
     let guard = lock.lock().await;
+    require_representable_account(state, session_id).await?;
     let result = state
         .sessions
         .authorize_submission_recovery(
@@ -607,4 +639,42 @@ pub async fn cancel(
     // Cancellation only changes this input. Wake the actor so the next FIFO item can run.
     let _handle = live_submission_runtime(state, session_id).await;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn restart_rejects_profile_only_recovery_for_a_durable_exact_account() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let session = sessions
+            .create_session(None, root.path().to_path_buf())
+            .await
+            .unwrap()
+            .id;
+        sessions
+            .append_event(
+                session,
+                bcode_session_models::SessionEventKind::ModelChanged {
+                    provider: "test.plugin".into(),
+                    model: "model".into(),
+                    selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                    external_auth_binding: None,
+                    account_reference: Some("private-account".into()),
+                },
+            )
+            .await
+            .unwrap();
+        sessions.shutdown_catalog_updates().await;
+        drop(sessions);
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let state = crate::tests::test_server_state(sessions);
+        let error = super::require_representable_account(&state, session)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "recovery_context_unavailable");
+        assert!(!error.message.contains("private-account"));
+        assert!(state.session_model_selections.lock().await.is_empty());
+        state.sessions.shutdown_catalog_updates().await;
+    }
 }

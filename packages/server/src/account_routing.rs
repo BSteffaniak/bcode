@@ -360,11 +360,47 @@ pub async fn rename(
     .await
 }
 
+/// Freeze without a caller snapshot. Exact account references require `freeze_for_turn`.
+///
+/// # Errors
+/// Rejects unavailable routing state or a selection requiring caller authority.
 pub async fn freeze(
     state: &ServerState,
     session: SessionId,
     selection: &mut SessionModelSelection,
 ) -> Result<(), String> {
+    freeze_for_turn(state, session, selection, None).await
+}
+
+/// Bind the admitted selection to the caller snapshot, never to another attached client.
+///
+/// # Errors
+/// Rejects inconsistent durable identity, missing caller authority or unavailable routes.
+pub async fn freeze_for_turn(
+    state: &ServerState,
+    session: SessionId,
+    selection: &mut SessionModelSelection,
+    runtime: Option<&super::ClientRuntimeContext>,
+) -> Result<(), String> {
+    let durable = state
+        .sessions
+        .current_runtime_selection(session)
+        .await
+        .map_err(|_| "session account selection unavailable")?;
+    if let Some(account) = durable.account_reference.as_deref() {
+        if !durable.model_selection_source.is_sticky()
+            || durable.external_auth_binding.is_some()
+            || durable.provider_plugin_id != selection.provider_plugin_id
+            || durable.model_id != selection.model_id
+            || selection.provider_context.account_reference.as_deref() != Some(account)
+        {
+            return Err("session account selection changed or unavailable".into());
+        }
+        return Box::pin(freeze_exact(state, selection, runtime, account)).await;
+    }
+    if selection.provider_context.account_reference.is_some() {
+        return Err("session account selection changed or unavailable".into());
+    }
     let context = context(state, session).await?;
     crate::account_lifecycle::refresh_invalidated_context(state, &context.config, selection)
         .await?;
@@ -402,6 +438,54 @@ pub async fn freeze(
         &mut selection.provider_context,
         now(),
     )?;
+    selection.native_default = false;
+    Ok(())
+}
+
+async fn freeze_exact(
+    state: &ServerState,
+    selection: &mut SessionModelSelection,
+    runtime: Option<&super::ClientRuntimeContext>,
+    account: &str,
+) -> Result<(), String> {
+    // Neither a cached provider context nor its frozen marker is caller authority. Rebuild
+    // from the exact account rather than passing it through generic pool/fallback routing.
+    let runtime = runtime.ok_or("account selection requires caller configuration")?;
+    let config = runtime
+        .effective_config_toml
+        .as_deref()
+        .and_then(|contents| bcode_config::decode_effective_config(contents).ok())
+        .ok_or("account selection requires caller configuration")?;
+    let launch = runtime
+        .config_launch
+        .as_deref()
+        .ok_or("caller configuration provenance unavailable")?;
+    let provider = selection
+        .provider_plugin_id
+        .as_deref()
+        .ok_or("account provider unavailable")?;
+    let model = selection
+        .model_id
+        .as_deref()
+        .ok_or("account model unavailable")?;
+    let key = account_settings::configuration_key(launch, config.active_context.as_deref())
+        .map_err(|_| "configuration unavailable")?;
+    let writer = routing_writer(&state.state_root, &key).await?;
+    let settings = account_settings::load(&state.state_root, &key)
+        .map_err(|_| "account settings unavailable")?;
+    drop(writer);
+    if settings.accounts.iter().any(|entry| {
+        entry.account.provider_id == provider
+            && entry.account.profile == account
+            && bcode_provider_auth::account_routing::effective_pause(&entry.pause, now())
+                != AccountPauseState::Eligible
+    }) {
+        return Err("selected account is paused".into());
+    }
+    let mut context =
+        super::provider_accounts::validate(state, &config, provider, model, account).await?;
+    context.account_routing_frozen = true;
+    selection.provider_context = context;
     selection.native_default = false;
     Ok(())
 }
@@ -551,6 +635,84 @@ mod tests {
         let retained = selection.clone();
         freeze(state, session, &mut selection).await.unwrap();
         assert_eq!(selection, retained);
+    }
+
+    #[tokio::test]
+    async fn exact_account_requires_turn_authority_even_with_cached_or_frozen_context() {
+        let (root, state, config) = fixture();
+        let session = create(&state, root.path()).await;
+        state
+            .sessions
+            .append_event(
+                session,
+                bcode_session_models::SessionEventKind::ModelChanged {
+                    provider: "test.plugin".into(),
+                    model: "model".into(),
+                    selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                    external_auth_binding: None,
+                    account_reference: Some("work".into()),
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .session_configs
+            .lock()
+            .await
+            .insert(session, config.clone());
+        let mut selection = SessionModelSelection {
+            provider_plugin_id: Some("test.plugin".into()),
+            model_id: Some("model".into()),
+            ..Default::default()
+        };
+        // A descriptor or stale cache dropping the reference cannot become a normal turn.
+        assert!(freeze(&state, session, &mut selection).await.is_err());
+        selection.provider_context.account_reference = Some("work".into());
+        selection.provider_context.account_routing_frozen = true;
+        let original = selection.clone();
+        assert_eq!(
+            freeze(&state, session, &mut selection).await.unwrap_err(),
+            "account selection requires caller configuration"
+        );
+        let mut runtime = crate::ClientRuntimeContext {
+            config_launch: Some(Box::default()),
+            effective_config_toml: Some(Box::new("not valid toml".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::freeze_for_turn(&state, session, &mut selection, Some(&runtime))
+                .await
+                .unwrap_err(),
+            "account selection requires caller configuration"
+        );
+        let config = bcode_config::BcodeConfig::default();
+        runtime.effective_config_toml = Some(Box::new(
+            bcode_config::encode_effective_config(&config).unwrap(),
+        ));
+        let key = bcode_config::account_settings::configuration_key(
+            runtime.config_launch.as_deref().unwrap(),
+            config.active_context.as_deref(),
+        )
+        .unwrap();
+        bcode_config::account_settings::update(root.path(), &key, |settings| {
+            settings.accounts.push(super::AccountMetadata {
+                account: AccountId {
+                    provider_id: "test.plugin".into(),
+                    profile: "work".into(),
+                },
+                label: None,
+                pause: AccountPauseState::Manual,
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            super::freeze_for_turn(&state, session, &mut selection, Some(&runtime))
+                .await
+                .unwrap_err(),
+            "selected account is paused"
+        );
+        assert_eq!(selection, original);
     }
 
     #[tokio::test]
