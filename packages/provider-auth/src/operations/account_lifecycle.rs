@@ -174,19 +174,25 @@ impl AccountLifecycleStore for NativeAccountLifecycleStore {
             return Err(AccountLifecycleCommitError::Rejected);
         }
         // Never claim rollback: a domain's rename may succeed before its directory sync fails.
-        if self.runtime_visible {
+        if !self.runtime_visible && replacement.runtime != RuntimeAuthSubscriptions::default() {
+            return Err(AccountLifecycleCommitError::Rejected);
+        }
+        if expected.routing != replacement.routing {
+            // Retire stale observations before potentially forgetting their ownership.
+            self.routing
+                .commit(&expected.routing, &replacement.routing)
+                .map_err(|_| AccountLifecycleCommitError::Uncertain)?;
+        }
+        if self.runtime_visible && expected.runtime != replacement.runtime {
             self.runtime
                 .commit(&expected.runtime, &replacement.runtime)
                 .map_err(|_| AccountLifecycleCommitError::Uncertain)?;
-        } else if replacement.runtime != RuntimeAuthSubscriptions::default() {
-            return Err(AccountLifecycleCommitError::Rejected);
         }
-        self.settings
-            .commit(&expected.settings, &replacement.settings)
-            .map_err(|_| AccountLifecycleCommitError::Uncertain)?;
-        self.routing
-            .commit(&expected.routing, &replacement.routing)
-            .map_err(|_| AccountLifecycleCommitError::Uncertain)?;
+        if expected.settings != replacement.settings {
+            self.settings
+                .commit(&expected.settings, &replacement.settings)
+                .map_err(|_| AccountLifecycleCommitError::Uncertain)?;
+        }
         Ok(())
     }
 }
@@ -214,7 +220,7 @@ impl AccountLifecyclePlan {
 }
 
 /// Plan from explicit snapshots without credential reads, filesystem writes or refresh admission.
-/// Logout retains all metadata; removal never edits declarative configuration.
+/// Logout retains profiles and membership; removal never edits declarative configuration.
 ///
 /// # Errors
 /// Rejects unsupported contracts, ambiguous ownership, methods or invalid storage mappings.
@@ -253,6 +259,33 @@ pub fn plan(
     let lifecycle =
         AuthVaultLifecycle::new(&resolved, &request.provider_id, owner_plugin_id, method)
             .map_err(|_| invalid())?;
+    // A logical profile name does not establish exclusive custody of an aliased vault slot.
+    let slot = resolved
+        .profile
+        .settings
+        .get("profile")
+        .unwrap_or(&resolved.profile_name);
+    let vault = lifecycle.vault_path();
+    if slot.trim().is_empty()
+        || config.auth.profiles.iter().any(|(name, profile)| {
+            name != &request.profile
+                && profile.settings.get("profile").unwrap_or(name) == slot
+                && profile.settings.get("vault").map_or_else(
+                    bcode_config::default_auth_vault_path,
+                    std::path::PathBuf::from,
+                ) == vault
+        })
+        || runtime.profiles.iter().any(|(name, profile)| {
+            if name == &request.profile {
+                profile.owner_plugin_id != owner_plugin_id
+                    || profile.provider_id != request.provider_id
+            } else {
+                profile.storage_profile == *slot && profile.vault == vault
+            }
+        })
+    {
+        return Err(invalid());
+    }
     let keys = lifecycle.credential_storage_keys().map_err(|_| invalid())?;
     let unique = keys.values().collect::<std::collections::BTreeSet<_>>();
     if unique.len() != keys.len() || unique.iter().any(|key| key.trim().is_empty()) {
@@ -282,6 +315,89 @@ pub fn plan(
         contribution: contribution.clone(),
         auth_config: config.auth.clone(),
         receipt: None,
+    })
+}
+
+/// Rebuild invalidated material exclusively from registered local vault keys. The general
+/// request resolver may also merge process environment and settings, which are not evidence
+/// that a logged-out account has been reconnected.
+///
+/// # Errors
+/// Returns a normalized error for ambiguous ownership, unavailable custody or missing material.
+pub fn reload_local_account(
+    config: &BcodeConfig,
+    contribution: &AuthProviderContribution,
+    owner: &str,
+    profile: &str,
+) -> Result<bcode_model::ProviderRequestContext, AccountLifecycleError> {
+    use AccountLifecycleError::CredentialsUnavailable;
+    let runtime = if config.active_context.is_some() {
+        RuntimeAuthSubscriptions::default()
+    } else {
+        bcode_config::try_load_runtime_auth_subscriptions()
+            .map_err(|_| AccountLifecycleError::StateUnavailable)?
+    };
+    let reviewed = plan(
+        config,
+        &runtime,
+        contribution,
+        owner,
+        AccountLifecycleRequest {
+            schema_version: ACCOUNT_LIFECYCLE_SCHEMA_VERSION,
+            provider_id: contribution.provider_id.clone(),
+            profile: profile.into(),
+            action: AccountLifecycleAction::Logout,
+        },
+    )?;
+    let resolved = &reviewed.resolved;
+    let method = contribution
+        .methods
+        .iter()
+        .find(|method| Some(method.method_id()) == resolved.profile.scheme.as_deref())
+        .ok_or(CredentialsUnavailable)?;
+    let lifecycle = AuthVaultLifecycle::new(resolved, &contribution.provider_id, owner, method)
+        .map_err(|_| CredentialsUnavailable)?;
+    let keys = lifecycle
+        .credential_storage_keys()
+        .map_err(|_| CredentialsUnavailable)?;
+    let values = lifecycle.read().map_err(|_| CredentialsUnavailable)?;
+    local_context(resolved, keys, values)
+}
+
+fn local_context(
+    resolved: &ResolvedAuthProfile,
+    keys: std::collections::BTreeMap<String, String>,
+    values: std::collections::BTreeMap<String, String>,
+) -> Result<bcode_model::ProviderRequestContext, AccountLifecycleError> {
+    let profile = resolved.profile_name.as_str();
+    let env = values
+        .into_iter()
+        .filter_map(|(id, value)| Some((keys.get(&id)?.clone(), value)))
+        .collect();
+    let vault = resolved.profile.settings.get("vault").map_or_else(
+        bcode_config::default_auth_vault_path,
+        std::path::PathBuf::from,
+    );
+    let auth = crate::provider_auth_context(
+        profile,
+        &resolved.profile,
+        resolved
+            .profile
+            .settings
+            .get("profile")
+            .map_or(profile, String::as_str),
+        vault.to_str(),
+        &env,
+        Vec::new(),
+    );
+    if auth.credentials.is_empty() {
+        return Err(AccountLifecycleError::CredentialsUnavailable);
+    }
+    Ok(bcode_model::ProviderRequestContext {
+        auth_profile: Some(profile.into()),
+        auth: Some(auth),
+        env,
+        ..Default::default()
     })
 }
 
@@ -385,17 +501,22 @@ fn execute_with(
         outcome.error = Some(error);
     } else {
         outcome.credentials = Complete;
-        if planned.preview.request.action == AccountLifecycleAction::Remove {
-            let mut after = before.clone();
-            remove_state(&mut after, &current);
+        let remove = planned.preview.request.action == AccountLifecycleAction::Remove;
+        let mut after = before.clone();
+        retire_state(&mut after, &current);
+        if remove || after.routing != before.routing {
             match store.commit(&before, &after) {
                 Ok(()) => {
-                    outcome.runtime = Complete;
+                    if remove {
+                        outcome.runtime = Complete;
+                    }
                     outcome.operational = Complete;
                 }
                 Err(error) => {
                     if error == AccountLifecycleCommitError::Uncertain {
-                        outcome.runtime = Uncertain;
+                        if remove {
+                            outcome.runtime = Uncertain;
+                        }
                         outcome.operational = Uncertain;
                     }
                     outcome.error = Some(AccountLifecycleError::StateUnavailable);
@@ -407,7 +528,7 @@ fn execute_with(
     outcome
 }
 
-fn remove_state(state: &mut AccountLifecycleState, planned: &AccountLifecyclePlan) {
+fn retire_state(state: &mut AccountLifecycleState, planned: &AccountLifecyclePlan) {
     let profile = &planned.preview.request.profile;
     let owner = &planned.preview.owner_plugin_id;
     let account = AccountId {
@@ -418,6 +539,7 @@ fn remove_state(state: &mut AccountLifecycleState, planned: &AccountLifecyclePla
     let mut runtime = state.runtime.clone();
     let removal = bcode_config::remove_runtime_auth_profile_from(&mut runtime, profile, owner);
     let mut pools = removal.removed_from_pools;
+    pools.extend(removal.cleared_preferences);
     for (name, pool) in &planned.auth_config.pools {
         if pool.provider_plugin_id.as_deref() == Some(owner.as_str())
             && pool.profiles.contains(profile)
@@ -433,6 +555,9 @@ fn remove_state(state: &mut AccountLifecycleState, planned: &AccountLifecyclePla
         {
             cursor.last_selected_profile = None;
         }
+    }
+    if planned.preview.request.action == AccountLifecycleAction::Logout {
+        return;
     }
     state.runtime = runtime;
     state
@@ -460,9 +585,7 @@ fn remove_state(state: &mut AccountLifecycleState, planned: &AccountLifecyclePla
 
 fn remove_route_account(route: &mut AccountRoute, removed: &AccountId) {
     match route {
-        AccountRoute::Only { account } if account == removed => {
-            *route = AccountRoute::FollowConfiguration;
-        }
+        // An explicit Only remains a restriction even when the account is unavailable.
         AccountRoute::Prefer {
             account,
             alternatives,
@@ -733,6 +856,101 @@ mod tests {
     }
 
     #[test]
+    fn logout_retires_only_owned_observations_without_forgetting_membership() {
+        let (config, provider, mut store, mut planned) = fixture(AccountLifecycleAction::Logout);
+        for (pool, owner) in [("owned", "test.plugin"), ("foreign", "other.plugin")] {
+            store.state.runtime.pools.insert(
+                pool.into(),
+                bcode_config::RuntimeAuthSubscriptionPool {
+                    owner_plugin_id: Some(owner.into()),
+                    preferred_profile: Some("account".into()),
+                    ..Default::default()
+                },
+            );
+            store
+                .state
+                .routing
+                .pools
+                .entry(pool.into())
+                .or_default()
+                .last_selected_profile = Some("account".into());
+            store
+                .state
+                .routing
+                .entries
+                .entry(format!("{pool}/account"))
+                .or_default()
+                .primed_unix = Some(10);
+        }
+        planned = plan(
+            &config,
+            &store.state.runtime,
+            &provider,
+            "test.plugin",
+            planned.preview.request.clone(),
+        )
+        .unwrap();
+        let mut expected = store.state.clone();
+        expected.routing.entries.remove("owned/account");
+        expected
+            .routing
+            .pools
+            .get_mut("owned")
+            .unwrap()
+            .last_selected_profile = None;
+        let result = execute_with(
+            &config,
+            &provider,
+            "test.plugin",
+            &mut planned,
+            &mut store,
+            |_, _| Ok(()),
+        );
+        assert_eq!(result.runtime, AccountLifecycleEffect::NotAttempted);
+        assert_eq!(result.operational, AccountLifecycleEffect::Complete);
+        assert_eq!(store.state, expected);
+    }
+
+    #[test]
+    fn local_reload_requires_registered_material_not_configuration_hints() {
+        let (_, _, _, mut planned) = fixture(AccountLifecycleAction::Logout);
+        planned
+            .resolved
+            .profile
+            .settings
+            .insert("api_key_env".into(), "TEST_KEY".into());
+        let keys = BTreeMap::from([("api_key".into(), "TEST_KEY".into())]);
+        assert!(local_context(&planned.resolved, keys.clone(), BTreeMap::new()).is_err());
+        let fresh = local_context(
+            &planned.resolved,
+            keys,
+            BTreeMap::from([("api_key".into(), "synthetic".into())]),
+        )
+        .unwrap();
+        assert_eq!(fresh.auth_profile.as_deref(), Some("account"));
+        assert_eq!(fresh.env["TEST_KEY"], "synthetic");
+    }
+
+    #[test]
+    fn shared_vault_slot_rejected_before_any_effect() {
+        let (mut config, provider, store, planned) = fixture(AccountLifecycleAction::Remove);
+        let mut alias = config.auth.profiles["account"].clone();
+        alias.settings.insert("profile".into(), "account".into());
+        alias.owner_plugin_id = Some("other.plugin".into());
+        config.auth.profiles.insert("other".into(), alias);
+        assert!(matches!(
+            plan(
+                &config,
+                &store.state.runtime,
+                &provider,
+                "test.plugin",
+                planned.preview.request
+            ),
+            Err(AccountLifecycleError::InvalidSelection)
+        ));
+    }
+
+    #[test]
     fn removal_preserves_configuration_and_foreign_profiles() {
         let (config, provider, mut store, mut planned) = fixture(AccountLifecycleAction::Remove);
         let outcome = execute_with(
@@ -828,7 +1046,7 @@ mod tests {
             account: removed.clone(),
         };
         remove_route_account(&mut only, &removed);
-        assert_eq!(only, AccountRoute::FollowConfiguration);
+        assert_eq!(only, AccountRoute::Only { account: removed });
     }
 
     #[test]

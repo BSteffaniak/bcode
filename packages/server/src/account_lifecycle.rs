@@ -287,41 +287,35 @@ pub async fn refresh_invalidated_context(
         .filter(|(account, _)| account.provider_id == owner)
     {
         let selected = context.auth_profile.as_deref() == Some(account.profile.as_str());
-        let present = selected
-            || context
-                .auth_candidates
-                .iter()
-                .any(|candidate| candidate.profile.as_deref() == Some(account.profile.as_str()));
-        if !present {
+        let embedded = context
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.profile.as_deref());
+        let inconsistent = embedded.is_some_and(|name| {
+            name != context.auth_profile.as_deref().unwrap_or_default()
+                && (selected || name == account.profile)
+        });
+        if !forget_material(context, &account.profile) {
             continue;
         }
-        let fresh = bcode_provider_auth::resolve_owned_profile_context(
-            config,
-            provider,
-            owner,
-            &account.profile,
-        );
-        // Remove all retained material before evaluating whether authoritative custody can supply it.
-        for candidate in context
-            .auth_candidates
-            .iter()
-            .filter(|candidate| candidate.profile.as_deref() == Some(account.profile.as_str()))
-        {
-            for key in candidate.env.keys() {
-                context.env.remove(key);
-            }
+        if inconsistent {
+            return Err("account identity changed; explicitly select an account".into());
         }
-        context
-            .auth_candidates
-            .retain(|candidate| candidate.profile.as_deref() != Some(account.profile.as_str()));
-        context.account_routing_frozen = false;
-        if selected {
-            context.auth = None;
-            // This map is credential-bearing. Never merge a stale client's values back in.
-            context.env.clear();
-        }
+        let fresh = state
+            .plugins
+            .auth_provider(provider)
+            .filter(|registered| registered.plugin_id == owner)
+            .and_then(|registered| {
+                operations::reload_local_account(
+                    config,
+                    &registered.contribution,
+                    owner,
+                    &account.profile,
+                )
+                .ok()
+            });
         match fresh {
-            Ok(fresh) => {
+            Some(fresh) => {
                 if selected {
                     context.auth.clone_from(&fresh.auth);
                     context.env.extend(fresh.env.clone());
@@ -332,8 +326,8 @@ pub async fn refresh_invalidated_context(
                     });
                 }
             }
-            Err(_) if selected => return Err("selected account credentials were removed; explicitly reconnect or select another account".into()),
-            Err(_) => {}
+            None if selected => return Err("selected account credentials were removed; explicitly reconnect or select another account".into()),
+            None => {}
         }
     }
     Ok(())
@@ -409,18 +403,52 @@ async fn revoke(
     }
 }
 
-fn forget_material(context: &mut bcode_model::ProviderRequestContext, profile: &str) {
-    if context.auth_profile.as_deref() == Some(profile) {
-        context.auth = None;
+fn forget_material(context: &mut bcode_model::ProviderRequestContext, profile: &str) -> bool {
+    use zeroize::Zeroize as _;
+    let selected = context.auth_profile.as_deref() == Some(profile)
+        || context
+            .auth
+            .as_ref()
+            .and_then(|auth| auth.profile.as_deref())
+            == Some(profile);
+    if selected {
+        if let Some(mut auth) = context.auth.take() {
+            for credential in auth.credentials.values_mut() {
+                credential.value.zeroize();
+            }
+        }
         for value in context.env.values_mut() {
-            zeroize::Zeroize::zeroize(value);
+            value.zeroize();
         }
         context.env.clear();
-        context.account_routing_frozen = false;
     }
-    context
-        .auth_candidates
-        .retain(|candidate| candidate.profile.as_deref() != Some(profile));
+    let before = context.auth_candidates.len();
+    context.auth_candidates.retain_mut(|candidate| {
+        if candidate.profile.as_deref() != Some(profile)
+            && candidate.auth.profile.as_deref() != Some(profile)
+        {
+            return true;
+        }
+        for (key, value) in &mut candidate.env {
+            // Candidates often use the same environment key but different account values.
+            if context.env.get(key) == Some(&*value)
+                && let Some(mut stale) = context.env.remove(key)
+            {
+                stale.zeroize();
+            }
+            value.zeroize();
+        }
+        for credential in candidate.auth.credentials.values_mut() {
+            credential.value.zeroize();
+        }
+        false
+    });
+    let affected = selected || before != context.auth_candidates.len();
+    if affected {
+        context.account_routing_frozen = false;
+        context.auth_pool_selection_reason = None;
+    }
+    affected
 }
 
 async fn invalidate(state: &ServerState, provider: &str, owner: &str, profile: &str) {
@@ -599,6 +627,13 @@ async fn prepare_execution(
             "reviewed plan is unavailable",
         )
     })?;
+    // A second reviewed capability must not later delete a reconnected account. Keep
+    // independent accounts' plans usable, including other profiles of this provider.
+    plans.retain(|_, other| {
+        let reviewed = other.operation.preview();
+        reviewed.owner_plugin_id != plan.operation.preview().owner_plugin_id
+            || reviewed.request.profile != plan.operation.preview().request.profile
+    });
     drop(plans);
     let (config, _) = context(state, client).await?;
     if config.auth != plan.config.auth || config.active_context != plan.config.active_context {
@@ -1121,6 +1156,34 @@ mod tests {
         assert!(!context.account_routing_frozen);
         assert!(context.env.is_empty());
         assert!(context.auth.is_none());
+    }
+
+    #[test]
+    fn invalidating_backup_preserves_selected_material_and_retires_stale_readiness() {
+        let mut context = bcode_model::ProviderRequestContext {
+            auth_profile: Some("work".into()),
+            account_routing_frozen: true,
+            env: std::collections::BTreeMap::from([
+                ("TOKEN".into(), "work-value".into()),
+                ("OLD".into(), "backup-value".into()),
+            ]),
+            auth_candidates: vec![bcode_model::ProviderAuthCandidate {
+                profile: Some("backup".into()),
+                env: std::collections::BTreeMap::from([
+                    ("TOKEN".into(), "backup-value".into()),
+                    ("OLD".into(), "backup-value".into()),
+                ]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(!forget_material(&mut context, "foreign"));
+        assert!(context.account_routing_frozen);
+        assert!(forget_material(&mut context, "backup"));
+        assert!(!context.account_routing_frozen);
+        assert!(context.auth_candidates.is_empty());
+        assert_eq!(context.env.len(), 1);
+        assert_eq!(context.env["TOKEN"], "work-value");
     }
 
     #[tokio::test]
