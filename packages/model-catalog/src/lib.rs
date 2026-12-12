@@ -7,6 +7,7 @@
 pub mod application;
 /// Shared execution-route projection and exact selection for providers and configured harnesses.
 pub mod execution;
+pub mod inventory;
 
 use bcode_model::{
     CapabilitySource, CapabilitySupport, MediaInputFeature, ModelCacheCapability, ModelCacheInfo,

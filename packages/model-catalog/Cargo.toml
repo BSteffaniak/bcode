@@ -26,11 +26,9 @@ clap                       = { workspace = true, features = ["derive", "std"] }
 reqwest                    = { workspace = true, features = ["json", "rustls-tls"] }
 serde                      = { workspace = true, features = ["derive"] }
 serde_json                 = { workspace = true, features = ["std"] }
+tempfile                   = { workspace = true }
 tokio                      = { workspace = true, features = ["rt"] }
 toml                       = { workspace = true, features = ["parse", "serde", "std"] }
-
-[dev-dependencies]
-tempfile = { workspace = true }
 
 [features]
 default          = []
