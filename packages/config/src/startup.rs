@@ -295,18 +295,39 @@ pub fn apply_fallback(
     if selection.context != config.active_context || validate(selection).is_err() {
         return false;
     }
-    let effective = config.resolved_model_selection_with_environment(environment);
-    if effective.provider_plugin_id.is_some()
-        || effective.model_id.is_some()
-        || effective.model_profile.is_some()
-        || effective.auth_profile.is_some()
-        || config.model.auth_profile.is_some()
-        || config.model.auth_pool.is_some()
+    if has_selection(config, environment)
         || crate::model_id_and_source_from_config_environment(
             environment,
             &selection.provider_plugin_id,
         )
         .is_some()
+    {
+        return false;
+    }
+    let mut candidate = config.clone();
+    install(&mut candidate, selection);
+    let resolved = candidate.resolved_model_selection_with_environment(environment);
+    if resolved.provider_plugin_id.as_ref() != Some(&selection.provider_plugin_id)
+        || resolved.model_id.as_ref() != Some(&selection.model_id)
+        || resolved.auth_profile != selection.auth_profile
+        || (candidate.contexts.is_some()
+            && crate::contexts::validate_effective(&candidate).is_err())
+    {
+        return false;
+    }
+    *config = candidate;
+    true
+}
+
+pub(crate) fn has_selection(config: &BcodeConfig, environment: &impl ConfigEnvironment) -> bool {
+    let effective = config.resolved_model_selection_with_environment(environment);
+    effective.provider_plugin_id.is_some()
+        || effective.model_id.is_some()
+        || effective.model_profile.is_some()
+        || effective.auth_profile.is_some()
+        || config.model.auth_profile.is_some()
+        || config.model.auth_pool.is_some()
+        || config.model.external_auth_binding.is_some()
         || [
             crate::BCODE_MODEL_PROFILE_ENV,
             "BCODE_MODEL_PROVIDER",
@@ -320,9 +341,9 @@ pub fn apply_fallback(
                 .is_some_and(|value| !value.trim().is_empty())
         })
         || !config.model.settings.is_empty()
-    {
-        return false;
-    }
+}
+
+fn install(config: &mut BcodeConfig, selection: &StartupSelection) {
     config.model.provider_plugin_id = Some(selection.provider_plugin_id.clone());
     config.model.model_id = Some(selection.model_id.clone());
     config
@@ -354,7 +375,6 @@ pub fn apply_fallback(
         .external_auth_binding
         .clone_from(&selection.external_auth_binding);
     config.startup_selection_applied = true;
-    true
 }
 
 #[cfg(test)]

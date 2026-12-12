@@ -78,7 +78,9 @@ pub fn selected_environment_for_selection(
     config: &bcode_config::BcodeConfig,
     selection: &bcode_config::ResolvedModelSelection,
 ) -> Result<Option<SelectedStartupEnvironment>, bcode_config::ConfigError> {
-    selected_environment_with_loader(config, selection, bcode_config::startup::load)
+    selected_environment_with_loader(config, selection, || {
+        bcode_config::preferences::selected_startup(config)
+    })
 }
 
 fn selected_environment_with_loader(

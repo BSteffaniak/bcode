@@ -1,7 +1,10 @@
 //! User selection policy. Only confirmed interactive choices may update history.
 //! No project file or declarative configuration is a preference store.
 
+mod resolution;
 mod scope;
+pub(crate) use resolution::apply;
+pub use resolution::{StartupSource, selected_startup};
 mod store;
 
 use crate::startup::{self, StartupSelection};

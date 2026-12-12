@@ -209,6 +209,12 @@ pub struct BcodeConfig {
     /// Clones retain this marker; serialization and effective-config transport omit it.
     #[serde(skip)]
     pub startup_selection_applied: bool,
+    /// Request-local policy outcome. Never accepted from declarative or wire input.
+    #[serde(skip)]
+    pub startup_source: preferences::StartupSource,
+    /// Exact local source for change detection; never transported or deserialized.
+    #[serde(skip)]
+    pub startup_snapshot: Option<Box<startup::StartupSelection>>,
     /// Stable identity of the resolved context, retained across client/server transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_context: Option<String>,
@@ -293,6 +299,8 @@ impl Default for BcodeConfig {
     fn default() -> Self {
         Self {
             startup_selection_applied: false,
+            startup_source: preferences::StartupSource::Unset,
+            startup_snapshot: None,
             active_context: None,
             contexts: None,
             composition: CompositionConfig::default(),
@@ -10563,14 +10571,7 @@ fn load_config_reporting_startup_fallback(
         let mut config = validate_config_value(resolved, "composed config")?;
         // Optional domain damage does not block core startup. Onboarding inspects the typed
         // startup::load API and must obtain explicit repair before replacing invalid bytes.
-        let applied = match startup::load_from(&startup::path_with_environment(environment)) {
-            Ok(Some(selection))
-                if startup::apply_fallback(&mut config, &selection, environment) =>
-            {
-                Some(selection)
-            }
-            _ => None,
-        };
+        let applied = preferences::apply(&mut config, overrides, environment);
         Ok((config, applied))
     })();
     if overrides.exclusive_config_path.is_some() {

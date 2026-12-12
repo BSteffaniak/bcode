@@ -1,0 +1,190 @@
+//! Apply preferences only at the initiating load boundary, never during wire decode.
+use super::{Preference, SelectionPreferences, StartupMode, path_with_environment, scope, store};
+use crate::startup::{self, StartupSelection, StartupStateError};
+use crate::{BcodeConfig, ConfigEnvironment, ConfigLoadOverrides, ProcessConfigEnvironment};
+
+/// Local outcome; an unavailable preference is not permission to choose a different route.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum StartupSource {
+    /// No applicable choice, or a transported snapshot without local provenance.
+    #[default]
+    Unset,
+    /// Explicit layers or an effective configuration/environment selection won.
+    Configured,
+    /// Compatibility fallback for existing onboarding state.
+    Legacy,
+    /// Pinned user preference.
+    Fixed,
+    /// Most recent successful interactive choice.
+    Last,
+    /// Matching project key, not a raw path.
+    Project(String),
+    /// Interactive selection requested.
+    Ask,
+    /// Unreadable, invalid, stale or ambiguous preference. No fallback attempted.
+    Unavailable,
+}
+
+impl SelectionPreferences {
+    fn slot(
+        &self,
+        environment: &impl ConfigEnvironment,
+    ) -> Result<(StartupSource, &Preference), StartupSource> {
+        match self.mode {
+            StartupMode::Ask => Err(StartupSource::Ask),
+            StartupMode::Fixed => match &self.fixed {
+                Some(choice @ Preference::Legacy) => Ok((StartupSource::Legacy, choice)),
+                Some(choice) => Ok((StartupSource::Fixed, choice)),
+                None => Err(StartupSource::Unset),
+            },
+            StartupMode::Last => self
+                .last
+                .as_ref()
+                .map(|v| (StartupSource::Last, v))
+                .ok_or(StartupSource::Unset),
+            StartupMode::PerProject => scope::matching_keys(&environment.current_dir())
+                .map_err(|_| StartupSource::Unavailable)?
+                .into_iter()
+                .find_map(|key| {
+                    self.projects
+                        .get(&key)
+                        .map(|choice| (StartupSource::Project(key), choice))
+                })
+                .ok_or(StartupSource::Unset),
+        }
+    }
+}
+
+fn exact(
+    choice: &Preference,
+    environment: &impl ConfigEnvironment,
+) -> Result<Option<StartupSelection>, StartupStateError> {
+    match choice {
+        Preference::Legacy => startup::load_from(&startup::path_with_environment(environment)),
+        Preference::Exact(value) => Ok(Some((**value).clone())),
+        Preference::Partial { .. } => Err(StartupStateError::InvalidState),
+    }
+}
+
+/// Recheck the same policy slot for provider-owned authentication. A profile-only
+/// selection uses normal configured authentication and has no onboarding source.
+/// # Errors
+/// Returns an error for damaged or changed state, never a different fallback.
+pub fn selected_startup(
+    config: &BcodeConfig,
+) -> Result<Option<StartupSelection>, StartupStateError> {
+    if !config.startup_selection_applied {
+        return Ok(None);
+    }
+    let prefs = super::load().map_err(|_| StartupStateError::InvalidState)?;
+    let (source, choice) = prefs
+        .slot(&ProcessConfigEnvironment)
+        .map_err(|_| StartupStateError::InvalidState)?;
+    if source != config.startup_source {
+        return Err(StartupStateError::InvalidState);
+    }
+    let selection = exact(choice, &ProcessConfigEnvironment)?;
+    if selection.as_ref() != config.startup_snapshot.as_deref() {
+        return Err(StartupStateError::InvalidState);
+    }
+    Ok(selection)
+}
+
+fn resolve_profile(config: &BcodeConfig, preference: &Preference) -> Option<String> {
+    let Preference::Partial {
+        provider_plugin_id,
+        model_id,
+        auth_profile,
+        model_profile,
+        context,
+    } = preference
+    else {
+        return None;
+    };
+    if context != &config.active_context {
+        return None;
+    }
+    let mut matches = config.model.profiles.keys().filter(|name| {
+        if model_profile
+            .as_ref()
+            .is_some_and(|requested| requested != *name)
+        {
+            return false;
+        }
+        let Some(target) = config.resolved_model_profile(name) else {
+            return false;
+        };
+        target.provider_plugin_id.as_ref() == Some(provider_plugin_id)
+            && target.model_id.as_deref().is_some_and(super::reference)
+            && (model_id.is_none() || target.model_id == *model_id)
+            && (auth_profile.is_none() || target.auth_profile == *auth_profile)
+    });
+    // Count every matching profile before checking readiness. A stale account
+    // must not silently disambiguate a request in favor of another account.
+    let name = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let target = config.resolved_model_profile(name)?;
+    match (target.auth_profile, target.auth_pool) {
+        (Some(id), None) if config.auth.profiles.contains_key(&id) => Some(name.clone()),
+        (None, Some(id)) if config.auth.pools.contains_key(&id) => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn decide(
+    config: &mut BcodeConfig,
+    overrides: &ConfigLoadOverrides,
+    environment: &impl ConfigEnvironment,
+) -> Result<(StartupSource, Option<StartupSelection>), StartupSource> {
+    if !overrides.is_empty()
+        || config.active_context.is_some()
+        || startup::has_selection(config, environment)
+    {
+        return Err(StartupSource::Configured);
+    }
+    let prefs =
+        store::read(&path_with_environment(environment)).map_err(|_| StartupSource::Unavailable)?;
+    let (source, choice) = prefs.slot(environment)?;
+    if let Preference::Partial {
+        provider_plugin_id, ..
+    } = choice
+    {
+        if crate::model_id_and_source_from_config_environment(environment, provider_plugin_id)
+            .is_some()
+        {
+            return Err(StartupSource::Configured);
+        }
+        let name = resolve_profile(config, choice).ok_or(StartupSource::Unavailable)?;
+        config.model.profile = Some(name);
+        return Ok((source, None));
+    }
+    let selection = exact(choice, environment)
+        .map_err(|_| StartupSource::Unavailable)?
+        .ok_or(StartupSource::Unset)?;
+    if crate::model_id_and_source_from_config_environment(
+        environment,
+        &selection.provider_plugin_id,
+    )
+    .is_some()
+    {
+        return Err(StartupSource::Configured);
+    }
+    if !startup::apply_fallback(config, &selection, environment) {
+        return Err(StartupSource::Unavailable);
+    }
+    Ok((source, Some(selection)))
+}
+
+pub(crate) fn apply(
+    config: &mut BcodeConfig,
+    overrides: &ConfigLoadOverrides,
+    environment: &impl ConfigEnvironment,
+) -> Option<StartupSelection> {
+    let (source, selection) =
+        decide(config, overrides, environment).unwrap_or_else(|source| (source, None));
+    config.startup_source = source;
+    config.startup_snapshot = selection.clone().map(Box::new);
+    selection
+}

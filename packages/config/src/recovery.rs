@@ -957,6 +957,17 @@ pub fn load_config_with_recovery_context(
     let mut sources = sources_from_overrides(&cwd, &paths, overrides);
     let (config, startup_selection) =
         crate::load_config_reporting_startup_fallback(&paths, overrides, environment)?;
+    if matches!(
+        config.startup_source,
+        crate::preferences::StartupSource::Fixed
+            | crate::preferences::StartupSource::Last
+            | crate::preferences::StartupSource::Project(_)
+    ) && startup_selection.is_none()
+    {
+        // A partial preference resolved to a single declared model profile. Pin that
+        // selector like a client profile override; replay never re-reads preferences.
+        sources.model_profile.clone_from(&config.model.profile);
+    }
     sources.startup_selection = startup_selection;
     let launch = crate::ConfigLaunchContext {
         config_files: sources
