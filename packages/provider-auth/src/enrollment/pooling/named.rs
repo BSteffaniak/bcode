@@ -94,9 +94,6 @@ impl EnrollmentPlan {
             self.publication,
             super::Publication::ProfileOnly | super::Publication::Reconnect
         ) || runtime != &self.expected
-            || self.prepared.publish_runtime
-                != (self.publication == super::Publication::ProfileOnly)
-            || self.prepared.resolved != self.original
         {
             return Err(ConfigError::Composition { message: "Account selection or metadata changed; review the account again before authentication".into() });
         }
@@ -107,22 +104,36 @@ impl EnrollmentPlan {
         })
     }
 
-    pub(super) fn publish_named(
+    pub(super) fn validate_renewal(
         &self,
+        config: &BcodeConfig,
+        runtime: &bcode_config::RuntimeAuthSubscriptions,
+    ) -> Result<(), ConfigError> {
+        let current = crate::resolve_auth_provider_profile(
+            config, &self.original.provider_id, &self.original.owner_plugin_id,
+            Some(&self.original.profile_name), runtime,
+        ).map_err(|_| bcode_config::ConfigError::Composition { message: "Account ownership changed during reauthentication; credentials saved but routing metadata was not changed.".to_owned() })?;
+        if current != self.original || self.prepared.resolved != self.original {
+            return Err(bcode_config::ConfigError::Composition { message: "Account destination or policy changed during reauthentication; routing metadata preserved. Inspect account state before retrying.".to_owned() });
+        }
+        Ok(())
+    }
+
+    pub(super) fn complete_named(
+        &self,
+        config: &BcodeConfig,
         transaction: &mut RuntimeAuthTransaction,
     ) -> Result<(), ConfigError> {
-        let mut next = self.expected.clone();
-        let mut profile = self.metadata.clone();
-        profile.device_seal = self
-            .prepared
-            .resolved
-            .profile
-            .settings
-            .get("device_seal")
-            .cloned();
+        let mut next = transaction.snapshot()?;
+        self.validate_account(config, &next).map_err(|_| ConfigError::Composition {
+            message: "Account changed during enrollment; credentials saved but metadata not published. Inspect account state before retrying.".into(),
+        })?;
+        if self.publication == super::Publication::Reconnect {
+            return self.validate_renewal(config, &next);
+        }
         if next
             .profiles
-            .insert(self.result.profile.clone(), profile)
+            .insert(self.result.profile.clone(), self.metadata.clone())
             .is_some()
         {
             return Err(ConfigError::Composition {

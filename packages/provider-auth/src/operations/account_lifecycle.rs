@@ -318,8 +318,9 @@ pub fn plan(
     })
 }
 
-/// Rebuild invalidated material exclusively from registered local vault keys. The general
-/// request resolver may also merge process environment and settings, which are not evidence
+/// Rebuild invalidated material exclusively from registered local vault keys.
+///
+/// The general request resolver may also merge process environment and settings, which are not evidence
 /// that a logged-out account has been reconnected.
 ///
 /// # Errors

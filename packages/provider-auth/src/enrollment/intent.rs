@@ -20,6 +20,7 @@ pub enum EnrollmentIntent {
 }
 
 /// Plan an enrollment intent using the same validation as ordinary enrollment.
+///
 /// Use `AddNamed` or `Reconnect` with an explicit destination profile for account management.
 /// After custody, use `super::complete` (not the legacy single-profile publisher).
 ///

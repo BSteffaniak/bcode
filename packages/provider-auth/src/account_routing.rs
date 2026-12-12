@@ -213,6 +213,7 @@ fn validate_required_route(
 }
 
 /// Freeze account eligibility into the credential candidates sent to provider plugins.
+///
 /// A required account stays standalone; metadata-only selections require host materialization
 /// and [`validate_required_account`] before dispatch.
 ///
@@ -254,21 +255,8 @@ pub fn freeze(
     }
     match route {
         AccountRoute::FollowConfiguration => {
-            let had_candidates = !context.auth_candidates.is_empty();
-            context
-                .auth_candidates
-                .retain(|candidate| eligible(candidate.profile.as_deref()));
-            if had_candidates && context.auth_candidates.is_empty() {
-                return Err("all configured accounts are paused");
-            }
-            if !eligible(context.auth_profile.as_deref()) {
-                let candidate = context.auth_candidates.first().ok_or(
-                    "selected account is paused and no configured alternative is eligible",
-                )?;
-                context.auth_profile.clone_from(&candidate.profile);
-                context.auth = Some(candidate.auth.clone());
-                context.env.clone_from(&candidate.env);
-            }
+            retain_configured_accounts(context, eligible)?;
+            crate::auth_pool_routing::apply_auth_pool_selection(context);
         }
         AccountRoute::Only { account } | AccountRoute::Prefer { account, .. } => {
             let alternatives = match route {
@@ -334,10 +322,30 @@ pub fn freeze(
             context.auth_pool_selection_reason = Some("explicit_account_route".into());
         }
     }
-    if matches!(route, AccountRoute::FollowConfiguration) {
-        crate::auth_pool_routing::apply_auth_pool_selection(context);
-    }
     context.account_routing_frozen = true;
+    Ok(())
+}
+
+fn retain_configured_accounts(
+    context: &mut bcode_model::ProviderRequestContext,
+    eligible: impl Fn(Option<&str>) -> bool,
+) -> Result<(), &'static str> {
+    let had_candidates = !context.auth_candidates.is_empty();
+    context
+        .auth_candidates
+        .retain(|candidate| eligible(candidate.profile.as_deref()));
+    if had_candidates && context.auth_candidates.is_empty() {
+        return Err("all configured accounts are paused");
+    }
+    if !eligible(context.auth_profile.as_deref()) {
+        let candidate = context
+            .auth_candidates
+            .first()
+            .ok_or("selected account is paused and no configured alternative is eligible")?;
+        context.auth_profile.clone_from(&candidate.profile);
+        context.auth = Some(candidate.auth.clone());
+        context.env.clone_from(&candidate.env);
+    }
     Ok(())
 }
 
@@ -404,7 +412,7 @@ mod tests {
         let mut context = required_context();
         select(&settings, &preferred, &mut context).unwrap();
         assert!(context.account_routing_frozen);
-        assert!(context.auth_candidates.is_empty());
+        assert_eq!(context.auth_candidates.len(), 0);
         assert!(context.auth.is_none());
         assert!(validate_required_account(&context, "one").is_err());
         let mut original = required_context();
@@ -439,7 +447,10 @@ mod tests {
         context.auth_pool_routing.priming_enabled = true;
         context.auth_pool_routing.priming_provider_windows = true;
         let original = context.clone();
-        assert!(crate::auth_pool_routing::prepare_auth_pool_usage(&mut context).is_empty());
+        assert_eq!(
+            crate::auth_pool_routing::prepare_auth_pool_usage(&mut context).len(),
+            0
+        );
         crate::auth_pool_routing::apply_auth_pool_selection(&mut context);
         assert!(
             crate::session_routing::prepare_session_auth_pool("session", &mut context).is_err()

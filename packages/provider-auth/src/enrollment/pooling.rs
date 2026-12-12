@@ -561,9 +561,14 @@ fn validate_completion(
             message: "Account name became a routing target; metadata not published".into(),
         })?;
     }
-    if plan.publication == Publication::Reconnect && plan.prepared.resolved != plan.original {
+    if matches!(
+        plan.publication,
+        Publication::ProfileOnly | Publication::Reconnect
+    ) && (plan.prepared.resolved != plan.original
+        || plan.prepared.publish_runtime != (plan.publication == Publication::ProfileOnly))
+    {
         return Err(bcode_config::ConfigError::Composition {
-            message: "Reconnect cannot change account policy or destination".into(),
+            message: "Named enrollment cannot change account intent, policy or destination".into(),
         });
     }
     let mut current = plan.prepared.resolved.clone();
@@ -592,25 +597,18 @@ fn validate_completion(
 /// Returns an error for configuration/registry drift, changed policy or failed persistence.
 pub fn complete(plan: &EnrollmentPlan) -> Result<EnrollmentResult, bcode_config::ConfigError> {
     let config = bcode_config::load_config()?;
-    validate_completion(plan, &config)?;
-    if plan.publication == Publication::ProfileOnly {
-        plan.publish_named(&mut bcode_config::RuntimeAuthTransaction::acquire()?)?;
+    if matches!(
+        plan.publication,
+        Publication::ProfileOnly | Publication::Reconnect
+    ) {
+        let mut transaction = bcode_config::RuntimeAuthTransaction::acquire()?;
+        plan.complete_named(&config, &mut transaction)?;
         return Ok(plan.result.clone());
     }
-    if matches!(plan.publication, Publication::None | Publication::Reconnect) {
+    validate_completion(plan, &config)?;
+    if plan.publication == Publication::None {
         let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
-        if plan.publication == Publication::Reconnect && runtime != plan.expected {
-            return Err(bcode_config::ConfigError::Composition {
-                message: "Registry changed during reconnect; routing metadata preserved".into(),
-            });
-        }
-        let current = crate::resolve_auth_provider_profile(
-            &config, &plan.original.provider_id, &plan.original.owner_plugin_id,
-            Some(&plan.original.profile_name), &runtime,
-        ).map_err(|_| bcode_config::ConfigError::Composition { message: "Account ownership changed during reauthentication; credentials saved but routing metadata was not changed.".to_owned() })?;
-        if current != plan.original || plan.prepared.resolved != plan.original {
-            return Err(bcode_config::ConfigError::Composition { message: "Account destination or policy changed during reauthentication; routing metadata preserved. Inspect account state before retrying.".to_owned() });
-        }
+        plan.validate_renewal(&config, &runtime)?;
         return Ok(plan.result.clone());
     }
     let device_seal = plan

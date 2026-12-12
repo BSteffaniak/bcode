@@ -34,11 +34,16 @@ fn multiple_named_accounts_never_create_defaults_or_replace_routing() {
         let outcome = complete_with_config(&plan, &config).unwrap();
         assert!(!outcome.automatic && !outcome.joined && outcome.pool.is_none());
         assert_eq!(plan.publication, Publication::ProfileOnly);
-        plan.publish_named(&mut tx).unwrap();
+        plan.complete_named(&config, &mut tx).unwrap();
         expected.profiles.insert(name.into(), plan.metadata.clone());
+        let mut renewal =
+            account(&config, &expected, Some(name), EnrollmentIntent::Reconnect).unwrap();
+        renewal.complete_named(&config, &mut tx).unwrap();
+        renewal.prepared.publish_runtime = true;
+        assert!(renewal.complete_named(&config, &mut tx).is_err());
         assert_eq!(tx.snapshot().unwrap(), expected);
         assert!(plan.validate_account(&config, &expected).is_err());
-        assert!(plan.publish_named(&mut tx).is_err());
+        assert!(plan.complete_named(&config, &mut tx).is_err());
         assert!(account(&config, &expected, Some(name), EnrollmentIntent::AddNamed).is_err());
     }
     assert!(expected.bindings.is_empty() && expected.pools.is_empty());
@@ -55,7 +60,7 @@ fn multiple_named_accounts_never_create_defaults_or_replace_routing() {
         .insert("manual".into(), RuntimeAuthSubscriptionPool::default());
     tx.commit(&expected, &routed).unwrap();
     let third = account(&config, &routed, Some("three"), EnrollmentIntent::AddNamed).unwrap();
-    third.publish_named(&mut tx).unwrap();
+    third.complete_named(&config, &mut tx).unwrap();
     routed.profiles.insert("three".into(), third.metadata);
     assert_eq!(tx.snapshot().unwrap(), routed);
 }

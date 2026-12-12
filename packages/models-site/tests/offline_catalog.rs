@@ -53,7 +53,7 @@ fn curated_exports_are_reproducible_and_remote_readable() {
     assert!(!catalog.providers.is_empty());
     let compare = |file: &str| {
         let bytes = fs::read(first.join(file)).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0, "{file} is empty");
         assert!(
             bytes == fs::read(second.join(file)).unwrap(),
             "{file} changed"
