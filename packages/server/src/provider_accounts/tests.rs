@@ -288,7 +288,10 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
         .await
         .unwrap();
     let state = std::sync::Arc::new(fixture_state(sessions, config.clone()));
-    let request = assert_account_discovery_and_dispatch(&state, &config, session.id).await;
+    let request = Box::pin(assert_account_discovery_and_dispatch(
+        &state, &config, session.id,
+    ))
+    .await;
     state.sessions.shutdown_catalog_updates().await;
     drop(state);
     let sessions = bcode_session::SessionManager::persistent(&sessions_root).unwrap();
@@ -328,7 +331,10 @@ async fn assert_live_only_models_are_selectable(
     );
 }
 
-async fn assert_account_discovery(state: &ServerState, config: &bcode_config::BcodeConfig) {
+async fn assert_account_discovery(
+    state: &std::sync::Arc<ServerState>,
+    config: &bcode_config::BcodeConfig,
+) {
     let client = ClientId::new();
     state
         .set_client_runtime_context(client, Some(caller(config)))
@@ -367,7 +373,7 @@ async fn assert_account_discovery(state: &ServerState, config: &bcode_config::Bc
 }
 
 async fn assert_account_discovery_and_dispatch(
-    state: &ServerState,
+    state: &std::sync::Arc<ServerState>,
     config: &bcode_config::BcodeConfig,
     session_id: SessionId,
 ) -> bcode_model::ModelTurnRequest {
