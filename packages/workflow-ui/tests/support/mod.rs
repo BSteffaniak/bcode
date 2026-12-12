@@ -11,7 +11,7 @@ use bcode_workflow::{Engine, EngineConfig, ManualClock, MemoryStorage};
 use bcode_workflow_ui::graph::Motion;
 use bcode_workflow_ui::models::Submission;
 use bcode_workflow_ui::models::{
-    Block, Body, DefinitionRef, Expr, JoinPolicy, MapStep, NodeStatus, RunId, RunStatus,
+    Block, Body, DefinitionRef, Expr, JoinPolicy, MapStep, NodeStatus, RunId, RunStatus, Schema,
     SignalDelivery, SleepStep, Step, StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp,
     WaitStep, Workflow,
 };
@@ -407,13 +407,18 @@ pub fn sleep(key: &str, millis: u64) -> Step {
     )
 }
 
+/// A wait for `signal`, whose value is an approval (`{"approved": bool}`).
 pub fn wait(key: &str, signal: &str) -> Step {
     Step::new(
         key.into(),
         StepKind::Wait(WaitStep {
             signal: signal.into(),
             signal_key: None,
-            schema: None,
+            schema: Some(Schema(serde_json::json!({
+                "type": "object",
+                "properties": { "approved": { "type": "boolean" } },
+                "required": ["approved"],
+            }))),
             on_timeout: TimeoutBehavior::Fail,
         }),
     )

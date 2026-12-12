@@ -1,14 +1,15 @@
 //! A definition's outline: the run graph it would start as, before any task exists.
 //!
 //! Step keys follow the engine's projection: a top-level step is keyed by its own key, and a
-//! step inside a `map` or `loop` body by `<owner>/<key>`. Each `map` and `loop` becomes a
-//! cluster of its body's steps, so the outline folds and unfolds like a live run.
+//! step inside a `map` or `loop` body, or declared by a `script`, by `<owner>/<key>`. Each `map`
+//! and `loop` becomes a cluster of its body's steps, and each `script` with a declared outline a
+//! cluster of the children it declares, so the outline folds and unfolds like a live run.
 
 use std::collections::BTreeMap;
 
 use bcode_workflow_models::{
     Body, ClusterKind, EdgeKind, GraphCluster, GraphEdge, GraphNode, NodeStatus, RunGraph, RunId,
-    Step, StepKey, StepKind, Workflow,
+    ScriptOutline, Step, StepKey, StepKind, Workflow,
 };
 
 /// The run graph `workflow` starts as: every step planned.
@@ -69,6 +70,12 @@ fn add_steps(
         let body = match &step.kind {
             StepKind::Map(map) => Some((ClusterKind::Map, &map.body)),
             StepKind::Loop(repeat) => Some((ClusterKind::Loop, &repeat.body)),
+            StepKind::Script(script) => {
+                if let Some(declared) = &script.outline {
+                    add_script(graph, declared, &key);
+                }
+                None
+            }
             _ => None,
         };
         if let Some((kind, body)) = body {
@@ -108,9 +115,50 @@ fn add_steps(
     }
 }
 
+/// A script's declared children as a cluster under its node, keyed as the script keys them.
+fn add_script(graph: &mut RunGraph, declared: &ScriptOutline, key: &StepKey) {
+    let mut members = Vec::with_capacity(declared.steps.len());
+    for step in &declared.steps {
+        let child = key_in(Some(key), &step.key);
+        graph.nodes.push(GraphNode {
+            step_key: child.clone(),
+            label: step.label.clone().unwrap_or_else(|| step.key.clone()),
+            kind: step.kind.clone(),
+            status: NodeStatus::Planned,
+            task: None,
+            cluster: Some(key.clone()),
+            restarts: 0,
+            attempt: 0,
+            abort_requested: false,
+        });
+        graph.edges.push(GraphEdge {
+            from: key.clone(),
+            to: child.clone(),
+            kind: EdgeKind::Owns,
+        });
+        for need in &step.needs {
+            graph.edges.push(GraphEdge {
+                from: key_in(Some(key), need),
+                to: child.clone(),
+                kind: EdgeKind::Needs,
+            });
+        }
+        members.push(child);
+    }
+    let count = members.len() as u64;
+    graph.clusters.push(GraphCluster {
+        key: key.clone(),
+        kind: ClusterKind::Script,
+        members,
+        summary: BTreeMap::from([(NodeStatus::Planned, count)]),
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use bcode_workflow_models::{Block, Expr, JoinPolicy, MapStep, SleepStep};
+    use bcode_workflow_models::{
+        Block, Expr, JoinPolicy, MapStep, OutlineStep, ScriptStep, SleepStep,
+    };
 
     use super::*;
 
@@ -153,6 +201,59 @@ mod tests {
         assert!(graph.edges.contains(&GraphEdge {
             from: StepKey::new("fan/check"),
             to: StepKey::new("fan/report"),
+            kind: EdgeKind::Needs,
+        }));
+    }
+
+    #[test]
+    fn a_script_outline_becomes_a_script_cluster_of_its_declared_children() {
+        let mut script = ScriptStep::new("js", "review.workflow.js");
+        script.outline = Some(ScriptOutline {
+            steps: vec![
+                OutlineStep {
+                    key: "inspect".into(),
+                    kind: "agent".into(),
+                    needs: Vec::new(),
+                    label: Some("Inspect".into()),
+                },
+                OutlineStep {
+                    key: "report".into(),
+                    kind: "step".into(),
+                    needs: vec!["inspect".into()],
+                    label: None,
+                },
+            ],
+        });
+        let workflow = Workflow::new(
+            "review",
+            vec![Step::new("review".into(), StepKind::Script(script))],
+        );
+        let graph = outline(&workflow);
+        let nodes: Vec<(&str, &str, &str)> = graph
+            .nodes
+            .iter()
+            .map(|n| (n.step_key.as_str(), n.label.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(
+            nodes,
+            [
+                ("review", "review", "script"),
+                ("review/inspect", "Inspect", "agent"),
+                ("review/report", "report", "step"),
+            ]
+        );
+        assert_eq!(graph.clusters.len(), 1);
+        assert_eq!(graph.clusters[0].kind, ClusterKind::Script);
+        assert_eq!(graph.clusters[0].members.len(), 2);
+        assert_eq!(graph.clusters[0].summary[&NodeStatus::Planned], 2);
+        assert!(graph.edges.contains(&GraphEdge {
+            from: StepKey::new("review"),
+            to: StepKey::new("review/inspect"),
+            kind: EdgeKind::Owns,
+        }));
+        assert!(graph.edges.contains(&GraphEdge {
+            from: StepKey::new("review/inspect"),
+            to: StepKey::new("review/report"),
             kind: EdgeKind::Needs,
         }));
     }
