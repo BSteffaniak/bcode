@@ -2066,6 +2066,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_code_review_standalone"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_bundled_plugins",
+ "bcode_client",
+ "bcode_code_review_ui_cli",
+ "bcode_config",
+ "bcode_server",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_code_review_ui"
 version = "0.0.1-alpha.0"
 dependencies = [
@@ -2118,14 +2130,9 @@ dependencies = [
 name = "bcode_code_review_ui_cli"
 version = "0.0.1-alpha.0"
 dependencies = [
- "bcode_bundled_plugins",
- "bcode_client",
  "bcode_code_review_ui",
- "bcode_config",
  "bcode_daemon_lifecycle",
- "bcode_server",
  "clap",
- "tokio",
 ]
 
 [[package]]

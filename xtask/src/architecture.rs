@@ -418,7 +418,7 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         ],
     ),
     (
-        // The standalone review app runs its own terminal loop over the review data layer and
+        // The review CLI library runs its own terminal loop over the review data layer and
         // the daemon client, without the chat interface or in-process plugin hosting.
         "bcode_code_review_ui_cli",
         "packages/code-review-ui/cli",
@@ -438,6 +438,19 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
             "bcode_session",
             "bcode_agent_runtime",
         ],
+    ),
+    (
+        // Only the executable composes the guarded CLI with the embedded daemon.
+        "bcode_code_review_standalone",
+        "packages/code-review-ui/standalone",
+        "",
+        &[
+            "bcode_code_review_ui_cli",
+            "bcode_server",
+            "bcode_bundled_plugins",
+            "bcode_code_review_plugin",
+        ],
+        &["bcode_tui"],
     ),
     (
         // Applications outside Bcode link the bridge runtime to start an installed Bcode's
@@ -658,7 +671,10 @@ fn profile_graph(target: &str, package: &str, directory: &str, features: &str) -
         .map_err(|error| format_error(format!("invalid probe manifest: {error}")))?;
     if matches!(
         package,
-        "bcode_recap_cli" | "bcode_git_ui_cli" | "bcode_code_review_ui_cli" | "bcode_feedback_cli"
+        "bcode_recap_cli"
+            | "bcode_git_ui_cli"
+            | "bcode_code_review_standalone"
+            | "bcode_feedback_cli"
     ) {
         configure_binary_probe(&mut probe_manifest, &workspace_manifest, &path)?;
     }

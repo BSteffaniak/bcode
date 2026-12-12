@@ -29,6 +29,9 @@ dev-only edges, includes build edges, and reports a dependency path for each vio
 * The `app` profile excludes the git client (`bcode_git_ui`); `distribution` includes it.
 * The standalone `bcode-git` binary excludes plugin hosting, configuration, the main TUI, client,
   server, session, agent runtime, model and HTTP crates.
+* The review CLI library excludes daemon and plugin implementations. The `bcode-review`
+  executable must link that library, the server, and bundled plugins including code review.
+  Neither may pull in the chat TUI.
 * The `bcode_git` repository layer cannot reach terminal renderers.
 * `bcode_config_layers` (raw config discovery, overlay and `[composition]` layering shared with
   lightweight binaries) cannot reach any other Bcode crate, HyperChad, host implementations or

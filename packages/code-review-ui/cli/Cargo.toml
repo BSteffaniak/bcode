@@ -1,7 +1,7 @@
 [package]
 authors     = { workspace = true }
 categories  = ["command-line-interface", "development-tools"]
-description = "Standalone bcode code review terminal app"
+description = "Command handling for the standalone bcode review app"
 edition     = { workspace = true }
 keywords    = ["bcode", "code-review", "tui"]
 license     = { workspace = true }
@@ -10,19 +10,9 @@ readme      = { workspace = true }
 repository  = { workspace = true }
 version     = { workspace = true }
 
-[[bin]]
-name = "bcode-review"
-path = "src/main.rs"
-
 [dependencies]
-bcode_bundled_plugins = { workspace = true, features = [
-    "static-bundled-plugins",
-] }
-bcode_client = { workspace = true }
 bcode_code_review_ui = { workspace = true }
-bcode_config = { workspace = true }
 bcode_daemon_lifecycle = { workspace = true }
-bcode_server = { workspace = true }
 clap = { workspace = true, features = [
     "derive",
     "std",
@@ -30,7 +20,6 @@ clap = { workspace = true, features = [
     "usage",
     "error-context",
 ] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
 default          = []

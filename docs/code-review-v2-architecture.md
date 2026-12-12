@@ -1996,7 +1996,8 @@ before is the same app without these changes; per presented frame):
 ### 13.3 Phase 9: standalone app
 
 * **Crates.** `packages/code-review-ui` (the review UI, moved from `src/v2/tui/`) and
-  `packages/code-review-ui/cli` with a `bcode-review` binary, mirroring `bcode-git`. The data
+  `packages/code-review-ui/cli` for command handling. `packages/code-review-ui/standalone`
+  builds `bcode-review` and supplies the embedded daemon to the CLI. The data
   layer the UI calls (service operations, document) becomes callable as Rust from the UI crate,
   in `packages/code-review` (the implementation crate beside the existing
   `packages/code-review/models`); the code review plugin keeps its service interface, CLI

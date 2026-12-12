@@ -50,7 +50,8 @@ to the review home.
 | `bcode_code_review_models` | Provider-neutral contracts: workspaces, drafts, threads, bundles, and the `bcode.code_review/v1`, `bcode.review_publisher/v1`, `bcode.review_importer/v1` and `bcode.review_source/v1` interfaces. |
 | `bcode_code_review` | The data layer as plain Rust calls: repository reads (`ReviewData`), stored review state (`ReviewStore`), provider routing, viewed marks, scopes, the renderer-neutral review document, and publish planning. |
 | `bcode_code_review_ui` | The BMUX program: home, new-review wizard, the review surface, keymap, theme, configuration, the shared command line, and the `ReviewHost` boundary. |
-| `bcode_code_review_ui_cli` | The `bcode-review` binary. |
+| `bcode_code_review_ui_cli` | Parses arguments, selects installed or embedded Bcode, and runs the review UI without linking a daemon host. |
+| `bcode_code_review_standalone` | The `bcode-review` binary. Supplies embedded daemon registration, bundled plugins, and runtime shutdown. |
 | `bcode_code_review_plugin` | Serves `bcode.code_review/v1` as JSON adapters over `bcode_code_review` for agents and other plugins, and (when statically bundled) contributes the app's keymap actions to bcode's keymap and registers the `bcode review` subcommand. |
 
 The app calls the data layer directly; there is no JSON encoding or service dispatch between
