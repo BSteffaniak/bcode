@@ -10,8 +10,9 @@
 //! | `bcode.call` | `call` | Runs a child workflow run and takes its outcome |
 //!
 //! `agent` and `script` steps become `bcode.agent` and `bcode.script` tasks, and plugin steps
-//! become `<plugin>.<op>` tasks. Their kinds are registered by the components that own them;
-//! until then such tasks stay pending and blocked.
+//! become `<plugin>.<op>` tasks. Their kinds are registered by the components that own them:
+//! `bcode.script` is a [`ScriptKind`](crate::script::ScriptKind) over the host's script
+//! runtimes. Until then such tasks stay pending and blocked.
 
 pub(crate) mod block;
 mod call;
@@ -40,7 +41,8 @@ pub const SLEEP_KIND: &str = "bcode.sleep";
 pub const CALL_KIND: &str = "bcode.call";
 /// The kind that runs an `agent` step, registered by the agent step adapter.
 pub const AGENT_KIND: &str = "bcode.agent";
-/// The kind that runs a `script` step, registered by a script runtime.
+/// The kind that runs a `script` step: a [`ScriptKind`](crate::script::ScriptKind) a host
+/// registers with its script runtimes.
 pub const SCRIPT_KIND: &str = "bcode.script";
 
 /// Register the built-in control-flow kinds.

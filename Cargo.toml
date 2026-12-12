@@ -555,8 +555,8 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "rustls-tls-native-roots",
 ] }
 resvg = { version = "0.47.0", default-features = false }
-rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 rpassword = { version = "7.4.0", default-features = false }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 rusqlite = { version = "=0.32.1", default-features = false, features = [
     "backup",
     "bundled",

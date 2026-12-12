@@ -14,9 +14,9 @@ version     = { workspace = true }
 bcode_workflow        = { workspace = true }
 bcode_workflow_models = { workspace = true }
 # Lua 5.4, built from vendored sources.
-mlua                  = { workspace = true, features = ["lua54", "serde", "vendored"] }
-serde                 = { workspace = true, features = ["derive", "std"] }
-serde_json            = { workspace = true, features = ["std"] }
+mlua       = { workspace = true, features = ["lua54", "serde", "vendored"] }
+serde      = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 async-trait    = { workspace = true }
