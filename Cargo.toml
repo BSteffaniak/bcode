@@ -514,7 +514,7 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
 ] }
 insta = { version = "1.48.0", default-features = false }
-jsonschema = { version = "0.47.0", default-features = false }
+jsonschema = { version = "0.66.0", default-features = false }
 jsonwebtoken = { version = "11.1.0", default-features = false, features = [
     "rust_crypto",
 ] }

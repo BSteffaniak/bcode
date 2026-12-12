@@ -37,8 +37,10 @@ pub mod plan;
 pub mod projection;
 pub mod registry;
 pub mod runtime;
+pub mod schema;
 pub mod steps;
 pub mod storage;
+pub mod validate;
 pub mod watch;
 
 pub use bcode_workflow_models as models;
@@ -48,7 +50,9 @@ pub use crate::engine::{
     Engine, EngineBuilder, EngineConfig, RunInspection, Submitted, TickReport,
 };
 pub use crate::error::{EngineError, Refusal, StorageError};
-pub use crate::expr::{CelEvaluator, ExpressionError, ExpressionEvaluator, Variables};
+pub use crate::expr::{
+    CelEvaluator, ExpressionError, ExpressionEvaluator, ExpressionReferences, Variables,
+};
 pub use crate::registry::{Blocked, PhaseResult, TaskKind, TaskRegistry};
 pub use crate::runtime::{
     ChildSpec, DocumentWrite, NextState, PhaseError, RuntimeError, TaskRuntime, Tx,

@@ -16,6 +16,7 @@ bcode_workflow_models       = { workspace = true }
 cel                         = { workspace = true }
 futures                     = { workspace = true }
 hex                         = { workspace = true }
+jsonschema                  = { workspace = true }
 serde                       = { workspace = true, features = ["derive", "std"] }
 serde_json                  = { workspace = true, features = ["std"] }
 sha2                        = { workspace = true }

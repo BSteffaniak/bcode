@@ -8,8 +8,10 @@
 //! library it exposes has no clock, randomness or I/O. It is bounded by a source length limit,
 //! a comprehension iteration budget and a result size limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+use cel::common::ast::{EntryExpr, Expr, IdedExpr, LiteralValue, operators};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -34,8 +36,31 @@ pub enum ExpressionError {
     NotJson(String),
 }
 
+/// What an expression reads, found without evaluating it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExpressionReferences {
+    /// Free variables, such as `input` or `item`. Names bound by comprehensions are excluded.
+    pub variables: BTreeSet<String>,
+    /// Step keys read as `steps.<key>` or `steps['<key>']`.
+    pub steps: BTreeSet<String>,
+    /// `steps` is read in a way whose step keys cannot be known statically, such as
+    /// `steps[name]` or `steps` itself.
+    pub dynamic_steps: bool,
+}
+
 /// Evaluates expression source over JSON variables.
 pub trait ExpressionEvaluator: Send + Sync + std::fmt::Debug {
+    /// Check that `source` compiles and report what it reads. `None` when this evaluator
+    /// cannot analyze expressions; callers then skip checks that need references.
+    ///
+    /// # Errors
+    ///
+    /// * The source does not parse, or exceeds a bound.
+    fn analyze(&self, source: &str) -> Result<Option<ExpressionReferences>, ExpressionError> {
+        let _ = source;
+        Ok(None)
+    }
+
     /// Evaluate `source` with `variables` in scope.
     ///
     /// # Errors
@@ -115,8 +140,8 @@ impl CelEvaluator {
     }
 }
 
-impl ExpressionEvaluator for CelEvaluator {
-    fn evaluate(&self, source: &str, variables: &Variables) -> Result<Value, ExpressionError> {
+impl CelEvaluator {
+    fn compile(&self, source: &str) -> Result<cel::Program, ExpressionError> {
         if source.len() > self.bounds.max_source_bytes {
             return Err(ExpressionError::Bounds(format!(
                 "source is {} bytes; the limit is {}",
@@ -124,10 +149,24 @@ impl ExpressionEvaluator for CelEvaluator {
                 self.bounds.max_source_bytes
             )));
         }
-        let program = self
-            .env
-            .compile(source)
-            .map_err(|error| ExpressionError::Parse(error.to_string()))?;
+        // The parser bounds its own recursion; a panic on unexpected input is still reported
+        // as a parse failure rather than unwinding into the caller.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.env.compile(source)))
+            .map_err(|_| ExpressionError::Parse("the parser rejected the expression".into()))?
+            .map_err(|error| ExpressionError::Parse(error.to_string().trim().to_owned()))
+    }
+}
+
+impl ExpressionEvaluator for CelEvaluator {
+    fn analyze(&self, source: &str) -> Result<Option<ExpressionReferences>, ExpressionError> {
+        let program = self.compile(source)?;
+        let mut references = ExpressionReferences::default();
+        collect(program.expression(), &mut Vec::new(), &mut references);
+        Ok(Some(references))
+    }
+
+    fn evaluate(&self, source: &str, variables: &Variables) -> Result<Value, ExpressionError> {
+        let program = self.compile(source)?;
         let mut context = cel::Context::with_env(Arc::clone(&self.env));
         for (name, value) in variables {
             context.add_variable_from_value(name.clone(), to_cel(value));
@@ -146,6 +185,107 @@ impl ExpressionEvaluator for CelEvaluator {
             )));
         }
         Ok(json)
+    }
+}
+
+/// The variable `name` refers to, unless a comprehension binds it.
+fn free_ident<'a>(expr: &'a IdedExpr, bound: &[&str]) -> Option<&'a str> {
+    match &expr.expr {
+        Expr::Ident(name) if !bound.contains(&name.as_str()) => Some(name),
+        _ => None,
+    }
+}
+
+fn string_literal(expr: &IdedExpr) -> Option<&str> {
+    match &expr.expr {
+        Expr::Literal(LiteralValue::String(text)) => Some(text.inner()),
+        _ => None,
+    }
+}
+
+/// Record what `expr` reads. `bound` holds names bound by enclosing comprehensions.
+fn collect<'a>(
+    expr: &'a IdedExpr,
+    bound: &mut Vec<&'a str>,
+    references: &mut ExpressionReferences,
+) {
+    match &expr.expr {
+        Expr::Unspecified | Expr::Literal(_) => {}
+        Expr::Ident(name) => {
+            if !bound.contains(&name.as_str()) {
+                references.variables.insert(name.clone());
+                if name == "steps" {
+                    references.dynamic_steps = true;
+                }
+            }
+        }
+        Expr::Select(select) => {
+            if free_ident(&select.operand, bound) == Some("steps") {
+                references.variables.insert("steps".into());
+                references.steps.insert(select.field.clone());
+            } else {
+                collect(&select.operand, bound, references);
+            }
+        }
+        Expr::Call(call) => {
+            let indexes = matches!(
+                call.func_name.as_str(),
+                operators::INDEX | operators::OPT_INDEX | operators::OPT_SELECT
+            );
+            if indexes
+                && let [target, key] = call.args.as_slice()
+                && free_ident(target, bound) == Some("steps")
+                && let Some(key) = string_literal(key)
+            {
+                references.variables.insert("steps".into());
+                references.steps.insert(key.to_owned());
+                return;
+            }
+            if let Some(target) = &call.target {
+                collect(target, bound, references);
+            }
+            for argument in &call.args {
+                collect(argument, bound, references);
+            }
+        }
+        Expr::Comprehension(comprehension) => {
+            collect(&comprehension.iter_range, bound, references);
+            collect(&comprehension.accu_init, bound, references);
+            let depth = bound.len();
+            bound.push(&comprehension.iter_var);
+            if let Some(second) = &comprehension.iter_var2 {
+                bound.push(second);
+            }
+            bound.push(&comprehension.accu_var);
+            collect(&comprehension.loop_cond, bound, references);
+            collect(&comprehension.loop_step, bound, references);
+            collect(&comprehension.result, bound, references);
+            bound.truncate(depth);
+        }
+        Expr::List(list) => {
+            for element in &list.elements {
+                collect(element, bound, references);
+            }
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                if let EntryExpr::MapEntry(entry) = &entry.expr {
+                    collect(&entry.key, bound, references);
+                    collect(&entry.value, bound, references);
+                }
+            }
+        }
+        Expr::Struct(structure) => {
+            for entry in &structure.entries {
+                match &entry.expr {
+                    EntryExpr::StructField(field) => collect(&field.value, bound, references),
+                    EntryExpr::MapEntry(entry) => {
+                        collect(&entry.key, bound, references);
+                        collect(&entry.value, bound, references);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -239,6 +379,35 @@ mod tests {
         assert!(matches!(
             evaluator.evaluate_bool("1", &Variables::new()),
             Err(ExpressionError::Evaluation(_))
+        ));
+    }
+
+    #[test]
+    fn analyzes_references() {
+        let evaluator = CelEvaluator::default();
+        let references = evaluator
+            .analyze("steps.plan.output.files.map(f, f + item) + [steps['build'].output, input]")
+            .expect("analyze")
+            .expect("references");
+        assert_eq!(
+            references.variables,
+            ["input", "item", "steps"].map(String::from).into()
+        );
+        assert_eq!(references.steps, ["build", "plan"].map(String::from).into());
+        assert!(!references.dynamic_steps);
+        let dynamic = evaluator
+            .analyze("steps[input.name].output")
+            .expect("analyze")
+            .expect("references");
+        assert!(dynamic.dynamic_steps);
+        let bound = evaluator
+            .analyze("input.xs.all(steps, steps > 0)")
+            .expect("analyze")
+            .expect("references");
+        assert_eq!(bound.variables, ["input"].map(String::from).into());
+        assert!(matches!(
+            evaluator.analyze("1 +"),
+            Err(ExpressionError::Parse(_))
         ));
     }
 
