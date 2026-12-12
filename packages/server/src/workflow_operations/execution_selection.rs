@@ -18,6 +18,32 @@ struct Instances {
     instances: std::collections::BTreeMap<String, bcode_harness_models::HarnessInstance>,
 }
 
+// A profile label (including the current winner of a pool) is not authorization
+// for a pinned account. Never promote it into a catalog identity.
+fn inherited_account(
+    context: &bcode_model::ProviderRequestContext,
+    requested: Option<&str>,
+) -> Result<Option<String>, WorkflowStoreError> {
+    let account = context.account_reference.as_deref();
+    if requested.is_some() && requested != account
+        || account.is_some_and(|id| {
+            id.trim().is_empty()
+                || context
+                    .auth_profile
+                    .as_deref()
+                    .is_some_and(|profile| profile != id)
+                || context.auth_pool.is_some()
+                || !context.auth_candidates.is_empty()
+                || context.external_auth_binding.is_some()
+        })
+    {
+        return Err(invalid(
+            "selected provider account does not match the inherited exact account",
+        ));
+    }
+    Ok(context.account_reference.clone())
+}
+
 async fn plan_provider(
     state: &std::sync::Arc<crate::ServerState>,
     parent: bcode_session_models::SessionId,
@@ -41,14 +67,10 @@ async fn plan_provider(
     }
     // Do not convert an account reference into an auth override or pick a pool candidate.
     // Omission inherits the complete ordinary auth/pool context, including runtime choice.
-    if let Some(account) = &selection.account_reference
-        && (inherited.provider_context.auth_profile.as_ref() != Some(account)
-            || !inherited.provider_context.auth_candidates.is_empty())
-    {
-        return Err(invalid(
-            "selected provider account does not match the inherited exact account",
-        ));
-    }
+    let account_reference = inherited_account(
+        &inherited.provider_context,
+        selection.account_reference.as_deref(),
+    )?;
     let list = crate::resolved_provider_models_view(
         state,
         Some(provider_plugin_id.to_owned()),
@@ -78,7 +100,7 @@ async fn plan_provider(
                 list,
                 selected_model_id: None,
                 configured_model_id: None,
-                account_reference: selection.account_reference.clone(),
+                account_reference,
                 billing_route: bcode_model::execution::ExecutionBillingRoute::ProviderApi,
                 readiness,
             }],
@@ -413,6 +435,29 @@ mod tests {
         ExecutionBillingRoute, ExecutionModelProvenance, ExecutionModelReadiness,
         ExecutionModelSelection,
     };
+
+    #[test]
+    fn provider_account_is_inherited_not_asserted_by_the_prompt() {
+        let mut context = bcode_model::ProviderRequestContext {
+            auth_profile: Some("work".into()),
+            ..Default::default()
+        };
+        assert!(inherited_account(&context, Some("work")).is_err());
+        context.auth_pool = Some("team".into());
+        assert_eq!(inherited_account(&context, None).unwrap(), None);
+        context.account_reference = Some("work".into());
+        assert!(inherited_account(&context, Some("work")).is_err());
+        context.auth_pool = None;
+        for requested in [None, Some("work")] {
+            assert_eq!(
+                inherited_account(&context, requested).unwrap().as_deref(),
+                Some("work")
+            );
+        }
+        assert!(inherited_account(&context, Some("other")).is_err());
+        context.external_auth_binding = Some("connection".into());
+        assert!(inherited_account(&context, None).is_err());
+    }
 
     fn entry() -> ExecutionModel {
         ExecutionModel {
