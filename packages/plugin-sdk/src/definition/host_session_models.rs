@@ -171,6 +171,11 @@ pub enum HostSessionRequest {
         operation: String,
         /// Existing owning product operation bytes; no new broad payload schema.
         payload: Vec<u8>,
+        /// The caller's own per-call deadline, carried so the host holds the
+        /// forwarded call to it. `None` sets no deadline of its own and is
+        /// omitted from the wire.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout: Option<std::time::Duration>,
     },
     /// Non-consuming observation, valid after admission closure.
     Observe { job: Uuid, operation: Uuid },

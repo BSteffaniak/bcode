@@ -183,11 +183,13 @@ impl ProductHostSession {
                 interface,
                 operation,
                 payload,
+                timeout,
                 ..
             } => {
                 let request = bmux_plugin_sdk::HostServiceOwnedRequest::new(
                     capability, kind, interface, operation, payload,
-                );
+                )
+                .with_timeout(timeout);
                 let _executor = self
                     .inner
                     .executor

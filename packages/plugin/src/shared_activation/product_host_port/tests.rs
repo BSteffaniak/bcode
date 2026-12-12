@@ -50,6 +50,7 @@ async fn typed_close_join_retains_producer_and_exact_receipt() {
         interface: "test/v1".into(),
         operation: "run".into(),
         payload: vec![7],
+        timeout: None,
     };
     let started = client.request(start.clone()).await.unwrap();
     assert_eq!(client.request(start).await.unwrap(), started);
@@ -138,4 +139,93 @@ async fn acknowledge_exact_outcome(
             .unwrap(),
         R::Acknowledged
     );
+}
+
+#[tokio::test]
+async fn started_operation_reaches_host_services_with_the_callers_timeout() {
+    let (instance, activation) = super::super::product_host_tests::active();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let services =
+        bmux_plugin_sdk::definition::PluginHostServices::new(|_| panic!("no sync fallback"))
+            .with_async({
+                let seen = Arc::clone(&seen);
+                move |request| {
+                    seen.lock().unwrap().push(request.timeout);
+                    Box::pin(async move { Ok(request.payload) })
+                }
+            });
+    let session = ProductHostSession::new(&activation, services, Arc::new(())).unwrap();
+    let client = session.typed_client().unwrap();
+    let timeout = std::time::Duration::from_millis(1_500);
+    for forwarded in [Some(timeout), None] {
+        let R::JobBegun { job } = client
+            .request(Q::BeginJob {
+                request_id: Uuid::new_v4(),
+                reservation: JobReservation {
+                    operations: 1,
+                    request_bytes: 256,
+                    response_bytes: 256,
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("job")
+        };
+        let start = Q::Start {
+            job,
+            request_id: Uuid::new_v4(),
+            capability: "test/v1".into(),
+            kind: SessionServiceKind::Command,
+            interface: "test/v1".into(),
+            operation: "run".into(),
+            payload: vec![7],
+            timeout: forwarded,
+        };
+        // The wire form carries the deadline and omits an absent one.
+        let wire = serde_json::to_value(&start).unwrap();
+        assert_eq!(
+            wire["payload"].get("timeout").is_some(),
+            forwarded.is_some()
+        );
+        assert_eq!(serde_json::from_value::<Q>(wire).unwrap(), start);
+        let R::Started { operation } = client.request(start).await.unwrap() else {
+            panic!("operation")
+        };
+        let receipt = loop {
+            match client.observe(job, operation).await.unwrap() {
+                R::Pending => tokio::task::yield_now().await,
+                R::Terminal {
+                    receipt,
+                    outcome: SessionOutcome::Completed { payload },
+                } => {
+                    assert_eq!(payload, vec![7]);
+                    break receipt;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(seen.lock().unwrap().last().copied(), Some(forwarded));
+        acknowledge_exact_outcome(&client, job, operation, receipt).await;
+        assert_eq!(
+            client.request(Q::CloseJob { job }).await.unwrap(),
+            R::AdmissionsClosed
+        );
+        assert_eq!(client.request(Q::JoinJob { job }).await.unwrap(), R::Joined);
+        assert_eq!(
+            client.request(Q::ReleaseJob { job }).await.unwrap(),
+            R::Released
+        );
+    }
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(
+        client.request(Q::CloseSession).await.unwrap(),
+        R::AdmissionsClosed
+    );
+    assert_eq!(client.request(Q::JoinSession).await.unwrap(), R::Joined);
+    assert_eq!(
+        client.request(Q::ReleaseSession).await.unwrap(),
+        R::Released
+    );
+    super::super::product_host_tests::finish(&instance, &activation).await;
 }

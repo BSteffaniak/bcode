@@ -195,7 +195,8 @@ impl RetainedHostDispatch for ProductHostSession {
             request.interface,
             request.operation,
             request.payload.to_vec(),
-        );
+        )
+        .with_timeout(request.timeout);
         ledger.records.insert(
             request_id,
             TransportRecord {

@@ -157,6 +157,7 @@ impl RetainedCallbacks {
                 interface: request.interface,
                 operation: request.operation,
                 payload: request.payload,
+                timeout: request.timeout,
             })
             .await
             .map_err(client_error)?

@@ -389,6 +389,7 @@ fn exact_escaped_envelope_and_exhausted_budget_reject_before_transport_begin() {
         interface: "example/v1".into(),
         operation: "read".into(),
         payload: vec![255; 128],
+        timeout: None,
     };
     let size = serde_json::to_vec(&request).unwrap().len();
     assert_eq!(encoded_size(&request, size).unwrap(), size);
@@ -458,6 +459,7 @@ fn conflicting_request_identity_rejects_and_closed_session_keeps_join_observable
         interface: "example/v1".into(),
         operation: "read".into(),
         payload: vec![],
+        timeout: None,
     };
     let mut changed = start.clone();
     if let HostSessionRequest::Start { payload, .. } = &mut changed {

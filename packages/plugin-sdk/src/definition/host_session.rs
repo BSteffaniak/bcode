@@ -389,6 +389,7 @@ mod tests {
             interface: "example/v1".into(),
             operation: "run".into(),
             payload: vec![0; 1025],
+            timeout: None,
         };
         assert_eq!(
             ready(client.request(request)),
