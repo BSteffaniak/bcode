@@ -3846,10 +3846,13 @@ pub enum ShellToolEnvMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellToolEnvAutoFallback {
-    /// Fail closed when the auto-detected direnv preflight cannot run successfully.
+    /// Fail closed when the auto-detected direnv preflight cannot run successfully or the
+    /// detected `.envrc` is blocked or denied by direnv.
     Error,
-    /// Fail open to the daemon process environment on direnv preflight failure (default).
-    /// This does not retry commands or bypass direnv environment-loading failures.
+    /// Fail open to the daemon process environment on direnv preflight failure or a blocked
+    /// or denied `.envrc` (default). A blocked file is never approved or loaded; the shell
+    /// result reports that direnv was skipped. This does not retry commands or bypass
+    /// direnv environment-loading failures of approved files.
     #[default]
     Inherit,
 }

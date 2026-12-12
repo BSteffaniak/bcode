@@ -1253,6 +1253,10 @@ struct TerminalCommandOutput {
     retained_output_bytes: u64,
     columns: u16,
     rows: u16,
+    /// How the command environment was resolved, when it differs from what the
+    /// workspace configuration would normally load (for example a blocked `.envrc`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    environment_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1327,34 +1331,72 @@ mod direnv_probe;
 #[path = "native/terminal_process.rs"]
 mod terminal_process;
 
-fn should_use_direnv(cwd: Option<&Path>, config: ShellToolEnvConfig) -> Result<bool, String> {
-    select_direnv(cwd, config, direnv_probe::check)
+/// How the shell command environment is resolved for one invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirenvSelection {
+    /// Run through `direnv exec`.
+    Use,
+    /// Run with the inherited daemon environment; the notice explains a skipped `.envrc`.
+    Inherit(Option<String>),
+}
+
+fn select_direnv_for_shell(
+    cwd: Option<&Path>,
+    config: ShellToolEnvConfig,
+) -> Result<DirenvSelection, String> {
+    select_direnv(cwd, config, direnv_probe::check, direnv_probe::rc_approval)
 }
 
 fn select_direnv(
     cwd: Option<&Path>,
     config: ShellToolEnvConfig,
     probe: impl FnOnce(Option<&Path>) -> Result<(), String>,
-) -> Result<bool, String> {
+    approval: impl FnOnce(&Path) -> direnv_probe::RcApproval,
+) -> Result<DirenvSelection, String> {
     match config.mode {
-        ShellToolEnvMode::Inherit => Ok(false),
+        ShellToolEnvMode::Inherit => Ok(DirenvSelection::Inherit(None)),
         ShellToolEnvMode::Direnv => probe(cwd)
-            .map(|()| true)
+            .map(|()| DirenvSelection::Use)
             .map_err(|error| format!("shell env mode is direnv: {error}")),
         ShellToolEnvMode::Auto => {
             let Some(cwd) = cwd else {
-                return Ok(false);
+                return Ok(DirenvSelection::Inherit(None));
             };
             let Some(envrc) = direnv_file_for(cwd) else {
-                return Ok(false);
+                return Ok(DirenvSelection::Inherit(None));
             };
+            let inherit = config.auto_fallback == ShellToolEnvAutoFallback::Inherit;
             match probe(Some(cwd)) {
-                Ok(()) => Ok(true),
-                Err(_) if config.auto_fallback == ShellToolEnvAutoFallback::Inherit => Ok(false),
-                Err(error) => Err(format!(
-                    "found {}; {error}; repair the reported probe failure or explicitly set `[tools.shell.env] auto_fallback = \"inherit\"`",
-                    display(&envrc, cwd)
-                )),
+                Ok(()) => {}
+                Err(_) if inherit => {
+                    return Ok(DirenvSelection::Inherit(Some(format!(
+                        "direnv skipped: found {} but direnv is unavailable; ran with the inherited environment",
+                        display(&envrc, cwd)
+                    ))));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "found {}; {error}; repair the reported probe failure or explicitly set `[tools.shell.env] auto_fallback = \"inherit\"`",
+                        display(&envrc, cwd)
+                    ));
+                }
+            }
+            // A blocked file would make `direnv exec` abort before the command runs.
+            // Never approve it on the user's behalf: skip it and say so.
+            let (path, state) = match approval(cwd) {
+                direnv_probe::RcApproval::AllowedOrUnknown => return Ok(DirenvSelection::Use),
+                direnv_probe::RcApproval::NotAllowed(path) => (path, "blocked (not allowed)"),
+                direnv_probe::RcApproval::Denied(path) => (path, "denied"),
+            };
+            let path = display(&path, cwd);
+            if inherit {
+                Ok(DirenvSelection::Inherit(Some(format!(
+                    "direnv skipped: {path} is {state}; ran with the inherited environment without loading it (approve it yourself with `direnv allow` to load it)"
+                ))))
+            } else {
+                Err(format!(
+                    "found {path}, but it is {state} by direnv; approve it yourself with `direnv allow` or explicitly set `[tools.shell.env] auto_fallback = \"inherit\"`"
+                ))
             }
         }
     }
@@ -1364,6 +1406,8 @@ struct ShellCommandPlan {
     program: String,
     args: Vec<String>,
     prelude_marker: Option<String>,
+    /// Model-visible explanation of how the environment was resolved, when notable.
+    environment_notice: Option<String>,
 }
 
 fn shell_presentation_options(
@@ -1428,6 +1472,7 @@ fn direnv_shell_command_plan(
             command,
         ],
         prelude_marker: marker,
+        environment_notice: None,
     }
 }
 
@@ -1437,20 +1482,23 @@ fn shell_program_and_args(
     env_config: ShellToolEnvConfig,
     tool_call_id: &str,
 ) -> Result<ShellCommandPlan, String> {
-    if should_use_direnv(cwd, env_config)? {
-        let cwd = cwd.ok_or_else(|| "direnv shell mode requires a working directory".to_owned())?;
-        Ok(direnv_shell_command_plan(
-            command,
-            cwd,
-            env_config,
-            tool_call_id,
-        ))
-    } else {
-        Ok(ShellCommandPlan {
+    match select_direnv_for_shell(cwd, env_config)? {
+        DirenvSelection::Use => {
+            let cwd =
+                cwd.ok_or_else(|| "direnv shell mode requires a working directory".to_owned())?;
+            Ok(direnv_shell_command_plan(
+                command,
+                cwd,
+                env_config,
+                tool_call_id,
+            ))
+        }
+        DirenvSelection::Inherit(environment_notice) => Ok(ShellCommandPlan {
             program: shell_program().to_owned(),
             args: shell_args(command),
             prelude_marker: None,
-        })
+            environment_notice,
+        }),
     }
 }
 
@@ -1802,6 +1850,7 @@ fn encode_terminal_output(
     output: &LimitedOutput,
     columns: u16,
     rows: u16,
+    environment_notice: Option<&str>,
 ) -> Result<(String, String, LimitedOutput), String> {
     let inline_output = limit_terminal_inline_output(output);
     let terminal_output = TerminalCommandOutput {
@@ -1817,6 +1866,7 @@ fn encode_terminal_output(
         retained_output_bytes: u64::try_from(inline_output.retained_bytes).unwrap_or(u64::MAX),
         columns,
         rows,
+        environment_notice: environment_notice.map(str::to_owned),
     };
     let full_terminal_output = TerminalCommandOutput {
         mode: "terminal",
@@ -1831,6 +1881,7 @@ fn encode_terminal_output(
         retained_output_bytes: u64::try_from(output.retained_bytes).unwrap_or(u64::MAX),
         columns,
         rows,
+        environment_notice: environment_notice.map(str::to_owned),
     };
     let encoded = serde_json::to_string(&terminal_output).map_err(|error| error.to_string())?;
     let full_encoded =
@@ -1885,6 +1936,7 @@ fn run_terminal_shell_command_inner(
         program,
         args,
         prelude_marker,
+        environment_notice,
     } = command_plan;
     let mut prelude_markers = prelude_markers_from_output_config(&shell_config.output);
     if let Some(prelude_marker) = prelude_marker {
@@ -2084,6 +2136,7 @@ fn run_terminal_shell_command_inner(
             rows: final_rows,
             format_commands,
             presentation_policy,
+            environment_notice: environment_notice.as_deref(),
         },
     )
 }
@@ -2100,6 +2153,7 @@ struct TerminalShellResponseInput<'a> {
     rows: u16,
     format_commands: bool,
     presentation_policy: bcode_config::ShellOutputPresentationPolicy,
+    environment_notice: Option<&'a str>,
 }
 
 fn terminal_shell_response(
@@ -2113,6 +2167,7 @@ fn terminal_shell_response(
         &input.stream_output.clean,
         input.columns,
         input.rows,
+        input.environment_notice,
     )?;
     let raw_inline_output = limit_terminal_inline_output(&input.stream_output.raw);
     let replay_inline_output = limit_terminal_inline_output(&input.stream_output.replay);
@@ -5839,6 +5894,7 @@ mod tests {
             &output,
             80,
             24,
+            None,
         )
         .expect("terminal output encodes");
 
@@ -6987,6 +7043,7 @@ mod tests {
                 rows: 24,
                 format_commands: true,
                 presentation_policy: bcode_config::ShellOutputPresentationPolicy::default(),
+                environment_notice: None,
                 recording_ref: None,
             },
         )
@@ -7069,6 +7126,7 @@ mod tests {
                 rows: 24,
                 format_commands: true,
                 presentation_policy: bcode_config::ShellOutputPresentationPolicy::default(),
+                environment_notice: None,
                 recording_ref: None,
             },
         )
@@ -7109,34 +7167,189 @@ mod tests {
         fn fail(_: Option<&Path>) -> Result<(), String> {
             Err("injected spawn failure".to_owned())
         }
+        fn allowed(_: &Path) -> direnv_probe::RcApproval {
+            direnv_probe::RcApproval::AllowedOrUnknown
+        }
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".envrc"), "").unwrap();
-        assert!(!select_direnv(Some(dir.path()), ShellToolEnvConfig::default(), fail).unwrap());
+        assert!(matches!(
+            select_direnv(Some(dir.path()), ShellToolEnvConfig::default(), fail, allowed),
+            Ok(DirenvSelection::Inherit(Some(notice))) if notice.contains("direnv skipped")
+        ));
         let closed = ShellToolEnvConfig {
             auto_fallback: ShellToolEnvAutoFallback::Error,
             ..ShellToolEnvConfig::default()
         };
         assert!(
-            select_direnv(Some(dir.path()), closed, fail)
+            select_direnv(Some(dir.path()), closed, fail, allowed)
                 .unwrap_err()
                 .contains("injected spawn failure")
         );
-        assert!(select_direnv(Some(dir.path()), closed, |_| Ok(())).unwrap());
+        assert_eq!(
+            select_direnv(Some(dir.path()), closed, |_| Ok(()), allowed),
+            Ok(DirenvSelection::Use)
+        );
         let required = ShellToolEnvConfig {
             mode: ShellToolEnvMode::Direnv,
             ..ShellToolEnvConfig::default()
         };
-        assert!(select_direnv(Some(dir.path()), required, fail).is_err());
+        assert!(select_direnv(Some(dir.path()), required, fail, allowed).is_err());
         let inherited = ShellToolEnvConfig {
             mode: ShellToolEnvMode::Inherit,
             ..closed
         };
-        assert!(
-            !select_direnv(Some(dir.path()), inherited, |_| panic!(
-                "inherit must not probe"
-            ))
-            .unwrap()
+        assert_eq!(
+            select_direnv(
+                Some(dir.path()),
+                inherited,
+                |_| panic!("inherit must not probe"),
+                |_| panic!("inherit must not read approval")
+            ),
+            Ok(DirenvSelection::Inherit(None))
         );
+    }
+
+    #[test]
+    fn blocked_envrc_is_skipped_with_notice_and_never_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let envrc = dir.path().join(".envrc");
+        std::fs::write(&envrc, "export SECRET=1").unwrap();
+        let nested = dir.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        for (approval, state) in [
+            (
+                direnv_probe::RcApproval::NotAllowed(envrc.clone()),
+                "blocked",
+            ),
+            (direnv_probe::RcApproval::Denied(envrc.clone()), "denied"),
+        ] {
+            let selection = select_direnv(
+                Some(&nested),
+                ShellToolEnvConfig::default(),
+                |_| Ok(()),
+                |_| approval.clone(),
+            );
+            let Ok(DirenvSelection::Inherit(Some(notice))) = selection else {
+                panic!("blocked .envrc must fall back to the inherited environment: {selection:?}");
+            };
+            assert!(notice.contains("direnv skipped") && notice.contains(state), "{notice}");
+            assert!(notice.contains(".envrc"), "{notice}");
+            let closed = ShellToolEnvConfig {
+                auto_fallback: ShellToolEnvAutoFallback::Error,
+                ..ShellToolEnvConfig::default()
+            };
+            let error = select_direnv(Some(&nested), closed, |_| Ok(()), |_| approval.clone())
+                .unwrap_err();
+            assert!(error.contains(state), "{error}");
+        }
+        // Explicit direnv mode keeps direnv's own reporting and never consults approval.
+        let required = ShellToolEnvConfig {
+            mode: ShellToolEnvMode::Direnv,
+            ..ShellToolEnvConfig::default()
+        };
+        assert_eq!(
+            select_direnv(Some(&nested), required, |_| Ok(()), |_| panic!("not consulted")),
+            Ok(DirenvSelection::Use)
+        );
+        // The file was only inspected, not approved or changed.
+        assert_eq!(std::fs::read_to_string(&envrc).unwrap(), "export SECRET=1");
+    }
+
+    /// Runs only where a `direnv` with `status --json` is installed; elsewhere the
+    /// selection logic is covered by the injected-probe tests above.
+    #[cfg(unix)]
+    #[test]
+    fn blocked_envrc_runs_command_in_requested_directory_with_inherited_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dunce::canonicalize(dir.path()).unwrap();
+        let envrc = workspace.join(".envrc");
+        std::fs::write(&envrc, "export BCODE_BLOCKED_ENVRC_PROBE=loaded\n").unwrap();
+        if direnv_probe::check(Some(&workspace)).is_err()
+            || direnv_probe::rc_approval(&workspace)
+                != direnv_probe::RcApproval::NotAllowed(envrc.clone())
+        {
+            eprintln!("skipped: no direnv reporting the fresh .envrc as not allowed");
+            return;
+        }
+        let response = run_terminal_shell_command_with_config(
+            ServiceEventEmitter::default(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            bcode_plugin_sdk::TransientProgressLimits::default(),
+            "test-blocked-envrc",
+            &ShellRunArguments {
+                command: concat!(
+                    "test -n \"$BCODE_BLOCKED_ENVRC_PROBE\" && v=loaded || v=unset; ",
+                    "printf '%s|%s' \"$PWD\" \"$v\""
+                )
+                .to_string(),
+                cwd: Some(workspace.clone()),
+                timeout_ms: Some(10_000),
+                columns: Some(200),
+                rows: Some(24),
+                format_commands: None,
+            },
+            json!({}),
+            TerminalRunPaths {
+                bcode_runtime: None,
+                session_cwd: None,
+                artifact_dir: None,
+                input_bridge: None,
+                primary_presentation: None,
+            },
+            Some(&ShellToolConfig::default()),
+        );
+        assert!(!response.is_error, "{}", response.output);
+        let output: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(
+            output["output"].as_str().unwrap().trim_end(),
+            format!("{}|unset", workspace.display())
+        );
+        let notice = output["environment_notice"].as_str().unwrap();
+        assert!(notice.contains("blocked"), "{notice}");
+        assert_eq!(
+            direnv_probe::rc_approval(&workspace),
+            direnv_probe::RcApproval::NotAllowed(envrc),
+            "the shell must never approve the .envrc"
+        );
+    }
+
+    #[test]
+    fn environment_notice_reaches_model_output_only_when_present() {
+        let status = TerminalShellStatus {
+            exit_code: 0,
+            signal: None,
+            success: true,
+            timed_out: false,
+            cancelled: false,
+        };
+        let output = LimitedOutput {
+            text: "ok\n".to_owned(),
+            original_bytes: 3,
+            retained_bytes: 3,
+            truncated: false,
+        };
+        let (encoded, full, _) = encode_terminal_output(
+            "pwd",
+            None,
+            &status,
+            &output,
+            80,
+            24,
+            Some("direnv skipped: .envrc is blocked (not allowed)"),
+        )
+        .unwrap();
+        for text in [&encoded, &full] {
+            let value: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(
+                value["environment_notice"],
+                "direnv skipped: .envrc is blocked (not allowed)"
+            );
+            assert_eq!(value["output"], "ok\n");
+        }
+        let (encoded, _, _) =
+            encode_terminal_output("pwd", None, &status, &output, 80, 24, None).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert!(value.get("environment_notice").is_none());
     }
 
     #[test]

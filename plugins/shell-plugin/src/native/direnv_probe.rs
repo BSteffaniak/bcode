@@ -1,13 +1,15 @@
 //! Bounded, content-free diagnostics for the host's direnv preflight.
 use std::ffi::OsStr;
-use std::io;
-use std::path::Path;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// `direnv status --json` is a small fixed document; anything larger is not trusted.
+const STATUS_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug)]
 enum Failure {
@@ -76,6 +78,92 @@ fn bounded_path(path: &Path) -> String {
         .take(256)
         .flat_map(char::escape_default)
         .collect()
+}
+
+/// Approval state of the `.envrc` direnv would load for a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RcApproval {
+    /// The file is approved, or its state could not be determined; `direnv exec`
+    /// keeps reporting its own outcome.
+    AllowedOrUnknown,
+    /// The file has not been approved (`direnv allow`) for its current content.
+    NotAllowed(PathBuf),
+    /// The file was explicitly denied (`direnv deny`).
+    Denied(PathBuf),
+}
+
+/// Read the approval state direnv reports for `cwd` without approving or loading it.
+///
+/// Any failure (direnv without `status --json`, timeout, malformed output) is reported
+/// as [`RcApproval::AllowedOrUnknown`] so callers keep the previous `direnv exec` behavior.
+pub fn rc_approval(cwd: &Path) -> RcApproval {
+    let mut command = Command::new("direnv");
+    command.args(["status", "--json"]).current_dir(cwd);
+    run_capture(&mut command, PROBE_TIMEOUT, STATUS_OUTPUT_LIMIT)
+        .ok()
+        .map_or(RcApproval::AllowedOrUnknown, |stdout| parse_status(&stdout))
+}
+
+fn parse_status(stdout: &[u8]) -> RcApproval {
+    let Ok(status) = serde_json::from_slice::<serde_json::Value>(stdout) else {
+        return RcApproval::AllowedOrUnknown;
+    };
+    let found = &status["state"]["foundRC"];
+    let Some(path) = found["path"].as_str().filter(|path| !path.is_empty()) else {
+        return RcApproval::AllowedOrUnknown;
+    };
+    // direnv's AllowStatus enumeration: 0 allowed, 1 not allowed, 2 denied.
+    match found["allowed"].as_u64() {
+        Some(1) => RcApproval::NotAllowed(PathBuf::from(path)),
+        Some(2) => RcApproval::Denied(PathBuf::from(path)),
+        _ => RcApproval::AllowedOrUnknown,
+    }
+}
+
+fn run_capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<Vec<u8>, Failure> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(Failure::Spawn)?;
+    let stdout = child.stdout.take();
+    // Read on a detached thread so neither a silent child nor a descendant that keeps
+    // the pipe open can defeat the deadline; the bound keeps a misbehaving executable
+    // from growing memory, and the timeout kills and reaps the direct child.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stdout) = stdout {
+            let _ = stdout.take(limit).read_to_end(&mut bytes);
+        }
+        let _ = sender.send(bytes);
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return receiver
+                    .recv_timeout(remaining)
+                    .map_err(|_| Failure::Timeout);
+            }
+            Ok(Some(status)) => return Err(Failure::Exit(status)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                child.wait().map_err(Failure::Wait)?;
+                return Err(Failure::Timeout);
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Failure::Wait(error));
+            }
+        }
+    }
 }
 
 pub fn check(requested_cwd: Option<&Path>) -> Result<(), String> {
@@ -161,6 +249,57 @@ mod tests {
             Err(Failure::Timeout)
         ));
         assert!(started.elapsed() < PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn status_reports_blocked_and_denied_rc_files() {
+        let status = |allowed: u8| {
+            format!(
+                r#"{{"config":{{}},"state":{{"foundRC":{{"allowed":{allowed},"path":"/w/.envrc"}},"loadedRC":null}}}}"#
+            )
+        };
+        assert_eq!(
+            parse_status(status(0).as_bytes()),
+            RcApproval::AllowedOrUnknown
+        );
+        assert_eq!(
+            parse_status(status(1).as_bytes()),
+            RcApproval::NotAllowed(PathBuf::from("/w/.envrc"))
+        );
+        assert_eq!(
+            parse_status(status(2).as_bytes()),
+            RcApproval::Denied(PathBuf::from("/w/.envrc"))
+        );
+        for unknown in [
+            &b"not json"[..],
+            br#"{"state":{"foundRC":null}}"#,
+            br#"{"state":{"foundRC":{"allowed":1}}}"#,
+        ] {
+            assert_eq!(parse_status(unknown), RcApproval::AllowedOrUnknown);
+        }
+    }
+
+    #[test]
+    fn captured_status_output_is_bounded_and_failures_are_distinct() {
+        // `sh -c` avoids ETXTBSY races from executing freshly written scripts under
+        // parallel test forks.
+        let sh = |body: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", body]);
+            command
+        };
+        assert_eq!(
+            run_capture(&mut sh("printf 0123456789"), PROBE_TIMEOUT, 4).unwrap(),
+            b"0123"
+        );
+        assert!(matches!(
+            run_capture(&mut sh("printf ok; exit 3"), PROBE_TIMEOUT, 64),
+            Err(Failure::Exit(_))
+        ));
+        assert!(matches!(
+            run_capture(&mut sh("while :; do :; done"), Duration::from_millis(30), 64),
+            Err(Failure::Timeout)
+        ));
     }
 
     #[test]
