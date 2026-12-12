@@ -506,15 +506,14 @@ pub fn overlay_remote_catalog(local: &mut CatalogDocument, remote: &CatalogDocum
     let mut remote = remote.clone();
     stamp_missing_pricing_revisions(&mut remote);
     for (provider_id, remote_provider) in &remote.providers {
-        match local.providers.get_mut(provider_id) {
-            Some(local_provider) => overlay_provider(local_provider, remote_provider),
-            None => {
-                let mut provider = remote_provider.clone();
-                for entry in provider.models.values_mut() {
-                    mark_remote_only(entry);
-                }
-                local.providers.insert(provider_id.clone(), provider);
+        if let Some(local_provider) = local.providers.get_mut(provider_id) {
+            overlay_provider(local_provider, remote_provider);
+        } else {
+            let mut provider = remote_provider.clone();
+            for entry in provider.models.values_mut() {
+                mark_remote_only(entry);
             }
+            local.providers.insert(provider_id.clone(), provider);
         }
     }
 }

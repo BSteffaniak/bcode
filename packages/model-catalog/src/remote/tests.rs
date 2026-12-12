@@ -213,7 +213,7 @@ fn remote_support_cannot_override_local_denials_or_add_targets() {
             .all(|deployment| deployment.target != denied)
     );
     assert!(models["remote-only"].supported_by.is_empty());
-    assert!(models["remote-only"].deployments.is_empty());
+    assert_eq!(models["remote-only"].deployments, []);
     assert_eq!(
         models["remote-only"].bcode_support,
         BcodeSupportStatus::Unknown

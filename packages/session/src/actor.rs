@@ -1605,7 +1605,8 @@ pub enum NativeInputQueueChange {
     List,
 }
 
-pub(crate) enum AppendGuard {
+/// State version that must still match before appending events.
+pub enum AppendGuard {
     Generation(u64),
     ModelRevision(u64),
 }
@@ -4498,7 +4499,7 @@ impl SessionActor {
         let session_id = self.state.summary.id;
         match guard {
             Some(AppendGuard::Generation(expected)) => {
-                self.validate_append_generation(Some(expected))?
+                self.validate_append_generation(Some(expected))?;
             }
             Some(AppendGuard::ModelRevision(expected)) => {
                 let current = self.model_revision().await?;

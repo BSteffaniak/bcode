@@ -3,7 +3,7 @@
 use crate::{CatalogProviderKind, ModelCatalog};
 use bcode_model::{ModelInfo, ModelVisibility};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -219,9 +219,9 @@ impl InventoryCache {
                     pricing: None,
                     api_surface: None,
                     metadata_source: None,
-                    capabilities: Default::default(),
-                    feature_support: Default::default(),
-                    cache: Default::default(),
+                    capabilities: BTreeSet::default(),
+                    feature_support: bcode_model::ModelFeatureSupport::default(),
+                    cache: bcode_model::ModelCacheInfo::default(),
                     visibility: ModelVisibility::Visible,
                 });
             }
