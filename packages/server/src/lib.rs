@@ -31310,11 +31310,15 @@ async fn prepare_static_model_turn_context_inner(
         plugin_guidance.as_deref(),
         Some(&skill_catalog),
     );
-    let system_prompt = user_instructions::append(
+    let system_prompt = user_instructions::apply(
+        state,
+        session_id,
         system_prompt,
         &config.system_prompt,
         user_instructions::config_dir().as_deref(),
-    );
+        !projection_only,
+    )
+    .await;
     #[cfg(test)]
     drop(stage_timer);
     state.metrics.record_histogram_with_labels(

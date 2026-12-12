@@ -194,14 +194,14 @@ pub struct UserInstructionFile {
 /// Load the user-scoped instructions file from `config_dir`.
 ///
 /// Returns `Ok(None)` when the directory or the file does not exist, or when the file holds only
-/// whitespace. The file may be a symlink only when its canonical target stays inside the canonical
-/// configuration directory. Reads are bounded by `max_file_bytes`.
+/// whitespace, including a dangling symlink. The file is owned by the user, so it may be a symlink
+/// to any location (for example into a Nix store managed by home-manager); the final target must
+/// still be a regular file. Reads are bounded by `max_file_bytes`.
 ///
 /// # Errors
 ///
-/// * [`ProjectInstructionError::SymlinkEscape`] when the file is a symlink resolving outside the
-///   configuration directory.
-/// * [`ProjectInstructionError::AmbiguousPath`] when the path is not a regular file.
+/// * [`ProjectInstructionError::AmbiguousPath`] when the final target is not a regular file,
+///   such as a directory or FIFO.
 /// * [`ProjectInstructionError::Oversized`] when the file exceeds `max_file_bytes`.
 /// * [`ProjectInstructionError::InvalidEncoding`] when the content is not valid UTF-8.
 /// * [`ProjectInstructionError::Io`] for any other I/O failure.
@@ -225,17 +225,11 @@ pub fn load_user_instructions(
         Err(source) => return Err(io_error(source)),
     };
     let resolved = if metadata.file_type().is_symlink() {
-        let resolved = match candidate.canonicalize() {
+        match candidate.canonicalize() {
             Ok(resolved) => resolved,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(io_error(source)),
-        };
-        if !resolved.starts_with(&root) {
-            return Err(ProjectInstructionError::SymlinkEscape(
-                USER_INSTRUCTIONS_FILE_NAME.to_owned(),
-            ));
         }
-        resolved
     } else {
         candidate
     };
@@ -434,26 +428,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn user_instruction_symlinks_must_stay_inside_the_config_directory() {
+    fn user_instruction_symlinks_may_point_anywhere_but_must_reach_a_regular_file() {
         use std::os::unix::fs::symlink;
         let temp = tempfile::tempdir().expect("temp");
-        let outside = tempfile::NamedTempFile::new().expect("outside");
-        fs::write(outside.path(), "outside").expect("outside content");
+        // Simulates a home-manager link into the Nix store, outside the config directory.
+        let store = tempfile::tempdir().expect("store");
+        let target = store.path().join("hm_AGENTS.md");
+        fs::write(&target, "managed").expect("store content");
         let link = temp.path().join(USER_INSTRUCTIONS_FILE_NAME);
-        symlink(outside.path(), &link).expect("symlink");
-        assert!(matches!(
-            load_user_instructions(temp.path(), 64),
-            Err(ProjectInstructionError::SymlinkEscape(_))
-        ));
-        fs::remove_file(&link).expect("remove");
-        fs::create_dir(temp.path().join("dotfiles")).expect("dotfiles");
-        fs::write(temp.path().join("dotfiles/agents.md"), "inside").expect("inside");
-        symlink(temp.path().join("dotfiles/agents.md"), &link).expect("inner symlink");
+        symlink(&target, &link).expect("symlink");
         assert_eq!(
             load_user_instructions(temp.path(), 64)
-                .expect("inside")
+                .expect("outside target")
                 .map(|file| file.content),
-            Some("inside".to_owned())
+            Some("managed".to_owned())
+        );
+        fs::remove_file(&link).expect("remove");
+        symlink(store.path(), &link).expect("directory symlink");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 64),
+            Err(ProjectInstructionError::AmbiguousPath)
+        ));
+        fs::remove_file(&link).expect("remove");
+        let fifo = store.path().join("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        symlink(&fifo, &link).expect("fifo symlink");
+        assert!(matches!(
+            load_user_instructions(temp.path(), 64),
+            Err(ProjectInstructionError::AmbiguousPath)
+        ));
+        fs::remove_file(&link).expect("remove");
+        symlink(store.path().join("missing"), &link).expect("dangling symlink");
+        assert_eq!(
+            load_user_instructions(temp.path(), 64).expect("dangling"),
+            None
         );
     }
 }

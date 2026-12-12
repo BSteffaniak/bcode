@@ -17,7 +17,7 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | `system_prompt.repository_instructions_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates `AGENTS.md` only when configured. |
 | `system_prompt.repository_invariants_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates `INVARIANTS.md` only when configured. |
 | `system_prompt.user_instructions_max_chars` | Prompt assembly | Unlimited | Optional prompt limit | Truncates the user `AGENTS.md` in the Bcode configuration directory with a visible marker only when configured. |
-| User instructions file size | Prompt assembly | 256 KiB | Hard read bound shared with repository instructions | Leaves an oversized user instructions file out rather than reading it. |
+| User instructions file size | Prompt assembly | 256 KiB | Hard read bound shared with repository instructions | Leaves an oversized user instructions file out rather than reading it, with a one-line session note. |
 | `system_prompt.sections.user_instructions` | Prompt assembly | `true` | Feature control | Stops loading the user instructions file when false. |
 | `system_prompt.git_status_max_chars` | Prompt assembly | 4,000 chars | Configurable bounded default | Truncates generated Git status with a visible marker. |
 | `system_prompt.sections.model_profile` | Prompt profiles | `true` | Feature control | Disables model-scoped system-prompt and tool-description text when false. |
