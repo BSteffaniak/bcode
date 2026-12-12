@@ -406,7 +406,7 @@ pub async fn freeze_for_turn(
         {
             return Err("session account selection changed or unavailable".into());
         }
-        return Box::pin(freeze_exact(state, selection, runtime, account)).await;
+        return Box::pin(freeze_exact(state, session, selection, runtime, account)).await;
     }
     if selection.provider_context.account_reference.is_some() {
         return Err("session account selection changed or unavailable".into());
@@ -465,6 +465,7 @@ pub async fn freeze_for_turn(
 
 async fn freeze_exact(
     state: &ServerState,
+    session: SessionId,
     selection: &mut SessionModelSelection,
     runtime: Option<&super::ClientRuntimeContext>,
     account: &str,
@@ -489,12 +490,16 @@ async fn freeze_exact(
         .model_id
         .as_deref()
         .ok_or("account model unavailable")?;
-    let key = account_settings::configuration_key(launch, config.active_context.as_deref())
-        .map_err(|_| "configuration unavailable")?;
-    let writer = routing_writer(&state.state_root, &key).await?;
-    let settings = account_settings::load(&state.state_root, &key)
+    let snapshot = snapshot_context(state, session, config, selection, launch).await?;
+    let writer = routing_writer(&state.state_root, &snapshot.key).await?;
+    let settings = account_settings::load(&state.state_root, &snapshot.key)
         .map_err(|_| "account settings unavailable")?;
     drop(writer);
+    bcode_provider_auth::account_routing::validate_exact_session_route(
+        &route(&settings, session, &snapshot),
+        provider,
+        account,
+    )?;
     if settings.accounts.iter().any(|entry| {
         entry.account.provider_id == provider
             && entry.account.profile == account
@@ -504,7 +509,8 @@ async fn freeze_exact(
         return Err("selected account is paused".into());
     }
     let mut context =
-        super::provider_accounts::validate(state, &config, provider, model, account).await?;
+        super::provider_accounts::validate(state, &snapshot.config, provider, model, account)
+            .await?;
     context.account_routing_frozen = true;
     selection.provider_context = context;
     selection.native_default = false;
@@ -735,6 +741,47 @@ mod tests {
             "selected account is paused"
         );
         assert_eq!(selection, original);
+        assert_conflicting_routes(&state, session, &runtime, &key, &original).await;
+    }
+
+    async fn assert_conflicting_routes(
+        state: &crate::ServerState,
+        session: crate::SessionId,
+        runtime: &crate::ClientRuntimeContext,
+        key: &str,
+        original: &SessionModelSelection,
+    ) {
+        let mut selection = original.clone();
+        let other = AccountId {
+            provider_id: "test.plugin".into(),
+            profile: "personal".into(),
+        };
+        for route in [
+            AccountRoute::Only {
+                account: other.clone(),
+            },
+            AccountRoute::Prefer {
+                account: other,
+                alternatives: vec![AccountId {
+                    provider_id: "test.plugin".into(),
+                    profile: "work".into(),
+                }],
+            },
+        ] {
+            bcode_config::account_settings::update(&state.state_root, key, |settings| {
+                settings.accounts.clear();
+                settings.sessions.insert(session.to_string(), route);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                super::freeze_for_turn(state, session, &mut selection, Some(runtime))
+                    .await
+                    .unwrap_err(),
+                "required account conflicts with session routing"
+            );
+            assert_eq!(&selection, original);
+        }
     }
 
     #[tokio::test]

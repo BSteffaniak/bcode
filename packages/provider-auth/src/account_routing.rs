@@ -150,6 +150,24 @@ pub fn validate_route(
     Ok(())
 }
 
+/// Require an exact account to agree with the session's primary route. Fallback
+/// membership alone does not authorize a different primary account.
+///
+/// # Errors
+/// Rejects conflicting provider or profile identities.
+pub fn validate_exact_session_route(
+    route: &AccountRoute,
+    owner: &str,
+    required: &str,
+) -> Result<(), &'static str> {
+    if let AccountRoute::Only { account } | AccountRoute::Prefer { account, .. } = route
+        && (account.provider_id != owner || account.profile != required)
+    {
+        return Err("required account conflicts with session routing");
+    }
+    Ok(())
+}
+
 /// Check a host-materialized request against the account required before dispatch.
 /// The host must obtain the credentials from the selected account's vault.
 ///
@@ -225,11 +243,7 @@ pub fn freeze(
         validate_required_route(context, required)?;
         let owner = provider.ok_or("required account provider is unavailable")?;
         crate::resolve_owned_profile_metadata_with(config, registry, owner, required)?;
-        if let AccountRoute::Only { account } | AccountRoute::Prefer { account, .. } = route
-            && (account.provider_id != owner || account.profile != required)
-        {
-            return Err("required account conflicts with session routing");
-        }
+        validate_exact_session_route(route, owner, required)?;
         if !eligible(Some(required)) {
             return Err("required account is paused");
         }

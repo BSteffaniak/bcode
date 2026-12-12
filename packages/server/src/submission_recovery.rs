@@ -158,8 +158,8 @@ pub async fn prepare(
     Box::pin(prepare_inner(state, session_id, client_id, id, expected)).await
 }
 
-// A v2 recipe can name an auth profile, but it cannot express an exact account
-// binding. Never authorize a replay that silently weakens that binding to a profile.
+// A v2 recipe can name an auth profile, but it cannot represent an exact account
+// or an external approval. Check both at preparation and again before committing.
 async fn require_representable_account(
     state: &ServerState,
     session_id: SessionId,
@@ -169,7 +169,7 @@ async fn require_representable_account(
         .current_runtime_selection(session_id)
         .await
         .map_err(|error| session_failure(&error))?;
-    if durable.account_reference.is_some() {
+    if durable.account_reference.is_some() || durable.external_auth_binding.is_some() {
         return Err(exact_account_unavailable());
     }
     Ok(())
@@ -178,7 +178,7 @@ async fn require_representable_account(
 fn exact_account_unavailable() -> ErrorResponse {
     rejected(
         "recovery_context_unavailable",
-        "submission recovery cannot reproduce an exact account selection",
+        "submission recovery cannot reproduce an exact account or external auth binding",
     )
 }
 
@@ -207,7 +207,9 @@ async fn prepare_inner(
                 "client configuration provenance is unavailable",
             )
         })?;
-    if runtime.provider_context.account_reference.is_some() {
+    if runtime.provider_context.account_reference.is_some()
+        || runtime.provider_context.external_auth_binding.is_some()
+    {
         return Err(exact_account_unavailable());
     }
     let config = runtime
@@ -223,7 +225,9 @@ async fn prepare_inner(
     let mut selection =
         session_model_selection_with_runtime_context(state, session_id, Some(runtime.clone()))
             .await;
-    if selection.provider_context.account_reference.is_some() {
+    if selection.provider_context.account_reference.is_some()
+        || selection.provider_context.external_auth_binding.is_some()
+    {
         return Err(exact_account_unavailable());
     }
     apply_turn_model_selection(&mut selection, &record.submission.admission.execution);
@@ -645,6 +649,18 @@ pub async fn cancel(
 mod tests {
     #[tokio::test]
     async fn restart_rejects_profile_only_recovery_for_a_durable_exact_account() {
+        assert_recovery_rejected(Some("private-account".into()), None).await;
+    }
+
+    #[tokio::test]
+    async fn restart_rejects_profile_only_recovery_for_external_approval() {
+        assert_recovery_rejected(None, Some("private-binding".into())).await;
+    }
+
+    async fn assert_recovery_rejected(
+        account_reference: Option<String>,
+        external_auth_binding: Option<String>,
+    ) {
         let root = tempfile::tempdir().unwrap();
         let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
         let session = sessions
@@ -659,9 +675,9 @@ mod tests {
                     provider: "test.plugin".into(),
                     model: "model".into(),
                     selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
-                    external_auth_binding: None,
+                    external_auth_binding,
                     execution_fingerprint: None,
-                    account_reference: Some("private-account".into()),
+                    account_reference,
                 },
             )
             .await
@@ -674,7 +690,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, "recovery_context_unavailable");
-        assert!(!error.message.contains("private-account"));
+        assert!(!error.message.contains("private-"));
         assert!(state.session_model_selections.lock().await.is_empty());
         state.sessions.shutdown_catalog_updates().await;
     }
