@@ -36787,7 +36787,8 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
             return ToolAuthorizationDecision::Allow;
         }
         policy_context.batch = batch;
-        if request_tool_permission_from(
+        let reason = policy_context.reason.clone();
+        match request_tool_permission_from(
             self.state,
             self.session_id,
             &request.call,
@@ -36798,9 +36799,10 @@ impl<'a> ServerAuthorizationCoordinator<'a> {
         )
         .await
         {
-            ToolAuthorizationDecision::Allow
-        } else {
-            ToolAuthorizationDecision::Deny("permission denied".to_string())
+            Ok(()) => ToolAuthorizationDecision::Allow,
+            Err(denial) => ToolAuthorizationDecision::Deny(
+                denial.describe(&request.call.name, reason.as_deref()),
+            ),
         }
     }
 }
@@ -40762,6 +40764,7 @@ async fn request_tool_permission(
         policy_context,
     )
     .await
+    .is_ok()
 }
 
 /// Ask for permission for one call; `producer_plugin_id` is `None` for client-provided tools.
@@ -40774,9 +40777,10 @@ async fn request_tool_permission_from(
     producer_plugin_id: Option<&str>,
     cancel_state: &TurnCancelState,
     policy_context: PermissionPolicyContext,
-) -> bool {
+) -> Result<(), interaction_operations::PermissionDenial> {
+    use interaction_operations::PermissionDenial;
     if cancel_state.is_cancelled() {
-        return false;
+        return Err(PermissionDenial::Cancelled);
     }
     let permission_id = interaction_operations::next_permission_id(state).await;
     let arguments_json = serde_json::to_string(&call.arguments).unwrap_or_default();
@@ -40820,7 +40824,11 @@ async fn request_tool_permission_from(
     if let Err(decision) =
         interaction_operations::register_pending_permission(state, &pending, event).await
     {
-        return decision;
+        return if decision {
+            Ok(())
+        } else {
+            Err(PermissionDenial::NotPresented)
+        };
     }
     state.metrics.add_counter_with_labels(
         "tool.permission.request_total",
@@ -40880,7 +40888,11 @@ async fn request_tool_permission_from(
                 },
             )
             .await;
-            return decision;
+            return if decision {
+                Ok(())
+            } else {
+                Err(PermissionDenial::Declined)
+            };
         }
         tokio::select! {
             () = &mut notified => {}
@@ -40915,7 +40927,7 @@ async fn request_tool_permission_from(
                     },
                 )
                 .await;
-                return false;
+                return Err(PermissionDenial::Cancelled);
             }
         }
     }

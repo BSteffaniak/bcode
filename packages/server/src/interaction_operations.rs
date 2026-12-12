@@ -1,6 +1,7 @@
 //! Transport-neutral application operations for permissions and pending tool exchanges.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -1308,6 +1309,66 @@ pub fn add_permission_rule(
 ) -> Result<PathBuf, PermissionRuleError> {
     bcode_config::upsert_agent_permission_rule(agent_id, category, pattern, action)
         .map_err(PermissionRuleError::from)
+}
+
+/// Why a tool permission request ended without approval.
+///
+/// The variants distinguish an explicit user decision from requests that never received one, so
+/// the denial reported to the model names the approval that was missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionDenial {
+    /// The user (or the user's decision for the whole approval batch) declined the request.
+    Declined,
+    /// The turn was cancelled before a decision was made.
+    Cancelled,
+    /// The request was never presented: its approval batch had already closed without approval,
+    /// or the request could not be recorded.
+    NotPresented,
+}
+
+/// Longest policy reason, in bytes, repeated in a denial message.
+const MAX_DENIAL_REASON_BYTES: usize = 240;
+
+impl PermissionDenial {
+    /// Describe this denial for `tool_name`, naming the approval that was required.
+    ///
+    /// Descriptions keep the established `permission denied` prefix for result classifiers.
+    ///
+    /// The description repeats only the tool name and the policy's own reason for asking, never
+    /// the call arguments, so it is safe to return to the model.
+    #[must_use]
+    pub fn describe(self, tool_name: &str, policy_reason: Option<&str>) -> String {
+        let mut message = match self {
+            Self::Declined => format!(
+                "permission denied: the user declined the approval required for {tool_name}"
+            ),
+            Self::Cancelled => format!(
+                "permission denied: approval for {tool_name} was still pending when the turn was cancelled"
+            ),
+            Self::NotPresented => format!(
+                "permission denied: approval for {tool_name} was not requested because its approval batch had already closed without approval or the request could not be recorded"
+            ),
+        };
+        if let Some(reason) = policy_reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+        {
+            let mut end = reason.len().min(MAX_DENIAL_REASON_BYTES);
+            while !reason.is_char_boundary(end) {
+                end -= 1;
+            }
+            let ellipsis = if end < reason.len() { "..." } else { "" };
+            let _ = write!(
+                message,
+                " (approval was required because: {}{ellipsis})",
+                &reason[..end]
+            );
+        }
+        if self == Self::Declined {
+            message.push_str("; do not retry this call unless the user asks for it");
+        }
+        message
+    }
 }
 
 /// Register one pending permission while preserving its optional batch-decision latch.
@@ -3697,5 +3758,157 @@ mod resolution_size_tests {
         assert_eq!(budget.remaining, 0);
         assert!(budget.write_all(b"d").is_err());
         assert_eq!(budget.remaining, 0);
+    }
+}
+
+#[cfg(test)]
+mod permission_denial_tests {
+    use super::*;
+
+    const REASON: &str = "build agent asks before harness.delegate";
+
+    fn context() -> crate::PermissionPolicyContext {
+        crate::PermissionPolicyContext {
+            source: None,
+            reason: Some(REASON.into()),
+            skill_decision_key: None,
+            batch: None,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
+        }
+    }
+
+    fn call(id: &str) -> bcode_model::ToolCall {
+        bcode_model::ToolCall {
+            id: id.into(),
+            name: "harness.delegate".into(),
+            arguments: serde_json::json!({"prompt": "secret-bearing prompt text"}),
+        }
+    }
+
+    async fn pending_id(state: &ServerState, call_id: &str) -> String {
+        loop {
+            let found = state
+                .pending_permissions
+                .lock()
+                .await
+                .values()
+                .find(|pending| pending.summary.tool_call_id == call_id)
+                .map(|pending| pending.summary.permission_id.clone());
+            if let Some(id) = found {
+                return id;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn fixture() -> (Arc<ServerState>, SessionId) {
+        let state = Arc::new(crate::tests::test_server_state(
+            bcode_session::SessionManager::default(),
+        ));
+        let session = state
+            .sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap();
+        (state, session.id)
+    }
+
+    #[tokio::test]
+    async fn parallel_requests_report_which_approval_was_declined() {
+        let (state, session) = fixture().await;
+        let cancel = TurnCancelState::default();
+        let calls = ["first", "second", "third"].map(call);
+        let requests = futures::future::join_all(calls.iter().map(|call| {
+            crate::request_tool_permission_from(
+                &state,
+                session,
+                call,
+                &call.name,
+                Some("bcode.harness"),
+                &cancel,
+                context(),
+            )
+        }));
+        let resolve = async {
+            for (call_id, approved) in [("first", false), ("second", true), ("third", false)] {
+                let id = pending_id(&state, call_id).await;
+                assert!(resolve_permission(&state, &id, approved, false).await);
+            }
+        };
+        let (outcomes, ()) = tokio::join!(requests, resolve);
+        assert_eq!(
+            outcomes,
+            [
+                Err(PermissionDenial::Declined),
+                Ok(()),
+                Err(PermissionDenial::Declined)
+            ]
+        );
+        let message = PermissionDenial::Declined.describe("harness.delegate", Some(REASON));
+        assert!(message.starts_with("permission denied: "), "{message}");
+        assert!(message.contains("user declined"), "{message}");
+        assert!(message.contains("harness.delegate"), "{message}");
+        assert!(message.contains(REASON), "{message}");
+        assert!(!message.contains("secret-bearing"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_unpresented_requests_are_not_reported_as_user_decisions() {
+        let (state, session) = fixture().await;
+        let cancel = TurnCancelState::default();
+        let request = call("cancelled");
+        let ask = crate::request_tool_permission_from(
+            &state,
+            session,
+            &request,
+            &request.name,
+            Some("bcode.harness"),
+            &cancel,
+            context(),
+        );
+        let interrupt = async {
+            pending_id(&state, "cancelled").await;
+            cancel.close();
+        };
+        let (outcome, ()) = tokio::join!(ask, interrupt);
+        assert_eq!(outcome, Err(PermissionDenial::Cancelled));
+
+        // A request naming an approval batch that already closed is never shown to the user.
+        let mut batched = context();
+        batched.batch = Some(bcode_session_models::PermissionBatchCorrelation {
+            batch_id: "closed-batch".into(),
+            call_index: 0,
+            call_count: 2,
+        });
+        let live = TurnCancelState::default();
+        let request = call("unpresented");
+        assert_eq!(
+            crate::request_tool_permission_from(
+                &state,
+                session,
+                &request,
+                &request.name,
+                Some("bcode.harness"),
+                &live,
+                batched,
+            )
+            .await,
+            Err(PermissionDenial::NotPresented)
+        );
+
+        for denial in [PermissionDenial::Cancelled, PermissionDenial::NotPresented] {
+            let message = denial.describe("harness.delegate", None);
+            assert!(message.starts_with("permission denied: "), "{message}");
+            assert!(message.contains("harness.delegate"), "{message}");
+            assert!(!message.contains("user declined"), "{message}");
+        }
+        let long = "x".repeat(4096);
+        assert!(
+            PermissionDenial::Declined
+                .describe("harness.delegate", Some(&long))
+                .len()
+                < 512
+        );
     }
 }
