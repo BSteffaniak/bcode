@@ -51,6 +51,7 @@ pub(super) enum Publication {
 /// Read-only plan; callers must save credentials before invoking completion.
 pub struct EnrollmentPlan {
     pub(super) publication: Publication,
+    pub(super) named_method: Option<bcode_provider_auth_models::AuthMethodContribution>,
     /// Ownership-checked custody destination.
     pub prepared: PreparedEnrollment,
     expected: RuntimeAuthSubscriptions,
@@ -195,6 +196,7 @@ pub fn plan(
     let original = prepared.resolved.clone();
     Ok(EnrollmentPlan {
         publication: Publication::Legacy,
+        named_method: None,
         original,
         prepared,
         expected: runtime.clone(),

@@ -102,6 +102,7 @@ async fn login(provider: Option<String>, profile: Option<String>) -> Result<(), 
         no_device_seal: false,
         pool: None,
         standalone: false,
+        account_action: None,
         method: None,
         verify: false,
     }))

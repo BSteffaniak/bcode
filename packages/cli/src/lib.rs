@@ -8319,6 +8319,9 @@ enum AuthCommand {
         /// Add the enrolled profile to this runtime authentication pool without changing the provider binding.
         #[arg(long)]
         pool: Option<String>,
+        /// Add a new named account or renew an existing one without changing routing.
+        #[arg(long, value_enum, requires_all = ["provider", "profile"], conflicts_with_all = ["pool", "standalone", "no_device_seal", "verify"])]
+        account_action: Option<auth_login::AccountAction>,
         /// Keep this login outside automatic pool enrollment.
         #[arg(long, conflicts_with = "pool")]
         standalone: bool,
@@ -11267,6 +11270,7 @@ async fn handle_auth_login_command(command: AuthCommand) -> Result<(), CliError>
             recipient_key,
             no_device_seal,
             pool,
+            account_action,
             standalone,
             method,
             verify,
@@ -11278,6 +11282,7 @@ async fn handle_auth_login_command(command: AuthCommand) -> Result<(), CliError>
                 recipient_key,
                 no_device_seal,
                 pool,
+                account_action,
                 standalone,
                 method,
                 verify,
@@ -11295,6 +11300,7 @@ struct AuthLoginSelection {
     recipient_key: Option<String>,
     no_device_seal: bool,
     pool: Option<String>,
+    account_action: Option<auth_login::AccountAction>,
     standalone: bool,
     method: Option<String>,
     verify: bool,
@@ -11308,6 +11314,7 @@ async fn handle_auth_login_selection(selection: AuthLoginSelection) -> Result<()
         recipient_key,
         no_device_seal,
         pool,
+        account_action,
         standalone,
         method,
         verify,
@@ -11325,6 +11332,7 @@ async fn handle_auth_login_selection(selection: AuthLoginSelection) -> Result<()
                 recipient_key: recipient_key.as_deref(),
                 no_device_seal,
                 pool: pool.as_deref(),
+                account_action,
                 standalone,
                 requested_method: method.as_deref(),
                 verify,
@@ -13634,6 +13642,7 @@ struct AuthProviderLoginOptions<'a> {
     recipient_key: Option<&'a str>,
     no_device_seal: bool,
     pool: Option<&'a str>,
+    account_action: Option<auth_login::AccountAction>,
     standalone: bool,
     requested_method: Option<&'a str>,
     verify: bool,
@@ -13749,23 +13758,17 @@ async fn enroll_auth_provider_with_host(
     supplied: BTreeMap<String, String>,
     replace_owned: bool,
 ) -> Result<AuthProviderLoginResult, CliError> {
-    let AuthProviderLoginOptions {
-        explicit_profile,
-        explicit_vault,
-        recipient_key,
-        no_device_seal,
-        pool,
-        standalone,
-        requested_method,
-        verify,
-        prompting,
-    } = options;
+    let verify = options.verify;
     let provider = registered_auth_provider(host, provider_id)?;
     let mut prompts = auth_login::terminal();
-    prompts.interactive &= matches!(prompting, AuthLoginPrompting::Interactive);
+    prompts.interactive &= matches!(options.prompting, AuthLoginPrompting::Interactive);
     let config = bcode_config::load_config()?;
     let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
-    let compatibility = auth_pool_compatibility(host, &provider)?;
+    let compatibility = if options.account_action.is_some() {
+        None
+    } else {
+        auth_pool_compatibility(host, &provider)?
+    };
     let (mut plan, method) = loop {
         prompts.back_requested = false;
         let preflight = auth_login::preflight(
@@ -13774,17 +13777,7 @@ async fn enroll_auth_provider_with_host(
             &config,
             &runtime,
             compatibility.as_ref(),
-            &AuthProviderLoginOptions {
-                explicit_profile,
-                explicit_vault: explicit_vault.clone(),
-                recipient_key,
-                no_device_seal,
-                pool,
-                standalone,
-                requested_method,
-                verify,
-                prompting: AuthLoginPrompting::Interactive,
-            },
+            &options,
         );
         match preflight {
             Ok(value) => break value,
@@ -13792,50 +13785,70 @@ async fn enroll_auth_provider_with_host(
             Err(error) => return Err(error),
         }
     };
+    if options.account_action.is_some() {
+        plan.validate_account(
+            &bcode_config::load_config()?,
+            &bcode_config::try_load_runtime_auth_subscriptions()?,
+        )?;
+    }
     let resolved = &mut plan.prepared.resolved;
-    if no_device_seal {
+    if options.no_device_seal {
         resolved
             .profile
             .settings
             .insert("device_seal".to_owned(), "disabled".to_owned());
     }
-    match method {
+    let interactive = matches!(
+        method,
+        bcode_provider_auth_models::AuthMethodContribution::Interactive { .. }
+    );
+    let credentials = match method {
         bcode_provider_auth_models::AuthMethodContribution::SecretFields {
             supports_verification,
             ..
         } => {
             if verify && !supports_verification {
                 return Err(CliError::LoginProfile(format!(
-                    "Provider '{provider_id}' does not support credential verification."
+                    "Provider {provider_id} does not support credential verification."
                 )));
             }
-            enroll_registered_secret_values(
-                provider_id,
-                &provider,
-                method,
-                resolved,
-                supplied,
-                replace_owned,
-            )?;
-            if verify {
-                run_auth_interactive_flow(host, &provider, method, resolved, true, false).await?;
-            }
+            collect_registered_secret_values(provider_id, method, supplied)?
         }
         bcode_provider_auth_models::AuthMethodContribution::Interactive { .. } => {
             if !supplied.is_empty() {
                 return Err(CliError::LoginProfile(format!(
-                    "Provider '{provider_id}' selected method '{}' does not accept supplied secret fields.",
+                    "Provider {provider_id} selected method {} does not accept supplied secret fields.",
                     method.method_id()
                 )));
             }
-            run_auth_interactive_flow(host, &provider, method, resolved, verify, false).await?;
+            run_auth_interactive_flow(host, &provider, method, resolved, verify, false).await?
         }
-    }
-    let completion = bcode_provider_auth::enrollment::complete(&plan).map_err(|_| {
-        CliError::LoginProfile(
+    };
+    let completion = if options.account_action.is_some() {
+        plan.save_account(credentials)?
+    } else {
+        if !interactive || !credentials.is_empty() {
+            let lifecycle = bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
+                resolved,
+                provider_id,
+                &provider.plugin_id,
+                method,
+            )
+            .map_err(|error| CliError::LoginProfile(error.to_string()))?;
+            if interactive || replace_owned {
+                lifecycle.replace_owned(credentials)
+            } else {
+                lifecycle.upsert(credentials)
+            }
+            .map_err(|error| CliError::LoginProfile(error.to_string()))?;
+        }
+        if verify && !interactive {
+            run_auth_interactive_flow(host, &provider, method, resolved, true, false).await?;
+        }
+        bcode_provider_auth::enrollment::complete(&plan).map_err(|_| CliError::LoginProfile(
             "Credentials saved, but authentication metadata publication failed. Inspect authentication state before retrying; do not repeat sign-in merely to repair metadata.".to_owned(),
-        )
-    })?;
+        ))?
+    };
     Ok(AuthProviderLoginResult {
         persisted_runtime: plan.prepared.publish_runtime || completion.pool.is_some(),
         resolved: plan.prepared.resolved,
@@ -13978,7 +13991,7 @@ async fn run_auth_interactive_flow(
     resolved: &bcode_provider_auth::ResolvedAuthProfile,
     verify: bool,
     revoke: bool,
-) -> Result<(), CliError> {
+) -> Result<BTreeMap<String, String>, CliError> {
     let bcode_provider_auth_models::AuthMethodContribution::Interactive { operation, .. } = method
     else {
         if verify || revoke {
@@ -13987,7 +14000,7 @@ async fn run_auth_interactive_flow(
                     .to_owned(),
             ));
         }
-        return Ok(());
+        return Ok(BTreeMap::new());
     };
     let mut request = bcode_provider_auth_models::AuthFlowRequest {
         schema_version: bcode_provider_auth_models::AUTH_FLOW_SCHEMA_VERSION,
@@ -14171,18 +14184,7 @@ async fn run_auth_interactive_flow(
         }
         if terminal {
             drop(status.take());
-            if !response.credentials.is_empty() {
-                bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
-                    resolved,
-                    &provider.contribution.provider_id,
-                    &provider.plugin_id,
-                    method,
-                )
-                .map_err(|error| CliError::LoginProfile(error.to_string()))?
-                .replace_owned(response.credentials)
-                .map_err(|error| CliError::LoginProfile(error.to_string()))?;
-            }
-            return Ok(());
+            return Ok(response.credentials);
         }
         request.operation = bcode_provider_auth_models::AuthFlowOperation::Continue;
         request.state = response.state;
@@ -14957,14 +14959,11 @@ fn plan_xai_login(options: XaiLoginOptions) -> CompatibleLoginPlan {
     }
 }
 
-fn enroll_registered_secret_values(
+fn collect_registered_secret_values(
     provider_id: &str,
-    provider: &bcode_plugin::RegisteredAuthProvider,
     method: &bcode_provider_auth_models::AuthMethodContribution,
-    resolved: &bcode_provider_auth::ResolvedAuthProfile,
     mut supplied: BTreeMap<String, String>,
-    replace_owned: bool,
-) -> Result<(), CliError> {
+) -> Result<BTreeMap<String, String>, CliError> {
     let bcode_provider_auth_models::AuthMethodContribution::SecretFields { fields, .. } = method
     else {
         return Err(CliError::LoginProfile(format!(
@@ -14992,20 +14991,7 @@ fn enroll_registered_secret_values(
             "Provider '{provider_id}' does not declare credential '{credential_id}'."
         )));
     }
-    let lifecycle = bcode_provider_auth::lifecycle::AuthVaultLifecycle::new(
-        resolved,
-        provider_id,
-        &provider.plugin_id,
-        method,
-    )
-    .map_err(|error| CliError::LoginProfile(error.to_string()))?;
-    if replace_owned {
-        lifecycle.replace_owned(credentials)
-    } else {
-        lifecycle.upsert(credentials)
-    }
-    .map(|_| ())
-    .map_err(|error| CliError::LoginProfile(error.to_string()))
+    Ok(credentials)
 }
 
 async fn run_compatible_login(plan: CompatibleLoginPlan) -> Result<(), CliError> {
@@ -15027,6 +15013,7 @@ async fn run_compatible_login(plan: CompatibleLoginPlan) -> Result<(), CliError>
             no_device_seal: plan.no_device_seal,
             pool: plan.pool,
             standalone: false,
+            account_action: None,
             requested_method: Some(plan.method_id),
             verify: false,
             prompting: AuthLoginPrompting::Explicit,
@@ -34093,7 +34080,7 @@ mod client_timeout_cli_tests {
         let _lock = CONFIG_OVERRIDE_LOCK.lock().unwrap();
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config.toml");
-        let raw = r#"
+        let raw = r"
 [contexts.entries.work.model.profiles.fast]
 provider_plugin_id = 'example.provider'
 model_id = 'original'
@@ -34105,7 +34092,7 @@ backend = 'sshenv'
 owner_plugin_id = 'example.provider'
 [contexts.entries.work.auth.pools.shared]
 profiles = ['mine']
-"#;
+";
         std::fs::write(&path, raw).unwrap();
         let args = [
             "bcode",

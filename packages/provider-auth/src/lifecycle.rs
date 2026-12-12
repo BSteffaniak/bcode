@@ -805,7 +805,9 @@ impl<'a> AuthVaultLifecycle<'a> {
         &self,
         credentials: BTreeMap<String, Option<String>>,
     ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
-        self.update_with(credentials, |changes| self.persist_storage_updates(changes))
+        self.update_with(credentials, |changes| {
+            self.persist_storage_updates(changes, false)
+        })
     }
 
     /// Apply credential changes through caller-selected vault custody.
@@ -847,6 +849,7 @@ impl<'a> AuthVaultLifecycle<'a> {
     fn persist_storage_updates(
         &self,
         changes: BTreeMap<String, Option<String>>,
+        create_only: bool,
     ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
         let _guard = {
             if !self.vault_path().exists() {
@@ -854,12 +857,34 @@ impl<'a> AuthVaultLifecycle<'a> {
             }
             crate::operations::refresh::native::guard(&self.vault_path())?
         };
-        self.persist_storage_updates_uncoordinated(changes)
+        self.write_profile(changes, create_only)
+    }
+
+    pub(crate) fn create_account(
+        &self,
+        credentials: BTreeMap<String, String>,
+    ) -> Result<(), AuthVaultLifecycleError> {
+        self.update_with(
+            credentials
+                .into_iter()
+                .map(|(id, value)| (id, Some(value)))
+                .collect(),
+            |changes| self.persist_storage_updates(changes, true),
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn persist_storage_updates_uncoordinated(
         &self,
         changes: BTreeMap<String, Option<String>>,
+    ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
+        self.write_profile(changes, false)
+    }
+
+    fn write_profile(
+        &self,
+        changes: BTreeMap<String, Option<String>>,
+        create_only: bool,
     ) -> Result<Vec<crate::security::AuthSecurityDiagnostic>, AuthVaultLifecycleError> {
         let (_store, recipient_key) = self.open_or_initialize_store()?;
         let vault_path = self.vault_path();
@@ -871,6 +896,12 @@ impl<'a> AuthVaultLifecycle<'a> {
             AuthVaultLifecycleError::VaultUnavailable("could not unlock credential metadata".into())
         })?;
         let profile = self.storage_profile();
+        if create_only
+            && (vault.profiles.profile_entries.contains_key(profile)
+                || vault.profiles.profiles.contains_key(profile))
+        {
+            return Err(AuthVaultLifecycleError::CredentialExists);
+        }
         if vault.profiles.profile_entries.contains_key(profile) {
             vault
                 .unlock_profile_with_passphrase(profile, &data_key, None)
@@ -966,6 +997,7 @@ impl<'a> AuthVaultLifecycle<'a> {
                 .into_iter()
                 .map(|(credential, key)| (key, credentials.remove(&credential)))
                 .collect(),
+            false,
         )
     }
 
@@ -2450,11 +2482,18 @@ mod tests {
         let lifecycle = AuthVaultLifecycle::new(&resolved, "exa", "bcode.web-search", &method)
             .expect("interactive lifecycle");
         lifecycle
-            .upsert(BTreeMap::from([
+            .create_account(BTreeMap::from([
                 ("access_token".to_owned(), "access".to_owned()),
                 ("refresh_token".to_owned(), "refresh".to_owned()),
             ]))
             .expect("interactive credentials stored");
+        assert!(matches!(
+            lifecycle.create_account(BTreeMap::from([(
+                "access_token".into(),
+                "collision".into()
+            )])),
+            Err(AuthVaultLifecycleError::CredentialExists)
+        ));
         assert_eq!(
             lifecycle.local_readiness(),
             bcode_provider_auth_models::managed::AuthReadiness::Unknown

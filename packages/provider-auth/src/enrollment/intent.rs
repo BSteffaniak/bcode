@@ -114,6 +114,11 @@ pub fn plan_intent(
         EnrollmentIntent::AddNamed | EnrollmentIntent::Reconnect
     ) {
         plan.validate_named(config, provider, existing.as_ref())?;
+        plan.named_method = provider
+            .methods
+            .iter()
+            .find(|entry| entry.method_id() == method)
+            .cloned();
     }
     plan.publication = publication;
     Ok(plan)

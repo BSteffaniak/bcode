@@ -8,6 +8,13 @@ use bcode_provider_auth_models::{AuthMethodContribution, AuthPoolCompatibility};
 use std::collections::BTreeSet;
 use std::io::Write;
 
+/// Explicit account management, independent of login routing defaults.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum AccountAction {
+    Add,
+    Reconnect,
+}
+
 pub fn resolve_provider(explicit_profile: Option<&str>) -> Result<Option<String>, CliError> {
     let config = bcode_config::load_config()?;
     let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
@@ -252,6 +259,27 @@ pub struct Planning<'a> {
 }
 
 impl Planning<'_> {
+    fn named(
+        &self,
+        destination: EnrollmentDestination,
+        action: AccountAction,
+    ) -> Result<EnrollmentPlan, CliError> {
+        use bcode_provider_auth::enrollment::{EnrollmentIntent, plan_intent};
+        plan_intent(
+            self.config,
+            self.runtime,
+            &self.provider.contribution,
+            (&self.provider.plugin_id, self.method.method_id()),
+            destination,
+            match action {
+                AccountAction::Add => EnrollmentIntent::AddNamed,
+                AccountAction::Reconnect => EnrollmentIntent::Reconnect,
+            },
+            None,
+        )
+        .map_err(|error| CliError::LoginProfile(error.to_string()))
+    }
+
     fn plan(
         &self,
         destination: EnrollmentDestination,
@@ -323,21 +351,22 @@ pub fn preflight<'a, R: std::io::Read, W: Write>(
                 }
                 AuthenticationStep::Membership => {
                     let method = selected_auth_method(provider, journey.method())?;
-                    prepared = Some(prompts.plan(
-                        &Planning {
-                            config,
-                            runtime,
-                            provider,
-                            method,
-                            compatibility,
-                        },
-                        EnrollmentDestination {
-                            profile: journey.account().map(str::to_owned),
-                            vault: options.explicit_vault.clone(),
-                            recipient_key: options.recipient_key.map(str::to_owned),
-                        },
-                        pooling.clone(),
-                    )?);
+                    let destination = EnrollmentDestination {
+                        profile: journey.account().map(str::to_owned),
+                        vault: options.explicit_vault.clone(),
+                        recipient_key: options.recipient_key.map(str::to_owned),
+                    };
+                    let planning = Planning {
+                        config,
+                        runtime,
+                        provider,
+                        method,
+                        compatibility,
+                    };
+                    prepared = Some(match options.account_action {
+                        Some(action) => planning.named(destination, action)?,
+                        None => prompts.plan(&planning, destination, pooling.clone())?,
+                    });
                     journey.review();
                 }
                 AuthenticationStep::Review => {}
@@ -419,7 +448,10 @@ fn choose_account<R: std::io::Read, W: Write>(
     let inferred = existing
         .as_ref()
         .and_then(|resolved| resolved.profile.scheme.clone());
-    let membership_locked = options.standalone || options.pool.is_some() || existing.is_some();
+    let membership_locked = options.account_action.is_some()
+        || options.standalone
+        || options.pool.is_some()
+        || existing.is_some();
     if options.no_device_seal && existing.is_some() && options.pool.is_none() && !options.standalone
     {
         return Err(CliError::LoginProfile("Reauthentication preserves the account sealing policy. Use explicit --standalone enrollment to change that policy.".to_owned()));

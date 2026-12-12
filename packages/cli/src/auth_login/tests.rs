@@ -236,3 +236,92 @@ fn bare_login_accepts_explicit_choices_without_provider_argument() {
         .is_ok()
     );
 }
+
+#[test]
+fn named_login_requires_explicit_identity_and_no_routing_overrides() {
+    use clap::Parser as _;
+    for action in ["add", "reconnect"] {
+        let base = ["bcode", "auth", "login", "--account-action", action];
+        for args in [
+            &["test"][..],
+            &["--profile", "work"],
+            &["test", "--profile", "work", "--pool", "team"],
+            &["test", "--profile", "work", "--standalone"],
+            &["test", "--profile", "work", "--no-device-seal"],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(base.into_iter().chain(args.iter().copied())).is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn named_login_never_infers_a_default_or_creates_a_missing_reconnect() {
+    use clap::Parser as _;
+    let provider = provider();
+    let config = BcodeConfig::default();
+    let runtime = RuntimeAuthSubscriptions::default();
+    let plan = |action: &str, config: &BcodeConfig| {
+        let cli = crate::Cli::try_parse_from([
+            "bcode",
+            "auth",
+            "login",
+            "test",
+            "--account-action",
+            action,
+            "--profile",
+            "work",
+            "--method",
+            "browser",
+        ])
+        .unwrap();
+        let Some(crate::Commands::Auth {
+            command:
+                Some(crate::AuthCommand::Login {
+                    account_action,
+                    profile,
+                    method,
+                    ..
+                }),
+        }) = cli.command
+        else {
+            panic!("expected login")
+        };
+        let options = crate::AuthProviderLoginOptions {
+            account_action,
+            explicit_profile: profile.as_deref(),
+            requested_method: method.as_deref(),
+            explicit_vault: None,
+            recipient_key: None,
+            no_device_seal: false,
+            pool: None,
+            standalone: false,
+            verify: false,
+            prompting: crate::AuthLoginPrompting::Explicit,
+        };
+        preflight(
+            &mut prompter("", false),
+            &provider,
+            config,
+            &runtime,
+            None,
+            &options,
+        )
+        .map(|(plan, _)| plan)
+    };
+    assert!(plan("reconnect", &config).is_err());
+    let new = plan("add", &config).unwrap();
+    new.validate_account(&config, &runtime).unwrap();
+    assert!(new.prepared.publish_runtime);
+    let mut config = config;
+    config
+        .auth
+        .profiles
+        .insert("work".into(), new.prepared.resolved.profile);
+    assert!(plan("add", &config).is_err());
+    let renewal = plan("reconnect", &config).unwrap();
+    renewal.validate_account(&config, &runtime).unwrap();
+    assert!(!renewal.prepared.publish_runtime);
+    assert_eq!(renewal.prepared.resolved.profile_name, "work");
+}

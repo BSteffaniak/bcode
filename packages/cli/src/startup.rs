@@ -41,7 +41,7 @@ async fn advanced_in_shell(
     .await
 }
 
-pub(super) fn check_model_launch(config: &BcodeConfig) -> Result<(), CliError> {
+pub fn check_model_launch(config: &BcodeConfig) -> Result<(), CliError> {
     config
         .startup_source
         .launch_description()

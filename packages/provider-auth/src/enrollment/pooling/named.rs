@@ -104,6 +104,56 @@ impl EnrollmentPlan {
         })
     }
 
+    /// Save named credentials and publish only the reviewed account under registry ownership.
+    ///
+    /// # Errors
+    /// Rejects stale plans, empty credentials, existing add destinations and failed custody or publication.
+    pub fn save_account(
+        &self,
+        credentials: std::collections::BTreeMap<String, String>,
+    ) -> Result<super::EnrollmentResult, ConfigError> {
+        let config = bcode_config::load_config()?;
+        let mut transaction = RuntimeAuthTransaction::acquire()?;
+        self.save_account_with(&config, &mut transaction, credentials)?;
+        Ok(self.result.clone())
+    }
+
+    fn save_account_with(
+        &self,
+        config: &BcodeConfig,
+        transaction: &mut RuntimeAuthTransaction,
+        credentials: std::collections::BTreeMap<String, String>,
+    ) -> Result<(), ConfigError> {
+        self.validate_account(config, &transaction.snapshot()?)?;
+        if credentials.is_empty() || credentials.values().any(String::is_empty) {
+            return Err(ConfigError::Composition {
+                message: "No usable credentials returned for the account".into(),
+            });
+        }
+        let method = self
+            .named_method
+            .as_ref()
+            .ok_or_else(|| ConfigError::Composition {
+                message: "Missing reviewed account method".into(),
+            })?;
+        let lifecycle = crate::lifecycle::AuthVaultLifecycle::new(
+            &self.original,
+            &self.original.provider_id,
+            &self.original.owner_plugin_id,
+            method,
+        )
+        .map_err(|_| ConfigError::Composition {
+            message: "Invalid account destination".into(),
+        })?;
+        if self.publication == super::Publication::ProfileOnly {
+            lifecycle.create_account(credentials)
+        } else {
+            self.validate_renewal(config, &self.expected)?;
+            lifecycle.replace_owned(credentials).map(|_| ())
+        }.map_err(|_| ConfigError::Composition { message: "Account credential write failed or destination occupied; inspect account state before retrying".into() })?;
+        self.complete_named(config, transaction)
+    }
+
     pub(super) fn validate_renewal(
         &self,
         config: &BcodeConfig,
