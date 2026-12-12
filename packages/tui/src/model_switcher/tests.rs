@@ -1,5 +1,7 @@
 //! Model switcher behavior: grouping, search, choosing, and drawing.
 
+mod performance;
+
 use super::inventory::{
     Access, CurrentChoice, Entry, Fix, Readiness, Row, SectionKind, Source, SourceKey, SourceState,
     SourceUpdate,
