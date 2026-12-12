@@ -9,6 +9,65 @@ const MAX_FILES: usize = 64;
 const MAX_EDITS: usize = 1024;
 const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
+const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+const LIMIT_HINT: &str = "raise [plugins.config.\"bcode.filesystem\".multi_edit] \
+max_file_bytes/max_batch_bytes or split the batch";
+
+/// Memory bounds for the whole-file snapshots a multi-edit batch holds while it
+/// validates and publishes. Edits must match and replace against complete files,
+/// so these bound resident memory rather than the size of the requested change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotLimits {
+    /// Largest target file, and largest edited result, in bytes.
+    pub max_file_bytes: usize,
+    /// Combined original and edited bytes retained across every file in a batch.
+    pub max_batch_bytes: usize,
+}
+
+impl Default for SnapshotLimits {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: DEFAULT_MAX_FILE_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotLimitsDefinition {
+    #[serde(default)]
+    max_file_bytes: Option<u64>,
+    #[serde(default)]
+    max_batch_bytes: Option<u64>,
+}
+
+/// Read multi-edit snapshot limits from the filesystem plugin configuration.
+///
+/// Absent configuration uses the defaults.
+///
+/// # Errors
+///
+/// * The `multi_edit` table has unknown fields or non-integer values.
+/// * A configured limit is zero.
+pub fn snapshot_limits(config: &Value) -> Result<SnapshotLimits, String> {
+    let Some(table) = config.get("multi_edit").filter(|value| !value.is_null()) else {
+        return Ok(SnapshotLimits::default());
+    };
+    let definition: SnapshotLimitsDefinition = serde_json::from_value(table.clone())
+        .map_err(|error| format!("invalid multi_edit settings: {error}"))?;
+    let defaults = SnapshotLimits::default();
+    let resolve = |value: Option<u64>, default: usize| match value {
+        None => Ok(default),
+        Some(0) => Err("multi_edit limits must be positive".to_owned()),
+        Some(value) => Ok(usize::try_from(value).unwrap_or(usize::MAX)),
+    };
+    Ok(SnapshotLimits {
+        max_file_bytes: resolve(definition.max_file_bytes, defaults.max_file_bytes)?,
+        max_batch_bytes: resolve(definition.max_batch_bytes, defaults.max_batch_bytes)?,
+    })
+}
 
 /// Filesystem-owned preparation envelope. Consumers must reject versions other
 /// than 1 before interpreting targets; this is not a durable mutation receipt.
@@ -216,7 +275,7 @@ fn request_digest(arguments: &Value) -> [u8; 32] {
 /// Publication must still recheck identities and snapshots under coordination.
 #[cfg(test)]
 pub fn verify(arguments: &Value, descriptor: &PreparedBatch) -> Result<(), String> {
-    verify_cancellable(arguments, descriptor, &|| false)
+    verify_cancellable(arguments, descriptor, SnapshotLimits::default(), &|| false)
 }
 
 /// Screen a batch while observing cancellation between bounded read chunks.
@@ -224,14 +283,16 @@ pub fn verify(arguments: &Value, descriptor: &PreparedBatch) -> Result<(), Strin
 pub fn verify_cancellable(
     arguments: &Value,
     descriptor: &PreparedBatch,
+    limits: SnapshotLimits,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), String> {
-    collect_snapshots(arguments, descriptor, cancelled).map(|_| ())
+    collect_snapshots(arguments, descriptor, limits, cancelled).map(|_| ())
 }
 
 fn collect_snapshots(
     arguments: &Value,
     descriptor: &PreparedBatch,
+    limits: SnapshotLimits,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<Snapshot>, String> {
     check_cancelled(cancelled)?;
@@ -247,7 +308,7 @@ fn collect_snapshots(
         return Err("multi-edit request does not match its preparation".to_owned());
     }
     let mut snapshots = Vec::with_capacity(descriptor.targets.len());
-    let mut remaining_bytes = 16 * 1024 * 1024;
+    let mut budget = SnapshotBudget::new(limits);
     for (index, target) in descriptor.targets.iter().enumerate() {
         let current = validate_target(&target.path)
             .map_err(|error| format!("file {}: {error}", index + 1))?;
@@ -261,13 +322,8 @@ fn collect_snapshots(
         }
         check_cancelled(cancelled)?;
         snapshots.push(
-            validate_snapshot(
-                &arguments["files"][index],
-                target,
-                &mut remaining_bytes,
-                cancelled,
-            )
-            .map_err(|error| format!("file {}: {error}", index + 1))?,
+            validate_snapshot(&arguments["files"][index], target, &mut budget, cancelled)
+                .map_err(|error| format!("file {}: {error}", index + 1))?,
         );
     }
     for (index, (snapshot, target)) in snapshots.iter().zip(&descriptor.targets).enumerate() {
@@ -286,7 +342,13 @@ pub fn execute(
     descriptor: &PreparedBatch,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Value, String> {
-    execute_with_changes(arguments, descriptor, cancelled, &mut |_, _, _| Value::Null)
+    execute_with_changes(
+        arguments,
+        descriptor,
+        SnapshotLimits::default(),
+        cancelled,
+        &mut |_, _, _| Value::Null,
+    )
 }
 
 /// Retain omitted committed changes through the caller's bounded artifact boundary.
@@ -294,10 +356,11 @@ pub fn execute(
 pub fn execute_with_changes(
     arguments: &Value,
     descriptor: &PreparedBatch,
+    limits: SnapshotLimits,
     cancelled: &impl Fn() -> bool,
     retain: &mut impl FnMut(usize, &str, &str) -> Value,
 ) -> Result<Value, String> {
-    let mut snapshots = collect_snapshots(arguments, descriptor, cancelled)?;
+    let mut snapshots = collect_snapshots(arguments, descriptor, limits, cancelled)?;
     let mut stopped = false;
     let mut outcomes = Vec::with_capacity(snapshots.len());
     let mut change_bytes_remaining = 64 * 1024;
@@ -606,8 +669,63 @@ impl Snapshot {
         if !metadata_unchanged(&self.metadata, &after) {
             return Err("snapshot metadata changed".to_owned());
         }
-        // Retain replacement output alongside the source through the full recheck.
-        debug_assert!(self.output.len() <= 4 * 1024 * 1024);
+        Ok(())
+    }
+}
+
+/// Remaining batch memory for retained snapshots under configured limits.
+struct SnapshotBudget {
+    limits: SnapshotLimits,
+    remaining: usize,
+}
+
+impl SnapshotBudget {
+    const fn new(limits: SnapshotLimits) -> Self {
+        Self {
+            limits,
+            remaining: limits.max_batch_bytes,
+        }
+    }
+
+    /// Bytes the next allocation may use: the smaller of the file limit and what
+    /// remains of the batch.
+    fn available(&self) -> usize {
+        self.limits.max_file_bytes.min(self.remaining)
+    }
+
+    /// Explain which limit `subject` exceeds; `per_file` selects the file limit.
+    fn exceeded(&self, subject: &str, per_file: bool) -> String {
+        let SnapshotLimits {
+            max_file_bytes,
+            max_batch_bytes,
+        } = self.limits;
+        if per_file {
+            format!(
+                "{subject}, over the multi-edit per-file limit of {max_file_bytes} bytes; \
+                 {LIMIT_HINT}"
+            )
+        } else {
+            format!(
+                "{subject}, but only {} of the {max_batch_bytes}-byte multi-edit batch \
+                 limit remain (original and edited text both count); {LIMIT_HINT}",
+                self.remaining
+            )
+        }
+    }
+
+    /// Explain which limit a `bytes`-sized snapshot or result exceeds.
+    fn exceeded_by(&self, what: &str, bytes: u64) -> String {
+        self.exceeded(
+            &format!("{what} is {bytes} bytes"),
+            bytes > self.limits.max_file_bytes as u64,
+        )
+    }
+
+    fn consume(&mut self, what: &str, bytes: usize) -> Result<(), String> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| self.exceeded_by(what, bytes as u64))?;
         Ok(())
     }
 }
@@ -616,11 +734,10 @@ impl Snapshot {
 fn validate_snapshot(
     file: &Value,
     target: &PreparedTarget,
-    remaining: &mut usize,
+    budget: &mut SnapshotBudget,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Snapshot, String> {
     use std::io::Read as _;
-    const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
     let (parent, handle) =
         super::confined::open_target(&target.path).map_err(|error| error.to_string())?;
     let metadata = handle.metadata().map_err(|error| error.to_string())?;
@@ -632,9 +749,15 @@ fn validate_snapshot(
     {
         return Err("prepared target identity changed".to_owned());
     }
-    let limit = MAX_FILE_BYTES.min(*remaining);
+    let limit = budget.available();
+    if metadata.len() > limit as u64 {
+        return Err(budget.exceeded_by("file", metadata.len()));
+    }
     let mut source = Vec::new();
-    let mut reader = handle.take(limit as u64 + 1);
+    source
+        .try_reserve_exact(usize::try_from(metadata.len()).unwrap_or(limit))
+        .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
+    let mut reader = handle.take((limit as u64).saturating_add(1));
     let mut chunk = [0u8; 8 * 1024];
     loop {
         check_cancelled(cancelled)?;
@@ -643,13 +766,13 @@ fn validate_snapshot(
             break;
         }
         let required = source.len() + read;
+        if required > limit {
+            return Err(budget.exceeded_by("file", required as u64));
+        }
         if required > source.capacity() {
             source
                 .try_reserve_exact(required - source.len())
                 .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
-        }
-        if source.capacity() > limit + 1 {
-            return Err("snapshot allocation exceeds byte budget".to_owned());
         }
         source.extend_from_slice(&chunk[..read]);
     }
@@ -662,12 +785,7 @@ fn validate_snapshot(
     }
     let source = String::from_utf8(source)
         .map_err(|error| format!("cannot read UTF-8 snapshot: {error}"))?;
-    if source.len() > limit {
-        return Err("snapshot exceeds file or aggregate byte budget".to_owned());
-    }
-    *remaining = remaining
-        .checked_sub(source.capacity())
-        .ok_or("snapshot allocation exceeds aggregate byte budget")?;
+    budget.consume("file", source.capacity())?;
     let edits = file["edits"]
         .as_array()
         .expect("validated edits")
@@ -679,17 +797,26 @@ fn validate_snapshot(
             )
         })
         .collect::<Vec<_>>();
+    let output_limit = budget.available();
     let (output, _) = super::replacement::replace_snapshot_cancellable(
         &source,
         &edits,
-        MAX_FILE_BYTES.min(*remaining),
+        output_limit,
         false,
         cancelled,
-    )?;
+    )
+    .map_err(|error| {
+        if error.starts_with("replacement output exceeds") {
+            budget.exceeded(
+                &format!("edited result exceeds {output_limit} bytes"),
+                output_limit == budget.limits.max_file_bytes,
+            )
+        } else {
+            error
+        }
+    })?;
     check_cancelled(cancelled)?;
-    *remaining = remaining
-        .checked_sub(output.capacity())
-        .ok_or("replacement allocation exceeds aggregate byte budget")?;
+    budget.consume("edited result", output.capacity())?;
     Ok(Snapshot {
         source,
         output,
@@ -876,6 +1003,7 @@ mod tests {
         let outcome = execute_with_changes(
             &request,
             &descriptor,
+            SnapshotLimits::default(),
             &|| false,
             &mut |index, before, after| {
                 calls += 1;
@@ -1046,7 +1174,7 @@ mod tests {
         let result = validate_snapshot(
             &request["files"][0],
             &prepared.targets[0],
-            &mut (16 * 1024 * 1024),
+            &mut SnapshotBudget::new(SnapshotLimits::default()),
             &|| {
                 polls.set(polls.get() + 1);
                 if polls.get() == 2 {
@@ -1082,7 +1210,11 @@ mod tests {
         let request =
             json!({"files":[{"path":path,"edits":[{"old_text":"original","new_text":"new"}]}]});
         let prepared = prepare(&request, None).unwrap();
-        let mut budget = 1024;
+        let limits = |max_batch_bytes| SnapshotLimits {
+            max_file_bytes: 1024,
+            max_batch_bytes,
+        };
+        let mut budget = SnapshotBudget::new(limits(1024));
         let snapshot = validate_snapshot(
             &request["files"][0],
             &prepared.targets[0],
@@ -1091,15 +1223,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            budget + snapshot.source.capacity() + snapshot.output.capacity(),
+            budget.remaining + snapshot.source.capacity() + snapshot.output.capacity(),
             1024
         );
-        assert!(
-            validate_snapshot(&request["files"][0], &prepared.targets[0], &mut 10, &|| {
-                false
-            })
-            .is_err()
-        );
+        let error = validate_snapshot(
+            &request["files"][0],
+            &prepared.targets[0],
+            &mut SnapshotBudget::new(limits(10)),
+            &|| false,
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("10-byte multi-edit batch limit"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
         drop(snapshot);
         std::fs::remove_file(path).unwrap();
@@ -1118,7 +1253,7 @@ mod tests {
         let snapshot = validate_snapshot(
             &request["files"][0],
             &prepared.targets[0],
-            &mut (16 * 1024 * 1024),
+            &mut SnapshotBudget::new(SnapshotLimits::default()),
             &|| false,
         )
         .unwrap();
@@ -1182,7 +1317,7 @@ mod tests {
             polls.get() >= 4
         };
         assert!(
-            verify_cancellable(&request, &descriptor, &cancelled)
+            verify_cancellable(&request, &descriptor, SnapshotLimits::default(), &cancelled)
                 .unwrap_err()
                 .contains("cancelled")
         );
@@ -1197,12 +1332,20 @@ mod tests {
         let mut valid = request;
         valid["files"][1]["edits"][0]["old_text"] = json!("other");
         verify(&valid, &prepare(&valid, None).unwrap()).unwrap();
-        std::fs::write(&second, vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+        std::fs::write(&second, vec![b'x'; 1025]).unwrap();
+        let small = SnapshotLimits {
+            max_file_bytes: 1024,
+            max_batch_bytes: 1 << 20,
+        };
+        let error = verify_cancellable(&valid, &prepare(&valid, None).unwrap(), small, &|| false)
+            .unwrap_err();
         assert!(
-            verify(&valid, &prepare(&valid, None).unwrap())
-                .unwrap_err()
-                .contains("byte budget")
+            error.contains(
+                "file 2: file is 1025 bytes, over the multi-edit per-file limit of 1024 bytes"
+            ),
+            "{error}"
         );
+        assert!(error.contains("max_file_bytes"), "{error}");
         std::fs::remove_file(first).unwrap();
         std::fs::remove_file(second).unwrap();
         std::fs::remove_dir(root).unwrap();
@@ -1442,5 +1585,105 @@ mod tests {
             {"old_text":"x","new_text":"z".repeat(MAX_TEXT_BYTES)}]}]}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn small_multi_edit_succeeds_on_multi_megabyte_file() {
+        let root = crate::tests::temp_dir("batch-large-file");
+        let path = root.join("large.rs");
+        let filler = "// filler line that keeps the file large\n".repeat(120_000);
+        let original =
+            format!("fn first() {{}}\n{filler}fn second() {{}}\n{filler}fn third() {{}}\n");
+        assert!(original.len() > 9 * 1024 * 1024);
+        std::fs::write(&path, &original).unwrap();
+        let request = json!({"files":[{"path":path,"edits":[
+            {"old_text":"fn first() {}","new_text":"fn first() -> u8 { 1 }"},
+            {"old_text":"fn second() {}","new_text":"fn second() -> u8 { 2 }"},
+            {"old_text":"fn third() {}","new_text":"fn third() -> u8 { 3 }"}
+        ]}]});
+        let descriptor = prepare(&request, None).unwrap();
+        let outcome = execute(&request, &descriptor, &|| false).unwrap();
+        assert_eq!(outcome["is_error"], false, "{outcome}");
+        assert_eq!(outcome["files"][0]["status"], "committed");
+        let expected = original
+            .replacen("fn first() {}", "fn first() -> u8 { 1 }", 1)
+            .replacen("fn second() {}", "fn second() -> u8 { 2 }", 1)
+            .replacen("fn third() {}", "fn third() -> u8 { 3 }", 1);
+        // Avoid printing megabytes of source when the comparison fails.
+        let published = std::fs::read_to_string(&path).unwrap();
+        let matches = published == expected;
+        assert!(matches, "published content differs from the expected edits");
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn oversized_batches_and_results_are_refused_with_the_exceeded_limit() {
+        let root = crate::tests::temp_dir("batch-limit-refusal");
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::write(&first, "a".repeat(600)).unwrap();
+        std::fs::write(&second, "b".repeat(600)).unwrap();
+        let limits = SnapshotLimits {
+            max_file_bytes: 1024,
+            max_batch_bytes: 1100,
+        };
+        let unique = json!({"files":[
+            {"path":first,"edits":[{"old_text":&"a".repeat(600),"new_text":"A"}]},
+            {"path":second,"edits":[{"old_text":&"b".repeat(600),"new_text":"B"}]}
+        ]});
+        let descriptor = prepare(&unique, None).unwrap();
+        let error =
+            execute_with_changes(&unique, &descriptor, limits, &|| false, &mut |_, _, _| {
+                Value::Null
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("file 2: file is 600 bytes, but only 499 of the 1100-byte multi-edit batch limit remain"),
+            "{error}"
+        );
+        let growing = json!({"files":[
+            {"path":first,"edits":[{"old_text":&"a".repeat(600),"new_text":"x".repeat(1100)}]}
+        ]});
+        let descriptor = prepare(&growing, None).unwrap();
+        let error =
+            execute_with_changes(&growing, &descriptor, limits, &|| false, &mut |_, _, _| {
+                Value::Null
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .contains("file 1: edited result exceeds 500 bytes, but only 500 of the 1100-byte"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "a".repeat(600));
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "b".repeat(600));
+        std::fs::remove_file(first).unwrap();
+        std::fs::remove_file(second).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn snapshot_limits_read_plugin_configuration() {
+        assert_eq!(
+            snapshot_limits(&Value::Null).unwrap(),
+            SnapshotLimits::default()
+        );
+        assert_eq!(
+            snapshot_limits(&json!({"multi_edit":{"max_file_bytes":10,"max_batch_bytes":20}}))
+                .unwrap(),
+            SnapshotLimits {
+                max_file_bytes: 10,
+                max_batch_bytes: 20
+            }
+        );
+        assert_eq!(
+            snapshot_limits(&json!({"multi_edit":{"max_file_bytes":10}}))
+                .unwrap()
+                .max_batch_bytes,
+            SnapshotLimits::default().max_batch_bytes
+        );
+        assert!(snapshot_limits(&json!({"multi_edit":{"max_file_bytes":0}})).is_err());
+        assert!(snapshot_limits(&json!({"multi_edit":{"unknown":1}})).is_err());
     }
 }

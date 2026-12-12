@@ -940,9 +940,14 @@ fn invoke_batch(
     )
     .map_err(|error| format!("invalid multi-edit preparation: {error}"))
     .and_then(|descriptor| {
+        let limits = batch_request::snapshot_limits(&context.config.config)?;
+        Ok((descriptor, limits))
+    })
+    .and_then(|(descriptor, limits)| {
         batch_request::execute_with_changes(
             &request.arguments,
             &descriptor,
+            limits,
             &|| context.cancellation.is_cancelled(),
             &mut |index, old, new| {
                 retain_batch_change(context, &request.tool_call_id, index, old, new)
@@ -961,7 +966,7 @@ fn retain_batch_change(
     old: &str,
     new: &str,
 ) -> serde_json::Value {
-    // Each source is already bounded by the batch snapshot budget. Store raw UTF-8
+    // Each source is already bounded by the batch snapshot limits. Store raw UTF-8
     // separately to avoid JSON escaping amplification and allow bounded text reads.
     let mut references = serde_json::Map::new();
     let diff = batch_request::retained_diff(old, new);
@@ -3089,6 +3094,25 @@ mod tests {
         ToolInvocationResponse,
         Vec<bcode_tool::ToolPresentationUpdate>,
     ) {
+        invoke_configured_tool(
+            tool_call_id,
+            name,
+            arguments,
+            workspace_root,
+            serde_json::Value::Null,
+        )
+    }
+
+    fn invoke_configured_tool(
+        tool_call_id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        workspace_root: &Path,
+        config: serde_json::Value,
+    ) -> (
+        ToolInvocationResponse,
+        Vec<bcode_tool::ToolPresentationUpdate>,
+    ) {
         let updates = Mutex::new(Vec::<Vec<u8>>::new());
         let mut context = NativeServiceContext {
             plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
@@ -3103,7 +3127,10 @@ mod tests {
                 })
                 .expect("tool request"),
             },
-            config: bcode_plugin_sdk::PluginConfigContext::default(),
+            config: bcode_plugin_sdk::PluginConfigContext {
+                config,
+                ..bcode_plugin_sdk::PluginConfigContext::default()
+            },
             events: ServiceEventEmitter::new(
                 Some(capture_presentation_update),
                 std::ptr::from_ref(&updates).cast_mut().cast(),
@@ -3226,6 +3253,39 @@ mod tests {
             assert_eq!(std::fs::read(&batch_path).unwrap(), expected.as_bytes());
             assert_eq!(std::fs::read(&single_path).unwrap(), expected.as_bytes());
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn multi_edit_applies_configured_snapshot_limits() {
+        let root = temp_dir("batch-configured-limit");
+        let path = root.join("large.txt");
+        let original = format!("head\n{}tail\n", "x".repeat(2048));
+        std::fs::write(&path, &original).unwrap();
+        let arguments = json!({"files":[{"path":path,"edits":[{"old_text":"head","new_text":"HEAD"}]}]});
+        let (refused, _) = invoke_configured_tool(
+            "batch-limited",
+            "filesystem.multi_edit",
+            arguments.clone(),
+            &root,
+            json!({"multi_edit":{"max_file_bytes":1024}}),
+        );
+        assert!(refused.is_error);
+        assert!(
+            refused.output.contains("per-file limit of 1024 bytes"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let (applied, _) = invoke_configured_tool(
+            "batch-default",
+            "filesystem.multi_edit",
+            arguments,
+            &root,
+            serde_json::Value::Null,
+        );
+        assert!(!applied.is_error, "{}", applied.output);
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("HEAD\n"));
     }
 
     #[test]

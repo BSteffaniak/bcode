@@ -38,6 +38,24 @@ Cancellation stops further work; an already completed publication remains
 committed. An invocation that cannot settle must not be interpreted as having
 made no changes.
 
+## Snapshot limits
+
+Matching and publication operate on complete files, so the batch holds each
+target's original text and its edited result in memory until publication. The
+size of a file therefore bounds memory regardless of how small the requested
+change is. Two limits apply, configured under
+`[plugins.config."bcode.filesystem".multi_edit]`:
+
+* `max_file_bytes` (default 16 MiB): the largest target file, and the largest
+  edited result.
+* `max_batch_bytes` (default 64 MiB): the combined original and edited bytes
+  retained across every file in the batch.
+
+Both must be positive. Exceeding either fails the whole batch before any file is
+written. The error names the file, its size, which limit it exceeded, and how to
+proceed: raise the configured limit or split the batch. Replacement text remains
+separately bounded to 4 MiB per request.
+
 ## Batch artifact contract
 
 Producer: `bcode.filesystem`. Schema: `bcode.filesystem.batch`, schema version `1`.
