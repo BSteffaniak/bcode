@@ -575,6 +575,21 @@ impl TaskRuntime {
         Ok(self.core.storage.document(&self.owned.run.id, id).await?)
     }
 
+    /// Every document of this run, retired ones included.
+    ///
+    /// # Errors
+    ///
+    /// * [`RuntimeError::Storage`].
+    pub async fn documents(&self) -> Result<Vec<DocumentRecord>, RuntimeError> {
+        Ok(self.core.storage.documents(&self.owned.run.id).await?)
+    }
+
+    /// The names of the task kinds this engine can run.
+    #[must_use]
+    pub fn registered_kinds(&self) -> std::collections::BTreeSet<String> {
+        self.core.registry.names().map(str::to_owned).collect()
+    }
+
     /// A pinned definition.
     ///
     /// # Errors

@@ -32,6 +32,7 @@
 //! * [`catalog`]: bounded discovery of definitions, packages and templates;
 //! * [`trigger`]: the trigger contract, its supervisor and the `manual`, `cron` and `signal`
 //!   kinds.
+//! * [`script`]: script workflows, the [`ScriptRuntime`] boundary and the `bcode.script` kind.
 
 pub mod catalog;
 pub mod clock;
@@ -45,8 +46,11 @@ pub mod registry;
 pub mod representation;
 pub mod runtime;
 pub mod schema;
+pub mod script;
 pub mod steps;
 pub mod storage;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 pub mod trigger;
 pub mod validate;
 pub mod watch;
@@ -65,6 +69,7 @@ pub use crate::registry::{Blocked, PhaseResult, TaskKind, TaskRegistry};
 pub use crate::runtime::{
     ChildSpec, DocumentWrite, NextState, PhaseError, RuntimeError, TaskRuntime, Tx,
 };
+pub use crate::script::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
 pub use crate::storage::{MemoryStorage, SqliteStorage, Storage, StorageReader};
 pub use crate::trigger::{
     BoundTrigger, TriggerError, TriggerHandle, TriggerKind, TriggerKinds, TriggerSink,

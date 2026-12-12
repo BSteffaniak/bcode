@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
     Body, ClusterKind, DocumentRecord, DocumentScope, EdgeKind, GraphCluster, GraphEdge, GraphNode,
-    NodeStatus, PlanDocument, RunGraph, RunId, Step, StepKey, StepKind, TaskId, TaskRecord,
-    TaskTree, TaskTreeNode, Workflow,
+    NodeStatus, PlanDocument, RunGraph, RunId, ScriptOutline, Step, StepKey, StepKind, TaskId,
+    TaskRecord, TaskTree, TaskTreeNode, Workflow,
 };
 
-use crate::steps::{LOOP_KIND, MAP_KIND};
+use crate::steps::{LOOP_KIND, MAP_KIND, SCRIPT_KIND};
 
 fn label(key: &StepKey) -> String {
     let text = key.as_str();
@@ -82,19 +82,22 @@ impl GraphBuilder {
             return;
         };
         let status = NodeStatus::from_state(&task.state);
-        let cluster_owner = owner.filter(|owner| owner.kind == MAP_KIND || owner.kind == LOOP_KIND);
-        let cluster = cluster_owner.and_then(|owner| owner.step_key.clone());
-        if let (Some(owner), Some(cluster_key)) = (cluster_owner, &cluster) {
+        let cluster_kind = owner.and_then(|owner| match owner.kind.as_str() {
+            MAP_KIND => Some(ClusterKind::Map),
+            LOOP_KIND => Some(ClusterKind::Loop),
+            SCRIPT_KIND => Some(ClusterKind::Script),
+            _ => None,
+        });
+        let cluster = cluster_kind
+            .and(owner)
+            .and_then(|owner| owner.step_key.clone());
+        if let (Some(kind), Some(cluster_key)) = (cluster_kind, &cluster) {
             let entry = self
                 .clusters
                 .entry(cluster_key.clone())
                 .or_insert_with(|| GraphCluster {
                     key: cluster_key.clone(),
-                    kind: if owner.kind == MAP_KIND {
-                        ClusterKind::Map
-                    } else {
-                        ClusterKind::Loop
-                    },
+                    kind,
                     members: Vec::new(),
                     summary: BTreeMap::new(),
                 });
@@ -203,7 +206,8 @@ pub fn task_tree(run: &RunId, seq: u64, tasks: &[TaskRecord]) -> TaskTree {
 ///
 /// No task exists yet. Every step is a `planned` node keyed by its step path; `needs` become edges; a
 /// `map` or `loop` is a cluster whose body steps are keyed under it (`<step>/<body step>`) and
-/// owned by it.
+/// owned by it. A `script` step that declares an outline is a cluster of its declared children,
+/// keyed `<step>/<child key>`.
 #[must_use]
 pub fn outline(workflow: &Workflow) -> RunGraph {
     let mut builder = GraphBuilder::default();
@@ -243,6 +247,12 @@ fn outline_node(builder: &mut GraphBuilder, step: &Step, key: StepKey, cluster: 
     let (body, cluster_kind) = match &step.kind {
         StepKind::Map(map) => (&map.body, ClusterKind::Map),
         StepKind::Loop(looped) => (&looped.body, ClusterKind::Loop),
+        StepKind::Script(script) => {
+            if let Some(declared) = &script.outline {
+                outline_script(builder, declared, key);
+            }
+            return;
+        }
         _ => return,
     };
     let before = builder.nodes.len();
@@ -264,6 +274,48 @@ fn outline_node(builder: &mut GraphBuilder, step: &Step, key: StepKey, cluster: 
         GraphCluster {
             key,
             kind: cluster_kind,
+            members,
+            summary: BTreeMap::from([(NodeStatus::Planned, count)]),
+        },
+    );
+}
+
+/// A script's declared children as a cluster under its node, keyed as the script keys them.
+fn outline_script(builder: &mut GraphBuilder, declared: &ScriptOutline, key: StepKey) {
+    let mut members = Vec::with_capacity(declared.steps.len());
+    for step in &declared.steps {
+        let child = prefixed(Some(&key), &step.key);
+        builder.push(GraphNode {
+            step_key: child.clone(),
+            label: step.label.clone().unwrap_or_else(|| step.key.clone()),
+            kind: step.kind.clone(),
+            status: NodeStatus::Planned,
+            task: None,
+            cluster: Some(key.clone()),
+            restarts: 0,
+            attempt: 0,
+            abort_requested: false,
+        });
+        builder.edges.insert(GraphEdge {
+            from: key.clone(),
+            to: child.clone(),
+            kind: EdgeKind::Owns,
+        });
+        for need in &step.needs {
+            builder.edges.insert(GraphEdge {
+                from: prefixed(Some(&key), need),
+                to: child.clone(),
+                kind: EdgeKind::Needs,
+            });
+        }
+        members.push(child);
+    }
+    let count = members.len() as u64;
+    builder.clusters.insert(
+        key.clone(),
+        GraphCluster {
+            key,
+            kind: ClusterKind::Script,
             members,
             summary: BTreeMap::from([(NodeStatus::Planned, count)]),
         },

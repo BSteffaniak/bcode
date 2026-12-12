@@ -126,6 +126,11 @@ impl TaskRegistry {
         self.kinds.get(name).cloned()
     }
 
+    /// The registered kind names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.kinds.keys().map(String::as_str)
+    }
+
     /// Resolve the kind for a task stored as `name` at `version`.
     ///
     /// # Errors

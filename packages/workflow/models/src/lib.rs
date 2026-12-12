@@ -14,6 +14,7 @@
 //! * definition sources, packages, templates and the discovered [`Catalog`];
 //! * trigger bindings, events, webhook deliveries and health ([`BindingId`],
 //!   [`TriggerEvent`], [`WebhookDelivery`], [`TriggerStatus`]);
+//! * a script's declared [`ScriptOutline`];
 //! * [`Diagnostic`]s about definitions and sources.
 //!
 //! The engine that executes these lives in `bcode_workflow`.
@@ -25,6 +26,7 @@ mod diagnostic;
 mod ids;
 mod projection;
 mod run;
+mod script;
 mod task;
 mod trigger;
 
@@ -55,6 +57,7 @@ pub use run::{
     AdmissionLimits, AdmissionPolicy, Lease, LeaseState, RunParent, RunRecord, RunStatus,
     Submission, SubmissionTarget,
 };
+pub use script::{OutlineStep, ScriptOutline};
 pub use task::{
     EffectClass, FailureClass, JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord,
     TaskState, TaskStatus, WakeReason,

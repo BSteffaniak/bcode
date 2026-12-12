@@ -14,6 +14,7 @@ use super::ScanLimits;
 use crate::expr::ExpressionEvaluator;
 use crate::projection::outline;
 use crate::representation::{self, Document};
+use crate::script::{self, ScriptLimits, ScriptRuntimes};
 use crate::trigger::TriggerKinds;
 use crate::validate;
 
@@ -21,6 +22,8 @@ use crate::validate;
 struct Loaded {
     document: Option<Document>,
     diagnostics: Vec<Diagnostic>,
+    /// The script runtime's language, for a script file.
+    language: Option<String>,
 }
 
 impl Loaded {
@@ -28,6 +31,7 @@ impl Loaded {
         Self {
             document: None,
             diagnostics: vec![diagnostic],
+            language: None,
         }
     }
 
@@ -44,6 +48,8 @@ pub struct Scanner<'a> {
     pub limits: ScanLimits,
     pub expressions: &'a dyn ExpressionEvaluator,
     pub triggers: &'a TriggerKinds,
+    pub scripts: &'a ScriptRuntimes,
+    pub script_limits: ScriptLimits,
     pub catalog: &'a mut Catalog,
 }
 
@@ -70,6 +76,7 @@ fn entry(
         name,
         path,
         format,
+        language: loaded.language,
         tier,
         package: None,
         template: None,
@@ -112,17 +119,56 @@ impl Scanner<'_> {
             Err(diagnostic) => return Loaded::failed(diagnostic),
         };
         match representation::parse(&text, format) {
-            Ok(document) => {
-                let diagnostics = document.validate_with(self.expressions, self.triggers);
-                Loaded {
-                    document: Some(document),
-                    diagnostics,
-                }
-            }
+            Ok(document) => self.validated(path, document, None),
             Err(diagnostics) => Loaded {
                 document: None,
                 diagnostics,
+                language: None,
             },
+        }
+    }
+
+    /// Read a script file as a definition named `name` unless it exports its own.
+    fn load_script(&self, path: &Path, name: &str, runtime: &dyn script::ScriptRuntime) -> Loaded {
+        let text = match self.read(path) {
+            Ok(text) => text,
+            Err(diagnostic) => return Loaded::failed(diagnostic),
+        };
+        let language = Some(runtime.language().to_owned());
+        match script::load_script_file(runtime, name, &file_name(path), &text, &self.script_limits)
+        {
+            Ok(file) => self.validated(path, file.document, language),
+            Err(diagnostics) => Loaded {
+                document: None,
+                diagnostics,
+                language,
+            },
+        }
+    }
+
+    /// Inline the definition's script entries from its directory, then validate it.
+    fn validated(&self, path: &Path, mut document: Document, language: Option<String>) -> Loaded {
+        let directory = path.parent().unwrap_or_else(|| Path::new("."));
+        let read = |entry: &str| {
+            if member_path_problem(entry).is_some() {
+                return Err(Diagnostic::error(
+                    "invalid_entry",
+                    format!("{entry} must be a file name beside the definition"),
+                ));
+            }
+            self.read(&directory.join(entry))
+        };
+        let mut diagnostics = script::resolve_script_sources(
+            &mut document.workflow,
+            self.scripts,
+            &self.script_limits,
+            &read,
+        );
+        diagnostics.extend(document.validate_with(self.expressions, self.triggers));
+        Loaded {
+            document: Some(document),
+            diagnostics,
+            language,
         }
     }
 
@@ -169,16 +215,30 @@ impl Scanner<'_> {
             if metadata.is_file()
                 && let Some(format) = Format::from_workflow_file_name(&name)
             {
-                self.standalone(&path, &name, format, root.tier);
+                self.standalone(&path, &name, Some(format), root.tier);
+            } else if metadata.is_file() && self.scripts.for_workflow_file(&name).is_some() {
+                self.standalone(&path, &name, None, root.tier);
             } else if metadata.is_dir() {
                 self.directory(&path, root.tier);
             }
         }
     }
 
-    fn standalone(&mut self, path: &Path, name: &str, format: Format, tier: u32) {
-        let mut loaded = self.load(path, format);
-        let stem = Format::workflow_file_stem(name).unwrap_or(name).to_owned();
+    /// A standalone definition file of `format`, or a script file when `format` is `None`.
+    fn standalone(&mut self, path: &Path, name: &str, format: Option<Format>, tier: u32) {
+        let (stem, mut loaded) = match format {
+            Some(format) => (
+                Format::workflow_file_stem(name).unwrap_or(name).to_owned(),
+                self.load(path, format),
+            ),
+            None => match self.scripts.for_workflow_file(name) {
+                Some((stem, runtime)) => {
+                    let loaded = self.load_script(path, &stem, runtime.as_ref());
+                    (stem, loaded)
+                }
+                None => return,
+            },
+        };
         let entry_name = loaded
             .workflow()
             .map_or_else(|| stem.clone(), |workflow| workflow.name.clone());
@@ -191,7 +251,7 @@ impl Scanner<'_> {
         self.catalog.entries.push(entry(
             entry_name,
             Some(path.to_path_buf()),
-            Some(format),
+            format,
             tier,
             loaded,
         ));
@@ -248,6 +308,7 @@ impl Scanner<'_> {
             name,
             path: Some(path.to_path_buf()),
             format: Some(format),
+            language: None,
             tier,
             package: None,
             template: None,
@@ -323,6 +384,7 @@ impl Scanner<'_> {
                         .chain(&package_errors)
                         .cloned()
                         .collect(),
+                    language: loaded.language.clone(),
                 },
             );
             exported.package = Some(PackageExport {
@@ -358,15 +420,23 @@ impl Scanner<'_> {
                 .rsplit_once('.')
                 .and_then(|(_, extension)| Format::from_extension(extension))
         });
-        format.map_or_else(
-            || {
-                Loaded::failed(Diagnostic::error(
-                    "unknown_format",
-                    format!("{member} is not a .toml, .yaml, .yml or .json file"),
-                ))
-            },
-            |format| self.load(&package.join(member), format),
-        )
+        if let Some(format) = format {
+            return self.load(&package.join(member), format);
+        }
+        if let Some(runtime) = self.scripts.for_file(member) {
+            let name = member
+                .split_once('.')
+                .map_or(member, |(stem, _)| stem)
+                .to_owned();
+            return self.load_script(&package.join(member), &name, runtime.as_ref());
+        }
+        Loaded::failed(Diagnostic::error(
+            "unknown_format",
+            format!(
+                "{member} is not a .toml, .yaml, .yml or .json file, or a script a registered \
+                 runtime reads"
+            ),
+        ))
     }
 
     pub fn template(&mut self, template: &Template, tier: u32) {
@@ -393,6 +463,7 @@ impl Scanner<'_> {
             Loaded {
                 document,
                 diagnostics,
+                language: None,
             },
         );
         templated.template = Some(template.source.clone());

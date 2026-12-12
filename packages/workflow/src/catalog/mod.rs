@@ -5,6 +5,8 @@
 //! found at that level. It finds:
 //!
 //! * standalone definitions, `<name>.workflow.{toml,yaml,yml,json}`;
+//! * script files, `<name>.workflow.<extension>` for each registered script runtime's
+//!   extensions: a static definition the module exports, or a single-step script workflow;
 //! * packages: directories holding `workflow-package.{toml,yaml,json}`, whose exports become
 //!   entries named `<package>/<export>`.
 //!
@@ -35,6 +37,7 @@ use crate::error::StorageError;
 use crate::expr::ExpressionEvaluator;
 use crate::hash::definition_ref;
 use crate::representation::MAX_SOURCE_BYTES;
+use crate::script::{ScriptLimits, ScriptRuntimes};
 use crate::storage::Storage;
 use crate::trigger::TriggerKinds;
 
@@ -70,6 +73,11 @@ pub struct DiscoveryRequest {
     pub limits: ScanLimits,
     /// Trigger kinds bindings are validated against; the built-in kinds when absent.
     pub triggers: Option<Arc<TriggerKinds>>,
+    /// Script runtimes. Files named `<name>.workflow.<extension>` are discovered for each
+    /// registered runtime's extensions, and `script` steps naming an entry file are inlined.
+    pub scripts: ScriptRuntimes,
+    /// Bounds on loading scripts to read their exports.
+    pub script_limits: ScriptLimits,
 }
 
 /// The standard roots in precedence order:
@@ -123,6 +131,8 @@ pub fn discover(request: &DiscoveryRequest, expressions: &dyn ExpressionEvaluato
             .triggers
             .as_deref()
             .unwrap_or_else(|| TriggerKinds::builtins()),
+        scripts: &request.scripts,
+        script_limits: request.script_limits,
         catalog: &mut catalog,
     };
     for root in &roots {

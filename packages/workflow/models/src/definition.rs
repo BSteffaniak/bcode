@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{AdmissionLimits, EffectClass, JoinPolicy, RetryPolicy};
+use crate::{AdmissionLimits, EffectClass, JoinPolicy, RetryPolicy, ScriptOutline};
 
 /// A CEL expression, stored as source text.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -537,10 +537,37 @@ pub struct SleepStep {
 /// A `script` step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptStep {
-    /// The runtime, such as `js` or `lua`.
+    /// The runtime's language, such as `js` or `lua`.
     pub runtime: String,
-    /// The entry point.
+    /// The script's file name, relative to the definition that names it.
     pub entry: String,
+    /// The script's source. Discovery fills it from `entry`, so the definition's content hash
+    /// pins the code a run executes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The children the script declares, for previews.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<ScriptOutline>,
+}
+
+impl ScriptStep {
+    /// A script step running `entry` in `runtime`, without inline source.
+    #[must_use]
+    pub fn new(runtime: impl Into<String>, entry: impl Into<String>) -> Self {
+        Self {
+            runtime: runtime.into(),
+            entry: entry.into(),
+            source: None,
+            outline: None,
+        }
+    }
+
+    /// Set the inline source.
+    #[must_use]
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
 }
 
 /// A plugin-contributed step, executed by the task kind named `<plugin>.<op>`.

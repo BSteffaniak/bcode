@@ -171,7 +171,7 @@ async fn task_for_kind(
         StepKind::Script(script) => (
             SCRIPT_KIND.to_owned(),
             None,
-            json!({ "step": script, "input": input }),
+            json!({ "step": script, "input": input, "params": scope.get("params") }),
         ),
         StepKind::Map(map) => {
             let items = match evaluate(runtime, &name, map.over.source(), variables)? {

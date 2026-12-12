@@ -272,9 +272,12 @@ pub struct CatalogEntry {
     /// The source file; absent for templates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
-    /// The source file's format.
+    /// The source file's format, for a definition file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<Format>,
+    /// The script runtime's language, for a script file such as `review.workflow.js`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     /// The root's precedence tier; templates rank after every root.
     pub tier: u32,
     /// The package export this entry is.

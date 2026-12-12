@@ -137,9 +137,11 @@ pub enum ClusterKind {
     Map,
     /// A `loop`'s iterations.
     Loop,
+    /// The children a script created or declares.
+    Script,
 }
 
-/// A foldable group of nodes produced by a `map` or `loop`.
+/// A foldable group of nodes produced by a `map`, `loop` or `script`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphCluster {
     /// The producing step's node.

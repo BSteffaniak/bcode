@@ -26,6 +26,7 @@ serde_path_to_error         = { workspace = true }
 sha2                        = { workspace = true }
 switchy_database            = { workspace = true }
 switchy_database_connection = { workspace = true }
+tempfile                    = { workspace = true, optional = true }
 thiserror                   = { workspace = true }
 tokio                       = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml                        = { workspace = true, features = ["display", "parse", "serde", "std"] }
@@ -40,3 +41,6 @@ tokio    = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "s
 [features]
 default          = []
 fail-on-warnings = []
+# Test support for components built on the engine: reopenable stores, crash injection and the
+# script runtime conformance suite.
+testing = ["dep:tempfile"]

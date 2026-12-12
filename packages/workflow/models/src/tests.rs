@@ -90,10 +90,7 @@ fn sample_workflow() -> Workflow {
             ),
             Step::new(
                 "script".into(),
-                StepKind::Script(ScriptStep {
-                    runtime: "js".into(),
-                    entry: "main.ts".into(),
-                }),
+                StepKind::Script(ScriptStep::new("js", "main.ts")),
             ),
         ],
     );
