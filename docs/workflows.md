@@ -14,7 +14,10 @@ A definition is one file named `<name>.workflow.<extension>`:
 | `.yaml`, `.yml` | YAML |
 | `.json` | JSON |
 
-All three describe the same model. A definition read from one format, written in another and
+Script files, `<name>.workflow.js`, `.mjs`, `.ts` or `.lua`, are discovered too when the
+runtime for their language is installed; see [Script workflows](#script-workflows).
+
+All three formats describe the same model. A definition read from one format, written in another and
 read back is identical and keeps the same content hash, so you can convert freely.
 [`examples/workflows/formats`](../examples/workflows/formats) holds one definition in all
 three.
@@ -178,7 +181,19 @@ them needs the agent step adapter.
 
 ### `script` (provided by plugins)
 
-A TS or Lua entry point: `runtime` and `entry`. Running it needs a script runtime plugin.
+Runs a script: `runtime` (`js` or `lua`) and `entry`, the script's file name beside the
+definition. Discovery reads the entry and inlines it as `source`, so the definition's hash pins
+the code a run executes. Running it needs the runtime's plugin. See
+[Script workflows](#script-workflows).
+
+```toml
+[[steps]]
+key = "triage"
+kind = "script"
+runtime = "js"
+entry = "triage.js"
+input = "input"
+```
 
 ### Plugin steps (provided by plugins)
 
@@ -387,7 +402,7 @@ bcode looks for definitions in these roots, highest precedence first:
 6. templates contributed by plugins
 
 Scans are bounded and not recursive: each root's own files, plus package directories directly
-inside it. Hidden entries are ignored.
+inside it. Hidden entries are ignored. Package members may be script files too.
 
 When several sources define the same name, the highest-precedence one is used and the others
 are shadowed. Two sources of equal precedence with the same name are ambiguous, and neither
@@ -397,6 +412,109 @@ broken file is never silently replaced by another one.
 
 Diagnostics carry a code, the step path (such as `reviews/inspect`), a severity and, for
 TOML files and for syntax errors in every format, a line and column.
+
+## Script workflows
+
+A workflow can also be a program. A script file is discovered as
+`<name>.workflow.js`, `.mjs`, `.ts` or `.lua` when the runtime plugin for its language is
+installed: `workflow-js-plugin` (QuickJS; TypeScript types are stripped) or
+`workflow-lua-plugin` (Lua 5.4). A file is one of two things:
+
+* **A static definition.** When the module exports `workflow` as data, the file is read
+  exactly like TOML: the same shorthands, validation and content hash. Scripts are a
+  convenient way to build definitions with loops and helper functions.
+* **A script workflow.** Otherwise its entry point runs as the single step `main` of a
+  definition named after the file. The definition carries the source, so a run always
+  executes the code it was started with.
+
+```js
+// review.workflow.js
+export const meta = { description: "Review files in parallel", input: { type: "object" } };
+export const outline = [{ key: "reviews", kind: "map" }, { key: "report", kind: "agent" }];
+
+export default async function (wf) {
+  const reviews = await wf.map(wf.input.files, (file) =>
+    wf.agent({ prompt: "Review this file.", input: { file } }),
+  );
+  return await wf.agent({ key: "report", prompt: "Merge these reviews.", input: { reviews } });
+}
+```
+
+```lua
+-- approval.workflow.lua
+return {
+  main = function(wf)
+    local draft = wf.agent({ key = "draft", prompt = "Draft it.", input = wf.input }):await()
+    local verdict = wf.wait("approval", { key = "approve", schema = { type = "object" } }):await()
+    return { draft = draft, approved = verdict.approved }
+  end,
+}
+```
+
+A JavaScript module exports its entry point as `default` (or `main`); a Lua chunk returns a
+function or a table with `main`. Both may export `meta` (`description` and `input`, `output`
+and `params` schemas) and `outline`, the children the script expects to create, as
+`{ key, kind, needs, label }` entries keyed as the script keys them. The catalog previews a
+script with an outline as its declared steps, and one without as a single script node.
+[`examples/workflows/scripts`](../examples/workflows/scripts) has a fan-out review in
+JavaScript and an approval loop in Lua.
+
+### The `wf` API
+
+| Call | What it does |
+|---|---|
+| `wf.input`, `wf.params` | The step's input and the run's parameters. |
+| `wf.agent(spec)` | A child bcode session; `spec` holds the [`agent`](#agent-provided-by-plugins) fields plus `input`. |
+| `wf.step(kind, input, options)` | A task of any registered kind, such as `shell.exec`; `options.config` and `options.version` as for [plugin steps](#plugin-steps-provided-by-plugins). |
+| `wf.call(workflow, input, options)` | A child run of another workflow, by name or with `options.hash`. |
+| `wf.map(items, fn)` | Calls `fn(item, index)` for each item and joins the results like `wf.all`. |
+| `wf.map(items, spec)` | A durable [`map`](#map) task over a definition body: `spec.body`, `join`, `concurrency`. |
+| `wf.wait(signal, options)` | Waits for a typed signal; `schema`, `timeout_ms`, `on_timeout`, `signal_key`. |
+| `wf.sleep(ms)`, `wf.sleep({ until })` | A durable timer. |
+| `wf.all(handles)` | Every output in order; the first failure aborts the others and is thrown. |
+| `wf.allSettled(handles)` (`wf.all_settled` in Lua) | Every outcome, `{ status, value }` or `{ status, error }`, once all have settled. |
+| `wf.any(handles)` | The first output; the others are aborted. Throws once every member has failed. |
+| `wf.now()` | The engine clock in epoch milliseconds. |
+| `wf.document(id)` | A run document with `get()` and `set(value)`, shared by the whole run. |
+| `wf.log(...)` | A line in the step's log (`console.log` and `print` too). |
+
+Every child call also takes `key`, `timeout_ms`, `retry`, `output` (a schema the child's output
+must match) and `effect`, and returns a handle. In JavaScript a handle is awaitable; in Lua,
+`handle:await()` returns the output. A failed child raises an error with `code`, `message` and
+`status`; catch it with `try` or `pcall` to handle it. `workflow-js-plugin` ships `wf.d.ts`
+with types for the whole API.
+
+### How a script runs
+
+A script runs as one durable task, and its calls create child tasks under it. When the script
+awaits a child that has not finished, the execution stops there, the task waits without
+holding a thread, and once the child settles **the script runs again from the top**. On the
+way back down, each call finds the child its key names and attaches to it, taking its result
+if it has finished, instead of starting another. A crash or restart is handled the same way.
+
+This has consequences:
+
+* **Keys.** A call's key is `options.key` when given, otherwise its position among the
+  unkeyed calls in its scope (`#0`, `#1`, ...; calls inside `wf.map`'s function are scoped
+  under `<map key>[<index>]/`). Children appear in the run as `main/<key>`, and a wait's
+  signal is delivered to that step key under its `signal_key`, which defaults to the key.
+* **Same calls, same order.** Every run of the script must make the same calls in the same
+  order up to the point it reached before. If a call's key names a child created for a
+  different request, the step fails with `script_call_mismatch` instead of attaching to the
+  wrong child. Calls whose order can change, such as calls in concurrently running async
+  functions, should pass explicit keys.
+* **Effects outside `wf` are yours.** Code between calls runs again on every rerun. Keep it
+  free of effects, or make the effects safe to repeat. Run anything with effects as a child.
+* **Recorded choices.** `wf.now()` returns the same values on every rerun, and `wf.any` and
+  `wf.all` decide the same winner or failure once they have decided.
+* **Unawaited children end with the script.** When the entry point returns, children it never
+  awaited are aborted, so await what you start.
+
+Scripts are sandboxed: no filesystem, network, processes, module imports, ambient time or
+randomness, only `wf` and pure standard-library functions. Each execution has a time limit
+(`script_time_limit`) and a memory limit (`script_memory_limit`), and a script that suspends
+too many times fails with `script_rerun_limit`. An uncaught error fails the step with
+`script_error`.
 
 ## Packages
 

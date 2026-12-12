@@ -20,6 +20,7 @@ swc_common            = { workspace = true }
 swc_ts_fast_strip     = { workspace = true }
 
 [dev-dependencies]
+async-trait    = { workspace = true }
 bcode_workflow = { workspace = true, features = ["testing"] }
 tokio          = { workspace = true, features = ["macros", "rt"] }
 
