@@ -295,7 +295,7 @@ async fn serve_managed_composer_scenario(
 }
 
 async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId) {
-    // Without a selected turn, retain the input for the next turn rather than guessing a target.
+    // Without a selected turn, never prepare a follow-up on behalf of a steering caller.
     let untargeted = execute_session_view_action(
         client,
         SessionViewAction::PrepareComposerSubmission {
@@ -308,23 +308,9 @@ async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId)
         },
     )
     .await
-    .unwrap();
-    let SessionViewActionOutcome::SubmissionPrepared {
-        managed: Some(request),
-    } = untargeted
-    else {
-        panic!("untargeted steering must retain a managed request");
-    };
-    let bcode_harness_models::HarnessRequestKind::Submit { submission, .. } =
-        request.request().unwrap().kind
-    else {
-        panic!("expected a native submission");
-    };
-    assert_eq!(submission.text, "must not steer");
-    assert_eq!(
-        submission.placement,
-        bcode_harness_models::HarnessPlacement::NextTurn
-    );
+    .err()
+    .expect("untargeted steering must not prepare managed input");
+    assert!(untargeted.to_string().contains("native turn ID"));
 }
 
 #[tokio::test]

@@ -19,22 +19,49 @@ use bcode_ipc::harness::{
     ManagedSessionOperation, ManagedSessionRequest,
 };
 
-/// Whether managed input steers a running native turn. Steering targets one exact native turn;
-/// without one, never guess which turn to steer: the input waits for the next turn instead (the
-/// daemon holds it while the native agent is busy), so it is neither lost nor refused.
-fn steers(requested: bool, expected_native_turn_id: Option<&str>) -> bool {
-    requested && expected_native_turn_id.is_some_and(|turn| !turn.trim().is_empty())
+/// Explicit native steering is exact or rejected. Ordinary input must request next turn.
+fn composer_placement(
+    steering: bool,
+    expected: Option<String>,
+) -> Result<bcode_harness_models::HarnessPlacement, ClientError> {
+    use bcode_harness_models::HarnessPlacement;
+    match (steering, expected) {
+        (false, None) => Ok(HarnessPlacement::NextTurn),
+        (false, Some(_)) => Err(ClientError::Protocol(
+            "Next-turn input cannot carry a steering expectation".into(),
+        )),
+        (true, Some(expected_native_turn_id)) if !expected_native_turn_id.trim().is_empty() => {
+            Ok(HarnessPlacement::Steer {
+                expected_native_turn_id,
+            })
+        }
+        (true, _) => Err(ClientError::Protocol(
+            "Steering requires an exact native turn ID; select a turn or queue a follow-up".into(),
+        )),
+    }
 }
 
 #[cfg(test)]
 mod steering_tests {
+    use super::composer_placement;
+    use bcode_harness_models::HarnessPlacement;
+
     #[test]
-    fn steering_needs_a_selected_native_turn_and_otherwise_waits_for_the_next() {
-        assert!(super::steers(true, Some("turn-7")));
-        // Untargeted steering is next-turn input, never a refusal or a guessed turn.
-        assert!(!super::steers(true, None));
-        assert!(!super::steers(true, Some(" ")));
-        assert!(!super::steers(false, Some("turn-7")));
+    fn explicit_steering_never_becomes_next_turn_input() {
+        for expected in [None, Some(" ".into())] {
+            assert!(composer_placement(true, expected).is_err());
+        }
+        assert_eq!(
+            composer_placement(true, Some("turn-7".into())).unwrap(),
+            HarnessPlacement::Steer {
+                expected_native_turn_id: "turn-7".into()
+            }
+        );
+        assert_eq!(
+            composer_placement(false, None).unwrap(),
+            HarnessPlacement::NextTurn
+        );
+        assert!(composer_placement(false, Some("turn-7".into())).is_err());
     }
 }
 
@@ -537,18 +564,20 @@ impl BcodeClient {
         expected_native_turn_id: Option<String>,
     ) -> Result<Option<bcode_session_models::ExternalHarnessRequest>, ClientError> {
         let (submission_id, attempt_id) = identities;
-        let expected_native_turn_id =
-            expected_native_turn_id.filter(|value| !value.trim().is_empty());
         let Some(snapshot) = self.managed_session_binding(session_id).await? else {
             return Ok(None);
         };
-        let steering = steers(steering, expected_native_turn_id.as_deref());
-        let placement = if steering {
-            let expected_native_turn_id = expected_native_turn_id
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| ClientError::Protocol(
-                    "Native steering requires an explicitly selected native turn; use Queue as follow-up for ordinary input".into(),
-                ))?;
+        let placement = composer_placement(steering, expected_native_turn_id)?;
+        if steering {
+            if matches!(
+                snapshot.target,
+                bcode_harness_models::HarnessSessionTarget::Prepared(_)
+            ) {
+                return Err(ClientError::Protocol(
+                    "Steering requires a confirmed native session; queue a follow-up instead"
+                        .into(),
+                ));
+            }
             let inspected = self
                 .managed_session_call(
                     ManagedSessionOperation::Inspect,
@@ -569,20 +598,11 @@ impl BcodeClient {
                 if inspection.capabilities.steering.support == HarnessSupportLevel::Supported)
             {
                 return Err(ClientError::Protocol(
-                    "Exact native steering is not supported by this harness".into(),
+                    "This harness does not support exact steering; queue a follow-up instead"
+                        .into(),
                 ));
             }
-            bcode_harness_models::HarnessPlacement::Steer {
-                expected_native_turn_id,
-            }
-        } else {
-            if expected_native_turn_id.is_some() {
-                return Err(ClientError::Protocol(
-                    "Next-turn input cannot carry a steering expectation".into(),
-                ));
-            }
-            bcode_harness_models::HarnessPlacement::NextTurn
-        };
+        }
         let call = submission_call(
             snapshot.instance,
             snapshot.target.clone(),
