@@ -20,6 +20,7 @@
 mod detectors;
 mod policy;
 mod reporting;
+mod search;
 mod tools;
 mod worker;
 

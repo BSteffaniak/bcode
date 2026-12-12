@@ -129,11 +129,24 @@ fn clients_see_sensitive_values_but_tools_never_do() {
             !result.output.contains("hunter2"),
             "{name} leaked a sensitive value"
         );
-        assert!(
-            result.output.contains("postgres"),
-            "{name} dropped a public facet"
-        );
+        let value: Value = serde_json::from_str(&result.output).unwrap();
+        let found = if name == "feedback.get" {
+            value["id"] == json!(item.id)
+        } else {
+            value["items"][0]["id"] == json!(item.id.to_string())
+        };
+        assert!(found, "{name} missed the item");
     }
+    // Search lists compact summaries; reading the item shows its public facets.
+    let read = tool(
+        &mut plugin,
+        "feedback.get",
+        json!({"id": item.id.to_string()}),
+    );
+    assert!(
+        read.output.contains("postgres"),
+        "feedback.get dropped a public facet"
+    );
 }
 
 #[test]
@@ -761,4 +774,69 @@ fn guidance_follows_the_offered_tools_and_the_agent_reports_switch() {
     };
     assert_eq!(ask(Value::Null).sections.len(), 1);
     assert_eq!(ask(json!({"agent_reports": "off"})).sections, Vec::new());
+}
+
+/// Page through every match of `arguments`, returning the listed ids in order.
+fn search_all(plugin: &mut FeedbackPlugin, arguments: &Value, cursor: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut arguments = arguments.clone();
+    for _ in 0..100 {
+        let page = tool(plugin, "feedback.search", arguments.clone());
+        assert!(!page.is_error, "{}", page.output);
+        assert!(page.output.chars().count() <= crate::search::MAX_OUTPUT_CHARS);
+        let page: Value = serde_json::from_str(&page.output).unwrap();
+        let items = page["items"].as_array().unwrap();
+        ids.extend(
+            items
+                .iter()
+                .map(|item| item["id"].as_str().unwrap().to_owned()),
+        );
+        let next = &page[format!("next_{cursor}")];
+        if next.is_null() {
+            return ids;
+        }
+        assert!(!items.is_empty(), "a page made no progress");
+        arguments[cursor] = next.clone();
+    }
+    panic!("paging did not finish");
+}
+
+#[test]
+fn bounded_search_pages_reach_every_match_exactly_once() {
+    let (_dir, mut plugin) = plugin();
+    let mut expected = Vec::new();
+    for n in 0..60 {
+        let recorded = tool(
+            &mut plugin,
+            "feedback.record",
+            json!({"app": "bcode", "text": format!("match {n} {}", "long detail ".repeat(300))}),
+        );
+        let recorded: FeedbackItem = serde_json::from_str(&recorded.output).unwrap();
+        expected.push(recorded.id.to_string());
+        tool(
+            &mut plugin,
+            "feedback.record",
+            json!({"app": "bcode", "text": format!("other {n}")}),
+        );
+    }
+    let newest = search_all(
+        &mut plugin,
+        &json!({"text": "match", "limit": 100}),
+        "before",
+    );
+    let mut newest_first = expected.clone();
+    newest_first.reverse();
+    assert_eq!(newest, newest_first);
+
+    let mut ordered = search_all(
+        &mut plugin,
+        &json!({"text": "match", "limit": 100, "order": "last_seen"}),
+        "offset",
+    );
+    assert_eq!(ordered.len(), expected.len());
+    ordered.sort();
+    ordered.dedup();
+    let mut sorted = expected;
+    sorted.sort();
+    assert_eq!(ordered, sorted);
 }

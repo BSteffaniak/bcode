@@ -151,11 +151,9 @@ fn run(
     let item = match request.name.as_str() {
         SEARCH => {
             let args: SearchArgs = parse(arguments)?;
-            let page = store
-                .list(&args.into_query()?)
-                .map_err(|error| error.to_string())?;
-            let items: Vec<FeedbackItem> = page.items.iter().map(FeedbackItem::redacted).collect();
-            return to_json(&json!({ "items": items, "next_before": page.next_before }));
+            let query = args.into_query()?;
+            let page = store.list(&query).map_err(|error| error.to_string())?;
+            return crate::search::render(&query, &page);
         }
         GET => {
             let args: IdArgs = parse(arguments)?;
@@ -426,7 +424,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
             SEARCH,
             "Search recorded feedback across every application, newest first. Filters combine; \
              use it to find earlier feedback, duplicates, or related items before triaging. \
-             Sensitive facet values are redacted.",
+             Lists a compact summary per match (id, status, title or text excerpt, severity, \
+             category, tags); read one in full with feedback.get. A page may hold fewer than \
+             limit items to stay small: while next_before (or next_offset) is present, pass it \
+             as before (or offset) to list the following matches.",
             &json!({
                 "app": {"type": "string", "description": "Exact application id, such as bdata or bmux"},
                 "statuses": {"type": "array", "items": {"enum": statuses}},
