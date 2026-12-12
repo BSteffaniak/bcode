@@ -1239,6 +1239,8 @@ fn run_shell_tool(
     )
 }
 
+/// Model-visible shell result. Metadata precedes `output` so that every indicator is
+/// read before the (possibly shortened) text it describes.
 #[derive(Debug, Serialize)]
 struct TerminalCommandOutput {
     mode: &'static str,
@@ -1246,17 +1248,47 @@ struct TerminalCommandOutput {
     timed_out: bool,
     cancelled: bool,
     command: String,
+    /// Character length of the executed command when `command` is only a shortened preview.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_total_chars: Option<usize>,
     cwd: Option<String>,
-    output: String,
-    output_truncated: bool,
-    output_bytes: u64,
-    retained_output_bytes: u64,
-    columns: u16,
-    rows: u16,
     /// How the command environment was resolved, when it differs from what the
     /// workspace configuration would normally load (for example a blocked `.envrc`).
     #[serde(skip_serializing_if = "Option::is_none")]
     environment_notice: Option<String>,
+    /// Bytes of normalized output the command produced.
+    output_bytes: u64,
+    /// Bytes of that output present in `output`.
+    retained_output_bytes: u64,
+    /// `output` is not the complete normalized output (it holds only the tail).
+    output_truncated: bool,
+    /// Readable file holding the complete normalized output, when one was saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    full_output_path: Option<String>,
+    /// How to reach omitted output; present only when `output_truncated` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_notice: Option<String>,
+    columns: u16,
+    rows: u16,
+    output: String,
+}
+
+/// Longest command echoed back to the model; the model already holds its own call.
+const MAX_MODEL_COMMAND_ECHO_CHARS: usize = 240;
+
+/// Inputs for the model-visible and full shell result encodings.
+struct TerminalOutputEncoding<'a> {
+    command: &'a str,
+    cwd: Option<&'a Path>,
+    status: &'a TerminalShellStatus,
+    output: &'a LimitedOutput,
+    columns: u16,
+    rows: u16,
+    environment_notice: Option<&'a str>,
+    /// Readable complete copy of the normalized output.
+    full_output_path: Option<&'a Path>,
+    /// Character budget the host keeps for one tool result in model context.
+    model_context_chars: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1300,16 +1332,17 @@ fn resolve_effective_cwd(
     cwd.map(|cwd| dunce::simplified(&cwd).to_path_buf())
 }
 
+/// Shell configuration plus the host's per-tool-result model context budget (characters).
 fn shell_config_with_environment(
     cwd: Option<&Path>,
     environment: &impl bcode_config::ConfigEnvironment,
-) -> Result<ShellToolConfig, String> {
+) -> Result<(ShellToolConfig, usize), String> {
     let paths = cwd.map_or_else(
         || bcode_config::default_config_paths_with_environment(environment),
         |cwd| default_config_paths_from_with_environment(cwd, environment),
     );
     load_config_from_paths_with_environment(&paths, environment)
-        .map(|config| config.tools.shell)
+        .map(|config| (config.tools.shell, config.model.tool_output.context_chars))
         .map_err(|error| error.to_string())
 }
 
@@ -1843,50 +1876,116 @@ fn wait_for_terminal_shell_status(
     })
 }
 
+impl TerminalOutputEncoding<'_> {
+    fn result(
+        &self,
+        command: (String, Option<usize>),
+        output: &LimitedOutput) -> TerminalCommandOutput {
+        let output_truncated = output.truncated || output.retained_bytes < output.original_bytes;
+        let full_output_path = self.full_output_path.map(|path| path.display().to_string());
+        let output_notice = output_truncated.then(|| {
+            let shown = format!(
+                "output shows only the last {} of {} bytes",
+                output.retained_bytes, output.original_bytes
+            );
+            if full_output_path.is_some() {
+                format!(
+                    "{shown}; read the omitted output from full_output_path with artifact.read (offset_bytes/max_bytes) or search it with artifact.grep instead of rerunning the command"
+                )
+            } else {
+                format!("{shown}; no complete copy was saved")
+            }
+        });
+        TerminalCommandOutput {
+            mode: "terminal",
+            exit_code: Some(self.status.exit_code),
+            timed_out: self.status.timed_out,
+            cancelled: self.status.cancelled,
+            command: command.0,
+            command_total_chars: command.1,
+            cwd: self.cwd.map(|cwd| cwd.display().to_string()),
+            environment_notice: self.environment_notice.map(str::to_owned),
+            output_bytes: u64::try_from(output.original_bytes).unwrap_or(u64::MAX),
+            retained_output_bytes: u64::try_from(output.retained_bytes).unwrap_or(u64::MAX),
+            output_truncated,
+            full_output_path,
+            output_notice,
+            columns: self.columns,
+            rows: self.rows,
+            output: output.text.clone(),
+        }
+    }
+}
+
+/// Encode the model-visible result within the host's per-result context budget, so that
+/// its truncation indicators describe exactly the text the model receives, and the full
+/// result kept for traces.
 fn encode_terminal_output(
-    command: &str,
-    cwd: Option<&Path>,
-    status: &TerminalShellStatus,
-    output: &LimitedOutput,
-    columns: u16,
-    rows: u16,
-    environment_notice: Option<&str>,
+    input: &TerminalOutputEncoding<'_>,
 ) -> Result<(String, String, LimitedOutput), String> {
-    let inline_output = limit_terminal_inline_output(output);
-    let terminal_output = TerminalCommandOutput {
-        mode: "terminal",
-        exit_code: Some(status.exit_code),
-        timed_out: status.timed_out,
-        cancelled: status.cancelled,
-        command: command.to_owned(),
-        cwd: cwd.map(|cwd| cwd.display().to_string()),
-        output: inline_output.text.clone(),
-        output_truncated: inline_output.truncated,
-        output_bytes: u64::try_from(inline_output.original_bytes).unwrap_or(u64::MAX),
-        retained_output_bytes: u64::try_from(inline_output.retained_bytes).unwrap_or(u64::MAX),
-        columns,
-        rows,
-        environment_notice: environment_notice.map(str::to_owned),
+    let encode = |value: &TerminalCommandOutput| {
+        serde_json::to_string(value).map_err(|error| error.to_string())
     };
-    let full_terminal_output = TerminalCommandOutput {
-        mode: "terminal",
-        exit_code: Some(status.exit_code),
-        timed_out: status.timed_out,
-        cancelled: status.cancelled,
-        command: command.to_owned(),
-        cwd: cwd.map(|cwd| cwd.display().to_string()),
-        output: output.text.clone(),
-        output_truncated: output.truncated,
-        output_bytes: u64::try_from(output.original_bytes).unwrap_or(u64::MAX),
-        retained_output_bytes: u64::try_from(output.retained_bytes).unwrap_or(u64::MAX),
-        columns,
-        rows,
-        environment_notice: environment_notice.map(str::to_owned),
-    };
-    let encoded = serde_json::to_string(&terminal_output).map_err(|error| error.to_string())?;
-    let full_encoded =
-        serde_json::to_string(&full_terminal_output).map_err(|error| error.to_string())?;
-    Ok((encoded, full_encoded, inline_output))
+    let command_preview = command_echo_preview(input.command);
+    let inline = limit_terminal_inline_output(input.output);
+    let mut start = 0;
+    let mut visible = inline.clone();
+    let mut encoded = encode(&input.result(command_preview.clone(), &visible))?;
+    // Each pass drops at least the measured excess; indicator text changes length by a
+    // bounded amount, so a few passes converge. The final fallback shows no output.
+    for _ in 0..8 {
+        let chars = encoded.chars().count();
+        if chars <= input.model_context_chars || start == inline.text.len() {
+            break;
+        }
+        start = json_escaped_tail_start(&inline.text, start, chars - input.model_context_chars);
+        visible = LimitedOutput {
+            text: inline.text[start..].to_owned(),
+            original_bytes: inline.original_bytes,
+            retained_bytes: inline.retained_bytes.saturating_sub(start),
+            truncated: true,
+        };
+        encoded = encode(&input.result(command_preview.clone(), &visible))?;
+    }
+    if encoded.chars().count() > input.model_context_chars && start < inline.text.len() {
+        visible = LimitedOutput {
+            text: String::new(),
+            original_bytes: inline.original_bytes,
+            retained_bytes: 0,
+            truncated: true,
+        };
+        encoded = encode(&input.result(command_preview, &visible))?;
+    }
+    let full_encoded = encode(&input.result((input.command.to_owned(), None), input.output))?;
+    Ok((encoded, full_encoded, visible))
+}
+
+fn command_echo_preview(command: &str) -> (String, Option<usize>) {
+    let mut chars = command.char_indices();
+    match chars.nth(MAX_MODEL_COMMAND_ECHO_CHARS) {
+        Some((end, _)) => (
+            format!("{}…", &command[..end]),
+            Some(command.chars().count()),
+        ),
+        None => (command.to_owned(), None),
+    }
+}
+
+/// Byte index at or after `start` that removes at least `excess` JSON-encoded characters
+/// from the front of `text[start..]`.
+fn json_escaped_tail_start(text: &str, start: usize, excess: usize) -> usize {
+    let mut removed = 0;
+    for (offset, character) in text[start..].char_indices() {
+        if removed >= excess {
+            return start + offset;
+        }
+        removed += match character {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            character if u32::from(character) < 0x20 => 6,
+            _ => 1,
+        };
+    }
+    text.len()
 }
 
 /// Inherited environment variables a shell command must not see: the daemon's own, and
@@ -1921,9 +2020,14 @@ fn run_terminal_shell_command_inner(
         cancellation: cancellation.clone(),
     };
     let cwd = resolve_effective_cwd(arguments, paths.session_cwd);
-    let shell_config = explicit_config.map_or_else(
+    let (shell_config, model_context_chars) = explicit_config.map_or_else(
         || shell_config_with_environment(cwd.as_deref(), environment),
-        |config| Ok(config.clone()),
+        |config| {
+            Ok((
+                config.clone(),
+                bcode_config::ToolOutputConfig::default().context_chars,
+            ))
+        },
     )?;
     let (format_commands, presentation_policy) =
         shell_presentation_options(arguments, &shell_config.output, &mut arguments_json)?;
@@ -2137,6 +2241,7 @@ fn run_terminal_shell_command_inner(
             format_commands,
             presentation_policy,
             environment_notice: environment_notice.as_deref(),
+            model_context_chars,
         },
     )
 }
@@ -2154,21 +2259,26 @@ struct TerminalShellResponseInput<'a> {
     format_commands: bool,
     presentation_policy: bcode_config::ShellOutputPresentationPolicy,
     environment_notice: Option<&'a str>,
+    /// Host character budget for this result in model context.
+    model_context_chars: usize,
 }
 
 fn terminal_shell_response(
     tool_call_id: &str,
     input: TerminalShellResponseInput<'_>,
 ) -> Result<ToolInvocationResponse, String> {
-    let (encoded, full_encoded, _clean_inline_output) = encode_terminal_output(
-        &input.arguments.command,
-        input.cwd,
-        &input.status,
-        &input.stream_output.clean,
-        input.columns,
-        input.rows,
-        input.environment_notice,
-    )?;
+    let (encoded, full_encoded, _model_visible_output) =
+        encode_terminal_output(&TerminalOutputEncoding {
+            command: &input.arguments.command,
+            cwd: input.cwd,
+            status: &input.status,
+            output: &input.stream_output.clean,
+            columns: input.columns,
+            rows: input.rows,
+            environment_notice: input.environment_notice,
+            full_output_path: input.stream_output.clean_artifact_path.as_deref(),
+            model_context_chars: input.model_context_chars,
+        })?;
     let raw_inline_output = limit_terminal_inline_output(&input.stream_output.raw);
     let replay_inline_output = limit_terminal_inline_output(&input.stream_output.replay);
     let artifact_inline_output = if input.stream_output.prelude_suppressed {
@@ -5383,6 +5493,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn long_output_fits_default_model_budget_and_names_readable_full_copy() {
+        let environment = isolated_config_environment("long-output-artifact");
+        let artifact_dir = tempfile::tempdir().expect("artifact dir");
+        let response = run_terminal_shell_command_with_environment(
+            ServiceEventEmitter::default(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            bcode_plugin_sdk::TransientProgressLimits::default(),
+            "test-long-output",
+            &ShellRunArguments {
+                command: "i=0; while [ $i -lt 600 ]; do echo \"row $i\"; i=$((i+1)); done"
+                    .to_owned(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            json!({}),
+            TerminalRunPaths {
+                bcode_runtime: None,
+                session_cwd: None,
+                artifact_dir: Some(artifact_dir.path()),
+                input_bridge: None,
+                primary_presentation: None,
+            },
+            &environment,
+        );
+        assert!(!response.is_error, "{}", response.output);
+        let budget = bcode_config::ToolOutputConfig::default().context_chars;
+        assert!(response.output.chars().count() <= budget);
+        let output: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        assert_eq!(output["output_truncated"], true);
+        let shown = output["output"].as_str().unwrap();
+        assert!(shown.ends_with("row 599\n"), "{shown:?}");
+        let full = std::fs::read_to_string(output["full_output_path"].as_str().unwrap())
+            .expect("full output is readable");
+        assert!(full.starts_with("row 0\n") && full.ends_with(shown));
+        assert_eq!(output["output_bytes"], full.len());
+        assert_eq!(output["retained_output_bytes"], shown.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn active_terminal_control_resize_reaches_pty_and_recording() {
         let environment = isolated_config_environment("active-resize-recording");
         let artifact_dir = tempfile::tempdir().expect("artifact dir");
@@ -5873,6 +6026,120 @@ mod tests {
         assert!(output_tail.contains("\u{1b}[31mred\u{1b}[0m"));
     }
 
+    const TEST_SUCCESS: TerminalShellStatus = TerminalShellStatus {
+        exit_code: 0,
+        signal: None,
+        success: true,
+        timed_out: false,
+        cancelled: false,
+    };
+
+    fn test_encoding<'a>(
+        command: &'a str,
+        output: &'a LimitedOutput,
+        model_context_chars: usize,
+    ) -> TerminalOutputEncoding<'a> {
+        TerminalOutputEncoding {
+            command,
+            cwd: None,
+            status: &TEST_SUCCESS,
+            output,
+            columns: 80,
+            rows: 24,
+            environment_notice: None,
+            full_output_path: None,
+            model_context_chars,
+        }
+    }
+
+    fn complete_output(text: String) -> LimitedOutput {
+        LimitedOutput {
+            original_bytes: text.len(),
+            retained_bytes: text.len(),
+            truncated: false,
+            text,
+        }
+    }
+
+    #[test]
+    fn model_output_fits_context_budget_and_reports_truthful_truncation() {
+        // Escapes and multi-byte text make JSON characters differ from output bytes.
+        let text = (0..400).fold(String::new(), |mut text, line| {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "line {line:03} \"quoted\"\t\u{1b}[0m é");
+            text
+        });
+        let output = complete_output(text.clone());
+        let artifact = Path::new("/artifacts/tool-output-call-clean.txt");
+        for budget in [600, 1_500, 4_000] {
+            let (encoded, full, visible) = encode_terminal_output(&TerminalOutputEncoding {
+                full_output_path: Some(artifact),
+                ..test_encoding("cat big.log", &output, budget)
+            })
+            .unwrap();
+            assert!(encoded.chars().count() <= budget, "{budget}: {}", encoded.chars().count());
+            let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            let shown = value["output"].as_str().unwrap();
+            assert_eq!(shown, visible.text);
+            assert!(!shown.is_empty() && text.ends_with(shown), "the tail is shown verbatim");
+            assert_eq!(value["output_truncated"], true);
+            assert_eq!(value["retained_output_bytes"], shown.len());
+            assert_eq!(value["output_bytes"], text.len());
+            assert_eq!(value["full_output_path"], artifact.display().to_string());
+            assert!(value["output_notice"].as_str().unwrap().contains("full_output_path"));
+            // The full encoding keeps everything for traces.
+            let full: serde_json::Value = serde_json::from_str(&full).unwrap();
+            assert_eq!(full["output"], text);
+            assert_eq!(full["output_truncated"], false);
+        }
+    }
+
+    #[test]
+    fn complete_output_within_budget_is_not_marked_truncated() {
+        let output = complete_output("short\n".to_owned());
+        let (encoded, _, _) = encode_terminal_output(&TerminalOutputEncoding {
+            full_output_path: Some(Path::new("/artifacts/clean.txt")),
+            ..test_encoding("echo short", &output, 4_000)
+        })
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["output"], "short\n");
+        assert_eq!(value["output_truncated"], false);
+        assert_eq!(value["retained_output_bytes"], value["output_bytes"]);
+        assert!(value.get("output_notice").is_none());
+    }
+
+    #[test]
+    fn truncated_output_without_saved_copy_says_so() {
+        let output = complete_output("x".repeat(10_000));
+        let (encoded, _, _) =
+            encode_terminal_output(&test_encoding("yes x", &output, 1_000)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["output_truncated"], true);
+        assert!(value.get("full_output_path").is_none());
+        assert!(value["output_notice"].as_str().unwrap().contains("no complete copy"));
+    }
+
+    #[test]
+    fn long_commands_are_echoed_as_marked_previews() {
+        let command = format!("cat <<'EOF'\n{}\nEOF", "body ".repeat(500));
+        let output = complete_output("ok\n".to_owned());
+        let (encoded, full, _) =
+            encode_terminal_output(&test_encoding(&command, &output, 4_000)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let echoed = value["command"].as_str().unwrap();
+        assert!(echoed.chars().count() <= MAX_MODEL_COMMAND_ECHO_CHARS + 1);
+        assert!(command.starts_with(echoed.trim_end_matches('…')));
+        assert_eq!(value["command_total_chars"], command.chars().count());
+        assert_eq!(value["output"], "ok\n");
+        let full: serde_json::Value = serde_json::from_str(&full).unwrap();
+        assert_eq!(full["command"], command);
+        let short = encode_terminal_output(&test_encoding("ls", &output, 4_000)).unwrap().0;
+        let short: serde_json::Value = serde_json::from_str(&short).unwrap();
+        assert_eq!(short["command"], "ls");
+        assert!(short.get("command_total_chars").is_none());
+    }
+
     #[test]
     fn terminal_output_encoding_returns_inline_tail() {
         let output = LimitedOutput {
@@ -5881,22 +6148,9 @@ mod tests {
             retained_bytes: 5,
             truncated: false,
         };
-        let (_encoded, full_encoded, inline_output) = encode_terminal_output(
-            "printf hello",
-            None,
-            &TerminalShellStatus {
-                exit_code: 0,
-                signal: None,
-                success: true,
-                timed_out: false,
-                cancelled: false,
-            },
-            &output,
-            80,
-            24,
-            None,
-        )
-        .expect("terminal output encodes");
+        let (_encoded, full_encoded, inline_output) =
+            encode_terminal_output(&test_encoding("printf hello", &output, 4_000))
+                .expect("terminal output encodes");
 
         assert_eq!(inline_output.text, "hello");
         assert_eq!(inline_output.original_bytes, 5);
@@ -7044,6 +7298,7 @@ mod tests {
                 format_commands: true,
                 presentation_policy: bcode_config::ShellOutputPresentationPolicy::default(),
                 environment_notice: None,
+                model_context_chars: 4_000,
                 recording_ref: None,
             },
         )
@@ -7127,6 +7382,7 @@ mod tests {
                 format_commands: true,
                 presentation_policy: bcode_config::ShellOutputPresentationPolicy::default(),
                 environment_notice: None,
+                model_context_chars: 4_000,
                 recording_ref: None,
             },
         )
@@ -7328,15 +7584,11 @@ mod tests {
             retained_bytes: 3,
             truncated: false,
         };
-        let (encoded, full, _) = encode_terminal_output(
-            "pwd",
-            None,
-            &status,
-            &output,
-            80,
-            24,
-            Some("direnv skipped: .envrc is blocked (not allowed)"),
-        )
+        let (encoded, full, _) = encode_terminal_output(&TerminalOutputEncoding {
+            status: &status,
+            environment_notice: Some("direnv skipped: .envrc is blocked (not allowed)"),
+            ..test_encoding("pwd", &output, 4_000)
+        })
         .unwrap();
         for text in [&encoded, &full] {
             let value: serde_json::Value = serde_json::from_str(text).unwrap();
@@ -7346,8 +7598,7 @@ mod tests {
             );
             assert_eq!(value["output"], "ok\n");
         }
-        let (encoded, _, _) =
-            encode_terminal_output("pwd", None, &status, &output, 80, 24, None).unwrap();
+        let (encoded, _, _) = encode_terminal_output(&test_encoding("pwd", &output, 4_000)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert!(value.get("environment_notice").is_none());
     }
