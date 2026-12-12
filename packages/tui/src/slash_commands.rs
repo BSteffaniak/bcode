@@ -1,5 +1,6 @@
 //! Backend-agnostic slash commands for the TUI.
 
+mod defaults;
 use super::appearance_picker::AppearanceAxis;
 use super::{daemon_issue, slash_registry};
 use bcode_client::BcodeClient;
@@ -972,14 +973,21 @@ async fn execute_builtin(
         BuiltinCommandId::Profile => Ok(profile_command(parts)),
         BuiltinCommandId::Appearance => Ok(appearance_command(parts)),
         BuiltinCommandId::Streaming => Ok(SlashCommandOutcome::OpenStreamingConfigurator),
-        BuiltinCommandId::ModelStatus | BuiltinCommandId::ModelDefaults => {
+        BuiltinCommandId::ModelDefaults => Ok(SlashCommandOutcome::SystemMarkdown(
+            defaults::command(
+                context.working_directory,
+                parts.get(1..).unwrap_or_default(),
+            )
+            .await,
+        )),
+        BuiltinCommandId::ModelStatus => {
             if parts.len() != 1 {
                 return Ok(SlashCommandOutcome::Handled(
-                    "Use /model-status or /model-defaults without arguments".to_owned(),
+                    "Use /model-status without arguments".to_owned(),
                 ));
             }
-            let text = match (command, session_id) {
-                (BuiltinCommandId::ModelStatus, Some(id)) => {
+            let text = match session_id {
+                Some(id) => {
                     selection_status(&client.session_model_status(id).await?, "Current session")
                 }
                 _ => selection_status(
@@ -987,7 +995,7 @@ async fn execute_builtin(
                     "Application defaults for new sessions",
                 ),
             };
-            Ok(SlashCommandOutcome::Handled(text))
+            Ok(SlashCommandOutcome::SystemMarkdown(text))
         }
         BuiltinCommandId::Model if parts.len() == 1 => Ok(SlashCommandOutcome::PickModel),
         BuiltinCommandId::AuthPool if parts.len() == 1 => Ok(SlashCommandOutcome::PickAuthPool),
