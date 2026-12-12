@@ -1,9 +1,13 @@
 //! Offline inventories: deliberately repeat model IDs across routes.
 
+use std::collections::BTreeMap;
+use std::time::Instant;
+
 use super::{
     Access, CurrentChoice, Entry, ExecutionRoute, KeyCode, ModelChoices, ModelSwitcher, Outcome,
     Readiness, SourceKey, SourceUpdate, key, keymap, model, paint, source, type_text,
 };
+use super::{Buffer, Frame, PaintCx, Rect, SwitcherTheme};
 
 fn catalog(index: usize, size: usize) -> SourceUpdate {
     let plugin_id = format!("fixture-{index:02}");
@@ -23,7 +27,7 @@ fn catalog(index: usize, size: usize) -> SourceUpdate {
             let title = format!("{id} 模型 🧪 e\u{301}");
             Entry::new(
                 key.clone(),
-                model(&id, &title, route.clone(), number % 2 == 0),
+                model(&id, &title, route.clone(), number.is_multiple_of(2)),
                 Access::Direct,
                 Readiness::Confirmed,
             )
@@ -35,7 +39,7 @@ fn catalog(index: usize, size: usize) -> SourceUpdate {
     }
 }
 
-fn empty_picker() -> ModelSwitcher {
+fn new_picker(bindings: crate::keymap::BmuxKeyMap) -> ModelSwitcher {
     ModelSwitcher::new(
         CurrentChoice {
             route: None,
@@ -43,8 +47,12 @@ fn empty_picker() -> ModelSwitcher {
             account_reference: None,
         },
         ModelChoices::default(),
-        keymap(),
+        bindings,
     )
+}
+
+fn empty_picker() -> ModelSwitcher {
+    new_picker(keymap())
 }
 
 #[test]
@@ -90,4 +98,88 @@ fn offscreen_match_survives_resize_but_not_source_removal() {
     picker.apply(catalog(0, 0));
     assert!(picker.active_entry().is_none());
     assert_eq!(picker.key(key(KeyCode::Enter)), Outcome::Ignored);
+}
+
+#[derive(Default)]
+struct Samples(BTreeMap<&'static str, Vec<u128>>);
+
+impl Samples {
+    fn time<T>(&mut self, phase: &'static str, operation: impl FnOnce() -> T) -> T {
+        let start = Instant::now();
+        let result = operation();
+        let elapsed = start.elapsed().as_nanos();
+        self.0.entry(phase).or_default().push(elapsed);
+        result
+    }
+
+    fn draw(&mut self, phase: &'static str, picker: &mut ModelSwitcher, theme: &SwitcherTheme) {
+        let area = Rect::new(0, 0, 120, 32);
+        let mut buffer = Buffer::empty(area);
+        {
+            let mut frame = Frame::new(&mut buffer);
+            self.time(phase, || {
+                picker.paint(theme, area, &mut PaintCx::new(&mut frame))
+            });
+        }
+        std::hint::black_box(&buffer);
+    }
+
+    fn report(self, sources: usize, entries: usize) {
+        for (phase, mut times) in self.0 {
+            times.sort_unstable();
+            let n = times.len();
+            let percentile = |p: usize| times[(n * p).div_ceil(100) - 1];
+            eprintln!(
+                "model_picker sources={sources} entries={entries} phase={phase} n={n} p50_ns={} p95_ns={}",
+                percentile(50),
+                percentile(95)
+            );
+        }
+    }
+}
+
+/// Run separately in release mode with --ignored --nocapture --test-threads=1.
+/// Excludes fixture generation, keymap/theme setup, buffer allocation and terminal I/O.
+#[test]
+#[ignore = "offline timing probe; compare distributions, not wall-clock assertions"]
+fn offline_picker_latency() {
+    let theme = SwitcherTheme::from_presented(&crate::render::semantic_state_theme());
+    for (sources, size) in [(1, 64), (1, 4096), (8, 512)] {
+        let mut samples = Samples::default();
+        for _ in 0..20 {
+            let updates: Vec<_> = (0..sources).map(|index| catalog(index, size)).collect();
+            let bindings = keymap();
+            let mut picker = samples.time("construct", || new_picker(bindings));
+            samples.time("apply_all", || {
+                for update in updates {
+                    picker.apply(update);
+                }
+            });
+            assert_eq!(picker.inventory().entries().len(), sources * size);
+            samples.draw("first_paint", &mut picker, &theme);
+            samples.draw("repeat_paint", &mut picker, &theme);
+            let moved = samples.time("navigate", || picker.key(key(KeyCode::PageDown)));
+            assert_eq!(moved, Outcome::Redraw);
+            samples.draw("navigate_paint", &mut picker, &theme);
+            for (phase, ch) in [("broad_search", 'm'), ("no_match", 'q')] {
+                let outcome = samples.time(phase, || picker.key(key(KeyCode::Char(ch))));
+                assert_eq!(outcome, Outcome::Redraw);
+            }
+            assert!(picker.active_entry().is_none());
+            samples.time("clear", || picker.key(key(KeyCode::Escape)));
+            samples.time("paste_search", || picker.paste("zircon"));
+            assert_eq!(
+                picker.active_entry().unwrap().model.model.model_id,
+                "zircon"
+            );
+            samples.draw("filtered_paint", &mut picker, &theme);
+            let replacement = catalog(0, size);
+            samples.time("filtered_refresh", || picker.apply(replacement));
+            assert_eq!(
+                picker.active_entry().unwrap().model.model.model_id,
+                "zircon"
+            );
+        }
+        samples.report(sources, sources * size);
+    }
 }
