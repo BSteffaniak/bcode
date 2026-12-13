@@ -114,6 +114,7 @@ impl TranscriptV2Host {
             | SessionStreamUpdate::QueueUnavailable { .. }
             | SessionStreamUpdate::ResyncStarted { .. }
             | SessionStreamUpdate::ManagedOwnershipLost { .. }
+            | SessionStreamUpdate::ManagedObservationRefused { .. }
             | SessionStreamUpdate::Following { .. } => false,
         }
     }

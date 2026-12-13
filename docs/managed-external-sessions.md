@@ -235,6 +235,18 @@ approval is verified end to end, denial uses the same call with `allow: false`).
 or API is unavailable, the session shows a one-time notice that subagent approvals cannot be
 seen and the turn may wait until it is interrupted.
 
+### Native correlation identity
+
+Canonical storage treats a native correlation (a native turn or frame id) as one native turn
+for the whole session: a result for a correlation already settled by another ownership
+generation is refused. Plugins must therefore never reuse a correlation across generations.
+Antigravity's ACP request ids restart with every `agy` process, so its frames are named
+`acp-rpc-<generation>-<id>`.
+
+If the daemon cannot record a managed conversation's native output, its observation watch logs
+`managed observation watch page failed` (`bcode_server::harness`, on by default at warn) and
+an attaching client shows the daemon's error code and pauses instead of reattaching repeatedly.
+
 ## Authentication and billing
 
 Provider-auth owns custody and namespace-level coordination. Supported custody modes

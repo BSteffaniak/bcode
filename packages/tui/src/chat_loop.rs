@@ -7277,6 +7277,7 @@ fn absorb_session_stream_update(
         }
         history_flow::SessionStreamUpdate::ResyncStarted { .. }
         | history_flow::SessionStreamUpdate::ManagedOwnershipLost { .. }
+        | history_flow::SessionStreamUpdate::ManagedObservationRefused { .. }
         | history_flow::SessionStreamUpdate::Resynchronized { .. }
         | history_flow::SessionStreamUpdate::Following { .. } => false,
     }

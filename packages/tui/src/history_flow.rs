@@ -48,6 +48,10 @@ pub enum SessionStreamUpdate {
     /// after a daemon restart). The managed root stops so its journey can recover a new
     /// generation and reattach; no input or Start is replayed.
     ManagedOwnershipLost { session_id: SessionId },
+    /// The daemon refused to ingest the managed conversation's native output with a reported
+    /// error (not a lost connection or stale owner). Reattaching would hit the same refusal,
+    /// so the conversation pauses and says why instead.
+    ManagedObservationRefused { session_id: SessionId, code: String },
     /// Fresh bounded state installed by a replacement attachment.
     Resynchronized {
         session_id: SessionId,
@@ -261,14 +265,20 @@ pub async fn forward_managed_session_events(
     // observer survives reentry, a cancelled receive, closed UI, or canonical resync.
 }
 
-/// Classify lost managed continuity: stale ownership needs recovery, anything else a
-/// bounded reattachment of the same owner.
+/// Classify lost managed continuity: stale ownership needs recovery, a refusal the daemon
+/// reported pauses with its code, and anything else (a lost connection) is a bounded
+/// reattachment of the same owner.
 fn managed_continuity_lost(
     session_id: SessionId,
     error: &bcode_client::ClientError,
 ) -> SessionStreamUpdate {
     if super::managed_controls::is_stale_owner(error) {
         SessionStreamUpdate::ManagedOwnershipLost { session_id }
+    } else if let bcode_client::ClientError::Server { code, .. } = error {
+        SessionStreamUpdate::ManagedObservationRefused {
+            session_id,
+            code: code.clone(),
+        }
     } else {
         SessionStreamUpdate::ResyncStarted { session_id }
     }
@@ -1336,5 +1346,30 @@ mod tests {
             })
         ));
         assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_refusal_the_daemon_reports_pauses_instead_of_reattaching() {
+        let session_id = SessionId::new();
+        let server = |code: &str| bcode_client::ClientError::Server {
+            code: code.into(),
+            message: "detail".into(),
+        };
+        assert!(matches!(
+            managed_continuity_lost(session_id, &server("managed_session_stale_owner")),
+            SessionStreamUpdate::ManagedOwnershipLost { session_id: id } if id == session_id
+        ));
+        assert!(matches!(
+            managed_continuity_lost(session_id, &server("managed_session_storage_unavailable")),
+            SessionStreamUpdate::ManagedObservationRefused { session_id: id, code }
+                if id == session_id && code == "managed_session_storage_unavailable"
+        ));
+        assert!(matches!(
+            managed_continuity_lost(
+                session_id,
+                &bcode_client::ClientError::Protocol("connection closed".into())
+            ),
+            SessionStreamUpdate::ResyncStarted { session_id: id } if id == session_id
+        ));
     }
 }

@@ -4976,6 +4976,16 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                             .app
                             .request_managed_exit(super::app::ManagedExitRequest::Recover);
                     }
+                    super::history_flow::SessionStreamUpdate::ManagedObservationRefused {
+                        session_id,
+                        code,
+                    } if self.chat.attached_session_id() == Some(*session_id) => {
+                        // Reattaching would hit the same refusal: pause and say why.
+                        self.chat.app.suspend_managed_input();
+                        let message = managed_observation_refused_message(code);
+                        self.chat.app.set_status(message.clone());
+                        self.chat.app.push_ephemeral_system_plain(message);
+                    }
                     _ => {}
                 }
                 let transcript_v2_changed = self.ingest_transcript_stream_update(&update);
@@ -5547,6 +5557,15 @@ async fn finish_runtime_result<P>(
             ))
         }
     }
+}
+
+/// What a managed conversation says when the daemon refuses to record its native output.
+/// Only the daemon's secret-safe error code is shown.
+fn managed_observation_refused_message(code: &str) -> String {
+    format!(
+        "Bcode could not record the native agent's output (daemon reported `{code}`), so this \
+         conversation is paused. Reopen it from Sessions to try again; nothing was replayed."
+    )
 }
 
 /// Preserve settlement precedence without losing runtime or terminal restoration failures.

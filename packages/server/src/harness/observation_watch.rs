@@ -37,6 +37,9 @@ const MIN_IDLE_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_IDLE_BACKOFF: Duration = Duration::from_millis(500);
 const MIN_FAILURE_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(5);
+/// While a page keeps failing, warn on the first failure and then once per this many, so a
+/// session whose native output cannot be recorded is visible without flooding the log.
+const FAILURE_WARN_INTERVAL: u32 = 20;
 
 type WatchKey = SessionId;
 
@@ -182,6 +185,7 @@ async fn drive(
     long_waits: &Arc<tokio::sync::Semaphore>,
 ) -> &'static str {
     let mut delay = Duration::ZERO;
+    let mut consecutive_failures: u32 = 0;
     loop {
         if !delay.is_zero() {
             tokio::select! {
@@ -243,6 +247,7 @@ async fn drive(
         drop(permit);
         match result {
             Ok(progress) => {
+                consecutive_failures = 0;
                 let waited =
                     wait > 0 && started.elapsed() >= Duration::from_millis(u64::from(wait / 2));
                 delay = next_delay(progress, waited, delay);
@@ -261,9 +266,15 @@ async fn drive(
             {
                 delay = MIN_IDLE_BACKOFF;
             }
-            Err(error) if terminal(error) => return "owner_or_caller_changed",
+            Err(error) if terminal(error) => {
+                tracing::warn!(target: "bcode_server::harness", category = %error, "managed observation watch stopped by a failed page");
+                return "owner_or_caller_changed";
+            }
             Err(error) => {
-                tracing::debug!(target: "bcode_server::harness", category = %error, "managed observation watch page failed");
+                if consecutive_failures.is_multiple_of(FAILURE_WARN_INTERVAL) {
+                    tracing::warn!(target: "bcode_server::harness", category = %error, consecutive_failures = consecutive_failures + 1, "managed observation watch page failed; native output is not being recorded");
+                }
+                consecutive_failures = consecutive_failures.saturating_add(1);
                 delay = (delay * 2).clamp(MIN_FAILURE_BACKOFF, MAX_FAILURE_BACKOFF);
             }
         }
