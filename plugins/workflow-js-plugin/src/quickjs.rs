@@ -345,12 +345,12 @@ fn natives<'js>(ctx: &Ctx<'js>, context: Option<&ScriptContext>) -> rquickjs::Re
     let bound = with(context);
     object.set(
         "now",
-        Function::new(ctx.clone(), move || {
+        Function::new(ctx.clone(), move |key: Option<String>| {
             reply(
                 bound
                     .as_ref()
                     .ok_or_else(unavailable)
-                    .and_then(ScriptContext::now),
+                    .and_then(|context| context.now(key.as_deref())),
             )
         })?,
     )?;

@@ -127,7 +127,7 @@
     all,
     allSettled: joined("all_settled"),
     any: joined("any"),
-    now: () => reply(native.now()),
+    now: (options) => reply(native.now(options?.key ?? null)),
     log: logAt("info"),
     document,
     WfError,

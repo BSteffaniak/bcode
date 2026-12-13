@@ -834,7 +834,7 @@ JavaScript and an approval loop in Lua.
 | `wf.all(handles)` | Every output in order; the first failure aborts the others and is thrown. |
 | `wf.allSettled(handles)` (`wf.all_settled` in Lua) | Every outcome, `{ status, value }` or `{ status, error }`, once all have settled. |
 | `wf.any(handles)` | The first output; the others are aborted. Throws once every member has failed. |
-| `wf.now()` | The engine clock in epoch milliseconds. |
+| `wf.now()`, `wf.now({ key })` | The engine clock in epoch milliseconds, recorded so reruns read the same value. |
 | `wf.document(id)` | A run document with `get()` and `set(value)`, shared by the whole run. |
 | `wf.log(...)` | A line in the step's log (`console.log` and `print` too). |
 
@@ -870,12 +870,15 @@ This has consequences:
   parked branch's children have finished, can interleave the branches differently. So an
   unkeyed call made while any part of the script is parked fails the step with
   `script_unkeyed_call`, naming what is parked; pass `key` to every call in concurrently
-  running branches. Calls made together before awaiting, such as
+  running branches, and to `wf.now` there too: an unkeyed `wf.now()` is recorded by its
+  position, so past that point it fails the same way, and `wf.now({ key })` is recorded under
+  its key instead. Calls made together before awaiting, such as
   `wf.all([wf.step(...), wf.step(...)])` or a `wf.map` function that returns its call, need no
   keys. Lua scripts have no concurrent branches.
 * **Effects outside `wf` are yours.** Code between calls runs again on every rerun. Keep it
   free of effects, or make the effects safe to repeat. Run anything with effects as a child.
-* **Recorded choices.** `wf.now()` returns the same values on every rerun, and `wf.any` and
+* **Recorded choices.** `wf.now()` returns the same values on every rerun (by position, or by
+  key when given), and `wf.any` and
   `wf.all` decide the same winner or failure once they have decided.
 * **Unawaited children end with the script.** When the entry point returns, children it never
   awaited are aborted, so await what you start.

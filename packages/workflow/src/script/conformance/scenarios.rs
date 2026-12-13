@@ -432,11 +432,22 @@ pub async fn concurrent_keyed(fixtures: &dyn Fixtures, backend: Backend) {
         return;
     };
     harness.settle().await;
+    let mut opened_at = Vec::new();
     for (gate, value) in [("g2", "two"), ("g1", "one")] {
+        harness.clock.advance(1_000);
+        opened_at.push(harness.clock.now().millis());
         harness.open(&run, gate, json!(value)).await;
         harness.settle().await;
     }
-    assert_eq!(harness.result(&run).await, json!(["one", "two"]));
+    // Each branch keeps the time it read after its own gate opened, although the second
+    // rerun reaches both reads in a different order than the first.
+    assert_eq!(
+        harness.result(&run).await,
+        json!([
+            { "value": "one", "at": opened_at[1] },
+            { "value": "two", "at": opened_at[0] },
+        ])
+    );
     assert_eq!(
         harness.child_keys(&run).await,
         ["main/#0", "main/#1", "main/echo1", "main/echo2"]

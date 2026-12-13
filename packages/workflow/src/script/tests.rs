@@ -156,13 +156,13 @@ fn wait_and_sleep(context: &ScriptContext) -> Step<Value> {
         context,
         spawn(context, json!({ "op": "sleep", "duration_ms": 5000 }))?,
     )?;
-    let slept = context.now().map_err(|error| thrown(&error))?;
+    let slept = context.now(None).map_err(|error| thrown(&error))?;
     Ok(json!({ "v": v, "slept": slept }))
 }
 
 fn context_scenario(context: &ScriptContext) -> Step<Value> {
     context.log(LogLevel::Info, "hello");
-    let now = context.now().map_err(|error| thrown(&error))?;
+    let now = context.now(None).map_err(|error| thrown(&error))?;
     let input = context.input();
     context
         .set_document("note", json!({ "n": input["n"] }))

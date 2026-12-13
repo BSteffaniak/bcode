@@ -633,18 +633,56 @@ impl ScriptContext {
         }
     }
 
-    /// `wf.now()`: the engine clock in epoch milliseconds, recorded by call position so every
-    /// rerun reads the same values.
+    /// `wf.now()`: the engine clock in epoch milliseconds, recorded so every rerun reads the
+    /// same values.
+    ///
+    /// An unkeyed call is recorded by its position among the execution's unkeyed calls, which
+    /// is stable only while the execution's order is: up to the first await that finds
+    /// unfinished children. After that, concurrently running branches can interleave
+    /// differently on each rerun, so an unkeyed call is refused, fatally, as unkeyed `wf.*`
+    /// calls are, and a keyed call (`wf.now({ key })`) is recorded under its key in the
+    /// current scope.
     ///
     /// # Errors
     ///
-    /// * The fatal error once fatal.
-    pub fn now(&self) -> Result<u64, ScriptCallError> {
+    /// * `script_unkeyed_call` for an unkeyed call after a parked await; `invalid_call` for
+    ///   an unusable key; the fatal error once fatal.
+    pub fn now(&self, key: Option<&str>) -> Result<u64, ScriptCallError> {
         let mut state = self.state.borrow_mut();
         Self::check_fatal(&state)?;
-        let name = format!("{NOW_MEMO}{}", state.now_calls);
-        state.now_calls += 1;
+        let name = if let Some(key) = key {
+            if let Some(problem) = key_problem(key) {
+                return Err(ScriptCallError::invalid(format!("key {key:?}: {problem}")));
+            }
+            let prefix = state
+                .scopes
+                .last()
+                .map_or("", |scope| scope.prefix.as_str());
+            format!("{NOW_MEMO}key:{prefix}{key}")
+        } else {
+            if let Some(parked) = state.parked_on.clone() {
+                let message = format!(
+                    "the unkeyed now call ran while another part of the script waits on \
+                     {parked}. Its value would be recorded by position, which can change \
+                     between reruns when branches run concurrently: pass a key, such as \
+                     wf.now({{ key: \"finished\" }})"
+                );
+                return Err(Self::make_fatal(&mut state, "script_unkeyed_call", message));
+            }
+            let name = format!("{NOW_MEMO}{}", state.now_calls);
+            state.now_calls += 1;
+            name
+        };
         if let Some(recorded) = state.snapshot.memos.get(&name).and_then(Value::as_u64) {
+            return Ok(recorded);
+        }
+        if let Some((_, recorded)) = state
+            .execution
+            .memos
+            .iter()
+            .find(|(memo, _)| *memo == name)
+            .and_then(|(memo, value)| value.as_u64().map(|value| (memo, value)))
+        {
             return Ok(recorded);
         }
         let now = state.snapshot.now.millis();

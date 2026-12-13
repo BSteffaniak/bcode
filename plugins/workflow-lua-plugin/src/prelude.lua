@@ -201,8 +201,8 @@ wf = {
   await = function(value)
     return value:await()
   end,
-  now = function()
-    return call(native.now())
+  now = function(options)
+    return call(native.now(options and options.key))
   end,
   log = log_at("info"),
   -- `doc:get()` and `doc:set(value)`; the dot forms `doc.get()` and `doc.set(value)` work too.

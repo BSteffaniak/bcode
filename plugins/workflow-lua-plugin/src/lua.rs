@@ -260,13 +260,13 @@ fn natives(lua: &Lua, context: Option<&ScriptContext>, halts: &Rc<Halts>) -> mlu
     let context = bound.clone();
     table.raw_set(
         "now",
-        lua.create_function(move |lua, ()| {
+        lua.create_function(move |lua, key: Option<String>| {
             reply(
                 lua,
                 context
                     .as_ref()
                     .ok_or_else(unavailable)
-                    .and_then(ScriptContext::now),
+                    .and_then(|context| context.now(key.as_deref())),
             )
         })?,
     )?;

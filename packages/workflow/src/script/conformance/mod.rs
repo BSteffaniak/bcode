@@ -114,10 +114,11 @@ pub enum Scenario {
     /// Allocate memory without bound.
     MemoryLimit,
     /// Run two branches concurrently, as the language allows (two async functions under
-    /// `Promise.all`). Branch `n` (1 and 2) awaits `wf.step(GATE, "g<n>")`, then awaits
-    /// `wf.step(ECHO, value)` on the gate's value, passing `{ key: "echo<n>" }` when
-    /// `wf.input.keyed` is true; return both branches' results. Languages without concurrent
-    /// branches return no source.
+    /// `Promise.all`). Branch `n` (1 and 2) awaits `wf.step(GATE, "g<n>")`, reads
+    /// `at = wf.now()`, then awaits `wf.step(ECHO, value)` on the gate's value; when
+    /// `wf.input.keyed` is true it passes `{ key: "at<n>" }` to `wf.now` and
+    /// `{ key: "echo<n>" }` to `wf.step`. Each branch returns `{ value, at }`; return both
+    /// branches' results. Languages without concurrent branches return no source.
     ConcurrentBranches,
     /// Loop forever inside every construct the language has for catching errors, swallowing
     /// what they catch, then return `"survived"`.

@@ -127,8 +127,11 @@ export interface Wf {
   allSettled<T = Json>(handles: Iterable<Handle<T> | T>): Handle<Settled<T>[]>;
   /** The first value; the rest are aborted. Throws once every member has failed. */
   any<T = Json>(handles: Iterable<Handle<T> | T>): Handle<T>;
-  /** The engine clock in epoch milliseconds, the same on every rerun. */
-  now(): number;
+  /**
+   * The engine clock in epoch milliseconds, the same on every rerun. Recorded by position, or
+   * under `key`; in concurrently running branches pass `key`, as for other calls.
+   */
+  now(options?: { key?: string }): number;
   /** Append a line to the task's log. */
   log(...values: unknown[]): void;
   /** A run document by id. */

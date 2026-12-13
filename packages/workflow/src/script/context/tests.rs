@@ -72,7 +72,7 @@ fn a_changed_request_under_a_claimed_key_is_fatal() {
     let error = context.spawn(sleep(2)).expect_err("mismatch");
     assert_eq!(error.code, "script_call_mismatch");
     assert!(context.fatal().is_some());
-    assert!(context.now().is_err());
+    assert!(context.now(None).is_err());
 }
 
 #[test]
@@ -80,10 +80,47 @@ fn now_is_recorded_by_position() {
     let mut snapshot = snapshot();
     snapshot.memos.insert(format!("{NOW_MEMO}0"), json!(7));
     let context = ScriptContext::new(snapshot);
-    assert_eq!(context.now().expect("now"), 7);
-    assert_eq!(context.now().expect("now"), 42);
+    assert_eq!(context.now(None).expect("now"), 7);
+    assert_eq!(context.now(None).expect("now"), 42);
     let execution = context.take();
     assert_eq!(execution.memos, [(format!("{NOW_MEMO}1"), json!(42))]);
+}
+
+#[test]
+fn now_after_a_parked_await_needs_a_key() {
+    let parked = || {
+        let context = ScriptContext::new(snapshot());
+        let handle = context.spawn(sleep(1)).expect("spawn");
+        assert!(matches!(
+            context.await_handle(handle).expect("await"),
+            Awaited::Pending
+        ));
+        context
+    };
+    let unkeyed = parked();
+    let error = unkeyed.now(None).expect_err("refused");
+    assert_eq!(error.code, "script_unkeyed_call");
+    assert!(error.message.contains("wf.now({ key"), "{}", error.message);
+    assert!(unkeyed.fatal().is_some());
+
+    let keyed = parked();
+    assert_eq!(keyed.now(Some("done")).expect("keyed"), 42);
+    assert_eq!(keyed.now(Some("done")).expect("same key"), 42);
+    let memos = keyed.take().memos;
+    assert_eq!(memos.len(), 1, "{memos:?}");
+
+    let mut later = snapshot();
+    later.now = Timestamp(99);
+    later.memos.extend(memos);
+    let rerun = ScriptContext::new(later);
+    let handle = rerun.spawn(sleep(1)).expect("spawn");
+    let _ = rerun.await_handle(handle).expect("await");
+    assert_eq!(
+        rerun.now(Some("done")).expect("keyed"),
+        42,
+        "a rerun reads the recorded value whatever order the branches ran in"
+    );
+    assert_eq!(rerun.now(Some("other")).expect("new key"), 99);
 }
 
 #[test]
