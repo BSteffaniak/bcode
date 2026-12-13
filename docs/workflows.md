@@ -552,6 +552,87 @@ bcode workflows                             # the interactive UI
 * `run --wait`, `watch` and `--headless` exit with `0` (completed), `1` (failed), `2`
   (aborted), `3` (usage or validation error) or `4` (infrastructure error).
 
+### In the terminal UI: `/workflows`
+
+`/workflows` (or **Workflows: Open** in the command palette) opens the workflow UI over the
+whole chat screen; `/workflows <run-id>` opens it at that run. It has three areas, switched
+with `1`, `2`, `3` or `[`/`]`:
+
+* **Discover:** the catalog seen from the session's working directory, with each entry's
+  outline and diagnostics. `r` opens the launch form, built from the definition's input
+  schema; `ctrl+s` starts the run. A run started here belongs to the chat session, so its
+  agent steps run as child sessions of it.
+* **Runs:** the run list and the live run graph. The graph grows as tasks appear; `map` and
+  `loop` steps form clusters (`space` folds one). The inspector beside the graph has an
+  overview, input and output, attempts, signals and gates (`a` approve, `d` deny, `i`
+  answer), the agent step's session, and the definition and lineage. `o` opens the selected
+  agent step's session in bcode's chat view.
+* **Author:** the same graph as an editor; `ctrl+s` saves the definition.
+
+`y` copies the selection's id. `q` or `esc` closes the UI. Every key is an action in a
+`workflows.*` scope, rebindable like bcode's own:
+
+```toml
+[tui.keybindings.scopes."workflows.plane"]
+"ctrl+f" = "bcode.workflows.plane.fold"
+space = ""                                  # unbind
+```
+
+When an agent starts a run with `workflow.run`, the transcript shows a card of the run: its
+status and each step's status.
+
+### The standalone app: `bcode-workflows`
+
+`bcode-workflows` is the same UI and command line as a separate binary
+(`cargo build -p bcode_workflow_ui_standalone`). It talks to the installed bcode: `--bcode
+<path>`, else `BCODE_BIN`, else `bcode` on `PATH`, whose daemon it starts when none is
+running for the current state and configuration scope. It takes the same subcommands as
+`bcode workflows`, plus `-C <dir>` to run as if started in `<dir>`:
+
+```sh
+bcode-workflows                     # the UI, full screen
+bcode-workflows list
+bcode-workflows run review --wait --json
+bcode-workflows watch <run>
+```
+
+In the standalone UI (and in `bcode workflows`), `o` opens an agent step's session with
+`bcode tui <session>` on the same terminal and returns to the workflows when it exits.
+
+### Agent tools
+
+The workflow plugin gives agents five tools. Their inputs are typed JSON schemas and their
+results are compact JSON.
+
+| Tool | What it does |
+|---|---|
+| `workflow.run` | Starts a catalog workflow (`workflow`) or an inline definition (`definition`) with `input` and `params`. Returns the run id and status; with `wait: true` it blocks until the run ends (or `timeout_ms`) and returns the output or error and every step's status. |
+| `workflow.spawn` | Inside an agent step only: adds child tasks under the step. Each task is an `agent` (`prompt`, optional `model`, `profile`, `output_schema`, `input`), a `call` of a catalog workflow, or a `map` of one prompt or workflow over `items`. By default it waits for the `join` (`all_settled`, `fail_fast` or `any`; the losers of `fail_fast` and `any` are aborted) and returns each task's status and output. |
+| `workflow.edit_plan` | Typed plan edits (`add_step`, `replace_step`, `remove_step`, `set_needs`) on steps that have not started; by default on the plan that contains the calling step. |
+| `workflow.context` | Reads workflow state. Inside an agent step the default view is the caller's run, step, input and the outputs of the steps it depends on. Other views: `tasks`, `task`, `outputs`, `documents` and `children` (what the step spawned), paginated with `offset` and `limit` and projected with a JSON `pointer`. |
+| `workflow.signal` | Delivers a signal to a waiting `step` or `task`: `{"signal": "approval", "step": "gate", "value": {"approved": true}}`. |
+
+A session started by an `agent` step knows its run and step: the step commits the session's id
+before the session starts, and the tools find the step through it. Inside a step:
+
+* `workflow.run` starts a **child run** of the step. It inherits the run's pinned policy, so
+  `max_depth` and `max_descendants` bound recursion through child runs.
+* `workflow.spawn` adds tasks owned by the step. They appear in the run's graph under the
+  step (`review/security`, `review/files[0]`). When the step's agent finishes, the step waits
+  for them to settle; aborting the step aborts them.
+* `workflow.signal` and `workflow.edit_plan` reach the runs of the step's call tree. Outside a
+  workflow they reach the runs the calling session started.
+
+`workflow.context` only reads and needs no permission. The other tools start or change work:
+they ask by default, under the permission category `workflow`. Their limits are configurable:
+
+```toml
+[plugins.config."bcode.workflow".tools]
+max_spawn_depth = 3          # agents nested through workflow.spawn, the caller included
+max_spawn_tasks = 64         # tasks one workflow.spawn adds, counting each map element
+max_wait_ms = 1800000        # the longest a tool waits for a run or a join
+```
+
 ### Where things live
 
 * Runs are stored in `<state dir>/workflow/workflows.db`. Every daemon sharing that state
@@ -570,6 +651,9 @@ host = true                       # drive runs and triggers in this daemon
 lease_ttl_ms = 30000              # how long a silent daemon keeps its runs
 repositories = ["/srv/workflows"] # extra discovery roots
 trigger_workspaces = ["/src/app"] # workspaces whose own definitions' triggers are bound
+
+[plugins.config."bcode.workflow".tools]
+max_spawn_depth = 3               # see Agent tools
 
 [[plugins.config."bcode.workflow".bindings]]
 workflow = "nightly-check"

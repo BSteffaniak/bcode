@@ -559,6 +559,29 @@ Inputs are typed schemas, not opaque JSON strings.
 | `workflow.context` | Paginated view of the run tree, outputs and documents, with JSON-pointer projection. |
 | `workflow.signal` | Deliver a signal to a task the caller is allowed to address. |
 
+**As built.** The tools are contributed by `workflow-plugin` (`bcode.tool/v1`) and run in the
+daemon against its hosted engine.
+
+* **Who calls.** The host names the calling session in the tool's workspace context. A live
+  `agent` task whose memoed session is that session is the caller's step, so no extra
+  linkage is stored: the agent step already commits its session id before the session exists.
+* **`workflow.run`** from inside a step admits a child run of the caller's task
+  (`Engine::submit_child`): it inherits the run's pinned policy, so `max_depth` and
+  `max_descendants` govern recursion through runs. Elsewhere it admits a top-level run
+  associated with the calling session.
+* **`workflow.spawn`** commits owned children under the caller's task from outside its phases
+  (`Engine::spawn_tasks`): `agent`, `call` and `map` tasks keyed `<step>/<key>`. The agent task
+  sleeps while its session works, so it does not itself wait on them; instead the tool waits
+  for the requested join (`all_settled`, `fail_fast`, `any`) and aborts the losers, and the
+  agent task's `completing` hold drains whatever is still running when its turn ends. Nesting
+  through spawn is bounded by `[tools] max_spawn_depth` and per-call size by
+  `max_spawn_tasks`, both configurable.
+* **`workflow.signal`** and **`workflow.edit_plan`** address the runs of the caller's call tree,
+  or the runs the calling session started.
+* **`workflow.context`** reads the caller's run by default: an overview with the step's input
+  and upstream outputs, or paginated `tasks`, `task`, `outputs`, `documents` and `children`
+  views with JSON-pointer projection.
+
 ### 2.7 UI
 
 **Projection.** `packages/workflow/models` defines renderer-neutral graph and inspector projections
@@ -613,6 +636,26 @@ The component has four areas:
 
 There is one command name, `workflows`. The palette, plugin CLI and host CLI collapse into a single
 CLI tree that is owned by the plugin.
+
+**Hosts as built.**
+
+* `/workflows` is the plugin surface `workflows`, opened by the plugin command `workflows.open`
+  (slash `workflows`, palette "Workflows: Open"; an argument names a run to open). It is a
+  root surface, so it takes the whole chat screen. Its host reaches the service through the
+  same `ServiceHost` as the command line, and takes the theme, clipboard and redraws from
+  `PluginTuiHost`. Opening an agent step's session is bcode's own session navigation
+  (`PluginTuiAction::OpenSession`). The `workflows.*` keymap
+  actions are registered with bcode, which validates their overrides, and the surface applies
+  `[tui.keybindings.scopes."workflows.*"]`.
+* The inline experience in the chat is a transcript card: a `workflow.run` result carries a
+  `bcode.workflow.run` artifact that the plugin's visual adapter renders as the run's status
+  and step list.
+* `bcode workflows` and `bcode-workflows` run the UI with the standalone loop, which can hand
+  the terminal to `bcode tui <session>` to open an agent step's session and resume after it.
+  `bcode-workflows` (`packages/workflow-ui/standalone`) connects with
+  `BcodeClient::for_installed_bcode`, or `--bcode`, and hosts no engine of its own.
+* The standalone hosts use the default component theme; resolving bcode's appearance for
+  them is not done yet.
 
 **BMUX work (additive).** These items gate the run plane and authoring:
 

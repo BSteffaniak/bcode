@@ -3,7 +3,7 @@
 //! * The `workflows` surface embeds [`WorkflowUi`] full screen. Its host ([`SurfaceHost`])
 //!   reaches the daemon's workflow service through [`ServiceHost`] and adapts the plugin TUI
 //!   host for the rest: the theme bcode presents, the clipboard, redraws and opening an agent
-//!   step's session (bcode's own session navigation, which returns to the surface).
+//!   step's session (bcode's own session navigation).
 //! * Keybindings are the workflow UI's `workflows.*` actions, registered with bcode so that
 //!   `[tui.keybindings.scopes."workflows.*"]` overrides are validated like any other; the
 //!   surface applies those overrides.
@@ -199,8 +199,7 @@ impl WorkflowUiHost for SurfaceHost {
         self.service.detach(run)
     }
 
-    /// bcode opens the session in place of the surface and returns to it when the user leaves
-    /// the session.
+    /// bcode opens the session in its chat view in place of the surface.
     fn open_session(&self, session_id: String) -> HostFuture<()> {
         let valid = session_id.parse::<SessionId>().is_ok();
         if valid {
