@@ -17,12 +17,15 @@
 //! * trigger bindings, events, webhook deliveries and health ([`BindingId`],
 //!   [`TriggerEvent`], [`WebhookDelivery`], [`TriggerStatus`]);
 //! * a script's declared [`ScriptOutline`];
+//! * the [`contract`]s through which plugins contribute step kinds, trigger kinds and script
+//!   runtimes;
 //! * [`Diagnostic`]s about definitions and sources.
 //!
 //! The engine that executes these lives in `bcode_workflow`.
 
 mod catalog;
 mod commit;
+pub mod contract;
 mod definition;
 mod diagnostic;
 mod ids;

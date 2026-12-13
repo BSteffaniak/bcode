@@ -22,8 +22,10 @@
 //! [`Engine::emit_trigger_event`](crate::Engine::emit_trigger_event).
 //!
 //! Built-in kinds are [`manual`], [`cron`] and [`signal`]. File and git triggers are contributed
-//! by plugins through the same contract: a long-running watcher that coalesces changes into
-//! events and keeps a cursor such as a commit sha or a change sequence number.
+//! by plugins through the same contract as typed poll requests (see
+//! [`PluginTriggerKind`](crate::plugin::PluginTriggerKind)): the plugin watches for changes,
+//! coalesces them into events and keeps nothing durable, while the engine keeps the cursor,
+//! such as a commit sha.
 //!
 //! [`TriggerStatus`]: bcode_workflow_models::TriggerStatus
 
@@ -59,10 +61,10 @@ pub use bcode_workflow_models::TriggerEvent;
 use crate::error::EngineError;
 
 /// The contract name trigger kinds implement.
-pub const TRIGGER_CONTRACT: &str = "bcode.workflow-trigger/v1";
+pub const TRIGGER_CONTRACT: &str = bcode_workflow_models::contract::TRIGGER_INTERFACE_ID;
 
 /// The contract version trigger kinds implement.
-pub const TRIGGER_CONTRACT_VERSION: u32 = 1;
+pub const TRIGGER_CONTRACT_VERSION: u32 = bcode_workflow_models::contract::CONTRACT_VERSION;
 
 /// A trigger failed or was refused.
 #[derive(Debug, Error)]

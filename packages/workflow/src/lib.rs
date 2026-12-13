@@ -33,6 +33,8 @@
 //! * [`trigger`]: the trigger contract, its supervisor and the `manual`, `cron` and `signal`
 //!   kinds.
 //! * [`script`]: script workflows, the [`ScriptRuntime`] boundary and the `bcode.script` kind.
+//! * [`plugin`]: step kinds, trigger kinds and script runtimes contributed by plugins, and
+//!   [`collect_contributions`], which turns enabled plugins' contributions into the registries.
 
 pub mod catalog;
 pub mod clock;
@@ -41,6 +43,7 @@ pub mod error;
 pub mod expr;
 pub mod hash;
 pub mod plan;
+pub mod plugin;
 pub mod projection;
 pub mod registry;
 pub mod representation;
@@ -64,6 +67,10 @@ pub use crate::engine::{
 pub use crate::error::{EngineError, Refusal, StorageError};
 pub use crate::expr::{
     CelEvaluator, ExpressionError, ExpressionEvaluator, ExpressionReferences, Variables,
+};
+pub use crate::plugin::{
+    LinkedRuntime, PluginCall, PluginCallError, PluginServices, WorkflowContributions,
+    collect_contributions,
 };
 pub use crate::registry::{Blocked, PhaseResult, TaskKind, TaskRegistry};
 pub use crate::runtime::{

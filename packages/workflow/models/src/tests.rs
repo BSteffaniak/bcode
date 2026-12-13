@@ -276,3 +276,97 @@ fn readiness_names_match_serialization() {
         assert_eq!(readiness.is_runnable(), readiness == Readiness::Ready);
     }
 }
+
+#[test]
+fn plugin_contracts_round_trip_and_tolerate_unknown_fields() {
+    use crate::contract::{
+        CONTRACT_VERSION, RuntimeDescription, StepKindDescriptor, StepKindsDescription,
+        StepRunRequest, StepRunResponse, TriggerKindDescriptor, TriggerKindsDescription,
+        TriggerPollRequest, TriggerPollResponse,
+    };
+
+    let steps = StepKindsDescription {
+        contract_version: CONTRACT_VERSION,
+        kinds: vec![StepKindDescriptor {
+            namespace: "shell".into(),
+            op: "exec".into(),
+            version: 2,
+            effect: EffectClass::Unsafe,
+            description: Some("run a command".into()),
+            input: Some(Schema(json!({"type": "object"}))),
+            config: None,
+            output: None,
+        }],
+    };
+    assert_eq!(round_trip(&steps), steps);
+    assert_eq!(steps.kinds[0].kind(), "shell.exec");
+
+    let request = StepRunRequest {
+        kind: "shell.exec".into(),
+        version: 2,
+        run_id: "r".into(),
+        task_id: "t".into(),
+        step_key: Some("build".into()),
+        idempotency_key: "r/t".into(),
+        input: json!({"command": "true"}),
+        config: Value::Null,
+        resume: Some(json!({"pid": 7})),
+    };
+    assert_eq!(round_trip(&request), request);
+    for response in [
+        StepRunResponse::Completed { output: json!(1) },
+        StepRunResponse::Failed {
+            class: FailureClass::Transient,
+            code: "busy".into(),
+            message: "try later".into(),
+        },
+        StepRunResponse::Pending {
+            handle: json!("h"),
+            poll_after_ms: 5,
+        },
+    ] {
+        assert_eq!(round_trip(&response), response);
+    }
+    assert_eq!(
+        serde_json::from_value::<StepRunResponse>(
+            json!({"status": "pending", "handle": 1, "future": true})
+        )
+        .unwrap(),
+        StepRunResponse::Pending {
+            handle: json!(1),
+            poll_after_ms: 1_000
+        }
+    );
+
+    let triggers = TriggerKindsDescription {
+        contract_version: CONTRACT_VERSION,
+        kinds: vec![TriggerKindDescriptor {
+            kind: "git.commit".into(),
+            version: 1,
+            description: None,
+            config: Some(Schema(json!({"type": "object"}))),
+        }],
+    };
+    assert_eq!(round_trip(&triggers), triggers);
+    let poll: TriggerPollRequest = serde_json::from_value(json!({
+        "kind": "git.commit", "binding": "w#b", "future": 1
+    }))
+    .unwrap();
+    assert_eq!((poll.cursor, poll.wait_ms, poll.max_events), (None, 0, 64));
+    let answer = TriggerPollResponse {
+        events: vec![TriggerEvent::new("e", json!({"sha": "a"}), json!({}))],
+        cursor: Some(json!({"sha": "b"})),
+        retry_after_ms: Some(10),
+        finished: false,
+    };
+    assert_eq!(round_trip(&answer), answer);
+    assert_eq!(
+        serde_json::from_value::<TriggerPollResponse>(json!({})).unwrap(),
+        TriggerPollResponse::default()
+    );
+
+    let runtime: RuntimeDescription =
+        serde_json::from_value(json!({"language": "lua", "extensions": ["lua"]})).unwrap();
+    assert_eq!(runtime.contract_version, CONTRACT_VERSION);
+    assert_eq!(round_trip(&runtime), runtime);
+}
