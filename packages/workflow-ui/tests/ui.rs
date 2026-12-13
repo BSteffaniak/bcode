@@ -213,14 +213,29 @@ async fn a_growing_run_keeps_existing_nodes_in_place() {
         .keys()
         .map(|k| (k.clone(), item_of(&ui, k)))
         .collect();
-    assert!(before.contains_key("build"));
+    // The whole plan is on the plane from the start: steps that have not started, and the
+    // map's body standing in for its elements.
+    for key in ["build", "fan", "fan/check", "approve"] {
+        assert!(before.contains_key(key), "{key} is outlined: {before:?}");
+    }
     let mut grew = false;
     for _ in 0..5 {
         host.advance(1000).await;
         settle_ui(&mut ui, Instant::now()).await;
         render(&mut ui, WIDE);
         let after = placements(&ui);
-        grew |= after.len() > before.len();
+        grew |= after.keys().any(|key| !before.contains_key(key));
+        // Only the map's outlined body leaves, once the elements replace it.
+        let left: Vec<String> = before
+            .keys()
+            .filter(|key| !after.contains_key(*key))
+            .cloned()
+            .collect();
+        for key in &left {
+            assert_eq!(key, "fan/check", "only the outlined body leaves: {after:?}");
+            assert!(after.keys().any(|k| k.starts_with("fan[")), "{after:?}");
+            before.remove(key);
+        }
         for (key, (layer, _, _)) in &before {
             let (new_layer, _, _) = after[key];
             assert_eq!(*layer, new_layer, "{key} keeps its layer");

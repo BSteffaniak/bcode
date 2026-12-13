@@ -56,7 +56,7 @@ pub use ids::{
     DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
     TaskId, Timestamp,
 };
-pub use outline::outline;
+pub use outline::{outline, outline_block};
 pub use projection::{
     ClusterKind, EdgeKind, GraphCluster, GraphEdge, GraphNode, NodeStatus, RunGraph, TaskTree,
     TaskTreeNode,

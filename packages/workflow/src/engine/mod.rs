@@ -411,7 +411,8 @@ impl Engine {
         self.core.owned.lock().await.keys().cloned().collect()
     }
 
-    /// Read a run's header, tasks and projections.
+    /// Read a run's header, tasks and projections. The graph shows the run's whole plan: steps
+    /// that have not started are outlined around the live task nodes.
     ///
     /// # Errors
     ///
@@ -424,11 +425,17 @@ impl Engine {
             .await?
             .ok_or_else(|| EngineError::RunNotFound(run.clone()))?;
         let documents = self.core.storage.documents(run).await?;
-        let graph = projection::run_graph(
+        let definition = self
+            .core
+            .storage
+            .definition(&snapshot.run.definition)
+            .await?;
+        let graph = projection::run_graph_with_definition(
             &snapshot.run.id,
             snapshot.run.head_seq,
             &snapshot.tasks,
             &documents,
+            definition.as_ref(),
         );
         let tree = projection::task_tree(&snapshot.run.id, snapshot.run.head_seq, &snapshot.tasks);
         Ok(RunInspection {

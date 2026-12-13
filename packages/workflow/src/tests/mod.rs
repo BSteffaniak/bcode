@@ -26,6 +26,7 @@ mod engine;
 mod gaps;
 mod kinds;
 mod leases;
+mod live_graph;
 mod steps;
 mod support;
 mod trigger_storage;

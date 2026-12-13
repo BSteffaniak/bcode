@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bcode_workflow_models::{
     Commit, CommitAuthor, CommitRecord, DocumentId, DocumentRecord, RunGraph, RunId, RunStatus,
-    TaskId, TaskRecord, TaskTree,
+    TaskId, TaskRecord, TaskTree, Workflow,
 };
 use tokio::sync::watch;
 
@@ -65,6 +65,8 @@ pub struct RunWatch {
     announcements: Option<watch::Receiver<u64>>,
     poll: Duration,
     view: RunView,
+    /// The run's definition, read once its root task is in view, for the graph's outline.
+    definition: Option<Workflow>,
 }
 
 impl RunWatch {
@@ -88,6 +90,7 @@ impl RunWatch {
             announcements,
             poll,
             view: RunView::default(),
+            definition: None,
         }
     }
 
@@ -97,12 +100,37 @@ impl RunWatch {
         &self.view
     }
 
-    /// The run graph as of the last yielded commit.
+    /// The run graph as of the last yielded commit: live task nodes with the steps that have
+    /// not started outlined around them, as [`projection::run_graph_with_definition`] builds it.
     #[must_use]
     pub fn graph(&self) -> RunGraph {
         let tasks: Vec<TaskRecord> = self.view.tasks.values().cloned().collect();
         let documents: Vec<DocumentRecord> = self.view.documents.values().cloned().collect();
-        projection::run_graph(&self.run, self.view.seq, &tasks, &documents)
+        projection::run_graph_with_definition(
+            &self.run,
+            self.view.seq,
+            &tasks,
+            &documents,
+            self.definition.as_ref(),
+        )
+    }
+
+    /// Read the run's definition once the root task, which names it, is in view.
+    async fn load_definition(&mut self) -> Result<(), StorageError> {
+        if self.definition.is_some() {
+            return Ok(());
+        }
+        let Some(reference) = self
+            .view
+            .tasks
+            .values()
+            .find(|task| task.owner.is_none())
+            .and_then(|root| root.definition.clone())
+        else {
+            return Ok(());
+        };
+        self.definition = self.reader.definition(&reference).await?;
+        Ok(())
     }
 
     /// The task tree as of the last yielded commit.
@@ -122,10 +150,14 @@ impl RunWatch {
             let page = self.reader.commits(&self.run, self.after, PAGE).await?;
             self.buffer.extend(page);
         }
-        Ok(self.buffer.pop_front().inspect(|commit| {
+        let commit = self.buffer.pop_front().inspect(|commit| {
             self.after = commit.seq;
             self.view.apply(commit);
-        }))
+        });
+        if commit.is_some() {
+            self.load_definition().await?;
+        }
+        Ok(commit)
     }
 
     /// The next commit, waiting for one to be stored.

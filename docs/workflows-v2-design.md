@@ -561,7 +561,11 @@ Inputs are typed schemas, not opaque JSON strings.
 **Projection.** `packages/workflow/models` defines renderer-neutral graph and inspector projections
 built from the run log: nodes keyed by `step_key`, edges, clusters (a `map` or `loop` produces a
 cluster) and status. Before a run starts, the outline comes from the definition, or from the script's
-`outline`.
+`outline`. A live graph merges that outline with the task nodes by `step_key`, so it shows the whole
+plan from the start: each started block contributes its plan document as plan edits left it, the
+definition's outline stands in until the root block starts, a `map` or `loop` body is outlined as
+`<step>/<body step>` until its first element or iteration exists, a script's declared children turn
+live in place, and planned members of a finished cluster show as skipped.
 
 **Component.** `packages/workflow-ui` (`bcode_workflow_ui`) is a BMUX component that renders into a
 given area. Its only dependency on bcode is a `WorkflowUiHost` trait covering:

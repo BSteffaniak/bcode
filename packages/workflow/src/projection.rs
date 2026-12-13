@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bcode_workflow_models::{
     ClusterKind, DocumentRecord, DocumentScope, EdgeKind, GraphCluster, GraphEdge, GraphNode,
     NodeStatus, PlanDocument, RunGraph, RunId, StepKey, TaskId, TaskRecord, TaskTree, TaskTreeNode,
+    Workflow, outline_block,
 };
 
 /// A definition's static outline, projected by the models crate so every consumer agrees.
@@ -31,6 +32,11 @@ struct GraphBuilder {
     index: BTreeMap<StepKey, usize>,
     edges: BTreeSet<GraphEdge>,
     clusters: BTreeMap<StepKey, GraphCluster>,
+    /// Outlined body nodes of `map` and `loop` steps, by the step's key. They stand in for the
+    /// elements or iterations until the first one exists.
+    templates: BTreeMap<StepKey, BTreeSet<StepKey>>,
+    /// Clusters with at least one task.
+    live_clusters: BTreeSet<StepKey>,
 }
 
 impl GraphBuilder {
@@ -44,37 +50,76 @@ impl GraphBuilder {
         }
     }
 
+    fn node_mut(&mut self, key: &StepKey) -> Option<&mut GraphNode> {
+        self.index
+            .get(key)
+            .copied()
+            .map(|position| &mut self.nodes[position])
+    }
+
     fn kind_of(&self, key: &StepKey) -> Option<String> {
         self.index
             .get(key)
             .map(|position| self.nodes[*position].kind.clone())
     }
 
-    /// Planned nodes and `needs` edges from a block's plan document.
+    fn add_member(&mut self, cluster: &StepKey, kind: ClusterKind, member: &StepKey) {
+        let entry = self
+            .clusters
+            .entry(cluster.clone())
+            .or_insert_with(|| GraphCluster {
+                key: cluster.clone(),
+                kind,
+                members: Vec::new(),
+                summary: BTreeMap::new(),
+            });
+        if !entry.members.contains(member) {
+            entry.members.push(member.clone());
+        }
+    }
+
+    /// Planned nodes from an outline, keeping nodes already present.
+    fn add_outline(&mut self, outline: RunGraph) {
+        for cluster in &outline.clusters {
+            if matches!(cluster.kind, ClusterKind::Map | ClusterKind::Loop) {
+                let below = format!("{}/", cluster.key);
+                let descendants = outline
+                    .nodes
+                    .iter()
+                    .filter(|node| node.step_key.as_str().starts_with(&below))
+                    .map(|node| node.step_key.clone());
+                self.templates
+                    .entry(cluster.key.clone())
+                    .or_default()
+                    .extend(descendants);
+            }
+        }
+        for node in outline.nodes {
+            if !self.index.contains_key(&node.step_key) {
+                self.push(node);
+            }
+        }
+        self.edges.extend(outline.edges);
+        for cluster in outline.clusters {
+            for member in &cluster.members {
+                self.add_member(&cluster.key, cluster.kind, member);
+            }
+        }
+    }
+
+    /// Planned nodes, edges and outlined bodies from a block's plan document, which reflects
+    /// plan edits.
     fn add_plan(&mut self, plan: &PlanDocument, prefix: Option<&StepKey>) {
+        self.add_outline(outline_block(&plan.steps, prefix));
         for step in &plan.steps {
             let key = prefixed(prefix, &step.key);
-            self.push(GraphNode {
-                step_key: key.clone(),
-                label: step.key.clone(),
-                kind: step.kind.name().to_owned(),
-                status: if plan.skipped.contains(&step.key) {
-                    NodeStatus::Skipped
-                } else {
-                    NodeStatus::Planned
-                },
-                task: plan.started.get(&step.key).copied(),
-                cluster: None,
-                restarts: 0,
-                attempt: 0,
-                abort_requested: false,
-            });
-            for need in &step.needs {
-                self.edges.insert(GraphEdge {
-                    from: prefixed(prefix, need),
-                    to: key.clone(),
-                    kind: EdgeKind::Needs,
-                });
+            let skipped = plan.skipped.contains(&step.key);
+            let task = plan.started.get(&step.key).copied();
+            if let Some(node) = self.node_mut(&key) {
+                if skipped {
+                    node.status = NodeStatus::Skipped;
+                }
+                node.task = node.task.or(task);
             }
         }
     }
@@ -95,17 +140,8 @@ impl GraphBuilder {
             .and(owner)
             .and_then(|owner| owner.step_key.clone());
         if let (Some(kind), Some(cluster_key)) = (cluster_kind, &cluster) {
-            let entry = self
-                .clusters
-                .entry(cluster_key.clone())
-                .or_insert_with(|| GraphCluster {
-                    key: cluster_key.clone(),
-                    kind,
-                    members: Vec::new(),
-                    summary: BTreeMap::new(),
-                });
-            entry.members.push(key.clone());
-            *entry.summary.entry(status).or_default() += 1;
+            self.add_member(cluster_key, kind, key);
+            self.live_clusters.insert(cluster_key.clone());
             self.edges.insert(GraphEdge {
                 from: cluster_key.clone(),
                 to: key.clone(),
@@ -125,12 +161,82 @@ impl GraphBuilder {
             abort_requested: task.abort_requested,
         });
     }
+
+    /// Drop the outlined bodies of `map` and `loop` steps whose elements or iterations exist.
+    fn drop_replaced_templates(&mut self) {
+        let mut gone = BTreeSet::new();
+        for (cluster, templates) in &self.templates {
+            if self.live_clusters.contains(cluster) {
+                gone.extend(templates.iter().cloned());
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        self.nodes.retain(|node| !gone.contains(&node.step_key));
+        self.index = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(position, node)| (node.step_key.clone(), position))
+            .collect();
+        self.edges
+            .retain(|edge| !gone.contains(&edge.from) && !gone.contains(&edge.to));
+        self.clusters.retain(|key, _| !gone.contains(key));
+        for cluster in self.clusters.values_mut() {
+            cluster.members.retain(|member| !gone.contains(member));
+        }
+    }
+
+    /// Settle what can no longer start: a planned member of a cluster whose step has finished
+    /// is skipped. Nodes are in outline order, so an owner is settled before its members.
+    fn settle_unreachable(&mut self) {
+        for position in 0..self.nodes.len() {
+            let node = &self.nodes[position];
+            if node.status != NodeStatus::Planned {
+                continue;
+            }
+            let owner_final = node
+                .cluster
+                .as_ref()
+                .and_then(|cluster| self.index.get(cluster))
+                .is_some_and(|owner| self.nodes[*owner].status.is_final());
+            if owner_final {
+                self.nodes[position].status = NodeStatus::Skipped;
+            }
+        }
+    }
+
+    fn finish(mut self, run: &RunId, seq: u64) -> RunGraph {
+        self.drop_replaced_templates();
+        self.settle_unreachable();
+        let statuses: BTreeMap<&StepKey, NodeStatus> = self
+            .nodes
+            .iter()
+            .map(|node| (&node.step_key, node.status))
+            .collect();
+        for cluster in self.clusters.values_mut() {
+            cluster.summary.clear();
+            for member in &cluster.members {
+                if let Some(status) = statuses.get(member) {
+                    *cluster.summary.entry(*status).or_default() += 1;
+                }
+            }
+        }
+        RunGraph {
+            run_id: run.clone(),
+            seq,
+            nodes: self.nodes,
+            edges: self.edges.into_iter().collect(),
+            clusters: self.clusters.into_values().collect(),
+        }
+    }
 }
 
 /// Build a run's graph: one node per step, keyed by step key.
 ///
-/// Planned steps that have not started appear as `planned`, or `skipped` once skipped. A `map`
-/// or `loop` produces a cluster of its element or iteration nodes.
+/// Equivalent to [`run_graph_with_definition`] without the definition: steps appear once the
+/// block holding them has started.
 #[must_use]
 pub fn run_graph(
     run: &RunId,
@@ -138,8 +244,35 @@ pub fn run_graph(
     tasks: &[TaskRecord],
     documents: &[DocumentRecord],
 ) -> RunGraph {
+    run_graph_with_definition(run, seq, tasks, documents, None)
+}
+
+/// Build a run's graph: the static outline of what has not started, merged with live task
+/// nodes, keyed by step key, so a live graph shows the whole plan from the start instead of
+/// growing from nothing.
+///
+/// * Each started block contributes its plan document, as plan edits left it: its steps
+///   (`planned`, or `skipped` once skipped) and the outlined bodies of its `map` and `loop`
+///   steps and the declared children of its `script` steps.
+/// * Before the root block has started, `definition`'s outline stands in for its plan.
+/// * A task replaces the planned node with its step key. A `map` or `loop` produces a cluster
+///   of its element or iteration nodes; its outlined body, keyed `<step>/<body step>`, stands
+///   in for them until the first exists. A script's declared children are keyed as the
+///   script keys its calls, so they turn live in place, and the script's other calls join
+///   its cluster.
+/// * A planned member of a cluster whose step has finished can no longer start and is
+///   `skipped`.
+#[must_use]
+pub fn run_graph_with_definition(
+    run: &RunId,
+    seq: u64,
+    tasks: &[TaskRecord],
+    documents: &[DocumentRecord],
+    definition: Option<&Workflow>,
+) -> RunGraph {
     let by_id: BTreeMap<TaskId, &TaskRecord> = tasks.iter().map(|task| (task.id, task)).collect();
     let mut builder = GraphBuilder::default();
+    let mut root_planned = false;
     for document in documents {
         let DocumentScope::Task { task } = document.scope else {
             continue;
@@ -149,20 +282,18 @@ pub fn run_graph(
         }
         if let Ok(plan) = serde_json::from_value::<PlanDocument>(document.value.clone()) {
             let prefix = by_id.get(&task).and_then(|block| block.step_key.as_ref());
+            root_planned |= prefix.is_none();
             builder.add_plan(&plan, prefix);
         }
+    }
+    if !root_planned && let Some(definition) = definition {
+        builder.add_outline(outline(definition));
     }
     for task in tasks {
         let owner = task.owner.and_then(|owner| by_id.get(&owner).copied());
         builder.add_task(task, owner);
     }
-    RunGraph {
-        run_id: run.clone(),
-        seq,
-        nodes: builder.nodes,
-        edges: builder.edges.into_iter().collect(),
-        clusters: builder.clusters.into_values().collect(),
-    }
+    builder.finish(run, seq)
 }
 
 fn tree_node(

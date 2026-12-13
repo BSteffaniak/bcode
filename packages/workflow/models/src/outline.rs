@@ -21,8 +21,19 @@ use crate::{
 /// sequence number 0.
 #[must_use]
 pub fn outline(workflow: &Workflow) -> RunGraph {
+    outline_block(&workflow.steps, None)
+}
+
+/// Outline the steps of one block whose steps are keyed under `prefix`: the graph a block task
+/// at `prefix` starts from, projected as [`outline`] projects a definition's top-level steps.
+///
+/// The engine uses it to keep the unstarted parts of a live run visible: a block's plan
+/// document (as plan edits left it) and the bodies of `map` and `loop` steps that have not
+/// created their elements yet.
+#[must_use]
+pub fn outline_block(steps: &[Step], prefix: Option<&StepKey>) -> RunGraph {
     let mut outline = Outline::default();
-    outline.block(&workflow.steps, None, None);
+    outline.block(steps, prefix, None);
     RunGraph {
         run_id: RunId::new(""),
         seq: 0,
