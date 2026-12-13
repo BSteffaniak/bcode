@@ -62,6 +62,8 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.web-search" => Some(bcode_web_search_plugin::web_search_tui_registry()),
         #[cfg(feature = "static-bundled-worktree-plugin")]
         "bcode.worktree" => Some(bcode_worktree_plugin::worktree_tui_registry()),
+        #[cfg(feature = "static-bundled-workflow-plugin")]
+        "bcode.workflow" => Some(bcode_workflow_plugin::tui::tui_registry()),
         _ => None,
     }
 }

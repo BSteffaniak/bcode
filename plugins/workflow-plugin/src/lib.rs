@@ -14,7 +14,9 @@
 //! * [`agent`]: the `agent` step, a child bcode session;
 //! * [`tools`]: the agent tools (`workflow.run`, `workflow.spawn`, `workflow.edit_plan`,
 //!   `workflow.context`, `workflow.signal`);
-//! * `bcode workflows`, the command line over the service.
+//! * `bcode workflows`, the command line over the service;
+//! * `/workflows` (with the `tui` feature): the workflow UI as a bcode surface, and run cards
+//!   in the transcript ([`tui`]).
 //!
 //! The server only routes service calls here; it holds no workflow logic. Disabling the
 //! plugin removes workflows and nothing else: runs stay in the store, and a daemon with the
@@ -27,6 +29,8 @@ pub mod host;
 pub mod plugin_services;
 pub mod registration;
 pub mod tools;
+#[cfg(feature = "tui")]
+pub mod tui;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -194,6 +198,10 @@ impl RustPlugin for WorkflowPlugin {
         self.activate_concurrent()
     }
 
+    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        self.register_commands_concurrent(registrar)
+    }
+
     fn deactivate(&mut self) -> Result<(), PluginError> {
         self.deactivate_concurrent()
     }
@@ -219,6 +227,12 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         Ok(())
     }
 
+    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        registrar
+            .register(&open_command())
+            .map_err(|error| PluginError::failed(error.to_string()))
+    }
+
     /// Stop the engine host, its triggers and its webhook listener.
     fn deactivate_concurrent(&self) -> Result<(), PluginError> {
         let host = self
@@ -235,6 +249,9 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
         if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
             return tools::invoke_service(self.host().as_deref(), &context);
+        }
+        if context.request.interface_id == bcode_command::COMMAND_INTERFACE_ID {
+            return invoke_command(&context.request);
         }
         if context.request.interface_id != WORKFLOW_SERVICE_INTERFACE_ID {
             return ServiceResponse::error(
@@ -255,6 +272,78 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
     }
 }
 
+/// The command `/workflows` (and the palette's "Workflows: Open") runs.
+pub const OPEN_COMMAND: &str = "workflows.open";
+
+/// The surface it opens.
+pub const SURFACE_KIND: &str = "workflows";
+
+/// The `/workflows` command: opens the workflow UI, at the run its argument names.
+#[must_use]
+pub fn open_command() -> bcode_command::CommandContribution {
+    bcode_command::CommandContribution {
+        id: OPEN_COMMAND.into(),
+        title: "Workflows: Open".into(),
+        description: Some(
+            "Discover, start and watch workflows; `/workflows <run-id>` opens a run".into(),
+        ),
+        category: Some("workflow".into()),
+        surfaces: BTreeSet::from([
+            bcode_command::CommandSurface::Palette,
+            bcode_command::CommandSurface::Slash,
+        ]),
+        slash: Some(bcode_command::SlashCommandContribution {
+            name: "workflows".into(),
+            aliases: BTreeSet::new(),
+        }),
+        arguments: Vec::new(),
+        session: bcode_command::CommandSessionRequirement::Optional,
+        execution: bcode_command::CommandExecution::Normal,
+        owner: bcode_command::CommandOwner::Plugin {
+            plugin_id: bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID.into(),
+        },
+        action: bcode_command::CommandAction::Plugin {
+            plugin_id: bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID.into(),
+            command_id: OPEN_COMMAND.into(),
+        },
+    }
+}
+
+/// Answer `/workflows`: open the workflow surface, at the run named by its argument.
+fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
+    if request.operation != bcode_command::OP_INVOKE_COMMAND {
+        return ServiceResponse::error("unsupported_operation", "unsupported workflow command");
+    }
+    let Ok(request) = request.payload_json::<bcode_command::InvokeCommandRequest>() else {
+        return ServiceResponse::error("invalid_request", "invalid workflow command");
+    };
+    if request.command_id != OPEN_COMMAND {
+        return ServiceResponse::error("unknown_command", "unknown workflow command");
+    }
+    let run = request
+        .args
+        .get("arguments")
+        .map(|text| text.trim())
+        .filter(|text| !text.is_empty());
+    let options = run.map_or_else(
+        || serde_json::json!({}),
+        |run| serde_json::json!({ "run": run }),
+    );
+    ServiceResponse::json(&bcode_command::InvokeCommandResponse {
+        success: true,
+        message: None,
+        updated_model: None,
+        updated_provider: None,
+        updated_thinking: None,
+        effects: vec![bcode_command::CommandEffect::OpenPluginSurface {
+            surface_kind: SURFACE_KIND.into(),
+            instance_id: SURFACE_KIND.into(),
+            options,
+        }],
+    })
+    .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+}
+
 /// The plugin-owned `bcode workflows` command.
 #[must_use]
 pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
@@ -266,6 +355,8 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     bcode_plugin_sdk::definition::ProductRegistrations {
         cli: Some(cli_registration()),
+        #[cfg(feature = "tui")]
+        frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
 }

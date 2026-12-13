@@ -13,15 +13,22 @@ version     = { workspace = true }
 [lib]
 crate-type = ["rlib"]
 
+# Features that make up each packaged component. The plugin definition is
+# unconditional; the terminal frontend lives behind `tui`.
+[package.metadata.bmux-plugin.components.frontend]
+features = ["tui"]
+
 [dependencies]
 async-trait                  = { workspace = true }
 bcode_client                 = { workspace = true }
 bcode_config                 = { workspace = true }
 bcode_daemon_lifecycle       = { workspace = true }
 bcode_ipc                    = { workspace = true }
-bcode_plugin_sdk             = { workspace = true }
+bcode_command                = { workspace = true }
+bcode_plugin_sdk             = { workspace = true, features = ["tui"] }
 bcode_session_models         = { workspace = true }
 bcode_tool                   = { workspace = true }
+bcode_tui_components         = { workspace = true, optional = true, features = ["tool-card"] }
 bcode_shell_plugin           = { workspace = true, optional = true, features = ["workflow-step"] }
 bcode_workflow               = { workspace = true, features = ["webhook"] }
 bcode_workflow_js_plugin     = { workspace = true, optional = true }
@@ -31,6 +38,7 @@ bcode_workflow_ui            = { workspace = true }
 bcode_workflow_ui_cli        = { workspace = true }
 bcode_workflow_ui_client     = { workspace = true }
 bcode_workflow_ui_models     = { workspace = true }
+bmux_tui                     = { workspace = true, optional = true }
 clap                         = { workspace = true, features = ["std"] }
 futures                      = { workspace = true, features = ["executor", "std"] }
 serde                        = { workspace = true, features = ["derive", "std"] }
@@ -47,6 +55,7 @@ tracing = { workspace = true }
 uuid    = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+bmux_keyboard  = { workspace = true }
 bcode_workflow = { workspace = true, features = ["testing"] }
 tempfile       = { workspace = true }
 
@@ -63,3 +72,5 @@ js-runtime  = ["dep:bcode_workflow_js_plugin"]
 lua-runtime = ["dep:bcode_workflow_lua_plugin"]
 # The `shell.exec` step kind, from the shell plugin.
 shell-step = ["dep:bcode_shell_plugin"]
+# `/workflows` and the transcript's run cards.
+tui = ["dep:bcode_tui_components", "dep:bmux_tui"]

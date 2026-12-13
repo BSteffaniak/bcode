@@ -887,4 +887,6 @@ duration = "1ms"
     );
 }
 
+#[cfg(feature = "tui")]
+mod surface;
 mod tools;

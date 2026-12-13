@@ -219,7 +219,7 @@ static-bundled-plugins = [
 static-bundled-prompt-profile-plugin = ["dep:bcode_prompt_profile_plugin"]
 # The workflow host links the steps and script runtimes of the plugins bundled beside it; each
 # runs only while its plugin is enabled.
-static-bundled-workflow-plugin = ["dep:bcode_workflow_plugin"]
+static-bundled-workflow-plugin = ["dep:bcode_workflow_plugin", "bcode_workflow_plugin/tui"]
 static-bundled-question-plugin = [
     "dep:bcode_question_plugin",
     "bcode_question_plugin/tui",

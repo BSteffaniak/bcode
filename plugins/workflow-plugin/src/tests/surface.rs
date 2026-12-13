@@ -1,0 +1,272 @@
+//! `/workflows`: the command, the surface over a hosted engine, and the run card.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use bcode_plugin_sdk::tui::{
+    PluginTask, PluginTuiAction, PluginTuiHost, PluginTuiHostError, PluginTuiSurface,
+};
+use bcode_workflow_ui::keymap::Action;
+use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions};
+use bmux_keyboard::{KeyCode, KeyStroke};
+use bmux_tui::event::Event;
+use bmux_tui::geometry::Rect;
+use serde_json::{Value, json};
+
+use super::{Fixture, REVIEW, agent_session, client, watch_until};
+use crate::host::InProcessService;
+use crate::tui::{SurfaceHost, WorkflowSurface, card, tui_registry};
+
+/// bcode's side of a surface: spawns on the test runtime, counts redraws, records copies.
+#[derive(Clone, Default)]
+struct FakeBcode {
+    redraws: Arc<AtomicUsize>,
+    copied: Arc<Mutex<Vec<String>>>,
+}
+
+impl PluginTuiHost for FakeBcode {
+    fn retained_product_host(&self) -> Option<Arc<dyn PluginTuiHost>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn spawn(&self, task: PluginTask) {
+        drop(tokio::spawn(task));
+    }
+
+    fn spawn_blocking(&self, task: Box<dyn FnOnce() + Send + 'static>) {
+        drop(tokio::task::spawn_blocking(task));
+    }
+
+    fn request_redraw(&self) {
+        self.redraws.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn copy_text(&self, text: String) -> Result<(), PluginTuiHostError> {
+        self.copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(text);
+        Ok(())
+    }
+}
+
+fn surface(
+    fixture: &Fixture,
+    host: &Arc<crate::host::WorkflowHost>,
+    run: Option<&str>,
+) -> (WorkflowSurface, Arc<SurfaceHost>) {
+    let service = ServiceHost::new(
+        bcode_workflow_ui_client::WorkflowClient::new(Arc::new(InProcessService::new(Arc::clone(
+            host,
+        )))),
+        ServiceHostOptions {
+            workspace: Some(fixture.workspace.clone()),
+            ..ServiceHostOptions::default()
+        },
+        tokio::runtime::Handle::current(),
+    );
+    let host = Arc::new(SurfaceHost::new(service));
+    (
+        WorkflowSurface::new(
+            Arc::clone(&host),
+            run.map(bcode_workflow_ui::models::RunId::new),
+        ),
+        host,
+    )
+}
+
+/// Render `surface` at 120×32 and return its rows.
+fn screen(surface: &mut WorkflowSurface, bcode: &FakeBcode) -> String {
+    let area = Rect::new(0, 0, 120, 32);
+    let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+    {
+        let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+        let mut cx = bmux_tui::paint::PaintCx::new(&mut frame);
+        surface.render_with_host(area, &mut cx, None, bcode);
+    }
+    (0..area.height)
+        .map(|y| {
+            buffer
+                .row_symbols(y)
+                .unwrap_or_default()
+                .trim_end()
+                .to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Render until `done` holds for the screen.
+async fn screen_until(
+    surface: &mut WorkflowSurface,
+    bcode: &FakeBcode,
+    done: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let _ = surface.poll(bcode);
+        let text = screen(surface, bcode);
+        if done(&text) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "never got there:\n{text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn key(text: &str) -> Event {
+    Event::Key(bmux_keyboard::parse_key_stroke(text).expect("key"))
+}
+
+#[test]
+fn bcode_learns_every_action_the_surface_binds() {
+    let registry = tui_registry();
+    let contributed = registry.keymap_actions().to_vec();
+    assert_eq!(
+        contributed,
+        Action::ALL
+            .iter()
+            .map(|action| action.definition())
+            .collect::<Vec<_>>()
+    );
+    let mut keymap = bcode_plugin_sdk::tui::keymap::KeymapRegistry::default();
+    keymap
+        .register_all(contributed)
+        .expect("the actions register without conflicts");
+    assert_eq!(registry.visual_adapter_count(), 1);
+}
+
+#[test]
+fn the_slash_command_opens_the_surface_at_the_named_run() {
+    let command = crate::open_command();
+    assert_eq!(
+        command.slash.as_ref().map(|slash| slash.name.as_str()),
+        Some("workflows")
+    );
+    let invoke = |args: Value| {
+        let request = bcode_plugin_sdk::ServiceRequest {
+            interface_id: bcode_command::COMMAND_INTERFACE_ID.into(),
+            operation: bcode_command::OP_INVOKE_COMMAND.into(),
+            payload: serde_json::to_vec(&json!({
+                "command_id": crate::OPEN_COMMAND,
+                "args": args,
+            }))
+            .expect("encode"),
+        };
+        let response = crate::invoke_command(&request);
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let response: bcode_command::InvokeCommandResponse =
+            serde_json::from_slice(&response.payload).expect("decode");
+        response.effects
+    };
+    assert_eq!(
+        invoke(json!({ "arguments": " run-7 " })),
+        vec![bcode_command::CommandEffect::OpenPluginSurface {
+            surface_kind: "workflows".into(),
+            instance_id: "workflows".into(),
+            options: json!({ "run": "run-7" }),
+        }]
+    );
+    assert_eq!(
+        invoke(json!({})),
+        vec![bcode_command::CommandEffect::OpenPluginSurface {
+            surface_kind: "workflows".into(),
+            instance_id: "workflows".into(),
+            options: json!({}),
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_surface_shows_the_catalog_and_follows_a_run_to_its_session() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let bcode = FakeBcode::default();
+
+    let (mut discover, _) = surface(&fixture, &host, None);
+    let text = screen_until(&mut discover, &bcode, |text| text.contains("review")).await;
+    assert!(text.contains("Discover"), "{text}");
+
+    let client = client(&host);
+    let run = client
+        .start(&fixture.start("review"))
+        .await
+        .expect("start")
+        .run_id;
+    watch_until(&client, &run, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+
+    let (mut view, surface_host) = surface(&fixture, &host, Some(run.as_str()));
+    let text = screen_until(&mut view, &bcode, |text| text.contains("review")).await;
+    assert!(text.contains("Runs"), "{text}");
+
+    // Opening a step's session hands bcode an OpenSession action; bcode returns to the
+    // surface when the user leaves the session.
+    let session = bcode_session_models::SessionId::new();
+    bcode_workflow_ui::WorkflowUiHost::open_session(&*surface_host, session.to_string())
+        .await
+        .expect("accepted");
+    assert_eq!(
+        view.poll(&bcode),
+        PluginTuiAction::OpenSession {
+            session_id: session
+        }
+    );
+    let refused =
+        bcode_workflow_ui::WorkflowUiHost::open_session(&*surface_host, "not-a-session".into())
+            .await;
+    assert!(refused.is_err());
+
+    // Copying goes through bcode's clipboard.
+    let copied = view.handle_event_result(&key("y"), &bcode);
+    assert!(!matches!(copied.action, PluginTuiAction::Close { .. }));
+    assert!(
+        !bcode
+            .copied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty(),
+        "the selection's id reached bcode's clipboard"
+    );
+    let quit = view.handle_event_result(&Event::Key(KeyStroke::simple(KeyCode::Char('q'))), &bcode);
+    assert!(matches!(quit.action, PluginTuiAction::Close { .. }));
+}
+
+#[test]
+fn a_run_card_lists_its_steps_with_their_statuses() {
+    let style = bcode_tui_components::tool_card::ToolCardStyle::from_component_theme(None);
+    let rows = card::rows(
+        &json!({
+            "run": "run-1",
+            "workflow": "review",
+            "status": "failed",
+            "steps": [
+                { "step": "build", "label": "build", "kind": "shell.exec", "status": "completed", "depth": 0 },
+                { "step": "review/files[0]", "label": "files[0]", "kind": "agent", "status": "failed", "depth": 1 },
+            ],
+            "more_steps": 3,
+            "error": "step review failed",
+        }),
+        80,
+        &style,
+    );
+    let text: Vec<String> = rows
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| -> &str { span.content.as_ref() })
+                .collect()
+        })
+        .collect();
+    let joined = text.join("\n");
+    assert!(joined.contains("Workflow review"), "{joined}");
+    assert!(joined.contains("✓ build"), "{joined}");
+    assert!(joined.contains("    ✗ files[0]"), "{joined}");
+    assert!(joined.contains("3 more steps"), "{joined}");
+    assert!(joined.contains("step review failed"), "{joined}");
+}

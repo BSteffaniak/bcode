@@ -15,6 +15,28 @@ description  = "Agent tools: start runs, spawn child tasks, edit plans, read run
 interface_id = "bcode.tool/v1"
 name         = "Workflow Tools"
 
+[[services]]
+class                 = "control"
+description           = "The /workflows command"
+interface_id          = "bcode.command/v1"
+invocation_operations = ["invoke"]
+name                  = "Workflow Commands"
+
+[[tui_surfaces]]
+description = "Discover, start, watch and edit workflows"
+kind        = "workflows"
+title       = "Workflows"
+
+[[visual_adapters]]
+artifact_schema    = "bcode.workflow.run"
+id                 = "workflow-run-card"
+max_schema_version = 1
+min_schema_version = 1
+priority           = 100
+producer_default   = true
+render_mode        = "transcript_block"
+surfaces           = ["tui"]
+
 # Watches are long polls; concurrent calls must not queue behind them.
 [concurrency]
 max  = 32
