@@ -516,7 +516,10 @@ Built-in step kinds form a small set. Everything else is contributed by plugins.
 * A script may export an optional `outline` (declared step keys and their shape) so the UI can preview
   it before it runs.
 * Runtimes are bundled, disableable plugins behind one versioned `bcode.workflow-runtime/v1` contract:
-  `workflow-js-plugin` (QuickJS) and `workflow-lua-plugin` (mlua).
+  `workflow-js-plugin` (QuickJS, `bcode.workflow-js`) and `workflow-lua-plugin` (mlua,
+  `bcode.workflow-lua`). The runtime itself runs in the host process (§2.8, plugin contracts);
+  a disabled runtime plugin leaves its files in the catalog with a `runtime_disabled`
+  diagnostic.
 
 ### 2.5 Triggers
 
@@ -536,7 +539,7 @@ Initial kinds, enough to prove the concept:
 | `manual` | `/workflows`, `bcode workflows run`, and agent tools |
 | `cron` | A durable schedule. Missed ticks follow a policy: `skip`, `latest` or `all`. |
 | `signal` | Named external events from `bcode workflows signal <name> --json ...`. An optional loopback HTTP ingress for webhooks is an open decision (§2.10). |
-| `fs` / `git` | Contributed by `git-plugin` on top of `packages/git/live`. |
+| `git.commit`, `git.ref`, `fs.change` | Contributed by `git-plugin` on top of `packages/git/live`: new commits on a branch, refs created, moved or deleted (including pushed remote-tracking refs), and files matching globs changed. |
 
 CI is not a trigger kind. CI uses `bcode workflows run --headless --wait --json`, which returns
 deterministic exit codes and a machine-readable run summary.
@@ -625,6 +628,22 @@ CLI tree that is owned by the plugin.
 
 The daemon hosts the engine through thin server routing. The server holds no workflow product logic.
 
+**Plugin contracts and how they cross the boundary.** Plugins extend the engine through three
+versioned service interfaces, declared in plugin manifests like any other service, so only
+enabled plugins contribute. Their typed payloads live in `bcode_workflow_models::contract`, so
+contributing plugins depend on the models crate only.
+
+| Contract | Crosses the boundary as | Engine side |
+|---|---|---|
+| `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one). |
+| `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
+| `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from `bcode_bundled_plugins::workflow_script_runtimes()`; a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
+
+`bcode_workflow::collect_contributions` is the one entry point: given the host's
+`PluginServices` port (providers of an interface, and a typed call) and the linked runtimes, it
+returns the task registry (host kinds, plugin steps and `bcode.script`), the script runtimes and
+the trigger kinds, with a diagnostic for everything skipped.
+
 ### 2.9 Rebuilt features
 
 * **Loop and goal** become bundled definitions instead of Rust graph surgery. Their state lives in
@@ -644,7 +663,10 @@ The daemon hosts the engine through thin server routing. The server holds no wor
    that replaces the crate without changing any definition.
 2. **Webhook ingress.** `bcode workflows signal` always works. In addition, an **opt-in** loopback
    HTTP listener in the daemon accepts token-authenticated webhook deliveries for `signal` bindings.
-   Exposing it externally (tunnel or proxy) is up to the user.
+   Exposing it externally (tunnel or proxy) is up to the user. The listener is `bcode_workflow::webhook`
+   (feature `webhook`), configured from the workflow plugin's configuration and started by the
+   workflow host in the daemon. It refuses non-loopback addresses and requests without the
+   token, and maps `POST /webhooks/<target>` to `Engine::emit_webhook`.
 3. **Partitions.** The first cut reserves `partition_key` and the output/lineage records in the core
    schema. `PartitionMapping`, dynamic partition registries and batch tasks are designed later, on top
    of the core, without churning it.

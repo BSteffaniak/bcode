@@ -199,7 +199,10 @@ input = "input"
 
 `kind = "<plugin>.<op>"`, with optional `version` (default 1) and `config`, a static value
 passed to the plugin. The plugin name `bcode` is reserved. Plugin steps validate whether or
-not their plugin is installed; a run waits on a step whose kind no plugin provides.
+not their plugin is installed; a run waits on a step whose kind no plugin provides. When the
+plugin declares schemas for the step's input, config or output, a value outside them fails
+the step. See [Extending workflows with plugins](#extending-workflows-with-plugins) for
+writing one.
 
 ## Expressions
 
@@ -359,19 +362,60 @@ same identity again returns the run it started instead of starting another.
 | `webhook` | Accept webhook deliveries (default `false`). |
 | `require_verified_token` | Refuse webhook deliveries whose token the daemon did not verify (default `true`). |
 
-Webhooks arrive through an opt-in, token-authenticated HTTP listener in the daemon; exposing it
-beyond the machine (a tunnel or proxy) is up to you. A delivery's event identity is the
-sender's delivery identity (such as `X-GitHub-Delivery`), or a hash of its content when there
-is none, so redeliveries find their run. `event` holds `body` (parsed JSON, or the text),
-`headers` (a forwarded subset, lowercase names), `content_type` and `token_verified`.
+Webhooks arrive through an opt-in, token-authenticated HTTP listener in the daemon. It is off
+until you configure it under the workflow plugin's configuration:
 
-### File and repository triggers
+```toml
+[plugins.config."bcode.workflow".webhook]
+enabled = true
+bind = "127.0.0.1:8787"       # loopback only; any other address is refused
+token_env = "BCODE_WEBHOOK_TOKEN" # or token = "..."
+# max_body_bytes = 1048576
+# forward_headers = ["x-hub-signature-256"]
+```
 
-`fs` and `git` triggers are provided by the git plugin, on top of its file and repository
-watcher. They use the same bindings: a long-running watcher coalesces bursts of changes into
-one event, and its cursor is a position such as a commit sha or a change sequence number, so a
-restarted daemon picks up exactly where the last one stopped. Until the plugin is installed,
-bindings of these kinds validate with a warning and do not start.
+Deliveries are `POST /webhooks/<target>`, where `<target>` is a signal name or a binding
+identity with `#` written `%23`. Every request must carry the token, as
+`Authorization: Bearer <token>` or `X-Bcode-Webhook-Token: <token>`; anything else is refused
+with `401` before it reaches a binding. The listener answers `202` with each binding's outcome
+(`admitted` or `existing`), `404` for an unknown target and `409` for a binding that does not
+accept webhooks. Exposing it beyond the machine (a tunnel or proxy) is up to you.
+
+A delivery's event identity is the sender's delivery identity (`X-GitHub-Delivery`,
+`X-Delivery-Id`, `Idempotency-Key` or `X-Request-Id`), or a hash of its content when there is
+none, so redeliveries find their run. `event` holds `body` (parsed JSON for a JSON content
+type, otherwise the text), `headers` (`user-agent`, the GitHub event headers and any
+configured ones, lowercase), `content_type` and `token_verified`.
+
+### Repository and file triggers
+
+The git plugin (`bcode.git`) provides three kinds on top of the live change detection that
+keeps `bcode git` current. Each reads the repository's state when something changes there and
+compares it with the binding's cursor, so a restarted daemon picks up exactly where the last
+one stopped and an event is never admitted twice. `repo` is an absolute path to the
+repository or a directory inside it.
+
+| Kind | Config | One event per | `event` |
+|---|---|---|---|
+| `git.commit` | `repo`, `branch` (a name such as `main`, or a full ref such as `refs/remotes/origin/main`), `first_parent` (default `false`) | new commit on the branch, oldest first | `commit`, `parents`, `author`, `time`, `subject`, `branch`, `repo` |
+| `git.ref` | `repo`, `refs` (globs, default `["refs/heads/*"]`) | ref created, moved or deleted | `ref`, `change` (`created`, `moved` or `deleted`), `before`, `after`, `repo` |
+| `fs.change` | `repo`, `paths` (globs relative to the worktree root) | batch of changes found together | `added`, `modified`, `removed`, `repo` |
+
+In globs `*` stops at `/` and `**` crosses it. Watch a pushed or fetched branch with
+`git.ref` over `refs/remotes/origin/*`. `fs.change` sees tracked files and untracked files that
+are not ignored, compared by content.
+
+A binding's first start records the current state, so history before the binding existed is
+not replayed. A commit's event identity is its object name; ref and file events are numbered
+from the cursor.
+
+```toml
+[[triggers]]
+name = "main"
+kind = "git.commit"
+input = "{'commit': event.commit, 'subject': event.subject}"
+config = { repo = "/Users/me/src/app", branch = "main" }
+```
 
 ### Delivery guarantees
 
@@ -416,9 +460,18 @@ TOML files and for syntax errors in every format, a line and column.
 ## Script workflows
 
 A workflow can also be a program. A script file is discovered as
-`<name>.workflow.js`, `.mjs`, `.ts` or `.lua` when the runtime plugin for its language is
-installed: `workflow-js-plugin` (QuickJS; TypeScript types are stripped) or
-`workflow-lua-plugin` (Lua 5.4). A file is one of two things:
+`<name>.workflow.js`, `.mjs`, `.ts` or `.lua`. Each language's runtime is a bundled plugin,
+enabled by default: `bcode.workflow-js` (QuickJS; TypeScript types are stripped) and
+`bcode.workflow-lua` (Lua 5.4). Disable one like any plugin:
+
+```toml
+[plugins]
+disabled = ["bcode.workflow-lua"]
+```
+
+Files in a disabled runtime's language stay in the catalog as invalid, with a
+`runtime_disabled` diagnostic naming the plugin, and a `script` step in that language fails
+with the same message. A file is one of two things:
 
 * **A static definition.** When the module exports `workflow` as data, the file is read
   exactly like TOML: the same shorthands, validation and content hash. Scripts are a
@@ -545,3 +598,117 @@ steps between members resolve.
 A template is a definition contributed by a plugin, ranked after every root. It must declare
 a `params` schema, which describes what a caller supplies when running it; a template without
 one is not runnable. A file with the same name shadows the template.
+
+## Extending workflows with plugins
+
+Plugins add step kinds, trigger kinds and script runtimes through three versioned service
+interfaces. Like every plugin service, a contribution is declared in the plugin's manifest, so
+only enabled plugins contribute, and it answers typed JSON requests. The request and response
+types live in `bcode_workflow_models::contract`; a plugin depends on that models crate, not on
+the engine. The workflow host asks each enabled provider to `describe` its contributions when
+the engine starts, and a provider whose `describe` fails contributes nothing and leaves a
+warning.
+
+| Interface | Contributes | Operations |
+|---|---|---|
+| `bcode.workflow-step/v1` | `<namespace>.<op>` step kinds | `describe` → `StepKindsDescription`; `run` (`StepRunRequest` → `StepRunResponse`) |
+| `bcode.workflow-trigger/v1` | trigger kinds | `describe` → `TriggerKindsDescription`; `poll` (`TriggerPollRequest` → `TriggerPollResponse`) |
+| `bcode.workflow-runtime/v1` | a script runtime | `describe` → `RuntimeDescription` |
+
+Declare each interface you implement:
+
+```toml
+[[services]]
+description  = "Deploy steps"
+interface_id = "bcode.workflow-step/v1"
+name         = "Deploy Workflow Steps"
+```
+
+Answer service errors with `ServiceResponse::error(code, message)`. The code
+`invalid_config` means the step's or binding's configuration is unusable: a step fails
+terminally and a trigger binding stops until its configuration changes. Any other error is
+treated as transient: a step fails with a retryable failure and a trigger restarts with
+backoff.
+
+### A step kind
+
+`describe` lists the kinds:
+
+```rust
+use bcode_workflow_models::contract::{StepKindDescriptor, StepKindsDescription, CONTRACT_VERSION};
+use bcode_workflow_models::{EffectClass, Schema};
+
+StepKindsDescription {
+    contract_version: CONTRACT_VERSION,
+    kinds: vec![StepKindDescriptor {
+        namespace: "deploy".into(), // steps write kind = "deploy.release"
+        op: "release".into(),
+        version: 1,
+        effect: EffectClass::Reconcilable,
+        description: Some("Release a build".into()),
+        input: Some(Schema(serde_json::json!({"type": "object", "required": ["build"]}))),
+        config: None,
+        output: None,
+    }],
+}
+```
+
+Each phase of a task of the kind is one `run` call with the step's evaluated `input`, its
+static `config`, the run and task identities and an `idempotency_key` that stays the same for
+the task across phases, restarts and daemons. Answer one of:
+
+* `Completed { output }`: the step's result.
+* `Failed { class, code, message }`: `transient` failures follow the step's retry policy;
+  `terminal` and `ambiguous` ones do not.
+* `Pending { handle, poll_after_ms }`: the work continues elsewhere. The engine commits
+  `handle`, sleeps durably, and calls `run` again with it as `resume`. Use this for anything
+  longer than a call should block, such as a deployment you poll.
+
+The declared `effect` decides recovery when a daemon stops in the middle of a call:
+
+| Effect | After an interrupted call |
+|---|---|
+| `pure`, `idempotent` | `run` is called again. |
+| `reconcilable` | `run` is called again with the same `idempotency_key`; find the work it started instead of starting it again. |
+| `unsafe` | The step fails as `interrupted` and is never called again automatically. |
+
+The namespace `bcode` is reserved, and a kind whose name the host or an earlier plugin (in
+plugin-id order) already registered is skipped with a diagnostic.
+
+### A trigger kind
+
+`describe` lists the kinds with their configuration schemas. A running binding then calls
+`poll` in a loop with its `binding` identity, `config` and durable `cursor` (absent on the
+binding's first poll), and how long you may wait (`wait_ms`) for something to happen:
+
+* Return new events oldest first, each with a stable `event_id` and the `cursor_after` it.
+  The engine admits each event's run and stores its cursor in one transaction, so admission
+  is exactly once: the same `event_id` never starts a second run, and the next poll starts
+  from the stored cursor.
+* On a binding's first poll, return no events and the starting position as `cursor`, so
+  history before the binding existed is not replayed.
+* When nothing has happened, wait for a change for up to `wait_ms`, then answer with no
+  events; the engine polls again at once, or after `retry_after_ms`.
+* Return `finished` when the trigger will produce nothing more.
+
+Keep nothing durable in the plugin: everything a poll needs must be in the cursor. Derive
+event identities from the cursor and the change (a commit's object name, a sequence number
+held in the cursor), so a poll repeated from the same cursor returns the same events. The git
+plugin's `git.commit`, `git.ref` and `fs.change` kinds are complete examples.
+
+### A script runtime
+
+Scripts call back into the engine on every `wf.*` call, so a runtime runs in the workflow
+host's process rather than behind a service call. A runtime plugin is a library crate that:
+
+* implements `bcode_workflow::script::ScriptRuntime` (see [Script workflows](#script-workflows)
+  for the sandboxing rules);
+* declares `bcode.workflow-runtime/v1` in its manifest and answers `describe` with
+  `bcode_workflow::plugin::runtime_description`;
+* exports a `LinkedRuntime` pairing the runtime with its plugin id, which the host's bundle
+  lists in `bcode_bundled_plugins::workflow_script_runtimes`.
+
+The host runs a linked runtime while its plugin is enabled. While it is disabled, files in
+its language report `runtime_disabled`. An enabled runtime plugin that the build does not
+link is reported with `runtime_not_linked`. `workflow-js-plugin` and `workflow-lua-plugin` are
+the reference implementations.
