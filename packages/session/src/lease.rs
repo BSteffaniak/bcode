@@ -164,6 +164,7 @@ pub struct SessionLeaseGuard {
     owner_path: PathBuf,
     owner_file: Option<File>,
     owner: SessionLeaseOwner,
+    took_over: bool,
 }
 
 impl SessionLeaseGuard {
@@ -171,6 +172,14 @@ impl SessionLeaseGuard {
     #[must_use]
     pub const fn owner(&self) -> &SessionLeaseOwner {
         &self.owner
+    }
+
+    /// Whether acquiring this registration removed the record of an owner that ended without
+    /// releasing the session, as a daemon killed mid-turn does. Work that owner was running
+    /// is abandoned and needs recovery by the new owner.
+    #[must_use]
+    pub const fn took_over(&self) -> bool {
+        self.took_over
     }
 }
 
@@ -331,7 +340,7 @@ pub fn acquire_session_lease(
         path: access_dir.clone(),
         source,
     })?;
-    prune_dead_owner_records(&access_dir)?;
+    let took_over = prune_dead_owner_records(&access_dir)?;
 
     if let Some(owner) = find_incompatible_owner(&access_dir, context)? {
         let owner_summary = format!(": {}", format_owner(&owner));
@@ -351,6 +360,7 @@ pub fn acquire_session_lease(
         owner_path,
         owner_file: Some(owner_file),
         owner,
+        took_over,
     })
 }
 
@@ -440,7 +450,7 @@ pub fn transition_session_maintenance_to_lease(
         path: access_dir.clone(),
         source,
     })?;
-    prune_dead_owner_records(&access_dir)?;
+    let took_over = prune_dead_owner_records(&access_dir)?;
     if let Some(owner) = first_owner(&access_dir)? {
         return Err(SessionLeaseError::OwnedByOtherDaemon {
             session_id,
@@ -458,6 +468,7 @@ pub fn transition_session_maintenance_to_lease(
         owner_path,
         owner_file: Some(owner_file),
         owner,
+        took_over,
     })
 }
 
@@ -662,7 +673,9 @@ fn remove_owner_metadata_if_token_matches(path: &Path, token: &str) {
     }
 }
 
-fn prune_dead_owner_records(access_dir: &Path) -> Result<(), SessionLeaseError> {
+/// Remove records of owners that ended without releasing; returns whether any was removed.
+fn prune_dead_owner_records(access_dir: &Path) -> Result<bool, SessionLeaseError> {
+    let mut pruned = false;
     for entry in fs::read_dir(access_dir).map_err(|source| SessionLeaseError::Io {
         path: access_dir.to_path_buf(),
         source,
@@ -680,9 +693,64 @@ fn prune_dead_owner_records(access_dir: &Path) -> Result<(), SessionLeaseError> 
         };
         if classify_owner_liveness(&path, &owner) == SessionOwnerLiveness::Stale {
             remove_file_best_effort(&path)?;
+            pruned = true;
         }
     }
-    Ok(())
+    Ok(pruned)
+}
+
+/// Sessions under `root` holding the record of an owner that ended without releasing them,
+/// as a daemon killed while it owned them leaves behind. Their work may be abandoned.
+///
+/// The scan only reads: it neither removes records nor takes locks it keeps. It stops after
+/// `limit` sessions.
+///
+/// # Errors
+///
+/// Returns an error when the lease directory exists but cannot be listed.
+pub fn sessions_with_dead_owners(
+    root: &Path,
+    limit: usize,
+) -> Result<Vec<SessionId>, SessionLeaseError> {
+    let leases = root.join("leases");
+    let entries = match fs::read_dir(&leases) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(SessionLeaseError::Io {
+                path: leases,
+                source,
+            });
+        }
+    };
+    let mut sessions = Vec::new();
+    for entry in entries.flatten() {
+        if sessions.len() >= limit {
+            break;
+        }
+        let Some(session_id) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<SessionId>().ok())
+        else {
+            continue;
+        };
+        let Ok(records) = fs::read_dir(entry.path()) else {
+            continue;
+        };
+        let dead = records.flatten().any(|record| {
+            let path = record.path();
+            path.extension().and_then(|extension| extension.to_str()) == Some("json")
+                && read_owner_metadata(&path).is_some_and(|owner| {
+                    classify_owner_liveness(&path, &owner) == SessionOwnerLiveness::Stale
+                })
+        });
+        if dead {
+            sessions.push(session_id);
+        }
+    }
+    sessions.sort();
+    Ok(sessions)
 }
 
 fn find_incompatible_owner(
@@ -890,6 +958,58 @@ mod tests {
             daemon_instance_id: Some(build.to_owned()),
             ..SessionLeaseOwnerContext::default()
         }
+    }
+
+    /// Leave the record of an owner of `session_id` that ended without releasing it.
+    fn leave_dead_owner(root: &Path, session_id: SessionId) {
+        let guard = acquire_session_lease(root, session_id, &context("dead", 5)).expect("lease");
+        let record = guard.owner_path.clone();
+        let left = record.with_file_name("left-behind.json");
+        fs::copy(&record, &left).expect("copy record");
+        drop(guard);
+        assert!(left.exists());
+    }
+
+    #[test]
+    fn owners_that_died_are_found_without_change_and_taken_over_once() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let root = temp_dir.path();
+        let orphaned = SessionId::new();
+        let released = SessionId::new();
+        let held = SessionId::new();
+        leave_dead_owner(root, orphaned);
+        drop(acquire_session_lease(root, released, &context("clean", 5)).expect("lease"));
+        let _held = acquire_session_lease(root, held, &context("live", 5)).expect("lease");
+
+        assert_eq!(
+            sessions_with_dead_owners(root, 16).expect("scan"),
+            vec![orphaned]
+        );
+        assert_eq!(
+            sessions_with_dead_owners(root, 16).expect("scan"),
+            vec![orphaned],
+            "the scan changes nothing"
+        );
+        assert_eq!(
+            sessions_with_dead_owners(root, 0).expect("scan"),
+            Vec::new()
+        );
+
+        let takeover = acquire_session_lease(root, orphaned, &context("next", 5)).expect("lease");
+        assert!(takeover.took_over());
+        drop(takeover);
+        let again = acquire_session_lease(root, orphaned, &context("next", 5)).expect("lease");
+        assert!(!again.took_over(), "a released owner is not taken over");
+        assert!(
+            !acquire_session_lease(root, released, &context("next", 5))
+                .expect("lease")
+                .took_over()
+        );
+        assert_eq!(sessions_with_dead_owners(root, 16).expect("scan"), []);
+        assert_eq!(
+            sessions_with_dead_owners(&root.join("missing"), 16).expect("scan"),
+            []
+        );
     }
 
     fn same_daemon_context(build: &str, instance: &str, epoch: u32) -> SessionLeaseOwnerContext {

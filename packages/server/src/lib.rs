@@ -58,6 +58,7 @@ pub mod embedded_host;
 pub mod harness;
 pub mod harness_auth;
 pub mod harness_dispatch;
+mod orphan_recovery;
 mod plugin_context;
 mod plugin_operations;
 mod provider_accounts;
@@ -460,6 +461,9 @@ pub struct ServerState {
     activity_watches: activity_watch::ActivityWatchRegistry,
     model_selection_gates: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     turn_admission_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
+    /// Serializes abandoned-work recovery per session: an attach and a takeover may both
+    /// start it.
+    runtime_recovery_locks: Mutex<BTreeMap<SessionId, Arc<Mutex<()>>>>,
     runtime_work: RuntimeWorkManager,
     model_checks: Mutex<BTreeMap<String, model_check::ActiveCheck>>,
     session_observations: session_observation::SessionObservationRegistry,
@@ -1778,6 +1782,7 @@ impl ServerState {
             client_presence: tokio::sync::watch::channel(0).0,
             model_selection_gates: Mutex::default(),
             turn_admission_locks: Mutex::default(),
+            runtime_recovery_locks: Mutex::default(),
             runtime_work: RuntimeWorkManager::with_metrics_observed(
                 init.metrics.clone(),
                 activity_changes,
@@ -4507,6 +4512,7 @@ async fn run_constructed_server_inner(
     state.start_catalog_event_forwarder().await;
     state.start_session_search_ingestion().await;
     start_catalog_refresh(&state).await;
+    orphan_recovery::start(&state).await;
     background_phase.finish();
     if daemon.idle_shutdown {
         state
@@ -4921,6 +4927,15 @@ async fn recover_abandoned_session_runtime_work_best_effort_inner(
     state: &Arc<ServerState>,
     session_id: SessionId,
 ) {
+    let lock = Arc::clone(
+        state
+            .runtime_recovery_locks
+            .lock()
+            .await
+            .entry(session_id)
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    );
+    let _serialized = lock.lock().await;
     if let Err(error) = recover_abandoned_session_runtime_work(state, session_id).await {
         state
             .metrics
@@ -5224,7 +5239,8 @@ async fn finish_abandoned_runtime_work(
             format!("parent work ended before child finished: {}", work.label)
         } else {
             format!(
-                "daemon stopped before runtime work finished: {}",
+                "{}: {}",
+                bcode_session_models::INTERRUPTED_TURN_MESSAGE,
                 work.label
             )
         };

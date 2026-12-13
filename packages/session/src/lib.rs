@@ -1059,6 +1059,44 @@ impl SessionManager {
         self.store.as_ref().map(SessionStoreExecutor::root_path)
     }
 
+    /// Sessions this process takes over from now on: each time it acquires a session whose
+    /// previous owner ended without releasing it, as a killed daemon does, the session's id
+    /// is announced. Work that owner was running is abandoned and needs recovery. `None` for
+    /// a manager without persistent storage.
+    #[must_use]
+    pub fn subscribe_ownership_takeovers(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<SessionId>> {
+        self.store
+            .as_ref()
+            .map(SessionStoreExecutor::subscribe_takeovers)
+    }
+
+    /// Sessions in persistent storage still holding the record of an owner that ended without
+    /// releasing them, at most `limit`. Reading only; see
+    /// [`lease::sessions_with_dead_owners`](crate::lease::sessions_with_dead_owners).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lease records cannot be listed.
+    pub async fn sessions_with_dead_owners(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SessionId>, SessionError> {
+        let Some(root) = self.session_store_root() else {
+            return Ok(Vec::new());
+        };
+        tokio::task::spawn_blocking(move || crate::lease::sessions_with_dead_owners(&root, limit))
+            .await
+            .map_err(|error| {
+                SessionError::Lease(crate::lease::SessionLeaseError::Io {
+                    path: PathBuf::new(),
+                    source: std::io::Error::other(error.to_string()),
+                })
+            })?
+            .map_err(SessionError::Lease)
+    }
+
     /// Measure physical session storage without loading canonical history.
     ///
     /// This explicit diagnostic is bounded by `entry_budget` and does not include global search

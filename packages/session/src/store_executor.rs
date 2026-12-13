@@ -6,10 +6,14 @@ use super::{
 };
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// Takeover announcements buffered for slow subscribers.
+const TAKEOVER_CAPACITY: usize = 256;
+
 #[derive(Debug, Clone)]
 pub struct SessionStoreExecutor {
     store: SessionStore,
     catalog_updates: CatalogUpdateCoordinator,
+    takeovers: tokio::sync::broadcast::Sender<SessionId>,
 }
 
 impl SessionStoreExecutor {
@@ -20,10 +24,23 @@ impl SessionStoreExecutor {
     pub fn new(store: SessionStore) -> Self {
         let catalog_updates =
             CatalogUpdateCoordinator::new(store.root().to_path_buf(), store.metrics.clone());
+        let (takeovers, _) = tokio::sync::broadcast::channel(TAKEOVER_CAPACITY);
         Self {
             store,
             catalog_updates,
+            takeovers,
         }
+    }
+
+    /// Announce that this process took over `session_id` from an owner that ended without
+    /// releasing it.
+    pub(crate) fn announce_takeover(&self, session_id: SessionId) {
+        let _ = self.takeovers.send(session_id);
+    }
+
+    /// Takeovers announced from now on.
+    pub(crate) fn subscribe_takeovers(&self) -> tokio::sync::broadcast::Receiver<SessionId> {
+        self.takeovers.subscribe()
     }
 
     pub(crate) fn metrics(&self) -> bcode_metrics::MetricsRegistry {

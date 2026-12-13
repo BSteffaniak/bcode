@@ -3632,11 +3632,15 @@ impl SessionActor {
             .as_ref()
             .ok_or(SessionError::NotFound(self.state.summary.id))?;
         let reacquiring = matches!(self.state.load_status, SessionLoadStatusKind::SummaryOnly);
-        self.lease = Some(Arc::new(crate::lease::acquire_session_lease(
+        let lease = crate::lease::acquire_session_lease(
             &store.root_path(),
             self.state.summary.id,
             store.lease_owner(),
-        )?));
+        )?;
+        if lease.took_over() {
+            store.announce_takeover(self.state.summary.id);
+        }
+        self.lease = Some(Arc::new(lease));
         if reacquiring {
             store
                 .metrics()

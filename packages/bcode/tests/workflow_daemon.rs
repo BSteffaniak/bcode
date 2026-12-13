@@ -5,6 +5,9 @@
 //! same state finishes the run, reattaching to the agent's session instead of starting another
 //! (the turn the killed daemon was running is continued in that session).
 //!
+//! A plain session is killed mid-turn the same way: the next daemon ends the lost turn as
+//! interrupted on its own, without any client attaching to the session, and schedules it again.
+//!
 //! The step comes from the shell plugin, which must be bundled and enabled for it to exist.
 //!
 //! No real model provider, account or network is used.
@@ -81,7 +84,9 @@ impl Fixture {
         // The fake model answers each turn after a delay, long enough to kill the daemon
         // while the agent's turn runs. Short leases let the next daemon take the run over
         // quickly.
-        let config = root.path().join("bcode.toml");
+        let config = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("bcode.toml");
         std::fs::write(
             &config,
             r#"[plugins]
@@ -342,4 +347,100 @@ fn a_workflow_survives_its_daemon_being_killed_mid_agent_turn() {
         1,
         "the agent's prompt was sent once"
     );
+}
+
+/// Every model turn the session finished, as `(outcome, message)`, oldest first.
+fn finished_turns(fixture: &Fixture, session: &str) -> Vec<(String, String)> {
+    let history = fixture.json(&["session", "history", session, "--limit", "200", "--json"]);
+    let mut finished = Vec::new();
+    collect_finished(&history, &mut finished);
+    finished
+}
+
+fn collect_finished(value: &Value, found: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(finished) = object.get("model_turn_finished") {
+                found.push((
+                    finished["outcome"].as_str().unwrap_or_default().to_owned(),
+                    finished["message"].as_str().unwrap_or_default().to_owned(),
+                ));
+            }
+            for field in object.values() {
+                collect_finished(field, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_finished(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn a_new_daemon_recovers_a_killed_daemons_turn_without_a_client() {
+    let fixture = Fixture::new();
+    let first = fixture.daemon("first");
+    let session = fixture.json(&["session", "create", "orphan", "--json"])["id"]
+        .as_str()
+        .expect("a session id")
+        .to_owned();
+    let sent = fixture.run(&["send", &session, "first", "--json"]);
+    assert!(sent.ok, "{}{}{}", sent.stdout, sent.stderr, fixture.logs());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let activity = fixture.json(&["session", "activity", &session, "--json"]);
+        let states = activity["own"]["states"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if states.iter().any(|state| state == "running") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the turn never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Kill the daemon while the turn runs.
+    drop(first);
+
+    // The next daemon ends the lost turn on its own: nothing attaches to the session, and
+    // reading its history does not.
+    let _second = fixture.daemon("second");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let finished = loop {
+        let finished = finished_turns(&fixture, &session);
+        if !finished.is_empty() {
+            break finished;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the lost turn was never recovered{}",
+            fixture.logs()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(finished.len(), 1, "{finished:?}");
+    assert_eq!(finished[0].0, "error", "{finished:?}");
+    assert!(
+        bcode_session_models::is_interrupted_turn_message(&finished[0].1),
+        "the turn ended as interrupted: {finished:?}"
+    );
+    // The session is scheduled again: a new turn runs to completion.
+    let sent = fixture.run(&["send", &session, "again", "--json"]);
+    assert!(sent.ok, "{}{}{}", sent.stdout, sent.stderr, fixture.logs());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let finished = finished_turns(&fixture, &session);
+        if finished.len() >= 2 {
+            assert_eq!(finished[1].0, "completed", "{finished:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the next turn never ran: {finished:?}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }

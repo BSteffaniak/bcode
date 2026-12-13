@@ -4464,6 +4464,18 @@ pub struct ToolArtifactRef {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// How the message of a turn that ended with [`ModelTurnOutcome::Error`] because the daemon
+/// running it stopped begins. Recovery by the next daemon writes it; the turn's own work never
+/// reported a failure.
+pub const INTERRUPTED_TURN_MESSAGE: &str = "daemon stopped before runtime work finished";
+
+/// Whether a failed turn's message says the daemon running it stopped, rather than that the
+/// turn itself failed.
+#[must_use]
+pub fn is_interrupted_turn_message(message: &str) -> bool {
+    message.starts_with(INTERRUPTED_TURN_MESSAGE)
+}
+
 /// Model turn terminal outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
