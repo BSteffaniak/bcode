@@ -208,6 +208,33 @@ is an attempt whose acknowledgment is not authoritative settlement. Unconfirmed
 effects remain visible as uncertain; workflow completion requires authoritative
 execution evidence, not merely a session identifier or a native result message.
 
+An interrupt may name the submission whose turn the caller saw running
+(`HarnessControlRequest::expected_submission_id`). A plugin that tracks its active submission
+acknowledges without native effect when no turn or a different turn runs, so a late or repeated
+interrupt never stops the next turn. The TUI names the running submission, and a repeat press
+within two seconds names the same submission as the first press: pressing Esc twice on a stuck
+turn stops that turn and leaves the follow-up that started immediately afterwards running.
+Antigravity honors it; harnesses that do not track submissions interrupt whatever runs.
+
+### Antigravity-native subagents
+
+Antigravity runs the subagents its agent starts with `invoke_subagent` as separate native
+cascades whose permission requests are never sent over ACP: a subagent that needs approval
+waits indefinitely and the parent prompt never returns. While a turn has launched subagents,
+the plugin polls the local language server that the same `agy` process serves on loopback
+(port read from that process's `antigravity-cli/log/acp-server-*-<pid>.log`). It reports each
+descendant subagent's role and state, and offers every step waiting for approval as an
+ordinary approval interaction that carries the native tool name and input. The conversation's
+agent policy (and permission bypass) decides it exactly like a parent approval; anything left
+to the user is labelled with the subagent's role. The answer is delivered to that step, and the
+interaction is withdrawn if the step stops waiting first or the turn ends. Antigravity's own
+permission mode is unchanged.
+
+The language server API is internal to `agy` and unversioned (verified against 1.5.15;
+approval is verified end to end, denial uses the same call with `allow: false`). When the port
+or API is unavailable, the session shows a one-time notice that subagent approvals cannot be
+seen and the turn may wait until it is interrupted.
+
 ## Authentication and billing
 
 Provider-auth owns custody and namespace-level coordination. Supported custody modes

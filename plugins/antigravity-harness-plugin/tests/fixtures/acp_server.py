@@ -3,11 +3,194 @@
 import json
 import os
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SEND_LOCK = threading.Lock()
 
 
 def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
+    with SEND_LOCK:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+
+class Subagents:
+    """Native subagent cascades served by the fake local language server.
+
+    Mirrors the shapes agy 1.5.15 returns from `GetAllCascadeTrajectories`,
+    `GetCascadeTrajectorySteps` and `HandleCascadeUserInteraction`.
+    """
+
+    def __init__(self, gemini_dir, session_id):
+        self.gemini_dir = gemini_dir
+        self.session_id = session_id
+        self.lock = threading.Lock()
+        self.cascades = {}
+        self.prompt_id = None
+        self.step_polls = 0
+        self.withdraw_after_polls = None
+
+    def launch(self, prompt_id, withdraw_after_polls=None):
+        with self.lock:
+            self.prompt_id = prompt_id
+            self.withdraw_after_polls = withdraw_after_polls
+            self.cascades["child-cascade-1"] = {
+                "parent": self.session_id,
+                "role": "Command Runner",
+                "running": True,
+                "steps": [
+                    {"type": "CORTEX_STEP_TYPE_SYSTEM_MESSAGE", "status": "CORTEX_STEP_STATUS_DONE"},
+                    {"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE"},
+                    {
+                        "type": "CORTEX_STEP_TYPE_GENERIC",
+                        "status": "CORTEX_STEP_STATUS_WAITING",
+                        "metadata": {
+                            "toolCall": {
+                                "id": "call_sub_1",
+                                "name": "run_command",
+                                "argumentsJson": json.dumps({
+                                    "CommandLine": "echo subagent-ok",
+                                    "WaitMsBeforeAsync": 5000,
+                                    "toolSummary": "Echo test string",
+                                }),
+                            },
+                            "sourceTrajectoryStepInfo": {
+                                "trajectoryId": "child-trajectory-1",
+                                "stepIndex": 2,
+                                "cascadeId": "child-cascade-1",
+                            },
+                        },
+                        "requestedInteraction": {
+                            "permission": {
+                                "resource": {"action": "command", "target": "echo subagent-ok"},
+                                "actionDescription": "Echo test string",
+                                "suggestedPersistPattern": "echo",
+                            }
+                        },
+                    },
+                ],
+            }
+            # An unrelated conversation's subagent must never be offered.
+            self.cascades["foreign-cascade"] = {
+                "parent": "someone-else",
+                "role": "Foreign",
+                "running": True,
+                "steps": [],
+            }
+
+    def summaries(self):
+        with self.lock:
+            out = {
+                self.session_id: {"status": "CASCADE_RUN_STATUS_RUNNING", "stepCount": 4},
+            }
+            for cid, cascade in self.cascades.items():
+                out[cid] = {
+                    "status": "CASCADE_RUN_STATUS_RUNNING" if cascade["running"] else "CASCADE_RUN_STATUS_IDLE",
+                    "stepCount": len(cascade["steps"]),
+                    "trajectoryMetadata": {
+                        "parentConversationId": cascade["parent"],
+                        "rootConversationId": cascade["parent"],
+                        "subagentSpec": {"typeName": "self", "role": cascade["role"]},
+                    },
+                }
+            return {"trajectorySummaries": out}
+
+    def steps(self, cascade_id, offset):
+        with self.lock:
+            cascade = self.cascades.get(cascade_id)
+            if cascade is None:
+                return {"steps": []}
+            if cascade_id == "child-cascade-1":
+                self.step_polls += 1
+                if self.withdraw_after_polls is not None and self.step_polls > self.withdraw_after_polls:
+                    # The native side resolved the step by itself (e.g. answered elsewhere).
+                    cascade["steps"][2]["status"] = "CORTEX_STEP_STATUS_DONE"
+            return {"steps": cascade["steps"][offset:]}
+
+    def answer(self, body):
+        with open(os.path.join(self.gemini_dir, "subagent_answers.jsonl"), "a") as log:
+            log.write(json.dumps(body) + "\n")
+        interaction = body.get("interaction") or {}
+        allow = (interaction.get("permission") or {}).get("allow") is True
+        with self.lock:
+            cascade = self.cascades.get(body.get("cascadeId"))
+            if cascade is None:
+                return
+            cascade["steps"][2]["status"] = "CORTEX_STEP_STATUS_DONE"
+            cascade["running"] = False
+            prompt_id = self.prompt_id
+            self.prompt_id = None
+        if prompt_id is None:
+            return
+        text = "SUBAGENT_DONE_APPROVED" if allow else "SUBAGENT_DONE_DENIED"
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": self.session_id,
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+            },
+        })
+        send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+
+    def cancel(self):
+        with self.lock:
+            prompt_id = self.prompt_id
+            self.prompt_id = None
+            for cascade in self.cascades.values():
+                cascade["running"] = False
+        if prompt_id is not None:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}})
+
+
+def start_language_server(subagents):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "GetAllCascadeTrajectories":
+                reply = subagents.summaries()
+            elif method == "GetCascadeTrajectorySteps":
+                reply = subagents.steps(body.get("cascadeId"), int(body.get("stepOffset") or 0))
+            elif method == "HandleCascadeUserInteraction":
+                subagents.answer(body)
+                reply = {}
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            # Like agy, answer with chunked transfer encoding (split into two chunks).
+            data = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            half = len(data) // 2
+            for piece in (data[:half], data[half:]):
+                if piece:
+                    self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+            self.wfile.write(b"0\r\n\r\n")
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server.server_address[1]
+
+
+def write_port_log(gemini_dir, port):
+    log_dir = os.path.join(gemini_dir, "antigravity-cli", "log")
+    os.makedirs(log_dir, exist_ok=True)
+    name = f"acp-server-20260101_000000-{os.getpid()}.log"
+    with open(os.path.join(log_dir, name), "w") as log:
+        log.write("I0101 server.go:1290] Language server will attempt to listen on host localhost\n")
+        log.write(f"I0101 server.go:1305] Language server listening on random port at 1 for HTTPS (gRPC)\n")
+        log.write(f"I0101 server.go:1313] Language server listening on random port at {port} for HTTP\n")
 
 
 def main():
@@ -48,6 +231,10 @@ def main():
             {"id": "plan", "name": "Plan"},
         ],
     }
+
+    subagents = Subagents(gemini_dir, session_id)
+    if gemini_dir and not os.path.exists(os.path.join(gemini_dir, "NO_LANGUAGE_SERVER")):
+        write_port_log(gemini_dir, start_language_server(subagents))
 
     for raw in sys.stdin:
         raw = raw.strip()
@@ -221,6 +408,25 @@ def main():
                         ],
                     },
                 })
+            elif prompt_text in ("TRIGGER_SUBAGENT", "TRIGGER_SUBAGENT_WITHDRAW"):
+                tool = {
+                    "toolCallId": "call_launch",
+                    "name": "invoke_subagent",
+                    "args": {"Prompt": "Run echo", "Role": "Command Runner", "TypeName": "self"},
+                    "kind": "other",
+                    "title": "Run invoke_subagent",
+                }
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": dict(tool, sessionUpdate="tool_call", status="in_progress")},
+                })
+                subagents.launch(req_id, 1 if prompt_text == "TRIGGER_SUBAGENT_WITHDRAW" else None)
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": dict(tool, sessionUpdate="tool_call_update", status="completed")},
+                })
             elif prompt_text == "TRIGGER_CANCEL":
                 pending_perm = ("perm-cancel", req_id, prompt_text)
                 send({
@@ -319,6 +525,9 @@ def main():
                     },
                 })
         elif method == "session/cancel":
+            with open(os.path.join(gemini_dir, "cancels"), "a") as cancels:
+                cancels.write("cancel\n")
+            subagents.cancel()
             if pending_cancel is not None:
                 prompt_id, text = pending_cancel
                 if text == "IGNORE_CANCEL":

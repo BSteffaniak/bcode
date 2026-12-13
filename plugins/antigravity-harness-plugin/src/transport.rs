@@ -366,6 +366,7 @@ pub struct AcpServer {
     kill_tx: Option<std::sync::mpsc::Sender<()>>,
     native_version: Option<String>,
     capabilities: AgentCapabilities,
+    pid: u32,
 }
 
 /// A synchronous JSON-RPC request that was written and awaits its reply. Waiting needs no
@@ -454,6 +455,7 @@ impl AcpServer {
             .stderr(Stdio::piped());
 
         let mut child = cmd.spawn().map_err(|_| AcpError::Disconnected)?;
+        let pid = child.id();
         let stdin = child.stdin.take().ok_or(AcpError::Disconnected)?;
         let stdout = child.stdout.take().ok_or(AcpError::Disconnected)?;
         let stderr = child.stderr.take().ok_or(AcpError::Disconnected)?;
@@ -500,7 +502,14 @@ impl AcpServer {
             kill_tx: Some(kill_tx),
             native_version: None,
             capabilities: AgentCapabilities::default(),
+            pid,
         })
+    }
+
+    /// Operating-system process id of the spawned `agy` child.
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
     }
 
     /// Perform the ACP `initialize` handshake and return the reported server version.

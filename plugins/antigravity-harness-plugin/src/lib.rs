@@ -8,10 +8,12 @@ pub mod auth;
 mod candidates;
 pub mod config;
 mod display;
+mod language_server;
 mod models;
 mod recovery;
 mod retention;
 pub mod session;
+mod subagents;
 mod terminal_auth;
 pub mod transport;
 
@@ -885,11 +887,17 @@ impl PluginState {
             }
         }
         owner.interrupt = Some((control.mutation_id.clone(), Err(AcpError::Uncertain)));
+        // Without a matching active turn nothing is sent; that is still an acknowledgement
+        // (interrupt acknowledgement never proved settlement).
         let result = owner
             .session
             .as_mut()
             .ok_or(AcpError::Uncertain)?
-            .interrupt_active(binding.generation);
+            .interrupt_active(
+                binding.generation,
+                control.expected_submission_id.as_deref(),
+            )
+            .map(|_| ());
         owner.interrupt = Some((control.mutation_id.clone(), result));
         result?;
         Ok(HarnessServiceResponseKind::Acknowledged {
@@ -1058,7 +1066,7 @@ pub(crate) fn capabilities() -> HarnessCapabilities {
         questions: unsupported(),
         assistance: unsupported(),
         interrupt: constrained(
-            "ACP session/cancel notification; acknowledgement is not authoritative settlement",
+            "ACP session/cancel notification sent only while the expected submission's turn runs; acknowledgement is not authoritative settlement",
         ),
         authoritative_settlement: unsupported(),
         background_continuation: unsupported(),

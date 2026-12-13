@@ -4,8 +4,11 @@
 //! process bound to one confirmed ACP `sessionId`.
 use crate::display::{
     Display, bounded_id, extract_chunk_text, format_permission_preview, native_tool_name,
+    truncate_text,
 };
+use crate::language_server::WaitingApproval;
 use crate::retention::Retention;
+use crate::subagents::{SubagentBridge, SubagentView};
 use crate::transport::{AcpError, AcpServer, InboundEvent, Launch, PendingCall, Readiness, Wake};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAttemptIdentity, HarnessAttention,
@@ -15,7 +18,8 @@ use bcode_harness_models::{
     HarnessLiveUpdate, HarnessObservation, HarnessObservationKind, HarnessPermissionMode,
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue,
     HarnessRetentionContext, HarnessRetentionPage, HarnessSessionBinding, HarnessSessionSetting,
-    HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ITEMS, MAX_HARNESS_WIRE_BYTES,
+    HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ITEMS, MAX_HARNESS_PREVIEW_BYTES,
+    MAX_HARNESS_WIRE_BYTES,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -26,11 +30,24 @@ const MAX_RETAINED_SUBMISSIONS: usize = 64;
 const MAX_RETAINED_RESPONSES: usize = 64;
 /// Upper bound on inbound ACP frames normalized per pump cycle so live token bursts drain cleanly.
 const MAX_PUMPED_EVENTS_PER_CYCLE: usize = 512;
+/// Subagent status lines remembered for de-duplication.
+const MAX_SUBAGENT_STATUSES: usize = 64;
+/// Bytes of a waiting step's target quoted in a subagent status line.
+const MAX_STATUS_TARGET_BYTES: usize = 200;
+/// Native tools that start Antigravity subagents.
+const SUBAGENT_LAUNCH_TOOLS: [&str; 2] = ["invoke_subagent", "start_subagent"];
 
 struct ActiveTurn {
     attempt: HarnessAttemptIdentity,
     rpc_id: u64,
     cancel_requested: bool,
+}
+
+/// A subagent step waiting for approval, surfaced as an ordinary approval interaction.
+struct BridgedApproval {
+    cascade_id: String,
+    waiting: WaitingApproval,
+    interaction: HarnessInteraction,
 }
 
 struct PendingPermission {
@@ -58,6 +75,16 @@ pub struct AcpSession {
     fenced: bool,
     /// Mode ids the native session advertised in `modes.availableModes`, when reported.
     available_modes: Option<BTreeSet<String>>,
+    /// Polls agy's local language server for native subagents and their approvals.
+    subagents: SubagentBridge,
+    /// Waiting subagent steps offered to the host, by request id.
+    bridged: BTreeMap<String, BridgedApproval>,
+    /// Answered subagent requests not yet observed to leave the waiting state.
+    answered: BTreeSet<String>,
+    /// Last status line reported per subagent cascade.
+    subagent_status: BTreeMap<String, String>,
+    /// Bridge snapshot version last applied.
+    bridge_version: Option<u64>,
 }
 
 /// Failure to open a native session, with whether a native session may already exist.
@@ -206,7 +233,14 @@ impl AcpSession {
             display.set_model(Some(model_id));
         }
 
+        let subagents = SubagentBridge::spawn(
+            launch.gemini_dir.clone(),
+            server.pid(),
+            binding.native_session_id.clone(),
+            server.wake(),
+        );
         Ok(Self {
+            subagents,
             server,
             binding,
             display,
@@ -222,6 +256,10 @@ impl AcpSession {
             gap_pending: false,
             fenced: false,
             available_modes,
+            bridged: BTreeMap::new(),
+            answered: BTreeSet::new(),
+            subagent_status: BTreeMap::new(),
+            bridge_version: None,
         })
     }
 
@@ -410,6 +448,9 @@ impl AcpSession {
         if self.fenced || self.server.is_closed() {
             return Err(AcpError::Disconnected);
         }
+        if self.bridged.contains_key(&response.request_id) {
+            return self.respond_subagent(response);
+        }
         let pending = self
             .pending_permissions
             .get(&response.request_id)
@@ -459,30 +500,80 @@ impl AcpSession {
         let rpc_id = pending.rpc_id.clone();
         self.server.reply_result(&rpc_id, &outcome)?;
         self.pending_permissions.remove(&response.request_id);
+        self.retain_response(response);
+        Ok(())
+    }
+
+    /// Answer a waiting subagent step through agy's local language server.
+    ///
+    /// The answer is queued for the bridge thread; acknowledgement means it was accepted for
+    /// delivery, and a failed delivery is reported and the step offered again.
+    fn respond_subagent(&mut self, response: &HarnessResponse) -> Result<(), AcpError> {
+        let bridged = self
+            .bridged
+            .get(&response.request_id)
+            .ok_or(AcpError::Stale)?;
+        response
+            .validate_for(&bridged.interaction)
+            .map_err(|_| AcpError::Protocol)?;
+        let allow = match &response.value {
+            HarnessResponseValue::Approval { approved, .. } => *approved,
+            HarnessResponseValue::Cancel => false,
+            HarnessResponseValue::Answer { .. } | HarnessResponseValue::Assistance { .. } => {
+                return Err(AcpError::Unsupported);
+            }
+        };
+        if !self.subagents.answer(
+            &response.request_id,
+            &bridged.cascade_id,
+            &bridged.waiting,
+            allow,
+        ) {
+            return Err(AcpError::Uncertain);
+        }
+        self.bridged.remove(&response.request_id);
+        self.answered.insert(response.request_id.clone());
+        self.retain_response(response);
+        Ok(())
+    }
+
+    fn retain_response(&mut self, response: &HarnessResponse) {
         if self.responses.len() >= MAX_RETAINED_RESPONSES {
             self.responses.pop_first();
         }
         self.responses
             .insert(response.response_id.clone(), response.clone());
-        Ok(())
     }
 
     /// Send ACP `session/cancel` for the currently active turn and answer every pending
     /// `session/request_permission` with the `cancelled` outcome, as ACP requires after a cancel.
     ///
+    /// An interrupt only ever targets a running turn: with no active turn, or when
+    /// `expected_submission_id` names a submission other than the active one (the turn the user
+    /// meant to stop already ended and a later one started), nothing is sent and `Ok(false)` is
+    /// returned. `Ok(true)` means the cancel was written.
+    ///
     /// # Errors
     /// * Rejects stale generation or disconnected transport.
-    pub fn interrupt_active(&mut self, generation: u64) -> Result<(), AcpError> {
+    pub fn interrupt_active(
+        &mut self,
+        generation: u64,
+        expected_submission_id: Option<&str>,
+    ) -> Result<bool, AcpError> {
         if generation != self.binding.generation {
             return Err(AcpError::Stale);
         }
         if self.fenced || self.server.is_closed() {
             return Err(AcpError::Disconnected);
         }
-        if let Some(turn) = self.active_turn.as_mut() {
-            self.server.arm_cancel(turn.rpc_id)?;
-            turn.cancel_requested = true;
+        let Some(turn) = self.active_turn.as_mut() else {
+            return Ok(false);
+        };
+        if expected_submission_id.is_some_and(|expected| expected != turn.attempt.submission_id) {
+            return Ok(false);
         }
+        self.server.arm_cancel(turn.rpc_id)?;
+        turn.cancel_requested = true;
         self.server.notify(
             "session/cancel",
             &json!({
@@ -490,7 +581,9 @@ impl AcpSession {
             }),
         )?;
         self.cancel_pending_permissions();
-        Ok(())
+        // agy stops the whole cascade tree on `session/cancel`, subagents included.
+        self.end_subagent_turn();
+        Ok(true)
     }
 
     /// Apply a mid-session model or permission-mode change via ACP RPC.
@@ -628,7 +721,7 @@ impl AcpSession {
             // Without the native process nothing proves what an in-flight turn did.
             HarnessActivity::Unknown
         };
-        let attention = if self.pending_permissions.is_empty() {
+        let attention = if self.pending_permissions.is_empty() && self.bridged.is_empty() {
             HarnessAttention::None
         } else {
             HarnessAttention::Approval
@@ -694,6 +787,7 @@ impl AcpSession {
                     }
                 }
             }
+            self.sync_subagents();
             // Frames received before the loss must be normalized before the loss is reported,
             // so final text and terminal results are never ordered after the disconnect.
             if self.server.has_queued_events() {
@@ -706,6 +800,7 @@ impl AcpSession {
             self.gap_pending = true;
             self.active_turn = None;
             self.withdraw_all_permissions();
+            self.end_subagent_turn();
             self.display.clear();
             self.stage_notice_once(
                 "native_queue_overflow",
@@ -720,6 +815,7 @@ impl AcpSession {
             self.gap_pending = true;
             self.active_turn = None;
             self.withdraw_all_permissions();
+            self.end_subagent_turn();
             if let Some(flushed) = self.display.flush_active() {
                 self.push_observation(flushed, Vec::new());
             }
@@ -769,6 +865,12 @@ impl AcpSession {
                 }
             }
             "tool_call" | "tool_call_update" => {
+                if self.active_turn.is_some()
+                    && native_tool_name(update)
+                        .is_some_and(|name| SUBAGENT_LAUNCH_TOOLS.contains(&name.as_str()))
+                {
+                    self.subagents.set_active(true);
+                }
                 let observations = self.display.project_tool_update(update);
                 for obs in observations {
                     self.push_observation(obs, Vec::new());
@@ -906,6 +1008,7 @@ impl AcpSession {
         // The prompt is over; answer any leftover permission requests so none stay open
         // natively, and withdraw them from the host.
         self.cancel_pending_permissions();
+        self.end_subagent_turn();
 
         if let Some(flushed) = self.display.flush_active() {
             self.push_observation(flushed, Vec::new());
@@ -1007,6 +1110,166 @@ impl AcpSession {
         }
     }
 
+    /// Stop polling for subagents and withdraw their outstanding approvals: the turn that
+    /// launched them ended (completed, cancelled or lost).
+    fn end_subagent_turn(&mut self) {
+        self.subagents.set_active(false);
+        self.answered.clear();
+        self.bridge_version = None;
+        let bridged = std::mem::take(&mut self.bridged);
+        for request_id in bridged.into_keys() {
+            self.push_observation(
+                HarnessObservationKind::InteractionWithdrawn { request_id },
+                Vec::new(),
+            );
+        }
+    }
+
+    /// Apply the bridge's latest view of the turn's native subagents: report status changes,
+    /// offer newly waiting steps as approvals and withdraw steps that stopped waiting.
+    fn sync_subagents(&mut self) {
+        if !self.subagents.is_active() {
+            return;
+        }
+        let update = self.subagents.read();
+        for request_id in &update.failed_answers {
+            // Offer the step again if it is still waiting.
+            self.answered.remove(request_id);
+            self.bridge_version = None;
+            self.push_observation(
+                HarnessObservationKind::Diagnostic {
+                    code: "antigravity_subagent_answer_failed".to_owned(),
+                    message: "Could not deliver an answer to an Antigravity subagent approval; it is offered again while it still waits".to_owned(),
+                },
+                Vec::new(),
+            );
+        }
+        if update.unavailable {
+            self.stage_notice_once(
+                "antigravity_subagent_approvals_unavailable",
+                "Antigravity subagents are running, but Bcode cannot reach Antigravity's local subagent API. A subagent that needs approval will wait indefinitely; interrupt the turn if it stops making progress",
+            );
+        }
+        if self.bridge_version == Some(update.version) {
+            return;
+        }
+        self.bridge_version = Some(update.version);
+        let mut waiting = BTreeMap::new();
+        for view in &update.subagents {
+            self.report_subagent_status(view);
+            if let Some(step) = &view.window.waiting {
+                waiting.insert(subagent_request_id(&view.subagent.cascade_id, step), view);
+            }
+        }
+        let gone: Vec<String> = self
+            .bridged
+            .keys()
+            .filter(|request_id| !waiting.contains_key(*request_id))
+            .cloned()
+            .collect();
+        for request_id in gone {
+            self.bridged.remove(&request_id);
+            self.push_observation(
+                HarnessObservationKind::InteractionWithdrawn { request_id },
+                Vec::new(),
+            );
+        }
+        self.answered
+            .retain(|request_id| waiting.contains_key(request_id));
+        for (request_id, view) in waiting {
+            if self.bridged.contains_key(&request_id) || self.answered.contains(&request_id) {
+                continue;
+            }
+            let Some(step) = view.window.waiting.clone() else {
+                continue;
+            };
+            let interaction = self.subagent_interaction(&request_id, view, &step);
+            if interaction.validate().is_err() {
+                continue;
+            }
+            self.push_observation(
+                HarnessObservationKind::Interaction {
+                    interaction: interaction.clone(),
+                },
+                Vec::new(),
+            );
+            self.bridged.insert(
+                request_id,
+                BridgedApproval {
+                    cascade_id: view.subagent.cascade_id.clone(),
+                    waiting: step,
+                    interaction,
+                },
+            );
+        }
+    }
+
+    fn report_subagent_status(&mut self, view: &SubagentView) {
+        let status = subagent_status_line(view);
+        let cascade_id = &view.subagent.cascade_id;
+        if self.subagent_status.get(cascade_id) == Some(&status) {
+            return;
+        }
+        if self.subagent_status.len() >= MAX_SUBAGENT_STATUSES
+            && !self.subagent_status.contains_key(cascade_id)
+        {
+            self.subagent_status.pop_first();
+        }
+        self.subagent_status
+            .insert(cascade_id.clone(), status.clone());
+        self.push_observation(
+            HarnessObservationKind::Subagent {
+                native_agent_id: cascade_id.clone(),
+                status,
+            },
+            Vec::new(),
+        );
+    }
+
+    fn subagent_interaction(
+        &self,
+        request_id: &str,
+        view: &SubagentView,
+        step: &WaitingApproval,
+    ) -> HarnessInteraction {
+        let role = subagent_role(view);
+        let what = step
+            .description
+            .as_deref()
+            .or(step.target.as_deref())
+            .or(step.tool_name.as_deref())
+            .unwrap_or("native tool");
+        let (what, _) = truncate_text(what, MAX_STATUS_TARGET_BYTES);
+        HarnessInteraction {
+            request_id: request_id.to_owned(),
+            session_id: self.binding.session_id.clone(),
+            generation: self.binding.generation,
+            kind: HarnessInteractionKind::Approval,
+            prompt: format!("Approve native tool for Antigravity subagent {role}: {what}"),
+            scope: step
+                .tool_name
+                .clone()
+                .unwrap_or_else(|| "native_tool".to_owned()),
+            choices: vec![
+                HarnessChoice {
+                    choice_id: "allow".to_owned(),
+                    label: "Allow".to_owned(),
+                    description: None,
+                },
+                HarnessChoice {
+                    choice_id: "deny".to_owned(),
+                    label: "Deny".to_owned(),
+                    description: None,
+                },
+            ],
+            tool_name: step.tool_name.clone(),
+            input_preview: step
+                .arguments_json
+                .as_deref()
+                .map(|arguments| truncate_text(arguments, MAX_HARNESS_PREVIEW_BYTES).0),
+        }
+    }
+
     fn stage_notice_once(&mut self, code: &'static str, message: &str) {
         if self.reported_notices.insert(code) {
             self.push_observation(
@@ -1063,4 +1326,37 @@ const fn diagnostic_message(code: &str) -> &'static str {
         b"native_context_window" => "Antigravity context window exceeded",
         _ => "Antigravity native turn failed",
     }
+}
+
+/// Stable request id of one waiting subagent step.
+fn subagent_request_id(cascade_id: &str, step: &WaitingApproval) -> String {
+    format!(
+        "agy-subagent-{cascade_id}-{}-{}",
+        step.trajectory_id, step.step_index
+    )
+}
+
+fn subagent_role(view: &SubagentView) -> &str {
+    view.subagent.role.as_deref().unwrap_or("(unnamed)")
+}
+
+/// One-line status of a subagent: its role and what it is doing.
+fn subagent_status_line(view: &SubagentView) -> String {
+    let role = subagent_role(view);
+    if let Some(step) = &view.window.waiting {
+        let target = step
+            .target
+            .as_deref()
+            .or(step.tool_name.as_deref())
+            .unwrap_or("native tool");
+        let (target, _) = truncate_text(target, MAX_STATUS_TARGET_BYTES);
+        return format!("{role} · waiting for approval: {target}");
+    }
+    if !view.subagent.running {
+        return format!("{role} · idle");
+    }
+    view.window.running_tool.as_deref().map_or_else(
+        || format!("{role} · running"),
+        |tool| format!("{role} · running {tool}"),
+    )
 }

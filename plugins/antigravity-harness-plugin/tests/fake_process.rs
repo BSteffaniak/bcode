@@ -18,15 +18,26 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-fn fake_agy_script(dir: &Path) -> PathBuf {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_server.py");
-    let wrapper = dir.join("agy");
-    let body = format!("#!/bin/sh\nexec python3 {:?} \"$@\"\n", fixture);
-    std::fs::write(&wrapper, body).expect("write wrapper");
-    let mut perms = std::fs::metadata(&wrapper).expect("meta").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&wrapper, perms).expect("chmod");
-    wrapper
+/// One executable wrapper per test binary, written before any test spawns a process: writing
+/// an executable while another test thread forks can make its exec fail with `ETXTBSY`.
+fn fake_agy_script(_dir: &Path) -> PathBuf {
+    static WRAPPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    WRAPPER
+        .get_or_init(|| {
+            let fixture =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/acp_server.py");
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+                .join(format!("antigravity-fake-agy-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("wrapper dir");
+            let wrapper = dir.join("agy");
+            let body = format!("#!/bin/sh\nexec python3 {fixture:?} \"$@\"\n");
+            std::fs::write(&wrapper, body).expect("write wrapper");
+            let mut perms = std::fs::metadata(&wrapper).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper, perms).expect("chmod");
+            wrapper
+        })
+        .clone()
 }
 
 fn test_launch(dir: &Path) -> Launch {
@@ -249,7 +260,7 @@ fn open_streaming_configure_permission_cancel_and_resume_lifecycle() {
         all.iter()
             .any(|o| matches!(&o.kind, HarnessObservationKind::Interaction { .. }))
     });
-    session.interrupt_active(1).expect("interrupt");
+    session.interrupt_active(1, None).expect("interrupt");
     let cancel_obs = drain_until(&mut session, |all| {
         all.iter().any(|o| {
             matches!(
@@ -339,12 +350,12 @@ fn ignored_cancel_reaps_only_the_unresponsive_child_without_observation_or_settl
     responsive
         .submit(&submission("finish", "FINISH_ON_CANCEL"))
         .expect("prompt");
-    responsive.interrupt_active(1).expect("cancel");
+    responsive.interrupt_active(1, None).expect("cancel");
     stuck
         .submit(&submission("stuck", "IGNORE_CANCEL"))
         .expect("prompt");
     let reaped = stuck.reap_flag();
-    stuck.interrupt_active(1).expect("cancel");
+    stuck.interrupt_active(1, None).expect("cancel");
     assert_eq!(stuck.status().activity, HarnessActivity::Running);
 
     // Neither session is pumped until both cancellation deadlines have passed.
