@@ -15,7 +15,11 @@ contract, not a model provider. Verified against Antigravity CLI `1.5.15`.
   * `bcode.harness.models/v1` — `agy models` discovery and exact selected open;
   * `bcode.harness.recovery/v1` — exact resume preflight (`session/resume`) and physical process
     release evidence;
-  * `bcode.harness.terminal-auth/v1` — client-terminal `agy acp --login` preparation.
+  * `bcode.harness.terminal-auth/v1` — client-terminal `agy acp --login` preparation;
+  * `bcode.harness.tool-queue/v1` — host-issued ordinary-tool queue backed by a per-session
+    ephemeral loopback (`127.0.0.1:0`) Bearer-authenticated Streamable HTTP MCP server
+    (`bcode-tools` at `/mcp`, passed via ACP `mcpServers`). `[managed_tools]` declares
+    `bridge_tool_prefix = "mcp__bcode-tools__"` and Antigravity's natively `covered_tools`.
 * `invoke_subagent` calls also show a bounded launch status keyed by ACP `toolCallId`.
   Recognition requires an explicit tool name or, absent one, an exact `invoke_subagent`
   or `Invoke Subagent` title. The CLI's launch parameters (`TypeName`, `Role`) or ACP title

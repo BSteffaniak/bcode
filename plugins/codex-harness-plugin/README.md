@@ -17,7 +17,12 @@ contract, not a model provider. Verified against the installed Codex CLI `0.164.
     `prepare_candidate`);
   * `bcode.harness.models/v1` — native `model/list` discovery and exact selected open;
   * `bcode.harness.recovery/v1` — exact resume preflight and physical release evidence;
-  * `bcode.harness.terminal-auth/v1` — client-terminal `codex login` preparation.
+  * `bcode.harness.terminal-auth/v1` — client-terminal `codex login` preparation;
+  * `bcode.harness.tool-queue/v1` — host-issued ordinary-tool queue for bridged Bcode tools
+    advertised via `thread/start` `dynamicTools` and executed on `item/tool/call` (ephemeral
+    inspection/auth threads remain `no_mcp`-isolated with no bridged tools). `[managed_tools]`
+    declares Codex's `covered_tools` (`shell.run`, `filesystem.write`, `filesystem.edit`,
+    `filesystem.multi_edit`, `web.search`) with no MCP `bridge_tool_prefix`.
 * The plugin is `concurrent`: operations serialize on retained state, and only an
   `observe` with `wait_millis` waits for native output outside that lock (woken by the
   transport reader, never polled).

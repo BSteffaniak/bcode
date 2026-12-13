@@ -1,8 +1,13 @@
 # Claude Code managed harness
 
 `ClaudeCodePlugin` is a native Rust plugin (`cdylib` and statically usable `rlib`).
-Its manifest declares `bcode.harness/v2`; it never registers a model provider or
-executes an observed native tool through Bcode's tool dispatcher.
+Its manifest declares `bcode.harness/v3` and the optional host-tool queue service
+`bcode.harness.tool-queue/v1` with `[managed_tools]` metadata (`bridge_tool_prefix =
+"mcp__bcode-tools__"` and `covered_tools` for Claude Code's native filesystem, shell, web, and
+question tools). It never registers a model provider or executes an observed native tool through
+Bcode's tool dispatcher; bridged Bcode tools are served in-band over the SDK MCP server
+`bcode-tools` using reversible `ManagedToolNameMap` wire names and execute only through
+host-admitted `bcode.harness.tool-queue/v1` completions.
 
 ## Integration
 

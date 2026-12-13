@@ -173,6 +173,66 @@ A native question is presented as one transcript card listing its options, updat
 with the answer once the answer's delivery is claimed. Typing while an option is focused
 writes a custom answer, and a message sent while a question is open answers it.
 
+## Managed host tool bridge
+
+External harnesses can call Bcode's own ordinary tools (for example `ocr.extract` or
+`harness.delegate`) through a single host-owned asynchronous bridge without giving any harness
+plugin direct execution authority, credentials, or synchronous daemon callbacks.
+
+* **Shared host contract.** Harness plugins declare the optional service
+  `bcode.harness.tool-queue/v1` (`MANAGED_TOOL_QUEUE_INTERFACE_ID`). The daemon owns
+  `ManagedToolBridge` and `ToolQueueHost`: on an admitted `Submit`, the host binds a
+  session-and-generation-scoped queue (`Bind`), drains queued `Catalog` / `Prepare` / `Invoke` /
+  `Inspect` requests outside the plugin's lock, evaluates Bcode agent policy and user approvals,
+  claims canonical tool invocations, and replies (`Complete`) or revokes (`Revoke`) on close,
+  cancellation, agent change, or owner change. Canonical dotted names map deterministically and
+  reversibly to harness-safe wire identifiers via `ManagedToolNameMap` (for example
+  `ocr.extract` ↔ `ocr_extract`, with deterministic disambiguation when two canonical names
+  collide). Before the first `Submit` binds a live queue, `HarnessOpenRequest::bridged_tools`
+  may carry read-only `ManagedToolAdvertisement` entries so the native transport can register
+  tool schemas at session open; advertisements confer zero execution authority and any tool
+  call before a live queue is bound fails closed.
+* **Per-harness transports.**
+  * *Claude Code* (`bcode.claude-code`): in-band SDK MCP server `bcode-tools` exposing bridged
+    tools as `mcp__bcode-tools__<wire_name>` over the existing stdio control stream.
+  * *Codex* (`bcode.codex-harness`): native in-band `thread/start` `dynamicTools` declarations
+    and `item/tool/call` callbacks (reserving `bcode_parent_assistance` for parent assistance),
+    keeping ephemeral inspection/auth threads `no_mcp`-isolated with no bridged tools.
+  * *Antigravity* (`bcode.antigravity-harness`): per-session ephemeral loopback `127.0.0.1:0`
+    Streamable HTTP MCP server (`bcode-tools` at `/mcp`), authenticated by a per-session random
+    Bearer token and passed to `agy` via ACP `mcpServers`; serves read-only `bridged_tools` on
+    pre-open `tools/list` and fails closed on `tools/call` whenever no queue is bound.
+* **Exposure configuration (`[harness.tools]`).** Global and per-instance configuration controls
+  which eligible Bcode tools are exposed to a managed harness:
+  * `mode = "complement" | "all" | "none"` (default `"complement"`): `complement` omits tools
+    listed in the target harness plugin's manifest `[managed_tools].covered_tools` while
+    exposing Bcode-unique tools; `all` exposes covered tools as well; `none` exposes no bridged
+    tools (overriding `include`).
+  * `include` and `exclude` adjust the canonical tool set (`exclude` takes precedence over
+    `include`), and `[harness.tools.instances.<instance-id>]` overrides `mode`, `include`, and
+    `exclude` per configured harness instance. Active agent-profile tool ceilings (for example
+    read-only `plan`) still apply on top of exposure filtering.
+* **Single-hop native approval delegation.** Harnesses whose native runtime prompts for MCP tool
+  approvals declare `[managed_tools].bridge_tool_prefix` (currently `"mcp__bcode-tools__"` for
+  Claude Code and Antigravity; unset for Codex). While a live tool queue is bound for the
+  session, `native_policy::decide_page` auto-approves native approval requests matching that
+  prefix with a non-empty suffix so the real Bcode agent policy and user approval run once
+  inside `ManagedToolBridge`. When no live queue is bound, matching requests are left for the
+  user.
+* **Session-scoped permission bypass.** Interactive `Client` callers may step a managed session
+  into `TurnPermissionMode::Bypass`. Bypass widens only at the next `Submit` admission (re-binding
+  the queue under `Bypass` so bridged tools skip discretionary agent policy and prompts);
+  stepping back to `Enforce` narrows an in-flight bridge immediately via `revoke_running_turn`
+  (`revoke_tool_queue_bypass`), before its next tool call. Runtime bypass lives only in daemon
+  memory and resets to `Enforce` on daemon restart. `Workflow` callers remain `Enforce` and
+  cannot be issued a `Bypass` bridge.
+* **Harness-aware `<bcode-agent>` instructions.** When composing the `<bcode-agent>` block for
+  a managed conversation, Bcode passes the authoritative list of bridged canonical tools to the
+  agent-profile service so guidance for Bcode-only tools (`ocr.extract`, `harness.delegate`) is
+  included only when those tools are actually available, and appends a `[BCODE BRIDGED TOOLS]`
+  table mapping each canonical name to the exact exposed wire name (including any
+  `bridge_tool_prefix`) whenever bridged tools are active.
+
 ## Interactions and cancellation
 
 Questions, approvals and requests for assistance have different authority semantics.
