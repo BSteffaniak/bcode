@@ -327,7 +327,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. Run long-running commands in the foreground, or detach them into a new session with redirected stdio (for example, `setsid -f <cmd> </dev/null >/tmp/out.log 2>&1`).".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -5119,6 +5119,38 @@ mod tests {
         assert!(!properties.contains_key("terminal"));
         assert!(shell_run.description.contains("non-interactive"));
         assert!(shell_run.description.contains("git --no-pager"));
+    }
+
+    #[test]
+    fn listed_shell_run_tool_documents_pty_lifetime_and_detachment() {
+        let request = ServiceRequest {
+            interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
+            operation: OP_LIST_TOOLS.to_string(),
+            payload: serde_json::to_vec(&ListToolsRequest::default())
+                .expect("request should encode"),
+        };
+        let response = list_tools(&request);
+        assert!(response.error.is_none());
+        let tools = response
+            .payload_json::<ToolList>()
+            .expect("tool list should decode");
+        let shell_run = tools
+            .tools
+            .iter()
+            .find(|tool| tool.name == "shell.run")
+            .expect("shell.run tool should be listed");
+
+        assert!(
+            shell_run.description.contains("PTY closes")
+                && shell_run.description.contains("SIGHUP"),
+            "shell.run description must document PTY close and SIGHUP lifetime: {}",
+            shell_run.description
+        );
+        assert!(
+            shell_run.description.contains("nohup") && shell_run.description.contains("setsid -f"),
+            "shell.run description must document why nohup is insufficient and how to detach: {}",
+            shell_run.description
+        );
     }
 
     #[cfg(unix)]
