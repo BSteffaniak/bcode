@@ -165,6 +165,61 @@ async fn aborting_a_task_aborts_its_child_runs_first(backend: Backend) {
     assert!(status_of(&parent_engine, &run).await.is_terminal());
 }
 
+/// Wait until `run`'s task at `step` has `status`.
+async fn until_status(engine: &Engine, run: &RunId, step: &str, status: TaskStatus) {
+    for _ in 0..10_000 {
+        let tasks = engine.reader().tasks(run).await.expect("tasks");
+        if tasks.iter().any(|task| {
+            task.step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == step)
+                && task.status() == status
+        }) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    panic!("step {step} never reached {status:?}");
+}
+
+async fn a_cancelled_owner_stops_its_child_runs_running_phases(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let world = World::default();
+    let parent_engine = keeper(&store, "parent", &clock, &world);
+    let child_engine = keeper(&store, "child", &clock, &world);
+    let (run, hold) = submit_parked(&parent_engine).await;
+    let busy = Workflow::new("busy", vec![plugin("work", "until_aborted", Value::Null)]);
+    let child = child_engine
+        .submit_child(&run, hold.id, Submission::new(busy, Value::Null))
+        .await
+        .expect("child run")
+        .run
+        .id;
+    let driver = child_engine.clone();
+    let passes = tokio::spawn(async move { driver.run_until_idle().await });
+    until_status(&child_engine, &child, "work", TaskStatus::Running).await;
+
+    parent_engine
+        .abort_task(&run, hold.id, Some("stop".into()))
+        .await
+        .expect("abort");
+    parent_engine.run_until_idle().await.expect("abort pass");
+    tokio::time::timeout(std::time::Duration::from_secs(10), passes)
+        .await
+        .expect("the child's running phase stops without the clock moving")
+        .expect("join")
+        .expect("passes");
+    assert_eq!(world.with(|world| world.phases["aborted"]), 1);
+    assert!(matches!(
+        task_by_step(&child_engine, &child, "work")
+            .await
+            .terminal_outcome(),
+        Some(TaskOutcome::Aborted { .. })
+    ));
+    assert!(ended_unsuccessfully(status_of(&child_engine, &child).await));
+}
+
 async fn aborting_a_run_reaches_child_runs_across_a_crash(backend: Backend) {
     for mode in [CrashMode::BeforeStore, CrashMode::AfterStore] {
         let mut crashes = 0;
@@ -384,6 +439,7 @@ async fn join_policies_settle_spawned_groups(backend: Backend) {
 
 both_backends!(
     aborting_a_task_aborts_its_child_runs_first,
+    a_cancelled_owner_stops_its_child_runs_running_phases,
     aborting_a_run_reaches_child_runs_across_a_crash,
     a_completing_task_holds_until_its_child_runs_end,
     detaching_a_session_leaves_child_runs_running,
