@@ -41,9 +41,6 @@ pub use crate::SURFACE_KIND;
 /// Option naming a run to open at once.
 pub const RUN_OPTION: &str = "run";
 
-/// The keymap scope prefix of the workflow UI.
-const SCOPE_PREFIX: &str = "workflows.";
-
 /// Register the workflow surface, its keymap actions and the run card.
 #[must_use]
 pub fn tui_registry() -> PluginTuiRegistry {
@@ -54,21 +51,6 @@ pub fn tui_registry() -> PluginTuiRegistry {
     registry.register_factory(Box::new(Factory));
     registry.register_visual_adapter([card::ADAPTER_ID], Box::new(card::RunCardAdapter));
     registry
-}
-
-/// `[tui.keybindings.scopes]` entries of the workflow UI's scopes, from bcode's configuration.
-fn keymap_overrides() -> BTreeMap<String, BTreeMap<String, String>> {
-    bcode_config::load_config()
-        .map(|config| {
-            config
-                .tui
-                .keybindings
-                .scopes
-                .into_iter()
-                .filter(|(scope, _)| scope.starts_with(SCOPE_PREFIX))
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 struct Factory;
@@ -87,7 +69,7 @@ impl PluginTuiSurfaceFactory for Factory {
                 ServiceHostOptions {
                     workspace: request.repo_path.filter(|path| path.is_absolute()),
                     session: request.session_id.map(|session| session.to_string()),
-                    keymap_overrides: keymap_overrides(),
+                    keymap_overrides: crate::config::ui_keymap_overrides(),
                     ..ServiceHostOptions::default()
                 },
                 runtime,

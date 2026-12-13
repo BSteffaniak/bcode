@@ -462,6 +462,28 @@ const FEATURE_PROFILES: &[FeatureProfile] = &[
         ],
     ),
     (
+        // The standalone workflows binary talks to an installed bcode's daemon only: it hosts
+        // no engine, plugins or daemon of its own.
+        "bcode_workflow_ui_standalone",
+        "packages/workflow-ui/standalone",
+        "",
+        &[
+            "bcode_workflow_ui_cli",
+            "bcode_workflow_ui_client",
+            "bcode_client",
+        ],
+        &[
+            "bcode_workflow",
+            "bcode_workflow_plugin",
+            "bcode_plugin",
+            "bcode_bundled_plugins",
+            "bcode_server",
+            "bcode_tui",
+            "bcode_session",
+            "bcode_agent_runtime",
+        ],
+    ),
+    (
         // The review CLI library runs its own terminal loop over the review data layer and
         // the daemon client, without the chat interface or in-process plugin hosting.
         "bcode_code_review_ui_cli",
@@ -718,6 +740,7 @@ fn profile_graph(target: &str, package: &str, directory: &str, features: &str) -
         "bcode_recap_cli"
             | "bcode_git_ui_cli"
             | "bcode_code_review_standalone"
+            | "bcode_workflow_ui_standalone"
             | "bcode_feedback_cli"
     ) {
         configure_binary_probe(&mut probe_manifest, &workspace_manifest, &path)?;

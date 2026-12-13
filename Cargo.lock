@@ -4555,6 +4555,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_ui_standalone"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_client",
+ "bcode_config",
+ "bcode_workflow_ui_cli",
+ "bcode_workflow_ui_client",
+ "clap",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_worktree"
 version = "0.0.1-alpha.0"
 dependencies = [

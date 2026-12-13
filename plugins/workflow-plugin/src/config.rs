@@ -146,6 +146,27 @@ impl WorkflowConfig {
     }
 }
 
+/// The keymap scope prefix of the workflow UI.
+const UI_SCOPE_PREFIX: &str = "workflows.";
+
+/// The workflow UI's keybinding overrides, `[tui.keybindings.scopes."workflows.*"]` in bcode's
+/// configuration; none when it cannot be loaded.
+#[must_use]
+pub fn ui_keymap_overrides()
+-> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+    bcode_config::load_config()
+        .map(|config| {
+            config
+                .tui
+                .keybindings
+                .scopes
+                .into_iter()
+                .filter(|(scope, _)| scope.starts_with(UI_SCOPE_PREFIX))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

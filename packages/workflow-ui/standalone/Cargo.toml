@@ -1,0 +1,33 @@
+[package]
+authors     = { workspace = true }
+categories  = ["command-line-interface", "development-tools"]
+description = "Standalone bcode workflows terminal app over an installed bcode"
+edition     = { workspace = true }
+keywords    = ["bcode", "tui", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_ui_standalone"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[[bin]]
+name = "bcode-workflows"
+path = "src/main.rs"
+
+[dependencies]
+bcode_client             = { workspace = true }
+bcode_config             = { workspace = true }
+bcode_workflow_ui_cli    = { workspace = true }
+bcode_workflow_ui_client = { workspace = true }
+clap = { workspace = true, features = [
+    "derive",
+    "std",
+    "help",
+    "usage",
+    "error-context",
+] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+default          = []
+fail-on-warnings = []
