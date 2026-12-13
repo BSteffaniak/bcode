@@ -1,0 +1,28 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "JavaScript and TypeScript script workflows for bcode, on QuickJS"
+edition     = { workspace = true }
+keywords    = ["bcode", "javascript", "plugin", "typescript", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_js_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_workflow        = { workspace = true }
+bcode_workflow_models = { workspace = true }
+rquickjs              = { workspace = true }
+serde                 = { workspace = true, features = ["derive", "std"] }
+serde_json            = { workspace = true, features = ["std"] }
+swc_common            = { workspace = true }
+swc_ts_fast_strip     = { workspace = true }
+
+[dev-dependencies]
+bcode_workflow = { workspace = true, features = ["testing"] }
+tokio          = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default          = []
+fail-on-warnings = []

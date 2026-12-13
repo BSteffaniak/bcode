@@ -50,6 +50,7 @@ members = [
     "plugins/shell-plugin",
     "plugins/web-search-plugin",
     "plugins/vim-edit-plugin",
+    "plugins/workflow-js-plugin",
     "plugins/model-plugin",
     "plugins/compressed-session-search-plugin",
     "plugins/tantivy-session-search-plugin",
@@ -395,6 +396,7 @@ bcode_vim_edit_plugin                   = { version = "0.0.1-alpha.0", default-f
 bcode_web_search_plugin                 = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/web-search-plugin" }
 bcode_workflow                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow" }
 bcode_workflow_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow/models" }
+bcode_workflow_js_plugin                = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-js-plugin" }
 bcode_worktree                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree" }
 bcode_worktree_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree/models" }
 bcode_worktree_plugin                   = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/worktree-plugin" }
@@ -548,6 +550,7 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "rustls-tls-native-roots",
 ] }
 resvg = { version = "0.47.0", default-features = false }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"] }
 rpassword = { version = "7.4.0", default-features = false }
 rusqlite = { version = "=0.32.1", default-features = false, features = [
     "backup",
@@ -584,6 +587,9 @@ sshenv_vault = { version = "0.0.1-alpha.6", default-features = false, features =
     "device-seal-file",
     "profile-keys",
 ] }
+# TypeScript type stripping for script workflows: erases annotations in place, no transpiling.
+swc_common = { version = "28.0.0", default-features = false }
+swc_ts_fast_strip = { version = "61.0.0", default-features = false }
 switchy = { version = "0.5.0", default-features = false }
 switchy_database = { version = "0.5.0", default-features = false, features = [
     "schema",

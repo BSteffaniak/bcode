@@ -4401,6 +4401,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_js_plugin"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_workflow",
+ "bcode_workflow_models",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "swc_common 28.0.0",
+ "swc_ts_fast_strip",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_workflow_models"
 version = "0.0.1-alpha.0"
 dependencies = [
