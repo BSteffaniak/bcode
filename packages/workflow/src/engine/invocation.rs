@@ -15,8 +15,11 @@
 
 use std::sync::Arc;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use bcode_workflow_models::{
-    FailureClass, TaskError, TaskOutcome, TaskRecord, TaskState, Timestamp,
+    CommitAuthor, CommitRecord, FailureClass, TaskError, TaskId, TaskOutcome, TaskRecord,
+    TaskState, Timestamp,
 };
 use futures::FutureExt as _;
 
@@ -24,7 +27,10 @@ use super::assemble::{Ops, task_commit};
 use super::core::{Core, OwnedRun};
 use crate::error::Refusal;
 use crate::registry::TaskKind;
-use crate::runtime::{NextState, PhaseError, RuntimeError, TaskRuntime};
+use crate::runtime::{AbortSignal, NextState, PhaseError, RuntimeError, TaskRuntime};
+
+/// Commits read per poll while watching for abort requests.
+const ABORT_WATCH_PAGE: usize = 256;
 use crate::storage::{Authority, CommitBatch, CommitOutcome};
 
 /// A reserved task and the kind that runs it.
@@ -47,12 +53,119 @@ pub async fn invoke(core: Arc<Core>, invocation: Invocation) {
         record,
     } = invocation;
     let abort_mode = record.abort_requested;
+    let (abort_sender, abort_receiver) = tokio::sync::watch::channel(false);
+    let watch = (!abort_mode).then(|| {
+        watch_aborts(
+            Arc::clone(&core),
+            Arc::clone(&owned),
+            record.id,
+            abort_sender,
+        )
+    });
     let mut runtime = TaskRuntime {
         core: Arc::clone(&core),
         owned,
         record,
         abort_mode,
+        abort: AbortSignal::new(abort_receiver),
     };
+    let phases = run_phases(&core, &kind, &mut runtime, abort_mode);
+    match watch {
+        Some(watch) => {
+            tokio::select! {
+                () = phases => {}
+                () = watch => {}
+            }
+        }
+        None => phases.await,
+    }
+}
+
+/// Fire `abort` once an abort request reaching `task` is appended to its run's line: one for
+/// the task, for a task owning it, or for the whole run. Requests made through this engine
+/// are seen when committed, others within the engine's watch interval. Never returns.
+async fn watch_aborts(
+    core: Arc<Core>,
+    owned: Arc<OwnedRun>,
+    task: TaskId,
+    abort: tokio::sync::watch::Sender<bool>,
+) {
+    let mut commits = core.commits.subscribe();
+    let mut after = owned.inbox_seq.load(std::sync::atomic::Ordering::SeqCst);
+    let mut lineage: Option<BTreeSet<TaskId>> = None;
+    loop {
+        tokio::select! {
+            changed = commits.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+            }
+            () = tokio::time::sleep(core.config.watch_poll) => {}
+        }
+        let Ok(page) = core
+            .storage
+            .commits(&owned.run.id, after, ABORT_WATCH_PAGE)
+            .await
+        else {
+            continue;
+        };
+        let Some(last) = page.last().map(|commit| commit.seq) else {
+            continue;
+        };
+        after = last;
+        let targets: Vec<Option<TaskId>> = page
+            .iter()
+            .filter(|commit| commit.author == CommitAuthor::External)
+            .flat_map(|commit| &commit.records)
+            .filter_map(|record| match record {
+                CommitRecord::AbortRequested { task, .. } => Some(*task),
+                _ => None,
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if lineage.is_none() {
+            lineage = Some(task_lineage(&core, &owned, task).await);
+        }
+        let reaches = |target: &Option<TaskId>| {
+            target.is_none_or(|target| lineage.as_ref().is_some_and(|set| set.contains(&target)))
+        };
+        if targets.iter().any(reaches) {
+            let _ = abort.send(true);
+            break;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// `task` and every task owning it.
+async fn task_lineage(core: &Core, owned: &OwnedRun, task: TaskId) -> BTreeSet<TaskId> {
+    let mut lineage = BTreeSet::from([task]);
+    let Ok(tasks) = core.storage.tasks(&owned.run.id).await else {
+        return lineage;
+    };
+    let owners: BTreeMap<TaskId, Option<TaskId>> = tasks
+        .iter()
+        .map(|record| (record.id, record.owner))
+        .collect();
+    let mut current = task;
+    while let Some(Some(owner)) = owners.get(&current) {
+        if !lineage.insert(*owner) {
+            break;
+        }
+        current = *owner;
+    }
+    lineage
+}
+
+/// Run a reserved task's phases until it parks, ends or stops.
+async fn run_phases(
+    core: &Arc<Core>,
+    kind: &Arc<dyn TaskKind>,
+    runtime: &mut TaskRuntime,
+    abort_mode: bool,
+) {
     loop {
         let before = runtime.record.state.checkpoint().cloned();
         let deadline = runtime
@@ -61,9 +174,9 @@ pub async fn invoke(core: Arc<Core>, invocation: Invocation) {
             .filter(|_| !abort_mode && !runtime.record.timed_out);
         let clock = Arc::clone(&core.clock);
         let phase = if abort_mode {
-            kind.abort(&mut runtime)
+            kind.abort(runtime)
         } else {
-            kind.run_phase(&mut runtime)
+            kind.run_phase(runtime)
         };
         let phase = std::panic::AssertUnwindSafe(phase).catch_unwind();
         let result = match deadline {
@@ -76,7 +189,7 @@ pub async fn invoke(core: Arc<Core>, invocation: Invocation) {
             None => Some(phase.await),
         };
         let Some(result) = result else {
-            time_out(&mut runtime).await;
+            time_out(runtime).await;
             return;
         };
         let step = match result {
@@ -86,19 +199,19 @@ pub async fn invoke(core: Arc<Core>, invocation: Invocation) {
                     .map(|text| (*text).to_owned())
                     .or_else(|| panic.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "phase panicked".into());
-                fault(&mut runtime, "panic", message).await;
+                fault(runtime, "panic", message).await;
                 Step::Stop
             }
             Ok(Err(PhaseError::Task(error))) => {
                 if abort_mode {
-                    fault(&mut runtime, "abort_failed", error.message).await;
+                    fault(runtime, "abort_failed", error.message).await;
                 } else {
-                    fail(&mut runtime, error).await;
+                    fail(runtime, error).await;
                 }
                 Step::Stop
             }
-            Ok(Err(PhaseError::Runtime(error))) => stopped(&mut runtime, error).await,
-            Ok(Ok(())) => after_phase(&mut runtime, before.as_ref(), abort_mode).await,
+            Ok(Err(PhaseError::Runtime(error))) => stopped(runtime, error).await,
+            Ok(Ok(())) => after_phase(runtime, before.as_ref(), abort_mode).await,
         };
         if matches!(step, Step::Stop) {
             return;
@@ -144,7 +257,8 @@ async fn after_phase(
 
 async fn stopped(runtime: &mut TaskRuntime, error: RuntimeError) -> Step {
     match error {
-        RuntimeError::LeaseLost | RuntimeError::Storage(_) => {}
+        RuntimeError::LeaseLost => {}
+        RuntimeError::Storage(_) => cut_off(runtime).await,
         RuntimeError::Invalid(message) => fault(runtime, "invalid_state", message).await,
         RuntimeError::Stopped | RuntimeError::Conflict(_) => {
             if runtime.reload().await.is_ok() {
@@ -203,9 +317,30 @@ async fn write(runtime: &mut TaskRuntime, next: NextState, attempt: Option<u32>)
                 runtime.core.forget(&runtime.owned.run.id).await;
                 return;
             }
-            Ok(CommitOutcome::Refused(_)) | Err(_) => return,
+            Ok(CommitOutcome::Refused(_)) => return,
+            Err(_) => {
+                cut_off(runtime).await;
+                return;
+            }
         }
     }
+}
+
+/// Give up a run whose task was left running by a storage failure, such as a busy database.
+///
+/// The task's durable state still says `running`, and no invocation of this engine runs it
+/// any more. The run is dropped from this engine's owned set; the next pass adopts it again
+/// (its lease names this engine), and adoption recovers the task as a crash would have: it
+/// reruns from its checkpoint, or fails as `interrupted` when it was cut off inside an
+/// `unsafe` effect. Invocations of the run still in flight in this pass keep their lease
+/// until then.
+async fn cut_off(runtime: &TaskRuntime) {
+    tracing::warn!(
+        run = %runtime.owned.run.id,
+        task = runtime.record.id.0,
+        "workflow storage failed mid-phase; recovering the run on the next pass"
+    );
+    runtime.core.forget(&runtime.owned.run.id).await;
 }
 
 async fn fault(runtime: &mut TaskRuntime, code: &str, message: String) {

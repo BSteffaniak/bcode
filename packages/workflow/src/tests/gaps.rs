@@ -232,7 +232,42 @@ async fn driving_renews_leases_while_a_phase_runs() {
     driving.await.expect("join").expect("drive");
 }
 
+async fn aborts_reach_running_phases_at_once(backend: Backend) {
+    let store = Store::new(backend).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    let rival = super::support::engine(&store, "b", &clock, &world);
+    for (name, requester) in [("same", &engine), ("other", &rival)] {
+        let workflow = Workflow::new(name, vec![plugin("work", "until_aborted", Value::Null)]);
+        let run = engine
+            .submit(submission(workflow, Value::Null))
+            .await
+            .expect("submit")
+            .run
+            .id;
+        let driver = engine.clone();
+        let passes = tokio::spawn(async move { driver.run_until_idle().await });
+        until_status(&engine, &run, "work", TaskStatus::Running).await;
+        requester
+            .abort_run(&run, Some("stop".into()))
+            .await
+            .expect("abort");
+        tokio::time::timeout(Duration::from_secs(10), passes)
+            .await
+            .expect("the running phase stops without the clock moving")
+            .expect("join")
+            .expect("passes");
+        assert!(matches!(
+            task_by_step(&engine, &run, "work").await.terminal_outcome(),
+            Some(TaskOutcome::Aborted { .. })
+        ));
+        assert_eq!(status_of(&engine, &run).await, RunStatus::Aborted);
+    }
+    assert_eq!(world.with(|world| world.phases["aborted"]), 2);
+}
+
 both_backends!(
+    aborts_reach_running_phases_at_once,
     workflow_retry_applies_to_steps_without_their_own,
     timeouts_fail_parked_steps_after_aborting_owned_work,
     waits_that_would_form_a_cycle_are_refused,

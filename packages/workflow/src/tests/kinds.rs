@@ -51,6 +51,9 @@ pub fn test_registry(world: &World) -> TaskRegistry {
         .register(Arc::new(Stall))
         .register(Arc::new(Panics))
         .register(Arc::new(Hang))
+        .register(Arc::new(UntilAborted {
+            world: world.clone(),
+        }))
         .register(Arc::new(WaitOwner))
         .register(Arc::new(Effect {
             world: world.clone(),
@@ -246,6 +249,26 @@ impl TaskKind for Hang {
             .sleep_until(bcode_workflow_models::Timestamp(until))
             .await;
         runtime.complete(json!("done")).await
+    }
+}
+
+/// `test.until_aborted`: runs until an abort reaching it is requested, then stops, counting
+/// the notices it saw under `aborted`.
+struct UntilAborted {
+    world: World,
+}
+
+#[async_trait]
+impl TaskKind for UntilAborted {
+    fn name(&self) -> &'static str {
+        "test.until_aborted"
+    }
+
+    async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
+        runtime.abort_signal().requested().await;
+        self.world
+            .with(|world| *world.phases.entry("aborted".into()).or_default() += 1);
+        Err(crate::runtime::RuntimeError::Stopped.into())
     }
 }
 

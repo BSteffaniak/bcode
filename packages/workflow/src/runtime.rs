@@ -259,12 +259,49 @@ impl Tx<'_> {
     }
 }
 
+/// Notice that an abort reaching a running phase's task was requested.
+///
+/// A phase that waits on the outside world for long, such as a running process, selects on
+/// [`Self::requested`] to stop at once instead of polling: it ends its work and returns
+/// [`RuntimeError::Stopped`]. The task is handed back, the abort is applied by the next
+/// scheduling pass, and the kind's abort handler runs. The notice covers requests for the
+/// task itself, for any task owning it, and for its whole run, made through any engine.
+#[derive(Debug, Clone)]
+pub struct AbortSignal {
+    receiver: tokio::sync::watch::Receiver<bool>,
+}
+
+impl AbortSignal {
+    pub(crate) const fn new(receiver: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self { receiver }
+    }
+
+    /// Whether an abort was requested.
+    #[must_use]
+    pub fn is_requested(&self) -> bool {
+        *self.receiver.borrow()
+    }
+
+    /// Wait until an abort is requested. Never returns when none is.
+    pub async fn requested(&mut self) {
+        if self
+            .receiver
+            .wait_for(|requested| *requested)
+            .await
+            .is_err()
+        {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// The handle a phase uses.
 pub struct TaskRuntime {
     pub(crate) core: Arc<Core>,
     pub(crate) owned: Arc<OwnedRun>,
     pub(crate) record: TaskRecord,
     pub(crate) abort_mode: bool,
+    pub(crate) abort: AbortSignal,
 }
 
 impl std::fmt::Debug for TaskRuntime {
@@ -317,6 +354,13 @@ impl TaskRuntime {
     #[must_use]
     pub const fn is_aborting(&self) -> bool {
         self.abort_mode
+    }
+
+    /// A notice that fires when an abort reaching this task is requested while the phase
+    /// runs. See [`AbortSignal`].
+    #[must_use]
+    pub fn abort_signal(&self) -> AbortSignal {
+        self.abort.clone()
     }
 
     /// The engine clock.

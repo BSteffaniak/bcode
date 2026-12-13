@@ -79,7 +79,7 @@ pub use crate::plugin::{
 };
 pub use crate::registry::{Blocked, PhaseResult, TaskKind, TaskRegistry};
 pub use crate::runtime::{
-    ChildSpec, DocumentWrite, NextState, PhaseError, RuntimeError, TaskRuntime, Tx,
+    AbortSignal, ChildSpec, DocumentWrite, NextState, PhaseError, RuntimeError, TaskRuntime, Tx,
 };
 pub use crate::script::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
 pub use crate::storage::{MemoryStorage, SqliteStorage, Storage, StorageReader};
