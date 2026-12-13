@@ -29,8 +29,8 @@ pub use self::discovery::{discovery_is_bounded, outline, static_definition};
 pub use self::scenarios::{
     all_fails_fast, all_settled, any, call, concurrent_keyed, concurrent_unkeyed, context,
     crash_reattaches, fan_out_all, imitated_limit, keys, map_function, map_spec, memory_limit,
-    reordered_explicit, reordered_fails, rerun_limit, sandbox, sequential, stalled,
-    swallowed_memory_limit, swallowed_time_limit, thrown, time_limit, wait_and_sleep,
+    outline_in_live_graph, reordered_explicit, reordered_fails, rerun_limit, sandbox, sequential,
+    stalled, swallowed_memory_limit, swallowed_time_limit, thrown, time_limit, wait_and_sleep,
 };
 use super::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
 use crate::registry::{PhaseResult, TaskKind, TaskRegistry};
@@ -247,7 +247,7 @@ macro_rules! script_conformance_tests {
         $crate::script_conformance_tests!(@backends $fixtures;
             sequential fan_out_all crash_reattaches all_fails_fast any all_settled keys
             reordered_fails reordered_explicit wait_and_sleep context map_function map_spec call
-            concurrent_keyed concurrent_unkeyed rerun_limit thrown time_limit memory_limit
+            concurrent_keyed concurrent_unkeyed outline_in_live_graph rerun_limit thrown time_limit memory_limit
             swallowed_time_limit
             swallowed_memory_limit imitated_limit sandbox stalled);
 

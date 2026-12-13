@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bcode_workflow_models::{ClusterKind, Format, SignalKey, Submission, TaskOutcome, TaskState};
+use bcode_workflow_models::{
+    ClusterKind, Format, NodeStatus, SignalKey, Submission, TaskOutcome, TaskState,
+};
 use serde_json::{Value, json};
 
 use super::harness::{Harness, assert_unique};
@@ -464,6 +466,46 @@ pub async fn concurrent_unkeyed(fixtures: &dyn Fixtures, backend: Backend) {
     let error = harness.failure(&run).await;
     assert_eq!(error.code, "script_unkeyed_call");
     assert!(error.message.contains("key"), "{}", error.message);
+}
+
+/// [`Scenario::Outline`] run: the live graph starts from the declared children, and those the
+/// script never created are skipped once it has finished.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn outline_in_live_graph(fixtures: &dyn Fixtures, backend: Backend) {
+    let harness = Harness::new(fixtures, backend, test_limits()).await;
+    let Some(run) = harness.submit(Scenario::Outline, Value::Null).await else {
+        return;
+    };
+    let statuses = |graph: &bcode_workflow_models::RunGraph| -> Vec<(String, NodeStatus)> {
+        graph
+            .nodes
+            .iter()
+            .map(|node| (node.step_key.to_string(), node.status))
+            .collect()
+    };
+    let admitted = harness.engine.inspect(&run).await.expect("inspect").graph;
+    assert_eq!(
+        statuses(&admitted),
+        [
+            ("main".to_owned(), NodeStatus::Planned),
+            ("main/lint".to_owned(), NodeStatus::Planned),
+            ("main/approve".to_owned(), NodeStatus::Planned),
+        ]
+    );
+    harness.settle().await;
+    let finished = harness.engine.inspect(&run).await.expect("inspect").graph;
+    assert_eq!(
+        statuses(&finished),
+        [
+            ("main".to_owned(), NodeStatus::Completed),
+            ("main/lint".to_owned(), NodeStatus::Skipped),
+            ("main/approve".to_owned(), NodeStatus::Skipped),
+        ]
+    );
+    assert_eq!(finished.clusters[0].kind, ClusterKind::Script);
 }
 
 /// [`Scenario::RerunLimit`]: a script that suspends more often than allowed fails.
