@@ -53,7 +53,7 @@ Use this for primary output expected to remain in history, including:
 
 Keep the current value only while the invocation is open and remove it at closure. It must not enter
 session databases, event logs, projections, catalogs, manifests, artifact finalization, trace blobs,
-workflow state, crash reports, or structured telemetry.
+crash reports, or structured telemetry.
 
 Use this narrowly for:
 

@@ -61,10 +61,8 @@ State-root-owned, and therefore **not** affected by `sessions_root`:
   settings.db              interactive settings
   permissions.toml         runtime permission state
   tui.toml                 interactive TUI state
-  workflows/workflow.db    workflow persistence
   traces/                  diagnostic traces
   derived/                 regenerable derived data, including search indexes
-  ralph/                   loop state
 ```
 
 Session-root-owned:

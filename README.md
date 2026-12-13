@@ -4,7 +4,7 @@
 
 Bcode keeps coding work close to the repository. Inspect code, run commands, review changes, manage worktrees, and return to persistent sessions from a keyboard-first terminal interface. Sensitive operations pass through visible permission policy instead of disappearing behind an opaque agent loop.
 
-The same provider, tool, session, and workflow building blocks are available as a lean Rust library for applications that need an agent runtime without the TUI or daemon.
+The same provider, tool, and session building blocks are available as a lean Rust library for applications that need an agent runtime without the TUI or daemon.
 
 > [!IMPORTANT]
 > Bcode is early alpha and currently distributed from source. APIs, configuration, and storage formats may change before the first public release.
@@ -14,7 +14,7 @@ The same provider, tool, session, and workflow building blocks are available as 
 * **Made for the terminal.** Streamed output, rich Markdown, a command palette, session navigation, and native presentations for tools, diffs, files, and shell commands.
 * **Control the work.** Plan and build agents expose different capabilities, while shell commands, file changes, worktrees, and other sensitive operations follow explicit `allow`, `ask`, or `deny` policy.
 * **Keep the thread.** Sessions survive the terminal, can be reopened or forked, and can move into isolated Git worktrees when a task needs its own workspace.
-* **Extend the agent, not just the prompt.** Providers, tools, authentication, commands, skills, workflows, and rich TUI surfaces can all be plugin-owned.
+* **Extend the agent, not just the prompt.** Providers, tools, authentication, commands, skills, and rich TUI surfaces can all be plugin-owned.
 
 ## Run Bcode
 
@@ -70,7 +70,7 @@ Read the [SDK guide](docs/sdk.md) or explore the [executable examples](packages/
 
 ## Extend Bcode
 
-Bcode plugins are native Rust libraries with manifest-declared, versioned interfaces. A plugin can contribute model providers, tools, auth methods, commands, workflow blocks, session importers, visual adapters, and complete terminal surfaces. Bundled plugins use the same boundaries and can be disabled independently.
+Bcode plugins are native Rust libraries with manifest-declared, versioned interfaces. A plugin can contribute model providers, tools, auth methods, commands, session importers, visual adapters, and complete terminal surfaces. Bundled plugins use the same boundaries and can be disabled independently.
 
 Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](examples/hello-plugin).
 
@@ -79,7 +79,7 @@ Start with the [plugin guide](docs/plugins.md) and the [dynamic plugin example](
 * **SDK:** the `bcode` facade runs providers, tools, and stateful agents in-process without a daemon or renderer.
 * **Application:** the terminal client uses a local daemon for durable multi-client sessions and cross-process ownership.
 * **Presentation:** neutral events and session views feed frontend-specific renderers.
-* **Plugins:** domain services supply providers, tools, workflows, and UI contributions through explicit contracts.
+* **Plugins:** domain services supply providers, tools, and UI contributions through explicit contracts.
 * **Model router:** this workspace also contains [brouter](packages/router/README.md), a separately run OpenAI-compatible service for capability- and policy-based model selection. Normal Bcode use does not automatically enable that service.
 
 ## Documentation

@@ -36,7 +36,7 @@ to rerun effects. Permissions/interaction waits fail rather than opening a termi
 The reviewed `.github/bcode/ci-agent.toml` uses the ordinary `[agent.build]` policy
 schema, like local build/plan configuration. It allows checkout filesystem edits and a
 small set of validation/read commands, denies external-directory access, and disables
-interactive questions and workflow delegation. It is not a permission bypass or sandbox:
+interactive questions. It is not a permission bypass or sandbox:
 Cargo executes trusted project build scripts/tests, and shell commands can run project code.
 Review this policy for the actual task; denied or approval-dependent work fails closed.
 

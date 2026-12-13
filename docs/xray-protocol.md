@@ -199,17 +199,7 @@ produce explicit loss/omission, not truncated success. Never substitute canonica
 session trace files, reconstruct content from history or reinterpret unavailable
 payloads as empty complete data.
 
-## Recursive execution admission and transport recovery
-
-Session observation alone never grants access to workflow descendants. Execution
-watches/start-observed admission use the ordinary application boundary, not HTTP
-steering routes. Trusted plugin configuration supplies versioned expiring grants
-matching actor, root run, namespace, state location, operation and explicit recursive/
-deep scope. Missing, malformed, expired or mismatched grants fail closed. Execution
-permission is separate. Dispatch rechecks observation authorization; bounded watch
-pages and child readiness reserve capture before dispatch rather than claiming
-later parent events prove child coverage. Grant expiry/revocation and lost watch
-continuity remain explicit incomplete evidence, not implicit broader access.
+## Transport recovery
 
 The CLI decouples SSE intake from stdout, payload fetches and recording with an
 owned exporter child and bounded consumer queue (default 256;
@@ -377,11 +367,11 @@ repeated identical final close is idempotent; conflicting/late input is rejected
 `evidence_complete` requires finalized state, no sequence losses/domain omissions,
 no reported engine/contention drops or evictions, and all registered payloads stored.
 It means complete **registered local observation evidence**, not all-session content,
-all native callbacks, raw provider equivalence, task success or full workflow coverage.
+all native callbacks, raw provider equivalence, or task success.
 
 Default sink bounds are one MiB per serialized envelope/payload, 4096 references,
 one GiB event+payload bytes, and four MiB serialized manifest metadata. These are
-configurable recording resource policies, not architectural session/workflow limits.
+configurable recording resource policies, not architectural session limits.
 No database implementation, offline reader, signature scheme, automatic maintenance,
 reconstruction or durable replay protocol is provided. Future readers must bound
 input, reject unknown versions, no-follow/confine every reference open, verify full
@@ -392,5 +382,5 @@ length/digest before returning bytes, and preserve explicit incomplete states.
 Readiness, observed execution outcome, engine cutoff, transport drain, payload export,
 local sink close and independent task evaluation are distinct facts. The CLI exposes
 JSONL and errors; eval retains a separate evidence receipt with delivery/payload/
-continuity/workflow-child scope. A successful task cannot repair lost evidence, and
+continuity scope. A successful task cannot repair lost evidence, and
 a perfect recording does not establish task quality. See [eval use](xray.md#eval-use).

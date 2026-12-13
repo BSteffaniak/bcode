@@ -1,6 +1,6 @@
 # Rust SDK
 
-The `bcode` crate is the application-facing facade for Bcode's provider, agent, tool, session, and workflow capabilities. It can run entirely in-process without the terminal UI or local daemon.
+The `bcode` crate is the application-facing facade for Bcode's provider, agent, tool, and session capabilities. It can run entirely in-process without the terminal UI or local daemon.
 
 Bcode is not yet published on crates.io. Depend on the Git repository and pin a commit for reproducible application builds:
 
@@ -126,8 +126,7 @@ Enable `daemon-client` to use `BcodeClient` with a local Bcode daemon. This is s
 ## Portable application operations
 
 Daemon-backed Rust consumers use domain-owned traits implemented by `BcodeClient`,
-including session/runtime-work and observation, workflow run/authoring/observation,
-plugin services and interactions, typed commands, worktree, model/agent/skill, usage,
+including session/runtime-work and observation, plugin services and interactions, typed commands, worktree, model/agent/skill, usage,
 import/search, auth-pool and runtime-lifecycle access. See the
 [operation boundary](application-operation-boundary.md) and
 [parity inventory](application-operation-parity.md) for implemented paths and gaps;

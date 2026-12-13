@@ -123,12 +123,6 @@ background, not black. Opaque themes opt into backgrounds through semantic canva
 container, source, and diff roles. Raw terminal/program output keeps its own ANSI colors and is not
 reinterpreted as application chrome.
 
-Bcode's bundled `/loop` modal demonstrates the same boundary for plugin-owned application chrome:
-the host supplies typed canvas, text, muted, border, focus, and selection presentation through
-`PluginTuiTheme`; the plugin maps those styles into BMUX modal and input components without changing
-loop workflow semantics. Theme-less compatibility rendering remains available only when no host
-presentation is supplied.
-
 The `/theme` comparison pane follows the same renderer boundary. Its catalog metadata comes from the
 canonical discovered theme catalog, while representative transcript, tool, source, selection, and
 focus examples are bounded semantic fixtures rendered through existing presentation adapters. The
@@ -157,7 +151,7 @@ subscriptions, timers, redraw coalescing, and presentation cadence. Bcode contin
 composition, navigation, and all other product semantics. BMUX runtime types do not enter portable
 frontend or plugin contracts.
 
-Chat, pickers, dialogs, palettes, Ralph flows, and plugin surfaces are serialized by that root
+Chat, pickers, dialogs, palettes, and plugin surfaces are serialized by that root
 program. `TerminalShell` retains one terminal guard across onboarding, local initialization,
 review surfaces, and chat transitions; standalone wrappers enter their own shell only at an
 independent product entry point. Plugin CLI contributions classify daemon requirements from

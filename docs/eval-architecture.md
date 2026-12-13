@@ -1,6 +1,6 @@
 # Eval Architecture
 
-Bcode evals are a leaf capability for measuring agent, tool, prompt, model, and workflow behavior without infecting normal runtime crates.
+Bcode evals are a leaf capability for measuring agent, tool, prompt, and model behavior without infecting normal runtime crates.
 
 ## Boundary Rule
 

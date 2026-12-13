@@ -19,7 +19,6 @@ Every current bundled presentation schema is consumed by both renderer-native re
 | `ToolContributionPlaced` | Historical/supplemental compatibility event | No production plugin publishers; retained for historical decode and explicit supplemental/interactive consumption |
 | Question/interaction exchanges | Interactive semantic exchange, not transcript presentation | Intentionally separate; no primary presentation publisher |
 | Read-only filesystem operations | Canonical tool result plus optional plugin-owned primary request visual | Migrated through filesystem owner |
-| Workflow/loop control | Host/runtime semantic state, not tool transcript presentation | No migration required |
 
 Production searches used for this inventory:
 

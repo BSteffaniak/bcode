@@ -146,7 +146,7 @@ interrupts and tool-queue drains are never queued behind it.
   comparison. A next turn is admitted once the previous foreground result arrived
   with no queued native input and no pending callback; verified session-state mode
   additionally waits for the native idle marker. Foreground admission is not
-  settlement: background work stays observed, and workflow completion still
+  settlement: background work stays observed, and completion still
   requires authoritative settlement evidence.
 * Each observation page cycle pumps staged native records until the page budget is
   used or execution evidence needs host acknowledgement or hydration. Records
@@ -174,12 +174,12 @@ not populate `SubmissionAccepted.native_turn_id`.
 An authorized native Claude Code 2.1.308 test exercised the production Rust
 library over two submissions on one live subscription-backed connection. Exact
 UUID attribution, expected replies and native state observations were verified.
-This is library acceptance, not full Bcode workflow or interactive acceptance.
+This is library acceptance, not full Bcode integration or interactive acceptance.
 
 A separate native background-shell probe observed result and idle before shell
 completion and an automatic follow-up. The library therefore fences unsupported
 background activity rather than completing from idle or queue zero. General
-workflow completion still requires independently verified assignment-correlated
+completion still requires independently verified assignment-correlated
 terminal and background-settlement evidence. No artificial identity prompt,
 UUID-as-turn-ID substitution or automatic resend fills that gap.
 

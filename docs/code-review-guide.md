@@ -543,8 +543,7 @@ estimate shown before starting, never a limit; a fan-out whose estimated total p
 * **Streaming.** The writer calls `start` with a planned outline, then one `write` per section.
   Each finished call reaches the review app through tool reflection, which reloads just that
   version, so sections fill in one at a time.
-* **Fan-out** uses app-driven child sessions (below). Moving fan-out onto workflow task groups is
-  a later step.
+* **Fan-out** uses app-driven child sessions (below).
 * **Cancellation** is end to end: stopping cancels the parent and every child turn, marks the
   version cancelled, and keeps what was written.
 * **Cost** is estimated before fan-out from diff size, depth, children, rounds and catalog

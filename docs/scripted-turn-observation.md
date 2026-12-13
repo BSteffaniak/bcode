@@ -44,8 +44,8 @@ submission. Do not reuse a key to request different work. A deliberately new
 request needs a new key, but a timeout or transport failure is not evidence that
 starting new work is safe: first reconcile the original receipt and any committed
 effects. Keys are session-scoped, so creating a new session does not deduplicate
-an earlier job. This mechanism alone does not make workflow reruns or external
-publication idempotent.
+an earlier job. This mechanism alone does not make external publication
+idempotent.
 
 ## Configuration isolation limitation
 

@@ -15,7 +15,7 @@ The flags work with the default TUI, `--new`, `tui`, `send`, and plugin commands
 
 In the TUI, `--dangerously-bypass-all-permissions` keeps each session the launch creates or opens in bypass, through the [runtime session permission mode](#runtime-session-permission-mode), including sessions started from the startup or model picker and managed external sessions. Because the daemon holds the mode in memory, the launch steps the session in again whenever it attaches or resynchronizes (after a daemon restart or a recovered managed session) and retries a step in that failed. `/yolo off` steps a session out for the rest of the launch; `/yolo on` puts it back. `send` applies the flag to the turn it sends.
 
-`--dangerously-bypass-all-permissions` allows otherwise valid, available tool operations without evaluating configured agent or skill permission rules and without prompting. It can enable destructive commands, data loss, secret exposure, repository modification, and arbitrary effects from enabled tools. Canonical operation validation, tool and plugin availability, read-only or disabled turn/workflow ceilings, path confinement, provider authentication, and operating-system privileges still apply. The same holds for approvals a managed external session's native agent asks for (including Antigravity's own subagents): bypass approves them without consulting the agent's rules, so a configured `deny` does not block them.
+`--dangerously-bypass-all-permissions` allows otherwise valid, available tool operations without evaluating configured agent or skill permission rules and without prompting. It can enable destructive commands, data loss, secret exposure, repository modification, and arbitrary effects from enabled tools. Canonical operation validation, tool and plugin availability, read-only or disabled turn ceilings, path confinement, provider authentication, and operating-system privileges still apply. The same holds for approvals a managed external session's native agent asks for (including Antigravity's own subagents): bypass approves them without consulting the agent's rules, so a configured `deny` does not block them.
 
 `--disable-all-tools` exposes no agent tools to the model and rejects a tool call if a provider emits one anyway. Model generation, session context, project instructions, and non-tool application behavior remain available, so this mode is intentionally not described as hermetic.
 
@@ -109,22 +109,9 @@ For example, add this under `[agent.plan.permission.command_patterns]` to allow 
 * `edit` — path globs for `filesystem.edit`.
 * `external_directory` — a single action governing any tool argument that resolves outside the session working directory. This short-circuits before path-category matching: if a write path resolves outside `cwd` and `external_directory = "deny"`, the call is denied even when a more permissive `write` rule would match.
 
-## Workflow coordination defaults
+## Generic tool overrides
 
-The bundled build agent preauthorizes the exact execution-scoped workflow staging and
-publication tools. This removes the redundant tool prompt, not application authorization:
-active execution identity, current run ownership, exact retained candidates, reconciliation,
-and the run capability ceiling are still checked. Workers' tool calls retain their own
-permission checks. Plan-agent coordination tools remain disabled.
-
-Generic mutating tools support exact-name overrides (no wildcard matching):
-
-```toml
-[agent.build.permission.tools]
-"workflow.stage_task_group" = "ask"
-"workflow.publish_run_graph_edit" = "deny"
-```
-
+Generic mutating and read-only tools support exact-name overrides (no wildcard matching).
 These rules apply only to the generic mutating and read-only operations; they do not override
 filesystem, shell, or web operation rules or disabled tools. Declarative and runtime-state
 overlays retain their usual precedence. Unlisted mutating tools still ask by default, and
@@ -268,7 +255,7 @@ version = 1
 
 Existing `permission.command` and `permission.command_patterns` form an implicit base layer. Each explicit layer contains `command` legacy globs and/or `command_patterns` parsed patterns. **Last matching layer wins for each individual command.** Within one layer, action precedence is `deny > ask > allow`, with deterministic specificity/pattern tie-breaking; map serialization order is never policy order. In this opt-in mode an exact base legacy deny is not an unoverrideable guard: a later explicit exception can replace it. Unknown versions and malformed patterns fail closed.
 
-Layers do not override disabled tools, resource/path/external-directory/skill authorization, invalid or incomplete shell analysis, dynamic executable identity, or unresolved dynamic execution into automatic allow. Configured legacy allows retain their behavior for environment assignments and argument expansions; possible argv denials still fail closed. Redirections retain their path rules. After leaf resolution, whole-program aggregation remains `deny > ask > allow`: `allowed; denied` cannot launder a denied sibling. Policy identities include the ordered configuration, so a pinned workflow does not silently acquire later exceptions. Deploy runtime support before emitting this configuration; old binaries must not be used to interpret advanced policies.
+Layers do not override disabled tools, resource/path/external-directory/skill authorization, invalid or incomplete shell analysis, dynamic executable identity, or unresolved dynamic execution into automatic allow. Configured legacy allows retain their behavior for environment assignments and argument expansions; possible argv denials still fail closed. Redirections retain their path rules. After leaf resolution, whole-program aggregation remains `deny > ask > allow`: `allowed; denied` cannot launder a denied sibling. Policy identities include the ordered configuration, so a pinned policy does not silently acquire later exceptions. Deploy runtime support before emitting this configuration; old binaries must not be used to interpret advanced policies.
 
 #### Compiled policy reuse
 
@@ -292,7 +279,7 @@ Dynamic executables and oversized subjects retain conservative deny handling.
 bcode permission check --agent build --command 'git --no-pager commit -m example' --json
 ```
 
-This read-only interface parses the supplied string and calls the agent-policy service; it never runs the command. It previews the effective **declarative** policy through the enforcement evaluator, not a separately implemented matcher. Output includes the decision, source spans, static/dynamic word metadata, assignment counts, and matched-rule locators. Layer 0 is the implicit base; subsequent indices identify explicit layers in list order. Rule indices refer to sorted keys within the named `command` or `command_patterns` map. Match entries identify broad rules, the winner, regex flags, and conservative dynamic handling without echoing argument or assignment values. A preview allow is not an execution grant: session-specific runtime rules, pinned workflow policy, skill restrictions, resources, and other authorization still apply when an operation is actually requested. Use synthetic values when checking sensitive commands.
+This read-only interface parses the supplied string and calls the agent-policy service; it never runs the command. It previews the effective **declarative** policy through the enforcement evaluator, not a separately implemented matcher. Output includes the decision, source spans, static/dynamic word metadata, assignment counts, and matched-rule locators. Layer 0 is the implicit base; subsequent indices identify explicit layers in list order. Rule indices refer to sorted keys within the named `command` or `command_patterns` map. Match entries identify broad rules, the winner, regex flags, and conservative dynamic handling without echoing argument or assignment values. A preview allow is not an execution grant: session-specific runtime rules, skill restrictions, resources, and other authorization still apply when an operation is actually requested. Use synthetic values when checking sensitive commands.
 
 For Nix-generated configurations, keep ordered lists and advanced strings intact for Bcode. The shared Nix compiler lowers supported patterns centrally for OpenCode/Pi: finite literal expansions, diagnosed finite allow subsets, and conservative restriction globs. Required dynamic allows and ordered policies fail generation rather than silently broaden access; permission files do not need target-specific compatibility tables. Raw globs are not equivalent to Bcode's parsed operation facts. Serialize OpenCode output with the generator's backend-aware serializer to preserve rule precedence. Upgrade/build Bcode first, run non-executing checks and pure Nix tests, then separately review and authorize activation. No rebuild or switch is part of implementing these changes.
 
@@ -332,7 +319,7 @@ Any `[agent.<id>]` you declare is usable via `/agent <id>` in the TUI and the CL
 
 ### Authorization fact schema migration
 
-Shell authorization facts use schema version 3 and shell analysis uses schema version 2, requiring parser-owned symbolic argument shapes. Older/future authorization versions and older/future analysis are rejected; missing shape fields never default to a permissive interpretation. Rebuild shell, default-agents, and other native consumers together with the host. No durable session history is migrated by this change. Policy/profile digests include shell semantics version 5 as well as configuration: workflows pinned to earlier semantics fail policy-identity verification and require explicit reauthorization, not silent reinterpretation.
+Shell authorization facts use schema version 3 and shell analysis uses schema version 2, requiring parser-owned symbolic argument shapes. Older/future authorization versions and older/future analysis are rejected; missing shape fields never default to a permissive interpretation. Rebuild shell, default-agents, and other native consumers together with the host. No durable session history is migrated by this change. Policy/profile digests include shell semantics version 5 as well as configuration: policies pinned to earlier semantics fail policy-identity verification and require explicit reauthorization, not silent reinterpretation.
 
 Existing declarative command wildcard syntax does not need migration. Runtime rules that were remembered from raw full commands or broadened first words remain ordinary wildcard rules, but users should review and remove misleading entries. New prompts identify the executable subject; broaden behavior deliberately with explicit command rules rather than relying on old first-word derivation.
 

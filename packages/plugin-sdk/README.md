@@ -337,7 +337,7 @@ remains explicit uncertainty, never a request to replay effects.
 Clap commands/matches and native TUI/controller/paint traits remain Rust-local.
 Only `StaticCliOutcome` and its product host action have gained serialization for
 the portable CLI owner; parser layouts do not enter the ABI. Existing product
-contracts (providers, tools, auth, workflow, generation, interaction, composer and
+contracts (providers, tools, auth, generation, interaction, composer and
 workspace grants) retain their payloads and authorization semantics.
 
 Emitter/registrar values are now cloneable owned ports rather than `Copy` values.

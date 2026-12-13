@@ -1,6 +1,6 @@
 # Child sessions
 
-Sessions may have children, which can create further children without a fixed nesting-depth limit. Parentage is immutable and independent of workflow origin, copied context, workspace, model selection, and execution authority.
+Sessions may have children, which can create further children without a fixed nesting-depth limit. Parentage is immutable and independent of copied context, workspace, model selection, and execution authority.
 
 ## Create and discover
 
@@ -37,15 +37,11 @@ Running, queued, attention-needed, failed, idle, and unknown observations have b
 
 Hierarchy is explored incrementally, including loaded collapsed coordinators. Continuation cursors and incomplete coverage remain visible; a bounded resident view does not impose a limit on durable tree depth or size.
 
-## Workflow children
-
-Workflow execution-session parentage is separate from run-origin provenance. Authenticated graph publication binds generated work to the actual delegating session; callers cannot forge that binding through authored prompt metadata. Fresh isolated and pinned-generation execution sessions are children. Shared-parent sequential execution stays in its existing session and does not create a fictitious child. Context-copy and worktree policies remain independent of tree membership.
-
 ## Activity and authority
 
 Running, queued, permission wait, input wait, idle, failed, interrupted, and unknown are normalized observations; multiple facts may coexist. Idle does not mean accepted or completed, and an idle coordinator can have active descendants. Assignment acceptance remains orchestration-owned.
 
-Own-session evidence counts do not claim subtree totals. Nonresident sessions, event gaps, evicted evidence, and unobserved descendants remain unknown, partial, or degraded. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority. Existing workflow ownership and cancellation fencing remain unchanged.
+Own-session evidence counts do not claim subtree totals. Nonresident sessions, event gaps, evicted evidence, and unobserved descendants remain unknown, partial, or degraded. Activity pages are timestamped observations, not durable subscriptions or reconnect checkpoints. Monitoring installs no scheduler and acquires no execution authority.
 
 ## Activity watches
 

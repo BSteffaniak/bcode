@@ -42,7 +42,6 @@ A daemon is idle when it has no work. Work is:
 * managed native sessions with live work (a running turn, unsettled background work) for a
   session the daemon still has loaded;
 * running plugin tasks;
-* nonterminal workflow runs, including runs waiting on a retry schedule;
 * active X-ray observation.
 
 Connected clients are not work. A connection says that a client might want something, not that
@@ -63,7 +62,7 @@ themselves; the client does it for them:
 * **The announcement** (`Event::DaemonShutdown`) on any connection makes the client dormant. On a
   stream it surfaces as `ClientError::DaemonStopped`, never as an event to deliver.
 * **Streams wait.** `ClientConnection::recv_event` (and the watchers built on it: sessions,
-  runtime work, workflow runs, catalog) waits while dormant, sending nothing, then reconnects,
+  runtime work, catalog) waits while dormant, sending nothing, then reconnects,
   restores its subscriptions and attachment, and delivers a resync. Frontend loops that receive
   without reconnecting wait on `BcodeClient::daemon_live` instead of retrying.
 * **Real requests start it.** A request goes through `connect`, which starts this build's daemon
@@ -195,7 +194,6 @@ idle.
 | The daemon crashes | Replaced with bounded attempts, then reported |
 | A request races idle shutdown and the daemon stays (blockers changed) | the refusal is retried and the same daemon answers |
 | A permission prompt waits on the user | work: the daemon stays |
-| A workflow run waits for its retry | work: the daemon stays until the run settles |
 | Several clients of one build | one client's work keeps the daemon; the others receive events while it is up |
 | Two builds want to own one session | the lease decides; the other follows the feed |
 | One-shot commands, review, plugin surfaces | same presence through `bcode_client` |

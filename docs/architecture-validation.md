@@ -57,8 +57,7 @@ The graph cannot detect business logic hidden inside an otherwise permitted crat
 ## Portable plugin contracts
 
 IPC and configuration consume plugin-owned metadata from `bcode_plugin_models`, not the
-concrete plugin runtime. Template descriptors parameterize workflow schema/definition types;
-runtime loading and validation remain in `bcode_plugin`. Selection and visual-route metadata
+concrete plugin runtime. Runtime loading and validation remain in `bcode_plugin`. Selection and visual-route metadata
 retain their existing representation while rendering and route selection remain outside models.
 This removes the former IPC/config paths through `bcode_plugin -> bmux_plugin -> bmux_tui`.
 The resolved dependency check enforces portable frontend boundaries; no exception was added.

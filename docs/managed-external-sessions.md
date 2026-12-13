@@ -6,7 +6,7 @@ An external harness is an execution backend for an ordinary Bcode session, not a
 model provider. Session parentage, workspace selection and canonical history retain
 their existing ownership. Unrelated native conversations remain import-plugin scope.
 
-The application boundary admits interactive, tool, command and workflow operations.
+The application boundary admits interactive, tool and command operations.
 It resolves the configured harness instance and verifies execution ownership before
 calling the native plugin. Selecting a session or naming a parent is not authority.
 Plugins interpret native protocols and capabilities; they do not schedule Bcode tools
@@ -15,8 +15,8 @@ application operation explicitly creates an independently controlled Bcode child
 
 Portable contracts live in `bcode_harness_models`, plugin registration/routing in the
 plugin domains, and canonical external evidence in session models and persistence.
-`bcode_claude_code` is a protocol/process library independent of Bcode's application,
-persistence and workflow implementations. Antigravity, Claude Code and Codex integrations are
+`bcode_claude_code` is a protocol/process library independent of Bcode's application
+and persistence implementations. Antigravity, Claude Code and Codex integrations are
 separately disableable plugins, as is the generic managed-session tool plugin.
 
 ## Identity and evidence
@@ -88,7 +88,7 @@ must retain responsibility separately; neither may be inferred from idle or a
 successful response.
 
 These are compatibility and implementation contracts, not a claim of completed
-native, workflow, or frontend acceptance. Each adapter's supported tracking and the
+native or frontend acceptance. Each adapter's supported tracking and the
 production persistence/policy journey require separate verification.
 
 ## Canonical delivery and recovery
@@ -249,7 +249,7 @@ child. Naming a parent in a request is still not authority; the authenticated in
 session must be the child's recorded parent, the child must already be a managed session in the
 same canonical workspace, and every operation still passes tool permission policy and canonical
 ownership, generation and retained-target admission. Creation remains limited to the calling
-session as parent. Clients and workflow callers keep their own admission routes.
+session as parent. Clients keep their own admission routes.
 
 Two invocation-only reads support delegation (`bcode_harness_models::delegation`):
 `binding` returns the child's exact retained instance and prepared/confirmed target (or none
@@ -265,7 +265,7 @@ and frontends close the prompt. A withdrawal is neither an answer nor a Bcode de
 
 Cancellation retains its canonical intent and dispatch receipt. Native interruption
 is an attempt whose acknowledgment is not authoritative settlement. Unconfirmed
-effects remain visible as uncertain; workflow completion requires authoritative
+effects remain visible as uncertain; completion requires authoritative
 execution evidence, not merely a session identifier or a native result message.
 
 An interrupt may name the submission whose turn the caller saw running
@@ -319,7 +319,7 @@ Daemon-owned sensitive flows are ephemeral and bounded, shared only by the actua
 credential namespace with independently cancellable waiters. Reconnect may recover
 a still-live flow; restart requires fresh readiness inspection, not replay of a
 callback or login mutation. Sensitive URLs, codes and input never enter ordinary
-session history, model context, tool traces or workflow payloads. Readiness status,
+session history, model context or tool traces. Readiness status,
 refresh and remote verification are distinct operations.
 
 Plugins may explicitly declare the query service `bcode.harness.terminal-auth/v1`
@@ -423,7 +423,7 @@ projection so display filtering is identical.
 Claude native-account login remains the default (`billing.route = "native"`). API billing is a
 separate, explicit route; it never imports native subscription credentials or falls back to them.
 The API route requires a `VaultManaged` instance and an exact plugin-owned `sshenv` auth profile.
-No key belongs in plugin configuration, workflow JSON, instance catalogs, or command arguments.
+No key belongs in plugin configuration, instance catalogs, or command arguments.
 
 Example non-secret configuration (replace paths and verify the installed native version):
 
@@ -465,7 +465,7 @@ namespace, and this auth binding:
 
 The credential namespace is the compact JSON array of the absolute vault path and actual vault
 storage-profile name, not a display label. The profile's declared credential mapping must match
-the owning plugin's registered API-key field. Current caller/workflow authorization and canonical
+the owning plugin's registered API-key field. Current caller authorization and canonical
 managed-session ownership are rechecked for every credential lookup. Matching configuration alone
 never grants access. Missing, changed or revoked ownership, wrong custody/provider/profile/namespace,
 unavailable material and cancellation fail closed. Ambient API keys and alternate native billing
@@ -576,7 +576,7 @@ segment still finalizes.
 ### Mid-session configuration
 
 `ManagedSessionOperation::Configure` (CLI: `bcode harness configure --request`) is an
-interactive client control. Workflow and tool invocations are refused before admission. The
+interactive client control. Tool invocations are refused before admission. The
 daemon admits the current client and owner, requires the selected backend's declared
 `model_switch` or `permission_mode` capability (`Supported` or `Constrained`), retains a
 `DeliveryClaimed` record, delivers once and records `DeliveryCompleted`, exactly like

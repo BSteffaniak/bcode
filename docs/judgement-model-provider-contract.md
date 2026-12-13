@@ -39,9 +39,6 @@ quota/rate limits, model unavailability, and temporary failure must remain disti
 
 The host application interface is `bcode.judgement-application/v1`, not a provider interface:
 
-* `judge` accepts explicit `WorkflowJudgementRequest` with provider route, owned auth-profile
-  selection, and typed request. Empty profile explicitly selects provider-declared environment
-  credentials. Application/client explicit access uses the same central routing boundaries.
 * `optional_judge` accepts `OptionalRequest { feature, selection, request }`, where `selection`
   is an optional exact `SetupSelection`. It returns `OptionalResponse { response }`; `None`
   means retain ordinary caller behavior, never a negative answer or completion verdict.
@@ -72,11 +69,9 @@ successive rankings that overwrite each other. Recommendations also order eligib
 definitions without activation or execution authority. Protected entries keep their slots,
 and a complete permutation preserves every candidate; uncertain/error results retain baseline.
 Loop-owned triage adds fixed request-only next-model diagnostic context and a live Supplemental
-Transient frontend contribution, not canonical history. Goal/loop iteration progress adds
-advisory probabilities, never retry/cancel/completion
-commands. Session and evaluation labels stay distinct from canonical events and measured
-oracle outcomes. Explicit loop judgement evaluation remains separately selected and does not
-turn automatic progress monitoring into completion authority.
+Transient frontend contribution, not canonical history. Progress monitoring adds advisory
+probabilities, never retry/cancel/completion commands. Session and evaluation labels stay
+distinct from canonical events and measured oracle outcomes.
 
 Application-route, IPC/client, plugin, and loopback tests exercise typed validation, owned auth,
 failures, and cancellation. Opt-in historical live hosted verification is evidence of that

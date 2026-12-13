@@ -1,6 +1,6 @@
 # Plugins
 
-Bcode uses plugins for domain behavior rather than treating extensibility as a thin callback layer. Model providers, tools, authentication methods, commands, skills, workflows, session importers, visual adapters, and complete TUI surfaces can all be plugin-owned.
+Bcode uses plugins for domain behavior rather than treating extensibility as a thin callback layer. Model providers, tools, authentication methods, commands, skills, session importers, visual adapters, and complete TUI surfaces can all be plugin-owned.
 
 The initial plugin runtime loads native Rust dynamic libraries. Plugins are trusted native code, not sandboxed extensions. Invocation callback lifetime, unsafe-boundary, and performance migration requirements are defined in [Native plugin invocation safety and performance architecture](native-plugin-invocation-safety.md).
 
@@ -109,7 +109,6 @@ A plugin manifest declares stable identity, runtime ABI information, concurrency
 * model-callable tools;
 * authentication providers and enrollment methods;
 * command-palette and slash-command contributions;
-* workflow blocks and templates;
 * event subscriptions;
 * structured visual adapters;
 * renderer-native TUI surfaces, which may mount an HTML page the host renders in their region
@@ -202,16 +201,14 @@ effects.
 Fork prompt discovery is generation-pinned and bounded. Renderer-neutral Markdown presentation is
 always returned as a fallback; the native TUI adapter adds direct selection. After selection, the
 plugin separately retrieves the complete canonical user message so truncated preview text never
-becomes authoritative draft state. Disabling the plugin removes these product workflows without
-affecting session storage, normal session use, or workflow-owned fixed-generation derivation.
+becomes authoritative draft state. Disabling the plugin removes these commands without
+affecting session storage or normal session use.
 
-## Workflows and presentation
+## Presentation
 
-Plugins can contribute typed workflow blocks and immutable templates without owning the generic scheduler or durable workflow store. They can also publish structured presentation payloads with renderer-specific adapters and a generic fallback.
+Plugins can publish structured presentation payloads with renderer-specific adapters and a generic fallback.
 
 See:
 
-* [Workflow plugins and templates](workflow-plugins-and-templates.md)
-* [Plugin-authored durable workflows](plugin-workflows.md)
 * [Plugin presentation updates](plugin-live-progress.md)
 * [Tool runtime ownership](tool-runtime-contract-ownership.md)

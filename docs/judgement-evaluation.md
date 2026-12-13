@@ -39,15 +39,11 @@ This scaffolding does not demonstrate live gains or six-feature quality improvem
 
 ## Implemented eval-attempt producer evidence
 
-Workflow evaluation writes `eval-judgement-observation.json` after the independent oracle
-is evaluated. Invalid/incompatible identity or schema, unresolved terminal status, and export
-failure produce a bounded unavailable-evidence warning without changing the authoritative eval
-result; unavailable evidence is not advertised as an artifact or promoted. The eval-owned `EvalAttemptJudgementObservation` version-one envelope uses
-actual workflow run identity, not a fabricated session/turn identity. It retains the existing
+The eval-owned `EvalAttemptJudgementObservation` version-one envelope retains the existing
 portable eval consumer operation: checked failure prerequisite, optional inference telemetry,
-and downstream application acknowledgment. Unresolved workflow status is not terminal closure.
+and downstream application acknowledgment.
 
-`diagnosis::invoke_attempt` is the workflow's real CLI adapter; `settle_attempt` is shared with
+`diagnosis::invoke_attempt` executes the real optional-judge CLI adapter; `settle_attempt` is shared with
 public optional-judge service capture. Applied means the consumer validated and installed the
 advisory label, not merely that central inference returned advice. Called disabled responses
 remain triggered invocations with explicit baseline retention. An absent failure prerequisite
@@ -64,7 +60,7 @@ claims. Normal recommendations now expose bounded producer-owned tool/skill iden
 final selection ordinals; changing multi-round selections remain unavailable to the legacy
 single-selection scorer. Actual eval capture uses `EvalRun` in a separate CLI process and
 `NormalEvalAttempt` scope, retaining normalized failure stages and verified partial facts.
-Incomplete workflow inspection or capture still blocks end-to-end conclusions.
+Incomplete capture still blocks end-to-end conclusions.
 
 ### Normal-path study drivers
 
@@ -88,18 +84,11 @@ correlations before creating a new source-pinned schedule; unresolved admissions
 Adapter bindings must preserve the authored task and independent oracle. An unsupported binding is
 not permission to substitute a different pilot task or report an unexecuted arm as a loss.
 
-Workflow inspection exposes versioned, transaction-scoped canonical-attempt coverage separately
-from unsupported semantic/full-history collections. Scoped closure additionally requires complete
-canonical session histories and verified model/tool receipt exports. Unsupported or missing exports
-remain incomplete even when graph, attempts and terminal output are known. This is neither a
-full execution-history certificate nor a durable-resume guarantee.
-
 `fixtures/evals/judgement/normal_study.py` provides CSV, record-ID, checkout-validation and
 confined-path repair families with bounded independent behavioral oracles. Repetitions and
 cross-feature reuse do not make independent families. Its new study schedule is separate
 from the existing held-out fixtures; generating or freezing it does not establish execution
-or improvement. Generated workflow suites require explicit state/configuration selection;
-shared-daemon suites supply environment pins rather than an isolated-daemon config overlay.
+or improvement. Generated shared-daemon suites supply environment pins rather than an isolated-daemon config overlay.
 
 No driver establishes six-feature improvement merely from inference counts, applied advice,
 configuration, task success, or a single paired result. Preserve losses, ties, overhead
@@ -208,23 +197,20 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s fixtures/evals/judgeme
 python3 fixtures/evals/judgement/benchmark.py oracle-controls development /ABS/NEW/controls
 python3 fixtures/evals/judgement/benchmark.py materialize development direct /ABS/NEW/direct
 python3 fixtures/evals/judgement/benchmark.py materialize development editing /ABS/NEW/editing
-python3 fixtures/evals/judgement/benchmark.py materialize development swarm /ABS/NEW/swarm --subject-binary /ABS/APPROVED/FRESH/bcode
 ```
 
 These commands prepare data only, never execute providers or subjects. Set
 `TMPDIR=/Volumes/ehdd/bcode-eval-artifacts/tmp`; destinations must be new and outside the
 fixture root. Subject freshness, exact identity/config reproduction and permission remain
 coordinator prerequisites; merely naming an existing file doesn't verify an approved binary.
-No mutable build/PATH or historical swarm fixture binary is substituted.
+No mutable build/PATH binary is substituted.
 
-Direct reuses the existing `fixtures/evals/swarm/coding.toml` direct-agent design: `agent`
-executor with isolated `config_toml` judgement policy. This is actual direct **task execution**,
+Direct uses the `agent` executor with isolated `config_toml` judgement policy. This is actual direct **task execution**,
 not a tool-only `direct_tool` microbench or a substitute for consumer capture. Editing uses
-the same supported agent boundary and bounded file/shell tools. Swarm reuses the supported
-`workflow` executor and `collaborate` strategy, explicit binary, workflow publication/edit
-plugin config and judgement overlays. Concurrency is one; attempts and iterations are
+the same supported agent boundary and bounded file/shell tools.
+Concurrency is one; attempts and iterations are
 bounded. Cases have independent command oracles and byte-preserved inputs. No opaque CLI
-command adapter or guessed direct/swarm operation is emitted.
+command adapter or guessed direct operation is emitted.
 
 Fourteen arms are seeded/counterbalanced within each task/repetition block: global-off,
 six only-feature, all-on, six without-feature. Isolated comparisons are global-off versus
@@ -242,8 +228,7 @@ means the oracle rejected them, not that quality passed. Preserve calibration ar
 ## Actual consumer capture readiness
 
 Direct and editing currently share the same agent boundary, prompt and bounded tools;
-mode labels are not evidence of distinct execution strategies. Swarm requires independently
-observed worker dispatch/integration; selecting `workflow` alone is not that evidence.
+mode labels are not evidence of distinct execution strategies.
 Generated `schedule.json` records the corpus digest, execution boundary and unverified
 trigger evidence. Each block has a separate `trigger-contract.json`; the existing
 `request.json` remains exactly `{feature,input}` for capture compatibility.
@@ -285,12 +270,11 @@ invocation or explicit typed fallback/abstention; unknown counters, numeric bool
 missing facts fail closed. Passing this preflight still returns `normal_turn_ready: false`.
 Coordinator owns collecting these facts and applying overlays; tooling does not self-attest.
 
-There is currently no public turn-correlated optional ledger. Ordinary direct/editing/swarm
+There is currently no public turn-correlated optional ledger. Ordinary direct/editing
 artifact tasks therefore cannot claim Jev treatment or zero off-arm optional calls; their
 normal-path gates remain unknown even after successful artifacts. Direct tasks currently declare only
 `filesystem.read`, `filesystem.write`, `filesystem.edit`, `shell.run`; this declaration is
-not user approval. Workflow tools are
-not added to their allowlist. Swarm publication needs separate coordinator authorization.
+not user approval.
 
 These contracts describe triggerable integration designs, not completed wiring. Reading
 recorded failure text does not create a failing tool result; reading observations does not
@@ -325,8 +309,7 @@ an enhancement ran or contributed. Collect corresponding public bounded captures
 subject/pairing identity, consumer result/fallback, actual ranking/admission, discovery,
 verification/inference counts, errors/retries and terminal outcome. Missing capture remains
 unknown/unavailable. Progress ServiceConsumer cannot establish window detection delay;
-ordinary loop/workflow capture must provide that. Workflow history marked unavailable stays
-degraded even if advisory diagnosis is useful.
+ordinary session capture must provide that.
 
 No DB/private persistence/provider secrets or raw request replay. Eval remains a leaf;
 runtime telemetry is domain-generic. Advice never changes permissions, retry authority,

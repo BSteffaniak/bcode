@@ -46,7 +46,7 @@ normal reads do not sweep or repair them.
 The TUI bounds hydration failures to eight consecutive attempts for an unchanged artifact target.
 Exhaustion preserves the decoded prefix and exposes a failed invocation instead of polling forever.
 A newer source revision or explicit session reset permits another attempt. This is local
-presentation-fetch policy, not an execution or workflow retry limit.
+presentation-fetch policy, not an execution retry limit.
 
 ## Missing artifacts during manual compression
 
@@ -893,7 +893,7 @@ Startup registration failure now uses the same durable maintenance blocker as fa
 admission, before the client accept loop starts. Both paths latch local tracking failure even
 when blocker persistence fails. Tests cover blocker survival after healthy shutdown/restart and
 an unavailable registry without modifying the obstructing file. Registration now runs before
-background services, workflow recovery, and ready callbacks in `run_constructed_server`, rather
+background services and ready callbacks in `run_constructed_server`, rather
 than immediately before the accept loop. A startup lifecycle test verifies that foreign maintenance
 is blocked until clean shutdown; the unavailable-registry test exercises registration failure itself.
 This does not establish an older-reader fence or make double-failure fallback safe for automatic

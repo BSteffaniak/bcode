@@ -55,10 +55,8 @@ The git client (`bcode git`) registers its actions in `git.*` scopes; see
 [the git client documentation](git-ui.md#keybindings) for the scope order and default keys.
 
 The child monitor toggle (`tui.monitor.toggle`) defaults to `Ctrl+G` in chat.
-Global session search (`tui.session.search`) is unbound by default and remains configurable.
-Workflow scheduling-page navigation is also
-unbound where the former Shift-N shortcut was already consumed by new authoring.
-Both actions remain configurable and appear in effective action discovery.
+Global session search (`tui.session.search`) is unbound by default, remains configurable, and
+appears in effective action discovery.
 
 
 Bcode's terminal keybindings are scoped and configurable in `bcode.toml`. Each table maps a key to an action ID. Set a key to `""`, `"none"`, or `"unbind"` to remove its default binding.

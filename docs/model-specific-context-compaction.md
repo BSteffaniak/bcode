@@ -256,7 +256,7 @@ synthesis envelope. It binds the original activation, retry counters, round/outp
 selected compaction plan to a protected phase. Manual compaction does not acquire this automatic
 turn-recovery authority.
 
-Recovery verifies the original execution descriptor and session/workflow ownership; it does not
+Recovery verifies the original execution descriptor and session ownership; it does not
 substitute the replacement daemon's configuration. Config-recovery sources remain confined to
 verified allowed roots; private restart fixtures keep their config inside the session root rather
 than relaxing confinement. A recovery dispatch matches the activated FIFO record by session ID,

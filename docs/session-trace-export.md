@@ -2,7 +2,7 @@
 
 Trace export is explicit, sensitive diagnostic access to already retained content.
 It neither enables capture nor reconstructs inputs from subsequent events. It is
-independent of evals and works for ordinary and workflow execution sessions.
+independent of evals and works for ordinary sessions.
 
 ## Application contract
 
@@ -113,8 +113,7 @@ byte range, preserve binary bytes and completeness, and require intentional
 sensitive capture/export use. It must not expose provider configs, silently enable
 capture, imply redaction guarantees, or label partial/retained captures as exact
 complete model inputs. Eval callers can use their existing canonical introspection
-sequence to request the corresponding blob. Workflow callers use each execution
-session's own identity and sequence, not a parent-session reference.
+sequence to request the corresponding blob.
 
 ## Coverage and limits
 

@@ -9,12 +9,12 @@ repair, steering, or cross-session aggregation facility. The optional
 browser UI; it does not change execution semantics.
 
 **Implementation status:** this checkout contains live capture, typed reference export,
-independently negotiated native payload transfer, bounded CLI consumption/recovery,
-and explicitly authorized recursive workflow observation. Ordinary events and
+independently negotiated native payload transfer, and bounded CLI consumption/recovery.
+Ordinary events and
 sensitive payload captures now use separate bounded global channels rather than
 acquiring observer consumer state on producer paths. Source changes and
 coordinator-reported package tests are prior-phase validation, not release
-certification: fresh integrated workflow, exporter lifecycle, and evidence acceptance
+certification: fresh integrated exporter lifecycle and evidence acceptance
 remain pending. Transient lifecycle contention and capacity exhaustion can still
 lose diagnostics; passing individual runs does not establish lossless capture or
 complete provider coverage. See [validation](#validation-requirements).
@@ -138,7 +138,7 @@ The runtime does not gain execution authority from diagnostic data.
 The server authorizes exact session scope and sensitive access, performs bounded
 current session-health/read admission, then attaches to its existing instrumentation
 hub. It does not replay canonical event history to fill a missing capture. HTTP is
-a read-only adaptation of that application boundary. Session/workflow mutation
+a read-only adaptation of that application boundary. Session mutation
 continues through normal application APIs, not X-ray routes.
 
 Provider wire details stay provider-owned, separate from public frontend events.
@@ -207,10 +207,9 @@ prove complete bytes, all stream variants, subsequent calls, or future providers
 | Providers | Provider-owned request/body/stream projections in bundled OpenAI-compatible, Bedrock, JEV, auth-broker and fake integrations; normalized runtime lifecycle/usage | Provider-specific limits/redaction apply; no headers/auth/config export, byte-exact HTTP transcript or complete adapter parity claim |
 | Native plugins | Independently negotiated event/payload extensions, host-origin chunk retention, typed references and retained callback leases | Old event-only hosts cannot retain payloads; quota, contention, expiry and unsupported negotiation remain explicit loss |
 | Tools/interactions | Dispatch, authorization/exchange waits, outcomes, cancellation and unfinished boundary observations | Cancellation request does not prove rollback or absence of effects; content remains explicitly deep |
-| Workflows | Run/activation/attempt observations plus bounded recursive execution watches and pre-dispatch child readiness under exact trusted grants | Parent attachment alone does not authorize descendants; root, recursive and deep scope require explicit expiring authorization; no whole-tree completeness claim |
 | Payloads | Observation-owned bounded references, authorized ranged export, consumer full-length/digest verification | Eviction/unavailable bytes remain missing; no private storage path fallback; export promptly before retention ends |
 | Recording | Replaceable sink; JSONL + payload bundle; private files, integrity coordinates, atomic lifecycle manifest | Unix only; no database sink, automatic repair/resume or offline reader in this implementation |
-| Eval | Readiness before submission, segmented task/workflow capture and separate evidence receipts | Task outcome is independent; recursive coverage and payload completeness fail closed on missing, opaque or interrupted evidence; final positive acceptance pending |
+| Eval | Readiness before submission, segmented task capture and separate evidence receipts | Task outcome is independent; recursive coverage and payload completeness fail closed on missing, opaque or interrupted evidence; final positive acceptance pending |
 | Validation | Engine tests reported by the coordinator; fresh integrated acceptance remains pending | Required checks and final rebuilt-artifact acceptance are not interchangeable; no release certification |
 
 ## Eval use
@@ -227,24 +226,17 @@ Each captured execution session gets an `xray` bundle and an
 readiness, delivery, payload retention, continuity and aggregate evidence status
 from the ordinary task outcome. An attach/export/flush failure must not become a
 passing evidence result, nor overwrite the task's score/exit status. Root session,
-recursive descendant and deep capture are distinct authorization scopes. The bundled
-workflow plugin accepts versioned `execution_observation_policy` grants only from
-trusted configuration, matching actor, exact root run, namespace, state location,
-recursive/deep flags and operation. Grants expire and are rechecked at dispatch;
-missing, malformed, expired or mismatched grants deny capture. Diagnostic approval
-is not permission to execute work. Bounded watch pages and exact child readiness
-support recursive observation without treating a parent attachment as tree access.
+recursive descendant and deep capture are distinct authorization scopes. Diagnostic approval
+is not permission to execute work.
 
 An earlier offline cache eval reported `daemon_restart_gap` while its task passed;
 that is degraded-evidence reporting, not successful complete capture. Native payload
 retention is now implemented, but a previous omission or opaque event is not repaired
-retroactively. The current positive workflow completeness run remains unsuccessful
-pending final rebuilt-artifact validation.
+retroactively.
 
-Workflow evals can select another executable and environment. Without an explicitly
-supplied subject endpoint, the implementation guards against bootstrapping a
-mismatched consumer binary/environment. An explicit endpoint remains the caller's
-responsibility to bind to the intended subject; bearer access is not proof of model
+Without an explicitly supplied subject endpoint, the implementation guards against
+bootstrapping a mismatched consumer binary/environment. An explicit endpoint remains the
+caller's responsibility to bind to the intended subject; bearer access is not proof of model
 selection, exact provider delivery, task success or whole-run coverage.
 
 ## Validation requirements
@@ -256,8 +248,7 @@ engine, client/controller, CLI, provider, native-bridge, server and eval tests u
 run the ignored native regression with an explicit absolute
 `BCODE_XRAY_TEST_PROVIDER_LIBRARY` and record artifact hashes. Run the offline
 `scripts/check-xray-e2e.sh` with deliberately selected matching executable/test/library
-artifacts, plus the workflow eval positive-completeness and authorization-negative
-fixtures. The runner alone does not execute every native/unit regression. Changes
+artifacts. The runner alone does not execute every native/unit regression. Changes
 to host cache planning or eval cache paths also require
 `scripts/check-prompt-cache-eval.sh`. Retain failures and distinguish source, artifact
 identity, command success, task outcome and evidence completeness. No live-provider

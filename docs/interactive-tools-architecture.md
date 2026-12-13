@@ -249,10 +249,9 @@ budget behavior; eviction must not allow a previously committed operation to exe
    member's canonical terminal result is verified. Retire the interaction wait only
    with a durable replacement obligation, retaining a locator through every crash window.
    The server consumes the recovered admission binding into an original-turn permit,
-   retaining the session lease without a release/reacquire gap. Non-workflow execution
-   retains session/turn authority; workflow execution additionally retains a typed current
-   run-authority guard with cancellation/dispatch association. Revalidate at commit and
-   execution boundaries. Neither `workflow_authorized: bool` nor a stored owner ID is proof.
+   retaining the session lease without a release/reacquire gap. Execution retains
+   session/turn authority. Revalidate at commit and execution boundaries. A stored owner ID
+   is not proof.
 5. A distinct `ResumeOriginalTurn(proof)` entry validates the original config recipe,
    provider/model/profile/auth policy and current authorization, restores the envelope,
    and enters the post-batch loop boundary exactly once. Missing/request-only recipes,
@@ -268,8 +267,7 @@ budget behavior; eviction must not allow a previously committed operation to exe
 #### Integration blockers and acceptance gates
 
 Schema/digest/budget approval, transactional batch hooks (including streamed/pipelined
-request publication), pinned accepted-activation reads, consuming permit transfer, typed
-workflow authority retention, and the dedicated model-loop entry remain required wiring.
+request publication), pinned accepted-activation reads, consuming permit transfer, and the dedicated model-loop entry remain required wiring.
 The coordinator must confirm the complete semantic state at the post-batch boundary;
 uncaptured control state blocks resume rather than silently resetting it. No standalone
 DTO module or gate enablement establishes end-to-end delivery.
@@ -277,11 +275,11 @@ DTO module or gate enablement establishes end-to-end delivery.
 Before enabling publication, source-level behavioral/crash tests must exercise the real
 host/storage/dispatch path: restart before/after every start/result/claim/handoff boundary;
 selected pure completion plus committed, pending and unknown-execution siblings; duplicate
-completion/CAS races; changed config and stale workflow authority; and resumed provider
+completion/CAS races; changed config and stale authority; and resumed provider
 counters/output positions. Assert original tool invocation counts do not increase, every
 canonical result is reused once, incomplete batches remain nonterminal, no duplicate
 turn-start/request events appear, and stale owners cannot dispatch or terminalize. Include
-non-workflow and workflow runs and actual browser/native restart acceptance; DTO-only tests
+actual browser/native restart acceptance; DTO-only tests
 are insufficient. Publication stays disabled until coordinated builds and these tests pass.
 
 ### Delivery plan and acceptance

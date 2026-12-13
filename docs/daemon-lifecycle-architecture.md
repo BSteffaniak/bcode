@@ -245,7 +245,7 @@ A departed launcher does not stop the daemon. Concurrent waiters and explicit
 in-process startup still use bounded probing; this is not yet a fully event-driven
 multi-client readiness protocol.
 
-A successful verified `Hello` is full application readiness. Lifecycle readiness performs that exact handshake and validates artifact identity, protocol, build fingerprint, storage writer epoch, and session event schema without hashing executable bytes. The server initializes configuration, plugins, session services, application state, workflow recovery, and ownership behavior before accepting that handshake. No partial-ready protocol is currently justified by measurements.
+A successful verified `Hello` is full application readiness. Lifecycle readiness performs that exact handshake and validates artifact identity, protocol, build fingerprint, storage writer epoch, and session event schema without hashing executable bytes. The server initializes configuration, plugins, session services, application state, and ownership behavior before accepting that handshake. No partial-ready protocol is currently justified by measurements.
 
 Lifecycle must preserve a responsive foreign endpoint and report incompatibility rather than deleting it. Endpoint and record cleanup is permitted only with positive stale evidence.
 
@@ -315,16 +315,6 @@ blockers separately; one absolute budget covers cancellation, quiescence, and st
 ## Session persistence boundary
 
 Artifact-specific daemon routing does not create artifact-specific canonical session history. All artifacts use the canonical session root. Session leases include daemon compatibility and instance metadata and prevent conflicting runtime ownership across artifact versions. Historical daemon records remain conservative control evidence.
-
-The canonical workflow store is likewise shared rather than forked by artifact. Active runs persist
-the current coordinator artifact and generation-fenced authority. A stale or foreign coordinator
-cannot mutate a run. After positive evidence that the prior owner ended and acquisition of canonical
-session ownership, a different artifact may atomically acquire recovery-only authority. A durable
-barrier preserves the original execution artifact and prohibits dispatch; takeover is not execution
-compatibility. Missing owner records remain unverifiable, not proof of termination. Recovery-only
-operations retain session ownership and recheck authority. See
-[workflow persistence](workflow-persistence-architecture.md#reconciliation-and-repair) for the
-implemented boundaries and remaining reconciliation gaps.
 
 Snapshots, event envelopes, and bounded reconnect checkpoints are state transfer only. They are not described as durable resume unless retention, acknowledgement, replay, and conflict behavior are defined by the relevant transport contract.
 

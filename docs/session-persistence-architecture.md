@@ -122,7 +122,7 @@ can retry. Normal bounded reads do not replay history or repair this projection.
 Automatic compaction also uses a version-2 provider-retry checkpoint, separate from the version-1
 synthesis envelope. It retains the original activation and execution counters, selected compaction
 plan and protected phase. Recovery verifies canonical activation evidence, the exact original
-execution descriptor and session/workflow ownership. Config-recovery sources remain confined to
+execution descriptor and session ownership. Config-recovery sources remain confined to
 verified allowed roots; private restart fixtures retain their config inside the session root rather
 than relaxing confinement. Recovery does not select replacement-daemon defaults. FIFO dispatch
 requires the same session, activation sequence, submission ID and turn target as the oldest
@@ -190,7 +190,7 @@ A version-1 checkpoint authorizes recovery only during a provider-only backoff i
 failed-attempt cleanup. It is retired before another provider attempt or tool execution can begin.
 Version-2 protected automatic compaction recovery is described above. Restart
 recovery retains nonterminal work and verifies the original submission execution descriptor and
-session/workflow ownership before dispatching the same activation. It restores remaining backoff,
+session ownership before dispatching the same activation. It restores remaining backoff,
 limits and source positions without activating input again or replaying tools. A mismatched or
 unavailable execution context defers recovery rather than selecting replacement defaults. Terminal
 turn evidence is never reopened. An interrupted attempt after checkpoint retirement is not proven
@@ -318,8 +318,7 @@ Existing descriptor-less submissions require an explicit recovery decision:
 
 Reuse an operation ID only for an identical retry. Stale, conflicting, unsupported, or
 no-longer-pending requests are rejected. Recovery authorization is append-only canonical
-history and does not rewrite the accepted text, turn target, ordering, or permissions.
-Workflow-owned input requires the workflow's authorized recovery controls. Queued-input
+history and does not rewrite the accepted text, turn target, ordering, or permissions. Queued-input
 recovery is not permission to repeat an interrupted tool with an unverifiable outcome
 or reopen an authoritative terminal turn.
 
@@ -335,7 +334,7 @@ message missing its execution configuration.
 
 The application verifies session ownership, the exact interrupted queue head, absence of live
 or scheduled execution, current tool/work projections, and bounded invocation ownership evidence.
-Workflow-owned sessions and submissions require workflow controls instead. Missing, stale,
+Missing, stale,
 foreign, oversized, or unverifiable evidence fails closed without guessing. Active recovery
 reads at most 129 tools and 257 work records (one overflow sentinel), and at most 1024 events
 per tool; these are recovery-page budgets, not session-lifetime limits.
@@ -434,18 +433,6 @@ after a step-out, or a turn resumed after a daemon restart before its session is
 again, runs enforcing; the canonical event keeps the admitted value. See
 [Runtime session permission mode](permissions.md#runtime-session-permission-mode).
 
-## Checklist captures in activity summaries
-
-At workflow prompt admission and terminal completion, the host performs a read-only bounded
-working-document lookup using the canonical parent session and run scope under session ownership.
-The optional capture is separate from model input. The loop plugin interprets Markdown and adds
-`Checklist: checked/total · ~percentage%` (or a truthful unavailable/no-checklist summary).
-The presentation carries a `progress_snapshot` with scope identity, capture time and summary,
-not the editable document text. Admitted presentations are retained in canonical event metadata;
-subsequent document edits cannot change the saved summary. Missing documents omit the section.
-Older requests without a capture retain their previous behavior. No capture influences stopping.
-This captures admission boundaries, not every implementation/evaluation completion boundary.
-
 ## Positioned durable transcript events
 
 Session event schema 42 and writer epoch 6 introduced positioned durable assistant segments,
@@ -460,45 +447,6 @@ sequence-ordered input; migration does not invent output positions that were nev
 
 This durable ordering does not make live checkpoints durable. Ordered assistant/reasoning appends,
 active presentations, and terminal tombstones remain bounded actor-owned state as described below.
-
-## Admitted workflow activity display
-
-When registered workflow runtime work terminates, the host appends a presentation-only
-transcript note before releasing its runtime ownership. Completion explanations are requested
-from the bound owner plugin through the existing versioned activity service, using stage
-`workflow_completed` and checksum-verified canonical terminal output. The same bounded request,
-validated response, and two-second timeout rules apply. Unsupported stages, disabled producers,
-or unavailable output yield an explicit generic completion notice, not an inferred goal verdict.
-Failure and cancellation notices use authoritative runtime outcomes. Duplicate settlement of
-already released work does not append another notice. These notes do not enter model context,
-alter workflow execution, or retrofit historical runs. Loop/goal explanations distinguish an
-evaluator-approved stop condition from exhausted iteration allowance and label approval as an
-evaluator judgment rather than independent proof.
-
-Workflow prompt configuration may explicitly select an activity producer and stage. At dispatch,
-the host requests a bounded versioned projection with a two-second deadline. Missing producers,
-invalid responses and timeouts omit the display projection; canonical prompt construction and
-execution policy are unchanged. Public turn submission clears caller-supplied activity metadata.
-
-An admitted turn may retain this initial projection in its admission metadata alongside its
-unchanged canonical user text. Older metadata-free events retain ordinary text rendering. The
-shared view uses validated, execution-correlated projections as plain readable fallback; it does
-not infer activity identity from XML. Repeated admitted projections update one transcript item
-keyed by execution, producer and producer activity identity, retaining its original source anchor.
-Canonical event ordering governs these admission updates. Shared message contracts also retain
-the bounded producer envelope, execution/retry correlation and latest canonical source sequence
-for bounded exact-instruction retrieval. The latest source reference is separate from the original
-scroll anchor. Exact instructions up to 16 KiB are included verbatim in the shared snapshot;
-larger instructions are omitted with their byte count and canonical reference, never silently
-truncated as exact content. Older snapshots
-without this optional annotation remain readable. The existing HyperChad frontend exposes an
-Activity details disclosure with execution/attempt identity, canonical source-event reference,
-plain-text exact inline instructions and bounded producer JSON. It labels previews and truncated
-structured details explicitly; larger instructions have an explicit unavailable-inline notice
-and still require canonical history retrieval.
-This remains fallback delivery, not a
-full revisioned iteration card: lifecycle updates, historical document snapshots and exact-detail
-frontend inspection still require integration. No live provider fragments are persisted by this path.
 
 ## Agent selection on submission
 
@@ -520,7 +468,7 @@ and ordered assistant/reasoning text appends, checkpoints, revisions, and termin
 session facts. They use `SessionLiveEvent` and are retained only in bounded in-memory registries while
 the owning turn or invocation is active. They never receive a durable event sequence and must not be
 written to `session.db`, projection indexes, catalogs, manifests, finalized artifact metadata, trace
-blobs, workflow state, crash reports, or structured log fields. Daemon restart intentionally discards
+blobs, crash reports, or structured log fields. Daemon restart intentionally discards
 this state; attach within the same live process may hydrate bounded checkpoints, but those checkpoints
 are state transfer only and do not imply durable or reconnect-safe resume.
 
@@ -580,7 +528,7 @@ drops every preview while durable request/result history remains authoritative.
 
 `<sessions-root>` belongs to one resolved state location and may be placed on a different volume from
 the state root. Non-session durable state — the daemon registry, daemon images, logs, settings,
-runtime permissions, workflows, traces, and derived data — stays under `<state-root>` and is not moved
+runtime permissions, traces, and derived data — stays under `<state-root>` and is not moved
 by a session-root override. See [State Locations](state-locations.md).
 
 Session artifacts are a sibling of the canonical `<session-id>/` directory rather than nested inside
@@ -1072,7 +1020,7 @@ and reports stable blocker categories without cancelling work or detaching clien
 | Attached client | Actor client registration | Actor detach or rolled-back/cancelled attach reply |
 | Queued prompt, skill, or compaction | `QueuedCommand` guard in the queue item | Command terminal processing, send failure, queue drain, or runtime exit |
 | Active turn and nested permission/exchange work | Queue guard retained by the runtime command | Turn terminal persistence and invocation-sink flush |
-| Registered runtime/workflow work | `RuntimeWork` guard in the registry entry | Terminal durable runtime-work event and result persistence |
+| Registered runtime work | `RuntimeWork` guard in the registry entry | Terminal durable runtime-work event and result persistence |
 | Plugin invocation and input route | `PluginInvocation` guard in the active registration | Registration drop after trailing canonical events |
 | Known-legacy migration | Exclusive maintenance coordinator, write guard, then handed-off runtime lease | Failed handoff drops maintenance; successful handoff is adopted and actor quiescence reevaluated |
 | Bounded history/projection/composer/input reads | None | Read completion |

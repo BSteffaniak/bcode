@@ -200,6 +200,6 @@ The offline fixture suite under `packages/bcode/tests/fixtures/harness` includes
 native protocol/failure inputs and an acceptance matrix. It intentionally has
 no invented Pi `auth_begin` success transcript. Concrete lane-11 CLI request
 files and isolated fake-native application tests are now written; they remain
-unexecuted. Startup integration, native capability verification, full native-auth
-E2E and mixed workflow acceptance still need validation. No passing build,
+unexecuted. Startup integration, native capability verification, and full native-auth
+E2E acceptance still need validation. No passing build,
 runtime validation, or upstream compatibility claim is made here.

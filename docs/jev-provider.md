@@ -58,11 +58,6 @@ the application policy and returns `OptionalResponse { response: None }` when di
 unavailable, or failed. Explicit verification is available through the application/client
 verification boundary, separate from optional-feature opt-outs.
 
-For goal/loop completion evaluation, select **Evaluation → agent evidence + judgement model**
-and choose the exact provider/model/account. See [goal/loop judgement evaluation](loop-judgement-evaluation.md).
-This explicit evaluator is distinct from automatic advisory progress monitoring; neither a
-model probability nor provider verification transfers completion authority.
-
 ## Compatibility and safety
 
 Production transport, endpoint selection, wire formats, and normalized errors are provider-owned.

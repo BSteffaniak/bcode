@@ -2,7 +2,7 @@
 
 Operational telemetry explains execution; it does not confer execution authority,
 replace canonical history, or prove product quality. Use the existing metrics,
-startup reports, runtime-work and session/workflow inspection contracts. Domain
+startup reports, runtime-work and session inspection contracts. Domain
 owners instrument their boundaries; do not create a second execution registry or
 infer provider-private behavior in the host.
 
@@ -34,10 +34,9 @@ response does not imply that receipt publication or cleanup has settled.
 | Boundary | Evidence needed | Evidence that is insufficient |
 | --- | --- | --- |
 | Daemon startup | Exact artifact/state scope; startup-lock wait; acquired or existing daemon ready; preparation, spawn, readiness, handshake; timeout/error | A stale lock-file PID or readiness of a different artifact/state |
-| Workflow owner | Admission and authority check; shared-session permit; writer queue; receipt publication; observation callback; durable settlement; retirement | Final provider response or an empty live registry alone |
 | Model/tool/permission | Originating work and attempt; request build, permission wait/decision, provider/tool start, completion, cancellation and cleanup | A polling heartbeat, tool label, or successful advisory call |
 | Context/judgment | Selected contribution identity; actual consumer application; final request representation; provider conversion receipt; mandatory-context retention or explicit omission | Candidate selection, `applied=true`, estimated request size, or reconstructed request content |
-| Evaluation | Exact attempt and canonical observation scope; capture completeness; independent outcome truth; disabled baseline | Compilation, mock success, complete capture or workflow success as proof of quality |
+| Evaluation | Exact attempt and canonical observation scope; capture completeness; independent outcome truth; disabled baseline | Compilation, mock success, complete capture or task success as proof of quality |
 
 Existing timing or scalar observations are not necessarily sufficient to close these
 boundaries. In particular, contribution delivery across provider conversion requires

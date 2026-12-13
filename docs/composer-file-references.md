@@ -40,12 +40,8 @@ host does not recognize plugin types or infer an applied edit from a redraw.
 The main composer uses this same edit contract, with draft autosave and history
 navigation policy kept in its owner adapter.
 
-Current opt-ins include question custom answers, Loop/Goal Prompt and Condition,
-review comments, and workflow generation prose. Workflow inspector and wait fields
-require explicitly marked plain-text prose (`contentMediaType = "text/plain"`)
-and exclude secret, structured and ambiguous schema controls. Unannotated workflow
-strings, credentials, numeric controls, paths and picker filters are not blanket
-completion targets. Choosing a reference still inserts text only and does not
+Current opt-ins include question custom answers and review comments. Credentials,
+numeric controls, paths and picker filters are not blanket completion targets. Choosing a reference still inserts text only and does not
 grant resource access.
 
 ## Search scope and relevance

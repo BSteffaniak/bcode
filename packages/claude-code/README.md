@@ -1,7 +1,7 @@
 # bcode_claude_code
 
 Independent Rust-native Claude Code CLI library. No Python/Node bridge, Bcode
-session/workflow dependency, credential-store scraping, recovery journal, native
+session dependency, credential-store scraping, recovery journal, native
 installation, or automatic mutation retry.
 
 ## Integration API

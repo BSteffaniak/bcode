@@ -1,11 +1,11 @@
 # Eval introspection
 
 Every retained transcript now has adjacent `.introspection.jsonl` and
-`.introspection.json` artifacts, for direct sessions and workflow child sessions.
+`.introspection.json` artifacts for direct sessions.
 The JSONL index preserves session identity and canonical sequence and exposes
 request-build observations, provider-round timing, tool tracing, usage observations,
 context occupancy and compaction boundaries. Join it to the canonical transcript
-by session/sequence; use workflow inspection for execution-session provenance.
+by session/sequence.
 `timing.json` supplies aggregate attempt interval attribution.
 
 The summary reports observed request boundaries and missing request-blob references.
@@ -13,38 +13,6 @@ It never reconstructs a request from later session events. Input usage can be
 cumulative and duplicated; do not sum index rows. Existing canonical telemetry owns
 usage accounting. Trace metadata is omitted from the index; raw transcripts and
 trace payloads are sensitive diagnostic artifacts, not public frontend contracts.
-
-## Shared-parent execution compatibility
-
-Current workflow representation links each shared-parent dispatch to its canonical
-session by exact run/node/activation/attempt identity; multiple sequential attempts
-may target that same session. Active progress additionally requires the held
-sequential permit's matching provenance, exact runtime-work association, ownership,
-and residency. Parent session provenance is not rewritten. Inspection verifies the
-explicit shared context and run workspace through bounded canonical reads.
-
-Legacy dispatch retains its existing no-link shared-parent behavior: its historical
-session-link schema permits only one dispatch per session. No schema migration or
-new progress guarantee is implied for that representation. Unknown or damaged
-representations fail closed, rather than falling back to legacy behavior.
-
-## Representation-aware workflow capture
-
-Capture follows the typed public inspection capability declaration. Current runs
-that declare semantic `events` unavailable retain that boundary as `unsupported`;
-the harness separately pages `workflow observations` at a fixed high-water and
-captures attempt summaries. Exhaustion proves only capture of the journal's
-explicit finite scalar source scope, not full semantic execution history. Disabled,
-malformed, future-version, or failed observation capture remains incomplete.
-Legacy event capture is unchanged. Session transcript coverage has independent
-receipts; workflow completion and quality grading do not establish evidence coverage.
-
-Current launch observation consent is derived from existing observability settings:
-`persist_model_requests || persist_tool_io`. There is no scalar-journal-only setting.
-Enabling either toggle also retains its declared model/tool trace payloads; it must
-not be described as scalar-only instrumentation. Paired experiments must record
-that configuration change and its storage/timing confound. Existing runs are not
-backfilled, and cancellation requests do not certify remote termination.
 
 ## Timeout diagnosis
 
@@ -67,121 +35,11 @@ These model labels and diagnostic rules do not establish that all execution
 methods implement idle tracking. Runtime observation, cancellation, and result
 wiring require adapter-specific verification; no live validation is implied.
 
-## Retained evidence and current verification boundary
-
-The first complete idle run, `remaining-20261007/runs/idle-paired`, retains
-36/36 results and reports **0/36 execution passes**, not a performance comparison.
-Its immutable executable SHA-256 is
-`c39bda1aac8b28b0f2ed92550b91172bde01664a42fbf005199c7104cb878109`;
-source HEAD and diff hash, all nine collaboration outcomes, and the failure
-distribution are retained in
-[Controlled eval experiments](eval-controlled-experiments.md#first-complete-idle-run-2026-10-07).
-All trials resolve to idle 180000 ms without a total cap; none establishes idle
-exhaustion. Failures arise in activity/child discovery, execution-session coverage,
-inspection RPCs, or daemon setup. Three artifact oracles pass despite cancelled
-executions. Workflow capture is incomplete in all 27 trials; 24 cancellations are
-verified, three roots remain paused/unverified, and eight started direct session
-lifetimes are explicitly unverified. Neither complete result inventory nor endpoint
-loss proves that no actionable workers or unresolved effects remain. No foreign
-artifact was operated to resolve those lifetimes.
-
-The historical `wait-fixed-full-paired` report remains separate. It reports
-27/36 successful executions, with seven of its nine deadline-failed collaboration
-trials nevertheless passing the independent artifact oracle. Its all-nine
-collaboration table is preserved in
-[Historical full-run evidence](eval-controlled-experiments.md#historical-full-run-evidence-reviewed-2026-10-07).
-Artifact correctness, completion judgement, deadline enforcement, cancellation
-request, terminal cancellation, and capture availability are separate facts.
-The historical separable/1 root `inspection.json` records terminal `cancelled`; eight
-other failures retain inspection timeout errors and do not establish terminality.
-All 27 paired comparisons are marked evidence-incomplete, with no eligible speed
-samples. Complete result inventory is not complete causal capture.
-
-Post-execution capture contributes to repetition wall time without extending the
-execution allowance. For example, the older clean-run auto/handoff/3 result
-records 172937 ms workflow execution, 120000 ms capture, and 299309 ms repetition
-wall time. Its root inspection records terminal `failed`, not timeout; iteration-2
-`loop.evaluation` output keeps `condition_met: false` because inspectable evidence
-that Stage 2 consumed normalized.json was missing, despite correct file contents.
-This establishes the retained completion decision, not proof that consumption did
-not occur. Capture overhead alone does not establish token inflation.
-
-Current source uses comparable substantive progress marks and fails closed on
-unavailable coverage. The first idle run's infrastructure failures must not be
-attributed to historical provider or completion decisions. Subsequent corrections
-separate transaction-local workflow reads, release temporary session DB handles,
-bound initial-baseline acquisition, and retry normalized stale projections without
-counting retries as progress. These source mechanisms are not hash-matched proof
-that every c39b RPC timeout had the same cause. Coordinator-retained logs currently
-report 13 session-child, seven workflow-activity, and three workflow-store tests
-passing; regression logs and clippy are coordinator-owned and are not live
-full36 success evidence. The corrected immutable 8b916 pilot and corrected full36
-rerun remain separate validation; preserve the original c39b results unchanged.
-
-The existing offline commands below are reproducible validation entry points;
-their presence is not evidence they ran against today's source. Historical closure
-logs also retain a passing `attempt_timing_transport_tests::timing_transport_requires_explicit_acceptance`
-test. Neither that test nor the later critical2 timing report proves complete
-provider-round, remote-queue, tool, or workflow-wait attribution.
-
-## Judgement diagnostics
-
-The loop plugin accepts an explicit sensitive-capture setting:
-
-```toml
-[plugins.config."bcode.loop"]
-persist_judgement_diagnostics = true
-```
-
-It defaults to false and leaves loop input/output schemas unchanged. When enabled,
-the judgement block writes bounded version-1 generic invocation artifacts for its
-normalized iteration input, outgoing normalized request, validated normalized response,
-and decision outcome. The input records evaluator kind and input role without guessing
-upstream creation provenance.
-The outcome includes threshold, evaluator result, actual fallback selection and
-capture receipts. These are not provider-wire responses or hidden reasoning.
-Agent-only loops capture their normalized input and deterministic evidence-safeguard
-outcome under the same explicit consent, labeling provider judgement not applicable.
-Capture failures do not change completion decisions. Generic workflow-artifact
-reference discovery/export uses `workflow diagnostic-artifacts` and
-`workflow read-diagnostic-artifact`, bound to an exact immutable dispatch receipt.
-The harness exports those bytes in bounded, digest-verified pages. A daemon loss
-before receipt persistence remains explicitly unavailable; files are not scanned
-to invent provenance. Legacy receipt lookup is unavailable. These diagnostics
-certify retained bytes, not full original payload coverage or provider-wire capture.
-
-Workflow capture emits `capture-completeness.json`, separating public events,
-attempts, judgement and provider-wire availability. Unsupported history stays
-explicit; snapshots are not a substitute for a semantic journal. Audit an existing
-controlled run without rewriting it:
-
-```sh
-python3 fixtures/evals/introspection/verify_artifacts.py /absolute/run --controlled-audit
-```
-
-## Finite transactional observations
-
-`workflow observations --run-id <id> --limit 100` returns a versioned page with
-exact source coverage, exclusions, optional recorded timestamps and an exclusive
-sequence cursor. Pin `--through-sequence` from the first page on subsequent
-requests. This is a bounded diagnostic scan, not a durably resumable subscription
-or reconstructed semantic history. Sources without direct run scope remain
-explicitly excluded; unknown timestamps are never guessed.
-
-The additive observation extension leaves representation v30 and the outer store
-contract unchanged. Coverage starts atomically before new-run admission; older
-runs are never backfilled. Independent writers emit observations in their source
-transaction once coverage is enabled. Rollback removes both writes. Eval retains
-`workflow-observations-*.json`; unavailable coverage is a capture failure rather
-than evidence that no transitions occurred.
-
 ## Isolation and cleanup
 
 Isolated trials override both `BCODE_STATE_DIR` and `BCODE_SESSION_STORE_DIR`;
 an inherited session-store override must not expose unrelated sessions. The harness
 restores the caller's environment and process selection after each trial.
-Represented terminal workflows release their exact local runtime registration
-under verified local authority, without taking over foreign work for cleanup.
 Idle-stop acknowledgement, endpoint disappearance and verified process exit are
 distinct evidence; cleanup records must not treat one as another.
 
@@ -266,8 +124,7 @@ verified export, and at least one request was observed. This flag covers retaine
 observations only, not full-session coverage or absence of redaction. Model settings
 are shown only where request-time trace fields exist; full settings, snapshots and
 exact inputs require verified captured bytes. Nothing is reconstructed from later
-history. Workflow handoffs require workflow semantic history plus execution-session
-provenance; provider queue time and retry waits are not inferred from round duration.
+history. Provider queue time and retry waits are not inferred from round duration.
 
 ## Controlled diagnosis
 
@@ -280,7 +137,7 @@ fix from a single noisy pass or treat tool-call overlap as useful parallel work.
 
 ### Observation allowances and paired reports
 
-Workflow post-execution capture has an independent allowance, selected by suite
+Post-execution capture has an independent allowance, selected by suite
 metadata `capture_allowance_ms` (positive milliseconds; default 120000). It does
 not extend task execution. Exhaustion retains partial evidence and the observed
 outcome. Reports retain capture allowance, capture duration and exhaustion; direct
@@ -289,7 +146,7 @@ execution timing also excludes transcript export overhead.
 Paired report schema v3 uses authored case/repetition blocks. Scheduled, observed,
 evaluable, missing, infrastructure-failed and duplicate outcomes remain distinct.
 All-attempt success rates use scheduled denominators; conditional-evaluable rates
-are named separately. Genuine terminal workflow failures remain quality outcomes.
+are named separately. Genuine terminal execution failures remain quality outcomes.
 Missing or conflicting capture evidence and invalid latency measurements cannot
 qualify a speed sample. Intervals are descriptive, not noninferiority claims.
 
@@ -299,7 +156,7 @@ unknown coverage or overflow never certifies complete capture. Direct cleanup us
 require-running clients, own-session cancellation and isolated idle-only shutdown.
 Endpoint disappearance is evidence, not proof that execution lifetime ended.
 
-Remaining coverage includes receipt-aware summary wiring, workflow semantic history,
+Remaining coverage includes receipt-aware summary wiring,
 complete descendant/session pagination, judgement request/answer correlation and
 provider retry/queue attribution. These gaps block a fully calibrated causal claim;
 the introspection index is a first layer, not closure of the harness.
