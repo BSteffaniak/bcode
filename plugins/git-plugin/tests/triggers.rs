@@ -351,3 +351,104 @@ async fn new_commits_are_admitted_exactly_once_across_restarts() {
     assert_eq!(runs.len(), 3);
     assert!(runs.contains(&format!("trigger/{binding}/{c}")));
 }
+
+/// The git example packages in `examples/workflows`, discovered with this plugin's kinds.
+async fn examples(plugin: &Arc<GitPlugin>) -> bcode_workflow::models::Catalog {
+    let services: Arc<dyn PluginServices> = Arc::new(Host(Arc::clone(plugin)));
+    let contributions = collect_contributions(
+        &services,
+        &[],
+        TaskRegistry::with_builtins(),
+        TriggerKinds::with_builtins(),
+        ContributionOptions::default(),
+    )
+    .await;
+    bcode_workflow::catalog::discover(
+        &bcode_workflow::catalog::DiscoveryRequest {
+            roots: vec![bcode_workflow::models::DiscoveryRoot {
+                path: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/workflows"),
+                kind: bcode_workflow::models::RootKind::Repository,
+                tier: 0,
+            }],
+            triggers: Some(Arc::new(contributions.triggers)),
+            ..bcode_workflow::catalog::DiscoveryRequest::default()
+        },
+        &bcode_workflow::CelEvaluator::default(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_commit_review_example_binds_and_reviews_in_the_committed_repository() {
+    let plugin = Arc::new(GitPlugin::default());
+    let catalog = examples(&plugin).await;
+    let entry = catalog
+        .runnable("code-review/commit")
+        .expect("the commit review example");
+    assert!(
+        entry.diagnostics.is_empty(),
+        "the example's git.commit binding matches the kind's schema: {:?}",
+        entry.diagnostics
+    );
+
+    // Bind the example's own `main` binding to a scratch repository.
+    let repo = repository();
+    let mut workflow = entry.definition.clone().expect("a definition");
+    let mut binding = workflow
+        .triggers
+        .iter()
+        .find(|binding| binding.binding_name() == "main")
+        .expect("the main binding")
+        .clone();
+    binding.config["repo"] = json!(repo.path());
+    workflow.triggers = vec![binding];
+    let store = Store::new(Backend::Memory).await;
+    let engine = engine(Arc::clone(&store.storage), &plugin).await;
+    assert_eq!(
+        engine
+            .bind_triggers(&[TriggerSource::new(workflow)], &[])
+            .await
+            .expect("bind"),
+        Vec::new()
+    );
+    engine.supervise_triggers().await.expect("supervise");
+    let binding = "code-review-commit#main";
+    for _ in 0..500 {
+        if store
+            .storage
+            .trigger_cursor(binding)
+            .await
+            .expect("cursor")
+            .is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let commit = commit(repo.path(), "fix the parser");
+    wait_for(&*store.storage, "a review run", |runs| runs.len() == 1).await;
+    engine.stop_triggers().await.expect("stop");
+    let run = store
+        .storage
+        .runs(&RunQuery::default())
+        .await
+        .expect("runs")
+        .pop()
+        .expect("the run");
+    let directory = run
+        .working_directory
+        .expect("the run works in the repository");
+    assert_eq!(
+        std::fs::canonicalize(directory).expect("canonical"),
+        std::fs::canonicalize(repo.path()).expect("canonical")
+    );
+    let root = store
+        .storage
+        .task(&run.id, run.root_task)
+        .await
+        .expect("root")
+        .expect("exists");
+    assert_eq!(
+        root.input["scope"]["input"],
+        json!({ "commit": commit, "subject": "fix the parser" })
+    );
+}

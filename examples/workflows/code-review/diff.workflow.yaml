@@ -1,0 +1,26 @@
+# Review the working tree's changes against a base revision.
+name: code-review-diff
+description: Review the changes since a base revision
+input:
+  type: object
+  required: [base]
+  properties:
+    base:
+      type: string
+      pattern: "^[A-Za-z0-9._/~^@-]+$"
+      description: The revision to diff against, such as HEAD or origin/main.
+output_from: >-
+  steps.review.status == 'completed'
+    ? steps.review.output
+    : {'summary': 'Nothing to review: no changes since ' + input.base + '.', 'findings': []}
+steps:
+  - key: diff
+    kind: shell.exec
+    effect: idempotent
+    input: "{'command': 'git diff --no-color --stat --patch ' + input.base}"
+  - key: review
+    kind: call
+    needs: diff
+    when: steps.diff.output.stdout != ''
+    workflow: code-review-findings
+    input: "{'patch': steps.diff.output.stdout, 'scope': 'changes since ' + input.base}"

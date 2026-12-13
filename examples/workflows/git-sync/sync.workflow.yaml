@@ -1,0 +1,52 @@
+# Rebase onto the upstream, run a check, summarise what came in and optionally push. The
+# `workdays` binding syncs every half hour on weekdays: set its working directory to your
+# repository's absolute path first.
+name: git-sync
+description: Rebase onto the upstream, check, summarise and optionally push
+input:
+  type: object
+  required: [check, push]
+  properties:
+    check:
+      type: string
+      description: The command that must pass before anything is pushed, such as cargo test.
+    push:
+      type: boolean
+      description: Whether to push the rebased branch.
+triggers:
+  - kind: manual
+  - name: workdays
+    kind: cron
+    config: {schedule: "*/30 9-18 * * MON-FRI", missed: latest}
+    input: "{'check': 'cargo test --workspace', 'push': false}"
+    working_directory: "'/path/to/repo'"
+output_from: >-
+  {'incoming': steps.update.output.incoming,
+   'rebased': steps.update.output.rebased,
+   'pushed': steps.push.status == 'completed',
+   'summary': steps.summary.status == 'completed' ? steps.summary.output.text : ''}
+steps:
+  - key: update
+    kind: call
+    workflow: git-sync-update
+  - key: check
+    kind: shell.exec
+    needs: update
+    effect: idempotent
+    timeout: 30m
+    input: "{'command': input.check}"
+  - key: summary
+    kind: agent
+    needs: update
+    when: steps.update.output.incoming != ''
+    prompt: |
+      Summarise these incoming commits for someone returning to the branch: what changed,
+      grouped by area, and anything that needs their attention. Inspect the commits in the
+      repository when the one-line log is not enough. Do not change files.
+    input: "{'commits': steps.update.output.incoming}"
+  - key: push
+    kind: shell.exec
+    needs: check
+    when: input.push
+    config:
+      command: git push

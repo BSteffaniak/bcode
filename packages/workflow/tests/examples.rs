@@ -4,15 +4,61 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use bcode_workflow::catalog::{DiscoveryRequest, discover};
 use bcode_workflow::models::{
     Catalog, DiscoveryRoot, Format, Readiness, RootKind, Severity, TriggerEventOutcome,
 };
 use bcode_workflow::representation::{self, Document};
-use bcode_workflow::{CelEvaluator, Engine, EngineConfig, MemoryStorage};
+use bcode_workflow::{
+    BoundTrigger, CelEvaluator, Engine, EngineConfig, MemoryStorage, TriggerError, TriggerHandle,
+    TriggerKind, TriggerKinds, TriggerSink,
+};
+use serde_json::Value;
 
 fn examples() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/workflows")
+}
+
+/// A stand-in for a trigger kind a plugin provides, such as the git plugin's `git.commit`:
+/// it accepts any configuration and never starts. The plugin's own tests check the examples
+/// against its real configuration schemas.
+#[derive(Debug)]
+struct PluginKind(&'static str);
+
+#[async_trait]
+impl TriggerKind for PluginKind {
+    fn kind(&self) -> &str {
+        self.0
+    }
+
+    fn config_schema(&self) -> Value {
+        serde_json::json!({ "type": "object" })
+    }
+
+    fn is_passive(&self) -> bool {
+        true
+    }
+
+    async fn start(
+        &self,
+        _binding: &BoundTrigger,
+        _cursor: Option<Value>,
+        _sink: TriggerSink,
+    ) -> Result<TriggerHandle, TriggerError> {
+        Err(TriggerError::Failed("a stand-in never starts".into()))
+    }
+}
+
+/// The built-in trigger kinds plus stand-ins for the plugin kinds the examples bind.
+fn trigger_kinds() -> Arc<TriggerKinds> {
+    let mut kinds = TriggerKinds::with_builtins();
+    for kind in ["git.commit", "git.ref", "fs.change"] {
+        kinds
+            .register(Arc::new(PluginKind(kind)))
+            .expect("register");
+    }
+    Arc::new(kinds)
 }
 
 fn catalog() -> Catalog {
@@ -23,6 +69,7 @@ fn catalog() -> Catalog {
                 kind: RootKind::Repository,
                 tier: 0,
             }],
+            triggers: Some(trigger_kinds()),
             ..DiscoveryRequest::default()
         },
         &CelEvaluator::default(),
@@ -31,7 +78,7 @@ fn catalog() -> Catalog {
 
 fn assert_clean(document: &Document, what: &str) {
     let findings: Vec<_> = document
-        .validate(&CelEvaluator::default())
+        .validate_with(&CelEvaluator::default(), &trigger_kinds())
         .into_iter()
         .filter(|diagnostic| diagnostic.severity != Severity::Info)
         .collect();
@@ -51,8 +98,11 @@ fn every_example_is_ready() {
         names,
         [
             "approval",
+            "code-review/commit",
+            "code-review/diff",
             "compose",
             "deploy-on-push",
+            "git-sync/sync",
             "hello",
             "loop-until-done",
             "nightly-check",
@@ -79,6 +129,10 @@ fn every_example_is_ready() {
     }
     let release = catalog.package("release").expect("release package");
     assert_eq!(release.lock.members.len(), 3);
+    let review = catalog.package("code-review").expect("code-review package");
+    assert_eq!(review.lock.members.len(), 3);
+    let sync = catalog.package("git-sync").expect("git-sync package");
+    assert_eq!(sync.lock.members.len(), 2);
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
@@ -146,6 +200,7 @@ async fn example_triggers_bind_and_admit_events() {
         Arc::new(MemoryStorage::new()),
         EngineConfig::new("examples"),
     )
+    .triggers(TriggerKinds::clone(&trigger_kinds()))
     .build();
     let diagnostics = engine
         .bind_catalog_triggers(&catalog(), &[])
@@ -160,7 +215,11 @@ async fn example_triggers_bind_and_admit_events() {
     assert_eq!(
         ids,
         [
+            "code-review/commit#main",
+            "code-review/commit#manual",
             "deploy-on-push#push",
+            "git-sync/sync#manual",
+            "git-sync/sync#workdays",
             "nightly-check#manual",
             "nightly-check#nightly"
         ]

@@ -1,0 +1,27 @@
+# An internal member: fetch, then rebase onto the upstream when it has new commits. A rebase
+# that stops on a conflict is aborted, leaving the branch as it was, and the step fails.
+name: git-sync-update
+description: Fetch and rebase the current branch onto its upstream
+output_from: >-
+  {'incoming': steps.incoming.output.stdout,
+   'rebased': steps.rebase.status == 'completed'}
+steps:
+  - key: fetch
+    kind: shell.exec
+    effect: idempotent
+    retry: 3
+    config:
+      command: git fetch --prune
+      transient_codes: [128]
+  - key: incoming
+    kind: shell.exec
+    needs: fetch
+    effect: idempotent
+    config:
+      command: git log --oneline HEAD..@{upstream}
+  - key: rebase
+    kind: shell.exec
+    needs: incoming
+    when: steps.incoming.output.stdout != ''
+    config:
+      command: git rebase --autostash @{upstream} || { git rebase --abort; exit 1; }

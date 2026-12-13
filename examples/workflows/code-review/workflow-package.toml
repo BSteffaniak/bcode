@@ -1,0 +1,8 @@
+name = "code-review"
+version = "0.1.0"
+description = "Review a diff, or every new commit on a branch, with an agent"
+members = ["diff.workflow.yaml", "commit.workflow.yaml", "findings.workflow.yaml"]
+
+[exports]
+commit = "commit.workflow.yaml"
+diff = "diff.workflow.yaml"

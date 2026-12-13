@@ -40,6 +40,13 @@ show how shorthands lower to the canonical form.
 * `release/tag` calls `release-verify`, a member that is not exported, and then tags the
   release.
 
+Two more packages combine shell steps, agent steps and `call` into everyday git work:
+
+| Package | Exports |
+|---|---|
+| [`code-review`](code-review) | `code-review/diff` reviews the changes since a base revision (`--input '{"base": "origin/main"}'`); `code-review/commit` reviews one commit. Both call the internal `code-review-findings`, an agent answering with schema-checked findings. `code-review/commit` has a `git.commit` binding, `main`, that reviews every new commit on a branch in the repository the event names (`working_directory: event.repo`); set its `repo` first. |
+| [`git-sync`](git-sync) | `git-sync/sync` calls the internal `git-sync-update` (fetch, then rebase onto the upstream, aborting a rebase that conflicts), runs a check command, has an agent summarise the incoming commits and pushes when asked (`--input '{"check": "cargo test", "push": false}'`). Its `cron` binding, `workdays`, syncs every half hour on weekdays in the directory its `working_directory` names; set it first. |
+
 ## Script workflows
 
 [`scripts`](scripts) holds two workflows written as programs. Each is discovered when its
@@ -56,7 +63,10 @@ Tests keep every example valid:
 
 * [`packages/workflow/tests/examples.rs`](../../packages/workflow/tests/examples.rs) discovers
   this directory and requires every definition and package export to be ready with no
-  diagnostics. It requires every definition to round-trip through all three formats with an
+  diagnostics. Trigger kinds that plugins provide, such as `git.commit`, are stood in for
+  there; the git plugin's
+  [`triggers`](../../plugins/git-plugin/tests/triggers.rs) tests check the `code-review/commit`
+  binding against the real kind and admit a review run for a new commit. It requires every definition to round-trip through all three formats with an
   unchanged hash, the `formats` trio to be one definition, and the example triggers to bind
   and admit an event.
 * The `examples` tests of `workflow-js-plugin` and `workflow-lua-plugin` discover the scripts

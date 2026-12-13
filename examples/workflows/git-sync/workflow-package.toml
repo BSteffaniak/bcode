@@ -1,0 +1,7 @@
+name = "git-sync"
+version = "0.1.0"
+description = "Keep a branch rebased on its upstream, checked and optionally pushed"
+members = ["sync.workflow.yaml", "update.workflow.yaml"]
+
+[exports]
+sync = "sync.workflow.yaml"

@@ -1,0 +1,36 @@
+# An internal member: reviews one patch. Both exports call it.
+name: code-review-findings
+description: Review a patch and report findings
+input:
+  type: object
+  required: [patch, scope]
+  properties:
+    patch: {type: string}
+    scope: {type: string}
+output_from: steps.review.output
+steps:
+  - key: review
+    kind: agent
+    prompt: |
+      Review this patch for correctness problems: bugs, missed edge cases, broken error
+      handling, security issues and tests that do not test what they claim. Read the
+      surrounding code in the repository when the patch alone is not enough. Report only
+      findings you can point at; say so when there are none. Do not change files.
+    input: input
+    response:
+      type: schema
+      schema:
+        type: object
+        required: [summary, findings]
+        properties:
+          summary: {type: string}
+          findings:
+            type: array
+            items:
+              type: object
+              required: [file, severity, message]
+              properties:
+                file: {type: string}
+                line: {type: integer}
+                severity: {type: string, enum: [high, medium, low]}
+                message: {type: string}

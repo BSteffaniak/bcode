@@ -1,0 +1,35 @@
+# Review one commit. The `main` binding reviews every new commit on a branch: set `repo` to
+# your repository's absolute path first. The run works in the repository the event names.
+name: code-review-commit
+description: Review a commit, or each new commit on a branch
+input:
+  type: object
+  required: [commit]
+  properties:
+    commit:
+      type: string
+      pattern: "^[0-9a-f]{7,64}$"
+    subject: {type: string}
+triggers:
+  - kind: manual
+  - name: main
+    kind: git.commit
+    config:
+      repo: /path/to/repo
+      branch: main
+      first_parent: true
+    input: "{'commit': event.commit, 'subject': event.subject}"
+    working_directory: event.repo
+output_from: >-
+  {'commit': input.commit, 'summary': steps.review.output.summary,
+   'findings': steps.review.output.findings}
+steps:
+  - key: show
+    kind: shell.exec
+    effect: idempotent
+    input: "{'command': 'git show --no-color --stat --patch ' + input.commit}"
+  - key: review
+    kind: call
+    needs: show
+    workflow: code-review-findings
+    input: "{'patch': steps.show.output.stdout, 'scope': 'commit ' + input.commit}"
