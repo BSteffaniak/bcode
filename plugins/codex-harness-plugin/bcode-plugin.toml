@@ -32,6 +32,21 @@ description  = "Namespace-bound client-terminal codex login plan; declaration is
 interface_id = "bcode.harness.terminal-auth/v1"
 name         = "Codex native terminal login preparation"
 
+[[services]]
+class        = "service"
+description  = "Ephemeral bounded queue; daemon admission only, no credentials or synchronous nested tool calls"
+interface_id = "bcode.harness.tool-queue/v1"
+name         = "Host-issued ordinary-tool queue"
+
+[managed_tools]
+covered_tools = [
+  "shell.run",
+  "filesystem.write",
+  "filesystem.edit",
+  "filesystem.multi_edit",
+  "web.search",
+]
+
 # Native tool rows show their main argument in the transcript.
 [[presentation.tools]]
 target_fields = ["command"]

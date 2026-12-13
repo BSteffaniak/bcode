@@ -357,6 +357,10 @@ impl AppServer {
         result
     }
 
+    pub(crate) fn respond(&self, id: &Value, result: &Value) -> Result<(), CodexError> {
+        self.send(json!({"id": id, "result": result}))
+    }
+
     pub(crate) fn send(&self, mut value: Value) -> Result<(), CodexError> {
         let encoded = serde_json::to_vec(&value);
         wipe_value(&mut value);

@@ -5,8 +5,9 @@ use bcode_harness_models::{
     HarnessConnectivity, HarnessContinuation, HarnessDeliveryState, HarnessExecutionStatus,
     HarnessInteraction, HarnessInteractionKind, HarnessObservation, HarnessObservationKind,
     HarnessPlacement, HarnessReceipt, HarnessResponse, HarnessResponseValue, HarnessSessionBinding,
-    HarnessSubmission, HarnessTerminalDisposition, MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS,
-    MAX_HARNESS_TEXT_BYTES,
+    HarnessSubmission, HarnessTerminalDisposition, MAX_BRIDGED_TOOL_ADVERTISEMENTS,
+    MAX_HARNESS_ID_BYTES, MAX_HARNESS_OBSERVATIONS, MAX_HARNESS_TEXT_BYTES,
+    ManagedToolAdvertisement, ManagedToolQueueScope, ManagedToolRequest, ManagedToolResponse,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -72,6 +73,8 @@ pub struct CodexSession {
     model: Option<String>,
     /// Native sandbox policy reported at open, restored when leaving accept-edits mode.
     base_sandbox: Value,
+    /// Ephemeral bounded queue for host-managed ordinary Bcode tools bridged via `dynamicTools`.
+    tool_queue: crate::tool_bridge::Queue,
 }
 
 const fn unknown_status() -> HarnessExecutionStatus {
@@ -122,7 +125,16 @@ impl CodexSession {
         key: Option<&str>,
         assistance_grant: Option<&HarnessAssistanceGrant>,
     ) -> Result<Self, CodexError> {
-        Self::open_configured(launch, binding, resume, key, assistance_grant, false, None)
+        Self::open_configured(
+            launch,
+            binding,
+            resume,
+            key,
+            assistance_grant,
+            false,
+            None,
+            &[],
+        )
     }
 
     /// Open with an explicit native model selection passed to `thread/start` or
@@ -138,15 +150,44 @@ impl CodexSession {
         assistance_grant: Option<&HarnessAssistanceGrant>,
         model: Option<&str>,
     ) -> Result<Self, CodexError> {
+        Self::open_with_tools(launch, binding, resume, key, assistance_grant, model, &[])
+    }
+
+    /// Open with optional model selection and host-supplied bridged tool advertisements.
+    ///
+    /// Advertisements carry zero execution authority; bridged tool calls remain inert until
+    /// the host binds `bcode.harness.tool-queue/v1` for this session and generation.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_model`]; oversized advertisement lists are rejected before launch.
+    pub fn open_with_tools(
+        launch: &Launch,
+        binding: HarnessSessionBinding,
+        resume: bool,
+        key: Option<&str>,
+        assistance_grant: Option<&HarnessAssistanceGrant>,
+        model: Option<&str>,
+        bridged_tools: &[ManagedToolAdvertisement],
+    ) -> Result<Self, CodexError> {
         if model.is_some_and(|model| {
             model.is_empty()
                 || model.len() > MAX_HARNESS_ID_BYTES
                 || model.trim() != model
                 || model.chars().any(char::is_control)
-        }) {
+        }) || bridged_tools.len() > MAX_BRIDGED_TOOL_ADVERTISEMENTS
+        {
             return Err(CodexError::Bounds);
         }
-        Self::open_configured(launch, binding, resume, key, assistance_grant, false, model)
+        Self::open_configured(
+            launch,
+            binding,
+            resume,
+            key,
+            assistance_grant,
+            false,
+            model,
+            bridged_tools,
+        )
     }
 
     /// Open a fresh, ephemeral ChatGPT-subscription thread with restricted native execution.
@@ -167,9 +208,10 @@ impl CodexSession {
         if launch.ephemeral_credentials {
             return Err(CodexError::Configuration);
         }
-        Self::open_configured(launch, binding, false, None, None, true, None)
+        Self::open_configured(launch, binding, false, None, None, true, None, &[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_configured(
         launch: &Launch,
         mut binding: HarnessSessionBinding,
@@ -178,6 +220,7 @@ impl CodexSession {
         assistance_grant: Option<&HarnessAssistanceGrant>,
         ephemeral: bool,
         model: Option<&str>,
+        bridged_tools: &[ManagedToolAdvertisement],
     ) -> Result<Self, CodexError> {
         if let Some(grant) = assistance_grant {
             grant.validate().map_err(|_| CodexError::Stale)?;
@@ -191,6 +234,10 @@ impl CodexSession {
         binding.validate().map_err(|_| CodexError::Stale)?;
         if !resume && (key.is_some() != launch.ephemeral_credentials) {
             return Err(CodexError::Configuration);
+        }
+        let mut tool_queue = crate::tool_bridge::Queue::default();
+        if !ephemeral {
+            tool_queue.seed_advertisements(bridged_tools);
         }
         let mut server = AppServer::spawn(launch)?;
         let observed_version = server.initialize(launch)?;
@@ -211,25 +258,17 @@ impl CodexSession {
         // New thread has no live writer besides our private stdio. Remote control is a
         // separate native input route, so positively disable/verify it before creation.
         server.require_local_only()?;
-        let result = if resume {
-            let mut params = json!({"threadId":binding.native_session_id,"excludeTurns":true,
-                "cwd":launch.working_directory});
-            if let Some(model) = model {
-                params["model"] = json!(model);
-            }
-            server.call("thread/resume", params)?
-        } else if ephemeral {
-            Self::start_ephemeral(&mut server, launch)?
-        } else {
-            let mut params = json!({"cwd":launch.working_directory,"approvalPolicy":"untrusted","daybreakEnabled":false,
-                "dynamicTools":if assistance_grant.is_some() { json!([{"type":"function","name":"bcode_parent_assistance",
-                    "description":"Ask the owning Bcode session for assistance; not a tool execution permission",
-                    "inputSchema":{"type":"object","properties":{"question":{"type":"string"}},"required":["question"],"additionalProperties":false}}]) } else { json!([]) }});
-            if let Some(model) = model {
-                params["model"] = json!(model);
-            }
-            server.call("thread/start", params)?
-        };
+        let result = Self::open_native_thread(
+            &mut server,
+            launch,
+            &binding,
+            resume,
+            ephemeral,
+            assistance_grant.is_some(),
+            model,
+            bridged_tools,
+            tool_queue.name_map(),
+        )?;
         // A resumed thread admits its first new turn only when native reports it idle.
         let resumed_idle = resume && result["thread"]["status"]["type"].as_str() == Some("idle");
         let native_model = result["model"]
@@ -282,7 +321,48 @@ impl CodexSession {
             resumed_idle,
             model: native_model,
             base_sandbox,
+            tool_queue,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_native_thread(
+        server: &mut AppServer,
+        launch: &Launch,
+        binding: &HarnessSessionBinding,
+        resume: bool,
+        ephemeral: bool,
+        assistance_enabled: bool,
+        model: Option<&str>,
+        bridged_tools: &[ManagedToolAdvertisement],
+        name_map: &bcode_harness_models::ManagedToolNameMap,
+    ) -> Result<Value, CodexError> {
+        if resume {
+            let mut params = json!({"threadId":binding.native_session_id,"excludeTurns":true,
+                "cwd":launch.working_directory});
+            if let Some(model) = model {
+                params["model"] = json!(model);
+            }
+            return server.call("thread/resume", params);
+        }
+        if ephemeral {
+            return Self::start_ephemeral(server, launch);
+        }
+        let dynamic_tools = crate::tool_bridge::dynamic_tool_declarations(
+            assistance_enabled,
+            bridged_tools,
+            name_map,
+        );
+        let mut params = json!({
+            "cwd": launch.working_directory,
+            "approvalPolicy": "untrusted",
+            "daybreakEnabled": false,
+            "dynamicTools": dynamic_tools,
+        });
+        if let Some(model) = model {
+            params["model"] = json!(model);
+        }
+        server.call("thread/start", params)
     }
 
     fn confirm_native_binding(
@@ -433,6 +513,64 @@ impl CodexSession {
         &self.binding
     }
 
+    /// Bind the session's ephemeral managed-tool queue to a host-issued scope matching
+    /// this session and generation.
+    pub fn bind_tool_queue(&mut self, scope: ManagedToolQueueScope) -> bool {
+        if self.observation_gap
+            || scope.session_id != self.binding.session_id
+            || scope.generation != self.binding.generation
+            || !self
+                .server
+                .health()
+                .is_ok_and(|(gap, closed)| !gap && !closed)
+        {
+            return false;
+        }
+        self.tool_queue.bind(scope)
+    }
+
+    /// Drain queued managed-tool requests for the exact bound scope.
+    pub fn drain_tool_queue(
+        &mut self,
+        scope: &ManagedToolQueueScope,
+    ) -> Option<Vec<ManagedToolRequest>> {
+        if self.observation_gap
+            || !self
+                .server
+                .health()
+                .is_ok_and(|(gap, closed)| !gap && !closed)
+        {
+            return None;
+        }
+        self.tool_queue.drain(scope)
+    }
+
+    /// Consume one host completion for the exact bound scope and deliver any final
+    /// JSON-RPC `item/tool/call` reply back to the live `app-server` transport without blocking.
+    pub fn complete_tool_queue(
+        &mut self,
+        scope: &ManagedToolQueueScope,
+        response: ManagedToolResponse,
+    ) -> Option<()> {
+        let reply = self.tool_queue.complete(scope, response).ok()?;
+        if let Some((native_rpc_id, result)) = reply {
+            let _ = self.server.respond(&native_rpc_id, &result);
+        }
+        Some(())
+    }
+
+    /// Revoke the exact bound managed-tool scope and reply with failure to any pending
+    /// `item/tool/call` requests without blocking.
+    pub fn revoke_tool_queue(&mut self, scope: &ManagedToolQueueScope) -> bool {
+        let Some(replies) = self.tool_queue.revoke(scope) else {
+            return false;
+        };
+        for (native_rpc_id, result) in replies {
+            let _ = self.server.respond(&native_rpc_id, &result);
+        }
+        true
+    }
+
     /// Deliver once; an uncertain delivery fences subsequent submissions until host reconciliation.
     ///
     /// Host must admit each older identity exactly once; this adapter is not a durable dedup store.
@@ -532,6 +670,7 @@ impl CodexSession {
         self.active_turn.is_none()
             && self.pending_acceptance.is_none()
             && self.callbacks.is_empty()
+            && !self.tool_queue.has_pending()
             && (self.last_terminal_turn.is_some() || self.resumed_idle)
     }
 
@@ -627,13 +766,16 @@ impl CodexSession {
             "turn/interrupt",
             json!({"threadId":self.binding.native_session_id,"turnId":turn_id}),
         );
-        if result
+        if result.is_ok() {
+            self.tool_queue.clear_pending();
+        } else if result
             .as_ref()
             .is_err_and(|error| *error != CodexError::Rejected)
         {
             self.observation_gap = true;
             self.status.completeness = HarnessCompleteness::Gap;
             self.callbacks.clear();
+            self.tool_queue.clear_pending();
             self.server.fence();
         }
         result.map(|_| ())
@@ -874,6 +1016,7 @@ impl CodexSession {
                     }
                     self.observation_gap = true;
                     self.callbacks.clear();
+                    self.tool_queue.clear_pending();
                     self.display.clear();
                     self.status.connectivity = HarnessConnectivity::Disconnected;
                     self.status.completeness = HarnessCompleteness::Gap;
@@ -906,6 +1049,7 @@ impl CodexSession {
                 Err(error) => {
                     self.observation_gap = true;
                     self.callbacks.clear();
+                    self.tool_queue.clear_pending();
                     self.pending_execution.clear();
                     self.server.fence();
                     return Err(error);
@@ -941,6 +1085,7 @@ impl CodexSession {
         if self.observation_gap || gap || closed {
             self.observation_gap = true;
             self.callbacks.clear();
+            self.tool_queue.clear_pending();
             self.status.completeness = HarnessCompleteness::Gap;
             if closed {
                 self.status.connectivity = HarnessConnectivity::Disconnected;
@@ -1411,11 +1556,12 @@ impl CodexSession {
                 return Ok(true);
             }
             let native_id = params.get("requestId").ok_or(CodexError::Protocol)?;
-            if !native_id.is_string() && !native_id.is_i64() {
+            if !native_id.is_string() && !native_id.is_i64() && !native_id.is_u64() {
                 return Err(CodexError::Protocol);
             }
             self.callbacks
                 .retain(|_, callback| callback.native_id != *native_id);
+            self.tool_queue.resolve_native_request(native_id);
             if self.callbacks.is_empty() {
                 self.status.attention = HarnessAttention::None;
             }
@@ -1470,6 +1616,7 @@ impl CodexSession {
             if let Some(turn_id) = params["turn"]["id"].as_str() {
                 self.callbacks
                     .retain(|_, callback| callback.turn_id != turn_id);
+                self.tool_queue.clear_pending();
                 self.file_changes.clear();
             }
         }
@@ -1512,6 +1659,37 @@ impl CodexSession {
         if params["turnId"].as_str() != self.active_turn.as_deref() || self.active_turn.is_none() {
             self.server.send(json!({"id":native_id,"error":{"code":-32600,"message":"Callback does not match active turn"}}))?;
             return Ok(None);
+        }
+        if method == "item/tool/call" {
+            let null_namespace = params.get("namespace").is_none_or(Value::is_null);
+            let is_parent_assistance = self.assistance_grant.is_some()
+                && null_namespace
+                && params["tool"].as_str() == Some(crate::tool_bridge::RESERVED_ASSISTANCE_TOOL);
+            if !is_parent_assistance {
+                if !null_namespace {
+                    self.server.respond(
+                        native_id,
+                        &crate::tool_bridge::tool_error("Dynamic tool not registered by Bcode"),
+                    )?;
+                    return Ok(None);
+                }
+                let Some(wire_name) = params["tool"].as_str() else {
+                    self.server.respond(
+                        native_id,
+                        &crate::tool_bridge::tool_error("Dynamic tool name required"),
+                    )?;
+                    return Ok(None);
+                };
+                let call_id = params["callId"].as_str().unwrap_or("");
+                let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
+                if let crate::tool_bridge::ToolCallAction::Reply(result) = self
+                    .tool_queue
+                    .enqueue_tool_call(native_id.clone(), call_id, wire_name, arguments)
+                {
+                    self.server.respond(native_id, &result)?;
+                }
+                return Ok(None);
+            }
         }
         let request_id = observation_id.to_owned();
         let Some((kind, prompt)) = self.callback_admission(method, params, native_id)? else {

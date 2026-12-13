@@ -14,6 +14,7 @@ mod recovery;
 mod retention;
 pub mod session;
 mod terminal_auth;
+pub mod tool_bridge;
 pub mod transport;
 
 use auth::CodexAuth;
@@ -320,6 +321,9 @@ impl PluginState {
                 }
                 bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID => {
                     return terminal_auth::prepare_login_service(context);
+                }
+                bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID => {
+                    return self.tool_queue_service(context);
                 }
                 _ => {}
             }
@@ -647,13 +651,14 @@ impl PluginState {
         let mut owner = Owner::new(instance, open);
         owner.selection = selection.cloned();
         self.owners.insert(open.session_id.clone(), owner);
-        let session = CodexSession::open_with_model(
+        let session = CodexSession::open_with_tools(
             &launch,
             binding,
             open.resume.is_some(),
             key,
             open.parent_assistance.as_ref(),
             selection.map(|selection| selection.model_id.as_str()),
+            &open.bridged_tools,
         )?;
         let binding = session.binding().clone();
         let owner = self
@@ -663,6 +668,48 @@ impl PluginState {
         owner.effective_model = session.model().map(str::to_owned);
         owner.session = Some(session);
         Ok(HarnessServiceResponseKind::Opened(binding))
+    }
+
+    fn tool_queue_service(&mut self, context: &NativeServiceContext) -> ServiceResponse {
+        use bcode_harness_models::{
+            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueRequest as Request,
+            ManagedToolQueueResponse as Response,
+        };
+        if context.request.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES
+            || context.cancellation.is_cancelled()
+        {
+            return ServiceResponse::json(&Response::Rejected)
+                .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
+        }
+        let result = (|| {
+            let request: Request = context.request.payload_json().ok()?;
+            if request.validate().is_err() || request.operation() != context.request.operation {
+                return None;
+            }
+            let scope = request.scope();
+            let owner = self.owners.get_mut(&scope.session_id)?;
+            if owner.open.generation != scope.generation {
+                return None;
+            }
+            let session = owner.session.as_mut()?;
+            match request {
+                Request::Bind { scope } => {
+                    session.bind_tool_queue(scope).then_some(Response::Bound)
+                }
+                Request::Drain { scope } => session
+                    .drain_tool_queue(&scope)
+                    .map(|requests| Response::Requests { requests }),
+                Request::Complete { scope, response } => session
+                    .complete_tool_queue(&scope, response)
+                    .map(|()| Response::Completed),
+                Request::Revoke { scope } => session
+                    .revoke_tool_queue(&scope)
+                    .then_some(Response::Revoked),
+            }
+        })()
+        .unwrap_or(Response::Rejected);
+        ServiceResponse::json(&result)
+            .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
     }
 
     fn handle_close(
@@ -1070,6 +1117,137 @@ mod tests {
             declared.background_continuation.support,
             HarnessSupportLevel::Unsupported
         );
+    }
+
+    #[test]
+    fn manifest_declares_tool_queue_service_and_managed_tools_coverage() {
+        let manifest = include_str!("../bcode-plugin.toml");
+        let mut services = Vec::new();
+        let mut in_service = false;
+        let mut current_interface = None;
+        let mut current_class = None;
+        let mut in_managed_tools = false;
+        let mut in_covered_tools = false;
+        let mut covered_tools = Vec::new();
+        let mut has_bridge_prefix = false;
+
+        for raw_line in manifest.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                if in_service && let Some(id) = current_interface.take() {
+                    services.push((id, current_class.take()));
+                }
+                in_service = line == "[[services]]";
+                in_managed_tools = line == "[managed_tools]";
+                in_covered_tools = false;
+                continue;
+            }
+            if in_service {
+                if let Some(value) = line.strip_prefix("interface_id") {
+                    current_interface = value
+                        .split_once('=')
+                        .map(|(_, rhs)| rhs.trim().trim_matches('"').to_owned());
+                } else if let Some(value) = line.strip_prefix("class") {
+                    current_class = value
+                        .split_once('=')
+                        .map(|(_, rhs)| rhs.trim().trim_matches('"').to_owned());
+                }
+            } else if in_managed_tools {
+                if line.starts_with("bridge_tool_prefix") {
+                    has_bridge_prefix = true;
+                } else if let Some(rest) = line.strip_prefix("covered_tools") {
+                    in_covered_tools = true;
+                    if let Some((_, rhs)) = rest.split_once('=') {
+                        for part in rhs.split('"').skip(1).step_by(2) {
+                            covered_tools.push(part.to_owned());
+                        }
+                        if rhs.contains(']') {
+                            in_covered_tools = false;
+                        }
+                    }
+                } else if in_covered_tools {
+                    for part in line.split('"').skip(1).step_by(2) {
+                        covered_tools.push(part.to_owned());
+                    }
+                    if line.contains(']') {
+                        in_covered_tools = false;
+                    }
+                }
+            }
+        }
+        if in_service && let Some(id) = current_interface.take() {
+            services.push((id, current_class.take()));
+        }
+
+        assert!(services.iter().any(|(id, class)| {
+            id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+                && class.as_deref() == Some("service")
+        }));
+        assert!(!has_bridge_prefix);
+        assert_eq!(
+            covered_tools,
+            vec![
+                "shell.run",
+                "filesystem.write",
+                "filesystem.edit",
+                "filesystem.multi_edit",
+                "web.search",
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_queue_service_rejects_unknown_session_oversized_and_cancelled_requests() {
+        use bcode_harness_models::{
+            MANAGED_TOOL_QUEUE_INTERFACE_ID, MAX_MANAGED_TOOL_MESSAGE_BYTES,
+            ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolQueueScope,
+        };
+        let plugin = CodexHarnessPlugin::default();
+        let scope = ManagedToolQueueScope {
+            session_id: "missing-session".into(),
+            generation: 1,
+            bridge_id: "bridge-1".into(),
+        };
+        let payload = serde_json::to_vec(&ManagedToolQueueRequest::Bind { scope }).unwrap();
+        let make_ctx = |operation: &str, payload: Vec<u8>, cancelled: bool| {
+            let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+            if cancelled {
+                cancellation.cancel();
+            }
+            NativeServiceContext {
+                plugin_id: PLUGIN_ID.into(),
+                request: bcode_plugin_sdk::ServiceRequest {
+                    interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+                    operation: operation.into(),
+                    payload,
+                },
+                config: bcode_plugin_sdk::PluginConfigContext::default(),
+                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+                cancellation,
+                bridge: bcode_plugin_sdk::ServiceBridge::default(),
+                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            }
+        };
+        for ctx in [
+            make_ctx("bind", payload.clone(), false),
+            make_ctx("drain", payload.clone(), false),
+            make_ctx("bind", payload, true),
+            make_ctx(
+                "bind",
+                vec![b'x'; MAX_MANAGED_TOOL_MESSAGE_BYTES + 1],
+                false,
+            ),
+            make_ctx("bind", b"not-json".to_vec(), false),
+        ] {
+            let response = plugin.invoke_service_concurrent(ctx);
+            assert!(response.error.is_none());
+            let decoded: ManagedToolQueueResponse =
+                serde_json::from_slice(&response.payload).unwrap();
+            assert_eq!(decoded, ManagedToolQueueResponse::Rejected);
+        }
     }
 }
 
