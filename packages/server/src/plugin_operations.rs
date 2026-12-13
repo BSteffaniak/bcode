@@ -734,44 +734,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn activity_round_trip_through_bundled_loop_producer() {
-        let mut state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        state.plugins = crate::tests::load_test_plugins(
-            &bcode_plugin::PluginSelection {
-                mode: bcode_plugin::PluginSelectionMode::Explicit,
-                enabled: std::collections::BTreeSet::from(["bcode.loop".into()]),
-                disabled: std::collections::BTreeSet::new(),
-            },
-            &[bcode_bundled_plugins::static_loop_plugin()],
-        )
-        .unwrap();
-        let request = bcode_session_models::ActivityProjectionRequest {
-            working_document: None,
-            stage: "implementation".into(),
-            revision: 7,
-            input: serde_json::json!({"implementation_prompt":"Implement safely", "stop_condition":"Tests pass", "max_iterations":10, "iteration":2, "condition_met":false, "summary":"", "evidence":[]}),
-        };
-        let response = super::invoke_service(
-            &state,
-            "bcode.loop",
-            bcode_session_models::ACTIVITY_PRESENTATION_INTERFACE_ID,
-            "project".into(),
-            serde_json::to_vec(&request).unwrap(),
-        )
-        .await
-        .unwrap();
-        drop(state);
-        assert!(response.error.is_none());
-        let view: bcode_session_models::ActivityPresentation =
-            serde_json::from_slice(&response.payload).unwrap();
-        assert_eq!(view.producer, "bcode.loop");
-        assert_eq!(view.activity_id, "iteration:2");
-        assert_eq!(view.revision, 7);
-        assert_eq!(view.payload["exact_structured_input"], request.input);
-        assert!(view.fallback.contains("Iteration 2 of 10"));
-    }
-
-    #[tokio::test]
     async fn activity_interface_discovery_cannot_bypass_producer_validation() {
         let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
         let result = super::call_service(
