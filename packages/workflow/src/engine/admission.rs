@@ -1,0 +1,356 @@
+//! Admission of runs and lease-free inputs to runs.
+//!
+//! Admission is where policy is pinned: limits, pool, priority and permissions are fixed on
+//! the run header and inherited by child runs. Signal deliveries and abort requests are inputs
+//! any caller may append to a run's line without holding its lease; the lease holder applies
+//! them.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bcode_workflow_models::{
+    AdmissionPolicy, CommitRecord, DefinitionRef, EffectClass, IdempotencyKey, LeaseState, RunId,
+    RunParent, RunRecord, RunStatus, SignalDelivery, SignalKey, SignalRecord, SignalState,
+    Submission, SubmissionTarget, TaskError, TaskId, TaskRecord, TaskState, Timestamp, Workflow,
+};
+use serde_json::{Value, json};
+
+use super::core::{Core, OwnedRun};
+use crate::error::{EngineError, Refusal};
+use crate::hash::definition_ref;
+use crate::runtime::PhaseError;
+use crate::steps::BLOCK_KIND;
+use crate::storage::{
+    Admission, AdmitOutcome, Authority, CommitBatch, CommitOutcome, Precondition,
+};
+
+/// The result of a submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Submitted {
+    /// The run's header.
+    pub run: RunRecord,
+    /// `false` when the idempotency key named an existing run.
+    pub created: bool,
+}
+
+fn new_run_id() -> RunId {
+    RunId::new(format!("run-{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn root_task(run: &RunId, definition: &DefinitionRef, scope: &Value, now: Timestamp) -> TaskRecord {
+    TaskRecord {
+        run_id: run.clone(),
+        id: TaskId(1),
+        kind: BLOCK_KIND.into(),
+        version: 1,
+        owner: None,
+        step_key: None,
+        partition_key: None,
+        definition: Some(definition.clone()),
+        upstream: Vec::new(),
+        input: json!({ "definition": definition, "scope": scope }),
+        state: TaskState::pending(Value::Null),
+        memos: BTreeMap::new(),
+        effect: EffectClass::Pure,
+        effect_open: None,
+        retry: None,
+        attempt: 0,
+        abort_requested: false,
+        abort_reason: None,
+        aborting: false,
+        restarts: 0,
+        created_at: now,
+        started_at: None,
+        ended_at: None,
+        revision: 1,
+    }
+}
+
+fn pin_policy(
+    core: &Core,
+    submitted: Option<AdmissionPolicy>,
+    workflow: &Workflow,
+) -> AdmissionPolicy {
+    let defaults = &workflow.policy;
+    let mut policy = AdmissionPolicy {
+        limits: defaults.limits.clone().or(&core.config.default_limits),
+        pool: defaults.pool.clone(),
+        priority: defaults.priority,
+        permissions: defaults.permissions.clone(),
+    };
+    if let Some(submitted) = submitted {
+        policy.limits = submitted.limits.or(&policy.limits);
+        policy.pool = submitted.pool.or(policy.pool);
+        if submitted.priority != 0 {
+            policy.priority = submitted.priority;
+        }
+        policy.permissions = submitted.permissions.or(policy.permissions);
+    }
+    policy
+}
+
+fn lease_for(core: &Core, now: Timestamp) -> LeaseState {
+    LeaseState {
+        owner: core.config.owner.clone(),
+        epoch: 1,
+        heartbeat_at: now,
+        ttl_ms: core.config.lease_ttl_ms,
+        released: false,
+    }
+}
+
+async fn adopt(core: &Core, run: &RunRecord, now: Timestamp) {
+    if let Some(lease) = &run.lease {
+        core.owned.lock().await.insert(
+            run.id.clone(),
+            Arc::new(OwnedRun::new(lease.token(), run.clone(), 2, now)),
+        );
+    }
+    core.announce();
+}
+
+/// Admit a submission.
+pub async fn submit(core: &Core, submission: Submission) -> Result<Submitted, EngineError> {
+    let (workflow, pinned) = match submission.target {
+        SubmissionTarget::Definition { workflow } => {
+            let definition = definition_ref(&workflow)
+                .map_err(|error| EngineError::Invalid(error.to_string()))?;
+            (*workflow, definition)
+        }
+        SubmissionTarget::Reference { definition } => {
+            let workflow = core
+                .storage
+                .definition(&definition)
+                .await?
+                .ok_or_else(|| EngineError::DefinitionNotFound(definition.to_string()))?;
+            (workflow, definition)
+        }
+    };
+    if let Some(key) = &submission.idempotency_key
+        && let Some(existing) = core.storage.submission(key).await?
+        && let Some(run) = core.storage.run(&existing).await?
+    {
+        return Ok(Submitted {
+            run,
+            created: false,
+        });
+    }
+    let now = core.clock.now();
+    let id = new_run_id();
+    let policy = pin_policy(core, submission.policy, &workflow);
+    let scope = json!({ "input": submission.input, "params": submission.params });
+    let mut root = root_task(&id, &pinned, &scope, now);
+    root.partition_key = submission.partition_key;
+    let run = RunRecord {
+        id: id.clone(),
+        definition: pinned,
+        status: RunStatus::Active,
+        root_task: root.id,
+        parent: None,
+        root_run: id,
+        depth: 0,
+        policy,
+        idempotency_key: submission.idempotency_key,
+        session: submission.session,
+        lease: Some(lease_for(core, now)),
+        head_seq: 0,
+        created_at: now,
+        ended_at: None,
+    };
+    match core
+        .storage
+        .admit(Admission {
+            run,
+            workflow: Some(workflow),
+            root_task: root,
+            max_descendants: None,
+        })
+        .await?
+    {
+        AdmitOutcome::Admitted(run) => {
+            adopt(core, &run, now).await;
+            Ok(Submitted { run, created: true })
+        }
+        AdmitOutcome::Existing(run) => Ok(Submitted {
+            run,
+            created: false,
+        }),
+        AdmitOutcome::Refused(refusal) => Err(refusal.into()),
+    }
+}
+
+fn limit_failure(message: String) -> PhaseError {
+    PhaseError::Task(TaskError::terminal("limit_exceeded", message))
+}
+
+/// Admit a child run for a `call` task, idempotently per calling task.
+pub async fn admit_child(
+    core: &Core,
+    parent: &OwnedRun,
+    task: TaskId,
+    definition: DefinitionRef,
+    input: Value,
+    params: Value,
+) -> Result<RunId, PhaseError> {
+    let key = IdempotencyKey::new(format!("call/{}/{}", parent.run.id, task));
+    if let Some(existing) = core
+        .storage
+        .submission(&key)
+        .await
+        .map_err(|error| PhaseError::Runtime(error.into()))?
+    {
+        return Ok(existing);
+    }
+    let depth = parent.run.depth + 1;
+    if let Some(max) = parent.run.policy.limits.max_depth
+        && depth > max
+    {
+        return Err(limit_failure(format!(
+            "call depth {depth} exceeds the limit of {max}"
+        )));
+    }
+    let workflow = core
+        .storage
+        .definition(&definition)
+        .await
+        .map_err(|error| PhaseError::Runtime(error.into()))?
+        .ok_or_else(|| {
+            PhaseError::Task(TaskError::terminal(
+                "definition_not_found",
+                format!("definition {definition} is not pinned"),
+            ))
+        })?;
+    let now = core.clock.now();
+    let id = new_run_id();
+    let scope = json!({ "input": input, "params": params });
+    let root = root_task(&id, &definition, &scope, now);
+    let run = RunRecord {
+        id,
+        definition,
+        status: RunStatus::Active,
+        root_task: root.id,
+        parent: Some(RunParent {
+            run_id: parent.run.id.clone(),
+            task_id: task,
+        }),
+        root_run: parent.run.root_run.clone(),
+        depth,
+        policy: parent.run.policy.clone(),
+        idempotency_key: Some(key),
+        session: None,
+        lease: Some(lease_for(core, now)),
+        head_seq: 0,
+        created_at: now,
+        ended_at: None,
+    };
+    let outcome = core
+        .storage
+        .admit(Admission {
+            run,
+            workflow: Some(workflow),
+            root_task: root,
+            max_descendants: parent.run.policy.limits.max_descendants,
+        })
+        .await
+        .map_err(|error| PhaseError::Runtime(error.into()))?;
+    match outcome {
+        AdmitOutcome::Admitted(run) => {
+            adopt(core, &run, now).await;
+            Ok(run.id)
+        }
+        AdmitOutcome::Existing(run) => Ok(run.id),
+        AdmitOutcome::Refused(Refusal::LimitExceeded(message)) => Err(limit_failure(message)),
+        AdmitOutcome::Refused(refusal) => Err(PhaseError::Task(TaskError::terminal(
+            "admission_refused",
+            refusal.to_string(),
+        ))),
+    }
+}
+
+/// Append an abort request to a run's line. The lease holder applies it.
+pub async fn request_abort(
+    core: &Core,
+    run: &RunId,
+    task: Option<TaskId>,
+    reason: Option<String>,
+) -> Result<(), EngineError> {
+    let outcome = core
+        .commit(CommitBatch {
+            run_id: run.clone(),
+            authority: Authority::External,
+            preconditions: task.map(Precondition::TaskLive).into_iter().collect(),
+            records: vec![CommitRecord::AbortRequested { task, reason }],
+            deliveries: Vec::new(),
+            at: core.clock.now(),
+        })
+        .await?;
+    match outcome {
+        CommitOutcome::Stored { .. } => Ok(()),
+        CommitOutcome::Refused(Refusal::RunNotFound) => Err(EngineError::RunNotFound(run.clone())),
+        CommitOutcome::Refused(refusal) => Err(refusal.into()),
+    }
+}
+
+/// Deliver a signal to a task.
+pub async fn deliver_signal(
+    core: &Core,
+    run: &RunId,
+    task: TaskId,
+    key: SignalKey,
+    value: Value,
+) -> Result<SignalDelivery, EngineError> {
+    if key.signal.is_empty() || key.key.is_empty() || key.signal.contains('/') {
+        return Ok(SignalDelivery::Invalid);
+    }
+    let now = core.clock.now();
+    let outcome = core
+        .commit(CommitBatch {
+            run_id: run.clone(),
+            authority: Authority::External,
+            preconditions: vec![Precondition::TaskLive(task)],
+            records: vec![CommitRecord::Signal(SignalRecord {
+                run_id: run.clone(),
+                task_id: task,
+                key,
+                value: Some(value),
+                state: SignalState::Delivered,
+                at: now,
+                revision: 1,
+            })],
+            deliveries: Vec::new(),
+            at: now,
+        })
+        .await?;
+    Ok(match outcome {
+        CommitOutcome::Stored { .. } => SignalDelivery::Delivered,
+        CommitOutcome::Refused(Refusal::RunNotFound | Refusal::TaskNotFound(_)) => {
+            SignalDelivery::NotFound
+        }
+        CommitOutcome::Refused(
+            Refusal::RunEnded
+            | Refusal::TaskNotLive(_)
+            | Refusal::SignalExists(SignalState::Expired),
+        ) => SignalDelivery::Closed,
+        CommitOutcome::Refused(Refusal::SignalExists(_)) => SignalDelivery::Duplicate,
+        CommitOutcome::Refused(refusal) => return Err(refusal.into()),
+    })
+}
+
+/// Detach a run from its session. Needs no lease.
+pub async fn detach_session(core: &Core, run: &RunId) -> Result<(), EngineError> {
+    let outcome = core
+        .commit(CommitBatch {
+            run_id: run.clone(),
+            authority: Authority::External,
+            preconditions: Vec::new(),
+            records: vec![CommitRecord::SessionDetached],
+            deliveries: Vec::new(),
+            at: core.clock.now(),
+        })
+        .await?;
+    match outcome {
+        CommitOutcome::Stored { .. } => Ok(()),
+        CommitOutcome::Refused(Refusal::RunNotFound) => Err(EngineError::RunNotFound(run.clone())),
+        CommitOutcome::Refused(refusal) => Err(refusal.into()),
+    }
+}

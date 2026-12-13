@@ -1,0 +1,403 @@
+//! The engine: admission, scheduling, inputs to runs, plan edits and inspection.
+
+pub mod admission;
+pub mod assemble;
+pub mod core;
+mod invocation;
+mod plan_edit;
+mod reconcile;
+mod scheduler;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bcode_workflow_models::{
+    AdmissionLimits, OwnerId, PlanEdit, RunGraph, RunId, RunRecord, SignalDelivery, SignalKey,
+    Submission, TaskId, TaskRecord, TaskTree,
+};
+use serde_json::Value;
+use tokio::sync::{Mutex, watch};
+
+pub use self::admission::Submitted;
+use self::core::Core;
+pub use self::scheduler::TickReport;
+use crate::clock::{Clock, SystemClock};
+use crate::error::EngineError;
+use crate::expr::{CelEvaluator, ExpressionEvaluator};
+use crate::projection;
+use crate::registry::TaskRegistry;
+use crate::storage::{Storage, StorageReader};
+use crate::watch::RunWatch;
+
+/// Engine configuration.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// This engine instance's identity as a lease holder. Unique per live instance; a restarted
+    /// instance that reuses its identity takes its runs back at once.
+    pub owner: OwnerId,
+    /// How long a lease lives without renewal.
+    pub lease_ttl_ms: u64,
+    /// Restarts in a row after which a task is faulted; unlimited when `None`.
+    pub restart_limit: Option<u32>,
+    /// Limits for runs whose definition and submission leave them unset.
+    pub default_limits: AdmissionLimits,
+    /// Maximum tasks running at once per named pool, across this engine's runs.
+    pub pools: BTreeMap<String, u32>,
+    /// Acquire active runs that are unowned or whose holder's lease expired.
+    pub adopt_runs: bool,
+    /// How often a watcher polls storage for commits made by other engines.
+    pub watch_poll: Duration,
+    /// Upper bound on passes in [`Engine::run_until_idle`].
+    pub max_idle_passes: usize,
+}
+
+impl EngineConfig {
+    /// A configuration for `owner` with defaults: 30 s leases, five restarts, no limits.
+    #[must_use]
+    pub fn new(owner: impl Into<OwnerId>) -> Self {
+        Self {
+            owner: owner.into(),
+            lease_ttl_ms: 30_000,
+            restart_limit: Some(5),
+            default_limits: AdmissionLimits::default(),
+            pools: BTreeMap::new(),
+            adopt_runs: true,
+            watch_poll: Duration::from_millis(250),
+            max_idle_passes: 100_000,
+        }
+    }
+}
+
+/// A run's header, tasks and projections at one commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunInspection {
+    /// The header.
+    pub run: RunRecord,
+    /// Every task.
+    pub tasks: Vec<TaskRecord>,
+    /// The run graph.
+    pub graph: RunGraph,
+    /// The task tree.
+    pub tree: TaskTree,
+}
+
+/// Builder for an [`Engine`].
+pub struct EngineBuilder {
+    storage: Arc<dyn Storage>,
+    config: EngineConfig,
+    clock: Arc<dyn Clock>,
+    registry: TaskRegistry,
+    expressions: Arc<dyn ExpressionEvaluator>,
+}
+
+impl EngineBuilder {
+    /// Use `clock` instead of the system clock.
+    #[must_use]
+    pub fn clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Use `registry` instead of the built-in kinds alone.
+    #[must_use]
+    pub fn registry(mut self, registry: TaskRegistry) -> Self {
+        self.registry = registry;
+        self
+    }
+
+    /// Use `expressions` instead of the CEL evaluator.
+    #[must_use]
+    pub fn expressions(mut self, expressions: Arc<dyn ExpressionEvaluator>) -> Self {
+        self.expressions = expressions;
+        self
+    }
+
+    /// Build the engine.
+    #[must_use]
+    pub fn build(self) -> Engine {
+        let (commits, _) = watch::channel(0);
+        Engine {
+            core: Arc::new(Core {
+                storage: self.storage,
+                clock: self.clock,
+                registry: self.registry,
+                expressions: self.expressions,
+                config: self.config,
+                owned: Mutex::new(BTreeMap::new()),
+                commits,
+            }),
+            pass: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+/// The durable workflow engine.
+///
+/// Any number of engines may share one store. Each run is driven by the one engine holding
+/// its lease; others defer to it until it releases the lease or its lease expires.
+#[derive(Clone)]
+pub struct Engine {
+    core: Arc<Core>,
+    pass: Arc<Mutex<()>>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("owner", &self.core.config.owner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Engine {
+    /// Start building an engine over `storage`.
+    #[must_use]
+    pub fn builder(storage: Arc<dyn Storage>, config: EngineConfig) -> EngineBuilder {
+        EngineBuilder {
+            storage,
+            config,
+            clock: Arc::new(SystemClock),
+            registry: TaskRegistry::with_builtins(),
+            expressions: Arc::new(CelEvaluator::default()),
+        }
+    }
+
+    /// The engine's configuration.
+    #[must_use]
+    pub fn config(&self) -> &EngineConfig {
+        &self.core.config
+    }
+
+    /// The engine's storage, for reads.
+    #[must_use]
+    pub fn reader(&self) -> Arc<dyn StorageReader> {
+        Arc::clone(&self.core.storage) as Arc<dyn StorageReader>
+    }
+
+    /// Admit a run. A submission whose idempotency key names an existing run returns it.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::DefinitionNotFound`] for an unknown definition reference.
+    /// * [`EngineError::Refused`] and [`EngineError::Storage`].
+    pub async fn submit(&self, submission: Submission) -> Result<Submitted, EngineError> {
+        admission::submit(&self.core, submission).await
+    }
+
+    /// Deliver a signal to a task. Needs no lease.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn signal(
+        &self,
+        run: &RunId,
+        task: TaskId,
+        key: SignalKey,
+        value: Value,
+    ) -> Result<SignalDelivery, EngineError> {
+        admission::deliver_signal(&self.core, run, task, key, value).await
+    }
+
+    /// Deliver a signal to the live task executing `step_key`.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn signal_step(
+        &self,
+        run: &RunId,
+        step_key: &str,
+        key: SignalKey,
+        value: Value,
+    ) -> Result<SignalDelivery, EngineError> {
+        let task = self
+            .core
+            .storage
+            .tasks(run)
+            .await?
+            .into_iter()
+            .rev()
+            .find(|task| {
+                task.step_key
+                    .as_ref()
+                    .is_some_and(|key| key.as_str() == step_key)
+            });
+        match task {
+            Some(task) => self.signal(run, task.id, key, value).await,
+            None => Ok(SignalDelivery::NotFound),
+        }
+    }
+
+    /// Request a run's abort. Needs no lease; the run's owner aborts it bottom-up.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::RunNotFound`], [`EngineError::Refused`] and [`EngineError::Storage`].
+    pub async fn abort_run(&self, run: &RunId, reason: Option<String>) -> Result<(), EngineError> {
+        admission::request_abort(&self.core, run, None, reason).await
+    }
+
+    /// Request a task's abort. Needs no lease.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::RunNotFound`], [`EngineError::Refused`] and [`EngineError::Storage`].
+    pub async fn abort_task(
+        &self,
+        run: &RunId,
+        task: TaskId,
+        reason: Option<String>,
+    ) -> Result<(), EngineError> {
+        admission::request_abort(&self.core, run, Some(task), reason).await
+    }
+
+    /// Remove a run's session association. Needs no lease and changes nothing else.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::RunNotFound`], [`EngineError::Refused`] and [`EngineError::Storage`].
+    pub async fn detach_session(&self, run: &RunId) -> Result<(), EngineError> {
+        admission::detach_session(&self.core, run).await
+    }
+
+    /// Apply a plan edit to steps that have not started. Requires holding the run's lease.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::NotOwner`] when this engine does not hold the run's lease.
+    /// * [`EngineError::PlanEdit`] when the edit touches started work or is inconsistent.
+    /// * [`EngineError::Storage`].
+    pub async fn edit_plan(&self, run: &RunId, edit: PlanEdit) -> Result<(), EngineError> {
+        plan_edit::edit_plan(&self.core, run, edit).await
+    }
+
+    /// Run one scheduling pass. Phases reserved in the pass run to their next park or outcome.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn tick(&self) -> Result<TickReport, EngineError> {
+        let _pass = self.pass.lock().await;
+        scheduler::tick(&self.core).await
+    }
+
+    /// Run passes until one makes no progress. Due sleeps wake only when the clock has reached
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    /// * [`EngineError::Invalid`] when the pass bound is reached.
+    pub async fn run_until_idle(&self) -> Result<TickReport, EngineError> {
+        for _ in 0..self.core.config.max_idle_passes {
+            let report = self.tick().await?;
+            if !report.progressed() {
+                return Ok(report);
+            }
+        }
+        Err(EngineError::Invalid(
+            "run_until_idle exceeded its pass bound".into(),
+        ))
+    }
+
+    /// Drive owned and adoptable runs until `shutdown` resolves, then release every lease.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn drive(
+        &self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Result<(), EngineError> {
+        let mut shutdown = std::pin::pin!(shutdown);
+        let mut commits = self.core.commits.subscribe();
+        loop {
+            let report = self.tick().await?;
+            if report.progressed() {
+                continue;
+            }
+            let renew_at = self
+                .core
+                .clock
+                .now()
+                .plus_millis((self.core.config.lease_ttl_ms / 3).max(1));
+            let wake_at = report.next_wake.map_or(renew_at, |wake| wake.min(renew_at));
+            tokio::select! {
+                () = &mut shutdown => break,
+                () = self.core.clock.sleep_until(wake_at) => {}
+                _ = commits.changed() => {}
+            }
+        }
+        self.shutdown().await
+    }
+
+    /// Release every lease this engine holds, writing running tasks back as pending.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn shutdown(&self) -> Result<(), EngineError> {
+        let _pass = self.pass.lock().await;
+        scheduler::release_all(&self.core).await
+    }
+
+    /// Acquire a run's lease now if it is available.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::Storage`].
+    pub async fn acquire(&self, run: &RunId) -> Result<bool, EngineError> {
+        if self.core.owned_run(run).await.is_some() {
+            return Ok(true);
+        }
+        let _pass = self.pass.lock().await;
+        scheduler::acquire(&self.core, run).await
+    }
+
+    /// The runs this engine holds the lease of.
+    pub async fn owned_runs(&self) -> Vec<RunId> {
+        self.core.owned.lock().await.keys().cloned().collect()
+    }
+
+    /// Read a run's header, tasks and projections.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::RunNotFound`] and [`EngineError::Storage`].
+    pub async fn inspect(&self, run: &RunId) -> Result<RunInspection, EngineError> {
+        let snapshot = self
+            .core
+            .storage
+            .snapshot(run)
+            .await?
+            .ok_or_else(|| EngineError::RunNotFound(run.clone()))?;
+        let documents = self.core.storage.documents(run).await?;
+        let graph = projection::run_graph(
+            &snapshot.run.id,
+            snapshot.run.head_seq,
+            &snapshot.tasks,
+            &documents,
+        );
+        let tree = projection::task_tree(&snapshot.run.id, snapshot.run.head_seq, &snapshot.tasks);
+        Ok(RunInspection {
+            run: snapshot.run,
+            tasks: snapshot.tasks,
+            graph,
+            tree,
+        })
+    }
+
+    /// Watch a run's commits with `seq > after`. Watchers only read.
+    #[must_use]
+    pub fn watch(&self, run: &RunId, after: u64) -> RunWatch {
+        RunWatch::new(
+            self.reader(),
+            run.clone(),
+            after,
+            Some(self.core.commits.subscribe()),
+            self.core.config.watch_poll,
+        )
+    }
+}

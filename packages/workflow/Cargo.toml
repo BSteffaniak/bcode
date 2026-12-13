@@ -1,0 +1,34 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Durable workflow engine for bcode: per-run commit lines, leases, tasks and scheduling"
+edition     = { workspace = true }
+keywords    = ["ai", "bcode", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+async-trait                 = { workspace = true }
+bcode_workflow_models       = { workspace = true }
+cel                         = { workspace = true }
+futures                     = { workspace = true }
+hex                         = { workspace = true }
+serde                       = { workspace = true, features = ["derive", "std"] }
+serde_json                  = { workspace = true, features = ["std"] }
+sha2                        = { workspace = true }
+switchy_database            = { workspace = true }
+switchy_database_connection = { workspace = true }
+thiserror                   = { workspace = true }
+tokio                       = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+uuid                        = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[features]
+default          = []
+fail-on-warnings = []

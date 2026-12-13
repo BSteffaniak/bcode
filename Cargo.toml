@@ -158,6 +158,7 @@ members = [
     "packages/hyperchad",
     "packages/hyperchad/ui",
     "packages/vim-edit",
+    "packages/workflow",
     "packages/workflow/models",
     "packages/worktree",
     "packages/worktree/models",
@@ -392,6 +393,7 @@ bcode_usage_plugin                      = { version = "0.0.1-alpha.0", default-f
 bcode_vim_edit                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/vim-edit" }
 bcode_vim_edit_plugin                   = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/vim-edit-plugin" }
 bcode_web_search_plugin                 = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/web-search-plugin" }
+bcode_workflow                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow" }
 bcode_workflow_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow/models" }
 bcode_worktree                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree" }
 bcode_worktree_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree/models" }
@@ -467,6 +469,7 @@ axum = { version = "0.8.9", default-features = false }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 brush-parser = { version = "0.4.0", default-features = false }
 bytes = { version = "1.11.1", default-features = false }
+cel = { version = "0.16.1", default-features = false, features = ["json"] }
 chrono = { version = "0.4.45", default-features = false, features = [
     "clock",
     "std",

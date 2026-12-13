@@ -1,0 +1,226 @@
+//! The storage contract and its backends.
+//!
+//! Storage owns atomicity, the per-run commit line, lease fencing and record revisions. The
+//! engine supplies semantically valid records and transitions; storage refuses a write whose
+//! lease is stale, whose revisions do not follow the stored ones, or whose preconditions fail,
+//! and stores nothing of it.
+//!
+//! The run log is the authority. Task, signal, document and output tables are projections,
+//! written in the same transaction as the commit that changes them.
+
+mod apply;
+mod memory;
+mod sqlite;
+
+use async_trait::async_trait;
+use bcode_workflow_models::{
+    Commit, CommitRecord, DefinitionRef, DocumentId, DocumentRecord, IdempotencyKey, Lease,
+    OutputRecord, OwnerId, PartitionKey, RunId, RunRecord, RunStatus, SignalKey, SignalRecord,
+    StepKey, TaskId, TaskRecord, Timestamp, TriggerCursor, Workflow,
+};
+
+pub use memory::MemoryStorage;
+pub use sqlite::SqliteStorage;
+
+use crate::error::{Refusal, StorageError};
+
+/// Result of a storage call.
+pub type StorageResult<T> = Result<T, StorageError>;
+
+/// Who is writing a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Authority {
+    /// The run's lease holder. Refused unless it is the run's current, unreleased lease.
+    Lease(Lease),
+    /// A caller without execution authority. Only signal deliveries, abort requests and session
+    /// detachment are accepted.
+    External,
+}
+
+/// A condition checked inside the commit's transaction before anything is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Precondition {
+    /// The task exists and is not terminal.
+    TaskLive(TaskId),
+    /// The run is active.
+    RunActive,
+}
+
+/// One atomic write to a run's commit line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitBatch {
+    /// The run.
+    pub run_id: RunId,
+    /// Who writes.
+    pub authority: Authority,
+    /// Checked before anything is written.
+    pub preconditions: Vec<Precondition>,
+    /// The commit's records, appended as one commit and applied to projections.
+    pub records: Vec<CommitRecord>,
+    /// Signal deliveries to tasks of other runs, applied in the same transaction as external
+    /// commits on those runs. A delivery to a missing or ended task is dropped.
+    pub deliveries: Vec<SignalRecord>,
+    /// When the commit is written.
+    pub at: Timestamp,
+}
+
+/// What a storage commit did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Stored at `seq`.
+    Stored {
+        /// The commit's sequence number.
+        seq: u64,
+    },
+    /// Refused; nothing was stored.
+    Refused(Refusal),
+}
+
+/// A new run, written atomically with its first commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admission {
+    /// The run header, with the admitting owner's lease.
+    pub run: RunRecord,
+    /// The pinned definition, stored if absent.
+    pub workflow: Option<Workflow>,
+    /// The root task.
+    pub root_task: TaskRecord,
+    /// Refuse when the root run already has this many descendant runs.
+    pub max_descendants: Option<u64>,
+}
+
+/// What an admission did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitOutcome {
+    /// The run was created.
+    Admitted(RunRecord),
+    /// A run with the same idempotency key exists.
+    Existing(RunRecord),
+    /// Refused; nothing was stored.
+    Refused(Refusal),
+}
+
+/// What a lease operation did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseOutcome {
+    /// The caller holds the lease.
+    Held(Lease),
+    /// Refused; the lease is unchanged.
+    Refused(Refusal),
+}
+
+/// Filter for listing runs. Results are ordered by run identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunQuery {
+    /// Only runs with this status.
+    pub status: Option<RunStatus>,
+    /// Only runs in this call tree.
+    pub root_run: Option<RunId>,
+    /// Only runs after this identity, for keyset pagination.
+    pub after: Option<RunId>,
+    /// Maximum runs returned.
+    pub limit: usize,
+}
+
+/// Filter for output records.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputQuery {
+    /// The definition's name.
+    pub definition: String,
+    /// Only this step.
+    pub step_key: Option<StepKey>,
+    /// Only this partition.
+    pub partition_key: Option<PartitionKey>,
+}
+
+/// A run's header and task projection read in one transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSnapshot {
+    /// The header; `head_seq` is the commit the tasks reflect.
+    pub run: RunRecord,
+    /// Every task of the run, by identity.
+    pub tasks: Vec<TaskRecord>,
+}
+
+/// Read access to workflow storage. Watchers hold only this.
+#[async_trait]
+pub trait StorageReader: Send + Sync + std::fmt::Debug {
+    /// A run's header.
+    async fn run(&self, run: &RunId) -> StorageResult<Option<RunRecord>>;
+    /// Runs matching `query`.
+    async fn runs(&self, query: &RunQuery) -> StorageResult<Vec<RunRecord>>;
+    /// The run admitted with an idempotency key.
+    async fn submission(&self, key: &IdempotencyKey) -> StorageResult<Option<RunId>>;
+    /// A pinned definition.
+    async fn definition(&self, definition: &DefinitionRef) -> StorageResult<Option<Workflow>>;
+    /// The newest pinned definition with `name`, by first pinning.
+    async fn latest_definition(&self, name: &str) -> StorageResult<Option<DefinitionRef>>;
+    /// Up to `limit` commits of a run with `seq > after`, in order.
+    async fn commits(&self, run: &RunId, after: u64, limit: usize) -> StorageResult<Vec<Commit>>;
+    /// A run's header and tasks, consistent with each other.
+    async fn snapshot(&self, run: &RunId) -> StorageResult<Option<RunSnapshot>>;
+    /// One task.
+    async fn task(&self, run: &RunId, task: TaskId) -> StorageResult<Option<TaskRecord>>;
+    /// Every task of a run, by identity.
+    async fn tasks(&self, run: &RunId) -> StorageResult<Vec<TaskRecord>>;
+    /// The tasks a task owns, by identity.
+    async fn children(&self, run: &RunId, owner: TaskId) -> StorageResult<Vec<TaskRecord>>;
+    /// Every signal key state of a task.
+    async fn signals(&self, run: &RunId, task: TaskId) -> StorageResult<Vec<SignalRecord>>;
+    /// One signal key's state.
+    async fn signal(
+        &self,
+        run: &RunId,
+        task: TaskId,
+        key: &SignalKey,
+    ) -> StorageResult<Option<SignalRecord>>;
+    /// One document.
+    async fn document(&self, run: &RunId, id: &DocumentId)
+    -> StorageResult<Option<DocumentRecord>>;
+    /// Every document of a run, by identity.
+    async fn documents(&self, run: &RunId) -> StorageResult<Vec<DocumentRecord>>;
+    /// The latest output records matching `query`.
+    async fn outputs(&self, query: &OutputQuery) -> StorageResult<Vec<OutputRecord>>;
+    /// A trigger binding's cursor.
+    async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>>;
+}
+
+/// Read and write access to workflow storage.
+#[async_trait]
+pub trait Storage: StorageReader {
+    /// Create a run, its definition pin, its root task and its first commit atomically, unless
+    /// its idempotency key names an existing run.
+    async fn admit(&self, admission: Admission) -> StorageResult<AdmitOutcome>;
+
+    /// Append one commit to a run's line and apply it to projections atomically.
+    async fn commit(&self, batch: CommitBatch) -> StorageResult<CommitOutcome>;
+
+    /// Acquire a run's lease for `owner` by committing `epoch + 1`. Allowed when the run is
+    /// unowned, released, expired at `now`, or held by `owner` itself (a restarted instance).
+    async fn acquire_lease(
+        &self,
+        run: &RunId,
+        owner: &OwnerId,
+        now: Timestamp,
+        ttl_ms: u64,
+    ) -> StorageResult<LeaseOutcome>;
+
+    /// Prove the holder is alive. Refused unless `lease` is the current, unreleased lease.
+    async fn renew_lease(
+        &self,
+        run: &RunId,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome>;
+
+    /// Relinquish a lease. Refused unless `lease` is the current, unreleased lease.
+    async fn release_lease(
+        &self,
+        run: &RunId,
+        lease: &Lease,
+        now: Timestamp,
+    ) -> StorageResult<LeaseOutcome>;
+
+    /// Store a trigger binding's cursor.
+    async fn put_trigger_cursor(&self, cursor: TriggerCursor) -> StorageResult<()>;
+}
