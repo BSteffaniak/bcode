@@ -1272,3 +1272,32 @@ fn lost_connection_and_close_withdraw_every_shown_prompt() {
     // Nothing is left to withdraw on a later close.
     assert_eq!(normalizer.invalidate_callbacks(), Vec::new());
 }
+
+#[test]
+fn plugin_manifest_declares_managed_tools_bridge_prefix_and_covered_tools() {
+    let manifest: bcode_plugin::PluginManifest =
+        toml::from_str(include_str!("../bcode-plugin.toml")).expect("valid claude-code manifest");
+    assert_eq!(
+        manifest.managed_tools.bridge_tool_prefix.as_deref(),
+        Some("mcp__bcode-tools__")
+    );
+    assert_eq!(
+        manifest.managed_tools.covered_tools,
+        vec![
+            "shell.run",
+            "filesystem.read",
+            "filesystem.exists",
+            "filesystem.list",
+            "filesystem.find",
+            "filesystem.grep",
+            "filesystem.stat",
+            "filesystem.write",
+            "filesystem.edit",
+            "filesystem.multi_edit",
+            "web.fetch",
+            "web.search",
+            "question",
+            "ask",
+        ]
+    );
+}

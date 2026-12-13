@@ -1488,9 +1488,13 @@ impl PluginState {
         // The SDK server is inert until an explicit host Bind. Keeping the queue object
         // from launch permits a later authorized workflow receipt to bootstrap it without
         // recreating the native process or inferring authority from its arguments.
-        let tool_queue = Some(Arc::clone(
-            self.tool_queues.entry(open.session_id.clone()).or_default(),
-        ));
+        let tool_queue = {
+            let queue = Arc::clone(self.tool_queues.entry(open.session_id.clone()).or_default());
+            if let Ok(mut guard) = queue.lock() {
+                guard.seed_advertisements(&open.bridged_tools);
+            }
+            Some(queue)
+        };
         let mut sdk_servers = if admitted_assistance_grant.is_some() {
             vec![parent_bridge::SERVER.to_owned()]
         } else {

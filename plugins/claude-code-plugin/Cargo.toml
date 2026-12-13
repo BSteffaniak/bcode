@@ -24,7 +24,9 @@ tokio                      = { workspace = true, features = ["rt-multi-thread", 
 tracing                    = { workspace = true }
 
 [dev-dependencies]
-tempfile = { workspace = true }
+bcode_plugin = { workspace = true }
+tempfile     = { workspace = true }
+toml         = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

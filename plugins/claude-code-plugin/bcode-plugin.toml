@@ -205,6 +205,25 @@ set   = { disclosure = "hidden" }
 match = { kind = "tool", tool = "ToolSearch" }
 set   = { disclosure = "collapsed" }
 
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+covered_tools = [
+  "shell.run",
+  "filesystem.read",
+  "filesystem.exists",
+  "filesystem.list",
+  "filesystem.find",
+  "filesystem.grep",
+  "filesystem.stat",
+  "filesystem.write",
+  "filesystem.edit",
+  "filesystem.multi_edit",
+  "web.fetch",
+  "web.search",
+  "question",
+  "ask",
+]
+
 [concurrency]
 # Operations still serialize on retained plugin state; only a waiting observe
 # releases that lock while it waits for native output.
