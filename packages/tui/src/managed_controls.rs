@@ -66,7 +66,9 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Appearance
         | BuiltinCommandId::Streaming
         | BuiltinCommandId::Timeline
-        | BuiltinCommandId::Exit => ManagedCommandSupport::Host,
+        | BuiltinCommandId::Exit
+        // The daemon holds the session's bypass and applies it by answering native approvals.
+        | BuiltinCommandId::Yolo => ManagedCommandSupport::Host,
         BuiltinCommandId::Native
         | BuiltinCommandId::Agent
         | BuiltinCommandId::Model
@@ -87,8 +89,6 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Skills
         | BuiltinCommandId::Skill
         | BuiltinCommandId::CancelRuntime
-        // The native executor decides its own permissions (`/agent accept-edits`).
-        | BuiltinCommandId::Yolo
         | BuiltinCommandId::Runtime => ManagedCommandSupport::Unavailable,
     }
 }
@@ -695,6 +695,10 @@ mod tests {
             command_support("/sessions"),
             Some(ManagedCommandSupport::Host)
         );
+        // Permission bypass is daemon-held and applied to native approvals, so it toggles here.
+        for yolo in ["/yolo", "/yolo on", "/yolo off", "/yolo always"] {
+            assert_eq!(command_support(yolo), Some(ManagedCommandSupport::Host));
+        }
         assert_eq!(
             command_support("/model"),
             Some(ManagedCommandSupport::Control)

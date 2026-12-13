@@ -43,7 +43,7 @@ bypass_waiting_prompts = "ask"    # approve | ask | leave
 * The first step in of a launch asks first: `/yolo` again confirms it for the rest of the launch, and `/yolo always` steps in and stops asking. That choice is kept in `permission-bypass.toml` in the state directory (next to `permissions.toml`); delete it to be asked again.
 * While the viewed session is in bypass the status line shows `DANGER: PERMISSION BYPASS ACTIVE`, whichever client stepped it in.
 * With `bypass_waiting_prompts = "ask"`, stepping in while prompts wait opens the permission review; `approve` approves them once each.
-* `/yolo` is unavailable in managed external sessions, whose native executor decides its own permissions.
+* `/yolo` works in managed external sessions too: the daemon applies the session's bypass when it answers the native agent's approvals. Approvals already waiting when you step in are not answered retroactively; answer them or let the native agent ask again.
 
 ### In the code review app
 
