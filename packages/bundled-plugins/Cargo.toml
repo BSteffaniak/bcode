@@ -58,6 +58,9 @@ bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
 bcode_usage_plugin                      = { workspace = true, optional = true }
 bcode_vim_edit_plugin                   = { workspace = true, optional = true }
 bcode_web_search_plugin                 = { workspace = true, optional = true }
+bcode_workflow                          = { workspace = true, optional = true }
+bcode_workflow_js_plugin                = { workspace = true, optional = true }
+bcode_workflow_lua_plugin               = { workspace = true, optional = true }
 bcode_worktree_plugin                   = { workspace = true, optional = true }
 bcode_xray_plugin                       = { workspace = true, optional = true }
 bmux_plugin_sdk                         = { workspace = true }
@@ -207,6 +210,8 @@ static-bundled-plugins = [
     "static-bundled-tantivy-session-search-plugin",
     "static-bundled-vim-edit-plugin",
     "static-bundled-web-search-plugin",
+    "static-bundled-workflow-js-plugin",
+    "static-bundled-workflow-lua-plugin",
     "static-bundled-worktree-plugin",
     "static-bundled-xray-plugin",
 ]
@@ -245,11 +250,22 @@ static-bundled-web-search-plugin = [
     "dep:bcode_web_search_plugin",
     "bcode_web_search_plugin/frontend",
 ]
+static-bundled-workflow-js-plugin = [
+    "dep:bcode_workflow_js_plugin",
+    "workflow-script-runtimes",
+]
+static-bundled-workflow-lua-plugin = [
+    "dep:bcode_workflow_lua_plugin",
+    "workflow-script-runtimes",
+]
 static-bundled-worktree-plugin = [
     "dep:bcode_worktree_plugin",
     "bcode_worktree_plugin/tui",
 ]
 static-bundled-xray-plugin = ["dep:bcode_xray_plugin"]
+# `workflow_script_runtimes()`: the script runtimes linked into this bundle, for the workflow
+# host. The runtime plugins select it.
+workflow-script-runtimes = ["dep:bcode_workflow"]
 system-ocr-tesseract = [
     "static-bundled-ocr-plugin",
     "bcode_ocr_plugin/system-tesseract",

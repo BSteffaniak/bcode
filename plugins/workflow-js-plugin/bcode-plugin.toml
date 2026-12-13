@@ -1,0 +1,18 @@
+id      = "bcode.workflow-js"
+name    = "Bcode Workflow JavaScript Runtime"
+version = "0.0.1"
+
+# Makes the runtime discoverable and individually disableable. The runtime itself runs in the
+# workflow host's process, because scripts call back into the engine on every wf.* call.
+[[services]]
+description  = "JavaScript and TypeScript script workflows on QuickJS"
+interface_id = "bcode.workflow-runtime/v1"
+name         = "JavaScript Workflow Runtime"
+
+[concurrency]
+type = "concurrent"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_workflow_js_plugin.dylib"
+type        = "native"

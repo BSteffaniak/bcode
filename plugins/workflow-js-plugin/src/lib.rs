@@ -22,6 +22,7 @@
 //! modules), no filesystem, network or process access, no `performance`, `Date.now()`,
 //! argument-less `new Date()` or `Math.random()`. `wf.now()` is the engine clock.
 
+mod plugin;
 mod quickjs;
 mod typescript;
 
@@ -262,3 +263,7 @@ fn completed<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> ScriptResult {
         Err(error) => invalid(format!("the script's result is not JSON: {error}")),
     }
 }
+
+pub use self::plugin::{JsRuntimePlugin, PLUGIN_ID, linked_runtime};
+
+bcode_plugin_sdk::define_plugin!(concurrent JsRuntimePlugin, include_str!("../bcode-plugin.toml"));

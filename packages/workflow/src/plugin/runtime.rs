@@ -87,3 +87,21 @@ impl ScriptRuntime for DisabledRuntime {
         ))
     }
 }
+
+/// What a runtime plugin answers to `describe` on `bcode.workflow-runtime/v1`, for `runtime`.
+#[must_use]
+pub fn runtime_description(
+    runtime: &dyn ScriptRuntime,
+    version: Option<String>,
+) -> bcode_workflow_models::contract::RuntimeDescription {
+    bcode_workflow_models::contract::RuntimeDescription {
+        contract_version: bcode_workflow_models::contract::CONTRACT_VERSION,
+        language: runtime.language().to_owned(),
+        extensions: runtime
+            .extensions()
+            .iter()
+            .map(|extension| (*extension).to_owned())
+            .collect(),
+        version,
+    }
+}

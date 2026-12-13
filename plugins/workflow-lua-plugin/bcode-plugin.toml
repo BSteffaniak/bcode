@@ -1,0 +1,18 @@
+id      = "bcode.workflow-lua"
+name    = "Bcode Workflow Lua Runtime"
+version = "0.0.1"
+
+# Makes the runtime discoverable and individually disableable. The runtime itself runs in the
+# workflow host's process, because scripts call back into the engine on every wf.* call.
+[[services]]
+description  = "Lua script workflows on Lua 5.4"
+interface_id = "bcode.workflow-runtime/v1"
+name         = "Lua Workflow Runtime"
+
+[concurrency]
+type = "concurrent"
+
+[runtime]
+abi_version = 5
+library     = "libbcode_workflow_lua_plugin.dylib"
+type        = "native"

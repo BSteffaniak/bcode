@@ -22,6 +22,7 @@
 //! `io`, `os`, `package`, `debug` or `coroutine`, and `wf.now()` is the only clock.
 
 mod lua;
+mod plugin;
 
 use std::sync::Arc;
 
@@ -215,3 +216,7 @@ impl ScriptRuntime for LuaRuntime {
         }
     }
 }
+
+pub use self::plugin::{LuaRuntimePlugin, PLUGIN_ID, linked_runtime};
+
+bcode_plugin_sdk::define_plugin!(concurrent LuaRuntimePlugin, include_str!("../bcode-plugin.toml"));

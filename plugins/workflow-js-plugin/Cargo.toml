@@ -10,7 +10,11 @@ readme      = { workspace = true }
 repository  = { workspace = true }
 version     = { workspace = true }
 
+[lib]
+crate-type = ["rlib"]
+
 [dependencies]
+bcode_plugin_sdk      = { workspace = true }
 bcode_workflow        = { workspace = true }
 bcode_workflow_models = { workspace = true }
 rquickjs              = { workspace = true }
@@ -20,10 +24,17 @@ swc_common            = { workspace = true }
 swc_ts_fast_strip     = { workspace = true }
 
 [dev-dependencies]
-async-trait    = { workspace = true }
-bcode_workflow = { workspace = true, features = ["testing"] }
-tokio          = { workspace = true, features = ["macros", "rt"] }
+async-trait               = { workspace = true }
+bcode_workflow            = { workspace = true, features = ["testing"] }
+bcode_workflow_lua_plugin = { workspace = true }
+tempfile                  = { workspace = true }
+tokio                     = { workspace = true, features = ["macros", "rt"] }
+toml                      = { workspace = true, features = ["parse", "serde"] }
 
 [features]
+# `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
+# component with one of them; workspace builds never select them.
 default          = []
+dynamic-backend  = []
+dynamic-frontend = []
 fail-on-warnings = []

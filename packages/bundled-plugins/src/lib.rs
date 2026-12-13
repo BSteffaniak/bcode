@@ -225,8 +225,28 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(vim_edit_plugin());
     #[cfg(feature = "static-bundled-web-search-plugin")]
     plugins.push(web_search_plugin());
+    #[cfg(feature = "static-bundled-workflow-js-plugin")]
+    plugins.push(workflow_js_plugin());
+    #[cfg(feature = "static-bundled-workflow-lua-plugin")]
+    plugins.push(workflow_lua_plugin());
     #[cfg(feature = "static-bundled-worktree-plugin")]
     plugins.push(worktree_plugin());
+}
+
+/// The workflow script runtimes linked into this bundle, each with the plugin that enables it.
+///
+/// Script runtimes run in the workflow host's process, so the host passes these to
+/// `bcode_workflow::collect_contributions`, which runs each runtime while its plugin is enabled
+/// and stands in a `runtime_disabled` diagnostic otherwise.
+#[cfg(feature = "workflow-script-runtimes")]
+#[must_use]
+pub fn workflow_script_runtimes() -> Vec<bcode_workflow::LinkedRuntime> {
+    vec![
+        #[cfg(feature = "static-bundled-workflow-js-plugin")]
+        bcode_workflow_js_plugin::linked_runtime(),
+        #[cfg(feature = "static-bundled-workflow-lua-plugin")]
+        bcode_workflow_lua_plugin::linked_runtime(),
+    ]
 }
 
 #[cfg(feature = "static-bundled-recap-plugin")]
@@ -585,6 +605,22 @@ fn web_search_plugin() -> bcode_plugin::StaticBundledPlugin {
     bcode_plugin::StaticBundledPlugin::from_definition(
         include_str!("../../../plugins/web-search-plugin/bcode-plugin.toml"),
         bcode_web_search_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-workflow-js-plugin")]
+fn workflow_js_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/workflow-js-plugin/bcode-plugin.toml"),
+        bcode_workflow_js_plugin::plugin_definition,
+    )
+}
+
+#[cfg(feature = "static-bundled-workflow-lua-plugin")]
+fn workflow_lua_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/workflow-lua-plugin/bcode-plugin.toml"),
+        bcode_workflow_lua_plugin::plugin_definition,
     )
 }
 

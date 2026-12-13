@@ -31,7 +31,7 @@ use thiserror::Error;
 pub use self::collect::{
     ContributionOptions, LinkedRuntime, WorkflowContributions, collect_contributions,
 };
-pub use self::runtime::DisabledRuntime;
+pub use self::runtime::{DisabledRuntime, RUNTIME_DISABLED, runtime_description};
 pub use self::step::PluginStepKind;
 pub use self::trigger::PluginTriggerKind;
 

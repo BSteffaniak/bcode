@@ -365,6 +365,14 @@ static-bundled-web-search-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-web-search-plugin",
 ]
+static-bundled-workflow-js-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-workflow-js-plugin",
+]
+static-bundled-workflow-lua-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-workflow-lua-plugin",
+]
 static-bundled-worktree-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-worktree-plugin",
