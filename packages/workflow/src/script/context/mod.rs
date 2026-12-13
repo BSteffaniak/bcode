@@ -233,6 +233,10 @@ struct State {
     used: BTreeSet<String>,
     entries: Vec<Entry>,
     now_calls: u32,
+    /// What the first await of this execution that found unfinished children awaited. From
+    /// then on a branch of the script is parked while others may go on, so unkeyed calls would
+    /// get ordinals that depend on which children have finished.
+    parked_on: Option<String>,
     execution: Execution,
 }
 
@@ -319,6 +323,7 @@ impl ScriptContext {
                 used: BTreeSet::new(),
                 entries: Vec::new(),
                 now_calls: 0,
+                parked_on: None,
                 execution: Execution::default(),
             })),
         }
@@ -367,8 +372,32 @@ impl ScriptContext {
         ScriptCallError::new(code, message)
     }
 
-    /// Allocate the full key for a call in the current scope.
-    fn allocate(state: &mut State, key: Option<&str>) -> Result<String, ScriptCallError> {
+    /// Allocate the full key for `what`, a call in the current scope.
+    ///
+    /// An unkeyed call gets the next ordinal of its scope, which is stable across reruns only
+    /// while the calls before it are. Up to the first await that finds unfinished children,
+    /// the execution's calls happen in an order fixed by the script, its input and the
+    /// outcomes it has seen, all of which every rerun repeats. Past that point a branch of the
+    /// script is parked while others can go on, and once its children finish, a rerun resumes
+    /// it and its calls can come before theirs. An unkeyed call there is refused, fatally,
+    /// with a diagnostic asking for a key: ordinals in concurrent branches cannot be made
+    /// deterministic, because no runtime can tell which branch a call comes from.
+    fn allocate(
+        state: &mut State,
+        key: Option<&str>,
+        what: &str,
+    ) -> Result<String, ScriptCallError> {
+        if key.is_none()
+            && let Some(parked) = state.parked_on.clone()
+        {
+            let message = format!(
+                "the unkeyed {what} call ran while another part of the script waits on {parked}. \
+                 Calls whose order can change between reruns, such as calls in concurrently \
+                 running async functions, need explicit keys: pass a key option, such as \
+                 {{ key: \"summary\" }}"
+            );
+            return Err(Self::make_fatal(state, "script_unkeyed_call", message));
+        }
         let scope = state
             .scopes
             .last_mut()
@@ -422,7 +451,8 @@ impl ScriptContext {
         request
             .check(|kind| state.snapshot.kinds.contains(kind))
             .map_err(ScriptCallError::invalid)?;
-        let key = Self::allocate(&mut state, request.key.as_deref())?;
+        let what = format!("wf.{}", request.call.op());
+        let key = Self::allocate(&mut state, request.key.as_deref(), &what)?;
         let fingerprint = request.fingerprint();
         let target = match Self::claim(&state, &key) {
             Some(claim) if claim.fingerprint != fingerprint => {
@@ -543,6 +573,9 @@ impl ScriptContext {
                 direct,
             } => {
                 let policy = if direct { policy } else { JoinPolicy::Any };
+                if state.parked_on.is_none() {
+                    state.parked_on = Some(state.entries[index].key());
+                }
                 state
                     .execution
                     .awaits
@@ -562,7 +595,7 @@ impl ScriptContext {
     pub fn open_scope(&self, key: Option<&str>) -> Result<String, ScriptCallError> {
         let mut state = self.state.borrow_mut();
         Self::check_fatal(&state)?;
-        let full = Self::allocate(&mut state, key)?;
+        let full = Self::allocate(&mut state, key, "wf.map")?;
         match Self::claim(&state, &full) {
             Some(claim) if claim.fingerprint != SCOPE_FINGERPRINT => {
                 let message = format!(

@@ -5,8 +5,10 @@
 // call returns a `Handle`: awaiting it gives the child's output or throws a `WfError`.
 //
 // A script runs from the top whenever it resumes, so it must make the same `wf` calls in the
-// same order every time. Calls are keyed by their position unless they pass `key`; give calls
-// in concurrently running branches explicit keys. Effects outside `wf` happen again on every
+// same order every time. Calls are keyed by their position unless they pass `key`. Calls in
+// concurrently running branches must pass `key`: an unkeyed call made while another branch
+// waits on unfinished children fails with `script_unkeyed_call`. Effects outside `wf` happen
+// again on every
 // rerun, and the sandbox has no ambient time or randomness: use `wf.now()`.
 
 /** JSON values that cross the `wf` boundary. */

@@ -14,8 +14,9 @@
 //!
 //! A rerun must make the same `wf.*` calls in the same order up to the point it previously
 //! reached. A call whose key names a child created for a different request fails the script
-//! with `script_call_mismatch`. Calls in concurrently running branches should pass explicit
-//! keys, because their interleaving can change as children finish.
+//! with `script_call_mismatch`. Calls in concurrently running branches must pass explicit
+//! keys, because their interleaving can change as children finish: once an execution has
+//! awaited unfinished children, an unkeyed call fails it with `script_unkeyed_call`.
 //!
 //! Effects outside the `wf.*` API are the author's responsibility: a script reruns from the
 //! top, so anything else it does happens again. Runtimes expose no filesystem, network,

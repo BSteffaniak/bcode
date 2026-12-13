@@ -415,6 +415,57 @@ pub async fn call(fixtures: &dyn Fixtures, backend: Backend) {
     assert_eq!(harness.result(&run).await, json!(10));
 }
 
+/// [`Scenario::ConcurrentBranches`] with keys: the branches finish in the opposite order to
+/// the one they started in, and each reattaches to its own children.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn concurrent_keyed(fixtures: &dyn Fixtures, backend: Backend) {
+    let harness = Harness::new(fixtures, backend, test_limits()).await;
+    let Some(run) = harness
+        .submit(Scenario::ConcurrentBranches, json!({ "keyed": true }))
+        .await
+    else {
+        return;
+    };
+    harness.settle().await;
+    for (gate, value) in [("g2", "two"), ("g1", "one")] {
+        harness.open(&run, gate, json!(value)).await;
+        harness.settle().await;
+    }
+    assert_eq!(harness.result(&run).await, json!(["one", "two"]));
+    assert_eq!(
+        harness.child_keys(&run).await,
+        ["main/#0", "main/#1", "main/echo1", "main/echo2"]
+    );
+}
+
+/// [`Scenario::ConcurrentBranches`] without keys fails, asking for keys.
+///
+/// Once one branch is parked on unfinished children, an unkeyed call from another fails the
+/// script instead of taking an ordinal that a later rerun could give to the parked branch.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn concurrent_unkeyed(fixtures: &dyn Fixtures, backend: Backend) {
+    let harness = Harness::new(fixtures, backend, test_limits()).await;
+    let Some(run) = harness
+        .submit(Scenario::ConcurrentBranches, json!({ "keyed": false }))
+        .await
+    else {
+        return;
+    };
+    harness.settle().await;
+    harness.assert_waiting(&run).await;
+    harness.open(&run, "g2", json!("two")).await;
+    harness.settle().await;
+    let error = harness.failure(&run).await;
+    assert_eq!(error.code, "script_unkeyed_call");
+    assert!(error.message.contains("key"), "{}", error.message);
+}
+
 /// [`Scenario::RerunLimit`]: a script that suspends more often than allowed fails.
 ///
 /// # Panics

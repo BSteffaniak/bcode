@@ -348,6 +348,7 @@ impl Fixtures for RustFixtures {
             | Scenario::SwallowedTimeLimit
             | Scenario::SwallowedMemoryLimit
             | Scenario::ImitatedLimit
+            | Scenario::ConcurrentBranches
             | Scenario::Sandbox
             | Scenario::Stalled => return None,
         };

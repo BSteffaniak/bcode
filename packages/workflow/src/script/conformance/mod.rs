@@ -27,10 +27,10 @@ use serde_json::{Value, json};
 
 pub use self::discovery::{outline, static_definition};
 pub use self::scenarios::{
-    all_fails_fast, all_settled, any, call, context, crash_reattaches, fan_out_all, imitated_limit,
-    keys, map_function, map_spec, memory_limit, reordered_explicit, reordered_fails, rerun_limit,
-    sandbox, sequential, stalled, swallowed_memory_limit, swallowed_time_limit, thrown, time_limit,
-    wait_and_sleep,
+    all_fails_fast, all_settled, any, call, concurrent_keyed, concurrent_unkeyed, context,
+    crash_reattaches, fan_out_all, imitated_limit, keys, map_function, map_spec, memory_limit,
+    reordered_explicit, reordered_fails, rerun_limit, sandbox, sequential, stalled,
+    swallowed_memory_limit, swallowed_time_limit, thrown, time_limit, wait_and_sleep,
 };
 use super::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
 use crate::registry::{PhaseResult, TaskKind, TaskRegistry};
@@ -113,6 +113,12 @@ pub enum Scenario {
     TimeLimit,
     /// Allocate memory without bound.
     MemoryLimit,
+    /// Run two branches concurrently, as the language allows (two async functions under
+    /// `Promise.all`). Branch `n` (1 and 2) awaits `wf.step(GATE, "g<n>")`, then awaits
+    /// `wf.step(ECHO, value)` on the gate's value, passing `{ key: "echo<n>" }` when
+    /// `wf.input.keyed` is true; return both branches' results. Languages without concurrent
+    /// branches return no source.
+    ConcurrentBranches,
     /// Loop forever inside every construct the language has for catching errors, swallowing
     /// what they catch, then return `"survived"`.
     SwallowedTimeLimit,
@@ -234,7 +240,8 @@ macro_rules! script_conformance_tests {
         $crate::script_conformance_tests!(@backends $fixtures;
             sequential fan_out_all crash_reattaches all_fails_fast any all_settled keys
             reordered_fails reordered_explicit wait_and_sleep context map_function map_spec call
-            rerun_limit thrown time_limit memory_limit swallowed_time_limit
+            concurrent_keyed concurrent_unkeyed rerun_limit thrown time_limit memory_limit
+            swallowed_time_limit
             swallowed_memory_limit imitated_limit sandbox stalled);
 
         #[test]

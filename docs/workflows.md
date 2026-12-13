@@ -548,14 +548,24 @@ if it has finished, instead of starting another. A crash or restart is handled t
 This has consequences:
 
 * **Keys.** A call's key is `options.key` when given, otherwise its position among the
-  unkeyed calls in its scope (`#0`, `#1`, ...; calls inside `wf.map`'s function are scoped
-  under `<map key>[<index>]/`). Children appear in the run as `main/<key>`, and a wait's
-  signal is delivered to that step key under its `signal_key`, which defaults to the key.
+  unkeyed calls in its scope (`#0`, `#1`, ...). Calls `wf.map`'s function makes before its
+  first `await` are scoped under `<map key>[<index>]/`; calls after it belong to the enclosing
+  scope. Children appear in the run as `main/<key>`, and a wait's signal is delivered to that
+  step key under its `signal_key`, which defaults to the key.
 * **Same calls, same order.** Every run of the script must make the same calls in the same
   order up to the point it reached before. If a call's key names a child created for a
   different request, the step fails with `script_call_mismatch` instead of attaching to the
-  wrong child. Calls whose order can change, such as calls in concurrently running async
-  functions, should pass explicit keys.
+  wrong child.
+* **Concurrent branches need keys.** Positions are only stable while the order of calls is.
+  Up to the first `await` that finds unfinished children, it is: the script, its input and
+  the outcomes it has seen fix it. Past that point one branch of the script (an async
+  function, a promise callback) is parked while others go on, and a later run, in which the
+  parked branch's children have finished, can interleave the branches differently. So an
+  unkeyed call made while any part of the script is parked fails the step with
+  `script_unkeyed_call`, naming what is parked; pass `key` to every call in concurrently
+  running branches. Calls made together before awaiting, such as
+  `wf.all([wf.step(...), wf.step(...)])` or a `wf.map` function that returns its call, need no
+  keys. Lua scripts have no concurrent branches.
 * **Effects outside `wf` are yours.** Code between calls runs again on every rerun. Keep it
   free of effects, or make the effects safe to repeat. Run anything with effects as a child.
 * **Recorded choices.** `wf.now()` returns the same values on every rerun, and `wf.any` and
