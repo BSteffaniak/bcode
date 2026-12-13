@@ -844,10 +844,28 @@ fn durable_reasoning_supersedes_live_reasoning_and_respects_visibility() {
 
 #[test]
 fn agent_announcements_are_labelled_not_shown_and_compaction_is_counted() {
-    use crate::external_projection::{split_agent_block, with_agent_block};
+    use crate::external_projection::{
+        compose_native_agent_instructions, split_agent_block, with_agent_block,
+    };
     let announced = with_agent_block("Plan", Some("Plan before changing files."), "what next?");
     assert_eq!(split_agent_block(&announced), (Some("Plan"), "what next?"));
     assert_eq!(split_agent_block("plain"), (None, "plain"));
+
+    let bridged = compose_native_agent_instructions(
+        Some("Build instructions."),
+        &["ocr.extract".into(), "harness.delegate".into()],
+        Some("mcp__bcode-tools__"),
+    )
+    .expect("composed instructions");
+    assert!(bridged.contains("[BCODE BRIDGED TOOLS]"));
+    assert!(bridged.contains("`ocr.extract` -> `mcp__bcode-tools__ocr_extract`"));
+    assert!(bridged.contains("`harness.delegate` -> `mcp__bcode-tools__harness_delegate`"));
+    let wrapped = with_agent_block("Build", Some(&bridged), "ship it");
+    assert_eq!(split_agent_block(&wrapped), (Some("Build"), "ship it"));
+
+    let unbridged =
+        compose_native_agent_instructions(Some("Build instructions."), &[], Some("mcp__bcode__"));
+    assert_eq!(unbridged.as_deref(), Some("Build instructions."));
     let mut fixture = Fixture::new();
     let mut pair = Pair::new();
     pair.durable(&fixture.configured());

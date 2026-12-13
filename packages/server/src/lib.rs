@@ -29923,6 +29923,7 @@ async fn agent_context_with_tools(
             |profile| profile.base_agent.clone(),
         ),
         available_tools,
+        available_tools_authoritative: false,
         effective_config_toml: bcode_config::encode_effective_config(&config)
             .ok()
             .map(Box::new),

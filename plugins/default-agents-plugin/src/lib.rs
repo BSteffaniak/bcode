@@ -29,6 +29,9 @@ const MANIFEST: &str = include_str!("../bcode-plugin.toml");
 /// are available.
 const DELEGATE_TOOL: &str = "harness.delegate";
 const DELEGATION_GUIDANCE: &str = "\n\nSub-sessions: to run a self-contained task in a child session, call `harness.delegate` with a complete standalone prompt (the child does not see this conversation). It returns a child session_id immediately while the child works in the background. Children are Bcode sessions served by this same Bcode unless you choose a configured external agent; never run `bcode` through the shell to create or drive sub-sessions. Use `harness.context` to see this session's depth, agents, models and existing children. Block on children with `harness.wait` rather than polling, read results with `harness.result`, send follow-ups with `harness.continue` and stop a child with `harness.interrupt`. Bcode children's permission prompts and questions are shown to the user, who answers them; external agents' pending approvals or questions are answered with `harness.respond`. Review each child's result before reporting it.";
+/// OCR tool advertised when the OCR plugin is enabled and exposed to the active agent.
+const OCR_TOOL: &str = "ocr.extract";
+const OCR_GUIDANCE: &str = " When the user asks what text an image or screenshot says, use `ocr.extract` instead of `filesystem.read`.";
 
 #[derive(Debug, Deserialize)]
 struct DefaultAgentsManifestExtension {
@@ -252,13 +255,21 @@ fn agent_context(request: &ServiceRequest) -> ServiceResponse {
         .cloned()
         .collect::<Vec<_>>();
     expose_claimed_tools(&mut agent, &tools_config, &claimed);
-    let enabled_tools =
-        enabled_tools_from_available_metadata(active_tools_for(&agent), &request.available_tools);
+    let enabled_tools = enabled_tools_from_available_metadata(
+        active_tools_for(&agent),
+        &request.available_tools,
+        request.available_tools_authoritative,
+    );
     let mut system_prompt_suffix = match request.agent_id.as_str() {
-        PLAN_AGENT => "[PLAN AGENT ACTIVE]\n\nInspect, analyze, and plan only. Do not edit source files or intentionally modify project state. You may run shell commands allowed by the active permission policy, including validation commands such as `cargo check` or `cargo test`, even if they create normal build/cache artifacts. If implementation changes are needed, ask the user to switch to the build agent. When the user asks what text an image or screenshot says, use `ocr.extract` instead of `filesystem.read`.".to_string(),
-        BUILD_AGENT => "[BUILD AGENT ACTIVE]\n\nImplementation is allowed subject to Bcode permissions, active agent policy, and project instructions. Use tools normally, keep changes focused, and report validation. When the user asks what text an image or screenshot says, use `ocr.extract` instead of `filesystem.read`.".to_string(),
+        PLAN_AGENT => "[PLAN AGENT ACTIVE]\n\nInspect, analyze, and plan only. Do not edit source files or intentionally modify project state. You may run shell commands allowed by the active permission policy, including validation commands such as `cargo check` or `cargo test`, even if they create normal build/cache artifacts. If implementation changes are needed, ask the user to switch to the build agent.".to_string(),
+        BUILD_AGENT => "[BUILD AGENT ACTIVE]\n\nImplementation is allowed subject to Bcode permissions, active agent policy, and project instructions. Use tools normally, keep changes focused, and report validation.".to_string(),
         other => format!("[AGENT ACTIVE: {other}]\n\nFollow this agent's configured tool and permission policy."),
     };
+    if matches!(request.agent_id.as_str(), PLAN_AGENT | BUILD_AGENT)
+        && enabled_tools.iter().any(|tool| tool == OCR_TOOL)
+    {
+        system_prompt_suffix.push_str(OCR_GUIDANCE);
+    }
     if request.agent_id == BUILD_AGENT && enabled_tools.iter().any(|tool| tool == DELEGATE_TOOL) {
         system_prompt_suffix.push_str(DELEGATION_GUIDANCE);
     }
@@ -282,8 +293,9 @@ fn agent_context(request: &ServiceRequest) -> ServiceResponse {
 fn enabled_tools_from_available_metadata(
     configured_enabled_tools: Vec<String>,
     available_tools: &[bcode_tool::ToolDefinition],
+    authoritative: bool,
 ) -> Vec<String> {
-    if available_tools.is_empty() {
+    if available_tools.is_empty() && !authoritative {
         return configured_enabled_tools;
     }
     let available_tool_names = available_tools
@@ -1355,6 +1367,7 @@ command = { "python3 *" = "allow" }
                         input_schema: json!({}),
                     })
                     .collect(),
+                available_tools_authoritative: false,
                 effective_config_toml: Some(Box::new(config.to_owned())),
             };
             let response = agent_context(&ServiceRequest {
@@ -1401,6 +1414,60 @@ command = { "python3 *" = "allow" }
     }
 
     #[test]
+    fn authoritative_empty_tools_omit_bcode_only_tool_guidance() {
+        let _guard = ENV_LOCK.lock().expect("env lock should not be poisoned");
+        let root = unique_temp_dir();
+        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
+        let query = |agent: &str, names: &[&str], authoritative: bool| -> AgentContextResponse {
+            let request = AgentContextRequest {
+                claimed_tools: Vec::new(),
+                claimed_mutating_tools: Vec::new(),
+                session_id: SessionId::new(),
+                agent_id: agent.to_owned(),
+                available_tools: names
+                    .iter()
+                    .map(|name| bcode_tool::ToolDefinition {
+                        name: (*name).to_owned(),
+                        description: String::new(),
+                        input_schema: json!({}),
+                    })
+                    .collect(),
+                available_tools_authoritative: authoritative,
+                effective_config_toml: Some(Box::default()),
+            };
+            let response = agent_context(&ServiceRequest {
+                interface_id: AGENT_PROFILE_INTERFACE_ID.to_owned(),
+                operation: OP_AGENT_CONTEXT.to_owned(),
+                payload: serde_json::to_vec(&request).unwrap(),
+            });
+            serde_json::from_slice(&response.payload).unwrap()
+        };
+
+        // Authoritative empty list omits ocr.extract and harness.delegate guidance.
+        let build_empty = query(BUILD_AGENT, &[], true);
+        assert_eq!(build_empty.enabled_tools, Some(Vec::new()));
+        let build_prompt = build_empty.system_prompt_suffix.unwrap();
+        assert!(!build_prompt.contains("ocr.extract"));
+        assert!(!build_prompt.contains("harness.delegate"));
+
+        let plan_empty = query(PLAN_AGENT, &[], true);
+        assert_eq!(plan_empty.enabled_tools, Some(Vec::new()));
+        assert!(
+            !plan_empty
+                .system_prompt_suffix
+                .unwrap()
+                .contains("ocr.extract")
+        );
+
+        // Authoritative list with ocr.extract only includes OCR guidance, not delegation.
+        let build_ocr = query(BUILD_AGENT, &["ocr.extract"], true);
+        assert_eq!(build_ocr.enabled_tools, Some(vec!["ocr.extract".into()]));
+        let ocr_prompt = build_ocr.system_prompt_suffix.unwrap();
+        assert!(ocr_prompt.contains("ocr.extract"));
+        assert!(!ocr_prompt.contains("harness.delegate"));
+    }
+
+    #[test]
     fn build_guidance_mentions_delegation_only_when_the_tool_is_offered() {
         let _guard = ENV_LOCK.lock().expect("env lock should not be poisoned");
         let root = unique_temp_dir();
@@ -1419,6 +1486,7 @@ command = { "python3 *" = "allow" }
                         input_schema: json!({}),
                     })
                     .collect(),
+                available_tools_authoritative: false,
                 effective_config_toml: Some(Box::default()),
             };
             let response = agent_context(&ServiceRequest {

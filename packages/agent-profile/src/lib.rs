@@ -175,6 +175,11 @@ pub struct AgentContextRequest {
     /// Tool definitions discovered from currently loaded tool provider plugins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_tools: Vec<ToolDefinition>,
+    /// When `true`, `available_tools` is the exhaustive set of Bcode tools exposed to this
+    /// caller, so an empty list means zero Bcode tools are available (rather than falling back
+    /// to all configured agent tools).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub available_tools_authoritative: bool,
     /// Fully resolved declarative configuration encoded as TOML by the client.
     ///
     /// This carries declarative config layers only. Agent-profile providers remain

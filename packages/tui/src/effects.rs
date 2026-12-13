@@ -385,26 +385,169 @@ async fn invoke_plugin_command(
     }
 }
 
-/// The agent's instructions for a native agent, from the agent's own provider. Missing
-/// instructions announce the agent by name only.
+/// Look up `[managed_tools]` metadata for `plugin_id` from plugin manifests without loading any
+/// dynamic library.
+fn harness_managed_tools_declaration(
+    plugin_id: &str,
+) -> bcode_plugin::ManagedToolsManifestDeclaration {
+    let discovered = bcode_plugin::discover_plugins().unwrap_or_default();
+    let static_plugins = crate::static_bundled_plugins();
+    let selection = bcode_plugin::PluginSelection::all_enabled();
+    bcode_plugin::selected_plugin_manifests(&selection, discovered, &static_plugins)
+        .ok()
+        .and_then(|selected| {
+            selected
+                .manifests
+                .into_iter()
+                .find(|manifest| manifest.id == plugin_id)
+                .map(|manifest| manifest.managed_tools)
+        })
+        .unwrap_or_default()
+}
+
+/// Filter discovered Bcode tools for a managed harness instance according to `[harness.tools]`
+/// exposure policy and the harness plugin's declared `covered_tools`.
+fn filter_bridged_tools_for_harness(
+    supports_bridge: bool,
+    instance_id: &str,
+    tools_config: &bcode_config::HarnessToolsConfig,
+    managed_tools: &bcode_plugin::ManagedToolsManifestDeclaration,
+    all_tools: Vec<bcode_tool::ToolDefinition>,
+) -> Vec<bcode_tool::ToolDefinition> {
+    if !supports_bridge {
+        return Vec::new();
+    }
+    let exposure = tools_config.effective_for_instance(instance_id);
+    if exposure.mode == bcode_config::ManagedToolExposureMode::None {
+        return Vec::new();
+    }
+    let covered: std::collections::BTreeSet<String> =
+        managed_tools.covered_tools.iter().cloned().collect();
+    let mut by_name = std::collections::BTreeMap::new();
+    for tool in all_tools {
+        if exposure.allows_tool(&tool.name, &covered) {
+            by_name.entry(tool.name.clone()).or_insert(tool);
+        }
+    }
+    by_name.into_values().collect()
+}
+
+/// Build the `AgentContextRequest` for a native harness submission using authoritative tool
+/// availability so non-bridged or `mode = none` harnesses never receive unavailable Bcode tool
+/// directives.
+fn build_native_agent_context_request(
+    session_id: SessionId,
+    agent_id: String,
+    exposed_tools: Vec<bcode_tool::ToolDefinition>,
+    config: &bcode_config::BcodeConfig,
+) -> bcode_agent_profile::AgentContextRequest {
+    bcode_agent_profile::AgentContextRequest {
+        session_id,
+        agent_id,
+        available_tools: exposed_tools,
+        available_tools_authoritative: true,
+        effective_config_toml: bcode_config::encode_effective_config(config)
+            .ok()
+            .map(Box::new),
+        claimed_tools: Vec::new(),
+        claimed_mutating_tools: Vec::new(),
+    }
+}
+
+/// Finalize agent instructions for a native harness by appending `[BCODE BRIDGED TOOLS]` with
+/// exact wire names only when bridged tools are active and enabled by the active agent.
+fn finalize_native_agent_instructions(
+    response: bcode_agent_profile::AgentContextResponse,
+    bridged_active: bool,
+    bridge_tool_prefix: Option<&str>,
+) -> Option<String> {
+    let enabled = if bridged_active {
+        response.enabled_tools.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    bcode_session_view::external_projection::compose_native_agent_instructions(
+        response.system_prompt_suffix.as_deref(),
+        &enabled,
+        bridge_tool_prefix,
+    )
+}
+
+async fn discover_bcode_tools(
+    host_client: &bcode_client::BcodeClient,
+    services: &[bcode_plugin_sdk::application::PluginServiceSummary],
+) -> Vec<bcode_tool::ToolDefinition> {
+    let mut provider_ids = std::collections::BTreeSet::new();
+    for service in services {
+        if service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+            provider_ids.insert(service.plugin_id.clone());
+        }
+    }
+    let payload = serde_json::to_vec(&bcode_tool::ListToolsRequest::default()).unwrap_or_default();
+    let mut tools = Vec::new();
+    for plugin_id in provider_ids {
+        let Ok(response) = host_client
+            .invoke_plugin_service(
+                plugin_id,
+                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+                bcode_tool::OP_LIST_TOOLS.to_owned(),
+                payload.clone(),
+            )
+            .await
+        else {
+            continue;
+        };
+        if response.error.is_some() {
+            continue;
+        }
+        if let Ok(list) = serde_json::from_slice::<bcode_tool::ToolList>(&response.payload) {
+            tools.extend(list.tools);
+        }
+    }
+    tools
+}
+
+/// The agent's instructions for a native agent, from the agent's own provider, adapted to the
+/// bound harness's managed-tool bridge availability. Missing instructions announce the agent by
+/// name only.
 async fn native_agent_instructions(
     commands: &bcode_client::ManagedSessionCommandHandle,
     session_id: SessionId,
     agent_id: String,
 ) -> Option<String> {
-    let request = bcode_agent_profile::AgentContextRequest {
-        session_id,
-        agent_id,
-        available_tools: Vec::new(),
-        effective_config_toml: bcode_config::load_config()
-            .ok()
-            .and_then(|config| bcode_config::encode_effective_config(&config).ok())
-            .map(Box::new),
-        claimed_tools: Vec::new(),
-        claimed_mutating_tools: Vec::new(),
+    let config = bcode_config::load_config().unwrap_or_default();
+    let host_client = commands.host_client();
+    let (exposed_tools, bridge_tool_prefix) = match commands.binding().await {
+        Ok(binding) => {
+            let services = host_client.plugin_services().await.unwrap_or_default();
+            let supports_bridge = services.iter().any(|service| {
+                service.plugin_id == binding.instance.plugin_id
+                    && service.interface_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+            });
+            let exposure = config
+                .harness
+                .tools
+                .effective_for_instance(&binding.instance.instance_id);
+            if supports_bridge && exposure.mode != bcode_config::ManagedToolExposureMode::None {
+                let managed_tools = harness_managed_tools_declaration(&binding.instance.plugin_id);
+                let all_tools = discover_bcode_tools(&host_client, &services).await;
+                let filtered = filter_bridged_tools_for_harness(
+                    true,
+                    &binding.instance.instance_id,
+                    &config.harness.tools,
+                    &managed_tools,
+                    all_tools,
+                );
+                (filtered, managed_tools.bridge_tool_prefix)
+            } else {
+                (Vec::new(), None)
+            }
+        }
+        Err(_) => (Vec::new(), None),
     };
-    let response = commands
-        .host_client()
+    let bridged_active = !exposed_tools.is_empty();
+    let request = build_native_agent_context_request(session_id, agent_id, exposed_tools, &config);
+    let response = host_client
         .call_plugin_service(
             bcode_agent_profile::AGENT_PROFILE_INTERFACE_ID.to_owned(),
             bcode_agent_profile::OP_AGENT_CONTEXT.to_owned(),
@@ -415,9 +558,10 @@ async fn native_agent_instructions(
     if response.error.is_some() {
         return None;
     }
-    serde_json::from_slice::<bcode_agent_profile::AgentContextResponse>(&response.payload)
-        .ok()?
-        .system_prompt_suffix
+    let decoded =
+        serde_json::from_slice::<bcode_agent_profile::AgentContextResponse>(&response.payload)
+            .ok()?;
+    finalize_native_agent_instructions(decoded, bridged_active, bridge_tool_prefix.as_deref())
 }
 
 /// Apply a staged Bcode agent before a native message is sent: switch the native permission
@@ -821,6 +965,115 @@ mod managed_model_filter_tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn managed_bridged_and_non_bridged_agent_blocks_round_trip_cleanly() {
+        use bcode_session_view::external_projection::{split_agent_block, with_agent_block};
+
+        let tool_def = |name: &str| bcode_tool::ToolDefinition {
+            name: name.to_owned(),
+            description: format!("Tool {name}"),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let all_tools = vec![
+            tool_def("filesystem.read"),
+            tool_def("ocr.extract"),
+            tool_def("harness.delegate"),
+        ];
+        let managed_tools = bcode_plugin::ManagedToolsManifestDeclaration {
+            bridge_tool_prefix: Some("mcp__bcode-tools__".into()),
+            covered_tools: vec!["filesystem.read".into()],
+        };
+        let config = bcode_config::BcodeConfig::default();
+
+        // Bridged harness in default Complement mode exposes uncovered tools and formats wire names.
+        let bridged = super::filter_bridged_tools_for_harness(
+            true,
+            "claude-primary",
+            &config.harness.tools,
+            &managed_tools,
+            all_tools.clone(),
+        );
+        let bridged_names: Vec<String> = bridged.iter().map(|tool| tool.name.clone()).collect();
+        assert_eq!(
+            bridged_names,
+            vec!["harness.delegate".to_owned(), "ocr.extract".to_owned()]
+        );
+
+        let bridged_req = super::build_native_agent_context_request(
+            bcode_session_models::SessionId::new(),
+            "build".into(),
+            bridged,
+            &config,
+        );
+        assert!(bridged_req.available_tools_authoritative);
+        assert_eq!(bridged_req.available_tools.len(), 2);
+
+        let bridged_instructions = super::finalize_native_agent_instructions(
+            bcode_agent_profile::AgentContextResponse {
+                system_prompt_suffix: Some("[BUILD AGENT ACTIVE]\n\nUse tools normally.".into()),
+                operating_mode: Some("implementation".into()),
+                enabled_tools: Some(bridged_names),
+            },
+            true,
+            managed_tools.bridge_tool_prefix.as_deref(),
+        )
+        .expect("bridged instructions");
+        assert!(bridged_instructions.contains("[BCODE BRIDGED TOOLS]"));
+        assert!(bridged_instructions.contains("`ocr.extract` -> `mcp__bcode-tools__ocr_extract`"));
+        assert!(
+            bridged_instructions
+                .contains("`harness.delegate` -> `mcp__bcode-tools__harness_delegate`")
+        );
+        assert!(!bridged_instructions.contains("filesystem.read"));
+
+        let bridged_block = with_agent_block("Build", Some(&bridged_instructions), "check screen");
+        assert_eq!(
+            split_agent_block(&bridged_block),
+            (Some("Build"), "check screen")
+        );
+
+        // Non-bridged harness exposes zero Bcode tools and adds no bridged tools block.
+        let non_bridged = super::filter_bridged_tools_for_harness(
+            false,
+            "legacy-harness",
+            &config.harness.tools,
+            &managed_tools,
+            all_tools.clone(),
+        );
+        assert_eq!(non_bridged, Vec::new());
+        let non_bridged_instructions = super::finalize_native_agent_instructions(
+            bcode_agent_profile::AgentContextResponse {
+                system_prompt_suffix: Some("[BUILD AGENT ACTIVE]\n\nUse tools normally.".into()),
+                operating_mode: Some("implementation".into()),
+                enabled_tools: Some(Vec::new()),
+            },
+            false,
+            None,
+        )
+        .expect("non-bridged instructions");
+        assert!(!non_bridged_instructions.contains("[BCODE BRIDGED TOOLS]"));
+        assert!(!non_bridged_instructions.contains("ocr.extract"));
+        assert!(!non_bridged_instructions.contains("harness.delegate"));
+
+        let plain_block = with_agent_block("Build", Some(&non_bridged_instructions), "fix tests");
+        assert_eq!(
+            split_agent_block(&plain_block),
+            (Some("Build"), "fix tests")
+        );
+
+        // Exposure mode = None on a bridge-capable harness also hides all Bcode tools.
+        let mut disabled_cfg = bcode_config::BcodeConfig::default();
+        disabled_cfg.harness.tools.mode = bcode_config::ManagedToolExposureMode::None;
+        let disabled = super::filter_bridged_tools_for_harness(
+            true,
+            "claude-primary",
+            &disabled_cfg.harness.tools,
+            &managed_tools,
+            all_tools,
+        );
+        assert_eq!(disabled, Vec::new());
     }
 
     #[test]

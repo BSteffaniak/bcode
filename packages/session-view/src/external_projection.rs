@@ -917,6 +917,54 @@ pub use bcode_session_models::external_harness::{
 /// Reason given to a native agent when the user denies its request.
 pub const USER_DENIAL_REASON: &str = "the user denied this request";
 
+/// Format a concise `[BCODE BRIDGED TOOLS]` note mapping canonical Bcode tool names to the
+/// exact tool names exposed to an external harness (with optional `bridge_tool_prefix`).
+///
+/// Returns `None` when `bridged_canonical_tools` is empty.
+#[must_use]
+pub fn format_bridged_tools_note(
+    bridged_canonical_tools: &[String],
+    bridge_tool_prefix: Option<&str>,
+) -> Option<String> {
+    if bridged_canonical_tools.is_empty() {
+        return None;
+    }
+    let name_map = bcode_harness_models::ManagedToolNameMap::from_canonical_names(
+        bridged_canonical_tools.iter().map(String::as_str),
+    );
+    if name_map.is_empty() {
+        return None;
+    }
+    let prefix = bridge_tool_prefix.unwrap_or("");
+    let mut note = String::from(
+        "[BCODE BRIDGED TOOLS]\n\nThe following Bcode tools are bridged into this session \
+         and execute through Bcode under Bcode's active agent policy and permissions. \
+         When Bcode instructions refer to a canonical tool name, call its exposed tool name:",
+    );
+    for (canonical, wire) in name_map.entries() {
+        let _ = write!(note, "\n- `{canonical}` -> `{prefix}{wire}`");
+    }
+    Some(note)
+}
+
+/// Compose agent instructions for a native harness, appending a `[BCODE BRIDGED TOOLS]`
+/// section only when bridged Bcode tools are active.
+#[must_use]
+pub fn compose_native_agent_instructions(
+    base_instructions: Option<&str>,
+    bridged_canonical_tools: &[String],
+    bridge_tool_prefix: Option<&str>,
+) -> Option<String> {
+    let base = base_instructions.map(str::trim).filter(|s| !s.is_empty());
+    let bridged = format_bridged_tools_note(bridged_canonical_tools, bridge_tool_prefix);
+    match (base, bridged) {
+        (Some(base), Some(bridged)) => Some(format!("{base}\n\n{bridged}")),
+        (Some(base), None) => Some(base.to_owned()),
+        (None, Some(bridged)) => Some(bridged),
+        (None, None) => None,
+    }
+}
+
 /// A message announcing `agent` and its `instructions` before `text`.
 #[must_use]
 pub fn with_agent_block(agent: &str, instructions: Option<&str>, text: &str) -> String {
