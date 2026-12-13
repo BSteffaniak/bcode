@@ -1,10 +1,10 @@
 # Workflows V2: audit and design
 
-Status: **Approved. Implementation starts once the in-flight bcode and BMUX work has landed.**
+Status: **Implemented.** Part 2 describes the shipped architecture; [`workflows.md`](workflows.md) is the authoring guide.
 
-This document replaces the current workflow stack with a clean-slate durable engine and a plane-based
-graph UI. Part 1 records what exists today and why it is being replaced. Part 2 will define the new
-architecture. Once implemented, Part 2 supersedes the thirteen existing workflow documents.
+This document replaced the earlier workflow stack with a clean-slate durable engine and a plane-based
+graph UI. Part 1 records the stack that was replaced and why. Part 2 defines the new architecture and
+supersedes the thirteen earlier workflow documents.
 
 ## Settled direction
 
@@ -405,8 +405,8 @@ subscriber to its commit line. Nothing infers state from side tables.
   coverage proofs.
 * Storage uses SQLite through Switchy's typed query and schema APIs only (see the durable SQL policy in
   `AGENTS.md`). The run log is the authority. Projections such as the task table, catalog rows and
-  output records are derived and written in the same transaction. A projection that is missing or
-  corrupt is rebuilt only by an explicit `bcode workflows repair`.
+  output records are derived and written in the same transaction. Normal reads never rebuild a
+  projection from the run log.
 
 **Lease.** `runs.lease = (daemon_id, epoch, heartbeat_at)`.
 
@@ -470,14 +470,14 @@ Workflow { name, version, description,
            steps: [Step], output_from: Expr,
            policy: { limits, pool, priority, permissions, retry }, triggers: [TriggerBinding] }
 Step     { key, kind: StepKind, needs: [key], when: Expr?, input: Expr,
-           output: Schema?, retry?, timeout?, effect?, partition?: PartitionMapping }
+           output: Schema?, retry?, timeout_ms?, effect?, partition?: PartitionMapping }
 ```
 
 Built-in step kinds form a small set. Everything else is contributed by plugins.
 
 | Kind | Purpose |
 |---|---|
-| `agent` | A child bcode session. Fields: `prompt`, `profile`, `model`, `tools` policy, and `context`, which is `fresh`, `fork` or `shared`. The `output` field is one of the following: <br>• `text` <br>• `schema`, with bounded correction <br>• `contribute(field)`, where the model fills one field and the host keeps the rest |
+| `agent` | A child bcode session. Fields: `prompt`, `profile`, `model`, `tools` policy, and `context`, which is `fresh`, `fork` or `shared`. The `response` field is one of the following: <br>• `text` <br>• `schema`, with bounded correction <br>• `contribute(field)`, where the model fills one field and the host keeps the rest |
 | `call` | Runs a child workflow pinned to its exact `(name, hash)`. Recursion is allowed, subject to admission limits. |
 | `map` | Fans out a sub-step or sub-workflow over a list, with a join policy and an optional concurrency limit. Each element is its own task, keyed `step[i]`. |
 | `loop` | Repeats a body until an `Expr` holds or `max` iterations are reached. On exhaustion it either fails or emits an outcome. |
@@ -510,7 +510,8 @@ Built-in step kinds form a small set. Everything else is contributed by plugins.
 ### 2.4 Script workflows (TS and Lua)
 
 * A script runs as a single `script` task. Its API calls create child tasks in the run:
-  `wf.agent(...)`, `wf.shell(...)`, `wf.call(...)`, `wf.map(...)`, `wf.wait(...)` and `wf.sleep(...)`.
+  `wf.agent(...)`, `wf.step(...)` (any step kind, such as `shell.exec`), `wf.call(...)`, `wf.map(...)`,
+  `wf.wait(...)` and `wf.sleep(...)`.
   Each child gets a key: either one the author passes, or the call's position in the script.
 * After a crash, the script **reruns from the top**. A call whose key already has a child task attaches
   to that child, or takes its result if it has finished, instead of spawning a new one. This is cheap,
@@ -608,7 +609,8 @@ definition's outline stands in until the root block starts, a `map` or `loop` bo
 live in place, and planned members of a finished cluster show as skipped.
 
 **Component.** `packages/workflow-ui` (`bcode_workflow_ui`) is a BMUX component that renders into a
-given area. Its only dependency on bcode is a `WorkflowUiHost` trait covering:
+given area. It depends on bcode only through the workflow models, the keymap and a
+`WorkflowUiHost` trait covering:
 
 * catalog and run subscriptions;
 * control actions and signals;
@@ -637,7 +639,7 @@ The component has four areas:
   * a live child-session view;
   * definition and lineage.
 * **Author:** the same plane in edit mode. You can drag, connect, add and remove steps, edit them in
-  the inspector, or generate a draft from a prompt. Saving writes the definition back to its file
+  the inspector, and pin positions. Saving writes the definition back to its file
   representation.
 
 **Hosts.**
@@ -699,11 +701,13 @@ CLI tree that is owned by the plugin.
 | Crate | Role |
 |---|---|
 | `packages/workflow/models` | Canonical definitions, task and run records, signals, view projections. A leaf crate. |
-| `packages/workflow` | The engine: commit line, lease, scheduler, storage, built-in step kinds, TOML/YAML codecs, discovery |
+| `packages/workflow` | The engine: commit line, lease, scheduler, storage, built-in step kinds, the `manual`/`cron`/`signal` triggers, TOML/YAML codecs, discovery |
 | `packages/workflow-ui` (+ `cli`, `standalone`) | The UI component, the shared CLI parser, and the `bcode-workflows` binary |
-| `plugins/workflow-plugin` | Product surface: commands, `/workflows`, CLI registration, agent tools, `cron`/`signal`/`manual` triggers, the `agent` step adapter |
+| `packages/workflow-ui/models` | Host-neutral UI view types shared by the component and its hosts. A leaf crate. |
+| `packages/workflow-ui/client` | The `bcode.workflow/v1` service client the CLI and the standalone binary use |
+| `plugins/workflow-plugin` (+ `models`) | Product surface: commands, `/workflows`, CLI registration, agent tools, the `agent` step adapter; `models` holds the service's request and response types |
 | `plugins/workflow-js-plugin`, `plugins/workflow-lua-plugin` | Script runtimes |
-| Existing plugins | Contribute steps (`shell.exec`, `harness.*`, `loop.judge`) and triggers (`git`/`fs`) |
+| Existing plugins | Contribute steps (`shell.exec`, `loop.judge`) and triggers (`git`/`fs`) |
 
 The daemon hosts the engine through thin server routing. The server holds no workflow product logic.
 
@@ -826,9 +830,9 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
    (feature `webhook`), configured from the workflow plugin's configuration and started by the
    workflow host in the daemon. It refuses non-loopback addresses and requests without the
    token, and maps `POST /webhooks/<target>` to `Engine::emit_webhook`.
-3. **Partitions.** The first cut reserves `partition_key` and the output/lineage records in the core
-   schema. `PartitionMapping`, dynamic partition registries and batch tasks are designed later, on top
-   of the core, without churning it.
+3. **Partitions.** The core reserves `partition_key`, the output/lineage records and a step's
+   `partition` mapping (`PartitionMapping { key }`, which evaluates the key). Dynamic partition
+   registries and batch tasks are designed later, on top of the core, without churning it.
 
 ### 2.11 Phases
 
@@ -860,5 +864,5 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
    and rebuild the eval executor.
 7. **Script runtimes.** The JS and Lua plugins, call-key reattachment, and outlines.
 8. **Triggers.** The contract, plus `cron`, `signal` and `git`/`fs`.
-9. **Authoring and bundles.** The plane editor, prompt-to-draft generation, and the review and git
-   example packages.
+9. **Authoring and bundles.** The plane editor and the review and git example packages.
+   Prompt-to-draft generation is not built.

@@ -62,6 +62,7 @@ Every step has these fields, whatever its kind:
 | `retry` | Retry policy for transient failures, or just an attempt count. |
 | `timeout` / `timeout_ms` | Maximum time from the step's start to its outcome. |
 | `effect` | Overrides the kind's effect class: `pure`, `idempotent`, `reconcilable`, `unsafe`. |
+| `partition` | Reserved for partitioned pipelines: `{ key = "<expr>" }` gives the step's partition key. |
 
 Durations are whole milliseconds or text with a unit: `250ms`, `30s`, `5m`, `2h`, `1d`.
 
@@ -231,7 +232,9 @@ input = "input"
 
 `kind = "<plugin>.<op>"`, with optional `version` (default 1) and `config`, a static value
 passed to the plugin. The plugin name `bcode` is reserved. Plugin steps validate whether or
-not their plugin is installed; a run waits on a step whose kind no plugin provides. When the
+not their plugin is installed, but a run is admitted only while every plugin step's kind is
+provided: otherwise starting it is refused with `step_kind_unavailable`. A plugin that becomes
+unreachable during a call fails the step as a transient `plugin_unavailable`. When the
 plugin declares schemas for the step's input, config or output, a value outside them fails
 the step. See [Extending workflows with plugins](#extending-workflows-with-plugins) for
 writing one.
@@ -267,8 +270,8 @@ fails as `interrupted`. Declare `effect = "idempotent"` on steps that are safe t
 abort or a step timeout kills the command.
 
 The step belongs to the shell plugin (`bcode.shell`) and is available while that plugin is
-enabled. With the shell plugin disabled, the catalog reports `step_disabled`, and a
-`shell.exec` step fails with that code, naming the plugin.
+enabled. With the shell plugin disabled, starting a workflow with a `shell.exec` step is
+refused with `step_kind_unavailable`, naming the step.
 
 ## Expressions
 
@@ -569,7 +572,8 @@ bcode workflows                             # the interactive UI
   or task (`t7`). `signal` with only a name emits a named event to every `signal` trigger
   with that name, or to one binding named `<workflow>#<binding>`; resending an event id
   returns the runs it started.
-* `run --wait`, `watch` and `--headless` exit with `0` (completed), `1` (failed), `2`
+* `run` without `--wait` prints the run id and exits `0`; `--headless` only changes the
+  output of `run --wait`. `run --wait` and `watch` exit with `0` (completed), `1` (failed), `2`
   (aborted), `3` (usage or validation error) or `4` (infrastructure error).
 
 ### In the terminal UI: `/workflows`
@@ -593,7 +597,8 @@ the workflows of recent runs and recent run ids. It has three areas, switched wi
   exit key (`ctrl+d` by default) returns to `/workflows` where you left it.
 * **Author:** the same graph as an editor; `ctrl+s` saves the definition.
 
-`y` copies the selection's id. `q` or `esc` closes the UI. Every key is an action in a
+`y` copies the selection's id. `esc` clears the search or moves focus back to the list;
+`q` or `ctrl+c` closes the UI. Every key is an action in a
 `workflows.*` scope, rebindable like bcode's own:
 
 ```toml
@@ -682,6 +687,8 @@ max_wait_ms = 1800000        # the longest a tool waits for a run or a join
 [plugins.config."bcode.workflow"]
 host = true                       # drive runs and triggers in this daemon
 lease_ttl_ms = 30000              # how long a silent daemon keeps its runs
+start_delay_ms = 1500             # delay before an idle daemon starts driving runs
+state_dir = "/var/lib/bcode-wf"   # store directory (default <state dir>/workflow)
 repositories = ["/srv/workflows"] # extra discovery roots
 trigger_workspaces = ["/src/app"] # workspaces whose own definitions' triggers are bound
 
