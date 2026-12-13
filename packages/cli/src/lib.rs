@@ -9004,8 +9004,8 @@ fn write_artifact_range(
 }
 
 async fn read_trace_range(args: TraceRangeArgs) -> Result<(), CliError> {
-    ensure_server_running().await?;
-    let range = BcodeClient::default_endpoint()
+    let range = session_read_client(args.session_id)
+        .await?
         .session_trace_blob_range(bcode_session_models::ReadSessionTraceBlobRequest {
             version: bcode_session_models::SESSION_TRACE_EXPORT_VERSION,
             session_id: args.session_id,
@@ -9126,7 +9126,8 @@ async fn print_derivation_prompts(
         )));
     }
     print_json(
-        &BcodeClient::default_endpoint()
+        &session_read_client(session_id)
+            .await?
             .session_derivation_prompts(
                 session_id,
                 bcode_session_models::SessionDerivationPromptQuery {
@@ -9151,7 +9152,8 @@ async fn print_derivation_cancellation(operation_id: uuid::Uuid) -> Result<(), C
 
 async fn print_derivation_snapshot(session_id: SessionId) -> Result<(), CliError> {
     print_json(
-        &BcodeClient::default_endpoint()
+        &session_read_client(session_id)
+            .await?
             .session_derivation_snapshot(session_id)
             .await?,
     )
@@ -9218,7 +9220,8 @@ async fn handle_session_command(command: Box<SessionCommand>) -> Result<(), CliE
             .await
         }
         SessionCommand::Summary { session_id } => print_json(
-            &BcodeClient::default_endpoint()
+            &session_read_client(*session_id)
+                .await?
                 .session_summary(*session_id)
                 .await?,
         ),
@@ -9687,8 +9690,8 @@ async fn run_session_compression_inner(
 }
 
 async fn print_session_categorization(session_id: SessionId, json: bool) -> Result<(), CliError> {
-    ensure_server_running().await?;
-    let labels = BcodeClient::default_endpoint()
+    let labels = session_read_client(session_id)
+        .await?
         .session_categorization(session_id)
         .await?;
     if json {
@@ -9772,10 +9775,13 @@ fn dispatch_non_ranking_session_command(
             compact_legacy_admission(entry_budget)
         }),
         SessionCommand::StorageAdmission { session_id, apply } => Box::pin(async move {
-            ensure_server_running().await?;
-            let report = BcodeClient::default_endpoint()
-                .session_admission(session_id, apply)
-                .await?;
+            let client = if apply {
+                ensure_server_running().await?;
+                BcodeClient::default_endpoint()
+            } else {
+                session_read_client(session_id).await?
+            };
+            let report = client.session_admission(session_id, apply).await?;
             print_json(&report)?;
             if report.busy || report.invalid {
                 return Err(CliError::SessionCompressionIncomplete);
@@ -9786,8 +9792,8 @@ fn dispatch_non_ranking_session_command(
             session_id,
             entry_budget,
         } => Box::pin(async move {
-            ensure_server_running().await?;
-            let usage = BcodeClient::default_endpoint()
+            let usage = session_read_client(session_id)
+                .await?
                 .session_storage_usage(session_id, entry_budget)
                 .await?;
             print_json(&usage)?;
@@ -9821,7 +9827,6 @@ fn dispatch_non_ranking_session_command(
                 }
                 _ => unreachable!("clap requires exactly one composer draft scope"),
             };
-            let client = BcodeClient::default_endpoint();
             let text = if let Some(path) = set_file {
                 let bytes = read_bytes_with_limit(
                     std::fs::File::open(path)?,
@@ -9837,9 +9842,18 @@ fn dispatch_non_ranking_session_command(
                 None
             };
             if let Some(text) = text {
+                let client = BcodeClient::default_endpoint();
                 Box::pin(client.set_composer_draft(scope, text)).await?;
                 print_json(&())?;
             } else {
+                let client = match scope {
+                    bcode_session_models::ComposerDraftScope::Session { session_id } => {
+                        session_read_client(session_id).await?
+                    }
+                    bcode_session_models::ComposerDraftScope::DraftSession { .. } => {
+                        BcodeClient::default_endpoint()
+                    }
+                };
                 print_json(&Box::pin(client.composer_draft(scope)).await?)?;
             }
             Ok(())
@@ -9849,8 +9863,9 @@ fn dispatch_non_ranking_session_command(
             Ok(())
         }),
         SessionCommand::ArtifactRange(args) => Box::pin(async move {
+            let client = session_read_client(args.session_id).await?;
             Box::pin(read_artifact_range_to(
-                &BcodeClient::default_endpoint(),
+                &client,
                 args,
                 &mut std::io::stdout(),
             ))
@@ -10403,7 +10418,8 @@ fn dispatch_non_ranking_session_command(
                 .map_err(|_| CliError::InvalidArguments("invalid SessionUsageQuery JSON".into()))?;
             query.validate().map_err(CliError::InvalidArguments)?;
             print_json(
-                &BcodeClient::default_endpoint()
+                &session_read_client(session_id)
+                    .await?
                     .session_usage(session_id, query)
                     .await?,
             )?;
@@ -17985,6 +18001,48 @@ async fn retire_incompatible_daemons() -> Result<(), CliError> {
     Ok(())
 }
 
+fn select_unique_verified_owner_record(
+    session_id: SessionId,
+    owners: &[bcode_session::lease::SessionLeaseOwner],
+    classified: &[(
+        PathBuf,
+        bcode_daemon_lifecycle::DaemonRecord,
+        bcode_daemon_lifecycle::DaemonRecordClassification,
+    )],
+) -> Result<bcode_daemon_lifecycle::DaemonRecord, CliError> {
+    let mut matching: BTreeMap<(String, Option<u32>), bcode_daemon_lifecycle::DaemonRecord> =
+        BTreeMap::new();
+    for owner in owners {
+        let Some(instance_id) = owner.daemon_instance_id.as_deref() else {
+            continue;
+        };
+        if let Some((_, record, _)) = classified.iter().find(|(_, record, classification)| {
+            record.instance_id == instance_id
+                && record.pid == Some(owner.pid)
+                && matches!(
+                    classification,
+                    bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy
+                        | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalExactResponsive
+                        | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalProcessVerifiedProtocolUnsupported
+                )
+        }) {
+            matching
+                .entry((record.instance_id.clone(), record.pid))
+                .or_insert_with(|| record.clone());
+        }
+    }
+    match matching.len() {
+        0 => Err(no_verified_session_owner(session_id)),
+        1 => Ok(matching
+            .into_values()
+            .next()
+            .expect("single matching verified owner record")),
+        _ => Err(CliError::InvalidArguments(format!(
+            "session {session_id} has multiple verified daemon owners; refusing to target an arbitrary process"
+        ))),
+    }
+}
+
 async fn session_owner_record(
     session_id: SessionId,
 ) -> Result<bcode_daemon_lifecycle::DaemonRecord, CliError> {
@@ -17992,32 +18050,7 @@ async fn session_owner_record(
     let owners = bcode_session::lease::active_session_owners(&root, session_id)?;
     let classified =
         bcode_daemon_lifecycle::classified_records(&bcode_config::default_state_dir()).await;
-    let matching = owners
-        .into_iter()
-        .filter_map(|owner| {
-            let instance_id = owner.daemon_instance_id.as_deref()?;
-            classified
-                .iter()
-                .find(|(_, record, classification)| {
-                    record.instance_id == instance_id
-                        && record.pid == Some(owner.pid)
-                        && matches!(
-                            classification,
-                            bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy
-                                | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalExactResponsive
-                                | bcode_daemon_lifecycle::DaemonRecordClassification::HistoricalProcessVerifiedProtocolUnsupported
-                        )
-                })
-                .map(|(_, record, _)| record.clone())
-        })
-        .collect::<Vec<_>>();
-    match matching.as_slice() {
-        [record] => Ok(record.clone()),
-        [] => Err(no_verified_session_owner(session_id)),
-        _ => Err(CliError::InvalidArguments(format!(
-            "session {session_id} has multiple verified daemon owners; refusing to target an arbitrary process"
-        ))),
-    }
+    select_unique_verified_owner_record(session_id, &owners, &classified)
 }
 
 const NO_VERIFIED_SESSION_OWNER: &str = "no verified live Bcode daemon owner was found";
@@ -18099,10 +18132,12 @@ async fn pinned_endpoint_session_owner(
 /// The running daemon on this build's pinned endpoint, with its identity verified against this
 /// executable and state location. Never starts a daemon.
 async fn pinned_endpoint_daemon_status() -> Option<(BcodeClient, bcode_ipc::DaemonStatus)> {
-    let client = BcodeClient::default_endpoint()
+    let probe = BcodeClient::default_endpoint()
         .with_request_timeout(Duration::from_secs(2))
         .with_daemon_availability(DaemonAvailability::RequireRunning);
-    let status = client.verified_server_status().await.ok()?;
+    let status = probe.verified_server_status().await.ok()?;
+    let client = BcodeClient::default_endpoint()
+        .with_daemon_availability(DaemonAvailability::RequireRunning);
     Some((client, status.daemon))
 }
 
@@ -18606,7 +18641,8 @@ async fn refresh_session_catalog(
 }
 
 async fn show_session_progress(session_id: SessionId, json: bool) -> Result<(), CliError> {
-    let snapshot = BcodeClient::default_endpoint()
+    let snapshot = session_read_client(session_id)
+        .await?
         .session_progress(session_id)
         .await?;
     let mut output = std::io::stdout().lock();
@@ -18630,7 +18666,8 @@ async fn show_session_activity(
     limit: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let page = BcodeClient::default_endpoint()
+    let page = session_read_client(session_id)
+        .await?
         .session_activity(
             session_id,
             bcode_session_models::SessionActivityQuery {
@@ -18677,7 +18714,8 @@ async fn show_session_children(
     limit: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let page = BcodeClient::default_endpoint()
+    let page = session_read_client(parent_id)
+        .await?
         .query_child_sessions(bcode_session_models::SessionChildQuery {
             parent_id,
             after,
@@ -19017,7 +19055,8 @@ async fn set_auth_pool_preference(
 }
 
 async fn list_active_skills(session_id: SessionId, json: bool) -> Result<(), CliError> {
-    let skills = BcodeClient::default_endpoint()
+    let skills = session_read_client(session_id)
+        .await?
         .active_skills(session_id)
         .await?;
     if json {
@@ -28060,6 +28099,90 @@ mod web_command_tests {
         assert_eq!(
             sole_lease_owner_instance(&[own, lease("foreign", 9, Some("9-1"))], &daemon),
             None
+        );
+    }
+
+    #[test]
+    fn verified_owner_record_deduplicates_reentrant_leases_and_rejects_multiple_daemons() {
+        let session_id = SessionId::new();
+        let make_lease =
+            |token: &str, pid: u32, instance: &str| bcode_session::lease::SessionLeaseOwner {
+                schema_version: 3,
+                session_id,
+                lease_token: token.into(),
+                pid,
+                storage_writer_epoch: Some(
+                    bcode_session::lease::CURRENT_SESSION_STORAGE_WRITER_EPOCH,
+                ),
+                daemon_namespace: Some("ns".into()),
+                build_fingerprint: Some("build-a".into()),
+                protocol_version: Some(15),
+                endpoint: None,
+                executable_path: None,
+                daemon_instance_id: Some(instance.into()),
+                acquired_at_ms: 1,
+                last_seen_ms: 1,
+            };
+        let make_record = |pid: u32, instance: &str| bcode_daemon_lifecycle::DaemonRecord {
+            schema_version: 1,
+            instance_id: instance.into(),
+            namespace: "ns".into(),
+            artifact_id: Some(bcode_ipc::ArtifactId::current()),
+            build_fingerprint: "build-a".into(),
+            protocol_version: 15,
+            storage_writer_epoch: Some(bcode_session::lease::CURRENT_SESSION_STORAGE_WRITER_EPOCH),
+            pid: Some(pid),
+            log_path: PathBuf::from("/tmp/bcode-daemon.log"),
+            executable_path: Some(PathBuf::from("/usr/local/bin/bcode")),
+            executable_digest: None,
+            state_location_id: Some(bcode_ipc::state_location_id()),
+            endpoint: bcode_daemon_lifecycle::DaemonEndpointRecord::UnixSocket {
+                path: PathBuf::from("/tmp/bcode.sock"),
+            },
+            started_at_unix_ms: 1,
+            last_seen_unix_ms: 1,
+        };
+
+        let first_record = make_record(42, "42-1");
+        let second_record = make_record(99, "99-1");
+        let classified = vec![
+            (
+                PathBuf::from("a.json"),
+                first_record.clone(),
+                bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy,
+            ),
+            (
+                PathBuf::from("b.json"),
+                second_record,
+                bcode_daemon_lifecycle::DaemonRecordClassification::CurrentHealthy,
+            ),
+        ];
+
+        // Reentrant leases from the exact same daemon resolve to that single owner record.
+        let resolved = select_unique_verified_owner_record(
+            session_id,
+            &[
+                make_lease("tok-1", 42, "42-1"),
+                make_lease("tok-2", 42, "42-1"),
+            ],
+            &classified,
+        )
+        .expect("reentrant leases from one daemon must resolve cleanly");
+        assert_eq!(resolved.instance_id, first_record.instance_id);
+
+        // Distinct verified owners remain rejected as ambiguous.
+        let ambiguous = select_unique_verified_owner_record(
+            session_id,
+            &[
+                make_lease("tok-1", 42, "42-1"),
+                make_lease("tok-2", 99, "99-1"),
+            ],
+            &classified,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&ambiguous, CliError::InvalidArguments(message) if message.contains("multiple verified daemon owners")),
+            "unexpected error: {ambiguous:?}"
         );
     }
 
