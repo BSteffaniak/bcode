@@ -33,6 +33,11 @@ pub const DEFAULT_START_DELAY_MS: u64 = 1_500;
 /// enabled = true                     # loopback listener for `signal` bindings
 /// bind = "127.0.0.1:8787"
 /// token_env = "BCODE_WEBHOOK_TOKEN"
+///
+/// [plugins.config."bcode.workflow".tools]
+/// max_spawn_depth = 3                # agents nested through workflow.spawn
+/// max_spawn_tasks = 64               # tasks (map elements included) per workflow.spawn
+/// max_wait_ms = 1800000              # longest wait of workflow.run and workflow.spawn
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -57,6 +62,44 @@ pub struct WorkflowConfig {
     /// The loopback webhook listener, which the hosting engine runs while it is up. Off by
     /// default.
     pub webhook: WebhookConfig,
+    /// Limits of the agent tools.
+    pub tools: ToolsConfig,
+}
+
+/// Default of [`ToolsConfig::max_spawn_depth`].
+pub const DEFAULT_MAX_SPAWN_DEPTH: u32 = 3;
+
+/// Default of [`ToolsConfig::max_spawn_tasks`].
+pub const DEFAULT_MAX_SPAWN_TASKS: usize = 64;
+
+/// Default of [`ToolsConfig::max_wait_ms`]: thirty minutes.
+pub const DEFAULT_MAX_WAIT_MS: u64 = 30 * 60 * 1000;
+
+/// Limits of the agent tools, `[plugins.config."bcode.workflow".tools]`.
+///
+/// Child runs started with `workflow.run` from a workflow step are governed by the run's own
+/// admission limits (`max_depth`, `max_descendants`); these govern what the tools add on top.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolsConfig {
+    /// How deeply agents may nest through `workflow.spawn`: an agent step's session may spawn
+    /// only while it has fewer agent ancestors (itself included) than this.
+    pub max_spawn_depth: u32,
+    /// Tasks one `workflow.spawn` call may add, counting each map element.
+    pub max_spawn_tasks: usize,
+    /// The longest a tool waits for a run or a join, in milliseconds; longer requested waits
+    /// are cut to it.
+    pub max_wait_ms: u64,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            max_spawn_depth: DEFAULT_MAX_SPAWN_DEPTH,
+            max_spawn_tasks: DEFAULT_MAX_SPAWN_TASKS,
+            max_wait_ms: DEFAULT_MAX_WAIT_MS,
+        }
+    }
 }
 
 impl Default for WorkflowConfig {
@@ -70,6 +113,7 @@ impl Default for WorkflowConfig {
             trigger_workspaces: Vec::new(),
             bindings: Vec::new(),
             webhook: WebhookConfig::default(),
+            tools: ToolsConfig::default(),
         }
     }
 }

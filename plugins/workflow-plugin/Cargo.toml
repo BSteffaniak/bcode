@@ -21,6 +21,7 @@ bcode_daemon_lifecycle       = { workspace = true }
 bcode_ipc                    = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_session_models         = { workspace = true }
+bcode_tool                   = { workspace = true }
 bcode_shell_plugin           = { workspace = true, optional = true, features = ["workflow-step"] }
 bcode_workflow               = { workspace = true, features = ["webhook"] }
 bcode_workflow_js_plugin     = { workspace = true, optional = true }
@@ -46,7 +47,6 @@ tracing = { workspace = true }
 uuid    = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-bcode_tool     = { workspace = true }
 bcode_workflow = { workspace = true, features = ["testing"] }
 tempfile       = { workspace = true }
 

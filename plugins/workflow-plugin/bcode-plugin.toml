@@ -9,6 +9,12 @@ description  = "Durable workflow engine: catalog, runs, watches, control actions
 interface_id = "bcode.workflow/v1"
 name         = "Workflows"
 
+[[services]]
+class        = "tool_execution"
+description  = "Agent tools: start runs, spawn child tasks, edit plans, read run state, signal"
+interface_id = "bcode.tool/v1"
+name         = "Workflow Tools"
+
 # Watches are long polls; concurrent calls must not queue behind them.
 [concurrency]
 max  = 32

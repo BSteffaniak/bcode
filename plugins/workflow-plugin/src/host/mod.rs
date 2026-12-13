@@ -21,7 +21,7 @@
 //! service threads) or [`WorkflowHost::call_async`]. Both run the operation on the host's
 //! runtime.
 
-mod service;
+pub(crate) mod service;
 pub mod snapshot;
 
 use std::path::{Path, PathBuf};
@@ -450,6 +450,39 @@ impl WorkflowHost {
         ));
         task.await
             .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))?
+    }
+
+    /// Run agent tool `call`, blocking the calling thread until it answers or `cancellation`
+    /// is requested. Call it from a thread that is not driving an async runtime.
+    #[must_use]
+    pub fn call_tool(
+        &self,
+        call: crate::tools::ToolCall,
+        cancellation: bcode_plugin_sdk::ServiceCancellation,
+    ) -> bcode_tool::ToolInvocationResponse {
+        let hosted = match self.hosted_blocking() {
+            Ok(hosted) => hosted,
+            Err(failure) => return crate::tools::failure(failure.message),
+        };
+        let runtime = hosted.runtime.clone();
+        let task = runtime.spawn(async move { crate::tools::run(&hosted, call).await });
+        let abort = task.abort_handle();
+        let cancelled = async move {
+            while !cancellation.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let answer = runtime.spawn(async move {
+            tokio::select! {
+                result = task => result.unwrap_or_else(|join| crate::tools::failure(join.to_string())),
+                () = cancelled => {
+                    abort.abort();
+                    crate::tools::failure("cancelled")
+                }
+            }
+        });
+        futures::executor::block_on(answer)
+            .unwrap_or_else(|join| crate::tools::failure(join.to_string()))
     }
 
     /// The running engine's ingress for external events; `None` until it is up.

@@ -12,6 +12,8 @@
 //! * [`registration`]: the step kinds, script runtimes and trigger kinds the engine is built
 //!   with, collected from the enabled plugins through [`plugin_services`];
 //! * [`agent`]: the `agent` step, a child bcode session;
+//! * [`tools`]: the agent tools (`workflow.run`, `workflow.spawn`, `workflow.edit_plan`,
+//!   `workflow.context`, `workflow.signal`);
 //! * `bcode workflows`, the command line over the service.
 //!
 //! The server only routes service calls here; it holds no workflow logic. Disabling the
@@ -24,6 +26,7 @@ pub mod config;
 pub mod host;
 pub mod plugin_services;
 pub mod registration;
+pub mod tools;
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -230,6 +233,9 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+        if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+            return tools::invoke_service(self.host().as_deref(), &context);
+        }
         if context.request.interface_id != WORKFLOW_SERVICE_INTERFACE_ID {
             return ServiceResponse::error(
                 "unsupported_interface",
