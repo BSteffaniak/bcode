@@ -50,17 +50,48 @@ pub fn handle_permission_action_mouse(
     let MouseEventKind::Down(MouseButton::Left) = mouse.kind else {
         return false;
     };
-    let Some(index) = hit_id.and_then(permission_action_index) else {
+    let Some(hit_id) = hit_id else {
         return false;
     };
-    let Some(dialog) = loop_state.permission_dialog.as_mut() else {
-        return false;
+    let outcome = {
+        let Some(dialog) = loop_state.permission_dialog.as_mut() else {
+            return false;
+        };
+        if hit_id == "permission-confirm:deny" {
+            dialog.confirm_pending_decline()
+        } else if hit_id == "permission-confirm:cancel" {
+            dialog.cancel_pending_decline()
+        } else if let Some(index) = permission_action_index(hit_id) {
+            dialog.select_action(index)
+        } else {
+            return false;
+        }
     };
-    let Some(resolution) = dialog.activate_action(index) else {
-        return false;
-    };
-    super::managed_flow::dispatch_permission_resolution(chat, loop_state, &resolution);
-    true
+    match outcome {
+        super::permission_dialog::PermissionDialogOutcome::FocusChanged(label) => {
+            chat.app.set_status(format!("permission choice: {label}"));
+            true
+        }
+        super::permission_dialog::PermissionDialogOutcome::ConfirmationRequired(_) => {
+            let status = loop_state
+                .permission_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.confirmation_prompt())
+                .unwrap_or_else(|| "Confirm decline: Enter to confirm, Esc to cancel".to_owned());
+            chat.app.set_status(status);
+            true
+        }
+        super::permission_dialog::PermissionDialogOutcome::ConfirmationCancelled(label) => {
+            chat.app
+                .set_status(format!("decline cancelled · permission choice: {label}"));
+            true
+        }
+        super::permission_dialog::PermissionDialogOutcome::Resolve(resolution) => {
+            super::managed_flow::dispatch_permission_resolution(chat, loop_state, &resolution);
+            true
+        }
+        super::permission_dialog::PermissionDialogOutcome::Ignored => false,
+    }
 }
 
 fn permission_action_index(hit_id: &str) -> Option<usize> {

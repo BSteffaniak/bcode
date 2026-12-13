@@ -857,7 +857,9 @@ fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
     snapshot.permissions.push(permission);
     let mut surface = SessionSurface::new(SESSION.into(), 100, 30).unwrap();
     surface
-        .configure_bindings(r#"{"ctrl+y":"permission_approve","ctrl+n":"permission_deny"}"#)
+        .configure_bindings(
+            r#"{"ctrl+y":"permission_approve","ctrl+n":"permission_deny","enter":"select_confirm","escape":"select_cancel"}"#,
+        )
         .unwrap();
     surface
         .accept_snapshot(&envelope(1, &snapshot, None))
@@ -910,7 +912,11 @@ fn permission_uses_shared_decisions_and_never_activates_uncommitted_identity() {
     key(&mut surface, "y", true);
     assert_eq!(surface.take_intents().unwrap(), "[]");
     let _ = present(&mut surface);
+    // Single deny shortcut enters confirmation rather than immediately declining.
     key(&mut surface, "n", true);
+    assert_eq!(surface.take_intents().unwrap(), "[]");
+    let _ = present(&mut surface);
+    key(&mut surface, "Enter", false);
     let sent = intents(&mut surface);
     assert!(sent[0]["action_json"].as_str().unwrap().contains("p2"));
 }

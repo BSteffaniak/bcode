@@ -4920,9 +4920,26 @@ fn permission_summary_view(
     }
 }
 
+fn batch_remaining_for(
+    permission: &bcode_session_view_models::PermissionView,
+    permissions: &[bcode_session_view_models::PermissionView],
+) -> Option<usize> {
+    let batch = permission.batch.as_ref()?;
+    let count = permissions
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .batch
+                .as_ref()
+                .is_some_and(|candidate_batch| candidate_batch.batch_id == batch.batch_id)
+        })
+        .count();
+    Some(count.max(1))
+}
+
 fn reconcile_permission_dialog(
     dialog: &mut Option<PermissionDialogState>,
-    permissions: Vec<bcode_session_view_models::PermissionView>,
+    permissions: &[bcode_session_view_models::PermissionView],
 ) {
     if dialog.as_ref().is_some_and(|dialog| {
         !permissions
@@ -4931,10 +4948,16 @@ fn reconcile_permission_dialog(
     }) {
         *dialog = None;
     }
-    if dialog.is_none()
-        && let Some(permission) = permissions.into_iter().next()
-    {
-        *dialog = Some(PermissionDialogState::new(permission));
+    if let Some(existing) = dialog.as_mut() {
+        let remaining = batch_remaining_for(existing.permission(), permissions);
+        existing.set_batch_remaining(remaining);
+    } else if let Some(permission) = permissions.first().cloned() {
+        let remaining = batch_remaining_for(&permission, permissions);
+        let next = match remaining {
+            Some(count) => PermissionDialogState::new(permission).with_batch_remaining(count),
+            None => PermissionDialogState::new(permission),
+        };
+        *dialog = Some(next);
     }
 }
 
@@ -4963,7 +4986,7 @@ fn apply_permission_list_result(
                     format!("{} pending permission(s)", active_permissions.len())
                 });
             }
-            reconcile_permission_dialog(&mut loop_state.permission_dialog, active_permissions);
+            reconcile_permission_dialog(&mut loop_state.permission_dialog, &active_permissions);
         }
         Err(error) => report_nonfatal_client_error(chat, "Pending permissions unavailable", &error),
     }
@@ -9342,14 +9365,67 @@ mod scheduler_tests {
         let first = permission("first");
         let second = permission("second");
         let mut dialog = None;
-        reconcile_permission_dialog(&mut dialog, vec![first.clone(), second.clone()]);
+        reconcile_permission_dialog(&mut dialog, &[first.clone(), second.clone()]);
         assert_eq!(dialog.as_ref().unwrap().permission_id(), "first");
-        reconcile_permission_dialog(&mut dialog, vec![second.clone(), first]);
+        reconcile_permission_dialog(&mut dialog, &[second.clone(), first]);
         assert_eq!(dialog.as_ref().unwrap().permission_id(), "first");
-        reconcile_permission_dialog(&mut dialog, vec![second]);
+        reconcile_permission_dialog(&mut dialog, &[second]);
         assert_eq!(dialog.as_ref().unwrap().permission_id(), "second");
-        reconcile_permission_dialog(&mut dialog, Vec::new());
+        reconcile_permission_dialog(&mut dialog, &[]);
         assert!(dialog.is_none());
+    }
+
+    #[test]
+    fn reconcile_permission_dialog_resets_focus_and_confirmation_on_next_batch_item() {
+        let batched = |id: &str, call_index: usize| bcode_session_view_models::PermissionView {
+            permission_id: id.to_owned(),
+            session_id: Some(bcode_session_models::SessionId::new()),
+            tool_call_id: id.to_owned(),
+            tool_name: "harness.delegate".to_owned(),
+            producer_plugin_id: None,
+            arguments_json: "{}".to_owned(),
+            batch: Some(bcode_session_view_models::PermissionBatchView {
+                batch_id: "batch-1".to_owned(),
+                call_index,
+                call_count: 5,
+            }),
+            agent_id: "build".to_owned(),
+            title: None,
+            policy_source: None,
+            detail: None,
+            resolved: false,
+            approved: None,
+            can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
+        };
+        let p0 = batched("p0", 0);
+        let p1 = batched("p1", 1);
+        let p2 = batched("p2", 2);
+        let mut dialog = None;
+        reconcile_permission_dialog(&mut dialog, &[p0, p1.clone(), p2.clone()]);
+        let active = dialog.as_mut().expect("first batch item");
+        assert_eq!(active.permission_id(), "p0");
+        assert_eq!(active.focused_action_index(), 0);
+        assert_eq!(active.batch_remaining_count(), Some(3));
+        // Arm a decline confirmation on item 0.
+        let outcome = active.handle_action(super::super::keymap::BmuxAction::PermissionDeny);
+        assert!(matches!(
+            outcome,
+            super::super::permission_dialog::PermissionDialogOutcome::ConfirmationRequired(_)
+        ));
+        assert!(active.pending_decline().is_some());
+
+        // When item 0 disappears and item 1 opens, focus and confirmation must reset cleanly.
+        reconcile_permission_dialog(&mut dialog, &[p1, p2]);
+        let next = dialog.as_ref().expect("second batch item");
+        assert_eq!(next.permission_id(), "p1");
+        assert_eq!(next.focused_action_index(), 0);
+        assert_eq!(next.focused_label(), "approve once");
+        assert!(next.pending_decline().is_none());
+        assert_eq!(next.batch_remaining_count(), Some(2));
     }
 
     #[tokio::test]

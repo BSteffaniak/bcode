@@ -1391,18 +1391,19 @@ impl BcodeRuntimeModel {
                     )
                 });
         if interrupt {
-            if let Some(super::permission_dialog::PermissionDialogOutcome::Resolve(resolution)) =
-                self.loop_state
-                    .permission_dialog
-                    .as_mut()
-                    .map(|dialog| dialog.handle_action(super::keymap::BmuxAction::PermissionDeny))
+            if let Some(resolution) = self
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .map(|dialog| dialog.deny_immediately())
             {
                 self.queue_permission_resolution(resolution);
             }
             super::chat_loop::start_cancel_turn(&mut self.chat, &mut self.loop_state);
             return super::invalidation::UiInvalidation::Structural;
         }
-        // Numbered actions are chosen by their digit.
+        // Numbered actions are chosen by their digit (ignoring digits while a decline
+        // confirmation is active so stray number presses cannot confirm a decline).
         let numbered = self.chat.app.presented_theme().unit_chrome.dialogs.actions
             == bcode_tui_theme::chrome::DialogActions::Numbered;
         if numbered
@@ -1410,12 +1411,12 @@ impl BcodeRuntimeModel {
             && let bmux_keyboard::KeyCode::Char(digit @ '1'..='9') = stroke.key
             && let Some(dialog) = self.loop_state.permission_dialog.as_mut()
         {
-            let index = usize::from(u8::try_from(digit).unwrap_or(b'1') - b'1');
-            if let Some(resolution) = dialog.activate_action(index) {
-                self.queue_permission_resolution(resolution);
-                return super::invalidation::UiInvalidation::Structural;
+            if dialog.pending_decline().is_some() {
+                return super::invalidation::UiInvalidation::None;
             }
-            return super::invalidation::UiInvalidation::None;
+            let index = usize::from(u8::try_from(digit).unwrap_or(b'1') - b'1');
+            let outcome = dialog.select_action(index);
+            return self.apply_permission_dialog_outcome(outcome);
         }
         let Some(action) = self
             .settings
@@ -1424,14 +1425,40 @@ impl BcodeRuntimeModel {
         else {
             return super::invalidation::UiInvalidation::None;
         };
-        let Some(dialog) = self.loop_state.permission_dialog.as_mut() else {
-            return super::invalidation::UiInvalidation::None;
+        let outcome = {
+            let Some(dialog) = self.loop_state.permission_dialog.as_mut() else {
+                return super::invalidation::UiInvalidation::None;
+            };
+            dialog.handle_action(action)
         };
-        match dialog.handle_action(action) {
+        self.apply_permission_dialog_outcome(outcome)
+    }
+
+    fn apply_permission_dialog_outcome(
+        &mut self,
+        outcome: super::permission_dialog::PermissionDialogOutcome,
+    ) -> super::invalidation::UiInvalidation {
+        match outcome {
             super::permission_dialog::PermissionDialogOutcome::FocusChanged(label) => {
                 self.chat
                     .app
                     .set_status(format!("permission choice: {label}"));
+            }
+            super::permission_dialog::PermissionDialogOutcome::ConfirmationRequired(_) => {
+                let status = self
+                    .loop_state
+                    .permission_dialog
+                    .as_ref()
+                    .and_then(|dialog| dialog.confirmation_prompt())
+                    .unwrap_or_else(|| {
+                        "Confirm decline: Enter to confirm, Esc to cancel".to_owned()
+                    });
+                self.chat.app.set_status(status);
+            }
+            super::permission_dialog::PermissionDialogOutcome::ConfirmationCancelled(label) => {
+                self.chat
+                    .app
+                    .set_status(format!("decline cancelled · permission choice: {label}"));
             }
             super::permission_dialog::PermissionDialogOutcome::Resolve(resolution) => {
                 self.queue_permission_resolution(resolution);
@@ -2459,7 +2486,7 @@ impl BcodeRuntimeModel {
                     }
                     self.focused_visual = None;
                 }
-                if self.loop_state.permission_dialog.is_some() {
+                if self.loop_state.foreground() == Some(super::foreground::Foreground::Permission) {
                     return self.handle_permission_key(stroke);
                 }
                 if self.loop_state.foreground() == Some(super::foreground::Foreground::Streaming)
@@ -11747,5 +11774,149 @@ mod tests {
             BcodeRuntimeAdmissionError::Full,
             BcodeRuntimeAdmissionError::Closed
         );
+    }
+
+    fn sample_batch_permission() -> bcode_session_view_models::PermissionView {
+        bcode_session_view_models::PermissionView {
+            permission_id: "perm-0".to_owned(),
+            session_id: Some(bcode_session_models::SessionId::new()),
+            tool_call_id: "call-0".to_owned(),
+            tool_name: "harness.delegate".to_owned(),
+            producer_plugin_id: None,
+            arguments_json: r#"{"task":"lane-0"}"#.to_owned(),
+            batch: Some(bcode_session_view_models::PermissionBatchView {
+                batch_id: "batch-delegate".to_owned(),
+                call_index: 0,
+                call_count: 5,
+            }),
+            agent_id: "build".to_owned(),
+            title: Some("Delegate task".to_owned()),
+            policy_source: None,
+            detail: None,
+            resolved: false,
+            approved: None,
+            can_remember: false,
+            resources: Vec::new(),
+            remember_options: Vec::new(),
+            owner: None,
+            settlement: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_batch_dialog_requires_deliberate_confirmation_for_decline_via_keys() {
+        use bmux_tui::event::Event;
+
+        let mut model = root_test_model();
+        model.loop_state.permission_dialog = Some(
+            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
+                .with_batch_remaining(5),
+        );
+
+        let key = |code| Event::Key(bmux_keyboard::KeyStroke::simple(code));
+        // Repeated Esc and Esc+Enter must never decline a batch item.
+        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
+        assert!(
+            model
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .expect("dialog open")
+                .pending_decline()
+                .is_some()
+        );
+        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
+        assert!(
+            model
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .expect("dialog open")
+                .pending_decline()
+                .is_none()
+        );
+        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Escape));
+        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Enter));
+        assert!(
+            model.loop_state.permission_dialog.is_some(),
+            "Esc followed by Enter must activate Cancel rather than declining"
+        );
+
+        // Stray typing ("done") must not decline either.
+        for ch in ['d', 'o', 'n', 'e'] {
+            let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Char(ch)));
+            assert!(
+                model.loop_state.permission_dialog.is_some(),
+                "stray character '{ch}' must not immediately decline"
+            );
+        }
+        // Confirming with Enter after 'd' armed confirmation deliberately declines once.
+        let _ = model.route_terminal_event(key(bmux_keyboard::KeyCode::Enter));
+        let closed = model.loop_state.permission_dialog.is_none();
+        let status = model.chat.app.status().to_owned();
+        drop(model);
+        assert!(closed);
+        assert!(status.contains("deny once"), "unexpected status: {status}");
+    }
+
+    #[tokio::test]
+    async fn permission_batch_dialog_requires_deliberate_confirmation_for_decline_via_mouse() {
+        use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
+        use bmux_tui::geometry::{Point, Rect};
+        use bmux_tui_runtime::Presenter;
+
+        let mut model = root_test_model();
+        model.loop_state.permission_dialog = Some(
+            super::super::permission_dialog::PermissionDialogState::new(sample_batch_permission())
+                .with_batch_remaining(5),
+        );
+
+        let area = Rect::new(0, 0, 100, 32);
+        let mut bytes = Vec::new();
+        let mut terminal = bmux_tui::terminal::Terminal::new(&mut bytes, area);
+        super::bcode_runtime_presenter(&mut terminal)
+            .present(&mut model)
+            .expect("present choices");
+        let deny_area = model
+            .committed_hits
+            .regions()
+            .iter()
+            .find(|hit| hit.id.as_str() == "permission-action:1")
+            .expect("deny once hit")
+            .area;
+        let _ = model.route_terminal_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            Point::new(deny_area.x, deny_area.y),
+        )));
+        assert!(
+            model
+                .loop_state
+                .permission_dialog
+                .as_ref()
+                .expect("confirming")
+                .pending_decline()
+                .is_some()
+        );
+
+        // Present confirmation UI and click Confirm deny once to deliberately decline.
+        super::bcode_runtime_presenter(&mut terminal)
+            .present(&mut model)
+            .expect("present confirmation");
+        let confirm_area = model
+            .committed_hits
+            .regions()
+            .iter()
+            .find(|hit| hit.id.as_str() == "permission-confirm:deny")
+            .expect("confirm deny hit")
+            .area;
+        let _ = model.route_terminal_event(Event::Mouse(MouseEvent::new(
+            MouseEventKind::Down(MouseButton::Left),
+            Point::new(confirm_area.x, confirm_area.y),
+        )));
+        let closed = model.loop_state.permission_dialog.is_none();
+        let status = model.chat.app.status().to_owned();
+        drop(model);
+        assert!(closed, "clicking Confirm deny must resolve and close");
+        assert!(status.contains("deny once"), "unexpected status: {status}");
     }
 }

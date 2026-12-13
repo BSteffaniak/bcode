@@ -5,7 +5,7 @@ use bcode_tui_components::permission::decision::{
     PermissionAction, PermissionDialogState as SharedState,
 };
 pub use bcode_tui_components::permission::decision::{
-    PermissionDialogOutcome, PermissionDialogResolution,
+    PermissionChoice, PermissionChoiceScope, PermissionDialogOutcome, PermissionDialogResolution,
 };
 
 /// Who receives the decision made in a permission dialog.
@@ -48,6 +48,12 @@ impl PermissionDialogState {
             state: SharedState::new(permission),
             origin: PermissionOrigin::Native,
         }
+    }
+    /// Attach the exact count of currently pending requests sharing this permission's batch.
+    #[must_use]
+    pub fn with_batch_remaining(mut self, remaining: usize) -> Self {
+        self.state.set_batch_remaining(Some(remaining));
+        self
     }
     /// Present one managed native approval; it offers approve/deny only.
     #[must_use]
@@ -162,12 +168,13 @@ mod tests {
         assert_eq!(dialog.focused_label(), "approve once");
         assert!(!dialog.focused_batch());
         dialog.focus_next();
+        assert_eq!(dialog.focused_label(), "deny once");
+        assert!(!dialog.focused_approval());
+        assert!(!dialog.focused_batch());
+        dialog.focus_next();
         assert_eq!(dialog.focused_label(), "approve batch");
         assert!(dialog.focused_approval());
         assert!(dialog.focused_batch());
-        dialog.focus_next();
-        assert_eq!(dialog.focused_label(), "deny once");
-        assert!(!dialog.focused_batch());
         dialog.focus_next();
         assert_eq!(dialog.focused_label(), "deny batch");
         assert!(!dialog.focused_approval());
@@ -179,11 +186,11 @@ mod tests {
         let mut dialog = PermissionDialogState::new(permission_with_batch(true, true));
         for expected in [
             ("approve once", false, false),
-            ("approve batch", true, false),
             ("remember allow", false, true),
             ("deny once", false, false),
-            ("deny batch", true, false),
             ("remember deny", false, true),
+            ("approve batch", true, false),
+            ("deny batch", true, false),
         ] {
             assert_eq!(dialog.focused_label(), expected.0);
             assert_eq!(dialog.focused_batch(), expected.1);
@@ -198,8 +205,9 @@ mod tests {
 
         assert_eq!(
             dialog.handle_action(BmuxAction::SelectDown),
-            PermissionDialogOutcome::FocusChanged("approve batch")
+            PermissionDialogOutcome::FocusChanged("remember allow")
         );
+        assert!(dialog.focus_choice(PermissionChoice::ApproveBatch));
         assert_eq!(
             dialog.handle_action(BmuxAction::SelectConfirm),
             PermissionDialogOutcome::Resolve(PermissionDialogResolution {
@@ -212,18 +220,37 @@ mod tests {
         );
         assert_eq!(
             dialog.handle_action(BmuxAction::PermissionDeny),
+            PermissionDialogOutcome::ConfirmationRequired(PermissionChoice::Deny)
+        );
+        assert_eq!(
+            dialog.handle_action(BmuxAction::SelectConfirm),
             PermissionDialogOutcome::Resolve(PermissionDialogResolution {
                 approved: false,
                 remember: false,
                 apply_to_batch: false,
                 remember_option: None,
-                label: "deny",
+                label: "deny once",
             })
         );
         assert_eq!(
             dialog.handle_action(BmuxAction::AppExit),
             PermissionDialogOutcome::Ignored
         );
+    }
+
+    #[test]
+    fn escape_cancel_requires_deliberate_switch_to_confirm_and_cancels_on_repeat() {
+        let mut dialog = PermissionDialogState::new(permission_with_batch(false, true));
+
+        assert_eq!(
+            dialog.handle_action(BmuxAction::SelectCancel),
+            PermissionDialogOutcome::ConfirmationRequired(PermissionChoice::Deny)
+        );
+        assert_eq!(
+            dialog.handle_action(BmuxAction::SelectCancel),
+            PermissionDialogOutcome::ConfirmationCancelled("deny once")
+        );
+        assert!(dialog.pending_decline().is_none());
     }
 
     #[test]
@@ -253,7 +280,7 @@ mod tests {
         let mut dialog = PermissionDialogState::new(permission_with_batch(true, true));
 
         assert_eq!(
-            dialog.activate_action(2),
+            dialog.activate_action(1),
             Some(PermissionDialogResolution {
                 approved: true,
                 remember: true,

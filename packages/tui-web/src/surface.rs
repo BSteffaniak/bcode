@@ -10,7 +10,10 @@
 //!   committed frame, endpoints of its selection scene, and the engine's committed frame for
 //!   item hits (CK4). Any preparation revokes transcript activation until the next commit.
 use bcode_tui_components::permission::{
-    decision::{PermissionDialogOutcome, PermissionDialogResolution, PermissionDialogState},
+    decision::{
+        PermissionChoice, PermissionDialogOutcome, PermissionDialogResolution,
+        PermissionDialogState,
+    },
     permission_modal,
 };
 use bcode_tui_components::plugin_visual::action::VisualAction;
@@ -303,7 +306,7 @@ impl SessionSurface {
                     let batch = permission.batch.is_some();
                     let mut dialog = PermissionDialogState::new(permission);
                     if batch {
-                        dialog.focus_action(1);
+                        dialog.focus_choice(PermissionChoice::ApproveBatch);
                     }
                     dialog
                 });
@@ -614,13 +617,30 @@ impl SessionSurface {
                             ItemAction::Visual { .. } => "Producer action",
                         }),
                     EDITOR => Some("Session composer. Ordinary native input queues a follow-up. For exact native steering type /native steer followed by the expected native turn and message. Unresolved submissions retain their exact target and attempt for retry"),
-                    id if id.starts_with("bcode-web/permission/") => self.inner.committed_permission
-                        .as_ref()
-                        .and_then(|permission| {
-                            let index = id.strip_prefix("bcode-web/permission/")?.parse().ok()?;
-                            let mut dialog = PermissionDialogState::new(permission.clone());
-                            dialog.focus_action(index).then(|| dialog.focused_label())
-                        }),
+                    id if id.starts_with("bcode-web/permission/") => {
+                        match id.strip_prefix("bcode-web/permission/") {
+                            Some("confirm") => self
+                                .inner
+                                .permission
+                                .as_ref()
+                                .and_then(PermissionDialogState::confirmation_confirm_label),
+                            Some("cancel") => self
+                                .inner
+                                .permission
+                                .as_ref()
+                                .and_then(PermissionDialogState::confirmation_cancel_label),
+                            Some(rest) => self
+                                .inner
+                                .committed_permission
+                                .as_ref()
+                                .and_then(|permission| {
+                                    let index = rest.parse().ok()?;
+                                    let mut dialog = PermissionDialogState::new(permission.clone());
+                                    dialog.focus_action(index).then(|| dialog.focused_label())
+                                }),
+                            None => None,
+                        }
+                    }
                     _ => None,
                 };
                 serde_json::json!({
@@ -1776,23 +1796,49 @@ impl SurfaceState {
                 )))
                 .height(1),
             );
-            for index in 0..dialog.action_count() {
-                let mut candidate = dialog.clone();
-                candidate.focus_action(index);
-                // Scoped canonical CAS admits only complete batched decisions.
-                // Keep the shared labels/resolution; suppress unsupported choices.
-                if permission.batch.is_some() && !candidate.focused_batch() {
-                    continue;
+            if let Some(pending) = dialog.pending_decline() {
+                if let Some(prompt) = dialog.confirmation_prompt() {
+                    content = content.child(SizeBox::new(TextBlock::new(prompt)).height(1));
                 }
-                let mut state = self.permission_buttons[index].get();
-                state.set_focused(dialog.focused_action_index() == index);
-                state.set_disabled(self.permission_inflight);
-                self.permission_buttons[index].set(state);
+                let mut confirm_state = self.permission_buttons[0].get();
+                confirm_state.set_focused(pending.confirm_focused);
+                confirm_state.set_disabled(self.permission_inflight);
+                self.permission_buttons[0].set(confirm_state);
                 content = content.child(ButtonComponent::new(
-                    format!("bcode-web/permission/{index}"),
-                    candidate.focused_label(),
-                    &self.permission_buttons[index],
+                    "bcode-web/permission/confirm",
+                    dialog
+                        .confirmation_confirm_label()
+                        .unwrap_or("confirm deny"),
+                    &self.permission_buttons[0],
                 ));
+                let mut cancel_state = self.permission_buttons[1].get();
+                cancel_state.set_focused(!pending.confirm_focused);
+                cancel_state.set_disabled(self.permission_inflight);
+                self.permission_buttons[1].set(cancel_state);
+                content = content.child(ButtonComponent::new(
+                    "bcode-web/permission/cancel",
+                    dialog.confirmation_cancel_label().unwrap_or("cancel"),
+                    &self.permission_buttons[1],
+                ));
+            } else {
+                for index in 0..dialog.action_count().min(self.permission_buttons.len()) {
+                    let mut candidate = dialog.clone();
+                    candidate.focus_action(index);
+                    // Scoped canonical CAS admits only complete batched decisions.
+                    // Keep the shared labels/resolution; suppress unsupported choices.
+                    if permission.batch.is_some() && !candidate.focused_batch() {
+                        continue;
+                    }
+                    let mut state = self.permission_buttons[index].get();
+                    state.set_focused(dialog.focused_action_index() == index);
+                    state.set_disabled(self.permission_inflight);
+                    self.permission_buttons[index].set(state);
+                    content = content.child(ButtonComponent::new(
+                        format!("bcode-web/permission/{index}"),
+                        candidate.focused_label(),
+                        &self.permission_buttons[index],
+                    ));
+                }
             }
             content = content.flex(Flex::new(
                 1,
@@ -2156,12 +2202,29 @@ impl SurfaceState {
                 == self.committed_permission.as_ref()
         {
             let resolution = if route.is_activation() {
-                route
+                match route
                     .target
                     .as_ref()
                     .and_then(|id| id.as_str().strip_prefix("bcode-web/permission/"))
-                    .and_then(|index| index.parse::<usize>().ok())
-                    .and_then(|index| self.permission.as_mut()?.activate_action(index))
+                {
+                    Some("confirm") => self.permission.as_mut().and_then(|permission| {
+                        match permission.confirm_pending_decline() {
+                            PermissionDialogOutcome::Resolve(resolution) => Some(resolution),
+                            _ => None,
+                        }
+                    }),
+                    Some("cancel") => {
+                        if let Some(permission) = self.permission.as_mut() {
+                            let _ = permission.cancel_pending_decline();
+                        }
+                        None
+                    }
+                    Some(rest) => rest
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| self.permission.as_mut()?.activate_action(index)),
+                    None => None,
+                }
             } else {
                 None
             };
