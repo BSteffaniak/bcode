@@ -4,22 +4,51 @@
 //!
 //! * abort requests, the wall-time limit and passed step timeouts mark tasks;
 //! * cancellation intent (an abort mark, or a held non-`completed` outcome) cascades abort
-//!   marks down the ownership tree;
-//! * a `fail_fast` wait marks the rest of its tasks once one fails;
+//!   marks down the ownership tree, and asks for the abort of the live child runs the task
+//!   owns;
+//! * a `fail_fast` wait, and a spawned join group ([`JoinGroup`]), marks the rest of its tasks
+//!   once one fails; an `any` join group marks the rest once one completes;
 //! * a `completing` task becomes terminal once its owned work drained;
 //! * parked tasks wake on settled joins, delivered signals and deadlines, and abort-marked
 //!   parked tasks wake for their abort handler once their owned work drained.
 //!
-//! It is pure: the caller commits what it returns, so a crash between passes loses nothing.
+//! Owned work is the task's live child tasks and the live child runs admitted under it.
+//!
+//! It is pure: the caller commits what it returns, and then requests the child run aborts it
+//! asked for. Everything is derived from committed state, so a crash between passes loses
+//! nothing: the next pass, by this engine or the run's next owner, asks again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
-    CommitRecord, DocumentRecord, JoinPolicy, RunRecord, SignalKey, SignalRecord, SignalState,
-    TaskId, TaskOutcome, TaskRecord, TaskState, Timestamp, WakeReason,
+    CommitRecord, DocumentRecord, JoinPolicy, RunId, RunRecord, SignalKey, SignalRecord,
+    SignalState, TaskId, TaskOutcome, TaskRecord, TaskState, Timestamp, WakeReason,
 };
+use serde::{Deserialize, Serialize};
 
 use super::assemble::{Finalized, finalize};
+
+/// Document kind of a [`JoinGroup`].
+pub const JOIN_DOCUMENT_KIND: &str = "bcode.join";
+
+/// The join policy of tasks spawned together under a live task, kept as a document scoped to
+/// that task so the policy holds across restarts and whoever drives the run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinGroup {
+    /// How the group settles.
+    pub policy: JoinPolicy,
+    /// Its tasks.
+    pub tasks: Vec<TaskId>,
+}
+
+/// A live child run of the run, admitted under one of its tasks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRun {
+    /// The child run.
+    pub run: RunId,
+    /// The task that owns it.
+    pub owner: TaskId,
+}
 
 /// What a reconcile pass decided.
 #[derive(Debug, Default)]
@@ -32,9 +61,14 @@ pub struct Reconciled {
     pub tasks: BTreeMap<TaskId, TaskRecord>,
     /// The earliest deadline of a sleep that has not woken.
     pub next_wake: Option<Timestamp>,
+    /// Live child runs to abort, with the reason, once the records are committed.
+    pub run_aborts: BTreeMap<RunId, String>,
+    /// Tasks that own a live child run.
+    pub run_owners: BTreeSet<TaskId>,
 }
 
 /// Inputs of a reconcile pass.
+#[derive(Clone)]
 pub struct Input<'a> {
     pub run: &'a RunRecord,
     pub now: Timestamp,
@@ -44,6 +78,8 @@ pub struct Input<'a> {
     pub documents: Vec<DocumentRecord>,
     /// Abort requests: the task (the root when absent) and the reason.
     pub aborts: Vec<(Option<TaskId>, Option<String>)>,
+    /// The run's live child runs.
+    pub child_runs: Vec<ChildRun>,
 }
 
 struct Pass<'a> {
@@ -53,6 +89,8 @@ struct Pass<'a> {
     revisions: BTreeMap<TaskId, u64>,
     changed: BTreeSet<TaskId>,
     children: BTreeMap<TaskId, Vec<TaskId>>,
+    child_runs: BTreeMap<TaskId, Vec<RunId>>,
+    run_aborts: BTreeMap<RunId, String>,
     signals: BTreeMap<(TaskId, SignalKey), SignalRecord>,
     signal_writes: BTreeMap<(TaskId, SignalKey), SignalRecord>,
     documents: Vec<DocumentRecord>,
@@ -65,9 +103,20 @@ impl Pass<'_> {
     }
 
     fn children_live(&self, id: TaskId) -> bool {
-        self.children
-            .get(&id)
-            .is_some_and(|children| children.iter().any(|child| self.live(*child)))
+        self.child_runs.contains_key(&id)
+            || self
+                .children
+                .get(&id)
+                .is_some_and(|children| children.iter().any(|child| self.live(*child)))
+    }
+
+    /// Ask for the abort of every live child run `owner` owns.
+    fn abort_runs(&mut self, owner: TaskId, reason: &str) {
+        for run in self.child_runs.get(&owner).cloned().unwrap_or_default() {
+            self.run_aborts
+                .entry(run)
+                .or_insert_with(|| reason.to_owned());
+        }
     }
 
     fn has_intent(&self, id: TaskId) -> bool {
@@ -134,6 +183,53 @@ impl Pass<'_> {
             }
             for child in self.children.get(&owner).cloned().unwrap_or_default() {
                 progressed |= self.mark(child, Some("owner cancelled".into()));
+            }
+            self.abort_runs(owner, "owner cancelled");
+        }
+        // A child run whose owner already ended has no one left to wait for it.
+        let ended: Vec<TaskId> = self
+            .child_runs
+            .keys()
+            .copied()
+            .filter(|owner| !self.live(*owner))
+            .collect();
+        for owner in ended {
+            self.abort_runs(owner, "owner ended");
+        }
+        progressed
+    }
+
+    /// Settle spawned join groups: a failed member of a `fail_fast` group, or a completed
+    /// member of an `any` group, marks the rest.
+    fn join_groups(&mut self) -> bool {
+        let groups: Vec<JoinGroup> = self
+            .documents
+            .iter()
+            .filter(|document| document.kind == JOIN_DOCUMENT_KIND && !document.retired)
+            .filter_map(|document| serde_json::from_value(document.value.clone()).ok())
+            .collect();
+        let mut progressed = false;
+        for group in groups {
+            let outcomes: Vec<&TaskOutcome> = group
+                .tasks
+                .iter()
+                .filter_map(|id| self.tasks.get(id).and_then(|task| task.state.outcome()))
+                .collect();
+            let reason = match group.policy {
+                JoinPolicy::AllSettled => None,
+                JoinPolicy::FailFast => outcomes
+                    .iter()
+                    .any(|outcome| !outcome.is_completed())
+                    .then_some("sibling failed"),
+                JoinPolicy::Any => outcomes
+                    .iter()
+                    .any(|outcome| outcome.is_completed())
+                    .then_some("the any join settled"),
+            };
+            if let Some(reason) = reason {
+                for id in group.tasks {
+                    progressed |= self.mark(id, Some(reason.into()));
+                }
             }
         }
         progressed
@@ -340,6 +436,10 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
             children.entry(owner).or_default().push(task.id);
         }
     }
+    let mut child_runs: BTreeMap<TaskId, Vec<RunId>> = BTreeMap::new();
+    for child in input.child_runs {
+        child_runs.entry(child.owner).or_default().push(child.run);
+    }
     let mut pass = Pass {
         run: input.run,
         now: input.now,
@@ -355,6 +455,8 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
             .collect(),
         changed: BTreeSet::new(),
         children,
+        child_runs,
+        run_aborts: BTreeMap::new(),
         signals: input
             .signals
             .into_values()
@@ -376,7 +478,11 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
     pass.timeouts();
     let bound = pass.tasks.len() * 4 + 8;
     for _ in 0..bound {
-        let progressed = pass.cascade() | pass.fail_fast() | pass.finish_holds() | pass.wake();
+        let progressed = pass.cascade()
+            | pass.fail_fast()
+            | pass.join_groups()
+            | pass.finish_holds()
+            | pass.wake();
         if !progressed {
             break;
         }
@@ -413,5 +519,7 @@ pub fn reconcile(input: Input<'_>) -> Reconciled {
         deliveries: pass.finalized.deliveries,
         tasks: pass.tasks,
         next_wake,
+        run_aborts: pass.run_aborts,
+        run_owners: pass.child_runs.into_keys().collect(),
     }
 }

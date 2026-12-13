@@ -616,10 +616,16 @@ A session started by an `agent` step knows its run and step: the step commits th
 before the session starts, and the tools find the step through it. Inside a step:
 
 * `workflow.run` starts a **child run** of the step. It inherits the run's pinned policy, so
-  `max_depth` and `max_descendants` bound recursion through child runs.
+  `max_depth` and `max_descendants` bound recursion through child runs. The child run is
+  owned by the step: when the step's agent finishes, the step waits for the child run to end
+  before it reports its output, and aborting the step (or its run) aborts the child run
+  first, even when another daemon drives it.
 * `workflow.spawn` adds tasks owned by the step. They appear in the run's graph under the
-  step (`review/security`, `review/files[0]`). When the step's agent finishes, the step waits
-  for them to settle; aborting the step aborts them.
+  step (`review/security`, `review/files[0]`). The `join` is recorded with them and applied by
+  the engine, whether or not the tool still waits and across restarts: under `fail_fast` a
+  failed task aborts the rest, and under `any` a completed task does. When the step's agent
+  finishes, the step waits for them to settle before it reports its output; aborting the step
+  aborts them.
 * `workflow.signal` and `workflow.edit_plan` reach the runs of the step's call tree. Outside a
   workflow they reach the runs the calling session started.
 

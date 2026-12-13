@@ -66,8 +66,8 @@ pub use bcode_workflow_models as models;
 
 pub use crate::clock::{Clock, ManualClock, SystemClock};
 pub use crate::engine::{
-    EmittedEvent, Engine, EngineBuilder, EngineConfig, RunInspection, Spawned, SpawnedTask,
-    SpawnedWork, Submitted, TickReport,
+    EmittedEvent, Engine, EngineBuilder, EngineConfig, JOIN_DOCUMENT_KIND, JoinGroup,
+    RunInspection, Spawned, SpawnedTask, SpawnedWork, Submitted, TickReport,
 };
 pub use crate::error::{EngineError, Refusal, StorageError};
 pub use crate::expr::{

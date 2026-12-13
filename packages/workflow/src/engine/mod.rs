@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bcode_workflow_models::{
-    AdmissionLimits, OwnerId, PlanEdit, RunGraph, RunId, RunRecord, SignalDelivery, SignalKey,
-    Submission, TaskId, TaskRecord, TaskTree,
+    AdmissionLimits, JoinPolicy, OwnerId, PlanEdit, RunGraph, RunId, RunRecord, SignalDelivery,
+    SignalKey, Submission, TaskId, TaskRecord, TaskTree,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
@@ -24,6 +24,7 @@ use tokio::sync::{Mutex, watch};
 pub use self::admission::Submitted;
 use self::core::Core;
 pub use self::external::{Spawned, SpawnedTask, SpawnedWork};
+pub use self::reconcile::{JOIN_DOCUMENT_KIND, JoinGroup};
 pub use self::scheduler::TickReport;
 pub use self::triggers::EmittedEvent;
 use crate::clock::{Clock, SystemClock};
@@ -305,8 +306,10 @@ impl Engine {
     /// Add `tasks` as owned children of the live task `parent`, from outside the task's own
     /// phases (an agent step's session adding work while its task sleeps). The children run
     /// like any other task: the parent's `completing` hold waits for them, and aborting the
-    /// parent aborts them. Each child's step key is `<parent step key>/<key>`. Requires holding
-    /// the run's lease.
+    /// parent aborts them. `join` is committed with them and applied by the scheduler, so it
+    /// holds across restarts: under `fail_fast` a failed child aborts the rest, and under `any`
+    /// a completed child does. Each child's step key is `<parent step key>/<key>`. Requires
+    /// holding the run's lease.
     ///
     /// # Errors
     ///
@@ -320,13 +323,18 @@ impl Engine {
         run: &RunId,
         parent: TaskId,
         tasks: Vec<SpawnedTask>,
+        join: JoinPolicy,
     ) -> Result<Vec<Spawned>, EngineError> {
-        external::spawn_tasks(&self.core, run, parent, tasks).await
+        external::spawn_tasks(&self.core, run, parent, tasks, join).await
     }
 
     /// Admit `submission` as a child run of the live task `parent` of `run`. The child inherits
     /// the parent run's pinned policy, so its depth and descendant limits govern recursion. A
     /// submission whose idempotency key names an existing run returns it.
+    ///
+    /// The child run is owned work of `parent`: the parent's `completing` hold waits for it to
+    /// end, and aborting the parent (or its run) aborts the child run first, through an abort
+    /// request on the child's line that needs no lease, whichever engine drives the child.
     ///
     /// # Errors
     ///

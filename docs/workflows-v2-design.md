@@ -569,13 +569,27 @@ daemon against its hosted engine.
   (`Engine::submit_child`): it inherits the run's pinned policy, so `max_depth` and
   `max_descendants` govern recursion through runs. Elsewhere it admits a top-level run
   associated with the calling session.
+* **Child runs are owned work.** A run admitted under a task (`call` steps and
+  `Engine::submit_child` alike) is part of that task's ownership tree. The task's `completing`
+  hold waits for its live child runs, and cancellation intent on the task (an abort mark or a
+  held failure) asks for the abort of each live child run once the mark is committed: an
+  `AbortRequested` record on the child's own line, which needs no lease, so it reaches the
+  child whichever daemon drives it. The task's abort handler runs only after its child runs
+  ended, so abort stays bottom-up across runs. The request is derived from committed state on
+  every pass, so a crash between the mark and the request loses nothing: the run's next owner
+  asks again, and a repeated request is harmless. A child run whose owning task ended without
+  it is aborted the same way. Session detachment stays exempt: it changes only the
+  association.
 * **`workflow.spawn`** commits owned children under the caller's task from outside its phases
-  (`Engine::spawn_tasks`): `agent`, `call` and `map` tasks keyed `<step>/<key>`. The agent task
-  sleeps while its session works, so it does not itself wait on them; instead the tool waits
-  for the requested join (`all_settled`, `fail_fast`, `any`) and aborts the losers, and the
-  agent task's `completing` hold drains whatever is still running when its turn ends. Nesting
-  through spawn is bounded by `[tools] max_spawn_depth` and per-call size by
-  `max_spawn_tasks`, both configurable.
+  (`Engine::spawn_tasks`): `agent`, `call` and `map` tasks keyed `<step>/<key>`. The join
+  policy is committed with them as a task-scoped `bcode.join` document (`JoinGroup`), and the
+  scheduler applies it like a `fail_fast` wait: a failed member of a `fail_fast` group, or a
+  completed member of an `any` group, aborts the rest. The agent task sleeps while its session
+  works, so it does not itself wait on them; the tool only watches for the join, and the
+  agent task's `completing` hold keeps its outcome and output record back until the group
+  drained. All of it is committed state, so it survives a crash and restart. Nesting through
+  spawn is bounded by `[tools] max_spawn_depth` and per-call size by `max_spawn_tasks`, both
+  configurable.
 * **`workflow.signal`** and **`workflow.edit_plan`** address the runs of the caller's call tree,
   or the runs the calling session started.
 * **`workflow.context`** reads the caller's run by default: an overview with the step's input

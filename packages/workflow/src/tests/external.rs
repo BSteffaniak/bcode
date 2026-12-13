@@ -58,6 +58,7 @@ async fn spawned_tasks_run_under_their_parent_and_hold_its_end(backend: Backend)
             &run,
             hold.id,
             vec![fan_out("fan", vec![json!(1), json!(2)])],
+            JoinPolicy::AllSettled,
         )
         .await
         .expect("spawn");
@@ -65,7 +66,12 @@ async fn spawned_tasks_run_under_their_parent_and_hold_its_end(backend: Backend)
     assert_eq!(spawned[0].step_key, "hold/fan");
 
     let duplicate = engine
-        .spawn_tasks(&run, hold.id, vec![fan_out("fan", vec![json!(3)])])
+        .spawn_tasks(
+            &run,
+            hold.id,
+            vec![fan_out("fan", vec![json!(3)])],
+            JoinPolicy::AllSettled,
+        )
         .await
         .expect_err("the key is taken");
     assert!(
@@ -73,7 +79,12 @@ async fn spawned_tasks_run_under_their_parent_and_hold_its_end(backend: Backend)
         "{duplicate:?}"
     );
     let invalid = engine
-        .spawn_tasks(&run, hold.id, vec![fan_out("a/b", vec![])])
+        .spawn_tasks(
+            &run,
+            hold.id,
+            vec![fan_out("a/b", vec![])],
+            JoinPolicy::AllSettled,
+        )
         .await
         .expect_err("keys may not nest");
     assert!(matches!(invalid, EngineError::Invalid(_)), "{invalid:?}");
@@ -108,7 +119,12 @@ async fn spawned_tasks_run_under_their_parent_and_hold_its_end(backend: Backend)
     assert_eq!(result_of(&engine, &run).await, json!("done"));
 
     let ended = engine
-        .spawn_tasks(&run, hold.id, vec![fan_out("late", vec![json!(1)])])
+        .spawn_tasks(
+            &run,
+            hold.id,
+            vec![fan_out("late", vec![json!(1)])],
+            JoinPolicy::AllSettled,
+        )
         .await
         .expect_err("the parent ended");
     assert!(matches!(ended, EngineError::Refused(_)), "{ended:?}");
@@ -143,7 +159,7 @@ async fn aborting_the_parent_aborts_spawned_tasks(backend: Backend) {
         retry: None,
     };
     engine
-        .spawn_tasks(&run, hold.id, vec![child])
+        .spawn_tasks(&run, hold.id, vec![child], JoinPolicy::AllSettled)
         .await
         .expect("spawn");
     engine.run_until_idle().await.expect("children park");

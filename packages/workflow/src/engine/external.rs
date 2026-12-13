@@ -3,22 +3,28 @@
 //! An agent step's session runs while its task sleeps, so the work it adds cannot come from the
 //! task's own phase. These operations commit it on the task's behalf, under the run's lease:
 //!
-//! * [`spawn_tasks`] adds owned child tasks under a live task. They run like any other task;
-//!   when the parent finishes, its `completing` hold waits for them to drain, and aborting the
-//!   parent aborts them bottom-up.
+//! * [`spawn_tasks`] adds owned child tasks under a live task, with a join policy committed
+//!   beside them ([`JoinGroup`]). They run like any other task; the scheduler applies the join
+//!   policy (a failure under `fail_fast`, or a completion under `any`, aborts the rest), when the
+//!   parent finishes its `completing` hold waits for them to drain, and aborting the parent
+//!   aborts them bottom-up.
 //! * [`submit_child`] admits a run as a child of a live task, inheriting the parent run's
-//!   pinned policy, so the run's depth and descendant limits govern recursion.
+//!   pinned policy, so the run's depth and descendant limits govern recursion. The child run is
+//!   owned work of the task: the task's `completing` hold waits for it, and aborting the task
+//!   aborts the child run first.
 
 use std::collections::BTreeSet;
 
 use bcode_workflow_models::{
-    AgentStep, CommitRecord, DefinitionRef, MapStep, RetryPolicy, RunId, RunParent, Schema,
-    Submission, TaskId, TaskRecord, TaskState, step_key_problem,
+    AgentStep, CommitRecord, DefinitionRef, DocumentId, DocumentRecord, DocumentScope, JoinPolicy,
+    MapStep, RetryPolicy, RunId, RunParent, Schema, Submission, TaskId, TaskRecord, TaskState,
+    step_key_problem,
 };
 use serde_json::{Value, json};
 
 use super::admission::{self, Submitted};
 use super::core::Core;
+use super::reconcile::{JOIN_DOCUMENT_KIND, JoinGroup};
 use crate::error::{EngineError, Refusal};
 use crate::steps::scope::step_path;
 use crate::steps::{AGENT_KIND, CALL_KIND, MAP_KIND};
@@ -114,12 +120,14 @@ async fn live_parent(core: &Core, run: &RunId, task: TaskId) -> Result<TaskRecor
     Ok(parent)
 }
 
-/// Add `tasks` as owned children of the live `parent` task of `run`, in one commit.
+/// Add `tasks` as owned children of the live `parent` task of `run`, joined by `join`, in one
+/// commit.
 pub async fn spawn_tasks(
     core: &Core,
     run: &RunId,
     parent: TaskId,
     tasks: Vec<SpawnedTask>,
+    join: JoinPolicy,
 ) -> Result<Vec<Spawned>, EngineError> {
     if tasks.is_empty() {
         return Err(EngineError::Invalid("nothing to spawn".into()));
@@ -190,6 +198,20 @@ pub async fn spawn_tasks(
             revision: 1,
         })));
     }
+    let group = JoinGroup {
+        policy: join,
+        tasks: spawned.iter().map(|spawned| spawned.task).collect(),
+    };
+    records.push(CommitRecord::Document(DocumentRecord {
+        run_id: run.clone(),
+        id: DocumentId::new(format!("join/{}/{}", parent.0, group.tasks[0].0)),
+        scope: DocumentScope::Task { task: parent },
+        kind: JOIN_DOCUMENT_KIND.to_owned(),
+        version: 1,
+        value: serde_json::to_value(&group).unwrap_or(Value::Null),
+        retired: false,
+        revision: 1,
+    }));
     let outcome = core
         .commit(CommitBatch {
             run_id: run.clone(),
@@ -260,7 +282,19 @@ pub async fn submit_child(
     admission.run.working_directory = working_directory;
     admission.max_descendants = parent_run.policy.limits.max_descendants;
     match admission::store(core, admission).await? {
-        AdmitOutcome::Admitted(run) => Ok(Submitted { run, created: true }),
+        AdmitOutcome::Admitted(child) => {
+            // The parent may have ended or been aborted while the child was admitted. Its
+            // owner then aborts the child on its next pass; asking here as well spares the
+            // child from starting work no one will wait for.
+            if live_parent(core, run, parent).await.is_err() {
+                let _ = admission::request_abort(core, &child.id, None, Some("owner ended".into()))
+                    .await;
+            }
+            Ok(Submitted {
+                run: child,
+                created: true,
+            })
+        }
         AdmitOutcome::Existing(run) => Ok(Submitted {
             run,
             created: false,

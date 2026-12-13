@@ -1,7 +1,8 @@
 //! Turning a task's described writes into one commit batch.
 //!
 //! The rules here apply to every transition a task makes, whether it commits for itself or the
-//! scheduler writes it: a terminal outcome is held as `completing` while owned work is live,
+//! scheduler writes it: a terminal outcome is held as `completing` while owned work (child
+//! tasks and child runs) is live,
 //! and the final terminal record retires task documents, writes the step's output record and,
 //! for a root task, ends the run and notifies a calling task.
 
@@ -296,7 +297,12 @@ async fn transition(
                     .children(run_id, current.id)
                     .await?
                     .iter()
-                    .any(TaskRecord::is_live);
+                    .any(TaskRecord::is_live)
+                || core
+                    .live_child_runs(&owned.run)
+                    .await?
+                    .iter()
+                    .any(|child| child.owner == current.id);
             record.restarts = 0;
             if live_children {
                 hold(record, outcome);

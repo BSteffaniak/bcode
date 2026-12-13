@@ -699,7 +699,7 @@ impl Context<'_> {
         }
         let spawned = self
             .engine()
-            .spawn_tasks(caller.run_id(), caller.task_id(), tasks)
+            .spawn_tasks(caller.run_id(), caller.task_id(), tasks, args.join)
             .await?;
         let ids: Vec<TaskId> = spawned.iter().map(|spawned| spawned.task).collect();
         let waited = if args.wait {
@@ -743,7 +743,8 @@ impl Context<'_> {
             .collect())
     }
 
-    /// Wait for `ids` to satisfy `join`, aborting the rest once it does; whether it did.
+    /// Wait for `ids` to satisfy `join`; whether they did. The engine applies the join itself
+    /// (it aborts the rest once a `fail_fast` or `any` join settles), so this only watches.
     async fn wait_for_join(
         &self,
         run: &RunId,
@@ -755,16 +756,6 @@ impl Context<'_> {
         loop {
             let tasks = self.task_records(run, ids).await?;
             if join_done(join, &tasks) {
-                for task in tasks.iter().filter(|task| task.is_live()) {
-                    let _ = self
-                        .engine()
-                        .abort_task(
-                            run,
-                            task.id,
-                            Some(format!("the {} join settled", join_name(join))),
-                        )
-                        .await;
-                }
                 return Ok(true);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1050,14 +1041,6 @@ fn overview(
         });
     }
     overview
-}
-
-const fn join_name(join: JoinPolicy) -> &'static str {
-    match join {
-        JoinPolicy::AllSettled => "all_settled",
-        JoinPolicy::FailFast => "fail_fast",
-        JoinPolicy::Any => "any",
-    }
 }
 
 /// The model-facing result of a run: status, output or error, and its steps' statuses.

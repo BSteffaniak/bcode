@@ -9,10 +9,11 @@ use bcode_workflow_models::{
     TaskOutcome, TaskRecord, TaskState, TaskStatus, Timestamp,
 };
 
+use super::admission;
 use super::assemble::{finalize, hold};
 use super::core::{Core, OwnedRun};
 use super::invocation::{Invocation, invoke};
-use super::reconcile::{Input, reconcile};
+use super::reconcile::{Input, Reconciled, reconcile};
 use crate::error::{EngineError, Refusal};
 use crate::registry::{Blocked, TaskKind};
 use crate::storage::{Authority, CommitBatch, CommitOutcome, LeaseOutcome, RunQuery};
@@ -204,11 +205,21 @@ pub async fn acquire(core: &Arc<Core>, run_id: &RunId) -> Result<bool, EngineErr
     let mut records = Vec::new();
     let mut deliveries = Vec::new();
     let documents = core.storage.documents(run_id).await?;
+    let recovering = snapshot
+        .tasks
+        .iter()
+        .any(|task| matches!(task.state, TaskState::Running { .. }));
+    let child_runs = if recovering {
+        core.live_child_runs(&snapshot.run).await?
+    } else {
+        Vec::new()
+    };
     let live_children = |id| {
-        snapshot
-            .tasks
-            .iter()
-            .any(|task| task.owner == Some(id) && task.is_live())
+        child_runs.iter().any(|child| child.owner == id)
+            || snapshot
+                .tasks
+                .iter()
+                .any(|task| task.owner == Some(id) && task.is_live())
     };
     for task in &snapshot.tasks {
         let TaskState::Running { checkpoint, wake } = &task.state else {
@@ -322,22 +333,34 @@ async fn reconcile_run(
         }
     }
     let documents = core.storage.documents(&run_id).await?;
-    let reconciled = reconcile(Input {
+    let input = Input {
         run: &snapshot.run,
         now: core.clock.now(),
         tasks: snapshot.tasks,
         signals,
         documents,
         aborts,
-    });
+        child_runs: Vec::new(),
+    };
+    let draining = input.tasks.iter().any(owns_or_drains);
+    let mut reconciled = reconcile(input.clone());
+    if draining || reconciled.tasks.values().any(owns_or_drains) {
+        let child_runs = core.live_child_runs(&snapshot.run).await?;
+        if !child_runs.is_empty() {
+            reconciled = reconcile(Input {
+                child_runs,
+                ..input
+            });
+        }
+    }
     if !reconciled.records.is_empty() {
         let outcome = core
             .commit(CommitBatch {
                 run_id: run_id.clone(),
                 authority: Authority::Lease(owned.lease.clone()),
                 preconditions: Vec::new(),
-                records: reconciled.records,
-                deliveries: reconciled.deliveries,
+                records: std::mem::take(&mut reconciled.records),
+                deliveries: std::mem::take(&mut reconciled.deliveries),
                 at: core.clock.now(),
             })
             .await?;
@@ -353,11 +376,15 @@ async fn reconcile_run(
             }
         }
     }
+    request_child_aborts(core, &owned, &reconciled).await?;
     let mut live_children = BTreeMap::new();
     for task in reconciled.tasks.values() {
         if let Some(owner) = task.owner {
             *live_children.entry(owner).or_insert(false) |= task.is_live();
         }
+    }
+    for owner in &reconciled.run_owners {
+        live_children.insert(*owner, true);
     }
     let pending = reconciled
         .tasks
@@ -372,6 +399,36 @@ async fn reconcile_run(
         },
         reconciled.next_wake,
     )))
+}
+
+/// Whether `task`'s live child runs matter to a pass: it is being aborted, or it holds its
+/// outcome while owned work drains. Only then are the run's child runs read.
+const fn owns_or_drains(task: &TaskRecord) -> bool {
+    task.is_live() && (task.abort_requested || matches!(task.state, TaskState::Completing { .. }))
+}
+
+/// Append the abort requests of a committed pass to its child runs' lines. A child run needs no
+/// lease for this, so its abort reaches it whichever engine drives it. Each request is sent once
+/// per lease held; a restarted owner derives and sends it again, which the child ignores.
+async fn request_child_aborts(
+    core: &Core,
+    owned: &OwnedRun,
+    reconciled: &Reconciled,
+) -> Result<(), EngineError> {
+    for (child, reason) in &reconciled.run_aborts {
+        if !owned.note_child_abort(child) {
+            continue;
+        }
+        match admission::request_abort(core, child, None, Some(reason.clone())).await {
+            Ok(()) | Err(EngineError::RunNotFound(_) | EngineError::Refused(Refusal::RunEnded)) => {
+            }
+            Err(error) => {
+                owned.forget_child_abort(child);
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 enum Resolution {
