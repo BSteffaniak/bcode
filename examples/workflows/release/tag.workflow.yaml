@@ -12,6 +12,7 @@ steps:
   - key: tag
     kind: shell.exec
     needs: verify
-    input: "{'version': input.version}"
-    config: {command: git tag}
+    # The command reads the version from the environment the step input sets.
+    input: "{'env': {'VERSION': input.version}}"
+    config: {command: 'git tag "$VERSION"'}
 output_from: "{'tagged': input.version}"

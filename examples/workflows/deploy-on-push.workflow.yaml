@@ -16,11 +16,12 @@ triggers:
 steps:
   - key: build
     kind: shell.exec
-    input: "{'ref': input.ref}"
-    config: {command: ./build}
+    # The commands read the ref from the environment the step input sets.
+    input: "{'env': {'REF': input.ref}}"
+    config: {command: './build "$REF"'}
   - key: deploy
     kind: shell.exec
     needs: build
-    input: "{'ref': input.ref}"
-    config: {command: ./deploy}
+    input: "{'env': {'REF': input.ref}}"
+    config: {command: './deploy "$REF"'}
 output_from: "{'deployed': input.ref}"

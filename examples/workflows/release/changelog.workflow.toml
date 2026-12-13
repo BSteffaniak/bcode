@@ -9,8 +9,9 @@ properties = { since = { type = "string" } }
 [[steps]]
 key = "log"
 kind = "shell.exec"
-input = "{'since': has(params.since) ? params.since : 'HEAD~20'}"
-config = { command = "git log --oneline" }
+# The command reads the start of the range from the environment the step input sets.
+input = "{'env': {'SINCE': has(params.since) ? params.since : 'HEAD~20'}}"
+config = { command = 'git log --oneline "$SINCE..HEAD"' }
 
 [[steps]]
 key = "draft"

@@ -45,8 +45,8 @@ export default async function (wf) {
         },
         join: "all_settled",
         concurrency: 4,
+        key: "reviews",
       },
-      { key: "reviews" },
     ),
     wf.agent({
       key: "risks",
