@@ -2612,19 +2612,26 @@ dependencies = [
 name = "bcode_git_plugin"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "async-trait",
  "bcode_config",
  "bcode_forge",
  "bcode_forge_models",
+ "bcode_git",
+ "bcode_git_live",
  "bcode_git_ui",
  "bcode_plugin_sdk",
  "bcode_tool",
  "bcode_tui_components",
+ "bcode_workflow",
+ "bcode_workflow_models",
  "bmux_tui",
  "clap",
+ "globset",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

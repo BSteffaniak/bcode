@@ -14,6 +14,13 @@ description  = "Discloses the user's configured Git hooks so agents treat hook-d
 interface_id = "bcode.prompt-contribution/v1"
 name         = "Git Hook Disclosure"
 
+# Workflow trigger kinds: git.ref, git.commit and fs.change. Polls wait on live change
+# detection, so the plugin serves calls concurrently.
+[[services]]
+description  = "Workflow triggers on ref moves, new commits and file changes"
+interface_id = "bcode.workflow-trigger/v1"
+name         = "Git Workflow Triggers"
+
 [[visual_adapters]]
 artifact_schema    = "bcode.git.clone_request"
 id                 = "git-clone-request-card"
@@ -54,8 +61,7 @@ name    = "bcode.git.show_destination"
 type    = "bool"
 
 [concurrency]
-max  = 2
-type = "limited"
+type = "concurrent"
 
 [runtime]
 abi_version = 5

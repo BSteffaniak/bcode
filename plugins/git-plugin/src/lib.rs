@@ -7,6 +7,7 @@ mod cli;
 #[cfg(feature = "tui")]
 mod git_tui;
 mod hook_disclosure;
+mod triggers;
 
 use bcode_forge_models::RepositoryRef;
 use bcode_plugin_sdk::prelude::*;
@@ -14,6 +15,7 @@ use bcode_tool::{
     ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
     ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
+use bcode_workflow_models::contract::TRIGGER_INTERFACE_ID;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -24,9 +26,26 @@ const GIT_PLUGIN_ID: &str = "bcode.git";
 const GIT_CLONE_REQUEST_SCHEMA: &str = "bcode.git.clone_request";
 const GIT_CLONE_RESULT_SCHEMA: &str = "bcode.git.clone_result";
 
-/// Git access plugin.
-#[derive(Default)]
-pub struct GitPlugin;
+/// Git access plugin: repository tools, and the `git.ref`, `git.commit` and `fs.change`
+/// workflow trigger kinds.
+#[derive(Debug, Default)]
+pub struct GitPlugin {
+    watchers: triggers::Watchers,
+}
+
+impl GitPlugin {
+    fn respond(&self, context: &NativeServiceContext) -> ServiceResponse {
+        match context.request.interface_id.as_str() {
+            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(context),
+            TRIGGER_INTERFACE_ID => triggers::invoke(&self.watchers, context),
+            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => hook_disclosure::invoke(context),
+            _ => ServiceResponse::error(
+                "unsupported_interface",
+                "unsupported Git plugin service interface",
+            ),
+        }
+    }
+}
 
 impl RustPlugin for GitPlugin {
     fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
@@ -34,16 +53,13 @@ impl RustPlugin for GitPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(&context),
-            bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => {
-                hook_disclosure::invoke(&context)
-            }
-            _ => ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported Git plugin service interface",
-            ),
-        }
+        self.respond(&context)
+    }
+}
+
+impl ConcurrentRustPlugin for GitPlugin {
+    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+        self.respond(&context)
     }
 }
 
@@ -618,7 +634,7 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 }
 
 // Identity and service declarations come from the embedded manifest only.
-bcode_plugin_sdk::define_plugin!(serial GitPlugin, include_str!("../bcode-plugin.toml"));
+bcode_plugin_sdk::define_plugin!(concurrent GitPlugin, include_str!("../bcode-plugin.toml"));
 
 fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
     let registrations = bcode_plugin_sdk::definition::ProductRegistrations::default();
