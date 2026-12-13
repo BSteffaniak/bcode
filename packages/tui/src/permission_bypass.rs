@@ -2,8 +2,11 @@
 //!
 //! * **The session's mode is the daemon's.** The app shows the mode the daemon reports for
 //!   the attached session (read when it attaches, then from live events) and turns sent from
-//!   here carry it. A launch with `--yolo` steps each session it creates or opens into bypass
-//!   once; stepping out of one is not undone by switching back to it.
+//!   here carry it. A launch with `--yolo` keeps each session it creates or opens in bypass:
+//!   it steps the session in whenever it attaches or resynchronizes (the daemon holds the mode
+//!   in memory, so a daemon restart or a recovered managed session loses it), and retries a
+//!   step in that failed. Only `/yolo off` in this launch takes a session out for good;
+//!   `/yolo on` puts it back under the launch's bypass.
 //! * **Confirmation.** The first step into bypass of a launch asks first (`/yolo` again
 //!   confirms) unless the user chose `/yolo always`, which is remembered in the state
 //!   directory ([`bcode_config::bypass_confirmation`]).
@@ -55,8 +58,11 @@ pub struct BypassLaunchState {
     confirmed: bool,
     /// The confirmation was shown; the next step in confirms it.
     asked: bool,
-    /// Sessions this launch stepped into bypass because it started with `--yolo`.
-    started: BTreeSet<SessionId>,
+    /// Sessions the user stepped out of bypass in this launch (`/yolo off`); a `--yolo`
+    /// launch leaves them out.
+    stepped_out: BTreeSet<SessionId>,
+    /// After a failed step in, when the launch may try again.
+    retry_not_before: Option<std::time::Instant>,
     /// The session whose mode the app was last brought up to date with.
     synced: Option<SessionId>,
     /// Where the choice not to be asked again is kept; the state directory's when `None`.
@@ -106,9 +112,16 @@ pub fn reconcile(
     if state.synced == Some(session_id) {
         return;
     }
+    if state
+        .retry_not_before
+        .is_some_and(|at| std::time::Instant::now() < at)
+    {
+        return;
+    }
+    state.retry_not_before = None;
     state.synced = Some(session_id);
     let set = (settings.launch_options().permission_mode == TurnPermissionMode::Bypass
-        && state.started.insert(session_id))
+        && !state.stepped_out.contains(&session_id))
     .then_some(TurnPermissionMode::Bypass);
     chat.start_effect(TuiEffect::PermissionMode { session_id, set });
 }
@@ -126,6 +139,7 @@ pub fn request(state: &mut BypassLaunchState, chat: &mut ActiveChat, request: By
         .unwrap_or_else(|| chat.app.permission_mode() != TurnPermissionMode::Bypass);
     if !on {
         state.asked = false;
+        state.stepped_out.insert(session_id);
         chat.start_effect(TuiEffect::PermissionMode {
             session_id,
             set: Some(TurnPermissionMode::Enforce),
@@ -155,11 +169,15 @@ pub fn request(state: &mut BypassLaunchState, chat: &mut ActiveChat, request: By
         state.confirmed = true;
     }
     state.asked = false;
+    state.stepped_out.remove(&session_id);
     chat.start_effect(TuiEffect::PermissionMode {
         session_id,
         set: Some(TurnPermissionMode::Bypass),
     });
 }
+
+/// How long a launch waits before stepping a session in again after a failed attempt.
+const RETRY_AFTER_FAILED_STEP_IN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// What the confirmation says.
 const CONFIRMATION: &str = "**Permission bypass** lets this session's tools run without \
@@ -167,8 +185,10 @@ asking: commands, file writes and edits, and every other tool its agent offers, 
 out with `/yolo off`. Path confinement, read-only limits and tool availability still apply.\n\n\
 Run `/yolo` again to step in, or `/yolo always` to step in and not be asked again.";
 
-/// Apply a read or set of the session's mode.
+/// Apply a read or set of the session's mode. A step in that failed is tried again shortly
+/// (the session may still be opening or recovering), unless the user has stepped it out since.
 pub fn apply_result(
+    state: &mut BypassLaunchState,
     chat: &mut ActiveChat,
     settings: &TuiRuntimeSettings,
     session_id: SessionId,
@@ -182,6 +202,11 @@ pub fn apply_result(
                 chat.app.push_ephemeral_system_markdown(format!(
                     "Permission bypass unavailable: {error}"
                 ));
+            }
+            if set == Some(TurnPermissionMode::Bypass) && state.synced == Some(session_id) {
+                state.synced = None;
+                state.retry_not_before =
+                    Some(std::time::Instant::now() + RETRY_AFTER_FAILED_STEP_IN);
             }
             return;
         }

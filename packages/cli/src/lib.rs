@@ -974,10 +974,15 @@ async fn handle_new_cli_session(
 
 async fn route_cli_startup(cli: &Cli) -> Result<bool, CliError> {
     if cli.onboard {
-        startup::advanced(cli.no_credential_discovery).await?;
+        startup::advanced(cli.no_credential_discovery, cli.launch_options()).await?;
         return Ok(true);
     }
-    Ok(cli.command.is_none() && Box::pin(startup::route(cli.no_credential_discovery)).await?)
+    Ok(cli.command.is_none()
+        && Box::pin(startup::route(
+            cli.no_credential_discovery,
+            cli.launch_options(),
+        ))
+        .await?)
 }
 
 async fn handle_cli(cli: Cli) -> Result<(), CliError> {
@@ -4500,6 +4505,8 @@ async fn handle_onboard_flags(
         experience_mode,
         secure_import_env,
         no_credential_discovery,
+        // The `onboard` subcommand does not take execution-mode flags.
+        launch: bcode_tui::TuiLaunchOptions::default(),
     }))
     .await
 }
@@ -4545,6 +4552,8 @@ struct OnboardOptions {
     experience_mode: OnboardExperienceMode,
     secure_import_env: Option<String>,
     no_credential_discovery: bool,
+    /// Launch-scoped turn defaults (such as `--yolo`) for the session onboarding starts.
+    launch: bcode_tui::TuiLaunchOptions,
 }
 
 fn import_onboarding_env_credential(
@@ -4774,7 +4783,10 @@ async fn handle_onboard_launch_in_shell(
         && options.launch_mode == OnboardLaunchMode::LaunchWhenReady
     {
         Box::pin(start_validated_onboarding_session_in_shell(
-            shell, store, now_ms,
+            shell,
+            store,
+            now_ms,
+            options.launch,
         ))
         .await?;
     }
@@ -4785,6 +4797,7 @@ async fn start_validated_onboarding_session_in_shell(
     shell: &mut bcode_tui::TerminalShell,
     store: &bcode_settings::SettingsStore,
     now_ms: u64,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     credential_setup::validate_launch_selection()?;
     // Model validation is local configuration validation, not a paid request.
@@ -4821,12 +4834,7 @@ async fn start_validated_onboarding_session_in_shell(
         return Ok(());
     }
     store.complete_onboarding(now_ms)?;
-    Box::pin(run_new_session_tui_in_shell(
-        shell,
-        None,
-        bcode_tui::TuiLaunchOptions::default(),
-    ))
-    .await
+    Box::pin(run_new_session_tui_in_shell(shell, None, launch)).await
 }
 
 fn onboard_section_from_str(value: &str) -> Option<bcode_settings::SetupSectionId> {

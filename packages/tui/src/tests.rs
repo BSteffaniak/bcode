@@ -260,7 +260,7 @@ fn yolo_confirms_once_then_steps_the_session_in_and_off_steps_it_out() {
 }
 
 #[test]
-fn a_yolo_launch_steps_each_attached_session_in_once_and_reads_it_again_after_a_resync() {
+fn a_yolo_launch_keeps_attached_sessions_in_bypass_unless_stepped_out_here() {
     let settings = crate::chat_loop::TuiRuntimeSettings::bootstrap(".".into(), &[])
         .with_launch_options(crate::TuiLaunchOptions {
             permission_mode: TurnPermissionMode::Bypass,
@@ -275,14 +275,64 @@ fn a_yolo_launch_steps_each_attached_session_in_once_and_reads_it_again_after_a_
             .contains_permission_mode(first, Some(TurnPermissionMode::Bypass))
     );
 
-    // Nothing more while the same session stays attached; after a resync it is only read, so a
-    // session stepped out of bypass stays out.
+    // Nothing more while the same session stays attached.
     chat.pending_effects = crate::effects::TuiEffectQueue::default();
     crate::permission_bypass::reconcile(&mut state, &mut chat, &settings);
     assert!(!chat.pending_effects.contains_permission_mode(first, None));
+    assert!(
+        !chat
+            .pending_effects
+            .contains_permission_mode(first, Some(TurnPermissionMode::Bypass))
+    );
+
+    // The daemon keeps the mode in memory: after a resync (a restarted daemon, a recovered
+    // managed session) the launch steps the session in again.
+    state.resynced();
+    crate::permission_bypass::reconcile(&mut state, &mut chat, &settings);
+    assert!(
+        chat.pending_effects
+            .contains_permission_mode(first, Some(TurnPermissionMode::Bypass))
+    );
+
+    // A step in that failed (the session was still opening) is tried again shortly, not never.
+    chat.pending_effects = crate::effects::TuiEffectQueue::default();
+    crate::permission_bypass::apply_result(
+        &mut state,
+        &mut chat,
+        &settings,
+        first,
+        Some(TurnPermissionMode::Bypass),
+        Err(bcode_client::ClientError::Protocol(
+            "session is opening".into(),
+        )),
+    );
+    crate::permission_bypass::reconcile(&mut state, &mut chat, &settings);
+    assert!(
+        !chat
+            .pending_effects
+            .contains_permission_mode(first, Some(TurnPermissionMode::Bypass)),
+        "the retry waits briefly instead of hammering the daemon"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    crate::permission_bypass::reconcile(&mut state, &mut chat, &settings);
+    assert!(
+        chat.pending_effects
+            .contains_permission_mode(first, Some(TurnPermissionMode::Bypass))
+    );
+
+    // `/yolo off` in this launch takes the session out for good: a resync only reads it.
+    chat.pending_effects = crate::effects::TuiEffectQueue::default();
+    let off = crate::permission_bypass::BypassRequest::parse(&["off"]).unwrap();
+    crate::permission_bypass::request(&mut state, &mut chat, off);
+    chat.pending_effects = crate::effects::TuiEffectQueue::default();
     state.resynced();
     crate::permission_bypass::reconcile(&mut state, &mut chat, &settings);
     assert!(chat.pending_effects.contains_permission_mode(first, None));
+    assert!(
+        !chat
+            .pending_effects
+            .contains_permission_mode(first, Some(TurnPermissionMode::Bypass))
+    );
 
     // Another session the launch opens is stepped in too.
     let second = SessionId::new();

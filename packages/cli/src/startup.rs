@@ -14,10 +14,13 @@ const fn interactive_startup(terminal: bool, ci: bool, opted_out: bool) -> bool 
     terminal && !ci && !opted_out
 }
 
-pub async fn advanced(no_discovery: bool) -> Result<(), CliError> {
+pub async fn advanced(
+    no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
+) -> Result<(), CliError> {
     {
         let mut shell = bcode_tui::TerminalShell::enter()?;
-        let result = advanced_in_shell(&mut shell, no_discovery).await;
+        let result = advanced_in_shell(&mut shell, no_discovery, launch).await;
         if let Err(error) = result {
             let message = launch_recovery_message(Some(&error));
             let _ = shell.show_error_without_retry(&message).await?;
@@ -30,11 +33,13 @@ pub async fn advanced(no_discovery: bool) -> Result<(), CliError> {
 async fn advanced_in_shell(
     shell: &mut bcode_tui::TerminalShell,
     no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     Box::pin(super::handle_onboard_command_in_shell(
         shell,
         &super::OnboardOptions {
             no_credential_discovery: no_discovery,
+            launch,
             ..super::OnboardOptions::default()
         },
     ))
@@ -49,7 +54,10 @@ pub fn check_model_launch(config: &BcodeConfig) -> Result<(), CliError> {
         .map_err(|message| CliError::InvalidArguments(message.to_owned()))
 }
 
-pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
+pub async fn route(
+    no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
+) -> Result<bool, CliError> {
     let config = bcode_config::load_config()?;
     if config.execution.default_selection.is_none() {
         check_model_launch(&config)?;
@@ -75,7 +83,13 @@ pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
     {
         let mut shell = bcode_tui::TerminalShell::enter()?;
         let backend = if should_route_backends(&config, readiness.is_ok()) {
-            Box::pin(route_backend_selection(&host, &mut shell, no_discovery)).await
+            Box::pin(route_backend_selection(
+                &host,
+                &mut shell,
+                no_discovery,
+                launch,
+            ))
+            .await
         } else {
             Ok(false)
         };
@@ -123,8 +137,11 @@ pub async fn route(no_discovery: bool) -> Result<bool, CliError> {
             remembered.is_ok(),
             route,
             &choices,
-            explicit_selection,
-            no_discovery,
+            JourneyLaunch {
+                explicit_selection,
+                no_discovery,
+                launch,
+            },
         )
         .await;
         shell.finish()?;
@@ -243,6 +260,7 @@ async fn route_backend_selection(
     host: &bcode_plugin::PluginHost,
     shell: &mut bcode_tui::TerminalShell,
     no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<bool, CliError> {
     let config = bcode_config::load_config()?;
     if let Some(preference) = &config.execution.default_selection
@@ -257,6 +275,7 @@ async fn route_backend_selection(
             preference.model_id.clone(),
             None,
             None,
+            launch,
         )
         .await?;
         return Ok(true);
@@ -276,7 +295,7 @@ async fn route_backend_selection(
     if catalog.instances.is_empty() && config.execution.default_selection.is_none() {
         // Reached only without a usable or explicitly selected provider; native setup
         // offers provider connections explicitly rather than preempting one.
-        return Box::pin(native_setup::run(shell, no_discovery)).await;
+        return Box::pin(native_setup::run(shell, no_discovery, launch)).await;
     }
     let remembered = config
         .execution
@@ -307,7 +326,7 @@ async fn route_backend_selection(
                 client.discover_execution_catalog(selected_request).await.map_err(bcode_tui::TuiError::from)
             })).await?;
             if let Some(inventory) = inventory {
-                Box::pin(launch_execution_choice(host, shell, &catalog, &inventory.models, selection, false)).await?;
+                Box::pin(launch_execution_choice(host, shell, &catalog, &inventory.models, selection, false, launch)).await?;
             }
             return Ok(true);
         }
@@ -323,11 +342,11 @@ async fn route_backend_selection(
         };
         match Box::pin(bcode_tui::run_model_switcher_in_shell(shell, current, None)).await? {
             bcode_tui::SwitcherExit::Chose(choice) => {
-                Box::pin(launch_switcher_choice(host, shell, *choice)).await?;
+                Box::pin(launch_switcher_choice(host, shell, *choice, launch)).await?;
                 Ok(true)
             }
             bcode_tui::SwitcherExit::Setup => {
-                Box::pin(native_setup::run(shell, no_discovery)).await?;
+                Box::pin(native_setup::run(shell, no_discovery, launch)).await?;
                 Ok(true)
             }
             bcode_tui::SwitcherExit::Close => Ok(true),
@@ -347,6 +366,7 @@ async fn launch_switcher_choice(
     host: &bcode_plugin::PluginHost,
     shell: &mut bcode_tui::TerminalShell,
     choice: bcode_tui::model_switcher::Choice,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     let model = choice.entry.model.clone();
     if let bcode_model::execution::ExecutionRoute::ModelProvider { provider_plugin_id } =
@@ -364,6 +384,7 @@ async fn launch_switcher_choice(
             model.model.model_id.clone(),
             binding,
             choice.effort,
+            launch,
         )
         .await;
     }
@@ -386,6 +407,7 @@ async fn launch_switcher_choice(
         std::slice::from_ref(&model),
         selection,
         true,
+        launch,
     ))
     .await
 }
@@ -397,6 +419,7 @@ async fn launch_execution_choice(
     entries: &[bcode_model::execution::ExecutionModel],
     selection: bcode_model::execution::ExecutionModelSelection,
     review_preference: bool,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     match selection.route.clone() {
         Some(bcode_model::execution::ExecutionRoute::ManagedHarness { instance_id, .. }) => {
@@ -430,7 +453,13 @@ async fn launch_execution_choice(
             {
                 return Ok(());
             }
-            Box::pin(launch_selected_managed(shell, prepared.instance, selection)).await
+            Box::pin(launch_selected_managed(
+                shell,
+                prepared.instance,
+                selection,
+                launch,
+            ))
+            .await
         }
         Some(bcode_model::execution::ExecutionRoute::ModelProvider { provider_plugin_id }) => {
             if review_preference
@@ -439,7 +468,15 @@ async fn launch_execution_choice(
                 return Ok(());
             }
             // Ordinary provider selection/readiness remains owned by the existing client path.
-            launch_provider_model(shell, provider_plugin_id, selection.model_id, None, None).await
+            launch_provider_model(
+                shell,
+                provider_plugin_id,
+                selection.model_id,
+                None,
+                None,
+                launch,
+            )
+            .await
         }
         None => Err(CliError::InvalidArguments(
             "An exact execution route is required".into(),
@@ -539,6 +576,7 @@ async fn launch_selected_managed(
     shell: &mut bcode_tui::TerminalShell,
     instance: bcode_harness_models::HarnessInstance,
     selection: bcode_model::execution::ExecutionModelSelection,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     let cwd = std::fs::canonicalize(std::env::current_dir()?)?;
     let session_id = bcode_session_models::SessionId::new();
@@ -580,7 +618,7 @@ async fn launch_selected_managed(
                 bcode_client::ManagedSessionClient::default_endpoint(),
                 target,
                 &super::static_bundled_plugins(),
-                bcode_tui::TuiLaunchOptions::default(),
+                launch,
             )
             .await?;
     }
@@ -593,6 +631,7 @@ async fn launch_provider_model(
     model: String,
     connection: Option<String>,
     effort: Option<String>,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     let session = Box::pin(shell.wait("Starting your session", async {
         super::ensure_server_running()
@@ -615,11 +654,7 @@ async fn launch_provider_model(
         && let Some(session) = session
     {
         shell
-            .run_chat(
-                Some(session.id),
-                &super::static_bundled_plugins(),
-                bcode_tui::TuiLaunchOptions::default(),
-            )
+            .run_chat(Some(session.id), &super::static_bundled_plugins(), launch)
             .await?;
     }
     Ok(())
@@ -699,6 +734,15 @@ async fn confirm_execution_preference(
     }
 }
 
+/// How the quick onboarding journey launches the session it ends in.
+#[derive(Debug, Clone, Copy)]
+struct JourneyLaunch {
+    explicit_selection: bool,
+    no_discovery: bool,
+    /// Launch-scoped turn defaults (such as `--yolo`) for the session it starts.
+    launch: bcode_tui::TuiLaunchOptions,
+}
+
 async fn run_startup_journey(
     shell: &mut bcode_tui::TerminalShell,
     mut input: bcode_tui::QuickOnboardingInput,
@@ -708,9 +752,13 @@ async fn run_startup_journey(
         bcode_config::startup::StartupSelection,
         StartupAuthCandidate,
     )],
-    explicit_selection: bool,
-    no_discovery: bool,
+    journey: JourneyLaunch,
 ) -> Result<(), CliError> {
+    let JourneyLaunch {
+        explicit_selection,
+        no_discovery,
+        launch,
+    } = journey;
     let Ok(outcome) = Box::pin(bcode_tui::run_quick_onboarding_in_shell(
         shell,
         input.clone(),
@@ -721,10 +769,20 @@ async fn run_startup_journey(
         return recover_startup_journey(shell, &mut input, None).await;
     };
     let result = match outcome {
-        bcode_tui::QuickOnboardingOutcome::Advanced => advanced_in_shell(shell, no_discovery).await,
+        bcode_tui::QuickOnboardingOutcome::Advanced => {
+            advanced_in_shell(shell, no_discovery, launch).await
+        }
         bcode_tui::QuickOnboardingOutcome::Close => return Ok(()),
         bcode_tui::QuickOnboardingOutcome::Selected(index) => {
-            Box::pin(launch_selected(shell, index, state_valid, route, choices)).await
+            Box::pin(launch_selected(
+                shell,
+                index,
+                state_valid,
+                route,
+                choices,
+                launch,
+            ))
+            .await
         }
         bcode_tui::QuickOnboardingOutcome::Connected {
             provider_id,
@@ -737,6 +795,7 @@ async fn run_startup_journey(
                 explicit_selection,
                 state_valid,
                 no_discovery,
+                launch,
             ))
             .await
         }
@@ -814,6 +873,7 @@ async fn launch_selected(
         bcode_config::startup::StartupSelection,
         StartupAuthCandidate,
     )],
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     if !state_valid {
         return Err(CliError::InvalidArguments(
@@ -853,12 +913,7 @@ async fn launch_selected(
         },
     )
     .map_err(|message| CliError::InvalidArguments(message.to_owned()))?;
-    Box::pin(super::run_new_session_tui_in_shell(
-        shell,
-        None,
-        bcode_tui::TuiLaunchOptions::default(),
-    ))
-    .await?;
+    Box::pin(super::run_new_session_tui_in_shell(shell, None, launch)).await?;
     Ok(())
 }
 
@@ -869,6 +924,7 @@ async fn launch_connected(
     explicit_selection: bool,
     state_valid: bool,
     no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<(), CliError> {
     if !state_valid {
         return Err(CliError::InvalidArguments("Connection enrolled, but remembered startup state requires explicit maintenance before selecting it".to_owned()));
@@ -881,12 +937,7 @@ async fn launch_connected(
             let repaired = bcode_config::load_config()?;
             local_readiness(&repaired, &host).map_err(|_| CliError::InvalidArguments("Connection enrolled, but the explicit model/account selection still needs repair. Use Advanced settings; it was not replaced.".to_owned()))?;
             host.deactivate_all()?;
-            Box::pin(super::run_new_session_tui_in_shell(
-                shell,
-                None,
-                bcode_tui::TuiLaunchOptions::default(),
-            ))
-            .await?;
+            Box::pin(super::run_new_session_tui_in_shell(shell, None, launch)).await?;
             return Ok(());
         }
         let provider = super::registered_auth_provider(&host, &provider_id)?;
@@ -918,6 +969,7 @@ async fn launch_connected(
                     provider: Some(provider_id),
                     no_credential_discovery: no_discovery,
                     experience_mode: super::OnboardExperienceMode::ControlCenter,
+                    launch,
                     ..super::OnboardOptions::default()
                 },
             ))
@@ -932,7 +984,7 @@ async fn launch_connected(
         .await?;
         match outcome {
             bcode_tui::QuickOnboardingOutcome::Advanced => {
-                return Box::pin(advanced_in_shell(shell, no_discovery)).await;
+                return Box::pin(advanced_in_shell(shell, no_discovery, launch)).await;
             }
             bcode_tui::QuickOnboardingOutcome::Connected {
                 provider_id: next_provider,
@@ -953,12 +1005,7 @@ async fn launch_connected(
         {
             return Ok(());
         }
-        Box::pin(super::run_new_session_tui_in_shell(
-            shell,
-            None,
-            bcode_tui::TuiLaunchOptions::default(),
-        ))
-        .await?;
+        Box::pin(super::run_new_session_tui_in_shell(shell, None, launch)).await?;
         return Ok(());
     }
 }

@@ -4488,7 +4488,14 @@ pub fn apply_effect_result_with_frontend(
             session_id,
             set,
             result,
-        } => super::permission_bypass::apply_result(chat, settings, session_id, set, result),
+        } => super::permission_bypass::apply_result(
+            &mut loop_state.bypass,
+            chat,
+            settings,
+            session_id,
+            set,
+            result,
+        ),
         TuiEffectResult::SetSessionReasoning {
             session_id,
             effort,

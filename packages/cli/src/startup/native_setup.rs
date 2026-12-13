@@ -3,6 +3,7 @@
 pub(super) async fn run(
     shell: &mut bcode_tui::TerminalShell,
     no_discovery: bool,
+    launch: bcode_tui::TuiLaunchOptions,
 ) -> Result<bool, super::CliError> {
     let refresh = match bcode_tui::run_native_setup_in_shell(shell, no_discovery).await? {
         bcode_tui::NativeSetupOutcome::Unchanged => false,
@@ -12,9 +13,7 @@ pub(super) async fn run(
             super::external_setup::save_recommended_external_model(&candidate)?;
             if !shell.stop_requested() {
                 Box::pin(super::super::run_new_session_tui_in_shell(
-                    shell,
-                    None,
-                    bcode_tui::TuiLaunchOptions::default(),
+                    shell, None, launch,
                 ))
                 .await?;
             }
@@ -23,7 +22,13 @@ pub(super) async fn run(
     };
     if refresh && !shell.stop_requested() {
         let host = super::super::load_cli_plugin_host()?;
-        Box::pin(super::route_backend_selection(&host, shell, no_discovery)).await?;
+        Box::pin(super::route_backend_selection(
+            &host,
+            shell,
+            no_discovery,
+            launch,
+        ))
+        .await?;
     }
     Ok(true)
 }
