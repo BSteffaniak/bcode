@@ -1,4 +1,5 @@
 //! Host boundary behavior; no providers, native programs or SQL fixtures.
+mod cross_harness;
 mod native_observation;
 mod progress;
 use super::*;

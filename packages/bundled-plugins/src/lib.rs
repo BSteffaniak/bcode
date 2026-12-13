@@ -1407,6 +1407,157 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        feature = "static-bundled-antigravity-harness-plugin",
+        feature = "static-bundled-claude-code-plugin",
+        feature = "static-bundled-codex-harness-plugin",
+        feature = "static-bundled-harness-plugin"
+    ))]
+    #[test]
+    fn managed_harness_plugins_declare_tool_queue_and_managed_tools_metadata() {
+        const TOOL_QUEUE_INTERFACE: &str = "bcode.harness.tool-queue/v1";
+        let plugins = super::static_bundled_plugins();
+        let harness_ids = [
+            "bcode.claude-code",
+            "bcode.codex-harness",
+            "bcode.antigravity-harness",
+        ];
+        let selection = bcode_plugin::PluginSelection {
+            mode: bcode_plugin::PluginSelectionMode::Explicit,
+            enabled: harness_ids.iter().map(|id| (*id).to_owned()).collect(),
+            disabled: std::collections::BTreeSet::new(),
+        };
+        let selected = bcode_plugin::filter_selected_static_registrations(&plugins, &selection)
+            .expect("bundled harness plugin manifests parse");
+        let mut host = super::test_host::load_selected(&selected)
+            .expect("all bundled harness plugins activate");
+
+        let manifest_for = |host: &bcode_plugin::PluginHost, plugin_id: &str| {
+            host.loaded_plugins()
+                .iter()
+                .find(|plugin| plugin.manifest().id == plugin_id)
+                .map_or_else(
+                    || panic!("expected loaded manifest for {plugin_id}"),
+                    |plugin| plugin.manifest().clone(),
+                )
+        };
+
+        let covers = |manifest: &bcode_plugin::PluginManifest, tool: &str| {
+            manifest
+                .managed_tools
+                .covered_tools
+                .iter()
+                .any(|entry| entry == tool)
+        };
+
+        for plugin_id in harness_ids {
+            let manifest = manifest_for(&host, plugin_id);
+            assert!(
+                manifest
+                    .services
+                    .iter()
+                    .any(|service| service.interface_id == TOOL_QUEUE_INTERFACE),
+                "{plugin_id} must declare {TOOL_QUEUE_INTERFACE}"
+            );
+            assert_ne!(
+                manifest.managed_tools.covered_tools,
+                Vec::<String>::new(),
+                "{plugin_id} must declare non-empty [managed_tools].covered_tools"
+            );
+            assert!(
+                covers(&manifest, "shell.run"),
+                "{plugin_id} must cover shell.run"
+            );
+            assert!(
+                !covers(&manifest, "ocr.extract"),
+                "{plugin_id} must not cover Bcode-unique ocr.extract"
+            );
+            assert!(
+                !covers(&manifest, "harness.delegate"),
+                "{plugin_id} must not cover Bcode-unique harness.delegate"
+            );
+        }
+
+        let claude = manifest_for(&host, "bcode.claude-code");
+        assert_eq!(
+            claude.managed_tools.bridge_tool_prefix.as_deref(),
+            Some("mcp__bcode-tools__")
+        );
+        assert!(covers(&claude, "filesystem.read"));
+
+        let codex = manifest_for(&host, "bcode.codex-harness");
+        assert_eq!(codex.managed_tools.bridge_tool_prefix, None);
+        assert!(!covers(&codex, "filesystem.read"));
+        assert!(covers(&codex, "filesystem.write"));
+
+        let antigravity = manifest_for(&host, "bcode.antigravity-harness");
+        assert_eq!(
+            antigravity.managed_tools.bridge_tool_prefix.as_deref(),
+            Some("mcp__bcode-tools__")
+        );
+        assert!(covers(&antigravity, "filesystem.read"));
+        host.deactivate_all().expect("deactivate harness plugins");
+    }
+
+    #[cfg(all(
+        feature = "static-bundled-antigravity-harness-plugin",
+        feature = "static-bundled-claude-code-plugin",
+        feature = "static-bundled-codex-harness-plugin",
+        feature = "static-bundled-harness-plugin"
+    ))]
+    #[test]
+    fn disabling_one_managed_harness_preserves_peer_tool_queue_declarations() {
+        const TOOL_QUEUE_INTERFACE: &str = "bcode.harness.tool-queue/v1";
+        let plugins = super::static_bundled_plugins();
+        let harness_ids = [
+            "bcode.claude-code",
+            "bcode.codex-harness",
+            "bcode.antigravity-harness",
+        ];
+
+        for disabled_id in harness_ids {
+            let isolated_selection = bcode_plugin::PluginSelection {
+                mode: bcode_plugin::PluginSelectionMode::Explicit,
+                enabled: harness_ids.iter().map(|id| (*id).to_owned()).collect(),
+                disabled: std::collections::BTreeSet::from([disabled_id.to_owned()]),
+            };
+            let selected =
+                bcode_plugin::filter_selected_static_registrations(&plugins, &isolated_selection)
+                    .expect("isolated selection parses");
+            let mut isolated_host = super::test_host::load_selected(&selected)
+                .expect("remaining harness plugins activate");
+            assert!(
+                isolated_host
+                    .loaded_plugins()
+                    .iter()
+                    .all(|plugin| plugin.manifest().id != disabled_id)
+            );
+            for other in harness_ids
+                .into_iter()
+                .filter(|other| *other != disabled_id)
+            {
+                let manifest = isolated_host
+                    .loaded_plugins()
+                    .iter()
+                    .find(|plugin| plugin.manifest().id == other)
+                    .map_or_else(
+                        || panic!("expected loaded manifest for {other}"),
+                        |plugin| plugin.manifest().clone(),
+                    );
+                assert!(
+                    manifest
+                        .services
+                        .iter()
+                        .any(|service| service.interface_id == TOOL_QUEUE_INTERFACE)
+                );
+                assert_ne!(manifest.managed_tools.covered_tools, Vec::<String>::new());
+            }
+            isolated_host
+                .deactivate_all()
+                .expect("deactivate remaining harness plugins");
+        }
+    }
+
     #[cfg(feature = "static-bundled-vim-edit-plugin")]
     #[test]
     fn vim_edit_is_available_but_not_a_distribution_default() {

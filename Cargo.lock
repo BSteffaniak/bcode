@@ -1844,12 +1844,14 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_claude_code",
  "bcode_harness_models",
+ "bcode_plugin",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
  "tracing",
 ]
 
