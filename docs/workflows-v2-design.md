@@ -707,7 +707,7 @@ CLI tree that is owned by the plugin.
 
 The daemon hosts the engine through thin server routing. The server holds no workflow product logic.
 
-**Plugin contracts and how they cross the boundary.** Plugins extend the engine through three
+**Plugin contracts and how they cross the boundary.** Plugins extend the engine through four
 versioned service interfaces, declared in plugin manifests like any other service, so only
 enabled plugins contribute. Their typed payloads live in `bcode_workflow_models::contract`, so
 contributing plugins depend on the models crate only.
@@ -717,11 +717,12 @@ contributing plugins depend on the models crate only.
 | `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one). |
 | `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
 | `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from the workflow plugin's build (`registration::linked_runtimes`, one cargo feature per runtime, selected by the bundle when it bundles the runtime's plugin); a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
+| `bcode.workflow-template/v1` | A typed `describe` call returning each template's source text and format. | `collect_contributions` parses each source like a definition file and returns the templates, which the host passes to discovery; a source that does not parse is skipped with a diagnostic. |
 
 `bcode_workflow::collect_contributions` is the one entry point: given the host's
 `PluginServices` port (providers of an interface, and a typed call) and the linked runtimes, it
-returns the task registry (host kinds, plugin steps and `bcode.script`), the script runtimes and
-the trigger kinds, with a diagnostic for everything skipped.
+returns the task registry (host kinds, plugin steps and `bcode.script`), the script runtimes,
+the trigger kinds and the templates, with a diagnostic for everything skipped.
 
 **Hosting as built.**
 
@@ -777,13 +778,21 @@ the trigger kinds, with a diagnostic for everything skipped.
 
 ### 2.9 Rebuilt features
 
-* **Loop and goal** become bundled definitions instead of Rust graph surgery. Their state lives in
-  documents. Swarm mode uses `workflow.spawn`. The commands `/loop`, `/goal` and `bcode goal` stay as
-  thin launchers.
-* **Eval** gets a `workflow` executor that starts any workflow and observes it through the watch and
-  inspect API. The swarm suites are ported once goal works again.
-* **Code review and git sync** become bundled example packages: shell plus agent steps plus `call`.
-  The orphaned review constants and stale docs are deleted.
+* **Loop and goal** become bundled definitions instead of Rust graph surgery: the loop plugin
+  contributes the `loop` and `goal` templates through `bcode.workflow-template/v1` and the
+  `loop.judge` step through `bcode.workflow-step/v1`. Loop state travels between iterations as the
+  judge's output (`previous`): feedback, the no-progress count and goal checkpoints. Swarm mode
+  asks the working agent to use `workflow.spawn`. The commands `/loop`, `/goal` and `bcode goal`
+  stay as thin launchers over `run.start`, and link to the run in `/workflows` instead of owning
+  a UI.
+* **Eval** gets a `workflow` executor that starts any catalog entry through `run.start` in an
+  isolated daemon and observes it through `run.watch` and `run.inspect`, capturing outcome,
+  timing and every step's output. The swarm suites are ported with loop and goal variants.
+* **Code review and git sync** become example packages: shell plus agent steps plus `call`, with a
+  `git.commit` and a `cron` binding. Trigger bindings gained a `working_directory` mapping so
+  triggered runs can work in the repository an event names.
+* **Engine additions made for these:** a `map` or `loop` step's `input` becomes its body's `input`,
+  so a loop can work on what earlier steps produced.
 * **Packages and templates** work as described in §2.3.
 
 ### 2.10 Resolved decisions

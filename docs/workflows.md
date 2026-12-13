@@ -87,7 +87,9 @@ the canonical form.
 ### `map`
 
 Runs a body once per element of a list, as its own task keyed `<step>[<index>]`. The body
-sees `item` and `index`.
+sees `item` and `index`. When the step sets `input`, its value is the `input` the body sees;
+otherwise the body sees the enclosing `input`. That is how a body reaches what earlier steps
+produced, since `steps` inside a body means the body's own steps.
 
 ```yaml
 - key: reviews
@@ -113,7 +115,8 @@ Repeats a body until `until` holds or `max` iterations ran. The body sees `itera
 (starting at 0) and `previous`, the last iteration's output; `until` sees `output`, the
 current iteration's output. When `max` is reached, `on_exhausted = "fail"` (default) fails
 the step and `"emit"` completes with the last output. A loop with neither `until` nor `max`
-is bounded only by the run's limits, and validation warns about it.
+is bounded only by the run's limits, and validation warns about it. As with `map`, a `loop`
+with an `input` hands its value to the body as `input`.
 
 ```toml
 [[steps]]
@@ -269,8 +272,9 @@ randomness, no I/O, and bounded in source size, iterations and result size.
 | `iteration`, `previous` | Inside a `loop` body and its `until`. |
 | `output` | A `loop`'s `until`. |
 
-Nested bodies inherit `input`, `params` and the enclosing `item`/`index`/`iteration`/
-`previous`, but `steps` always means the steps of the expression's own block. A step that
+Nested bodies inherit `input` (replaced by a `map` or `loop` step's own `input` when it has
+one), `params` and the enclosing `item`/`index`/`iteration`/`previous`, but `steps` always
+means the steps of the expression's own block. A step that
 runs alone as a `map` or `loop` body sees no `steps`.
 
 Validation compiles every expression and reports variables out of scope, including reading
@@ -349,6 +353,7 @@ input = "{'scheduled_at': event.scheduled_at}"
 | `config` | The kind's configuration, checked against the kind's schema. |
 | `input` | Expression for the run's input; the event's payload when absent. |
 | `params` | Expression for the run's parameters; `null` when absent. |
+| `working_directory` | Expression for the directory the run works in, an absolute path, such as `event.repo`. Runs a trigger starts have no working directory otherwise, so their `agent` steps and relative `shell.exec` steps cannot run. |
 
 A binding's identity is `<workflow>#<name>`, such as `nightly-check#nightly`, where
 `<workflow>` is the name the workflow is run by (`<package>/<export>` for a package export).
@@ -357,7 +362,7 @@ bcode elsewhere keeps the binding's position. Configuration can add bindings to 
 with the same fields plus `workflow`; a configured binding must not reuse a name the
 workflow's own bindings use.
 
-The `input` and `params` expressions read two variables:
+The `input`, `params` and `working_directory` expressions read two variables:
 
 | Variable | Holds |
 |---|---|
@@ -379,8 +384,9 @@ is bound, as far as that is possible before an event arrives:
   only declared properties when the schema sets `additionalProperties = false`.
 
 These are errors (`trigger_mapping_mismatch`): the binding does not start. What depends on the
-event is checked when the event is admitted: an event whose mapping fails, or whose input or
-parameters the schemas reject, is consumed without a run, and the binding's status shows why.
+event is checked when the event is admitted: an event whose mapping fails, whose input or
+parameters the schemas reject, or whose working directory is not an absolute path, is consumed
+without a run, and the binding's status shows why.
 
 Mapping parameters is how one [template](#templates) serves several triggers: bind it once
 per trigger, each binding with its own mapping. Two configured bindings of a `deploy` template
@@ -503,6 +509,7 @@ from the cursor.
 name = "main"
 kind = "git.commit"
 input = "{'commit': event.commit, 'subject': event.subject}"
+working_directory = "event.repo"   # the run's steps work in the repository
 config = { repo = "/Users/me/src/app", branch = "main" }
 ```
 
@@ -681,6 +688,51 @@ responses are in `bcode_workflow_plugin_models`. `bcode_workflow_ui_client` wrap
 typed `WorkflowClient` and as a `ServiceHost` that the workflow UI and command line run on.
 Live views are long polls: `run.watch` returns a run's new commits and its state after them,
 and `runs.watch` and `catalog.watch` return the run list or catalog when they change.
+
+## Evaluating workflows
+
+`bcode eval` runs workflows with the `workflow` executor. Each repetition starts a run in an
+isolated daemon (the variant's `config_toml` overlay applies, as for agent variants), working
+in the case workspace, follows it through `run.watch` until it ends or the case deadline
+passes (then it aborts the run), and captures:
+
+* `workflow-run.json`: the final run snapshot;
+* `workflow-steps.json`: every task's step, kind, status, attempts, timing, child session,
+  output and error;
+* `stdout.log`: the run output;
+* `oracle.json` and the measurements `workflow.wall_time_ms`, `workflow.timed_out`,
+  `workflow.run_completed`, `workflow.completion_claimed`, `workflow.oracle_passed`,
+  `workflow.false_completion`, `workflow.artifact_correct`, `workflow.preservation_passed`,
+  `workflow.tasks`, `workflow.failed_tasks`, `workflow.agent_steps`, `workflow.iterations`
+  (judged loop iterations) and `workflow.step.<step>.duration_ms`.
+
+The variant's `metadata.workflow` configures it; a case's `metadata.workflow` overrides fields:
+
+```toml
+[[variants]]
+id = "goal-solo"
+executor = "workflow"
+[variants.metadata.workflow]
+definition = "goal"                      # a catalog name: definition, package export or template
+files = ["definitions/x.workflow.yaml"]  # optional: copied into the workspace's .bcode/workflows
+params = { objective = "{{prompt}}", agents = "solo" }  # "{{prompt}}" becomes the case prompt
+success_pointer = "/status"              # where the output says whether the run succeeded
+success_values = ["achieved"]
+oracle_command = "python3 '{{suite_dir}}/oracles/check.py'"  # hidden grading, exit code 0
+answer_file = "answer.json"              # grade a delivered file instead of the output
+expected_json = { sum = 4 }
+expected_contains = ["done"]
+preserve_files = ["input.json"]          # must stay byte-identical
+expect_rejection = false                 # a negative control must not claim success
+```
+
+A repetition passes when the run claims success, the preserved files are unchanged and the
+grading (when any is configured) passes; a negative control passes when the run does not claim
+success. `workflow.false_completion` is a claimed success that grading, preservation or the
+control contradicts. `scripts/check-swarm-eval.sh` runs the offline suites in
+[`fixtures/evals/swarm`](../fixtures/evals/swarm) and
+[`fixtures/evals/workflow`](../fixtures/evals/workflow) against the fake provider; the coding
+and representative suites there need a real model.
 
 ## Discovery
 
@@ -864,16 +916,107 @@ tag = "tag.workflow.yaml"
 Running an export registers its definition and every valid member of its package, so `call`
 steps between members resolve.
 
+[`examples/workflows`](../examples/workflows) has three packages: `release`, and two for
+everyday git work. `code-review` reviews a diff (`code-review/diff`) or a commit
+(`code-review/commit`, which a `git.commit` binding runs for every new commit on a branch, in
+the repository the event names). `git-sync` rebases a branch onto its upstream, runs a check,
+summarises what came in with an agent and optionally pushes, on demand or on a `cron`
+schedule.
+
 ## Templates
 
 A template is a definition contributed by a plugin, ranked after every root. It must declare
 a `params` schema, which describes what a caller supplies when running it; a template without
-one is not runnable. A file with the same name shadows the template.
+one is not runnable. A file with the same name shadows the template. Start one with its
+parameters (`run.start` with `params` through the service); its source is listed in the
+catalog entry's `template`.
+
+Plugins contribute templates through `bcode.workflow-template/v1` (see
+[A template](#a-template)). The loop plugin's `loop` and `goal` templates are the bundled
+ones; see [Loops and goals](#loops-and-goals).
+
+## Loops and goals
+
+The loop plugin (`bcode.loop`) rebuilds loops and goals as two templates, a `loop.judge`
+step, and thin launchers. Disabling the plugin removes all of it.
+
+| Launcher | Starts |
+|---|---|
+| `/loop <prompt> --until <stop condition> [--max <iterations>]` | the `loop` template |
+| `/goal <objective> [--until <stop condition>] [--max <iterations>] [--swarm \| --solo]` | the `goal` template |
+| `bcode goal <objective> [options]` | the `goal` template, followed until it ends |
+
+The slash commands start the run in the session's directory, as the session's run, so its
+agents work in child sessions of the session. They answer with the run to follow in
+`/workflows` or with `bcode workflows watch <run>`. `/loop status` and `/goal status` list
+the session's newest run's iterations; `/loop stop` and `/goal stop` abort it.
+
+`bcode goal` takes `--stop-condition`, `--guidance`, `--max-iterations`, `--max-stalled`,
+`--agents auto|solo|swarm`, `--session`, `--workspace` and the judgement options below. It
+prints a line per judged iteration and the result, and exits with `0` when the goal was
+achieved, `1` when it ended otherwise and `2` when it was aborted. `--detach` only starts the
+run; `--json` prints the started run, or the finished run's output.
+
+### The `loop` template
+
+Parameters: `prompt` and `stop_condition` (required), `max_iterations` (default 10, at most
+200), `max_stalled` (default 3) and `judgement`. Each iteration is a block of three steps:
+
+1. `work`, an agent that works on `prompt`, reading the previous iteration's feedback;
+2. `evaluate`, a read-only agent that checks `stop_condition` against inspectable evidence and
+   answers with `condition_met`, `evidence`, `summary`, `feedback` and, when someone outside
+   the loop must act, `external_blocker`;
+3. `judge`, the `loop.judge` step, which decides whether the loop stops.
+
+The run's output is the last judgement: `outcome` (`complete`, `blocked`, `stalled` or
+`exhausted`), `iterations`, `evidence`, `summary` and `feedback`.
+
+### The `goal` template
+
+Parameters: `objective` (required), `stop_condition`, `guidance`, `agents` (`auto`, `solo` or
+`swarm`), `max_iterations` (default 20), `max_stalled` and `judgement`.
+
+1. `plan`: an agent researches the repository read-only and turns the objective into an
+   `implementation_prompt`, a `stop_condition` (the authored one, when given) and ordered
+   `checkpoints`. When it cannot understand the objective it asks one question instead, and the
+   run ends with `status = "clarification_required"` and the `question`.
+2. `work`: a `loop` whose `input` is the plan. Each iteration an agent implements toward the
+   next open checkpoint, delegating independent parts with `workflow.spawn` when `agents` allows
+   it; a read-only evaluator marks checkpoints done with evidence; `loop.judge` decides. The
+   checkpoints carry from iteration to iteration through `previous`.
+3. `verify`: when the loop judged the goal complete, a fresh agent verifies the objective
+   independently.
+
+The run's output has `status`: `achieved` (verified), `unverified` (verification found gaps,
+listed in `gaps`), `blocked`, `stalled`, `exhausted` or `clarification_required`, plus
+`iterations`, `checkpoints`, `evidence` and `summary`.
+
+### `loop.judge`
+
+The judge never accepts a completion the evaluator did not claim. It withholds a claimed
+completion that has no evidence, blank evidence or more than 16 KiB of it, or that leaves a
+checkpoint open. It stops the loop as:
+
+* `complete` when the completion stands;
+* `blocked` when the evaluator reports an `external_blocker`;
+* `stalled` after `max_stalled` iterations in a row without progress. An iteration whose next
+  action repeats the one that made no progress gets a "replan" next action instead;
+* `exhausted` when `max_iterations` ran.
+
+With `judgement` set, a judgement model must also confirm the completion. `provider_plugin_id`,
+`model_id` and `auth_profile` pin the model (the configured judgement selection otherwise),
+`threshold_percent` is the probability it must reach (default 90), and `on_failure` decides what
+an unavailable model means: `withhold` (default) keeps iterating, `agent` accepts the
+evaluator's answer, `fail` fails the run. The model can only withhold completion. It runs
+through the host's optional judgement service as progress monitoring, so the
+`progress_monitoring` judgement opt-out turns it off.
+
+`loop.judge` is an ordinary plugin step, so any definition can use it after its own evaluator.
 
 ## Extending workflows with plugins
 
-Plugins add step kinds, trigger kinds and script runtimes through three versioned service
-interfaces. Like every plugin service, a contribution is declared in the plugin's manifest, so
+Plugins add step kinds, trigger kinds, script runtimes and templates through four versioned
+service interfaces. Like every plugin service, a contribution is declared in the plugin's manifest, so
 only enabled plugins contribute, and it answers typed JSON requests. The request and response
 types live in `bcode_workflow_models::contract`; a plugin depends on that models crate, not on
 the engine. The workflow host asks each enabled provider to `describe` its contributions when
@@ -885,6 +1028,7 @@ warning.
 | `bcode.workflow-step/v1` | `<namespace>.<op>` step kinds | `describe` → `StepKindsDescription`; `run` (`StepRunRequest` → `StepRunResponse`) |
 | `bcode.workflow-trigger/v1` | trigger kinds | `describe` → `TriggerKindsDescription`; `poll` (`TriggerPollRequest` → `TriggerPollResponse`) |
 | `bcode.workflow-runtime/v1` | a script runtime | `describe` → `RuntimeDescription` |
+| `bcode.workflow-template/v1` | templates | `describe` → `TemplatesDescription` |
 
 Declare each interface you implement:
 
@@ -966,6 +1110,29 @@ Keep nothing durable in the plugin: everything a poll needs must be in the curso
 event identities from the cursor and the change (a commit's object name, a sequence number
 held in the cursor), so a poll repeated from the same cursor returns the same events. The git
 plugin's `git.commit`, `git.ref` and `fs.change` kinds are complete examples.
+
+### A template
+
+`describe` returns each template's source text with its format (`toml`, `yaml` or `json`),
+exactly as a definition file would hold it:
+
+```rust
+use bcode_workflow_models::Format;
+use bcode_workflow_models::contract::{TemplateDescriptor, TemplatesDescription, CONTRACT_VERSION};
+
+TemplatesDescription {
+    contract_version: CONTRACT_VERSION,
+    templates: vec![TemplateDescriptor {
+        format: Format::Yaml,
+        source: include_str!("../workflows/deploy.workflow.yaml").to_owned(),
+    }],
+}
+```
+
+The host reads each source like a definition file when its engine starts. A source that does
+not parse is skipped with a `template_skipped` warning; one that parses is cataloged, and
+validation problems show on its catalog entry. The loop plugin's `loop` and `goal` templates are
+complete examples.
 
 ### A script runtime
 
