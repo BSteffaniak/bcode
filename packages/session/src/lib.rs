@@ -2403,19 +2403,22 @@ impl SessionManager {
     ) -> Result<SessionEvent, SessionError> {
         self.ensure_session_loaded(session_id).await?;
         let normalized_name = normalize_session_name(name);
-        let handle = self.session_handle(session_id).await?;
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let event = handle
-            .append_event(
-                SessionEventKind::SessionRenamed {
-                    name: normalized_name,
-                },
-                activity_timestamp_ms,
-            )
-            .await?;
+        let result = async {
+            let handle = self.session_handle(session_id).await?;
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            handle
+                .append_event(
+                    SessionEventKind::SessionRenamed {
+                        name: normalized_name,
+                    },
+                    activity_timestamp_ms,
+                )
+                .await
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
-        Ok(event)
+        result
     }
 
     /// Change a session's canonical working directory.
@@ -2429,25 +2432,29 @@ impl SessionManager {
         new_working_directory: PathBuf,
     ) -> Result<Option<SessionEvent>, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let old_working_directory = handle.working_directory().await?;
-        let new_working_directory = normalize_working_directory(&new_working_directory);
-        if old_working_directory == new_working_directory {
-            return Ok(None);
+        let result = async {
+            let handle = self.session_handle(session_id).await?;
+            let old_working_directory = handle.working_directory().await?;
+            let new_working_directory = normalize_working_directory(&new_working_directory);
+            if old_working_directory == new_working_directory {
+                return Ok(None);
+            }
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            let event = handle
+                .append_event(
+                    SessionEventKind::WorkingDirectoryChanged {
+                        old_working_directory,
+                        new_working_directory,
+                    },
+                    activity_timestamp_ms,
+                )
+                .await?;
+            Ok(Some(event))
         }
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let event = handle
-            .append_event(
-                SessionEventKind::WorkingDirectoryChanged {
-                    old_working_directory,
-                    new_working_directory,
-                },
-                activity_timestamp_ms,
-            )
-            .await?;
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
-        Ok(Some(event))
+        result
     }
 
     /// Import a fully normalized external session as a native Bcode session.
@@ -2729,10 +2736,16 @@ impl SessionManager {
         request: bcode_session_models::SessionMilestoneEvaluationRequest,
     ) -> Result<bool, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .request_milestone_evaluation(request)
-            .await
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .request_milestone_evaluation(request)
+                .await
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
     }
     /// Publish a durable milestone through the owning actor.
     /// # Errors
@@ -2743,10 +2756,16 @@ impl SessionManager {
         request: bcode_session_models::SessionMilestonePublicationRequest,
     ) -> Result<(), SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .publish_milestone(request)
-            .await
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .publish_milestone(request)
+                .await
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
     }
     /// Complete an evaluation, including successful no-milestone outcomes.
     /// # Errors
@@ -2757,10 +2776,16 @@ impl SessionManager {
         completion: bcode_session_models::SessionMilestoneEvaluationCompletion,
     ) -> Result<(), SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .complete_milestone_evaluation(completion)
-            .await
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .complete_milestone_evaluation(completion)
+                .await
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
     }
 
     /// Return the current canonical session generation using a bounded one-event tail read.
@@ -3049,7 +3074,14 @@ impl SessionManager {
         plugin_id: &str,
         note_id: &str,
     ) -> Result<Vec<SessionEvent>, SessionError> {
-        self.ensure_session_loaded(session_id).await?;
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached {
+            return handle
+                .plugin_status_note_events(plugin_id.to_owned(), note_id.to_owned())
+                .await;
+        }
         let Some(store) = &self.store else {
             return Err(SessionError::NotFound(session_id));
         };
@@ -3393,11 +3425,16 @@ impl SessionManager {
         session_id: SessionId,
     ) -> Result<SessionRuntimeSelection, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let selection = handle.current_runtime_selection().await?;
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .current_runtime_selection()
+                .await
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
-        Ok(selection)
+        result
     }
 
     /// Return the latest session-specific model selection if one has been set.

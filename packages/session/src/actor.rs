@@ -1431,6 +1431,40 @@ impl SessionHandle {
         .await?
     }
 
+    pub(crate) async fn runtime_work_history(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<crate::db::RuntimeWorkProjection>, SessionError> {
+        self.send(|reply| SessionCommand::RuntimeWorkHistory { limit, reply })
+            .await?
+    }
+
+    pub(crate) async fn plugin_status_note_events(
+        &self,
+        plugin_id: String,
+        note_id: String,
+    ) -> Result<Vec<SessionEvent>, SessionError> {
+        self.send(|reply| SessionCommand::PluginStatusNoteEvents {
+            plugin_id,
+            note_id,
+            reply,
+        })
+        .await?
+    }
+
+    pub(crate) async fn finalized_artifact_reference(
+        &self,
+        artifact_id: String,
+        reference_key: String,
+    ) -> Result<Option<crate::db::FinalizedArtifactReference>, SessionError> {
+        self.send(|reply| SessionCommand::FinalizedArtifactReference {
+            artifact_id,
+            reference_key,
+            reply,
+        })
+        .await?
+    }
+
     pub async fn active_runtime_work(
         &self,
     ) -> Result<Vec<crate::db::RuntimeWorkProjection>, SessionError> {
@@ -2011,6 +2045,20 @@ enum SessionCommand {
         max_bytes: usize,
         reply: oneshot::Sender<Result<Vec<crate::db::RuntimeWorkProjection>, SessionError>>,
     },
+    RuntimeWorkHistory {
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<crate::db::RuntimeWorkProjection>, SessionError>>,
+    },
+    PluginStatusNoteEvents {
+        plugin_id: String,
+        note_id: String,
+        reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
+    },
+    FinalizedArtifactReference {
+        artifact_id: String,
+        reference_key: String,
+        reply: oneshot::Sender<Result<Option<crate::db::FinalizedArtifactReference>, SessionError>>,
+    },
     ActiveRuntimeWork {
         reply: oneshot::Sender<Result<Vec<crate::db::RuntimeWorkProjection>, SessionError>>,
         queued: bcode_metrics::startup::Phase,
@@ -2050,9 +2098,11 @@ enum SessionCommand {
 struct SessionActor {
     state: SessionState,
     store: Option<SessionStoreExecutor>,
+    // Drop the database handle before the lease record so process-level file locks are always
+    // relinquished before ownership metadata disappears.
+    db: Option<SessionDb>,
     lease: Option<Arc<SessionLeaseGuard>>,
     ownership_guards: BTreeMap<SessionOwnershipKind, u64>,
-    db: Option<SessionDb>,
     /// Summary identity of the most recent successfully written `manifest.json`.
     ///
     /// The manifest is a disposable display cache; tracking what it currently contains lets the
@@ -2087,7 +2137,11 @@ impl SessionActor {
     async fn run(mut self) {
         let context = MetricsContext::new().with_session_id(&self.state.summary.id);
         loop {
-            let command = if self.db.is_some() {
+            let idle_timer_needed = self.db.is_some()
+                || (self.lease.is_some()
+                    && self.state.clients.is_empty()
+                    && !self.has_ownership_guards());
+            let command = if idle_timer_needed {
                 tokio::select! {
                     release = self.ownership_release_receiver.recv() => {
                         if let Some(release) = release {
@@ -2102,7 +2156,14 @@ impl SessionActor {
                         if let Ok(command) = result {
                             command
                         } else {
-                            if self.release_database_resources().await
+                            if self.state.clients.is_empty() && !self.has_ownership_guards() {
+                                if self.release_idle_resources().await {
+                                    tracing::debug!(
+                                        session_id = %self.state.summary.id,
+                                        "released idle session ownership and database handle"
+                                    );
+                                }
+                            } else if self.release_database_resources().await
                                 == DatabaseRelease::Released
                             {
                                 tracing::debug!(
@@ -2137,6 +2198,12 @@ impl SessionActor {
                 break;
             }
         }
+        // Explicitly close and drop the database handle before relinquishing the runtime lease so
+        // an evicted or shut-down actor never leaves a database lock or lease behind.
+        let _ = self.release_database_resources().await;
+        drop(self.db.take());
+        drop(self.lease.take());
+        self.refresh_snapshot();
     }
 
     async fn handle_usage_command(&mut self, command: SessionCommand) -> Option<SessionCommand> {
@@ -3236,6 +3303,61 @@ impl SessionActor {
                 reply,
             } => Box::pin(async move {
                 let _ = reply.send(self.runtime_work_by_ids(&ids, max_bytes).await);
+                false
+            }),
+            SessionCommand::RuntimeWorkHistory { limit, reply } => Box::pin(async move {
+                let result = async {
+                    let Some(db) = self.existing_session_db().await? else {
+                        return Err(SessionError::DbUnavailable(self.state.summary.id));
+                    };
+                    let expected_last_sequence = db.last_event_sequence().await?.unwrap_or(0);
+                    let checkpoint = db
+                        .materialized_projection_checkpoint(MaterializedProjection::RuntimeWork)
+                        .await?;
+                    if checkpoint.is_some_and(|checkpoint| checkpoint >= expected_last_sequence) {
+                        return Ok(db.runtime_work_history(limit).await?);
+                    }
+                    Err(SessionError::ProjectionStale {
+                        session_id: self.state.summary.id,
+                        projection: "runtime_work",
+                        checkpoint,
+                        expected: expected_last_sequence,
+                    })
+                }
+                .await;
+                let _ = reply.send(result);
+                false
+            }),
+            SessionCommand::PluginStatusNoteEvents {
+                plugin_id,
+                note_id,
+                reply,
+            } => Box::pin(async move {
+                let result = async {
+                    let Some(db) = self.existing_session_db().await? else {
+                        return Err(SessionError::NotFound(self.state.summary.id));
+                    };
+                    Ok(db.plugin_status_note_events(&plugin_id, &note_id).await?)
+                }
+                .await;
+                let _ = reply.send(result);
+                false
+            }),
+            SessionCommand::FinalizedArtifactReference {
+                artifact_id,
+                reference_key,
+                reply,
+            } => Box::pin(async move {
+                let result = async {
+                    let Some(db) = self.existing_session_db().await? else {
+                        return Err(SessionError::DbUnavailable(self.state.summary.id));
+                    };
+                    Ok(db
+                        .finalized_artifact_reference(&artifact_id, &reference_key)
+                        .await?)
+                }
+                .await;
+                let _ = reply.send(result);
                 false
             }),
             SessionCommand::ActiveRuntimeWork {
@@ -5015,17 +5137,9 @@ impl SessionActor {
                 .and_then(|(_, id)| self.memory_submissions.get(id))
                 .cloned()
         };
-        let blocker = oldest.as_ref().and_then(|r| {
-            use bcode_session_models::{SubmissionQueueBlocker as B, SubmissionStatus};
-            if crate::submission::validate_recovery_owner(r).is_err() {
-                Some(B::WorkflowAuthorityRequired)
-            } else if matches!(r.status, SubmissionStatus::Activated { .. }) {
-                Some(B::InterruptedTurn)
-            } else {
-                None
-            }
-        });
-        Ok(bcode_session_models::SubmissionQueueStatus { oldest, blocker })
+        Ok(crate::submission::submission_queue_status_from_oldest(
+            oldest,
+        ))
     }
 
     async fn check_recovery_retry(
@@ -5058,18 +5172,7 @@ impl SessionActor {
                 self.memory_recovery_operations.get(operation_id).cloned(),
             )
         };
-        let record = record.ok_or_else(invalid)?;
-        crate::submission::validate_recovery_owner(&record)?;
-        match retry {
-            Some((retry, original_record)) if &retry == kind => {
-                Ok(Some(bcode_session_models::SubmissionRecoveryResult {
-                    record: original_record,
-                    duplicate: true,
-                }))
-            }
-            Some(_) => Err(invalid()),
-            None => Ok(None),
-        }
+        crate::submission::evaluate_recovery_retry(record, retry, kind)
     }
 
     async fn recovery_mutation_retry(

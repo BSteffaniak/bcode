@@ -64,6 +64,28 @@ impl<'a> SessionApplicationHandle<'a> {
         self.require_running()
     }
 
+    fn session_failure(&self, error: &bcode_session::SessionError) -> SessionApplicationFailure {
+        session_failure_for_daemon(&self.state.daemon_status.instance_id, error)
+    }
+
+    fn server_failure(&self, error: &crate::ServerError) -> SessionApplicationFailure {
+        server_failure_for_daemon(&self.state.daemon_status.instance_id, error)
+    }
+
+    fn history_failure(
+        &self,
+        error: session_operations::ReadHistoryError,
+    ) -> SessionApplicationFailure {
+        history_failure_for_daemon(&self.state.daemon_status.instance_id, error)
+    }
+
+    fn compaction_failure(
+        &self,
+        error: session_operations::CompactError,
+    ) -> SessionApplicationFailure {
+        compaction_failure_for_daemon(Some(&self.state.daemon_status.instance_id), error)
+    }
+
     pub(crate) async fn session_model_revision(
         &self,
         session_id: SessionId,
@@ -73,7 +95,7 @@ impl<'a> SessionApplicationHandle<'a> {
             .sessions
             .session_model_revision(session_id)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     pub(crate) async fn set_session_model_checked(
@@ -127,7 +149,7 @@ impl<'a> SessionApplicationHandle<'a> {
                     "skill_required_model_active",
                     "an active skill declares a required model; deactivate it before changing the session model",
                 ),
-                session_operations::SetModelError::Session(error) => session_failure(&error),
+                session_operations::SetModelError::Session(error) => self.session_failure(&error),
             })
     }
 
@@ -179,12 +201,14 @@ impl bcode_session_models::SessionObservationApplication for SessionApplicationH
 /// Dropping this handle does not cancel execution.
 pub struct ServerSessionCompactionOperation {
     completion: tokio::sync::oneshot::Receiver<Result<String, crate::CompactionError>>,
+    daemon_instance_id: String,
 }
 
 impl bcode_session_models::SessionCompactionOperation for ServerSessionCompactionOperation {
     async fn complete(
         self,
     ) -> Result<bcode_session_models::SessionCompactionResult, SessionApplicationFailure> {
+        let daemon_instance_id = self.daemon_instance_id;
         session_operations::complete_compaction(self.completion)
             .await
             .map(|result| match result {
@@ -195,7 +219,7 @@ impl bcode_session_models::SessionCompactionOperation for ServerSessionCompactio
                     bcode_session_models::SessionCompactionResult::Noop(text)
                 }
             })
-            .map_err(compaction_failure)
+            .map_err(|error| compaction_failure_for_daemon(Some(&daemon_instance_id), error))
     }
 }
 
@@ -273,7 +297,15 @@ fn compaction_provider_failure(message: &str) -> SessionApplicationFailure {
     failure(code, detail)
 }
 
+#[cfg(test)]
 fn compaction_failure(error: session_operations::CompactError) -> SessionApplicationFailure {
+    compaction_failure_for_daemon(None, error)
+}
+
+fn compaction_failure_for_daemon(
+    daemon_instance_id: Option<&str>,
+    error: session_operations::CompactError,
+) -> SessionApplicationFailure {
     use crate::CompactionError;
     match error {
         session_operations::CompactError::IncompatibleActiveNamespace(namespace) => {
@@ -281,10 +313,16 @@ fn compaction_failure(error: session_operations::CompactError) -> SessionApplica
                 session_operations::ReadHistoryError::IncompatibleActiveNamespace(namespace);
             failure(error.code(), error.message())
         }
-        session_operations::CompactError::Server(error) => server_failure(&error),
+        session_operations::CompactError::Server(error) => daemon_instance_id.map_or_else(
+            || server_failure(&error),
+            |id| server_failure_for_daemon(id, &error),
+        ),
         session_operations::CompactError::Compaction(error) => match error {
             CompactionError::Session(error) => {
-                let error = crate::session_error_response(&error);
+                let error = daemon_instance_id.map_or_else(
+                    || crate::session_error_response(&error),
+                    |id| crate::session_error_response_for_daemon(id, &error),
+                );
                 failure(&error.code, &error.message)
             }
             CompactionError::ProviderUnavailable => {
@@ -402,7 +440,9 @@ impl bcode_session_models::SessionCompactionRecoveryDiscoveryApplication
             self.state, &selection, &request,
         ))
         .await
-        .map_err(|error| compaction_failure(session_operations::CompactError::Compaction(error)))
+        .map_err(|error| {
+            self.compaction_failure(session_operations::CompactError::Compaction(error))
+        })
     }
 }
 
@@ -423,8 +463,11 @@ impl bcode_session_models::SessionCompactionRestartApplication for SessionApplic
         let completion =
             session_operations::restart_compaction(self.state, self.client_id, request)
                 .await
-                .map_err(compaction_failure)?;
-        Ok(ServerSessionCompactionOperation { completion })
+                .map_err(|error| self.compaction_failure(error))?;
+        Ok(ServerSessionCompactionOperation {
+            completion,
+            daemon_instance_id: self.state.daemon_status.instance_id.clone(),
+        })
     }
 }
 
@@ -484,8 +527,11 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         let completion = session_operations::compact(self.state, self.client_id, session_id)
             .await
-            .map_err(compaction_failure)?;
-        Ok(ServerSessionCompactionOperation { completion })
+            .map_err(|error| self.compaction_failure(error))?;
+        Ok(ServerSessionCompactionOperation {
+            completion,
+            daemon_instance_id: self.state.daemon_status.instance_id.clone(),
+        })
     }
 
     async fn begin_session_summary_rebuild(
@@ -525,7 +571,10 @@ impl SessionApplication for SessionApplicationHandle<'_> {
                         "summary reconstruction could not be queued",
                     )
                 })?;
-        Ok(ServerSessionCompactionOperation { completion })
+        Ok(ServerSessionCompactionOperation {
+            completion,
+            daemon_instance_id: self.state.daemon_status.instance_id.clone(),
+        })
     }
 
     async fn session_catalog_snapshot(
@@ -583,7 +632,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::complete_history(self.state, self.client_id, session_id)
             .await
-            .map_err(history_failure)
+            .map_err(|error| self.history_failure(error))
     }
 
     async fn spawn_session(
@@ -688,7 +737,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::projection_history_page(self.state, self.client_id, session_id, request)
             .await
-            .map_err(history_failure)
+            .map_err(|error| self.history_failure(error))
     }
 
     async fn submit_prompt(
@@ -717,7 +766,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
                 "steering_unavailable",
                 "compatible active turn unavailable for steering",
             ),
-            error => server_failure(&error),
+            error => self.server_failure(&error),
         })
     }
 
@@ -736,7 +785,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         }
         super::pending_submissions_page(self.state, session_id, after, limit)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn get_submission(
@@ -749,7 +798,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             .sessions
             .submission(session_id, submission_id)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn generate_session_milestone(
@@ -796,7 +845,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             execution,
         )
         .await
-        .map_err(|error| server_failure(&error))?;
+        .map_err(|error| self.server_failure(&error))?;
         Ok(bcode_session_models::MessageAcceptance {
             queued: status.queued,
             queue_position: status.queue_position,
@@ -845,7 +894,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
                 "presentation note fields are empty or exceed their bounded limits",
             ),
             session_operations::AppendPresentationNoteError::Session(error) => {
-                session_failure(&error)
+                self.session_failure(&error)
             }
         })
     }
@@ -871,7 +920,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             .sessions
             .query_child_sessions(query)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn session_milestones(
@@ -884,7 +933,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             .sessions
             .session_milestones(session_id, query)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn session_artifact_range(
@@ -964,9 +1013,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             session_operations::InvokeSkillError::Unknown => {
                 failure("unknown_skill", "skill is unavailable")
             }
-            session_operations::InvokeSkillError::Invalid(error) => session_failure(&error),
+            session_operations::InvokeSkillError::Invalid(error) => self.session_failure(&error),
             session_operations::InvokeSkillError::Ownership(error)
-            | session_operations::InvokeSkillError::Admission(error) => server_failure(&error),
+            | session_operations::InvokeSkillError::Admission(error) => self.server_failure(&error),
         })?;
         Ok(bcode_session_models::MessageAcceptance {
             queued: status.queued,
@@ -1004,7 +1053,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
             .sessions
             .session_summary_non_owning(session_id)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn delete_session(
@@ -1015,7 +1064,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         let deleted = session_operations::delete(self.state, session_id)
             .await
             .map_err(|error| match error {
-                session_operations::DeleteSessionError::Session(error) => session_failure(&error),
+                session_operations::DeleteSessionError::Session(error) => {
+                    self.session_failure(&error)
+                }
                 error @ session_operations::DeleteSessionError::Busy(_) => {
                     failure(error.code(), error.message())
                 }
@@ -1035,7 +1086,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::history_page(self.state, self.client_id, session_id, query)
             .await
-            .map_err(history_failure)
+            .map_err(|error| self.history_failure(error))
     }
 
     async fn session_history_around(
@@ -1046,7 +1097,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::history_around(self.state, self.client_id, session_id, query)
             .await
-            .map_err(history_failure)
+            .map_err(|error| self.history_failure(error))
     }
 
     async fn session_usage(
@@ -1078,7 +1129,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.require_draft_scope(&scope).await?;
         session_operations::composer_draft(self.state, scope)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn set_composer_draft(
@@ -1089,7 +1140,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.require_draft_scope(&scope).await?;
         session_operations::set_composer_draft(self.state, scope, text)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn set_session_reasoning(
@@ -1102,7 +1153,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         session_operations::set_reasoning(self.state, session_id, effort, summary)
             .await
             .map(|_| ())
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn activate_skill(
@@ -1114,7 +1165,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         session_operations::activate_skill(self.state, session_id, skill_id)
             .await
             .map_err(|error| match error {
-                session_operations::ActivateSkillError::Session(error) => session_failure(&error),
+                session_operations::ActivateSkillError::Session(error) => {
+                    self.session_failure(&error)
+                }
                 error => failure(error.code(), error.message()),
             })
     }
@@ -1127,7 +1180,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::deactivate_skill(self.state, session_id, skill_id)
             .await
-            .map_err(|error| server_failure(&error))
+            .map_err(|error| self.server_failure(&error))
     }
 
     async fn active_skills(
@@ -1146,7 +1199,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::derivation_snapshot(self.state, session_id)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn session_derivation_prompts(
@@ -1157,7 +1210,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::derivation_prompts(self.state, session_id, query)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn derive_session(
@@ -1168,7 +1221,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(request.source.session_id).await?;
         session_operations::derive(self.state, request)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn session_derivation_status(
@@ -1179,7 +1232,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.require_running()?;
         session_operations::derivation_status(self.state, operation_id)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn cancel_session_derivation(
@@ -1198,7 +1251,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         self.selected_location(session_id).await?;
         session_operations::activity(self.state, session_id, query)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn create_session(
@@ -1255,7 +1308,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         session_operations::inspect_compaction(self.state, self.client_id, session_id, query)
             .await
             .map_err(|error| match error {
-                session_operations::ReadHistoryError::Session(error) => session_failure(&error),
+                session_operations::ReadHistoryError::Session(error) => {
+                    self.session_failure(&error)
+                }
                 error @ session_operations::ReadHistoryError::IncompatibleActiveNamespace(_) => {
                     failure(error.code(), error.message())
                 }
@@ -1271,7 +1326,9 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         session_operations::inspect(self.state, self.client_id, session_id, query)
             .await
             .map_err(|error| match error {
-                session_operations::ReadHistoryError::Session(error) => session_failure(&error),
+                session_operations::ReadHistoryError::Session(error) => {
+                    self.session_failure(&error)
+                }
                 error @ session_operations::ReadHistoryError::IncompatibleActiveNamespace(_) => {
                     failure(error.code(), error.message())
                 }
@@ -1342,7 +1399,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         result.map_err(|error| match error {
             session_operations::SubmitTurnError::Admission(error)
             | session_operations::SubmitTurnError::Dispatch(crate::ServerError::Session(error)) => {
-                session_failure(&error)
+                self.session_failure(&error)
             }
             session_operations::SubmitTurnError::Dispatch(_) => failure(
                 "session_turn_dispatch_failed",
@@ -1427,7 +1484,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
                 session_operations::SetAgentError::UnknownAgent(_) => {
                     failure("unknown_agent", "unknown prompt profile")
                 }
-                session_operations::SetAgentError::Session(error) => session_failure(&error),
+                session_operations::SetAgentError::Session(error) => self.session_failure(&error),
             })
     }
 
@@ -1447,7 +1504,7 @@ impl SessionApplication for SessionApplicationHandle<'_> {
         )
         .await
         .map_err(|error| match error {
-            crate::ServerError::Session(error) => session_failure(&error),
+            crate::ServerError::Session(error) => self.session_failure(&error),
             _ => failure(
                 "session_turn_cancel_failed",
                 "turn cancellation request failed",
@@ -1538,7 +1595,7 @@ impl bcode_session_models::application::RuntimeWorkApplication for SessionApplic
         self.selected_location(session_id).await?;
         super::runtime_work_operations::history(self.state, session_id, limit)
             .await
-            .map_err(|error| session_failure(&error))
+            .map_err(|error| self.session_failure(&error))
     }
 
     async fn cancel_runtime_work(
@@ -1557,12 +1614,30 @@ impl bcode_session_models::application::RuntimeWorkApplication for SessionApplic
     }
 }
 
-fn history_failure(error: session_operations::ReadHistoryError) -> SessionApplicationFailure {
+fn history_failure_for_daemon(
+    daemon_instance_id: &str,
+    error: session_operations::ReadHistoryError,
+) -> SessionApplicationFailure {
     match error {
-        session_operations::ReadHistoryError::Session(error) => session_failure(&error),
+        session_operations::ReadHistoryError::Session(error) => {
+            session_failure_for_daemon(daemon_instance_id, &error)
+        }
         error @ session_operations::ReadHistoryError::IncompatibleActiveNamespace(_) => {
             failure(error.code(), error.message())
         }
+    }
+}
+
+fn server_failure_for_daemon(
+    daemon_instance_id: &str,
+    error: &crate::ServerError,
+) -> SessionApplicationFailure {
+    match error {
+        crate::ServerError::Session(error) => session_failure_for_daemon(daemon_instance_id, error),
+        _ => failure(
+            "session_operation_failed",
+            "session operation failed; inspect canonical state before retrying",
+        ),
     }
 }
 
@@ -1604,6 +1679,20 @@ fn model_revision_conflict() -> SessionApplicationFailure {
 }
 
 fn session_failure(error: &bcode_session::SessionError) -> SessionApplicationFailure {
+    session_failure_for_daemon_opt(None, error)
+}
+
+fn session_failure_for_daemon(
+    daemon_instance_id: &str,
+    error: &bcode_session::SessionError,
+) -> SessionApplicationFailure {
+    session_failure_for_daemon_opt(Some(daemon_instance_id), error)
+}
+
+fn session_failure_for_daemon_opt(
+    daemon_instance_id: Option<&str>,
+    error: &bcode_session::SessionError,
+) -> SessionApplicationFailure {
     use bcode_session::SessionError;
     if matches!(error, SessionError::ModelRevisionConflict { .. }) {
         return model_revision_conflict();
@@ -1612,6 +1701,17 @@ fn session_failure(error: &bcode_session::SessionError) -> SessionApplicationFai
         return failure;
     }
     let (code, message) = match error {
+        SessionError::Lease(bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon {
+            owner,
+            ..
+        }) if daemon_instance_id
+            .is_some_and(|id| crate::is_local_session_lease_owner(id, owner.as_deref())) =>
+        {
+            (
+                "session_active_locally",
+                "session is currently active in this daemon; detach active clients or release ownership before retrying",
+            )
+        }
         SessionError::Lease(bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon {
             ..
         }) => (
@@ -1763,7 +1863,10 @@ mod tests {
     async fn admitted_compaction_observes_terminal_result_separately() {
         use bcode_session_models::SessionCompactionOperation as _;
         let (sender, completion) = tokio::sync::oneshot::channel();
-        let operation = ServerSessionCompactionOperation { completion };
+        let operation = ServerSessionCompactionOperation {
+            completion,
+            daemon_instance_id: "test-daemon".into(),
+        };
         let task = tokio::spawn(operation.complete());
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
@@ -1793,10 +1896,13 @@ mod tests {
         ] {
             let (sender, completion) = tokio::sync::oneshot::channel();
             assert!(sender.send(Err(error)).is_ok());
-            let failure = ServerSessionCompactionOperation { completion }
-                .complete()
-                .await
-                .expect_err("terminal failure");
+            let failure = ServerSessionCompactionOperation {
+                completion,
+                daemon_instance_id: "test-daemon".into(),
+            }
+            .complete()
+            .await
+            .expect_err("terminal failure");
             assert_eq!(failure.code, code);
             assert_eq!(failure.message, message);
         }
@@ -2642,5 +2748,312 @@ mod tests {
             session_failure(&bcode_session::SessionError::NotFound(SessionId::new())).code,
             "session_not_found"
         );
+    }
+
+    #[test]
+    fn daemon_never_reports_its_own_lease_as_owned_by_another_daemon() {
+        let session_id = SessionId::new();
+        let local_owner = bcode_session::lease::SessionLeaseOwner {
+            schema_version: 3,
+            session_id,
+            lease_token: "local-token".into(),
+            pid: std::process::id(),
+            storage_writer_epoch: Some(bcode_session::lease::CURRENT_SESSION_STORAGE_WRITER_EPOCH),
+            daemon_namespace: Some("local-ns".into()),
+            build_fingerprint: Some("build-a".into()),
+            protocol_version: Some(1),
+            endpoint: None,
+            executable_path: None,
+            daemon_instance_id: Some("daemon-self".into()),
+            acquired_at_ms: 1,
+            last_seen_ms: 1,
+        };
+        let local_error = bcode_session::SessionError::Lease(
+            bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon {
+                session_id,
+                owner: Some(Box::new(local_owner.clone())),
+                owner_summary: ": local".into(),
+            },
+        );
+        let app_local = session_failure_for_daemon("daemon-self", &local_error);
+        assert_eq!(app_local.code, "session_active_locally");
+        assert!(!app_local.message.contains("another daemon"));
+
+        let rpc_local = crate::session_error_response_for_daemon("daemon-self", &local_error);
+        assert_eq!(rpc_local.code, "session_active_locally");
+        assert!(!rpc_local.message.contains("another incompatible"));
+
+        let mut foreign_owner = local_owner;
+        foreign_owner.daemon_instance_id = Some("daemon-other".into());
+        let foreign_error = bcode_session::SessionError::Lease(
+            bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon {
+                session_id,
+                owner: Some(Box::new(foreign_owner)),
+                owner_summary: ": foreign".into(),
+            },
+        );
+        assert_eq!(
+            session_failure_for_daemon("daemon-self", &foreign_error).code,
+            "session_active_elsewhere"
+        );
+        assert_eq!(
+            crate::session_error_response_for_daemon("daemon-self", &foreign_error).code,
+            "session_active_elsewhere"
+        );
+    }
+
+    #[tokio::test]
+    async fn reattaching_client_to_another_session_releases_previous_session_ownership() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+            root.path(),
+            bcode_metrics::MetricsRegistry::disabled(),
+            bcode_session::lease::SessionLeaseOwnerContext {
+                daemon_instance_id: Some("reattach-daemon".into()),
+                ..bcode_session::lease::SessionLeaseOwnerContext::default()
+            },
+        )
+        .unwrap();
+        let state = Arc::new(crate::tests::test_server_state(sessions));
+        let first = state
+            .sessions
+            .create_session(Some("first".into()), root.path().into())
+            .await
+            .unwrap();
+        let second = state
+            .sessions
+            .create_session(Some("second".into()), root.path().into())
+            .await
+            .unwrap();
+        let client_id = ClientId::new();
+
+        state
+            .sessions
+            .attach_session_recent(first.id, client_id, 8)
+            .await
+            .unwrap();
+        state.attach_client_session(client_id, first.id).await;
+        assert!(state.sessions.session_is_owned(first.id).await);
+
+        state
+            .sessions
+            .attach_session_recent(second.id, client_id, 8)
+            .await
+            .unwrap();
+        state.attach_client_session(client_id, second.id).await;
+
+        assert!(
+            !state.sessions.session_is_owned(first.id).await,
+            "previous session must release runtime ownership when client switches sessions"
+        );
+        assert_eq!(
+            bcode_session::lease::active_session_owners(root.path(), first.id).unwrap(),
+            Vec::new()
+        );
+        assert!(state.sessions.session_is_owned(second.id).await);
+
+        state.detach_client_session(client_id).await.unwrap();
+        assert!(!state.sessions.session_is_owned(second.id).await);
+        state.sessions.shutdown_catalog_updates().await;
+        drop(state);
+    }
+
+    async fn assert_read_only_history_diagnostics(
+        app: &SessionApplicationHandle<'_>,
+        session_id: SessionId,
+    ) {
+        let history = app
+            .session_history_page(
+                session_id,
+                bcode_session_models::SessionHistoryQuery {
+                    cursor: None,
+                    limit: 16,
+                    direction: SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .expect("history page");
+        assert_ne!(history.events.len(), 0);
+
+        let around = app
+            .session_history_around(
+                session_id,
+                bcode_session_models::SessionHistoryAroundQuery {
+                    sequence: 0,
+                    before: 0,
+                    after: 4,
+                },
+            )
+            .await
+            .expect("history around");
+        assert!(around.anchor_present);
+
+        let inspect = app
+            .inspect_session(
+                session_id,
+                SessionInspectionQuery {
+                    category: SessionInspectionCategory::SelectionChanges,
+                    cursor: None,
+                    limit: 16,
+                    direction: SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .expect("inspection");
+        assert_eq!(inspect.session_id, session_id);
+
+        let compaction = app
+            .inspect_compaction(
+                session_id,
+                bcode_session_models::SessionCompactionInspectionQuery {
+                    before: None,
+                    limit: 16,
+                },
+            )
+            .await
+            .expect("compaction inspection");
+        assert!(!compaction.degraded);
+    }
+
+    async fn assert_read_only_diagnostics(
+        state: &Arc<ServerState>,
+        session_id: SessionId,
+        submission_id: &bcode_session_models::SubmissionId,
+    ) {
+        use bcode_session_models::application::RuntimeWorkApplication as _;
+        use bcode_workflow_view_models::application::SessionProgressApplication as _;
+
+        let reader_client = ClientId::new();
+        let queue = crate::submission_recovery::status(state, session_id)
+            .await
+            .expect("queue status");
+        assert_eq!(
+            queue.oldest.as_ref().map(|r| &r.submission.id),
+            Some(submission_id)
+        );
+
+        let progress =
+            crate::services_application::ServicesApplicationHandle::new(state, reader_client)
+                .session_progress(session_id)
+                .await
+                .expect("progress");
+        assert_eq!(progress.session_id, session_id.to_string());
+
+        let app = SessionApplicationHandle::new(state, reader_client);
+        assert_read_only_history_diagnostics(&app, session_id).await;
+        assert_eq!(
+            app.session_summary(session_id).await.expect("summary").id,
+            session_id
+        );
+        let pending = app
+            .pending_submissions(session_id, None, 32)
+            .await
+            .expect("pending submissions");
+        assert_eq!(pending.records.len(), 1);
+        assert_eq!(&pending.records[0].submission.id, submission_id);
+
+        let children = app
+            .query_child_sessions(bcode_session_models::SessionChildQuery {
+                parent_id: session_id,
+                after: None,
+                limit: 16,
+            })
+            .await
+            .expect("children");
+        assert_eq!(children.children, Vec::new());
+
+        let activity = app
+            .session_activity(
+                session_id,
+                bcode_session_models::SessionActivityQuery {
+                    scope: bcode_session_models::SessionActivityScope::Own,
+                    after: None,
+                    limit: 16,
+                },
+            )
+            .await
+            .expect("activity");
+        assert_eq!(activity.own.session_id, session_id);
+
+        assert_eq!(
+            app.runtime_work_history(session_id, 16)
+                .await
+                .expect("runtime work history"),
+            Vec::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_diagnostics_succeed_while_daemon_holds_active_session_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let metrics = bcode_metrics::MetricsRegistry::in_memory();
+        let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+            root.path(),
+            metrics.clone(),
+            bcode_session::lease::SessionLeaseOwnerContext {
+                daemon_instance_id: Some("diagnostics-owner-daemon".into()),
+                ..bcode_session::lease::SessionLeaseOwnerContext::default()
+            },
+        )
+        .unwrap();
+        let state = Arc::new(crate::tests::test_server_state(sessions));
+        let session = state
+            .sessions
+            .create_session(Some("active".into()), root.path().into())
+            .await
+            .unwrap();
+        let owner_client = ClientId::new();
+        state
+            .sessions
+            .attach_session_recent(session.id, owner_client, 16)
+            .await
+            .unwrap();
+        state.attach_client_session(owner_client, session.id).await;
+        assert!(state.sessions.session_is_owned(session.id).await);
+
+        let submission_id = bcode_session_models::SubmissionId("pending-diag".into());
+        state
+            .sessions
+            .accept_submission(
+                session.id,
+                bcode_session_models::PromptSubmission {
+                    id: submission_id.clone(),
+                    client_id: owner_client,
+                    text: "queued diagnostic input".into(),
+                    requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                    target: bcode_session_models::SubmissionTarget::OwnTurn {
+                        turn_id: bcode_session_models::TurnId("turn-diag".into()),
+                    },
+                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                    execution_descriptor: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        let opens_before = metrics
+            .snapshot()
+            .counters
+            .get("session.db.open_total")
+            .copied()
+            .unwrap_or(0);
+
+        assert_read_only_diagnostics(&state, session.id, &submission_id).await;
+
+        let opens_after = metrics
+            .snapshot()
+            .counters
+            .get("session.db.open_total")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(
+            opens_after, opens_before,
+            "read-only diagnostics on an owned session must reuse the actor's open DB handle"
+        );
+
+        state.detach_client_session(owner_client).await.unwrap();
+        assert!(!state.sessions.session_is_owned(session.id).await);
+        state.sessions.shutdown_catalog_updates().await;
+        drop(state);
     }
 }

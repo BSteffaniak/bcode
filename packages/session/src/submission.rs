@@ -515,35 +515,99 @@ impl crate::SessionManager {
         kind: SessionEventKind,
     ) -> Result<bcode_session_models::SubmissionRecoveryResult, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let (record, event) = handle
-            .recover_submission(kind, self.next_activity_timestamp_ms())
-            .await?;
-        let duplicate = event.is_none();
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let (record, event) = handle
+                .recover_submission(kind, self.next_activity_timestamp_ms())
+                .await?;
+            let duplicate = event.is_none();
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((record, event, duplicate, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (record, event, duplicate, summary) = outcome?;
         if let Some(event) = event {
             self.publish_committed_mutation(event, summary);
         }
         Ok(bcode_session_models::SubmissionRecoveryResult { record, duplicate })
     }
+}
 
+pub fn submission_queue_status_from_oldest(
+    oldest: Option<SubmissionRecord>,
+) -> bcode_session_models::SubmissionQueueStatus {
+    let blocker = oldest.as_ref().and_then(|record| {
+        use bcode_session_models::{SubmissionQueueBlocker as B, SubmissionStatus};
+        if validate_recovery_owner(record).is_err() {
+            Some(B::WorkflowAuthorityRequired)
+        } else if matches!(record.status, SubmissionStatus::Activated { .. }) {
+            Some(B::InterruptedTurn)
+        } else {
+            None
+        }
+    });
+    bcode_session_models::SubmissionQueueStatus { oldest, blocker }
+}
+
+pub fn evaluate_recovery_retry(
+    record: Option<SubmissionRecord>,
+    retry: Option<(SessionEventKind, SubmissionRecord)>,
+    kind: &SessionEventKind,
+) -> Result<Option<bcode_session_models::SubmissionRecoveryResult>, crate::SessionError> {
+    let invalid = || {
+        crate::SessionError::EventSerialization(
+            "conflicting or unavailable submission recovery".into(),
+        )
+    };
+    let record = record.ok_or_else(invalid)?;
+    validate_recovery_owner(&record)?;
+    match retry {
+        Some((retry_kind, original_record)) if &retry_kind == kind => {
+            Ok(Some(bcode_session_models::SubmissionRecoveryResult {
+                record: original_record,
+                duplicate: true,
+            }))
+        }
+        Some(_) => Err(invalid()),
+        None => Ok(None),
+    }
+}
+
+impl crate::SessionManager {
     /// Read the oldest actionable queue record, including ambiguous activated input.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     /// # Errors
     /// Returns projection/storage errors without replay or repair.
     pub async fn submission_queue_status(
         &self,
         session_id: bcode_session_models::SessionId,
     ) -> Result<bcode_session_models::SubmissionQueueStatus, crate::SessionError> {
-        self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .submission_queue_status()
-            .await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.submission_queue_status().await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        let oldest = db.submission_queue_head().await?;
+        Ok(submission_queue_status_from_oldest(oldest))
     }
 
     /// Inspect an exact retry before config I/O; the eventual mutation rechecks atomically.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     /// # Errors
     /// Rejects conflicting operation identities, workflow ownership and unavailable storage.
     pub async fn check_submission_recovery_retry(
@@ -554,25 +618,43 @@ impl crate::SessionManager {
         operation_id: String,
         descriptor: Option<bcode_session_models::SubmissionExecutionDescriptor>,
     ) -> Result<Option<bcode_session_models::SubmissionRecoveryResult>, crate::SessionError> {
-        self.ensure_session_loaded(session_id).await?;
         let kind = if let Some(descriptor) = descriptor {
             SessionEventKind::SubmissionRecoveryAuthorized {
-                submission_id: id,
+                submission_id: id.clone(),
                 expected_accepted_sequence: expected_sequence,
                 operation_id,
                 descriptor,
             }
         } else {
             SessionEventKind::SubmissionPendingCancelled {
-                submission_id: id,
+                submission_id: id.clone(),
                 expected_accepted_sequence: expected_sequence,
                 operation_id,
             }
         };
-        self.session_handle(session_id)
-            .await?
-            .check_submission_recovery_retry(kind)
-            .await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.check_submission_recovery_retry(kind).await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let invalid = || {
+            crate::SessionError::EventSerialization(
+                "conflicting or unavailable submission recovery".into(),
+            )
+        };
+        let operation_id = recovery_identity(&kind).ok_or_else(invalid)?;
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        let record = db.submission(&id).await?;
+        let retry = db.submission_recovery_operation(operation_id).await?;
+        evaluate_recovery_retry(record, retry, &kind)
     }
 
     /// Admit an independent queued turn without activating its input into conversation.
@@ -605,19 +687,24 @@ impl crate::SessionManager {
         descriptor: Option<bcode_session_models::SubmissionExecutionDescriptor>,
     ) -> Result<(bcode_session_models::TurnAdmission, Vec<SessionEvent>), crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let result = handle
-            .admit_queued_turn(
-                client_id,
-                text,
-                admission,
-                descriptor,
-                self.next_activity_timestamp_ms(),
-            )
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let result = handle
+                .admit_queued_turn(
+                    client_id,
+                    text,
+                    admission,
+                    descriptor,
+                    self.next_activity_timestamp_ms(),
+                )
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((result, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (result, summary) = outcome?;
         for event in &result.events {
             self.publish_committed_mutation(event.clone(), summary.clone());
         }
@@ -625,6 +712,9 @@ impl crate::SessionManager {
     }
 
     /// Read a target-indexed bounded pending page without scanning unrelated submissions.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     /// # Errors
     /// Fails closed on unavailable or stale storage.
     pub async fn pending_submissions_for_turn(
@@ -634,11 +724,25 @@ impl crate::SessionManager {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<SubmissionRecord>, crate::SessionError> {
-        self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .pending_submissions_for_turn(turn_id, after, limit)
-            .await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle
+                .pending_submissions_for_turn(turn_id, after, limit)
+                .await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db
+            .pending_submissions_for_turn(&turn_id, after, limit)
+            .await?)
     }
 
     /// Record a nonterminal context failure while retaining the pending scheduling obligation.
@@ -651,13 +755,18 @@ impl crate::SessionManager {
         issue: bcode_session_models::SubmissionContextIssue,
     ) -> Result<SubmissionRecord, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let (record, event) = handle
-            .observe_submission_context(id, issue, self.next_activity_timestamp_ms())
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let (record, event) = handle
+                .observe_submission_context(id, issue, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((record, event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (record, event, summary) = outcome?;
         if let Some(event) = event {
             self.publish_committed_mutation(event, summary);
         }
@@ -673,10 +782,16 @@ impl crate::SessionManager {
         session_id: bcode_session_models::SessionId,
     ) -> Result<bcode_session_models::ActivatedConversationSnapshot, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .activated_conversation_snapshot()
-            .await
+        let result = async {
+            self.session_handle(session_id)
+                .await?
+                .activated_conversation_snapshot()
+                .await
+        }
+        .await;
+        self.release_persistent_idle_session_resources(session_id)
+            .await;
+        result
     }
 
     /// Accept a durable prompt without admitting an independent turn or changing model context.
@@ -688,13 +803,18 @@ impl crate::SessionManager {
         submission: bcode_session_models::PromptSubmission,
     ) -> Result<SubmissionRecord, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let (record, event) = handle
-            .accept_submission(submission, self.next_activity_timestamp_ms())
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let (record, event) = handle
+                .accept_submission(submission, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((record, event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (record, event, summary) = outcome?;
         if let Some(event) = event {
             self.publish_committed_mutation(event, summary);
         }
@@ -709,13 +829,18 @@ impl crate::SessionManager {
         id: SubmissionId,
     ) -> Result<SubmissionRecord, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let (record, event) = handle
-            .activate_submission(id, self.next_activity_timestamp_ms())
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let (record, event) = handle
+                .activate_submission(id, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((record, event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (record, event, summary) = outcome?;
         if let Some(event) = event {
             self.publish_committed_mutation(event, summary);
         }
@@ -730,19 +855,27 @@ impl crate::SessionManager {
         id: SubmissionId,
     ) -> Result<SubmissionRecord, crate::SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let (record, event) = handle
-            .cancel_submission(id, self.next_activity_timestamp_ms())
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let (record, event) = handle
+                .cancel_submission(id, self.next_activity_timestamp_ms())
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, crate::SessionError>((record, event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (record, event, summary) = outcome?;
         if let Some(event) = event {
             self.publish_committed_mutation(event, summary);
         }
         Ok(record)
     }
     /// Look up one durable submission independent of history paging and compaction.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     /// # Errors
     /// Returns storage errors or stale projection errors without repairing state.
     pub async fn submission(
@@ -750,10 +883,26 @@ impl crate::SessionManager {
         session_id: bcode_session_models::SessionId,
         id: SubmissionId,
     ) -> Result<Option<SubmissionRecord>, crate::SessionError> {
-        self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id).await?.submission(id).await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.submission(id).await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db.submission(&id).await?)
     }
     /// Read an acceptance-ordered pending page capped at 256 rows.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     /// # Errors
     /// Returns storage errors or stale projection errors without repairing state.
     pub async fn pending_submissions(
@@ -762,11 +911,21 @@ impl crate::SessionManager {
         after: Option<u64>,
         limit: usize,
     ) -> Result<Vec<SubmissionRecord>, crate::SessionError> {
-        self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .pending_submissions(after, limit)
-            .await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle.pending_submissions(after, limit).await;
+        }
+        let Some(store) = &self.store else {
+            return Err(crate::SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(crate::SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db.pending_submissions(after, limit).await?)
     }
 }
 

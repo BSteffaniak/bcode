@@ -3047,10 +3047,19 @@ impl ServerState {
     }
 
     async fn attach_client_session(&self, client_id: ClientId, session_id: SessionId) {
-        self.attached_client_sessions
+        let previous = self
+            .attached_client_sessions
             .lock()
             .await
             .insert(client_id, session_id);
+        if let Some(previous) = previous
+            && previous != session_id
+        {
+            let _ = self.sessions.detach_session(previous, client_id).await;
+            self.deactivate_session_namespace_if_inactive(previous)
+                .await;
+            self.release_session_resources_if_idle(previous).await;
+        }
     }
 
     async fn detach_client_session(
@@ -16190,9 +16199,9 @@ async fn handle_prepare_session_open(
         Err(session_operations::PrepareOpenError::Incompatible(message)) => {
             Response::Err(ErrorResponse::new("session_writer_incompatible", message))
         }
-        Err(session_operations::PrepareOpenError::Session(error)) => {
-            Response::Err(session_error_response(&error))
-        }
+        Err(session_operations::PrepareOpenError::Session(error)) => Response::Err(
+            session_error_response_for_daemon(&state.daemon_status.instance_id, &error),
+        ),
     };
     send_response(writer, request_id, response).await
 }
@@ -16615,8 +16624,45 @@ const fn ownership_recovery_guidance() -> &'static str {
     "ownership releases when the final client disconnects and session work becomes quiescent, but a lock can outlive its lease record, in which case no owner is reported; run `bcode session diagnose <session-id>` to identify the holder, then `bcode session release-owner <session-id>` for non-destructive explicit release that reports blockers, or `bcode session stop-owner <session-id>` for verified graceful daemon shutdown; use `bcode session kill-owner <session-id>` only as a reviewed last resort after identity verification, and never stop a daemon that is still serving other clients"
 }
 
+pub(crate) fn is_local_session_lease_owner(
+    daemon_instance_id: &str,
+    owner: Option<&bcode_session::lease::SessionLeaseOwner>,
+) -> bool {
+    owner.is_some_and(|owner| {
+        owner.daemon_instance_id.as_deref() == Some(daemon_instance_id)
+            && owner.pid == std::process::id()
+    })
+}
+
 fn session_error_response(error: &bcode_session::SessionError) -> ErrorResponse {
+    session_error_response_for_daemon_opt(None, error)
+}
+
+pub(crate) fn session_error_response_for_daemon(
+    daemon_instance_id: &str,
+    error: &bcode_session::SessionError,
+) -> ErrorResponse {
+    session_error_response_for_daemon_opt(Some(daemon_instance_id), error)
+}
+
+fn session_error_response_for_daemon_opt(
+    daemon_instance_id: Option<&str>,
+    error: &bcode_session::SessionError,
+) -> ErrorResponse {
     match error {
+        bcode_session::SessionError::Lease(
+            bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon { owner, .. },
+        ) if daemon_instance_id
+            .is_some_and(|id| is_local_session_lease_owner(id, owner.as_deref())) =>
+        {
+            ErrorResponse::new(
+                "session_active_locally",
+                format!(
+                    "session is currently active in this daemon ({}); detach active clients or run `bcode session release-owner <session-id>` before retrying",
+                    daemon_instance_id.unwrap_or_default()
+                ),
+            )
+        }
         bcode_session::SessionError::Lease(
             bcode_session::lease::SessionLeaseError::OwnedByOtherDaemon { .. },
         ) => ErrorResponse::new(
@@ -16816,7 +16862,10 @@ async fn handle_attach_session(
             send_response(
                 writer,
                 request_id,
-                Response::Err(session_error_response(&error)),
+                Response::Err(session_error_response_for_daemon(
+                    &state.daemon_status.instance_id,
+                    &error,
+                )),
             )
             .await?;
             state.cancel_session_namespace_attach(session_id).await;
@@ -16893,7 +16942,10 @@ async fn handle_attach_session_recent(
             send_response(
                 writer,
                 request_id,
-                Response::Err(session_error_response(&error)),
+                Response::Err(session_error_response_for_daemon(
+                    &state.daemon_status.instance_id,
+                    &error,
+                )),
             )
             .await?;
             state.cancel_session_namespace_attach(session_id).await;
@@ -16975,7 +17027,10 @@ async fn handle_attach_session_projection_window(
             send_response(
                 writer,
                 request_id,
-                Response::Err(session_error_response(&error)),
+                Response::Err(session_error_response_for_daemon(
+                    &state.daemon_status.instance_id,
+                    &error,
+                )),
             )
             .await?;
             state.cancel_session_namespace_attach(session_id).await;
@@ -17020,16 +17075,16 @@ async fn finish_attach_session_projection_window_success(
         "server.attach_projection_window.projection_item_count",
         usize_to_u64(projection_window.transcript_items.len()),
     );
+    *context.attached_session = Some(session_id);
+    state
+        .attach_client_session(context.client_id, session_id)
+        .await;
     let restore_started_at = Instant::now();
     restore_active_skills_from_history(&attachment.history, state, session_id).await;
     state.metrics.record_histogram(
         "server.attach_projection_window.restore_active_skills_duration_ms",
         elapsed_ms(restore_started_at),
     );
-    *context.attached_session = Some(session_id);
-    state
-        .attach_client_session(context.client_id, session_id)
-        .await;
     let compact_started_at = Instant::now();
     let compacted_history = compact_attach_history(attachment.history);
     state.metrics.record_histogram(
@@ -17124,16 +17179,16 @@ async fn finish_attach_session_recent_success(
         "server.attach_recent.input_history_entry_count",
         usize_to_u64(attachment.input_history.len()),
     );
+    *context.attached_session = Some(session_id);
+    state
+        .attach_client_session(context.client_id, session_id)
+        .await;
     let restore_started_at = Instant::now();
     restore_active_skills_from_history(&attachment.history, state, session_id).await;
     state.metrics.record_histogram(
         "server.attach_recent.restore_active_skills_duration_ms",
         elapsed_ms(restore_started_at),
     );
-    *context.attached_session = Some(session_id);
-    state
-        .attach_client_session(context.client_id, session_id)
-        .await;
     let compact_started_at = Instant::now();
     let compacted_history = compact_attach_history(attachment.history);
     state.metrics.record_histogram(
@@ -21261,7 +21316,9 @@ async fn apply_skill_model_request(
             },
         )
         .await
-        .map_err(|error| session_error_response(&error))?;
+        .map_err(|error| {
+            session_error_response_for_daemon(&state.daemon_status.instance_id, &error)
+        })?;
     let mut selection = current_selection;
     selection.provider_plugin_id = provider_to_selection(&provider);
     selection.requested_model_id = None;

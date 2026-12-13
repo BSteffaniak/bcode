@@ -21,7 +21,9 @@ use bcode_feedback_models::{
     OP_TRIAGE_TURN_ENDED, StartedTriage, StartedTriageQuery, TriageLease, TriageTurnEndedRequest,
 };
 use bcode_session_models::{
-    ModelTurnOutcome, SessionId, SubmissionQueueBlocker, SubmissionQueueStatus, SubmissionStatus,
+    MAX_SESSION_HISTORY_READ_EVENTS, ModelTurnOutcome, SessionEventKind, SessionHistoryDirection,
+    SessionHistoryQuery, SessionId, SubmissionQueueBlocker, SubmissionQueueStatus,
+    SubmissionStatus,
 };
 
 use crate::dispatch::{DELIVERY_LEASE, deliver_leased};
@@ -31,8 +33,6 @@ use crate::{FeedbackClientError, call};
 const DELIVERIES_PER_PASS: usize = 8;
 /// Started items checked per pass.
 const CHECKS_PER_PASS: usize = 16;
-/// How long a check waits to learn whether a started turn has ended.
-const OUTCOME_WAIT: Duration = Duration::from_millis(500);
 
 /// How often the dispatcher looks for work.
 #[derive(Debug, Clone)]
@@ -201,9 +201,10 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
     )
     .await?;
     for started in started {
-        let ending = match turn_ending(client, &started).await {
-            Some(ending) => Some(ending),
-            None => release_held_turn(client, &started).await,
+        let ending = match observed_ending(client, &started.session_id, &started.turn_id).await {
+            ObservedTurn::Ended(ending, detail) => Some((ending, detail)),
+            ObservedTurn::Running => release_held_turn(client, &started).await,
+            ObservedTurn::Unavailable => None,
         };
         let Some((ending, detail)) = ending else {
             continue;
@@ -224,43 +225,68 @@ async fn check_started_turns(client: &BcodeClient) -> Result<(), FeedbackClientE
     Ok(())
 }
 
-/// How a started turn ended, or `None` while it runs or its end cannot be observed yet.
-async fn turn_ending(
-    client: &BcodeClient,
-    started: &StartedTriage,
-) -> Option<(IntakeTurnEnding, String)> {
-    observed_ending(client, &started.session_id, &started.turn_id, OUTCOME_WAIT).await
+/// Non-owning observation of a started intake turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ObservedTurn {
+    /// The turn reached a terminal outcome, or its session is missing or invalid.
+    Ended(IntakeTurnEnding, String),
+    /// History was read and shows no terminal outcome for the turn yet.
+    Running,
+    /// History could not be read right now (for example, another build's daemon owns the session).
+    Unavailable,
 }
 
-/// How `turn_id` in `session_id` ended, or `None` while it runs or its end cannot be observed
-/// yet. A missing or malformed session counts as a failed turn.
+/// Observe how `turn_id` in `session_id` ended without attaching the session or acquiring a
+/// session lease.
+///
+/// Reading bounded session history non-owningly ensures dispatchers running in daemons of
+/// different builds never steal ownership of the shared intake session while checking started
+/// turns. A missing or malformed session counts as a failed turn.
 pub(crate) async fn observed_ending(
     client: &BcodeClient,
     session_id: &str,
     turn_id: &str,
-    wait: Duration,
-) -> Option<(IntakeTurnEnding, String)> {
+) -> ObservedTurn {
     let Ok(session_id) = session_id.parse::<SessionId>() else {
-        return Some((
+        return ObservedTurn::Ended(
             IntakeTurnEnding::Failed,
             format!("intake session {session_id} is not a session id"),
-        ));
+        );
     };
-    let mut watcher = match client.watch_session(session_id, 0).await {
-        Ok(watcher) => watcher,
+    let page = match client
+        .session_history_page(
+            session_id,
+            SessionHistoryQuery {
+                cursor: None,
+                limit: MAX_SESSION_HISTORY_READ_EVENTS,
+                direction: SessionHistoryDirection::Backward,
+            },
+        )
+        .await
+    {
+        Ok(page) => page,
         Err(ClientError::Server { code, .. }) if code == "session_not_found" => {
-            return Some((
+            return ObservedTurn::Ended(
                 IntakeTurnEnding::Failed,
                 "the intake session no longer exists".to_owned(),
-            ));
+            );
         }
-        Err(_) => return None,
+        Err(_) => return ObservedTurn::Unavailable,
     };
-    let outcome = watcher
-        .recover_and_wait_for_turn_outcome(turn_id, wait)
-        .await
-        .ok()?;
-    Some(ending(outcome))
+    if page.session_id != session_id {
+        return ObservedTurn::Unavailable;
+    }
+    match page.events.iter().find_map(|event| match &event.kind {
+        SessionEventKind::ModelTurnFinished {
+            turn_id: finished,
+            outcome,
+            ..
+        } if event.session_id == session_id && finished == turn_id => Some(ending(*outcome)),
+        _ => None,
+    }) {
+        Some((ending, detail)) => ObservedTurn::Ended(ending, detail),
+        None => ObservedTurn::Running,
+    }
 }
 
 /// Cancel `started`'s turn when it heads the intake queue but cannot run because its

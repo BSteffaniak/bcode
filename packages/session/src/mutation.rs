@@ -56,20 +56,35 @@ impl SessionManager {
 
     /// Look up one admission identity without admitting or starting work.
     ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the session cannot be loaded or its receipt cannot be read.
+    /// Returns an error if the session does not exist or its receipt cannot be read.
     pub async fn turn_receipt(
         &self,
         session_id: SessionId,
         producer: &str,
         idempotency_key: &str,
     ) -> Result<Option<bcode_session_models::TurnReceipt>, SessionError> {
-        self.ensure_session_loaded(session_id).await?;
-        self.session_handle(session_id)
-            .await?
-            .turn_receipt(producer.to_owned(), idempotency_key.to_owned())
-            .await
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached_handle = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached_handle {
+            return handle
+                .turn_receipt(producer.to_owned(), idempotency_key.to_owned())
+                .await;
+        }
+        let Some(store) = &self.store else {
+            return Err(SessionError::NotFound(session_id));
+        };
+        if !crate::db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(SessionError::NotFound(session_id));
+        }
+        let db = crate::db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path())
+            .await?;
+        Ok(db.turn_receipt(producer, idempotency_key).await?)
     }
 
     /// Atomically admit an ordinary turn and return its durable receipt.
@@ -120,14 +135,19 @@ impl SessionManager {
         admission: bcode_session_models::TurnAdmissionMetadata,
     ) -> Result<actor::TurnAdmissionResult, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let result = handle
-            .append_user_message(client_id, text, admission, activity_timestamp_ms)
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            let result = handle
+                .append_user_message(client_id, text, admission, activity_timestamp_ms)
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((result, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (result, summary) = outcome?;
         for event in &result.events {
             self.publish_committed_mutation(event.clone(), summary.clone());
         }
@@ -343,17 +363,22 @@ impl SessionManager {
             ));
         }
         Box::pin(self.ensure_session_loaded(session_id)).await?;
-        let handle = self.session_handle(session_id).await?;
-        let events = handle
-            .append_permission_batch_resolved(
-                permission_ids,
-                approved,
-                self.next_activity_timestamp_ms(),
-            )
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let events = handle
+                .append_permission_batch_resolved(
+                    permission_ids,
+                    approved,
+                    self.next_activity_timestamp_ms(),
+                )
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((events, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (events, summary) = outcome?;
         for event in &events {
             self.publish_committed_mutation(event.clone(), summary.clone());
         }
@@ -743,18 +768,23 @@ impl SessionManager {
         usage.cost = None;
         usage.validate().map_err(SessionError::EventSerialization)?;
         Box::pin(self.ensure_session_loaded(session_id)).await?;
-        let handle = self.session_handle(session_id).await?;
-        let event = handle
-            .append_usage_with_cost(
-                SessionEventKind::ModelUsage { turn_id, usage },
-                cost,
-                original,
-                self.next_activity_timestamp_ms(),
-            )
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let event = handle
+                .append_usage_with_cost(
+                    SessionEventKind::ModelUsage { turn_id, usage },
+                    cost,
+                    original,
+                    self.next_activity_timestamp_ms(),
+                )
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (event, summary) = outcome?;
         self.publish_committed_mutation(event.clone(), summary);
         Ok(event)
     }
@@ -808,12 +838,17 @@ impl SessionManager {
         // Appends are reached from deep async chains such as IPC request dispatch. Boxing the
         // session-loading tail keeps this path's stack frame bounded regardless of caller depth.
         Box::pin(self.ensure_session_loaded(session_id)).await?;
-        let handle = self.session_handle(session_id).await?;
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let event = handle.append_event(kind, activity_timestamp_ms).await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            let event = handle.append_event(kind, activity_timestamp_ms).await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (event, summary) = outcome?;
         self.publish_committed_mutation(event.clone(), summary);
         Ok(event)
     }
@@ -829,17 +864,22 @@ impl SessionManager {
         expected_generation: u64,
     ) -> Result<SessionEvent, SessionError> {
         Box::pin(self.ensure_session_loaded(session_id)).await?;
-        let handle = self.session_handle(session_id).await?;
-        let event = handle
-            .append_event_at_generation(
-                kind,
-                expected_generation,
-                self.next_activity_timestamp_ms(),
-            )
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let event = handle
+                .append_event_at_generation(
+                    kind,
+                    expected_generation,
+                    self.next_activity_timestamp_ms(),
+                )
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (event, summary) = outcome?;
         self.publish_committed_mutation(event.clone(), summary);
         Ok(event)
     }
@@ -859,14 +899,19 @@ impl SessionManager {
         provenance: Option<SessionEventProvenance>,
     ) -> Result<SessionEvent, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let event = handle
-            .append_event_with_provenance(kind, provenance, activity_timestamp_ms)
-            .await?;
-        let summary = handle.summary().await?;
+        let outcome = async {
+            let handle = self.session_handle(session_id).await?;
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            let event = handle
+                .append_event_with_provenance(kind, provenance, activity_timestamp_ms)
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (event, summary) = outcome?;
         self.publish_committed_mutation(event.clone(), summary);
         Ok(event)
     }

@@ -105,11 +105,19 @@ impl SessionManager {
         session_id: SessionId,
         limit: usize,
     ) -> Result<Vec<db::RuntimeWorkProjection>, SessionError> {
-        self.ensure_session_loaded(session_id).await?;
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached {
+            return handle.runtime_work_history(limit).await;
+        }
         let store = self
             .store
             .as_ref()
             .ok_or(SessionError::DbUnavailable(session_id))?;
+        if !db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(SessionError::NotFound(session_id));
+        }
         // Bounded read path: the local handle is dropped at the end of this function, which
         // releases the backend connection. It must not close, because closing checkpoints the WAL
         // and would make a normal read mutate canonical storage.

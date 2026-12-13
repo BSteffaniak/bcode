@@ -8,7 +8,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::time::Duration;
 
 use bcode_client::{BcodeClient, ClientError};
 use bcode_feedback_models::{
@@ -35,8 +34,6 @@ pub const NOTICE_SOURCE: &str = bcode_feedback_models::FEEDBACK_PLUGIN_ID;
 const NOTICES_PER_PASS: usize = 16;
 /// Started batches checked per pass.
 const CHECKS_PER_PASS: usize = 8;
-/// How long a check waits to learn whether a started turn has ended.
-const OUTCOME_WAIT: Duration = Duration::from_millis(500);
 /// Most bytes of one batch's turn text.
 const MAX_BATCH_TEXT_BYTES: usize = 48 * 1024;
 /// Most bytes of one quoted field in a batch.
@@ -315,9 +312,8 @@ pub async fn check_started_batches(client: &BcodeClient) -> Result<(), FeedbackC
     )
     .await?;
     for batch in started {
-        let Some((ending, _)) =
-            crate::worker::observed_ending(client, &batch.session_id, &batch.turn_id, OUTCOME_WAIT)
-                .await
+        let crate::worker::ObservedTurn::Ended(ending, _) =
+            crate::worker::observed_ending(client, &batch.session_id, &batch.turn_id).await
         else {
             continue;
         };

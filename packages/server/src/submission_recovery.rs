@@ -3,8 +3,8 @@
 use super::{
     Arc, ClientId, ErrorResponse, ServerState, SessionId, apply_turn_model_selection,
     capture_submission_execution_descriptor, live_submission_runtime, resolve_submission_context,
-    session_error_response, session_model_selection_with_runtime_context, turn_admission_lock,
-    verify_submission_model_target, wake_pending_submission,
+    session_error_response_for_daemon, session_model_selection_with_runtime_context,
+    turn_admission_lock, verify_submission_model_target, wake_pending_submission,
 };
 use bcode_session_models::{
     SubmissionQueueBlocker, SubmissionQueueStatus, SubmissionRecord, SubmissionResumeConfirmation,
@@ -15,8 +15,8 @@ fn rejected(code: &str, message: &str) -> ErrorResponse {
     ErrorResponse::new(code, message)
 }
 
-fn session_failure(error: &bcode_session::SessionError) -> ErrorResponse {
-    session_error_response(error)
+fn session_failure(state: &ServerState, error: &bcode_session::SessionError) -> ErrorResponse {
+    session_error_response_for_daemon(&state.daemon_status.instance_id, error)
 }
 
 fn validate_workflow_owner(record: &SubmissionRecord) -> Result<(), ErrorResponse> {
@@ -75,7 +75,7 @@ async fn exact_record(
         .sessions
         .submission(session_id, id)
         .await
-        .map_err(|error| session_failure(&error))?
+        .map_err(|error| session_failure(state, &error))?
         .ok_or_else(|| rejected("submission_not_found", "submission not found"))
 }
 
@@ -87,7 +87,7 @@ pub async fn status(
         .sessions
         .submission_queue_status(session_id)
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     let Some(record) = observed.oldest.as_ref() else {
         return Ok(observed);
     };
@@ -168,7 +168,7 @@ async fn require_representable_account(
         .sessions
         .current_runtime_selection(session_id)
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     if durable.account_reference.is_some() || durable.external_auth_binding.is_some() {
         return Err(exact_account_unavailable());
     }
@@ -312,7 +312,7 @@ async fn resume_inner(
             Some(confirmation.descriptor.clone()),
         )
         .await
-        .map_err(|error| session_failure(&error))?
+        .map_err(|error| session_failure(state, &error))?
     {
         return Ok(result);
     }
@@ -353,7 +353,7 @@ async fn resume_inner(
             bcode_session::SessionOwnershipKind::QueuedCommand,
         )
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     let handle = live_submission_runtime(state, session_id).await;
     let lock = turn_admission_lock(state, session_id).await;
     let guard = lock.lock().await;
@@ -368,7 +368,7 @@ async fn resume_inner(
             confirmation.descriptor,
         )
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     drop(guard);
     if result.record.status == SubmissionStatus::Pending {
         wake_pending_submission(
@@ -619,7 +619,7 @@ pub async fn cancel(
             None,
         )
         .await
-        .map_err(|error| session_failure(&error))?
+        .map_err(|error| session_failure(state, &error))?
     {
         return Ok(result);
     }
@@ -631,14 +631,14 @@ pub async fn cancel(
             bcode_session::SessionOwnershipKind::QueuedCommand,
         )
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     let lock = turn_admission_lock(state, session_id).await;
     let guard = lock.lock().await;
     let result = state
         .sessions
         .cancel_pending_submission(session_id, id, expected, operation_id)
         .await
-        .map_err(|error| session_failure(&error))?;
+        .map_err(|error| session_failure(state, &error))?;
     drop(guard);
     // Cancellation only changes this input. Wake the actor so the next FIFO item can run.
     let _handle = live_submission_runtime(state, session_id).await;

@@ -622,3 +622,145 @@ async fn an_intake_session_this_bcode_cannot_write_is_replaced_and_the_item_stil
     assert_ne!(fresh, stale, "the unwritable intake session was replaced");
     restored.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn started_turn_checks_are_non_owning_and_do_not_steal_intake_leases() {
+    let _serial = SERIAL.lock().await;
+    let root = root();
+    let daemon = root.daemon(false).await;
+    let sessions_root = state_location(root.path()).sessions_root().to_path_buf();
+
+    // Create and record a started triage pointing at an idle intake session whose turn has not
+    // finished yet.
+    let intake = bcode_feedback_client::ensure_intake_session(&daemon.client)
+        .await
+        .expect("intake session");
+    let recorded = bcode_feedback_client::record_for_triage(
+        &daemon.client,
+        &RecordForTriageRequest {
+            item: RecordFeedbackRequest {
+                app: "bcode".into(),
+                text: "non-owning dispatcher check".into(),
+                facets: Vec::new(),
+            },
+            triage: TriageIntent::Requested { instructions: None },
+        },
+    )
+    .await
+    .expect("record");
+    let lease: TriageLease = bcode_feedback_client::call::<Option<TriageLease>>(
+        &daemon.client,
+        OP_LEASE_TRIAGE,
+        &LeaseTriageRequest {
+            id: recorded.id,
+            holder: "test".into(),
+            lease_ms: 60_000,
+        },
+    )
+    .await
+    .expect("lease")
+    .expect("item leased");
+    let _: FeedbackItem = bcode_feedback_client::call(
+        &daemon.client,
+        bcode_feedback_models::OP_TRIAGE_STARTED,
+        &bcode_feedback_models::TriageStartedRequest {
+            id: recorded.id,
+            holder: lease.holder.clone(),
+            generation: lease.generation,
+            session_id: intake.to_string(),
+            turn_id: "turn-in-progress".into(),
+        },
+    )
+    .await
+    .expect("mark started");
+
+    // Ensure the intake session starts with no live lease.
+    let _ = daemon.client.release_session_ownership(intake).await;
+    assert!(
+        bcode_session::lease::active_session_owners(&sessions_root, intake)
+            .expect("owners")
+            .is_empty(),
+        "intake session should start unleased"
+    );
+
+    // Running a dispatcher pass with check_started = true must observe history and queue status
+    // without acquiring a session lease or attaching a client.
+    assert!(
+        bcode_feedback_client::worker::run_pass(&daemon.client, "dispatcher-check", false, true)
+            .await
+    );
+    assert!(
+        bcode_session::lease::active_session_owners(&sessions_root, intake)
+            .expect("owners")
+            .is_empty(),
+        "started-turn and queue-status checks must not acquire a session lease"
+    );
+
+    // Hold a foreign daemon lease (simulating another Bcode build owning the intake session).
+    let foreign_context = bcode_session::lease::SessionLeaseOwnerContext {
+        daemon_instance_id: Some("foreign-build-daemon".into()),
+        build_fingerprint: Some("foreign-build-v69".into()),
+        ..bcode_session::lease::SessionLeaseOwnerContext::default()
+    };
+    let foreign_lease =
+        bcode_session::lease::acquire_session_lease(&sessions_root, intake, &foreign_context)
+            .expect("foreign lease");
+    assert!(
+        bcode_feedback_client::worker::run_pass(&daemon.client, "dispatcher-check", false, true)
+            .await
+    );
+    let owners =
+        bcode_session::lease::active_session_owners(&sessions_root, intake).expect("owners");
+    assert_eq!(owners.len(), 1);
+    assert_eq!(
+        owners[0].daemon_instance_id.as_deref(),
+        Some("foreign-build-daemon"),
+        "foreign daemon lease must remain undisturbed"
+    );
+    drop(foreign_lease);
+
+    // Once the started turn finishes durably, a non-owning pass observes ModelTurnFinished and
+    // reconciles the started triage without acquiring a lease.
+    let db = bcode_session::db::SessionDb::open_existing_turso_in_root(intake, &sessions_root)
+        .await
+        .expect("open intake db");
+    let next_seq = db.last_event_sequence().await.expect("tail").unwrap_or(0) + 1;
+    db.append_event(&bcode_session_models::SessionEvent {
+        schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+        sequence: next_seq,
+        timestamp_ms: 100,
+        session_id: intake,
+        provenance: None,
+        kind: SessionEventKind::ModelTurnFinished {
+            turn_id: "turn-in-progress".into(),
+            outcome: bcode_session_models::ModelTurnOutcome::Error,
+            message: Some("provider failure".into()),
+        },
+    })
+    .await
+    .expect("append terminal turn outcome");
+    drop(db);
+
+    assert!(
+        bcode_feedback_client::worker::run_pass(&daemon.client, "dispatcher-check", false, true)
+            .await
+    );
+    assert!(
+        bcode_session::lease::active_session_owners(&sessions_root, intake)
+            .expect("owners")
+            .is_empty(),
+        "reconciling an ended turn must remain non-owning"
+    );
+    let updated = item(&daemon.client, recorded.id).await;
+    assert_ne!(
+        updated
+            .triage_dispatch
+            .as_ref()
+            .map(|dispatch| dispatch.state),
+        Some(TriageDispatchState::Started),
+        "ended turn must be reconciled out of Started state: {:?}",
+        updated.triage_dispatch
+    );
+
+    daemon.stop().await;
+}

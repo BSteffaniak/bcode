@@ -82,19 +82,27 @@ impl SessionManager {
         record: ToolInvocationResultRecord,
     ) -> Result<SessionEvent, SessionError> {
         self.ensure_session_loaded(session_id).await?;
-        let handle = self.session_handle(session_id).await?;
-        let activity_timestamp_ms = self.next_activity_timestamp_ms();
-        let event = handle
-            .append_tool_invocation_result(record, activity_timestamp_ms)
-            .await?;
-        let summary = handle.summary().await?;
+        let result = async {
+            let handle = self.session_handle(session_id).await?;
+            let activity_timestamp_ms = self.next_activity_timestamp_ms();
+            let event = handle
+                .append_tool_invocation_result(record, activity_timestamp_ms)
+                .await?;
+            let summary = handle.summary().await?;
+            Ok::<_, SessionError>((event, summary))
+        }
+        .await;
         self.release_persistent_idle_session_resources(session_id)
             .await;
+        let (event, summary) = result?;
         self.publish_committed_mutation(event.clone(), summary);
         Ok(event)
     }
 
     /// Resolve one finalized generic artifact reference through its bounded projection.
+    ///
+    /// This read is non-owning: it reuses an already-loaded actor when present, otherwise opens a
+    /// scoped database handle without acquiring a runtime lease.
     ///
     /// # Errors
     ///
@@ -106,17 +114,24 @@ impl SessionManager {
         artifact_id: &str,
         reference_key: &str,
     ) -> Result<Option<db::FinalizedArtifactReference>, SessionError> {
-        self.ensure_session_loaded(session_id).await?;
+        let gate = self.session_load_gate(session_id).await;
+        let _guard = gate.lock().await;
+        let cached = self.inner.lock().await.sessions.get(&session_id).cloned();
+        if let Some(handle) = cached {
+            return handle
+                .finalized_artifact_reference(artifact_id.to_owned(), reference_key.to_owned())
+                .await;
+        }
         let store = self
             .store
             .as_ref()
             .ok_or(SessionError::DbUnavailable(session_id))?;
+        if !db::session_db_path(&store.root_path(), session_id).exists() {
+            return Err(SessionError::NotFound(session_id));
+        }
         let db = db::SessionDb::open_existing_turso_in_root(session_id, &store.root_path()).await?;
-        let reference = db
+        Ok(db
             .finalized_artifact_reference(artifact_id, reference_key)
-            .await?;
-        self.release_persistent_idle_session_resources(session_id)
-            .await;
-        Ok(reference)
+            .await?)
     }
 }

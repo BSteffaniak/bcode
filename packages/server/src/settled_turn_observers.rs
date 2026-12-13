@@ -542,7 +542,11 @@ mod tests {
                 .contains("test.observer")
         );
         let mut facts = facts(&trigger(), ModelTurnOutcome::Completed, false).unwrap();
-        assert_missing_ownership_does_not_invoke(&state, facts.clone()).await;
+        Box::pin(assert_missing_ownership_does_not_invoke(
+            &state,
+            facts.clone(),
+        ))
+        .await;
         let cancellation = ServiceCancellation::default();
         observe(&state, "test.observer", &facts, &cancellation)
             .await

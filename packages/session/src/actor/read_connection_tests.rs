@@ -220,3 +220,248 @@ async fn unowned_actor_reads_preserve_pending_wal_bytes() {
     assert_other_process_can_open(root.path(), session.id);
     handle.shutdown().await.unwrap();
 }
+
+fn assert_unleased_and_unlocked(root: &std::path::Path, session_id: SessionId, context: &str) {
+    assert_eq!(
+        crate::lease::active_session_owners(root, session_id).unwrap(),
+        Vec::new(),
+        "{context}"
+    );
+    assert_other_process_can_open(root, session_id);
+}
+
+async fn seed_session_with_submission(
+    root: &std::path::Path,
+    turn_id: bcode_session_models::TurnId,
+    submission_id: bcode_session_models::SubmissionId,
+) -> SessionId {
+    let writer = SessionManager::persistent(root).unwrap();
+    let session = writer.create_session(None, root.into()).await.unwrap();
+    writer
+        .accept_submission(
+            session.id,
+            bcode_session_models::PromptSubmission {
+                id: submission_id,
+                client_id: ClientId::new(),
+                text: "queued input".into(),
+                requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id },
+                admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                execution_descriptor: None,
+            },
+        )
+        .await
+        .unwrap();
+    writer.shutdown_catalog_updates().await;
+    writer
+        .session_handle(session.id)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+    session.id
+}
+
+#[tokio::test]
+async fn unloaded_submission_and_receipt_reads_do_not_acquire_lease_or_retain_db_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let turn_id = bcode_session_models::TurnId("turn-non-owning".into());
+    let submission_id = bcode_session_models::SubmissionId("sub-non-owning".into());
+    let session_id =
+        seed_session_with_submission(root.path(), turn_id.clone(), submission_id.clone()).await;
+
+    let reader = SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        crate::lease::SessionLeaseOwnerContext {
+            daemon_instance_id: Some("passive-reader-daemon".into()),
+            ..crate::lease::SessionLeaseOwnerContext::default()
+        },
+    )
+    .unwrap();
+
+    let status = reader.submission_queue_status(session_id).await.unwrap();
+    assert_eq!(
+        status.oldest.as_ref().map(|r| r.submission.id.clone()),
+        Some(submission_id.clone())
+    );
+    assert!(!reader.session_is_owned(session_id).await);
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "submission_queue_status must not acquire a session lease",
+    );
+
+    let pending = reader
+        .pending_submissions(session_id, None, 16)
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "pending_submissions must not acquire a session lease",
+    );
+
+    let by_turn = reader
+        .pending_submissions_for_turn(session_id, turn_id, None, 16)
+        .await
+        .unwrap();
+    assert_eq!(by_turn.len(), 1);
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "pending_submissions_for_turn must not acquire a lease",
+    );
+
+    let exact = reader
+        .submission(session_id, submission_id.clone())
+        .await
+        .unwrap();
+    assert!(exact.is_some());
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "submission lookup must not acquire a lease",
+    );
+
+    let retry = reader
+        .check_submission_recovery_retry(
+            session_id,
+            submission_id,
+            pending[0].receipt.accepted_event_sequence,
+            "op-check-only".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(retry.is_none());
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "check_submission_recovery_retry must not acquire a lease",
+    );
+
+    let receipt = reader
+        .turn_receipt(session_id, "producer", "missing-key")
+        .await
+        .unwrap();
+    assert!(receipt.is_none());
+    assert_unleased_and_unlocked(
+        root.path(),
+        session_id,
+        "non-owning reads must leave session unleased",
+    );
+
+    reader.shutdown_catalog_updates().await;
+}
+
+#[tokio::test]
+async fn failed_or_noop_mutations_and_actor_shutdown_release_ownership_and_db_locks() {
+    let root = tempfile::tempdir().unwrap();
+    let writer = SessionManager::persistent(root.path()).unwrap();
+    let session = writer
+        .create_session(None, root.path().into())
+        .await
+        .unwrap();
+    writer.shutdown_catalog_updates().await;
+    writer
+        .session_handle(session.id)
+        .await
+        .unwrap()
+        .shutdown()
+        .await
+        .unwrap();
+
+    let manager = SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        crate::lease::SessionLeaseOwnerContext {
+            daemon_instance_id: Some("cold-mutation-daemon".into()),
+            ..crate::lease::SessionLeaseOwnerContext::default()
+        },
+    )
+    .unwrap();
+
+    let changed = manager
+        .change_session_working_directory(session.id, root.path().into())
+        .await
+        .unwrap();
+    assert!(changed.is_none());
+    assert!(!manager.session_is_owned(session.id).await);
+    assert_unleased_and_unlocked(
+        root.path(),
+        session.id,
+        "no-op change_session_working_directory must release ownership",
+    );
+
+    let err = manager
+        .append_event_at_generation(
+            session.id,
+            SessionEventKind::SystemMessage {
+                text: "stale".into(),
+            },
+            999,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::AppendGenerationChanged { .. }));
+    assert!(!manager.session_is_owned(session.id).await);
+    assert_unleased_and_unlocked(
+        root.path(),
+        session.id,
+        "failed append_event_at_generation must release ownership",
+    );
+
+    let _ = manager
+        .plugin_status_note_events(session.id, "plugin", "note")
+        .await
+        .unwrap();
+    let _ = manager
+        .finalized_artifact_reference(session.id, "art", "ref")
+        .await
+        .unwrap();
+    let _ = manager.runtime_work_history(session.id, 8).await.unwrap();
+    assert_unleased_and_unlocked(
+        root.path(),
+        session.id,
+        "non-owning plugin/artifact/runtime-work reads must not acquire a lease",
+    );
+
+    let client = ClientId::new();
+    manager
+        .attach_session_recent(session.id, client, 8)
+        .await
+        .unwrap();
+    assert!(manager.session_is_owned(session.id).await);
+    let handle = manager.session_handle(session.id).await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if crate::lease::active_session_owners(root.path(), session.id)
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shut-down actor must release its session lease"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_other_process_can_open(root.path(), session.id);
+    let takeover = crate::lease::acquire_session_lease(
+        root.path(),
+        session.id,
+        &crate::lease::SessionLeaseOwnerContext {
+            daemon_instance_id: Some("next-daemon".into()),
+            ..crate::lease::SessionLeaseOwnerContext::default()
+        },
+    )
+    .expect("next daemon must be able to acquire lease immediately after actor shutdown");
+    drop(takeover);
+    manager.shutdown_catalog_updates().await;
+}
