@@ -216,11 +216,10 @@ pub fn routed_event(host: &dyn PluginTuiHost, scope: &str, event: &Event) -> Opt
     if let Some(action) = host.keymap_action(scope, *stroke) {
         for &(name, _, native) in custom(scope) {
             if action == format!("workflow.{name}") {
-                let mut stroke = parse_key_stroke(native).ok()?;
-                // Existing semantic handlers distinguish shifted node operations by modifiers.
-                if let bmux_keyboard::KeyCode::Char(ch) = stroke.key {
-                    stroke.key = bmux_keyboard::KeyCode::Char(ch.to_ascii_lowercase());
-                }
+                // The handlers receive this internal command stroke, never the typed key, and
+                // distinguish shifted operations by modifiers: binding notation (`shift+f` is
+                // `f` with Shift) whatever notation the user's key arrived in.
+                let mut stroke = parse_key_stroke(native).ok()?.binding();
                 if scope == RUNS && name == "scheduling" {
                     stroke.key = bmux_keyboard::KeyCode::Char('N');
                     stroke.modifiers.shift = false;
@@ -342,6 +341,28 @@ mod tests {
             };
             assert_eq!(stroke.key, bmux_keyboard::KeyCode::Enter);
             assert_eq!(stroke.modifiers.ctrl, ctrl);
+        }
+    }
+
+    #[test]
+    fn typed_shifted_letters_route_to_their_workflow_actions() {
+        let host = Host(resolve_registry(declarations(), BTreeMap::new()).unwrap());
+        // The runtime delivers Shift+D as the uppercase letter with Shift held.
+        let typed = |ch| {
+            Event::Key(KeyStroke::with_modifiers(
+                bmux_keyboard::KeyCode::Char(ch),
+                bmux_keyboard::Modifiers {
+                    shift: true,
+                    ..bmux_keyboard::Modifiers::NONE
+                },
+            ))
+        };
+        for (scope, typed_char, routed) in [(RUNS, 'D', 'd'), (AUTHOR, 'R', 'r')] {
+            let Some(Event::Key(stroke)) = routed_event(&host, scope, &typed(typed_char)) else {
+                panic!("{scope} {typed_char} did not route")
+            };
+            assert_eq!(stroke.key, bmux_keyboard::KeyCode::Char(routed));
+            assert!(stroke.modifiers.shift);
         }
     }
 

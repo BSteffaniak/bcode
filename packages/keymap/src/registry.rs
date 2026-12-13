@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use bmux_keyboard::{KeyCode, KeyStroke, parse_key_stroke};
+use bmux_keyboard::{KeyStroke, parse_key_stroke};
 
 use crate::KeymapAction;
 
@@ -337,14 +337,11 @@ fn display_sequence(strokes: &[KeyStroke]) -> String {
         .join(" ")
 }
 
-pub const fn normalize_stroke(mut stroke: KeyStroke) -> KeyStroke {
-    if let KeyCode::Char(ch) = stroke.key
-        && ch.is_ascii_uppercase()
-    {
-        stroke.key = KeyCode::Char(ch.to_ascii_lowercase());
-        stroke.modifiers.shift = true;
-    }
-    stroke
+/// A stroke in binding notation (`Char('J')` becomes `Char('j')` with Shift), the form
+/// configured key spellings parse to, so bindings match whichever notation a stroke arrives in.
+#[must_use]
+pub const fn normalize_stroke(stroke: KeyStroke) -> KeyStroke {
+    stroke.binding()
 }
 
 pub fn parse(key: &str) -> Result<KeyStroke, KeymapError> {
@@ -367,6 +364,7 @@ fn parse_sequence(key: &str) -> Result<Vec<KeyStroke>, KeymapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bmux_keyboard::KeyCode;
 
     fn action(id: &str, scope: &str, keys: &[&str]) -> KeymapAction {
         KeymapAction {

@@ -1178,7 +1178,7 @@ impl BmuxKeyMap {
             .registry
             .keys_for_action(scope.id(), action.id())
             .into_iter()
-            .find(|key| parse_key(key) == Some(stroke))?
+            .find(|key| parse_key(key).map(KeyStroke::binding) == Some(stroke.binding()))?
             .to_owned();
         let mut activation = self
             .activations
@@ -1559,6 +1559,30 @@ mod tests {
             keymap.action("chat", parse_key_stroke("enter").unwrap()),
             None
         );
+    }
+
+    #[test]
+    fn shifted_letter_bindings_resolve_typed_strokes() {
+        let mut config = TuiConfig::default();
+        config.keybindings.scopes.insert(
+            "chat".into(),
+            BTreeMap::from([("ctrl+shift+k".into(), "app.command_palette".into())]),
+        );
+        let keymap = BmuxKeyMap::try_from_config(&config).expect("valid effective registry");
+        // The runtime delivers Shift+K in typed notation: the uppercase letter with Shift held.
+        let typed = KeyStroke::with_modifiers(
+            KeyCode::Char('K'),
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+        );
+        let binding = keymap
+            .binding_for_key(BmuxScope::Chat, typed)
+            .expect("typed stroke resolves its binding");
+        assert_eq!(binding.action(), BmuxAction::CommandPaletteOpen);
+        assert_eq!(binding.key, "ctrl+shift+k");
     }
 
     #[test]

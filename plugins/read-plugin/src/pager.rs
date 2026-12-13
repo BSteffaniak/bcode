@@ -332,8 +332,9 @@ mod tests {
 
     fn key(key: KeyCode) -> KeyStroke {
         match key {
+            // The runtime delivers shifted letters in typed notation: `G` with Shift held.
             KeyCode::Char(ch) if ch.is_ascii_uppercase() => KeyStroke::with_modifiers(
-                KeyCode::Char(ch.to_ascii_lowercase()),
+                key,
                 Modifiers {
                     shift: true,
                     ..Modifiers::NONE
