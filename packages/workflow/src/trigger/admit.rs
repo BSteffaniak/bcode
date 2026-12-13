@@ -153,6 +153,7 @@ pub async fn admit_event(
                     policy: None,
                     partition_key: None,
                     session: None,
+                    working_directory: None,
                 };
                 match admission::prepare(core, submission).await {
                     Ok(admission) => Ok(admission),

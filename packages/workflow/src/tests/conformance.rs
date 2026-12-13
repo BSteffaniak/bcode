@@ -70,6 +70,7 @@ pub(super) fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>
         policy: AdmissionPolicy::default(),
         idempotency_key: None,
         session: None,
+        working_directory: None,
         lease: Some(LeaseState {
             owner: OwnerId::new(owner),
             epoch: 1,

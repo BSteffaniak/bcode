@@ -1,5 +1,7 @@
 //! Runs, leases, admission policy and submissions.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -209,6 +211,10 @@ pub struct RunRecord {
     /// The session the run is associated with, if any. Detaching needs no lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The directory the run's steps work in, when the submitter named one. Child runs
+    /// inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
     /// The current execution authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseState>,
@@ -260,6 +266,9 @@ pub struct Submission {
     /// The session to associate the run with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The directory the run's steps work in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
 }
 
 impl Submission {
@@ -276,6 +285,7 @@ impl Submission {
             policy: None,
             partition_key: None,
             session: None,
+            working_directory: None,
         }
     }
 
@@ -290,6 +300,20 @@ impl Submission {
     #[must_use]
     pub fn with_policy(mut self, policy: AdmissionPolicy) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    /// Associate the run with `session`.
+    #[must_use]
+    pub fn with_session(mut self, session: impl Into<String>) -> Self {
+        self.session = Some(session.into());
+        self
+    }
+
+    /// Set the directory the run's steps work in.
+    #[must_use]
+    pub fn with_working_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.working_directory = Some(directory.into());
         self
     }
 

@@ -413,6 +413,20 @@ impl Engine {
         self.core.owned.lock().await.keys().cloned().collect()
     }
 
+    /// Pin the runnable catalog entry `name` (and its package's valid members) in this engine's
+    /// store, so a submission can reference it. See [`crate::catalog::register`].
+    ///
+    /// # Errors
+    ///
+    /// * As [`crate::catalog::register`].
+    pub async fn register(
+        &self,
+        catalog: &bcode_workflow_models::Catalog,
+        name: &str,
+    ) -> Result<bcode_workflow_models::DefinitionRef, crate::catalog::RegisterError> {
+        crate::catalog::register(&*self.core.storage, catalog, name, self.core.clock.now()).await
+    }
+
     /// Read a run's header, tasks and projections. The graph shows the run's whole plan: steps
     /// that have not started are outlined around the live task nodes.
     ///
