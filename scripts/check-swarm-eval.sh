@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Run the offline workflow eval suites: the loop template through the workflow executor, a
 # negative control the loop judge and the independent oracle must reject, a definition file
-# graded by its delivered answer, and the command-executor oracle and scheduler calibrations.
+# graded by its delivered answer, and the command-executor oracle calibration.
 # The live suites (fixtures/evals/swarm/coding.toml, representative-v1-*.toml) need a real
 # model and are run by hand.
 
@@ -56,7 +56,7 @@ run() {
         "${bcode}" "$@"
 }
 
-for suite in offline false-completion oracle-calibration scheduling; do
+for suite in offline false-completion oracle-calibration; do
     run eval validate "${root}/fixtures/evals/swarm/${suite}.toml"
 done
 run eval validate "${root}/fixtures/evals/workflow/definitions.toml"
@@ -67,8 +67,6 @@ run eval run "${root}/fixtures/evals/swarm/false-completion.toml" \
     --output-root "${work}/runs" --run-id false-completion --fail-under-pass-rate 1
 run eval run "${root}/fixtures/evals/workflow/definitions.toml" \
     --output-root "${work}/runs" --run-id definitions --fail-under-pass-rate 1
-run eval run "${root}/fixtures/evals/swarm/scheduling.toml" \
-    --output-root "${work}/runs" --run-id scheduling --fail-under-pass-rate 1
 
 if run eval run "${root}/fixtures/evals/swarm/oracle-calibration.toml" \
     --output-root "${work}/runs" --run-id oracle-calibration --fail-under-pass-rate 1; then

@@ -21,4 +21,5 @@ steps:
     effect: idempotent
     input: "{'env': {'SUM': steps.compute.output.stdout}}"
     config:
-      command: printf '{"sum": %d}\n' "$(echo $SUM)" > answer.json
+      command: >-
+        printf '{"sum": %d}\n' "$(echo $SUM)" > answer.json
