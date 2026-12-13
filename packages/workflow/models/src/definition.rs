@@ -1,0 +1,527 @@
+//! The canonical, format-neutral definition model.
+//!
+//! TOML, YAML, TS and Lua are representations of this data. Field names are stable
+//! `snake_case`, enums are tagged, and optional fields are omitted when empty, so a definition
+//! round-trips through any serde format unchanged.
+//!
+//! Expressions are CEL source text. They are bounded and deterministic over `input`, `params`,
+//! `steps.<key>.output`, `item`, `index`, `iteration` and `previous`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{AdmissionLimits, EffectClass, JoinPolicy, RetryPolicy};
+
+/// A CEL expression, stored as source text.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Expr(pub String);
+
+impl Expr {
+    /// Wrap expression source.
+    #[must_use]
+    pub fn new(source: impl Into<String>) -> Self {
+        Self(source.into())
+    }
+
+    /// The expression source.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Expr {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<String> for Expr {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+/// A JSON Schema value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Schema(pub Value);
+
+/// A canonical workflow definition. Its identity is `(name, content hash)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workflow {
+    /// The definition's name.
+    pub name: String,
+    /// Author-facing version label. The content hash, not this label, is the identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Human-readable description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Schema of the run input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Schema>,
+    /// Schema of the run output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Schema>,
+    /// Schema of the definition parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Schema>,
+    /// The steps.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// The run's output; `null` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_from: Option<Expr>,
+    /// Execution policy.
+    #[serde(default, skip_serializing_if = "WorkflowPolicy::is_default")]
+    pub policy: WorkflowPolicy,
+    /// Triggers that start this workflow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub triggers: Vec<TriggerBinding>,
+}
+
+impl Workflow {
+    /// A definition with a name and steps and nothing else.
+    #[must_use]
+    pub fn new(name: impl Into<String>, steps: Vec<Step>) -> Self {
+        Self {
+            name: name.into(),
+            version: None,
+            description: None,
+            input: None,
+            output: None,
+            params: None,
+            steps,
+            output_from: None,
+            policy: WorkflowPolicy::default(),
+            triggers: Vec::new(),
+        }
+    }
+
+    /// Set the output expression.
+    #[must_use]
+    pub fn with_output_from(mut self, expr: impl Into<Expr>) -> Self {
+        self.output_from = Some(expr.into());
+        self
+    }
+
+    /// The steps and output expression as a block.
+    #[must_use]
+    pub fn block(&self) -> Block {
+        Block {
+            steps: self.steps.clone(),
+            output_from: self.output_from.clone(),
+        }
+    }
+}
+
+/// A definition's execution policy.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkflowPolicy {
+    /// Admission limits.
+    #[serde(default, skip_serializing_if = "is_default_limits")]
+    pub limits: AdmissionLimits,
+    /// The named concurrency pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Scheduling priority; higher first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub priority: i32,
+    /// The permission profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<String>,
+    /// Default retry policy for steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+}
+
+impl WorkflowPolicy {
+    /// Whether every field holds its default.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_default_limits(limits: &AdmissionLimits) -> bool {
+    *limits == AdmissionLimits::default()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(value: &i32) -> bool {
+    *value == 0
+}
+
+/// A binding of a trigger kind to this workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerBinding {
+    /// The trigger kind, such as `cron` or `signal`.
+    pub kind: String,
+    /// Trigger-owned configuration.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub config: Value,
+    /// Maps the trigger's event to the run input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Expr>,
+}
+
+/// Maps a step to data partitions. Reserved for partitioned pipelines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionMapping {
+    /// Evaluates to the step's partition key.
+    pub key: Expr,
+}
+
+/// One step of a definition. Every step becomes a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// The step's key, unique within its block.
+    pub key: String,
+    /// What the step does.
+    #[serde(flatten)]
+    pub kind: StepKind,
+    /// Keys of steps in the same block that must complete first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
+    /// Skip the step unless this holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Expr>,
+    /// The step's input; `null` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Expr>,
+    /// Schema of the step's output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<Schema>,
+    /// Retry policy for transient failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+    /// Maximum time the step may take, in milliseconds. For `wait` steps, the wait's deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Overrides the step kind's effect class.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<EffectClass>,
+    /// Partition mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<PartitionMapping>,
+}
+
+impl Step {
+    /// A step with a key and kind and nothing else.
+    #[must_use]
+    pub const fn new(key: String, kind: StepKind) -> Self {
+        Self {
+            key,
+            kind,
+            needs: Vec::new(),
+            when: None,
+            input: None,
+            output: None,
+            retry: None,
+            timeout_ms: None,
+            effect: None,
+            partition: None,
+        }
+    }
+
+    /// Set the dependencies.
+    #[must_use]
+    pub fn with_needs<I, S>(mut self, needs: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.needs = needs.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Set the input expression.
+    #[must_use]
+    pub fn with_input(mut self, expr: impl Into<Expr>) -> Self {
+        self.input = Some(expr.into());
+        self
+    }
+
+    /// Set the guard expression.
+    #[must_use]
+    pub fn with_when(mut self, expr: impl Into<Expr>) -> Self {
+        self.when = Some(expr.into());
+        self
+    }
+
+    /// Set the retry policy.
+    #[must_use]
+    pub const fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = Some(retry);
+        self
+    }
+
+    /// Set the timeout.
+    #[must_use]
+    pub const fn with_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+    }
+
+    /// Override the effect class.
+    #[must_use]
+    pub const fn with_effect(mut self, effect: EffectClass) -> Self {
+        self.effect = Some(effect);
+        self
+    }
+}
+
+/// The built-in step kinds plus plugin-contributed steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepKind {
+    /// A child bcode session.
+    Agent(AgentStep),
+    /// A child workflow run pinned to its exact identity.
+    Call(CallStep),
+    /// Fan out a body over a list.
+    Map(MapStep),
+    /// Repeat a body until an expression holds or a maximum is reached.
+    Loop(LoopStep),
+    /// Sleep until a typed signal arrives or the step's timeout expires.
+    Wait(WaitStep),
+    /// Wait until a time or for a duration.
+    Sleep(SleepStep),
+    /// A TS or Lua entry point in a runtime plugin.
+    Script(ScriptStep),
+    /// A plugin-contributed step.
+    Plugin(PluginStep),
+}
+
+impl StepKind {
+    /// The kind's stable name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Agent(_) => "agent",
+            Self::Call(_) => "call",
+            Self::Map(_) => "map",
+            Self::Loop(_) => "loop",
+            Self::Wait(_) => "wait",
+            Self::Sleep(_) => "sleep",
+            Self::Script(_) => "script",
+            Self::Plugin(_) => "plugin",
+        }
+    }
+}
+
+/// How an agent step's session relates to its caller's context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentContext {
+    /// A new session.
+    #[default]
+    Fresh,
+    /// A fork of the calling session.
+    Fork,
+    /// The calling session itself.
+    Shared,
+}
+
+/// What an agent step produces.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentResponse {
+    /// The final text.
+    #[default]
+    Text,
+    /// Structured output matching a schema, with bounded correction.
+    Schema {
+        /// The schema.
+        schema: Schema,
+        /// Maximum correction rounds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_corrections: Option<u32>,
+    },
+    /// The model fills one field and the host keeps the rest.
+    Contribute {
+        /// The field.
+        field: String,
+    },
+}
+
+/// Tool allow and deny lists.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToolPolicy {
+    /// Tools allowed; all when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Tools denied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+/// An agent step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStep {
+    /// The prompt.
+    pub prompt: String,
+    /// The agent profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// The model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Tool policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<ToolPolicy>,
+    /// Session context.
+    #[serde(default)]
+    pub context: AgentContext,
+    /// What the agent produces.
+    #[serde(default)]
+    pub response: AgentResponse,
+}
+
+/// A `call` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallStep {
+    /// The called definition's name.
+    pub workflow: String,
+    /// The called definition's content hash. When absent, the name is resolved once and the
+    /// result is pinned on the step's task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// The called run's parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Expr>,
+}
+
+/// What a `map` or `loop` step repeats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Body {
+    /// One step.
+    Step(Box<Step>),
+    /// An inline sub-workflow.
+    Block(Block),
+}
+
+/// An inline group of steps with its own output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Block {
+    /// The steps.
+    #[serde(default)]
+    pub steps: Vec<Step>,
+    /// The block's output; `null` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_from: Option<Expr>,
+}
+
+/// A `map` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapStep {
+    /// Evaluates to the list to fan out over.
+    pub over: Expr,
+    /// What runs per element. It sees `item` and `index`.
+    pub body: Body,
+    /// When the fan-out settles.
+    #[serde(default)]
+    pub join: JoinPolicy,
+    /// Maximum elements running at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<u32>,
+}
+
+/// What a loop does when it reaches its maximum without its condition holding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Exhaustion {
+    /// Fail with `loop_exhausted`.
+    #[default]
+    Fail,
+    /// Complete with the last iteration's output.
+    Emit,
+}
+
+/// A `loop` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopStep {
+    /// What runs per iteration. It sees `iteration` and `previous`.
+    pub body: Body,
+    /// Stop once this holds. It sees `output` and `iteration`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Expr>,
+    /// Maximum iterations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// Behavior when `max` is reached.
+    #[serde(default)]
+    pub on_exhausted: Exhaustion,
+}
+
+/// What a `wait` step does when its deadline passes first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutBehavior {
+    /// Fail with `timeout`.
+    #[default]
+    Fail,
+    /// Complete with `null`.
+    Complete,
+}
+
+/// A `wait` step: a gate on a typed signal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitStep {
+    /// The signal's name.
+    pub signal: String,
+    /// Evaluates to the wait's key; the step key when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_key: Option<Expr>,
+    /// Schema of the signal value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Schema>,
+    /// Behavior when the step's timeout passes first.
+    #[serde(default)]
+    pub on_timeout: TimeoutBehavior,
+}
+
+/// A `sleep` step. Exactly one of `duration_ms` and `until` is expected.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SleepStep {
+    /// Sleep for this long, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Evaluates to the epoch milliseconds to sleep until.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<Expr>,
+}
+
+/// A `script` step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStep {
+    /// The runtime, such as `js` or `lua`.
+    pub runtime: String,
+    /// The entry point.
+    pub entry: String,
+}
+
+/// A plugin-contributed step, executed by the task kind named `<plugin>.<op>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginStep {
+    /// The contributing plugin.
+    pub plugin: String,
+    /// The operation.
+    pub op: String,
+    /// The operation's contract version.
+    pub version: u32,
+    /// Static configuration.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub config: Value,
+}
+
+impl PluginStep {
+    /// The task kind that executes this step.
+    #[must_use]
+    pub fn task_kind(&self) -> String {
+        format!("{}.{}", self.plugin, self.op)
+    }
+}

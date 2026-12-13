@@ -1,0 +1,51 @@
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+//! Portable data for bcode's durable workflow engine.
+//!
+//! This crate is plain serde data with no behavior beyond small accessors:
+//!
+//! * identities ([`RunId`], [`TaskId`], [`StepKey`], [`DefinitionRef`], ...);
+//! * durable records ([`TaskRecord`], [`RunRecord`], [`Commit`], [`SignalRecord`],
+//!   [`DocumentRecord`], [`OutputRecord`]);
+//! * the canonical, format-neutral definition model ([`Workflow`], [`Step`], [`StepKind`]);
+//! * renderer-neutral projections ([`RunGraph`], [`TaskTree`]).
+//!
+//! The engine that executes these lives in `bcode_workflow`.
+
+mod commit;
+mod definition;
+mod ids;
+mod projection;
+mod run;
+mod task;
+
+pub use commit::{
+    Commit, CommitAuthor, CommitRecord, DocumentRecord, DocumentScope, OutputRecord, OutputRef,
+    PlanDocument, PlanEdit, PlanOp, SignalDelivery, SignalRecord, SignalState, TriggerCursor,
+};
+pub use definition::{
+    AgentContext, AgentResponse, AgentStep, Block, Body, CallStep, Exhaustion, Expr, LoopStep,
+    MapStep, PartitionMapping, PluginStep, Schema, ScriptStep, SleepStep, Step, StepKind,
+    TimeoutBehavior, ToolPolicy, TriggerBinding, WaitStep, Workflow, WorkflowPolicy,
+};
+pub use ids::{
+    DefinitionRef, DocumentId, IdempotencyKey, OwnerId, PartitionKey, RunId, SignalKey, StepKey,
+    TaskId, Timestamp,
+};
+pub use projection::{
+    ClusterKind, EdgeKind, GraphCluster, GraphEdge, GraphNode, NodeStatus, RunGraph, TaskTree,
+    TaskTreeNode,
+};
+pub use run::{
+    AdmissionLimits, AdmissionPolicy, Lease, LeaseState, RunParent, RunRecord, RunStatus,
+    Submission, SubmissionTarget,
+};
+pub use task::{
+    EffectClass, FailureClass, JoinPolicy, RetryPolicy, TaskError, TaskOutcome, TaskRecord,
+    TaskState, TaskStatus, WakeReason,
+};
+
+#[cfg(test)]
+mod tests;
