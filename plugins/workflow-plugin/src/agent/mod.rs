@@ -8,24 +8,44 @@
 //! The kind is `reconcilable`. Each phase:
 //!
 //! 1. finds or creates the session and turn, committing their identities as memos before
-//!    anything can depend on them:
-//!    * when the run belongs to a session, the agent's session is that session's child. Its
-//!      id is chosen and committed first, and the child is then spawned with it, so a phase
-//!      cut off anywhere reattaches to the same child and turn;
-//!    * otherwise a top-level session is created and its id committed right after. A crash
-//!      between the two leaves at most one empty session behind; the turn itself is admitted
-//!      under an idempotency key derived from the task, so it never runs twice;
+//!    anything can depend on them. Where the turn runs follows the step's `context`:
+//!    * `fresh`: when the run belongs to a session, the agent's session is that session's
+//!      child. Its id is chosen and committed first, and the child is then spawned with it,
+//!      so a phase cut off anywhere reattaches to the same child and turn. Otherwise a
+//!      top-level session is created and its id committed right after. A crash between the
+//!      two leaves at most one empty session behind;
+//!    * `fork`: the run's session is forked as it is when the step starts. The fork's source
+//!      is committed before forking, so a repeated fork presents the identical request and
+//!      finds the same session;
+//!    * `shared`: the turn runs in the run's session itself. Aborting the step cancels only
+//!      its own turn, never the session's other queued work.
+//!
+//!    Every turn is admitted under an idempotency key derived from the task, so it never
+//!    runs twice;
 //! 2. reads the turn's result. While the turn runs, the task parks on a durable sleep and
 //!    polls again when woken, so no phase stays open for the length of an agent turn.
 //!
-//! A turn can be lost, as when the daemon running it dies: it then ends in error once a
-//! daemon looks at the session again, or shows no work while unfinished. On such an error
-//! (or after `LOST_TURN_IDLE_MS` without work), the step clears what is left of the turn
-//! and admits a continuation turn in the same session (under its own idempotency key, memoed like the
+//! # Lost turns and failures
+//!
+//! When the daemon running a turn dies, the next daemon recovers the session on its own and
+//! ends the turn with an error saying it was interrupted. The step then admits a
+//! continuation turn in the same session (under its own idempotency key, memoed like the
 //! first) and follows that one instead, a bounded number of times.
+//!
+//! The step continues a turn only when it is provably lost: it ended as interrupted, or this
+//! daemon schedules the session and has shown it idle for `LOST_TURN_IDLE_MS` with the turn
+//! unfinished. A session this daemon does not schedule may be running in another daemon, so
+//! the step waits; one another live daemon owns (`session_active_elsewhere`) is waited on too.
+//!
+//! A turn that failed on its own is not repeated in the session. An unavailable provider and
+//! an idle provider stream fail the step as `transient`, so its retry policy decides; any
+//! other failure is `terminal`.
 //!
 //! An abort cancels the child's turn and ends the task as aborted. Detaching the run from its
 //! session changes nothing here.
+//!
+//! The step's `tools.allow` list limits the agent's tools. Sessions have no deny list, so
+//! `tools.deny` is refused (`agent_tools_deny_unsupported`) rather than ignored.
 //!
 //! # Output
 //!
@@ -52,7 +72,8 @@ use bcode_workflow::{PhaseResult, TaskKind, TaskRuntime};
 use serde_json::{Value, json};
 
 use self::sessions::{
-    AgentExecution, AgentSessions, AgentTurnRequest, SessionError, TurnEnd, TurnResult,
+    Activity, AgentExecution, AgentSessions, AgentTurnRequest, SESSION_ACTIVE_ELSEWHERE,
+    SessionError, TurnEnd, TurnResult,
 };
 
 /// First poll delay while a turn runs, in milliseconds.
@@ -71,11 +92,17 @@ const TURN_MEMO: &str = "turn";
 /// as lost, in milliseconds.
 const LOST_TURN_IDLE_MS: u64 = 5_000;
 
-/// Turn outcomes that a continuation turn may get past: errors (including a turn whose
-/// daemon stopped under it) and an unavailable provider.
-const RESUMABLE_FAILURES: [&str; 2] = ["error", "provider_unavailable"];
+/// Turn outcomes worth trying again later, as the provider's own retries were spent: an
+/// unavailable provider and a stalled provider stream.
+const TRANSIENT_FAILURES: [&str; 2] = ["provider_unavailable", "idle_timeout"];
 
-/// Continuation turns admitted for lost or failed turns before the step fails.
+/// Memo holding a fork's source.
+const FORK_MEMO: &str = "fork";
+
+/// The failure code of a step with a tool deny list.
+pub const TOOLS_DENY_UNSUPPORTED: &str = "agent_tools_deny_unsupported";
+
+/// Continuation turns admitted for lost turns before the step fails.
 const MAX_RESUMES: u32 = 3;
 
 /// The text of a continuation turn.
@@ -110,17 +137,16 @@ pub struct AgentSession {
     pub turn: Option<String>,
     /// How many times a lost turn was resumed with a continuation turn.
     pub resumes: u32,
+    /// Whether the session is the run's own (`context = "shared"`).
+    pub shared: bool,
 }
 
 /// The session and turn memoed on a running agent task, keyed per attempt.
 #[must_use]
 pub fn memoed_session(record: &bcode_workflow::models::TaskRecord) -> Option<AgentSession> {
-    let session = record
-        .memos
-        .get(&memo_name(SESSION_MEMO, record.attempt))?
-        .get("id")?
-        .as_str()?
-        .to_owned();
+    let memo = record.memos.get(&memo_name(SESSION_MEMO, record.attempt))?;
+    let session = memo.get("id")?.as_str()?.to_owned();
+    let shared = memo.get("shared").and_then(Value::as_bool).unwrap_or(false);
     let turn_memo = |resume: u32| {
         record
             .memos
@@ -136,6 +162,7 @@ pub fn memoed_session(record: &bcode_workflow::models::TaskRecord) -> Option<Age
         session,
         turn: turn_memo(resumes),
         resumes,
+        shared,
     })
 }
 
@@ -176,6 +203,14 @@ fn step_of(input: &Value) -> Result<(AgentStep, Value), TaskError> {
     let step: AgentStep = serde_json::from_value(step)
         .map_err(|error| TaskError::terminal("invalid_input", error.to_string()))?;
     Ok((step, input.get("input").cloned().unwrap_or(Value::Null)))
+}
+
+/// The tools the agent may use; all when the step lists none.
+fn tool_allowlist(step: &AgentStep) -> Option<Vec<String>> {
+    step.tools
+        .as_ref()
+        .filter(|tools| !tools.allow.is_empty())
+        .map(|tools| tools.allow.clone())
 }
 
 /// The prompt the agent receives: the step's prompt, then its input as JSON.
@@ -253,6 +288,95 @@ fn output(
 }
 
 impl AgentKind {
+    /// Admit the task's first turn where the step's `context` puts it, committing the session
+    /// it runs in first. Returns the turn's id.
+    async fn admit_first_turn(
+        &self,
+        runtime: &mut TaskRuntime,
+        step: &AgentStep,
+        request: &AgentTurnRequest,
+    ) -> Result<String, bcode_workflow::PhaseError> {
+        let attempt = runtime.record().attempt;
+        let session_memo = memo_name(SESSION_MEMO, attempt);
+        let calling = runtime.run().session.clone();
+        match (step.context, calling) {
+            (AgentContext::Shared | AgentContext::Fork, None) => Err(TaskError::terminal(
+                "agent_context_requires_session",
+                "a `fork` or `shared` agent step needs a run started from a session",
+            )
+            .into()),
+            (AgentContext::Shared, Some(parent)) => {
+                runtime
+                    .memo(&session_memo, json!({ "id": parent, "shared": true }))
+                    .await?;
+                self.sessions
+                    .submit(&parent, request)
+                    .await
+                    .map_err(|error| session_error(&error).into())
+            }
+            (AgentContext::Fork, Some(parent)) => {
+                let session = if let Some(session) = memoed_session(runtime.record()) {
+                    session.session
+                } else {
+                    let fork_memo = memo_name(FORK_MEMO, attempt);
+                    let source = if let Some(source) = runtime.record().memos.get(&fork_memo) {
+                        source.clone()
+                    } else {
+                        let source = self
+                            .sessions
+                            .fork_source(&parent)
+                            .await
+                            .map_err(|error| session_error(&error))?;
+                        runtime.memo(&fork_memo, source).await?
+                    };
+                    let forked = self
+                        .sessions
+                        .fork(&source, &request.idempotency_key, &request.title)
+                        .await
+                        .map_err(|error| session_error(&error))?;
+                    let chosen = runtime.memo(&session_memo, json!({ "id": forked })).await?;
+                    chosen["id"].as_str().unwrap_or(&forked).to_owned()
+                };
+                self.sessions
+                    .submit(&session, request)
+                    .await
+                    .map_err(|error| session_error(&error).into())
+            }
+            (AgentContext::Fresh, Some(parent)) => {
+                let candidate = json!({
+                    "id": bcode_session_models::SessionId::new().to_string(),
+                    "parent": parent,
+                });
+                let chosen = runtime.memo(&session_memo, candidate).await?;
+                let child = chosen["id"].as_str().unwrap_or_default().to_owned();
+                let parent = chosen["parent"].as_str().unwrap_or(&parent).to_owned();
+                self.sessions
+                    .spawn_child(&parent, &child, request)
+                    .await
+                    .map_err(|error| session_error(&error).into())
+            }
+            (AgentContext::Fresh, None) => {
+                let session = if let Some(session) = memoed_session(runtime.record()) {
+                    session.session
+                } else {
+                    let created = self
+                        .sessions
+                        .create_session(&request.title, &request.working_directory)
+                        .await
+                        .map_err(|error| session_error(&error))?;
+                    let chosen = runtime
+                        .memo(&session_memo, json!({ "id": created }))
+                        .await?;
+                    chosen["id"].as_str().unwrap_or(&created).to_owned()
+                };
+                self.sessions
+                    .submit(&session, request)
+                    .await
+                    .map_err(|error| session_error(&error).into())
+            }
+        }
+    }
+
     /// Find or start the task's session and turn.
     async fn ensure_turn(
         &self,
@@ -290,11 +414,7 @@ impl AgentKind {
             execution: AgentExecution {
                 profile: step.profile.clone(),
                 model: step.model.clone(),
-                tool_allowlist: step
-                    .tools
-                    .as_ref()
-                    .filter(|tools| !tools.allow.is_empty())
-                    .map(|tools| tools.allow.clone()),
+                tool_allowlist: tool_allowlist(step),
                 structured_output: structured_output(
                     step,
                     runtime
@@ -306,38 +426,7 @@ impl AgentKind {
             },
             idempotency_key: key,
         };
-        let session_memo = memo_name(SESSION_MEMO, attempt);
-        let turn = if let Some(parent) = runtime.run().session.clone() {
-            let candidate = json!({
-                "id": bcode_session_models::SessionId::new().to_string(),
-                "parent": parent,
-            });
-            let chosen = runtime.memo(&session_memo, candidate).await?;
-            let child = chosen["id"].as_str().unwrap_or_default().to_owned();
-            let parent = chosen["parent"].as_str().unwrap_or(&parent).to_owned();
-            self.sessions
-                .spawn_child(&parent, &child, &request)
-                .await
-                .map_err(|error| session_error(&error))?
-        } else {
-            let session = if let Some(session) = memoed_session(runtime.record()) {
-                session.session
-            } else {
-                let created = self
-                    .sessions
-                    .create_session(&request.title, &request.working_directory)
-                    .await
-                    .map_err(|error| session_error(&error))?;
-                let chosen = runtime
-                    .memo(&session_memo, json!({ "id": created }))
-                    .await?;
-                chosen["id"].as_str().unwrap_or(&created).to_owned()
-            };
-            self.sessions
-                .submit(&session, &request)
-                .await
-                .map_err(|error| session_error(&error))?
-        };
+        let turn = self.admit_first_turn(runtime, step, &request).await?;
         runtime
             .memo(&turn_memo(attempt, 0), Value::String(turn))
             .await?;
@@ -345,6 +434,40 @@ impl AgentKind {
             TaskError::ambiguous("memo_lost", "the agent session memo was not committed")
         })?)
     }
+}
+
+/// Why a step with a tool deny list is refused.
+const TOOLS_DENY_MESSAGE: &str = "agent sessions take a tool allow list only, so `tools.deny` \
+                                  cannot be honoured; list the tools the agent may use in \
+                                  `tools.allow` instead";
+
+/// Park until the next poll of the session's turn, keeping when it was first seen idle.
+async fn park(
+    runtime: &mut TaskRuntime,
+    session: &AgentSession,
+    idle_since: Option<u64>,
+) -> PhaseResult {
+    let polls = runtime
+        .checkpoint()
+        .get("polls")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let delay = FIRST_POLL_MS
+        .saturating_mul(1_u64 << polls.min(16))
+        .min(MAX_POLL_MS);
+    let until: Timestamp = runtime.now().plus_millis(delay);
+    runtime
+        .sleep(
+            Some(until),
+            Vec::new(),
+            json!({
+                "polls": polls + 1,
+                "idle_since": idle_since,
+                "session_id": session.session,
+                "turn_id": session.turn,
+            }),
+        )
+        .await
 }
 
 impl AgentKind {
@@ -374,7 +497,7 @@ impl AgentKind {
             execution: AgentExecution {
                 profile: step.profile.clone(),
                 model: step.model.clone(),
-                tool_allowlist: None,
+                tool_allowlist: tool_allowlist(step),
                 structured_output: structured_output(
                     step,
                     runtime
@@ -395,23 +518,25 @@ impl AgentKind {
             resume,
             "workflow: resuming an agent turn that was lost"
         );
-        // Have this daemon schedule the session, and clear what is left of the lost turn, so
-        // the continuation runs.
-        if let Err(error) = self.sessions.ensure_scheduled(&session.session).await {
-            tracing::debug!(%error, "workflow: cannot attach to an agent session");
-        }
-        if let Err(error) = self
+        // Clear what is left of the lost turn, so the continuation runs.
+        match self
             .sessions
-            .cancel(&session.session, session.turn.as_deref())
+            .cancel(&session.session, session.turn.as_deref(), !session.shared)
             .await
         {
-            tracing::debug!(%error, "workflow: cannot clear a lost agent turn");
+            Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
+                return park(runtime, session, None).await;
+            }
+            Err(error) => tracing::debug!(%error, "workflow: cannot clear a lost agent turn"),
+            Ok(()) => {}
         }
-        let turn = self
-            .sessions
-            .submit(&session.session, &request)
-            .await
-            .map_err(|error| session_error(&error))?;
+        let turn = match self.sessions.submit(&session.session, &request).await {
+            Ok(turn) => turn,
+            Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
+                return park(runtime, session, None).await;
+            }
+            Err(error) => return Err(session_error(&error).into()),
+        };
         runtime
             .memo(&turn_memo(attempt, resume), Value::String(turn))
             .await?;
@@ -438,64 +563,44 @@ impl TaskKind for AgentKind {
 
     async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
         let (step, input) = step_of(runtime.input())?;
-        if step.context != AgentContext::Fresh {
-            return Err(TaskError::terminal(
-                "agent_context_unsupported",
-                "only `context = \"fresh\"` agent steps can run yet",
-            )
-            .into());
+        if step
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.deny.is_empty())
+        {
+            return Err(TaskError::terminal(TOOLS_DENY_UNSUPPORTED, TOOLS_DENY_MESSAGE).into());
         }
         let session = self.ensure_turn(runtime, &step, &input).await?;
         let turn = session.turn.clone().unwrap_or_default();
-        let result = self
-            .sessions
-            .turn_result(&session.session, &turn)
-            .await
-            .map_err(|error| session_error(&error))?;
-        let Some(TurnResult { outcome, text }) = result else {
-            let polls = runtime
-                .checkpoint()
-                .get("polls")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let now = runtime.now();
-            let active = self
-                .sessions
-                .is_active(&session.session)
-                .await
-                .map_err(|error| session_error(&error))?;
-            if !active && let Err(error) = self.sessions.ensure_scheduled(&session.session).await {
-                tracing::debug!(%error, "workflow: cannot attach to an agent session");
+        let result = match self.sessions.turn_result(&session.session, &turn).await {
+            Ok(result) => result,
+            Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
+                return park(runtime, &session, None).await;
             }
-            let idle_since = if active {
-                None
-            } else {
-                Some(
-                    runtime
-                        .checkpoint()
-                        .get("idle_since")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(now.0),
-                )
+            Err(error) => return Err(session_error(&error).into()),
+        };
+        let Some(TurnResult { outcome, text }) = result else {
+            let activity = match self.sessions.activity(&session.session).await {
+                Ok(activity) => activity,
+                Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => Activity::Unknown,
+                Err(error) => return Err(session_error(&error).into()),
             };
-            if idle_since.is_some_and(|since| now.0.saturating_sub(since) >= LOST_TURN_IDLE_MS) {
+            // Only a session this daemon schedules can be seen to have lost its turn; one it
+            // does not may be running elsewhere, and is recovered by its own daemon or this
+            // one's takeover.
+            let idle_since = (activity == Activity::Idle).then(|| {
+                runtime
+                    .checkpoint()
+                    .get("idle_since")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| runtime.now().0)
+            });
+            if idle_since
+                .is_some_and(|since| runtime.now().0.saturating_sub(since) >= LOST_TURN_IDLE_MS)
+            {
                 return self.resume(runtime, &step, &session).await;
             }
-            let delay = FIRST_POLL_MS
-                .saturating_mul(1_u64 << polls.min(16))
-                .min(MAX_POLL_MS);
-            let until: Timestamp = runtime.now().plus_millis(delay);
-            return runtime
-                .sleep(
-                    Some(until),
-                    Vec::new(),
-                    json!({
-                        "polls": polls + 1,
-                        "idle_since": idle_since,
-                        "session_id": session.session,
-                    }),
-                )
-                .await;
+            return park(runtime, &session, idle_since).await;
         };
         let detail = json!({ "session_id": session.session, "turn_id": turn });
         match outcome {
@@ -509,24 +614,38 @@ impl TaskKind for AgentKind {
             )
             .with_detail(detail)
             .into()),
-            TurnEnd::Failed { reason, .. }
-                if RESUMABLE_FAILURES.contains(&reason.as_str())
-                    && session.resumes < MAX_RESUMES =>
+            TurnEnd::Failed { reason, message }
+                if reason == "error"
+                    && message
+                        .as_deref()
+                        .is_some_and(bcode_session_models::is_interrupted_turn_message) =>
             {
                 self.resume(runtime, &step, &session).await
             }
-            TurnEnd::Failed { reason, message } => Err(TaskError::terminal(
-                "agent_failed",
-                message.unwrap_or_else(|| format!("the agent's turn ended with {reason}")),
-            )
-            .with_detail(detail)
-            .into()),
+            TurnEnd::Failed { reason, message } => {
+                let message =
+                    message.unwrap_or_else(|| format!("the agent's turn ended with {reason}"));
+                let error = if TRANSIENT_FAILURES.contains(&reason.as_str()) {
+                    TaskError::transient(format!("agent_{reason}"), message)
+                } else {
+                    TaskError::terminal("agent_failed", message)
+                };
+                Err(error.with_detail(detail).into())
+            }
         }
     }
 
     async fn abort(&self, runtime: &mut TaskRuntime) -> PhaseResult {
-        if let Some(AgentSession { session, turn, .. }) = memoed_session(runtime.record())
-            && let Err(error) = self.sessions.cancel(&session, turn.as_deref()).await
+        if let Some(AgentSession {
+            session,
+            turn,
+            shared,
+            ..
+        }) = memoed_session(runtime.record())
+            && let Err(error) = self
+                .sessions
+                .cancel(&session, turn.as_deref(), !shared)
+                .await
         {
             tracing::warn!(%error, session, turn, "workflow: cannot cancel an aborted agent");
         }

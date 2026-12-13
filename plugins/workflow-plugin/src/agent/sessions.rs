@@ -8,16 +8,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use bcode_session_models::{
-    CreateSessionRequest, ModelTurnOutcome, SessionActivityQuery, SessionActivityScope,
-    SessionActivityState, SessionApplication, SessionChildCreateRequest, SessionEventKind,
-    SessionHistoryDirection, SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest,
-    TurnAdmission, TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin,
-    TurnStructuredOutputRequest,
+    CreateSessionRequest, ModelTurnOutcome, SESSION_DERIVATION_CONTRACT_VERSION,
+    SessionActivityQuery, SessionActivityScope, SessionActivityState, SessionApplication,
+    SessionChildCreateRequest, SessionDerivationLineage, SessionDerivationOperationId,
+    SessionDerivationRequest, SessionDerivationSourcePolicy, SessionDerivationSourceSnapshot,
+    SessionDerivationTerminalOutcome, SessionEventKind, SessionHistoryDirection,
+    SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest, TurnAdmission,
+    TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin, TurnStructuredOutputRequest,
 };
 use serde_json::Value;
 
 /// The producer namespace of turns and sessions the `agent` step starts.
 pub const AGENT_PRODUCER: &str = "bcode.workflow";
+
+/// The derivation operation kind of a fork made for a `context = "fork"` agent step.
+pub const FORK_OPERATION: &str = "bcode.workflow/agent-fork";
 
 /// Name of the structured output object requested from schema-bound agents.
 pub const STRUCTURED_OUTPUT_NAME: &str = "workflow_output";
@@ -175,35 +180,75 @@ pub trait AgentSessions: Send + Sync {
         turn: &str,
     ) -> Result<Option<TurnResult>, SessionError>;
 
-    /// Whether `session` has work running, queued or waiting on a person. A session whose
-    /// turn has not finished but which has no such work lost the turn, as when its daemon
-    /// died mid-turn. A session no scheduler holds (its activity is unknown) has none.
+    /// What `session` is doing, as this daemon sees it.
     ///
     /// # Errors
     ///
     /// * [`SessionError`] when the session's activity cannot be read.
-    async fn is_active(&self, session: &str) -> Result<bool, SessionError>;
-
-    /// Make sure this daemon schedules `session`'s work. A daemon that started after the
-    /// session's last one died holds no scheduler for it until something attaches to it, and
-    /// queued turns wait until then.
-    ///
-    /// # Errors
-    ///
-    /// * [`SessionError`] when the session cannot be attached.
-    async fn ensure_scheduled(&self, session: &str) -> Result<(), SessionError> {
-        let _ = session;
-        Ok(())
-    }
+    async fn activity(&self, session: &str) -> Result<Activity, SessionError>;
 
     /// Cancel `turn` if it is still running, or whatever runs in `session` when the turn is
-    /// unknown, and drop the session's queued work.
+    /// unknown. With `clear_queue`, the session's queued work is dropped too; a session the
+    /// step shares with someone else keeps theirs.
     ///
     /// # Errors
     ///
     /// * [`SessionError`] when cancellation cannot be requested.
-    async fn cancel(&self, session: &str, turn: Option<&str>) -> Result<(), SessionError>;
+    async fn cancel(
+        &self,
+        session: &str,
+        turn: Option<&str>,
+        clear_queue: bool,
+    ) -> Result<(), SessionError>;
+
+    /// The source of a fork of `parent` as it is now: an opaque value to commit before
+    /// forking, so a repeated [`Self::fork`] presents the identical request.
+    ///
+    /// # Errors
+    ///
+    /// * [`SessionError`] when the session cannot be read, or forking is unsupported.
+    async fn fork_source(&self, parent: &str) -> Result<Value, SessionError> {
+        let _ = parent;
+        Err(SessionError::terminal(
+            "fork_unsupported",
+            "this session application cannot fork sessions",
+        ))
+    }
+
+    /// Fork the session `source` describes into a new session, or return the session an
+    /// identical earlier request created. Returns the new session's id.
+    ///
+    /// # Errors
+    ///
+    /// * [`SessionError`] when the fork is refused or fails.
+    async fn fork(
+        &self,
+        source: &Value,
+        idempotency_key: &str,
+        title: &str,
+    ) -> Result<String, SessionError> {
+        let _ = (source, idempotency_key, title);
+        Err(SessionError::terminal(
+            "fork_unsupported",
+            "this session application cannot fork sessions",
+        ))
+    }
 }
+
+/// A session's activity as this daemon sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    /// Work runs, is queued, or waits on a person.
+    Busy,
+    /// This daemon schedules the session and it has no work.
+    Idle,
+    /// This daemon does not schedule the session: another daemon may own it, or nothing has
+    /// recovered it yet.
+    Unknown,
+}
+
+/// The failure code of an operation on a session another live daemon owns.
+pub const SESSION_ACTIVE_ELSEWHERE: &str = "session_active_elsewhere";
 
 fn parse_session(id: &str) -> Result<SessionId, SessionError> {
     SessionId::from_str(id)
@@ -213,7 +258,12 @@ fn parse_session(id: &str) -> Result<SessionId, SessionError> {
 fn failure(failure: bcode_session_models::SessionApplicationFailure) -> SessionError {
     let transient = matches!(
         failure.code.as_str(),
-        "unavailable" | "daemon_unavailable" | "transport" | "timeout" | "connection_failed"
+        "unavailable"
+            | "daemon_unavailable"
+            | "transport"
+            | "timeout"
+            | "connection_failed"
+            | SESSION_ACTIVE_ELSEWHERE
     );
     SessionError {
         code: failure.code,
@@ -265,19 +315,32 @@ fn admitted_turn(admission: TurnAdmission) -> Result<String, SessionError> {
     }
 }
 
-/// An attachment to a session; the daemon keeps scheduling the session while it is held.
-pub type Attachment = Box<dyn std::any::Any + Send>;
+/// Called after every operation, to give back the connections it used.
+pub type Release = Arc<dyn Fn() + Send + Sync>;
 
-/// Attaches to a session so the daemon schedules it.
-pub type Attach =
-    Arc<dyn Fn(SessionId) -> BoxFuture<'static, Result<Attachment, SessionError>> + Send + Sync>;
+/// Runs a [`Release`] when dropped, at the end of the operation that holds it.
+pub struct ReleaseGuard(Option<Release>);
+
+impl ReleaseGuard {
+    /// A guard running `release`, if any, when dropped.
+    #[must_use]
+    pub const fn new(release: Option<Release>) -> Self {
+        Self(release)
+    }
+}
+
+impl Drop for ReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(release) = &self.0 {
+            release();
+        }
+    }
+}
 
 /// [`AgentSessions`] over a session application.
 pub struct ApplicationSessions<A> {
     application: A,
-    attach: Option<Attach>,
-    /// Attachments held until the session's awaited turn ends.
-    attached: std::sync::Mutex<std::collections::BTreeMap<String, Attachment>>,
+    release: Option<Release>,
 }
 
 impl<A: std::fmt::Debug> std::fmt::Debug for ApplicationSessions<A> {
@@ -295,23 +358,20 @@ impl<A> ApplicationSessions<A> {
     pub const fn new(application: A) -> Self {
         Self {
             application,
-            attach: None,
-            attached: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            release: None,
         }
     }
 
-    fn release(&self, session: &str) {
-        self.attached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(session);
+    /// Call `release` after every operation. A client of its own daemon gives back its idle
+    /// connections this way, so it is not counted as an attached client between operations.
+    #[must_use]
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = Some(release);
+        self
     }
 
-    /// Attach to sessions with `attach` in [`AgentSessions::ensure_scheduled`].
-    #[must_use]
-    pub fn with_attach(mut self, attach: Attach) -> Self {
-        self.attach = Some(attach);
-        self
+    fn operation(&self) -> ReleaseGuard {
+        ReleaseGuard(self.release.clone())
     }
 }
 
@@ -337,6 +397,7 @@ where
         child: &str,
         request: &AgentTurnRequest,
     ) -> Result<String, SessionError> {
+        let _release = self.operation();
         let result = self
             .application
             .spawn_session(SessionSpawnRequest {
@@ -369,6 +430,7 @@ where
         title: &str,
         working_directory: &std::path::Path,
     ) -> Result<String, SessionError> {
+        let _release = self.operation();
         let summary = self
             .application
             .create_session(CreateSessionRequest {
@@ -386,6 +448,7 @@ where
         session: &str,
         request: &AgentTurnRequest,
     ) -> Result<String, SessionError> {
+        let _release = self.operation();
         let admitted = self
             .application
             .submit_turn(
@@ -403,6 +466,7 @@ where
         session: &str,
         turn: &str,
     ) -> Result<Option<TurnResult>, SessionError> {
+        let _release = self.operation();
         let session = parse_session(session)?;
         let mut cursor = None;
         let mut finished = None;
@@ -457,7 +521,6 @@ where
         let Some((outcome, reported)) = finished else {
             return Ok(None);
         };
-        self.release(&session.to_string());
         segments.sort_by_key(|(order, _)| *order);
         let text = if segments.is_empty() {
             message.filter(|text| !text.trim().is_empty())
@@ -481,7 +544,8 @@ where
         Ok(Some(TurnResult { outcome, text }))
     }
 
-    async fn is_active(&self, session: &str) -> Result<bool, SessionError> {
+    async fn activity(&self, session: &str) -> Result<Activity, SessionError> {
+        let _release = self.operation();
         let page = self
             .application
             .session_activity(
@@ -494,43 +558,101 @@ where
             )
             .await
             .map_err(failure)?;
-        Ok(page.own.states.iter().any(|state| {
-            matches!(
-                state,
-                SessionActivityState::Running
-                    | SessionActivityState::Queued
-                    | SessionActivityState::PermissionWait
-                    | SessionActivityState::InputWait
-            )
-        }))
+        let states = &page.own.states;
+        Ok(
+            if states.iter().any(|state| {
+                matches!(
+                    state,
+                    SessionActivityState::Running
+                        | SessionActivityState::Queued
+                        | SessionActivityState::PermissionWait
+                        | SessionActivityState::InputWait
+                )
+            }) {
+                Activity::Busy
+            } else if states.is_empty() || states.contains(&SessionActivityState::Unknown) {
+                Activity::Unknown
+            } else {
+                Activity::Idle
+            },
+        )
     }
 
-    async fn ensure_scheduled(&self, session: &str) -> Result<(), SessionError> {
-        let Some(attach) = &self.attach else {
-            return Ok(());
-        };
-        let held = self
-            .attached
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(session);
-        if !held {
-            let attachment = attach(parse_session(session)?).await?;
-            self.attached
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session.to_owned(), attachment);
-        }
-        Ok(())
-    }
-
-    async fn cancel(&self, session: &str, turn: Option<&str>) -> Result<(), SessionError> {
+    async fn cancel(
+        &self,
+        session: &str,
+        turn: Option<&str>,
+        clear_queue: bool,
+    ) -> Result<(), SessionError> {
+        let _release = self.operation();
         self.application
-            .cancel_session_turn(parse_session(session)?, true, turn.map(str::to_owned))
+            .cancel_session_turn(
+                parse_session(session)?,
+                clear_queue,
+                turn.map(str::to_owned),
+            )
             .await
             .map_err(failure)?;
-        self.release(session);
         Ok(())
+    }
+
+    async fn fork_source(&self, parent: &str) -> Result<Value, SessionError> {
+        let _release = self.operation();
+        let snapshot = self
+            .application
+            .session_derivation_snapshot(parse_session(parent)?)
+            .await
+            .map_err(failure)?;
+        let operation = SessionDerivationOperationId::new();
+        Ok(serde_json::json!({ "snapshot": snapshot, "operation": operation }))
+    }
+
+    async fn fork(
+        &self,
+        source: &Value,
+        idempotency_key: &str,
+        title: &str,
+    ) -> Result<String, SessionError> {
+        let _release = self.operation();
+        let invalid = |error: serde_json::Error| {
+            SessionError::terminal("fork_source_invalid", error.to_string())
+        };
+        let snapshot = source.get("snapshot").cloned().unwrap_or_default();
+        let operation = source.get("operation").cloned().unwrap_or_default();
+        let source: SessionDerivationSourceSnapshot =
+            serde_json::from_value(snapshot).map_err(invalid)?;
+        let operation: SessionDerivationOperationId =
+            serde_json::from_value(operation).map_err(invalid)?;
+        let outcome = self
+            .application
+            .derive_session(SessionDerivationRequest {
+                version: SESSION_DERIVATION_CONTRACT_VERSION,
+                operation_id: operation,
+                idempotency_key: idempotency_key.to_owned(),
+                cutoff_sequence: source.latest_sequence,
+                source,
+                source_policy: SessionDerivationSourcePolicy::StablePrefix,
+                destination_working_directory: None,
+                destination_name: Some(title.to_owned()),
+                initial_draft: None,
+                lineage: SessionDerivationLineage {
+                    producer: AGENT_PRODUCER.to_owned(),
+                    operation_kind: FORK_OPERATION.to_owned(),
+                    selected_source_sequence: None,
+                },
+            })
+            .await
+            .map_err(failure)?;
+        match outcome {
+            SessionDerivationTerminalOutcome::Succeeded { session } => Ok(session.id.to_string()),
+            SessionDerivationTerminalOutcome::Cancelled => Err(SessionError::terminal(
+                "fork_cancelled",
+                "forking the calling session was cancelled",
+            )),
+            SessionDerivationTerminalOutcome::Failed { code, message } => {
+                Err(SessionError::terminal(code, message))
+            }
+        }
     }
 }
 
@@ -628,16 +750,31 @@ impl AgentSessions for CandidateSessions {
             .await
     }
 
-    async fn is_active(&self, session: &str) -> Result<bool, SessionError> {
-        self.first(|sessions| sessions.is_active(session)).await
+    async fn activity(&self, session: &str) -> Result<Activity, SessionError> {
+        self.first(|sessions| sessions.activity(session)).await
     }
 
-    async fn ensure_scheduled(&self, session: &str) -> Result<(), SessionError> {
-        self.first(|sessions| sessions.ensure_scheduled(session))
+    async fn cancel(
+        &self,
+        session: &str,
+        turn: Option<&str>,
+        clear_queue: bool,
+    ) -> Result<(), SessionError> {
+        self.first(|sessions| sessions.cancel(session, turn, clear_queue))
             .await
     }
 
-    async fn cancel(&self, session: &str, turn: Option<&str>) -> Result<(), SessionError> {
-        self.first(|sessions| sessions.cancel(session, turn)).await
+    async fn fork_source(&self, parent: &str) -> Result<Value, SessionError> {
+        self.first(|sessions| sessions.fork_source(parent)).await
+    }
+
+    async fn fork(
+        &self,
+        source: &Value,
+        idempotency_key: &str,
+        title: &str,
+    ) -> Result<String, SessionError> {
+        self.first(|sessions| sessions.fork(source, idempotency_key, title))
+            .await
     }
 }

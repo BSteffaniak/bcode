@@ -239,3 +239,34 @@ fn checks_run_values_against_schemas() {
     assert_eq!(diagnostics[0].code, "invalid_input");
     assert!(diagnostics[0].message.contains("/path"));
 }
+
+#[test]
+fn agent_tool_deny_lists_are_refused_not_ignored() {
+    let agent = |deny: Vec<String>| {
+        Step::new(
+            "review".into(),
+            StepKind::Agent(bcode_workflow_models::AgentStep {
+                prompt: "Review.".into(),
+                profile: None,
+                model: None,
+                tools: Some(bcode_workflow_models::ToolPolicy {
+                    allow: vec!["read".into()],
+                    deny,
+                }),
+                context: bcode_workflow_models::AgentContext::Fresh,
+                response: bcode_workflow_models::AgentResponse::Text,
+            }),
+        )
+    };
+    assert_eq!(errors(&Workflow::new("allow", vec![agent(Vec::new())])), []);
+    assert_eq!(
+        errors(&Workflow::new(
+            "deny",
+            vec![agent(vec!["shell.run".into()])]
+        )),
+        [(
+            "agent_tools_deny_unsupported".to_owned(),
+            Some("review".to_owned())
+        )]
+    );
+}

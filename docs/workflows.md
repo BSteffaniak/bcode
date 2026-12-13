@@ -176,14 +176,24 @@ input = "{'path': '.'}"
 
 ### `agent` (provided by plugins)
 
-A child bcode session. Fields: `prompt`, `profile`, `model`, `tools` (`allow` and `deny`
-lists), `context` (`fresh`, `fork` or `shared`) and `response`: `text`,
+A child bcode session. Fields: `prompt`, `profile`, `model`, `tools` (an `allow` list),
+`context` (`fresh`, `fork` or `shared`) and `response`: `text`,
 `{ type = "schema", schema = ..., max_corrections = ... }`, or
 `{ type = "contribute", field = ... }`.
 
 The workflow plugin runs agent steps. The agent receives `prompt`, followed by the step's
-`input` as JSON. Its session works in the run's working directory, and is a child of the
-run's session when the run belongs to one.
+`input` as JSON, and works in the run's working directory. Where it runs follows `context`:
+
+| `context` | Session |
+|---|---|
+| `fresh` | A new session: a child of the run's session when the run belongs to one. |
+| `fork` | A fork of the run's session as it is when the step starts. |
+| `shared` | The run's session itself; aborting the step cancels only its own turn. |
+
+`fork` and `shared` need a run started from a session, and fail with
+`agent_context_requires_session` otherwise. `tools.allow` limits the agent's tools. Sessions
+take no deny list, so a `tools.deny` list is a validation error
+(`agent_tools_deny_unsupported`).
 
 | `response` | Step output |
 |---|---|
@@ -193,10 +203,13 @@ run's session when the run belongs to one.
 
 An agent step survives restarts: its session and turn are recorded before anything depends
 on them, so a daemon that picks up the run reattaches to the same session instead of
-starting another. Aborting the run cancels the agent's turn. A turn that ends in error fails
-the step with `agent_failed`; an answer that is not the requested JSON fails it with
-`agent_output_invalid`. Only `context = "fresh"` runs so far; `tools.deny` is not applied
-yet.
+starting another. A turn the daemon running it lost when it stopped is continued in the
+same session; the step never continues a turn another daemon may still be running. Aborting
+the run cancels the agent's turn. A turn that fails on its own fails the step: with an
+unavailable provider or a stalled provider stream as `transient` (`agent_provider_unavailable`,
+`agent_idle_timeout`), so a retry policy applies, and otherwise as `terminal`
+(`agent_failed`). An answer that is not the requested JSON fails it with
+`agent_output_invalid`.
 
 ### `script` (provided by plugins)
 

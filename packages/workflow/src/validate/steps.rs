@@ -105,6 +105,19 @@ impl Validator<'_> {
                 if let AgentResponse::Schema { schema, .. } = &agent.response {
                     self.schema(Some(path), "response.schema", schema);
                 }
+                if agent
+                    .tools
+                    .as_ref()
+                    .is_some_and(|tools| !tools.deny.is_empty())
+                {
+                    self.push(error(
+                        "agent_tools_deny_unsupported",
+                        "tools.deny",
+                        "agent sessions take a tool allow list only; list the tools the agent \
+                         may use in `tools.allow` instead of denying some"
+                            .into(),
+                    ));
+                }
                 if let AgentResponse::Contribute { field } = &agent.response
                     && field.trim().is_empty()
                 {

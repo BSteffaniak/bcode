@@ -768,6 +768,15 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
 
   A run whose plugin steps have no registered kind, because their plugin is disabled, is
   refused at admission with `step_kind_unavailable`.
+* **Idle daemons stop.** The host's own connections to its daemon (the agent step's session
+  calls and the plugin-service calls) are held only while a call runs, so between calls they
+  are not attached clients and do not keep the daemon from an idle-only stop. Workflow runs
+  are durable and do not keep a daemon alive by themselves: work in flight does (a running
+  agent turn, a running plugin call), while a run parked on a timer, a signal or a gate does
+  not. Stopping deactivates the plugin, which stops the engine and releases its run and
+  trigger leases; the next daemon of the state location adopts the runs. Timers, cron ticks
+  and trigger events are handled while a daemon runs; missed cron ticks follow the binding's
+  policy.
 * With `[plugins.config."bcode.workflow".webhook] enabled = true`, the host starts the loopback
   webhook listener (`bcode_workflow::webhook`, the `webhook` feature) once the engine is up,
   and stops it when the host stops: on deactivation, or when the plugin is disabled.
@@ -775,7 +784,16 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   child runs. Agent and shell steps work there.
 * The agent step talks to the daemon's own sessions as a client. When a run belongs to a session,
   the agent's session is its child, with an id committed before the spawn. Otherwise a top-level
-  session is created and its id committed right after.
+  session is created and its id committed right after. `context = "fork"` derives a session
+  from the run's session (the derivation source is committed first, so a retry is identical),
+  and `context = "shared"` runs the turn in the run's session.
+* A daemon that dies mid-turn leaves its sessions' work unscheduled. The next daemon of the
+  state location recovers them itself: at startup for every session holding a dead owner's
+  lease record, and whenever it later takes a session over from one (the session layer
+  announces such takeovers). Recovery ends the lost turn as interrupted and schedules queued
+  input, so the agent step needs no attachment to keep a session scheduled. It continues a
+  turn only when the turn ended as interrupted or the daemon that schedules the session shows
+  it idle; a session another daemon may own is waited on.
 
 ### 2.9 Rebuilt features
 

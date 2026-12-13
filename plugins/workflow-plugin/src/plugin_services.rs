@@ -12,11 +12,14 @@ use bcode_plugin_sdk::application::{PluginApplication, PluginServiceSummary};
 use bcode_workflow::{PluginCall, PluginCallError, PluginServices};
 use serde_json::Value;
 
+use crate::agent::sessions::{Release, ReleaseGuard};
+
 /// [`PluginServices`] over a [`PluginApplication`], such as a client of the daemon.
 pub struct ApplicationPluginServices<A> {
     application: A,
     /// Providers by interface, each set in plugin-id order.
     providers: BTreeMap<String, BTreeSet<String>>,
+    release: Option<Release>,
 }
 
 impl<A> std::fmt::Debug for ApplicationPluginServices<A> {
@@ -43,7 +46,17 @@ impl<A> ApplicationPluginServices<A> {
         Self {
             application,
             providers,
+            release: None,
         }
+    }
+
+    /// Call `release` after every call, as [`ApplicationSessions::with_release`] does.
+    ///
+    /// [`ApplicationSessions::with_release`]: crate::agent::sessions::ApplicationSessions::with_release
+    #[must_use]
+    pub fn with_release(mut self, release: Release) -> Self {
+        self.release = Some(release);
+        self
     }
 
     /// Every plugin in the listing: the enabled plugins that provide any service.
@@ -69,6 +82,7 @@ impl<A: PluginApplication + Send + Sync> PluginServices for ApplicationPluginSer
     }
 
     async fn call(&self, call: PluginCall) -> Result<Value, PluginCallError> {
+        let _release = ReleaseGuard::new(self.release.clone());
         if !self.provides(&call.plugin_id, &call.interface_id) {
             return Err(PluginCallError::Unavailable(call.plugin_id));
         }

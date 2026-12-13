@@ -43,10 +43,7 @@ use bcode_workflow::models::Diagnostic;
 use bcode_workflow::plugin::ContributionOptions;
 use bcode_workflow_plugin_models::{WORKFLOW_SERVICE_INTERFACE_ID, error};
 
-use crate::agent::sessions::{
-    AgentSessions, ApplicationSessions, Attach, Attachment, CandidateSessions,
-    INCOMPATIBLE_STATE_LOCATION, SessionError,
-};
+use crate::agent::sessions::{AgentSessions, ApplicationSessions, CandidateSessions, Release};
 use crate::config::WorkflowConfig;
 use crate::host::{Autostart, HostOptions, HostStorage, WorkflowHost, process_owner};
 use crate::plugin_services::ApplicationPluginServices;
@@ -97,9 +94,13 @@ async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, Vec<Diagnostic>) 
     match daemon_clients() {
         Ok(clients) => {
             for client in clients {
-                match client.plugin_services().await {
+                let listed = client.plugin_services().await;
+                client.release_idle_connections();
+                match listed {
                     Ok(listing) => {
-                        let services = ApplicationPluginServices::new(client, listing);
+                        let release = releasing(&client);
+                        let services =
+                            ApplicationPluginServices::new(client, listing).with_release(release);
                         return (Arc::new(services), Vec::new());
                     }
                     Err(error) => failures.push(error.to_string()),
@@ -136,28 +137,19 @@ async fn hosted_registrations(sessions: Arc<dyn AgentSessions>) -> Registrations
     .with_diagnostics(diagnostics)
 }
 
-/// Sessions through `client`, attaching to a session (as a viewer would) to have the daemon
-/// schedule it while its awaited turn runs.
+/// Sessions through `client`. The daemon reschedules a session whose previous daemon died
+/// on its own, so nothing needs to stay attached to it.
 fn client_sessions(client: bcode_client::BcodeClient) -> Arc<dyn AgentSessions> {
-    let attacher = client.clone();
-    let attach: Attach = Arc::new(move |session| {
-        let client = attacher.clone();
-        Box::pin(async move {
-            client
-                .watch_session(session, 1)
-                .await
-                .map(|watcher| Box::new(watcher) as Attachment)
-                .map_err(|error| {
-                    let message = error.to_string();
-                    if message.contains(INCOMPATIBLE_STATE_LOCATION) {
-                        SessionError::terminal(INCOMPATIBLE_STATE_LOCATION, message)
-                    } else {
-                        SessionError::transient("attach_failed", message)
-                    }
-                })
-        })
-    });
-    Arc::new(ApplicationSessions::new(client).with_attach(attach))
+    let release = releasing(&client);
+    Arc::new(ApplicationSessions::new(client).with_release(release))
+}
+
+/// Give back `client`'s idle connections. The daemon counts every open connection as an
+/// attached client, and attached clients keep it from stopping when idle; the engine's own
+/// connections to its daemon must not, so they are held only while a call runs.
+fn releasing(client: &bcode_client::BcodeClient) -> Release {
+    let client = client.clone();
+    Arc::new(move || client.release_idle_connections())
 }
 
 /// Start the engine host for this process, as configured.

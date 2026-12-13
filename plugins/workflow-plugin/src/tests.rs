@@ -16,7 +16,9 @@ use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
 use bcode_workflow_ui_models::{AbortTarget, RunSnapshot};
 use serde_json::{Value, json};
 
-use crate::agent::sessions::{AgentSessions, AgentTurnRequest, SessionError, TurnEnd, TurnResult};
+use crate::agent::sessions::{
+    Activity, AgentSessions, AgentTurnRequest, SessionError, TurnEnd, TurnResult,
+};
 use crate::config::WorkflowConfig;
 use crate::host::{
     Autostart, HostOptions, HostStorage, InProcessService, RegistrationsFactory, WorkflowHost,
@@ -150,6 +152,12 @@ struct FakeSessions {
     finish: AtomicBool,
     /// The first turn is lost: it never finishes and its session shows no work.
     lose_first_turn: AtomicBool,
+    /// This daemon does not schedule the sessions: their activity is unknown.
+    unscheduled: AtomicBool,
+    /// Another live daemon owns the sessions: reads and writes are refused.
+    elsewhere: AtomicBool,
+    /// How the first turn ends instead of completing: `(reason, message)`.
+    first_turn_fails: Mutex<Option<(String, String)>>,
     state: Mutex<FakeState>,
 }
 
@@ -162,6 +170,10 @@ struct FakeState {
     turns: BTreeMap<String, (String, String, String)>,
     /// Every cancellation: (session, turn).
     cancelled: Vec<(String, Option<String>)>,
+    /// Cancellations that kept the session's queued work.
+    kept_queues: Vec<String>,
+    /// Every fork: (source, fork).
+    forks: Vec<(Value, String)>,
 }
 
 impl FakeSessions {
@@ -240,6 +252,27 @@ impl AgentSessions for FakeSessions {
                 text: None,
             }));
         }
+        if self.elsewhere.load(Ordering::SeqCst) {
+            return Err(SessionError::transient(
+                crate::agent::sessions::SESSION_ACTIVE_ELSEWHERE,
+                "another daemon owns the session",
+            ));
+        }
+        if turn == "turn-0"
+            && let Some((reason, message)) = self
+                .first_turn_fails
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        {
+            return Ok(Some(TurnResult {
+                outcome: TurnEnd::Failed {
+                    reason,
+                    message: Some(message),
+                },
+                text: None,
+            }));
+        }
         if !self.finish.load(Ordering::SeqCst)
             || (self.lose_first_turn.load(Ordering::SeqCst) && turn == "turn-0")
         {
@@ -257,15 +290,48 @@ impl AgentSessions for FakeSessions {
         }))
     }
 
-    async fn is_active(&self, _session: &str) -> Result<bool, SessionError> {
-        Ok(!self.lose_first_turn.load(Ordering::SeqCst))
+    async fn activity(&self, _session: &str) -> Result<Activity, SessionError> {
+        Ok(if self.unscheduled.load(Ordering::SeqCst) {
+            Activity::Unknown
+        } else if self.lose_first_turn.load(Ordering::SeqCst) {
+            Activity::Idle
+        } else {
+            Activity::Busy
+        })
     }
 
-    async fn cancel(&self, session: &str, turn: Option<&str>) -> Result<(), SessionError> {
-        self.state()
+    async fn cancel(
+        &self,
+        session: &str,
+        turn: Option<&str>,
+        clear_queue: bool,
+    ) -> Result<(), SessionError> {
+        let mut state = self.state();
+        state
             .cancelled
             .push((session.to_owned(), turn.map(str::to_owned)));
+        if !clear_queue {
+            state.kept_queues.push(session.to_owned());
+        }
+        drop(state);
         Ok(())
+    }
+
+    async fn fork_source(&self, parent: &str) -> Result<Value, SessionError> {
+        Ok(json!({ "parent": parent, "at": self.state().turns.len() }))
+    }
+
+    async fn fork(
+        &self,
+        source: &Value,
+        _idempotency_key: &str,
+        _title: &str,
+    ) -> Result<String, SessionError> {
+        let mut state = self.state();
+        let fork = format!("fork-{}", state.forks.len());
+        state.forks.push((source.clone(), fork.clone()));
+        drop(state);
+        Ok(fork)
     }
 }
 
@@ -551,6 +617,239 @@ async fn a_lost_agent_turn_is_resumed_in_the_same_session() {
             .all(|(session, _, _)| *session == state.created[0])
     );
     assert!(turns[1].2.contains("interrupted"), "{turns:?}");
+}
+
+/// A run of `definition` (named `review`) under a fresh daemon, from `session` when given,
+/// watched until `done` holds.
+async fn review_until(
+    fixture: &Fixture,
+    session: Option<String>,
+    definition: &str,
+    done: impl Fn(&RunSnapshot) -> bool,
+) -> (Arc<WorkflowHost>, RunId, RunSnapshot) {
+    fixture.definition("review", definition);
+    let host = fixture.host("daemon-a");
+    let run = client(&host)
+        .start(&StartRunRequest {
+            session,
+            ..fixture.start("review")
+        })
+        .await
+        .expect("start")
+        .run_id;
+    let snapshot = watch_until(&client(&host), &run, done).await;
+    (host, run, snapshot)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_in_a_session_this_daemon_does_not_schedule_is_never_continued() {
+    let fixture = Fixture::new();
+    fixture
+        .sessions
+        .lose_first_turn
+        .store(true, Ordering::SeqCst);
+    fixture.sessions.unscheduled.store(true, Ordering::SeqCst);
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let (host, run, _) = review_until(&fixture, None, REVIEW, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    // Long past the idle limit: another daemon may be running the turn, so the step waits.
+    tokio::time::sleep(Duration::from_millis(7_000)).await;
+    assert_eq!(
+        fixture.sessions.recorded().turns.len(),
+        1,
+        "no continuation"
+    );
+    assert_eq!(fixture.sessions.recorded().cancelled, []);
+
+    // Once another live daemon is known to own it, the step still only waits.
+    fixture.sessions.elsewhere.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let snapshot = client(&host).inspect(&run).await.expect("inspect");
+    assert_eq!(
+        snapshot.summary.status,
+        RunStatus::Active,
+        "{:?}",
+        snapshot.error
+    );
+    assert_eq!(fixture.sessions.recorded().turns.len(), 1);
+
+    // When this daemon schedules it and sees it idle, the lost turn is continued.
+    fixture.sessions.elsewhere.store(false, Ordering::SeqCst);
+    fixture.sessions.unscheduled.store(false, Ordering::SeqCst);
+    let done = watch_until(&client(&host), &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    assert_eq!(fixture.sessions.recorded().turns.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_turns_resume_and_failed_turns_fail_by_class() {
+    let cases = [
+        (
+            "error",
+            format!(
+                "{}: model turn turn-0",
+                bcode_session_models::INTERRUPTED_TURN_MESSAGE
+            ),
+            None,
+        ),
+        (
+            "error",
+            "invalid request: bad schema".to_owned(),
+            Some((
+                "agent_failed",
+                bcode_workflow::models::FailureClass::Terminal,
+            )),
+        ),
+        (
+            "provider_unavailable",
+            "model provider unavailable".to_owned(),
+            Some((
+                "agent_provider_unavailable",
+                bcode_workflow::models::FailureClass::Transient,
+            )),
+        ),
+    ];
+    for (reason, message, failure) in cases {
+        let fixture = Fixture::new();
+        *fixture
+            .sessions
+            .first_turn_fails
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some((reason.to_owned(), message));
+        fixture.sessions.finish.store(true, Ordering::SeqCst);
+        let (_host, _run, done) = review_until(&fixture, None, REVIEW, |snapshot| {
+            snapshot.summary.status.is_terminal()
+        })
+        .await;
+        let turns = fixture.sessions.recorded().turns.len();
+        match failure {
+            None => {
+                assert_eq!(
+                    done.summary.status,
+                    RunStatus::Completed,
+                    "{:?}",
+                    done.error
+                );
+                assert_eq!(turns, 2, "the interrupted turn was continued");
+            }
+            Some((code, class)) => {
+                assert_eq!(done.summary.status, RunStatus::Failed);
+                let error = step_error(&done, "review");
+                assert_eq!((error.code.as_str(), error.class), (code, class));
+                assert_eq!(turns, 1, "a failed turn is not repeated in the session");
+            }
+        }
+    }
+}
+
+/// How the task executing `step` failed.
+fn step_error(snapshot: &RunSnapshot, step: &str) -> bcode_workflow::models::TaskError {
+    let task = snapshot
+        .tasks
+        .iter()
+        .find(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == step)
+        })
+        .expect("the step's task");
+    match task.record.terminal_outcome() {
+        Some(
+            bcode_workflow::models::TaskOutcome::Failed { error }
+            | bcode_workflow::models::TaskOutcome::Faulted { error },
+        ) => error.clone(),
+        other => panic!("{step} did not fail: {other:?}"),
+    }
+}
+
+const FORKED_REVIEW: &str = r#"
+name = "review"
+
+[[steps]]
+key = "review"
+kind = "agent"
+prompt = "Review the change."
+context = "fork"
+"#;
+
+const SHARED_REVIEW: &str = r#"
+name = "review"
+
+[[steps]]
+key = "review"
+kind = "agent"
+prompt = "Review the change."
+context = "shared"
+"#;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_and_shared_agents_run_in_a_fork_or_the_calling_session() {
+    let parent = bcode_session_models::SessionId::new().to_string();
+
+    let fixture = Fixture::new();
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let (_host, _run, done) = review_until(&fixture, Some(parent.clone()), FORKED_REVIEW, |s| {
+        s.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.forks.len(), 1, "one fork");
+    assert_eq!(state.forks[0].0["parent"], parent);
+    assert_eq!(agent_session(&done, "review").as_deref(), Some("fork-0"));
+    assert!(
+        state
+            .turns
+            .values()
+            .all(|(session, _, _)| session == "fork-0")
+    );
+
+    let fixture = Fixture::new();
+    let (host, run, running) = review_until(&fixture, Some(parent.clone()), SHARED_REVIEW, |s| {
+        agent_session(s, "review").is_some()
+    })
+    .await;
+    assert_eq!(agent_session(&running, "review"), Some(parent.clone()));
+    assert_eq!(fixture.sessions.recorded().spawns, []);
+    client(&host)
+        .abort(&AbortRequest {
+            target: AbortTarget::Run { run: run.clone() },
+            reason: None,
+        })
+        .await
+        .expect("abort");
+    watch_until(&client(&host), &run, |s| s.summary.status.is_terminal()).await;
+    assert_eq!(
+        fixture.sessions.recorded().kept_queues,
+        std::slice::from_ref(&parent),
+        "aborting a shared step cancels its own turn only"
+    );
+
+    let fixture = Fixture::new();
+    let (_host, _run, done) = review_until(&fixture, None, FORKED_REVIEW, |s| {
+        s.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        step_error(&done, "review").code,
+        "agent_context_requires_session"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
