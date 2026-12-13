@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use bcode_workflow_models::{SignalKey, TaskError, Timestamp};
 use serde_json::{Value, json};
 
-pub use self::discovery::{outline, static_definition};
+pub use self::discovery::{discovery_is_bounded, outline, static_definition};
 pub use self::scenarios::{
     all_fails_fast, all_settled, any, call, concurrent_keyed, concurrent_unkeyed, context,
     crash_reattaches, fan_out_all, imitated_limit, keys, map_function, map_spec, memory_limit,
@@ -141,6 +141,13 @@ pub enum Scenario {
     Outline,
     /// Export [`STATIC_TOML`]'s definition as the data `workflow`, and no entry point.
     StaticDefinition,
+    /// Loop forever at module scope; export an entry point after the loop.
+    ModuleTimeLimit,
+    /// Allocate memory without bound at module scope; export an entry point after the loop.
+    ModuleMemoryLimit,
+    /// Export an `outline` of 20000 steps keyed `step-<i>`, kind `agent`, all labelled with
+    /// one string of 60 `x` characters, and an entry point returning `null`.
+    ModuleLargeExport,
 }
 
 /// What a runtime under test supplies.
@@ -252,6 +259,11 @@ macro_rules! script_conformance_tests {
         #[test]
         fn static_definition() {
             $crate::script::conformance::static_definition(&$fixtures);
+        }
+
+        #[test]
+        fn discovery_is_bounded() {
+            $crate::script::conformance::discovery_is_bounded(&$fixtures);
         }
     };
     (@backends $fixtures:expr; $($scenario:ident)*) => {

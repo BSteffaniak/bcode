@@ -457,6 +457,13 @@ broken file is never silently replaced by another one.
 Diagnostics carry a code, the step path (such as `reviews/inspect`), a severity and, for
 TOML files and for syntax errors in every format, a line and column.
 
+Discovery only reads. Script files and script entries are loaded under discovery's own limits,
+much tighter than a run's: 500 ms and 16 MiB per file, and 5 s for all the scripts of one
+discovery. Each export (`workflow`, `outline`, `meta`) may be at most 1 MiB as JSON, the same
+bound a definition file has. A script past a limit is cataloged as invalid with
+`script_time_limit`, `script_memory_limit`, `export_too_large` or, once the discovery's script
+time is spent, `discovery_budget_exhausted`; discovery carries on with the other files.
+
 ## Script workflows
 
 A workflow can also be a program. A script file is discovered as

@@ -1,9 +1,11 @@
 //! Reading roots, standalone files, packages and templates into catalog entries.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use bcode_workflow_models::{
     Catalog, CatalogEntry, CatalogPackage, Diagnostic, DiscoveryRoot, Format, PackageExport,
@@ -50,6 +52,8 @@ pub struct Scanner<'a> {
     pub triggers: &'a TriggerKinds,
     pub scripts: &'a ScriptRuntimes,
     pub script_limits: ScriptLimits,
+    /// Time spent loading scripts so far, against [`ScanLimits::max_script_time`].
+    pub script_time: Cell<Duration>,
     pub catalog: &'a mut Catalog,
 }
 
@@ -89,6 +93,37 @@ fn entry(
 }
 
 impl Scanner<'_> {
+    /// Run `load` with script limits whose deadline fits the discovery's remaining script time,
+    /// charging the time it takes. `None` once that time is spent.
+    fn with_script_budget<T>(&self, load: impl FnOnce(&ScriptLimits) -> T) -> Option<T> {
+        let remaining = self
+            .limits
+            .max_script_time
+            .saturating_sub(self.script_time.get());
+        if remaining.is_zero() {
+            return None;
+        }
+        let limits = ScriptLimits {
+            max_execution: self.script_limits.max_execution.min(remaining),
+            ..self.script_limits
+        };
+        let started = Instant::now();
+        let result = load(&limits);
+        self.script_time
+            .set(self.script_time.get().saturating_add(started.elapsed()));
+        Some(result)
+    }
+
+    fn budget_spent(&self) -> Diagnostic {
+        Diagnostic::error(
+            "discovery_budget_exhausted",
+            format!(
+                "not loaded: this discovery already spent its {} ms for loading scripts",
+                self.limits.max_script_time.as_millis()
+            ),
+        )
+    }
+
     /// Read a source file, bounded by the size limit.
     fn read(&self, path: &Path) -> Result<String, Diagnostic> {
         let unreadable = |error: std::io::Error| {
@@ -135,12 +170,20 @@ impl Scanner<'_> {
             Err(diagnostic) => return Loaded::failed(diagnostic),
         };
         let language = Some(runtime.language().to_owned());
-        match script::load_script_file(runtime, name, &file_name(path), &text, &self.script_limits)
-        {
-            Ok(file) => self.validated(path, file.document, language),
-            Err(diagnostics) => Loaded {
+        let file_name = file_name(path);
+        let loaded = self.with_script_budget(|limits| {
+            script::load_script_file(runtime, name, &file_name, &text, limits)
+        });
+        match loaded {
+            Some(Ok(file)) => self.validated(path, file.document, language),
+            Some(Err(diagnostics)) => Loaded {
                 document: None,
                 diagnostics,
+                language,
+            },
+            None => Loaded {
+                document: None,
+                diagnostics: vec![self.budget_spent()],
                 language,
             },
         }
@@ -158,12 +201,14 @@ impl Scanner<'_> {
             }
             self.read(&directory.join(entry))
         };
-        let mut diagnostics = script::resolve_script_sources(
-            &mut document.workflow,
-            self.scripts,
-            &self.script_limits,
-            &read,
-        );
+        let mut diagnostics = if script::has_unresolved_scripts(&document.workflow) {
+            self.with_script_budget(|limits| {
+                script::resolve_script_sources(&mut document.workflow, self.scripts, limits, &read)
+            })
+            .unwrap_or_else(|| vec![self.budget_spent()])
+        } else {
+            Vec::new()
+        };
         diagnostics.extend(document.validate_with(self.expressions, self.triggers));
         Loaded {
             document: Some(document),

@@ -40,6 +40,9 @@ impl Fixtures for Lua {
                 include_str!("scenarios/swallowed_memory_limit.lua")
             }
             Scenario::ImitatedLimit => include_str!("scenarios/imitated_limit.lua"),
+            Scenario::ModuleTimeLimit => include_str!("scenarios/module_time_limit.lua"),
+            Scenario::ModuleMemoryLimit => include_str!("scenarios/module_memory_limit.lua"),
+            Scenario::ModuleLargeExport => include_str!("scenarios/module_large_export.lua"),
             // Lua scripts have no concurrent branches: an await runs to completion or suspends.
             Scenario::ConcurrentBranches => return None,
             Scenario::Sandbox => include_str!("scenarios/sandbox.lua"),

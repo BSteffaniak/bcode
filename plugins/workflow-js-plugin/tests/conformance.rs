@@ -40,6 +40,9 @@ impl Fixtures for JavaScript {
                 include_str!("scenarios/swallowed_memory_limit.js")
             }
             Scenario::ImitatedLimit => include_str!("scenarios/imitated_limit.js"),
+            Scenario::ModuleTimeLimit => include_str!("scenarios/module_time_limit.js"),
+            Scenario::ModuleMemoryLimit => include_str!("scenarios/module_memory_limit.js"),
+            Scenario::ModuleLargeExport => include_str!("scenarios/module_large_export.js"),
             Scenario::ConcurrentBranches => include_str!("scenarios/concurrent_branches.js"),
             Scenario::Sandbox => include_str!("scenarios/sandbox.js"),
             Scenario::Stalled => include_str!("scenarios/stalled.js"),

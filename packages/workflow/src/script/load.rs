@@ -16,10 +16,44 @@ use bcode_workflow_models::{
 };
 
 use super::{ScriptLimits, ScriptModule, ScriptRuntime, ScriptRuntimes, ScriptSource};
-use crate::representation::{self, Document};
+use crate::representation::{self, Document, MAX_SOURCE_BYTES};
 
 /// The key of the step that runs a script workflow's entry point.
 pub const SCRIPT_STEP_KEY: &str = "main";
+
+/// Largest serialized export (`workflow`, `outline` or `meta`) a script may produce, the same
+/// bound a definition file has.
+pub const MAX_EXPORT_BYTES: usize = MAX_SOURCE_BYTES;
+
+/// Problems with the size of a module's exports.
+fn export_problems(module: &ScriptModule) -> Vec<Diagnostic> {
+    let exports = &module.exports;
+    let sizes = [
+        ("workflow", exports.workflow.as_ref().map(serialized_len)),
+        ("outline", exports.outline.as_ref().map(serialized_len)),
+        ("meta", Some(serialized_len(&exports.meta))),
+    ];
+    sizes
+        .into_iter()
+        .filter_map(|(name, size)| {
+            let size = size?;
+            (size > MAX_EXPORT_BYTES).then(|| {
+                Diagnostic::error(
+                    "export_too_large",
+                    format!(
+                        "export {name} is {size} bytes as JSON, more than the {MAX_EXPORT_BYTES} \
+                         allowed"
+                    ),
+                )
+                .on_field(name)
+            })
+        })
+        .collect()
+}
+
+fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
 
 /// Problems with a declared outline.
 fn outline_problems(outline: &ScriptOutline) -> Vec<Diagnostic> {
@@ -100,8 +134,9 @@ pub struct ScriptFile {
 ///
 /// # Errors
 ///
-/// * Diagnostics when the runtime cannot load the file, its static definition does not read,
-///   its outline is malformed, or it exports neither a definition nor an entry point.
+/// * Diagnostics when the runtime cannot load the file within `limits`, an export is larger
+///   than [`MAX_EXPORT_BYTES`], its static definition does not read, its outline is
+///   malformed, or it exports neither a definition nor an entry point.
 pub fn load_script_file(
     runtime: &dyn ScriptRuntime,
     name: &str,
@@ -110,6 +145,10 @@ pub fn load_script_file(
     limits: &ScriptLimits,
 ) -> Result<ScriptFile, Vec<Diagnostic>> {
     let module = runtime.load(&ScriptSource::new(file_name, text), limits)?;
+    let oversized = export_problems(&module);
+    if !oversized.is_empty() {
+        return Err(oversized);
+    }
     if let Some(tree) = module.exports.workflow.clone() {
         return representation::parse_value(tree).map(|document| ScriptFile {
             document,
@@ -136,6 +175,26 @@ pub fn load_script_file(
         document,
         is_static: false,
     })
+}
+
+/// Whether `workflow` has a `script` step naming its entry by file, without its source.
+#[must_use]
+pub fn has_unresolved_scripts(workflow: &Workflow) -> bool {
+    fn unresolved(step: &Step) -> bool {
+        match &step.kind {
+            StepKind::Script(script) => script.source.is_none(),
+            StepKind::Map(map) => body_unresolved(&map.body),
+            StepKind::Loop(looped) => body_unresolved(&looped.body),
+            _ => false,
+        }
+    }
+    fn body_unresolved(body: &Body) -> bool {
+        match body {
+            Body::Step(inner) => unresolved(inner),
+            Body::Block(block) => block.steps.iter().any(unresolved),
+        }
+    }
+    workflow.steps.iter().any(unresolved)
 }
 
 /// Inline the source of every `script` step in `workflow` that names its entry by file,
@@ -232,6 +291,9 @@ fn resolve_script(
                 format!("{} does not load: {}", script.entry, messages.join("; ")),
             )
         })?;
+    if let Some(problem) = export_problems(&module).into_iter().next() {
+        return Err(problem);
+    }
     if !module.exports.runnable {
         return Err(Diagnostic::error(
             "no_entry_point",

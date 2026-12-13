@@ -26,6 +26,7 @@ mod scan;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bcode_workflow_models::{
     Catalog, CatalogEntry, CatalogPackage, DefinitionRef, Diagnostic, DiscoveryRoot, Readiness,
@@ -50,6 +51,10 @@ pub struct ScanLimits {
     pub max_package_members: usize,
     /// Largest source file read, in bytes.
     pub max_file_bytes: u64,
+    /// Total time one discovery spends loading scripts. Script files and entries past it are
+    /// cataloged as not loaded, with a diagnostic, so many slow scripts cannot stall
+    /// discovery either.
+    pub max_script_time: Duration,
 }
 
 impl Default for ScanLimits {
@@ -58,12 +63,13 @@ impl Default for ScanLimits {
             max_entries_per_root: 1024,
             max_package_members: 256,
             max_file_bytes: MAX_SOURCE_BYTES as u64,
+            max_script_time: Duration::from_secs(5),
         }
     }
 }
 
 /// What to discover.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiscoveryRequest {
     /// Roots, scanned in tier order; roots sharing a tier have equal precedence.
     pub roots: Vec<DiscoveryRoot>,
@@ -76,8 +82,22 @@ pub struct DiscoveryRequest {
     /// Script runtimes. Files named `<name>.workflow.<extension>` are discovered for each
     /// registered runtime's extensions, and `script` steps naming an entry file are inlined.
     pub scripts: ScriptRuntimes,
-    /// Bounds on loading scripts to read their exports.
+    /// Bounds on loading one script to read its exports: [`ScriptLimits::discovery`] by
+    /// default, separate from (and tighter than) the limits runs execute under.
     pub script_limits: ScriptLimits,
+}
+
+impl Default for DiscoveryRequest {
+    fn default() -> Self {
+        Self {
+            roots: Vec::new(),
+            templates: Vec::new(),
+            limits: ScanLimits::default(),
+            triggers: None,
+            scripts: ScriptRuntimes::default(),
+            script_limits: ScriptLimits::discovery(),
+        }
+    }
 }
 
 /// The standard roots in precedence order:
@@ -133,6 +153,7 @@ pub fn discover(request: &DiscoveryRequest, expressions: &dyn ExpressionEvaluato
             .unwrap_or_else(|| TriggerKinds::builtins()),
         scripts: &request.scripts,
         script_limits: request.script_limits,
+        script_time: std::cell::Cell::new(Duration::ZERO),
         catalog: &mut catalog,
     };
     for root in &roots {

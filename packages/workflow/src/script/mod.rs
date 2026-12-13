@@ -50,7 +50,8 @@ pub use self::call::{ScriptCall, SpawnRequest};
 pub use self::context::{Awaited, Handle, Join, LogLevel, ScriptCallError, ScriptContext};
 pub use self::kind::ScriptKind;
 pub use self::load::{
-    SCRIPT_STEP_KEY, ScriptFile, load_script_file, resolve_script_sources, script_workflow,
+    MAX_EXPORT_BYTES, SCRIPT_STEP_KEY, ScriptFile, has_unresolved_scripts, load_script_file,
+    resolve_script_sources, script_workflow,
 };
 
 /// Script source text and the file name it came from.
@@ -188,6 +189,21 @@ pub struct ScriptLimits {
     pub max_stack_bytes: usize,
     /// Most executions of one script task; each suspension adds one.
     pub max_executions: u32,
+}
+
+impl ScriptLimits {
+    /// Bounds for loading scripts during catalog discovery, tighter than a run's: module scope
+    /// only builds exports, so a script that needs more is broken or hostile, and discovery
+    /// must stay fast and small whatever the files hold.
+    #[must_use]
+    pub const fn discovery() -> Self {
+        Self {
+            max_execution: Duration::from_millis(500),
+            max_memory_bytes: 16 * 1024 * 1024,
+            max_stack_bytes: 256 * 1024,
+            max_executions: 1,
+        }
+    }
 }
 
 impl Default for ScriptLimits {
