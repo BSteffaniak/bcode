@@ -3865,6 +3865,13 @@ pub struct PluginServiceConfigView {
 }
 
 impl PluginServiceConfigView {
+    /// Whether the runtime behind this view has loaded `plugin_id`, so its services can be
+    /// invoked. A view may carry configuration for a plugin that is installed but disabled.
+    #[must_use]
+    pub fn serves_plugin(&self, plugin_id: &str) -> bool {
+        self.runtime.executors.contains_key(plugin_id)
+    }
+
     /// Copy the host-admitted, non-secret configuration values for service composition.
     #[must_use]
     pub fn configuration_values(&self) -> BTreeMap<String, serde_json::Value> {

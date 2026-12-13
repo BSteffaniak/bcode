@@ -51,7 +51,10 @@ pub async fn resolution(
 pub(super) async fn effective(
     view: PluginServiceConfigView,
 ) -> Result<PluginServiceConfigView, ManagedHarnessError> {
-    if !view.configuration_values().contains_key(PLUGIN) {
+    // Only a loaded harness plugin resolves native registrations. A disabled one may still
+    // have configuration (an installed plugin's defaults), and its absence must not make
+    // ordinary session creation fail.
+    if !view.serves_plugin(PLUGIN) || !view.configuration_values().contains_key(PLUGIN) {
         return Ok(view);
     }
     let resolved = resolution(&view).await?;
@@ -138,4 +141,26 @@ pub async fn commit(
     .await;
     drop(current);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn configuration_of_a_harness_plugin_that_is_not_loaded_needs_no_resolution() {
+        let state = crate::tests::test_server_state(crate::SessionManager::default());
+        let mut configs = state.plugins.configs().clone();
+        configs.insert(
+            PLUGIN.to_owned(),
+            bcode_plugin::ResolvedPluginConfig::default(),
+        );
+        let view = state.plugins.service_config_view(configs);
+        assert!(!view.serves_plugin(PLUGIN));
+        let effective = effective(view.clone())
+            .await
+            .expect("no resolution is needed");
+        assert!(effective.same_config_view(&view));
+        drop((effective, view, state));
+    }
 }
