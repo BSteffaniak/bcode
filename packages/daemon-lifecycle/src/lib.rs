@@ -215,6 +215,7 @@ impl DaemonRecord {
         instance_id: String,
     ) -> Result<Self, DaemonLifecycleError> {
         let now = unix_time_millis()?;
+        let started_at_unix_ms = current_process_start_time_unix_ms().unwrap_or(now);
         Ok(Self {
             schema_version: DAEMON_RECORD_SCHEMA_VERSION,
             namespace: daemon_namespace(),
@@ -228,7 +229,7 @@ impl DaemonRecord {
             log_path,
             executable_path,
             executable_digest,
-            started_at_unix_ms: now,
+            started_at_unix_ms,
             last_seen_unix_ms: now,
             instance_id,
         })
@@ -415,19 +416,13 @@ pub fn remove_record_path(path: &Path) -> Result<(), DaemonLifecycleError> {
     }
 }
 
-/// Remove a daemon registry record when it still belongs to the provided instance.
-///
-/// # Errors
-///
-/// Returns an error when reading or removing the registry file fails for reasons
-/// other than not found.
-pub fn remove_record_if_instance(
+fn remove_record_if_instance_removed(
     path: &Path,
     instance_id: &str,
-) -> Result<(), DaemonLifecycleError> {
+) -> Result<bool, DaemonLifecycleError> {
     let contents = match fs::read(path) {
         Ok(contents) => contents,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(source) => {
             return Err(DaemonLifecycleError::Io {
                 path: path.to_path_buf(),
@@ -438,7 +433,22 @@ pub fn remove_record_if_instance(
     let record = serde_json::from_slice::<DaemonRecord>(&contents)?;
     if record.instance_id == instance_id {
         remove_record_path(path)?;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Remove a daemon registry record when it still belongs to the provided instance.
+///
+/// # Errors
+///
+/// Returns an error when reading or removing the registry file fails for reasons
+/// other than not found.
+pub fn remove_record_if_instance(
+    path: &Path,
+    instance_id: &str,
+) -> Result<(), DaemonLifecycleError> {
+    let _ = remove_record_if_instance_removed(path, instance_id)?;
     Ok(())
 }
 
@@ -542,6 +552,14 @@ fn daemon_status_matches_record(record: &DaemonRecord, status: &bcode_ipc::Daemo
         && status.started_at_unix_ms == record.started_at_unix_ms
 }
 
+fn current_process_start_time_unix_ms() -> Option<u64> {
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    let start_seconds = system.process(pid)?.start_time();
+    (start_seconds > 0).then(|| start_seconds.saturating_mul(1_000))
+}
+
 fn process_identity_evidence(record: &DaemonRecord) -> ProcessIdentityEvidence {
     let (Some(pid), Some(expected_digest)) = (record.pid, record.executable_digest.as_deref())
     else {
@@ -554,7 +572,11 @@ fn process_identity_evidence(record: &DaemonRecord) -> ProcessIdentityEvidence {
         return ProcessIdentityEvidence::MissingOrReused;
     };
     let process_started_at_seconds = process.start_time();
-    if process_started_at_seconds != record.started_at_unix_ms / 1_000 {
+    if process_started_at_seconds == 0 || record.started_at_unix_ms == 0 {
+        return ProcessIdentityEvidence::Unverifiable;
+    }
+    let record_started_at_seconds = record.started_at_unix_ms / 1_000;
+    if process_started_at_seconds > record_started_at_seconds {
         return ProcessIdentityEvidence::MissingOrReused;
     }
     let Some(executable) = process.exe() else {
@@ -565,11 +587,21 @@ fn process_identity_evidence(record: &DaemonRecord) -> ProcessIdentityEvidence {
     // pathname (such as a `cargo build` output) keeps running its original bytes even after that
     // path is rebuilt, so a mismatch there is ambiguous rather than positive reuse evidence.
     let path_is_immutable = executable_path_matches_digest(executable, expected_digest);
-    match executable_sha256(executable) {
+    let digest_evidence = match executable_sha256(executable) {
         Ok(actual_digest) if actual_digest == expected_digest => ProcessIdentityEvidence::Exact,
         Ok(_) if path_is_immutable => ProcessIdentityEvidence::MissingOrReused,
         Ok(_) | Err(_) => ProcessIdentityEvidence::Unverifiable,
+    };
+    // Older builds recorded wall-clock registration time in `started_at_unix_ms`, which can be
+    // one or more seconds after kernel process start time due to startup work or clock rounding.
+    // A live process started before `record.started_at_unix_ms` is never positive PID-reuse
+    // evidence on time alone; degrade to `Unverifiable` rather than claiming exact agreement.
+    if process_started_at_seconds < record_started_at_seconds
+        && digest_evidence == ProcessIdentityEvidence::Exact
+    {
+        return ProcessIdentityEvidence::Unverifiable;
     }
+    digest_evidence
 }
 
 /// Resolve a registry target only when it belongs to this process's pinned identity.
@@ -2285,12 +2317,34 @@ mod tests {
             process_identity_evidence(&record),
             ProcessIdentityEvidence::Exact
         );
+        // PID reuse means the currently running process started strictly after the recorded
+        // daemon timestamp.
         assert_eq!(
             process_identity_evidence(&DaemonRecord {
-                started_at_unix_ms: record.started_at_unix_ms.saturating_add(1_000),
+                started_at_unix_ms: record.started_at_unix_ms.saturating_sub(1_000),
                 ..record.clone()
             }),
             ProcessIdentityEvidence::MissingOrReused
+        );
+        // A record timestamp later than kernel process start time occurs when an older build
+        // records wall-clock registration time after startup work or a second-boundary crossing.
+        // It must fail closed as `Unverifiable`, never as `MissingOrReused`.
+        for delay_ms in [1_000_u64, 1_500, 5_000] {
+            assert_eq!(
+                process_identity_evidence(&DaemonRecord {
+                    started_at_unix_ms: record.started_at_unix_ms.saturating_add(delay_ms),
+                    ..record.clone()
+                }),
+                ProcessIdentityEvidence::Unverifiable
+            );
+        }
+        // Missing start timestamps fail closed rather than proving PID reuse.
+        assert_eq!(
+            process_identity_evidence(&DaemonRecord {
+                started_at_unix_ms: 0,
+                ..record.clone()
+            }),
+            ProcessIdentityEvidence::Unverifiable
         );
         // The test binary runs from a mutable pathname, so a digest mismatch is ambiguous and
         // must not be reported as positive PID-reuse evidence.
@@ -2300,6 +2354,223 @@ mod tests {
                 ..record
             }),
             ProcessIdentityEvidence::Unverifiable
+        );
+    }
+
+    #[test]
+    fn current_daemon_record_records_kernel_process_start_time() {
+        let (executable_path, executable_digest) = current_executable_identity().expect("identity");
+        let mut system = System::new();
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let expected_start_ms = system
+            .process(pid)
+            .expect("current process")
+            .start_time()
+            .saturating_mul(1_000);
+        let record = DaemonRecord::current_with_digest(
+            &bcode_ipc::default_endpoint(),
+            PathBuf::from("test.log"),
+            Some(executable_path),
+            Some(executable_digest),
+            "kernel-start-time-test".to_owned(),
+        )
+        .expect("daemon record");
+        assert!(expected_start_ms > 0);
+        assert_eq!(record.started_at_unix_ms, expected_start_ms);
+        assert_eq!(
+            process_identity_evidence(&record),
+            ProcessIdentityEvidence::Exact
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_daemon_records_preserves_live_foreign_daemons_and_prunes_reused_pid() {
+        let state = tempfile::tempdir().expect("state");
+        let (executable_path, executable_digest) = current_executable_identity().expect("identity");
+        let mut system = System::new();
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let process_start_ms = system
+            .process(pid)
+            .expect("current process")
+            .start_time()
+            .saturating_mul(1_000);
+
+        let foreign_artifact =
+            bcode_ipc::ArtifactId::parse("foreign-artifact-fb25").expect("artifact id");
+        let base = DaemonRecord {
+            artifact_id: Some(foreign_artifact),
+            pid: Some(std::process::id()),
+            executable_path: Some(executable_path),
+            executable_digest: Some(executable_digest),
+            ..record_with_writer_epoch(Some(2))
+        };
+
+        // Live foreign daemon whose `started_at_unix_ms` was captured after startup delay / a
+        // 1-second boundary crossing (as produced by existing already-running builds).
+        let delayed = DaemonRecord {
+            namespace: "ipc-v1-foreign-delayed".to_owned(),
+            instance_id: "foreign-delayed".to_owned(),
+            started_at_unix_ms: process_start_ms.saturating_add(3_500),
+            ..base.clone()
+        };
+        let exact = DaemonRecord {
+            namespace: "ipc-v1-foreign-exact".to_owned(),
+            instance_id: "foreign-exact".to_owned(),
+            started_at_unix_ms: process_start_ms,
+            ..base.clone()
+        };
+        // Stale foreign record whose PID has been reused by a process started strictly after it.
+        let reused = DaemonRecord {
+            namespace: "ipc-v1-foreign-reused".to_owned(),
+            instance_id: "foreign-reused".to_owned(),
+            started_at_unix_ms: process_start_ms.saturating_sub(2_000),
+            ..base
+        };
+
+        assert_eq!(
+            classify_daemon_record(&delayed).await,
+            DaemonRecordClassification::Unverifiable
+        );
+        assert_eq!(
+            classify_daemon_record(&exact).await,
+            DaemonRecordClassification::Unverifiable
+        );
+        assert_eq!(
+            classify_daemon_record(&reused).await,
+            DaemonRecordClassification::UnreachableStale
+        );
+
+        let delayed_path = write_record(state.path(), &delayed).expect("write delayed");
+        let exact_path = write_record(state.path(), &exact).expect("write exact");
+        let reused_path = write_record(state.path(), &reused).expect("write reused");
+
+        let plugin_state_for = |namespace: &str| {
+            let root = state.path().join("derived").join("plugins").join(namespace);
+            fs::create_dir_all(&root).expect("plugin state dir");
+            let file = root.join("provider.json");
+            fs::write(&file, b"derived").expect("plugin state file");
+            file
+        };
+        let delayed_plugin = plugin_state_for(&delayed.namespace);
+        let exact_plugin = plugin_state_for(&exact.namespace);
+        let reused_plugin = plugin_state_for(&reused.namespace);
+
+        cleanup_stale_daemon_records_in(state.path())
+            .await
+            .expect("cleanup stale daemon records");
+
+        assert!(delayed_path.exists());
+        assert!(delayed_plugin.exists());
+        assert!(exact_path.exists());
+        assert!(exact_plugin.exists());
+        assert!(!reused_path.exists());
+        assert!(!reused_plugin.exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_stale_daemon_records_preserves_shared_namespace_plugin_state_when_another_scope_is_live()
+     {
+        let state = tempfile::tempdir().expect("state");
+        let (executable_path, executable_digest) = current_executable_identity().expect("identity");
+        let mut system = System::new();
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let process_start_ms = system
+            .process(pid)
+            .expect("current process")
+            .start_time()
+            .saturating_mul(1_000);
+
+        let shared_namespace = "ipc-v1-shared-foreign".to_owned();
+        let foreign_artifact =
+            bcode_ipc::ArtifactId::parse("shared-foreign-artifact").expect("artifact id");
+        let base = DaemonRecord {
+            namespace: shared_namespace.clone(),
+            artifact_id: Some(foreign_artifact),
+            pid: Some(std::process::id()),
+            executable_path: Some(executable_path),
+            executable_digest: Some(executable_digest),
+            ..record_with_writer_epoch(Some(2))
+        };
+
+        let stale_scope = DaemonRecord {
+            state_location_id: Some("scope-stale".to_owned()),
+            instance_id: "shared-stale".to_owned(),
+            started_at_unix_ms: process_start_ms.saturating_sub(2_000),
+            ..base.clone()
+        };
+        let live_scope = DaemonRecord {
+            state_location_id: Some("scope-live".to_owned()),
+            instance_id: "shared-live".to_owned(),
+            started_at_unix_ms: process_start_ms.saturating_add(2_000),
+            ..base
+        };
+
+        let stale_path = write_record(state.path(), &stale_scope).expect("write stale");
+        let live_path = write_record(state.path(), &live_scope).expect("write live");
+        let plugin_dir = state
+            .path()
+            .join("derived")
+            .join("plugins")
+            .join(&shared_namespace);
+        fs::create_dir_all(&plugin_dir).expect("plugin dir");
+        let plugin_file = plugin_dir.join("provider.json");
+        fs::write(&plugin_file, b"derived").expect("plugin file");
+
+        cleanup_stale_daemon_records_in(state.path())
+            .await
+            .expect("cleanup");
+
+        assert!(!stale_path.exists());
+        assert!(live_path.exists());
+        assert!(plugin_file.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cleanup_stale_daemon_records_never_connects_to_foreign_socket() {
+        let state = tempfile::tempdir().expect("state");
+        let (executable_path, executable_digest) = current_executable_identity().expect("identity");
+        let mut system = System::new();
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+        let process_start_ms = system
+            .process(pid)
+            .expect("current process")
+            .start_time()
+            .saturating_mul(1_000);
+
+        let socket_path = state.path().join("bcode-foreign-reused.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind foreign socket");
+        let foreign = DaemonRecord {
+            namespace: "ipc-v1-foreign-socket".to_owned(),
+            artifact_id: Some(
+                bcode_ipc::ArtifactId::parse("foreign-socket-artifact").expect("artifact"),
+            ),
+            pid: Some(std::process::id()),
+            endpoint: DaemonEndpointRecord::UnixSocket {
+                path: socket_path.clone(),
+            },
+            executable_path: Some(executable_path),
+            executable_digest: Some(executable_digest),
+            started_at_unix_ms: process_start_ms.saturating_sub(2_000),
+            instance_id: "foreign-socket-stale".to_owned(),
+            ..record_with_writer_epoch(Some(2))
+        };
+        let record_path = write_record(state.path(), &foreign).expect("write foreign");
+
+        cleanup_stale_daemon_records_in(state.path())
+            .await
+            .expect("cleanup");
+
+        assert!(!record_path.exists());
+        assert!(socket_path.exists());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), listener.accept())
+                .await
+                .is_err()
         );
     }
 
@@ -4536,8 +4807,11 @@ fn remove_stale_plugin_state(
 }
 
 async fn cleanup_stale_daemon_records() -> Result<(), DaemonLifecycleError> {
-    let state_dir = bcode_config::default_state_dir();
-    for (path, record) in read_records(&state_dir) {
+    cleanup_stale_daemon_records_in(&bcode_config::default_state_dir()).await
+}
+
+async fn cleanup_stale_daemon_records_in(state_dir: &Path) -> Result<(), DaemonLifecycleError> {
+    for (path, record) in read_records(state_dir) {
         if record.is_current_namespace() {
             continue;
         }
@@ -4547,8 +4821,12 @@ async fn cleanup_stale_daemon_records() -> Result<(), DaemonLifecycleError> {
         ) {
             continue;
         }
-        remove_stale_plugin_state(&state_dir, &record.namespace)?;
-        remove_record_path(&path)?;
+        if !remove_record_if_instance_removed(&path, &record.instance_id)? {
+            continue;
+        }
+        if !namespace_has_live_or_ambiguous_evidence(state_dir, &record.namespace).await? {
+            remove_stale_plugin_state(state_dir, &record.namespace)?;
+        }
         remove_stale_socket(&record);
     }
     Ok(())
@@ -4556,6 +4834,9 @@ async fn cleanup_stale_daemon_records() -> Result<(), DaemonLifecycleError> {
 
 #[cfg(unix)]
 fn remove_stale_socket(record: &DaemonRecord) {
+    if pinned_daemon_endpoint(record).is_err() {
+        return;
+    }
     if let DaemonEndpointRecord::UnixSocket { path } = &record.endpoint {
         let _ = remove_stale_unix_socket_path(path);
     }
