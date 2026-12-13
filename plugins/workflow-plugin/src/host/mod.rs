@@ -10,6 +10,9 @@
 //! * supervises trigger bindings with [`Engine::run_triggers`];
 //! * rediscovers the trigger roots periodically and rebinds their triggers when they change.
 //!
+//! What the registrations left out (disabled plugins, skipped contributions) is logged when the
+//! engine starts and reported with every catalog as catalog-level diagnostics.
+//!
 //! Stopping releases every run and binding lease, so another daemon takes the runs over at
 //! once instead of waiting for the leases to expire.
 //!
@@ -26,7 +29,9 @@ use std::time::{Duration, Instant};
 
 use bcode_workflow::catalog::{self, DiscoveryRequest};
 use bcode_workflow::hash::content_hash;
-use bcode_workflow::models::{Catalog, DiscoveryRoot, OwnerId, RootKind, WebhookDelivery};
+use bcode_workflow::models::{
+    Catalog, Diagnostic, DiscoveryRoot, OwnerId, RootKind, WebhookDelivery,
+};
 use bcode_workflow::{
     CelEvaluator, EmittedEvent, Engine, EngineConfig, ScriptRuntimes, SqliteStorage, Storage,
     TriggerError, TriggerKinds,
@@ -67,8 +72,9 @@ impl std::fmt::Debug for HostStorage {
     }
 }
 
-/// Builds the registrations once the host thread runs.
-pub type RegistrationsFactory = Box<dyn FnOnce() -> Registrations + Send>;
+/// Builds the registrations once the host thread runs, on the host's runtime.
+pub type RegistrationsFactory =
+    Box<dyn FnOnce() -> futures::future::BoxFuture<'static, Registrations> + Send>;
 
 /// When the engine starts without a service call asking for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +149,8 @@ pub(crate) struct Hosted {
     pub(crate) config: WorkflowConfig,
     pub(crate) runtimes: ScriptRuntimes,
     pub(crate) triggers: Arc<TriggerKinds>,
+    /// What the registrations left out, and why.
+    pub(crate) registration_diagnostics: Vec<Diagnostic>,
     pub(crate) config_dir: Option<PathBuf>,
     pub(crate) state_dir: Option<PathBuf>,
 }
@@ -185,11 +193,14 @@ impl Hosted {
             scripts: self.runtimes.clone(),
             ..DiscoveryRequest::default()
         };
-        let catalog = tokio::task::spawn_blocking(move || {
+        let mut catalog = tokio::task::spawn_blocking(move || {
             catalog::discover(&request, &CelEvaluator::default())
         })
         .await
         .unwrap_or_else(|_| Catalog::default());
+        catalog
+            .diagnostics
+            .extend(self.registration_diagnostics.iter().cloned());
         CatalogSnapshot::new(catalog).with_roots(roots)
     }
 
@@ -563,7 +574,15 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
             }
         }
     };
-    let (registry, runtimes, triggers) = (options.registrations)().into_parts();
+    let (registry, runtimes, triggers, registration_diagnostics) =
+        (options.registrations)().await.into_parts();
+    for diagnostic in &registration_diagnostics {
+        tracing::warn!(
+            code = %diagnostic.code,
+            message = %diagnostic.message,
+            "workflow: registration diagnostic"
+        );
+    }
     let mut engine_config = EngineConfig::new(options.owner);
     engine_config.lease_ttl_ms = options.config.lease_ttl_ms.max(1);
     let engine = Engine::builder(storage, engine_config)
@@ -576,6 +595,7 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
         config: options.config,
         runtimes,
         triggers: Arc::new(triggers),
+        registration_diagnostics,
         config_dir: options.config_dir,
         state_dir: options.state_dir,
     });

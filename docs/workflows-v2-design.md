@@ -644,7 +644,7 @@ contributing plugins depend on the models crate only.
 |---|---|---|
 | `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one). |
 | `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
-| `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from `bcode_bundled_plugins::workflow_script_runtimes()`; a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
+| `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from the workflow plugin's build (`registration::linked_runtimes`, one cargo feature per runtime, selected by the bundle when it bundles the runtime's plugin); a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
 
 `bcode_workflow::collect_contributions` is the one entry point: given the host's
 `PluginServices` port (providers of an interface, and a typed call) and the linked runtimes, it
@@ -666,14 +666,34 @@ the trigger kinds, with a diagnostic for everything skipped.
 * `packages/workflow-ui/client` implements `WorkflowUiHost` and `WorkflowCliHost` over the
   service, through `BcodeClient` or any other transport. `bcode workflows` runs on it, and so can
   `/workflows` and `bcode-workflows`.
-* Step kinds, script runtimes and trigger kinds are registered through one `Registrations`
-  value in the plugin. It links the `shell.exec` step (from `shell-plugin`) and the JS and Lua
-  runtimes directly, until plugin-contributed kinds are collected through the SDK.
-* Runs carry a `working_directory`, set from the submitter's workspace and inherited by
-  child runs. Agent and shell steps work there.
-* The agent step talks to the daemon's own sessions as a client. When a run belongs to a session,
-  the agent's session is its child, with an id committed before the spawn. Otherwise a top-level
-  session is created and its id committed right after.
+* Step kinds, script runtimes and trigger kinds come from `registration::collect_registrations`,
+  run once when the engine starts. It builds the base registry (built-ins and the `agent` step)
+  and base triggers (`manual`, `cron`, `signal`), adds the linked in-process steps, and passes
+  the rest to `collect_contributions`. The plugin's `PluginServices` is
+  `ApplicationPluginServices` over a `BcodeClient` of its own daemon, the same route the agent
+  step takes: `providers` comes from the daemon's listing of its enabled plugins' services
+  (`ListPluginServices`, taken once per engine and kept in plugin-id order), and `call` is
+  `invoke_plugin_service` under the call's timeout, through the daemon's normal plugin
+  routing. A plugin has no handle on the daemon's plugin runtime, so the client route is the
+  one available. The diagnostics (skipped contributions, disabled runtimes and steps, an
+  unreachable plugin listing) are logged when the engine starts and added to every catalog's
+  catalog-level diagnostics.
+* `shell.exec` stays an in-process step, linked from `shell-plugin` and registered only while
+  the shell plugin is enabled. Otherwise a `DisabledStep` takes its name, the registrations
+  report `step_disabled`, and its tasks fail with that code. It does not cross
+  `bcode.workflow-step/v1` because the contract cannot carry what the step needs:
+  * **Abort.** The contract has no operation that reaches the plugin when a task is aborted.
+    `PluginStepKind` commits `aborted` without telling the plugin, so a running command would
+    outlive its task. In process, an abort kills the command.
+  * **Long commands.** One `run` call is bounded by the step timeout. A command that outlasts
+    it would have to answer `pending` and be polled. That needs a process table in the plugin
+    that survives between calls and is lost on restart, and without abort it still cannot be
+    stopped.
+  * **The working directory.** `StepRunRequest` does not carry the run's working directory,
+    which relative `cwd` values resolve against.
+
+  Adding an `abort` operation and a `working_directory` field to the step contract would let
+  the step move. Both changes are additive.
 
 ### 2.9 Rebuilt features
 

@@ -18,8 +18,85 @@ use serde_json::{Value, json};
 
 use crate::agent::sessions::{AgentSessions, AgentTurnRequest, SessionError, TurnEnd, TurnResult};
 use crate::config::WorkflowConfig;
-use crate::host::{Autostart, HostOptions, HostStorage, InProcessService, WorkflowHost};
-use crate::registration::builtin_registrations;
+use crate::host::{
+    Autostart, HostOptions, HostStorage, InProcessService, RegistrationsFactory, WorkflowHost,
+};
+use crate::registration::{collect_registrations, linked_runtimes, linked_steps};
+
+/// Plugins as a daemon would list them: every plugin of a linked step or runtime is enabled
+/// unless named in `disabled`, and runtime plugins describe their runtimes.
+#[derive(Debug, Default)]
+struct LinkedPlugins {
+    disabled: BTreeSet<String>,
+}
+
+impl LinkedPlugins {
+    fn enabled(&self) -> BTreeSet<String> {
+        linked_steps()
+            .into_iter()
+            .map(|step| step.plugin_id)
+            .chain(
+                linked_runtimes()
+                    .into_iter()
+                    .map(|runtime| runtime.plugin_id),
+            )
+            .filter(|plugin| !self.disabled.contains(plugin))
+            .collect()
+    }
+}
+
+#[async_trait]
+impl bcode_workflow::PluginServices for LinkedPlugins {
+    fn providers(&self, interface_id: &str) -> Vec<String> {
+        if interface_id != bcode_workflow::models::contract::RUNTIME_INTERFACE_ID {
+            return Vec::new();
+        }
+        linked_runtimes()
+            .into_iter()
+            .map(|runtime| runtime.plugin_id)
+            .filter(|plugin| !self.disabled.contains(plugin))
+            .collect()
+    }
+
+    async fn call(
+        &self,
+        call: bcode_workflow::PluginCall,
+    ) -> Result<Value, bcode_workflow::PluginCallError> {
+        let runtime = linked_runtimes()
+            .into_iter()
+            .find(|runtime| runtime.plugin_id == call.plugin_id)
+            .ok_or(bcode_workflow::PluginCallError::Unavailable(call.plugin_id))?;
+        Ok(
+            serde_json::to_value(bcode_workflow::plugin::runtime_description(
+                runtime.runtime.as_ref(),
+                None,
+            ))
+            .expect("encode"),
+        )
+    }
+}
+
+/// Registrations over `sessions` with the plugins in `disabled` disabled.
+fn registrations(sessions: Arc<dyn AgentSessions>, disabled: &[&str]) -> RegistrationsFactory {
+    let plugins = LinkedPlugins {
+        disabled: disabled.iter().map(|plugin| (*plugin).to_owned()).collect(),
+    };
+    Box::new(move || {
+        Box::pin(async move {
+            let enabled = plugins.enabled();
+            let services: Arc<dyn bcode_workflow::PluginServices> = Arc::new(plugins);
+            collect_registrations(
+                &services,
+                &enabled,
+                sessions,
+                &linked_steps(),
+                &linked_runtimes(),
+                bcode_workflow::plugin::ContributionOptions::default(),
+            )
+            .await
+        })
+    })
+}
 
 /// Sessions that record every call and finish turns when told to.
 #[derive(Default)]
@@ -185,19 +262,31 @@ impl Fixture {
 
     /// A host over the fixture's store; each call is a new daemon.
     fn host(&self, owner: &str) -> Arc<WorkflowHost> {
+        self.host_with(owner, &[], |_| {})
+    }
+
+    /// A host over the fixture's store with the plugins in `disabled` disabled and its
+    /// configuration adjusted by `configure`.
+    fn host_with(
+        &self,
+        owner: &str,
+        disabled: &[&str],
+        configure: impl FnOnce(&mut WorkflowConfig),
+    ) -> Arc<WorkflowHost> {
         let sessions: Arc<dyn AgentSessions> = self.sessions.clone();
         let store = self.root.join("store");
-        let config = WorkflowConfig {
+        let mut config = WorkflowConfig {
             start_delay_ms: 0,
             lease_ttl_ms: 2_000,
             state_dir: Some(store.clone()),
             ..WorkflowConfig::default()
         };
+        configure(&mut config);
         Arc::new(
             WorkflowHost::start(HostOptions {
                 config,
                 storage: HostStorage::Directory(store),
-                registrations: Box::new(move || builtin_registrations(sessions)),
+                registrations: registrations(sessions, disabled),
                 owner: OwnerId::new(owner),
                 config_dir: Some(self.config_dir()),
                 state_dir: Some(self.root.join("state")),
@@ -592,4 +681,118 @@ async fn the_catalog_and_validation_read_the_workspace() {
         .await
         .unwrap_err();
     assert!(relative.is_rejection(), "{relative:?}");
+}
+
+#[cfg(feature = "shell-step")]
+#[tokio::test(flavor = "multi_thread")]
+async fn disabling_the_shell_plugin_disables_its_step_with_a_diagnostic() {
+    let fixture = Fixture::new();
+    fixture.definition(
+        "build",
+        r#"
+name = "build"
+
+[[steps]]
+key = "build"
+kind = "shell.exec"
+config = { command = "printf built" }
+"#,
+    );
+    let host = fixture.host_with(
+        "daemon-a",
+        &[bcode_shell_plugin::workflow_step::PLUGIN_ID],
+        |_| {},
+    );
+    let client = client(&host);
+    let catalog = client
+        .catalog(&CatalogRequest {
+            workspace: Some(fixture.workspace.clone()),
+        })
+        .await
+        .expect("catalog");
+    assert!(
+        catalog
+            .snapshot
+            .catalog
+            .diagnostics
+            .iter()
+            .any(|diagnostic| {
+                diagnostic.code == crate::registration::STEP_DISABLED
+                    && diagnostic.message.contains("shell.exec")
+                    && diagnostic.message.contains("bcode.shell")
+            }),
+        "{:?}",
+        catalog.snapshot.catalog.diagnostics
+    );
+    let started = client.start(&fixture.start("build")).await.expect("start");
+    let snapshot = watch_until(&client, &started.run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(snapshot.summary.status, RunStatus::Failed);
+    let error = serde_json::to_string(&snapshot.error).expect("encode");
+    assert!(
+        error.contains(crate::registration::STEP_DISABLED),
+        "{error}"
+    );
+}
+
+#[cfg(feature = "js-runtime")]
+#[tokio::test(flavor = "multi_thread")]
+async fn disabling_a_runtime_plugin_reports_its_scripts_as_runtime_disabled() {
+    let fixture = Fixture::new();
+    std::fs::write(
+        fixture
+            .workspace
+            .join(".bcode")
+            .join("workflows")
+            .join("hello.workflow.js"),
+        "export default async function (wf, input) { return input; }\n",
+    )
+    .expect("write script");
+    let catalog_with = |host: Arc<WorkflowHost>| {
+        let workspace = fixture.workspace.clone();
+        async move {
+            client(&host)
+                .catalog(&CatalogRequest {
+                    workspace: Some(workspace),
+                })
+                .await
+                .expect("catalog")
+        }
+    };
+    let entry_codes = |catalog: &bcode_workflow_plugin_models::CatalogResponse| {
+        catalog
+            .snapshot
+            .entries()
+            .iter()
+            .find(|entry| entry.name == "hello")
+            .map(|entry| {
+                entry
+                    .diagnostics
+                    .iter()
+                    .map(|diagnostic| diagnostic.code.clone())
+                    .collect::<Vec<_>>()
+            })
+    };
+
+    let enabled = catalog_with(fixture.host("daemon-a")).await;
+    let codes = entry_codes(&enabled).expect("the script is cataloged");
+    assert!(
+        !codes
+            .iter()
+            .any(|code| code == bcode_workflow::plugin::RUNTIME_DISABLED),
+        "{codes:?}"
+    );
+
+    let disabled =
+        catalog_with(fixture.host_with("daemon-b", &[bcode_workflow_js_plugin::PLUGIN_ID], |_| {}))
+            .await;
+    let codes = entry_codes(&disabled).expect("the script is still cataloged");
+    assert!(
+        codes
+            .iter()
+            .any(|code| code == bcode_workflow::plugin::RUNTIME_DISABLED),
+        "{codes:?}"
+    );
 }

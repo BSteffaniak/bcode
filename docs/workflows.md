@@ -250,6 +250,10 @@ the same object as the error's detail.
 fails as `interrupted`. Declare `effect = "idempotent"` on steps that are safe to repeat. An
 abort or a step timeout kills the command.
 
+The step belongs to the shell plugin (`bcode.shell`) and is available while that plugin is
+enabled. With the shell plugin disabled, the catalog reports `step_disabled`, and a
+`shell.exec` step fails with that code, naming the plugin.
+
 ## Expressions
 
 `when`, `input`, `output_from`, `over`, `until`, `signal_key`, `params` and sleep `until` are
@@ -875,8 +879,9 @@ host's process rather than behind a service call. A runtime plugin is a library 
   for the sandboxing rules);
 * declares `bcode.workflow-runtime/v1` in its manifest and answers `describe` with
   `bcode_workflow::plugin::runtime_description`;
-* exports a `LinkedRuntime` pairing the runtime with its plugin id, which the host's bundle
-  lists in `bcode_bundled_plugins::workflow_script_runtimes`.
+* exports a `LinkedRuntime` pairing the runtime with its plugin id. The workflow plugin links
+  it behind a cargo feature (`js-runtime`, `lua-runtime`), which the bundle selects whenever it
+  bundles the runtime's plugin.
 
 The host runs a linked runtime while its plugin is enabled. While it is disabled, files in
 its language report `runtime_disabled`. An enabled runtime plugin that the build does not

@@ -57,8 +57,9 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
-# Script workflow runtimes registered in the hosted engine.
+# Script runtimes and steps linked into the hosted engine. Each runs only while its plugin is
+# enabled; the bundle selects a feature when it bundles the plugin.
 js-runtime  = ["dep:bcode_workflow_js_plugin"]
 lua-runtime = ["dep:bcode_workflow_lua_plugin"]
-# The `shell.exec` step kind, contributed by the shell plugin.
+# The `shell.exec` step kind, from the shell plugin.
 shell-step = ["dep:bcode_shell_plugin"]

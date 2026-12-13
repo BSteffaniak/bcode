@@ -44,6 +44,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 /// The task kind name of the step.
 pub const EXEC_KIND: &str = "shell.exec";
 
+/// The plugin whose enablement gates the step: the shell plugin's own id. A workflow host
+/// registers the step only while this plugin is enabled.
+pub const PLUGIN_ID: &str = "bcode.shell";
+
 /// Bytes of stdout and of stderr kept by default.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 

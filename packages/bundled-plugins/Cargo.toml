@@ -58,7 +58,6 @@ bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
 bcode_usage_plugin                      = { workspace = true, optional = true }
 bcode_vim_edit_plugin                   = { workspace = true, optional = true }
 bcode_web_search_plugin                 = { workspace = true, optional = true }
-bcode_workflow                          = { workspace = true, optional = true }
 bcode_workflow_js_plugin                = { workspace = true, optional = true }
 bcode_workflow_lua_plugin               = { workspace = true, optional = true }
 bcode_worktree_plugin                   = { workspace = true, optional = true }
@@ -218,12 +217,9 @@ static-bundled-plugins = [
     "static-bundled-xray-plugin",
 ]
 static-bundled-prompt-profile-plugin = ["dep:bcode_prompt_profile_plugin"]
-static-bundled-workflow-plugin = [
-    "dep:bcode_workflow_plugin",
-    "bcode_workflow_plugin/js-runtime",
-    "bcode_workflow_plugin/lua-runtime",
-    "bcode_workflow_plugin/shell-step",
-]
+# The workflow host links the steps and script runtimes of the plugins bundled beside it; each
+# runs only while its plugin is enabled.
+static-bundled-workflow-plugin = ["dep:bcode_workflow_plugin"]
 static-bundled-question-plugin = [
     "dep:bcode_question_plugin",
     "bcode_question_plugin/tui",
@@ -243,6 +239,7 @@ static-bundled-session-milestones-plugin = [
 static-bundled-shell-plugin = [
     "dep:bcode_shell_plugin",
     "bcode_shell_plugin/tui",
+    "bcode_workflow_plugin?/shell-step",
 ]
 static-bundled-skills-plugin = ["dep:bcode_skills_plugin"]
 static-bundled-tantivy-session-search-plugin = [
@@ -260,20 +257,17 @@ static-bundled-web-search-plugin = [
 ]
 static-bundled-workflow-js-plugin = [
     "dep:bcode_workflow_js_plugin",
-    "workflow-script-runtimes",
+    "bcode_workflow_plugin?/js-runtime",
 ]
 static-bundled-workflow-lua-plugin = [
     "dep:bcode_workflow_lua_plugin",
-    "workflow-script-runtimes",
+    "bcode_workflow_plugin?/lua-runtime",
 ]
 static-bundled-worktree-plugin = [
     "dep:bcode_worktree_plugin",
     "bcode_worktree_plugin/tui",
 ]
 static-bundled-xray-plugin = ["dep:bcode_xray_plugin"]
-# `workflow_script_runtimes()`: the script runtimes linked into this bundle, for the workflow
-# host. The runtime plugins select it.
-workflow-script-runtimes = ["dep:bcode_workflow"]
 system-ocr-tesseract = [
     "static-bundled-ocr-plugin",
     "bcode_ocr_plugin/system-tesseract",

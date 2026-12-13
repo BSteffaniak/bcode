@@ -10,7 +10,7 @@
 //! * the `bcode.workflow/v1` service, whose requests and responses are in
 //!   `bcode_workflow_plugin_models`;
 //! * [`registration`]: the step kinds, script runtimes and trigger kinds the engine is built
-//!   with;
+//!   with, collected from the enabled plugins through [`plugin_services`];
 //! * [`agent`]: the `agent` step, a child bcode session;
 //! * `bcode workflows`, the command line over the service.
 //!
@@ -25,9 +25,13 @@ pub mod host;
 pub mod plugin_services;
 pub mod registration;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bcode_plugin_sdk::prelude::*;
+use bcode_workflow::PluginServices;
+use bcode_workflow::models::Diagnostic;
+use bcode_workflow::plugin::ContributionOptions;
 use bcode_workflow_plugin_models::{WORKFLOW_SERVICE_INTERFACE_ID, error};
 
 use crate::agent::sessions::{
@@ -36,7 +40,8 @@ use crate::agent::sessions::{
 };
 use crate::config::WorkflowConfig;
 use crate::host::{Autostart, HostOptions, HostStorage, WorkflowHost, process_owner};
-use crate::registration::builtin_registrations;
+use crate::plugin_services::ApplicationPluginServices;
+use crate::registration::{Registrations, collect_registrations, linked_runtimes, linked_steps};
 
 pub use bcode_workflow_plugin_models as models;
 
@@ -46,10 +51,9 @@ pub struct WorkflowPlugin {
     host: Mutex<Option<Arc<WorkflowHost>>>,
 }
 
-/// The session application agent steps use in this process: a client of the daemon serving
-/// this process's state location, offering the resolved location first and the process's
-/// runtime scope second.
-fn daemon_sessions() -> Result<Arc<dyn AgentSessions>, String> {
+/// Clients of the daemon serving this process: one bound to the resolved state location, then
+/// one in the process's runtime scope.
+fn daemon_clients() -> Result<[bcode_client::BcodeClient; 2], String> {
     let location = bcode_config::resolve_state_location_set(
         &bcode_config::StateConfig::default(),
         &bcode_config::StateLocationSelection {
@@ -63,10 +67,67 @@ fn daemon_sessions() -> Result<Arc<dyn AgentSessions>, String> {
     let located =
         bcode_client::BcodeClient::for_state_location(bcode_ipc::default_endpoint(), &location);
     let scoped = bcode_client::BcodeClient::new(bcode_ipc::default_endpoint());
+    Ok([located, scoped])
+}
+
+/// The session application agent steps use in this process: a client of the daemon serving
+/// this process's state location, offering the resolved location first and the process's
+/// runtime scope second.
+fn daemon_sessions() -> Result<Arc<dyn AgentSessions>, String> {
+    let [located, scoped] = daemon_clients()?;
     Ok(Arc::new(CandidateSessions::new(vec![
         client_sessions(located),
         client_sessions(scoped),
     ])))
+}
+
+/// The daemon's enabled plugins as the engine reaches them: through the first daemon client
+/// that lists them. When none does, no plugin is enabled and a diagnostic says why.
+async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, BTreeSet<String>, Vec<Diagnostic>) {
+    let mut failures = Vec::new();
+    match daemon_clients() {
+        Ok(clients) => {
+            for client in clients {
+                match client.plugin_services().await {
+                    Ok(listing) => {
+                        let services = ApplicationPluginServices::new(client, listing);
+                        let enabled = services.enabled_plugins();
+                        return (Arc::new(services), enabled, Vec::new());
+                    }
+                    Err(error) => failures.push(error.to_string()),
+                }
+            }
+        }
+        Err(error) => failures.push(error),
+    }
+    let services = ApplicationPluginServices::new(
+        bcode_client::BcodeClient::new(bcode_ipc::default_endpoint()),
+        Vec::new(),
+    );
+    let diagnostic = Diagnostic::warning(
+        "plugin_services_unavailable",
+        format!(
+            "the daemon's plugins could not be listed, so no plugin contributes to workflows: {}",
+            failures.join("; ")
+        ),
+    );
+    (Arc::new(services), BTreeSet::new(), vec![diagnostic])
+}
+
+/// What this process's engine runs: the base kinds and agent step over `sessions`, plus what
+/// the daemon's enabled plugins contribute.
+async fn hosted_registrations(sessions: Arc<dyn AgentSessions>) -> Registrations {
+    let (services, enabled, diagnostics) = daemon_plugin_services().await;
+    collect_registrations(
+        &services,
+        &enabled,
+        sessions,
+        &linked_steps(),
+        &linked_runtimes(),
+        ContributionOptions::default(),
+    )
+    .await
+    .with_diagnostics(diagnostics)
 }
 
 /// Sessions through `client`, attaching to a session (as a viewer would) to have the daemon
@@ -102,7 +163,7 @@ fn start_host() -> Result<Option<WorkflowHost>, String> {
     let sessions = daemon_sessions()?;
     WorkflowHost::start(HostOptions {
         storage: HostStorage::Directory(config.state_dir()),
-        registrations: Box::new(move || builtin_registrations(sessions)),
+        registrations: Box::new(move || Box::pin(hosted_registrations(sessions))),
         owner: process_owner(),
         config_dir: Some(bcode_config::default_config_dir()),
         state_dir: Some(bcode_config::default_state_dir()),
@@ -154,6 +215,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         Ok(())
     }
 
+    /// Stop the engine host and its triggers.
     fn deactivate_concurrent(&self) -> Result<(), PluginError> {
         let host = self
             .host

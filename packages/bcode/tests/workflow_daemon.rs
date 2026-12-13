@@ -5,11 +5,14 @@
 //! same state finishes the run, reattaching to the agent's session instead of starting another
 //! (the turn the killed daemon was running is continued in that session).
 //!
+//! The step comes from the shell plugin, which must be bundled and enabled for it to exist.
+//!
 //! No real model provider, account or network is used.
 #![cfg(all(
     unix,
     feature = "app",
     feature = "static-bundled-workflow-plugin",
+    feature = "static-bundled-shell-plugin",
     feature = "static-bundled-fake-provider-plugin",
     feature = "static-bundled-default-agents-plugin"
 ))]
@@ -83,7 +86,12 @@ impl Fixture {
             &config,
             r#"[plugins]
 default = "none"
-enabled = ["bcode.workflow", "bcode.fake-provider", "bcode.default-agents"]
+enabled = [
+    "bcode.workflow",
+    "bcode.shell",
+    "bcode.fake-provider",
+    "bcode.default-agents",
+]
 
 [model]
 provider_plugin_id = "bcode.fake-provider"

@@ -1830,7 +1830,6 @@ dependencies = [
  "bcode_vim_edit_plugin",
  "bcode_vox_plugin",
  "bcode_web_search_plugin",
- "bcode_workflow",
  "bcode_workflow_js_plugin",
  "bcode_workflow_lua_plugin",
  "bcode_workflow_plugin",
