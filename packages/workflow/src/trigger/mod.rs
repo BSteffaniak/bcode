@@ -55,7 +55,9 @@ pub use self::handle::{StopSignal, TriggerHandle};
 pub use self::sink::TriggerSink;
 pub use self::supervisor::{TriggerBackoff, TriggerPass};
 pub(crate) use self::supervisor::{TriggerState, pass as supervisor_pass, status, stop_all};
-pub use self::validate::{INPUT_VARIABLES, validate_binding, validate_bindings};
+pub use self::validate::{
+    INPUT_VARIABLES, validate_binding, validate_binding_target, validate_bindings,
+};
 pub use bcode_workflow_models::TriggerEvent;
 
 use crate::error::EngineError;

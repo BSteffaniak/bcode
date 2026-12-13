@@ -3,6 +3,7 @@
 
 mod crash;
 mod cron;
+mod params;
 mod signal;
 mod supervisor;
 pub mod support;

@@ -290,6 +290,7 @@ input = "{'scheduled_at': event.scheduled_at}"
 | `name` | The binding's name, unique within the workflow. No whitespace, `#` or `/`. Defaults to the kind, so two bindings of one kind need names. |
 | `config` | The kind's configuration, checked against the kind's schema. |
 | `input` | Expression for the run's input; the event's payload when absent. |
+| `params` | Expression for the run's parameters; `null` when absent. |
 
 A binding's identity is `<workflow>#<name>`, such as `nightly-check#nightly`, where
 `<workflow>` is the name the workflow is run by (`<package>/<export>` for a package export).
@@ -298,18 +299,48 @@ bcode elsewhere keeps the binding's position. Configuration can add bindings to 
 with the same fields plus `workflow`; a configured binding must not reuse a name the
 workflow's own bindings use.
 
-The `input` expression reads two variables:
+The `input` and `params` expressions read two variables:
 
 | Variable | Holds |
 |---|---|
 | `event` | The event's payload; each kind below lists what it puts there. |
 | `trigger` | `binding`, `workflow`, `kind` and `event_id`. |
 
-`input` and `params` are not in scope; validation reports any other variable, an expression
-that does not compile, an unknown kind (a warning: the binding validates but does not start
-until a plugin provides the kind), and configuration that does not match the kind. The run
-input must still match the workflow's `input` schema. An event whose mapping fails, or whose
-input the schema rejects, is consumed without a run, and the binding's status shows why.
+The run's `input` and `params` are not in scope; validation reports any other variable, an
+expression that does not compile, an unknown kind (a warning: the binding validates but does
+not start until a plugin provides the kind), and configuration that does not match the kind.
+
+Mappings are also checked against the workflow's `input` and `params` schemas when the binding
+is bound, as far as that is possible before an event arrives:
+
+* a workflow whose `params` schema rejects `null` needs a `params` mapping
+  (`trigger_params_required`);
+* a mapping that reads neither `event` nor `trigger` is evaluated, and its value must match the
+  schema;
+* a mapping that builds an object literal must supply every property the schema requires, and
+  only declared properties when the schema sets `additionalProperties = false`.
+
+These are errors (`trigger_mapping_mismatch`): the binding does not start. What depends on the
+event is checked when the event is admitted: an event whose mapping fails, or whose input or
+parameters the schemas reject, is consumed without a run, and the binding's status shows why.
+
+Mapping parameters is how one [template](#templates) serves several triggers: bind it once
+per trigger, each binding with its own mapping. Two configured bindings of a `deploy` template
+whose parameters name an environment:
+
+```yaml
+- workflow: deploy
+  name: staging
+  kind: signal
+  config: {name: push}
+  params: "{'env': 'staging', 'canary': event.canary}"
+- workflow: deploy
+  name: release
+  kind: signal
+  config: {name: release}
+  input: "{'tag': event.tag}"
+  params: "{'env': 'prod'}"
+```
 
 ### `manual`
 

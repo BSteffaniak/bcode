@@ -171,6 +171,10 @@ pub struct TriggerBinding {
     /// Maps the trigger's event to the run input; the event payload itself when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Expr>,
+    /// Maps the trigger's event to the run parameters; `null` when absent. Lets several
+    /// bindings start one template with different parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Expr>,
 }
 
 impl TriggerBinding {
@@ -182,6 +186,7 @@ impl TriggerBinding {
             kind: kind.into(),
             config,
             input: None,
+            params: None,
         }
     }
 
@@ -196,6 +201,13 @@ impl TriggerBinding {
     #[must_use]
     pub fn with_input(mut self, input: impl Into<Expr>) -> Self {
         self.input = Some(input.into());
+        self
+    }
+
+    /// Set the parameters mapping.
+    #[must_use]
+    pub fn with_params(mut self, params: impl Into<Expr>) -> Self {
+        self.params = Some(params.into());
         self
     }
 

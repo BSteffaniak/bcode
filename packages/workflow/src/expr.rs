@@ -61,6 +61,18 @@ pub trait ExpressionEvaluator: Send + Sync + std::fmt::Debug {
         Ok(None)
     }
 
+    /// The keys of the object `source` builds, when it is a map literal whose keys are all
+    /// string literals, such as `{'ref': event.ref}`. `None` for any other expression, or when
+    /// this evaluator cannot analyze expressions.
+    ///
+    /// # Errors
+    ///
+    /// * The source does not parse, or exceeds a bound.
+    fn literal_keys(&self, source: &str) -> Result<Option<BTreeSet<String>>, ExpressionError> {
+        let _ = source;
+        Ok(None)
+    }
+
     /// Evaluate `source` with `variables` in scope.
     ///
     /// # Errors
@@ -163,6 +175,24 @@ impl ExpressionEvaluator for CelEvaluator {
         let mut references = ExpressionReferences::default();
         collect(program.expression(), &mut Vec::new(), &mut references);
         Ok(Some(references))
+    }
+
+    fn literal_keys(&self, source: &str) -> Result<Option<BTreeSet<String>>, ExpressionError> {
+        let program = self.compile(source)?;
+        let Expr::Map(map) = &program.expression().expr else {
+            return Ok(None);
+        };
+        let mut keys = BTreeSet::new();
+        for entry in &map.entries {
+            let EntryExpr::MapEntry(entry) = &entry.expr else {
+                return Ok(None);
+            };
+            let Some(key) = string_literal(&entry.key) else {
+                return Ok(None);
+            };
+            keys.insert(key.to_owned());
+        }
+        Ok(Some(keys))
     }
 
     fn evaluate(&self, source: &str, variables: &Variables) -> Result<Value, ExpressionError> {

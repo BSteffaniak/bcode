@@ -8,7 +8,7 @@ use bcode_workflow_models::{
 };
 
 use super::TriggerKinds;
-use super::validate::validate_binding;
+use super::validate::{validate_binding, validate_binding_target};
 use crate::expr::ExpressionEvaluator;
 use crate::hash::definition_ref;
 
@@ -146,7 +146,14 @@ pub fn resolve(
             );
             continue;
         }
-        let diagnostics = scoped(&id, validate_binding(binding, &field, kinds, expressions));
+        let mut found = validate_binding(binding, &field, kinds, expressions);
+        found.extend(validate_binding_target(
+            binding,
+            &field,
+            definition_body,
+            expressions,
+        ));
+        let diagnostics = scoped(&id, found);
         let usable =
             kinds.get(&binding.kind).is_some() && !bcode_workflow_models::has_errors(&diagnostics);
         bound.insert(

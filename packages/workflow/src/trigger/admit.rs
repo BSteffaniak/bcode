@@ -1,7 +1,7 @@
 //! Turning one trigger event into a run and a cursor advance, atomically.
 
 use bcode_workflow_models::{
-    BindingId, Lease, Submission, SubmissionTarget, TriggerCursor, TriggerEventOutcome,
+    BindingId, Expr, Lease, Submission, SubmissionTarget, TriggerCursor, TriggerEventOutcome,
     TriggerEventSummary,
 };
 use serde_json::{Value, json};
@@ -36,16 +36,21 @@ fn variables(bound: &Bound, event: &TriggerEvent) -> Variables {
     ])
 }
 
-/// The run input for `event`, or why it has none.
-fn map_input(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<Value, String> {
-    bound.trigger.binding.input.as_ref().map_or_else(
-        || Ok(event.payload.clone()),
-        |input| {
+/// The run input and parameters for `event`, or why it has none. The input is the event's
+/// payload and the parameters `null` unless the binding maps them.
+fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<(Value, Value), String> {
+    let binding = &bound.trigger.binding;
+    let variables = variables(bound, event);
+    let map = |what: &str, mapping: Option<&Expr>, absent: Value| {
+        mapping.map_or(Ok(absent), |mapping| {
             core.expressions
-                .evaluate(input.source(), &variables(bound, event))
-                .map_err(|error| format!("input mapping failed: {error}"))
-        },
-    )
+                .evaluate(mapping.source(), &variables)
+                .map_err(|error| format!("{what} mapping failed: {error}"))
+        })
+    };
+    let input = map("input", binding.input.as_ref(), event.payload.clone())?;
+    let params = map("params", binding.params.as_ref(), Value::Null)?;
+    Ok((input, params))
 }
 
 /// The cursor after the stored one, at `value`.
@@ -108,8 +113,9 @@ pub async fn advance_cursor(
 
 /// Admit `event` for `bound` and advance its cursor in one transaction.
 ///
-/// An event whose run already exists only advances the cursor. An event whose input mapping
-/// fails, or whose input the workflow rejects, is consumed: the cursor advances without a run.
+/// An event whose run already exists only advances the cursor. An event whose input or
+/// parameters mapping fails, or whose input or parameters the workflow rejects, is consumed:
+/// the cursor advances without a run.
 pub async fn admit_event(
     core: &Core,
     bound: &Bound,
@@ -134,15 +140,15 @@ pub async fn admit_event(
         .await?;
         TriggerEventOutcome::Existing { run_id }
     } else {
-        let prepared = match map_input(core, bound, &event) {
+        let prepared = match map_event(core, bound, &event) {
             Err(reason) => Err(reason),
-            Ok(input) => {
+            Ok((input, params)) => {
                 let submission = Submission {
                     target: SubmissionTarget::Reference {
                         definition: bound.trigger.definition.clone(),
                     },
                     input,
-                    params: Value::Null,
+                    params,
                     idempotency_key: Some(key),
                     policy: None,
                     partition_key: None,
@@ -151,7 +157,7 @@ pub async fn admit_event(
                 match admission::prepare(core, submission).await {
                     Ok(admission) => Ok(admission),
                     Err(EngineError::Validation(diagnostics)) => Err(format!(
-                        "the run input is invalid: {}",
+                        "the run input or parameters are invalid: {}",
                         validate::summarize(&diagnostics)
                     )),
                     Err(other) => return Err(other.into()),

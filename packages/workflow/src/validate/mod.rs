@@ -190,7 +190,7 @@ impl<'a> Validator<'a> {
             );
         }
         self.diagnostics.extend(trigger::validate_bindings(
-            &workflow.triggers,
+            workflow,
             self.triggers,
             self.expressions,
         ));
