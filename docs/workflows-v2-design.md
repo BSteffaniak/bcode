@@ -694,6 +694,14 @@ the trigger kinds, with a diagnostic for everything skipped.
 
   Adding an `abort` operation and a `working_directory` field to the step contract would let
   the step move. Both changes are additive.
+* With `[plugins.config."bcode.workflow".webhook] enabled = true`, the host starts the loopback
+  webhook listener (`bcode_workflow::webhook`, the `webhook` feature) once the engine is up,
+  and stops it when the host stops: on deactivation, or when the plugin is disabled.
+* Runs carry a `working_directory`, set from the submitter's workspace and inherited by
+  child runs. Agent and shell steps work there.
+* The agent step talks to the daemon's own sessions as a client. When a run belongs to a session,
+  the agent's session is its child, with an id committed before the spawn. Otherwise a top-level
+  session is created and its id committed right after.
 
 ### 2.9 Rebuilt features
 

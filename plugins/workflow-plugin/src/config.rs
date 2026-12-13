@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use bcode_workflow::models::ConfiguredBinding;
+use bcode_workflow::webhook::WebhookConfig;
 use bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID;
 use serde::Deserialize;
 
@@ -27,6 +28,11 @@ pub const DEFAULT_START_DELAY_MS: u64 = 1_500;
 /// workflow = "nightly-check"
 /// kind = "cron"
 /// config = { schedule = "0 3 * * *" }
+///
+/// [plugins.config."bcode.workflow".webhook]
+/// enabled = true                     # loopback listener for `signal` bindings
+/// bind = "127.0.0.1:8787"
+/// token_env = "BCODE_WEBHOOK_TOKEN"
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -48,6 +54,9 @@ pub struct WorkflowConfig {
     pub trigger_workspaces: Vec<PathBuf>,
     /// Trigger bindings added to catalog workflows.
     pub bindings: Vec<ConfiguredBinding>,
+    /// The loopback webhook listener, which the hosting engine runs while it is up. Off by
+    /// default.
+    pub webhook: WebhookConfig,
 }
 
 impl Default for WorkflowConfig {
@@ -60,6 +69,7 @@ impl Default for WorkflowConfig {
             repositories: Vec::new(),
             trigger_workspaces: Vec::new(),
             bindings: Vec::new(),
+            webhook: WebhookConfig::default(),
         }
     }
 }
@@ -117,5 +127,26 @@ config = { schedule = "0 3 * * *" }
         assert_eq!(config.repositories, vec![PathBuf::from("/srv/workflows")]);
         assert_eq!(config.bindings.len(), 1);
         assert_eq!(config.bindings[0].workflow, "nightly");
+        assert!(
+            !config.webhook.enabled,
+            "the webhook listener is off by default"
+        );
+    }
+
+    #[test]
+    fn the_webhook_section_configures_the_listener() {
+        let value: toml::Value = toml::from_str(
+            r#"
+[webhook]
+enabled = true
+bind = "127.0.0.1:9000"
+token_env = "HOOK_TOKEN"
+"#,
+        )
+        .unwrap();
+        let config: WorkflowConfig = value.try_into().unwrap();
+        assert!(config.webhook.enabled);
+        assert_eq!(config.webhook.bind, "127.0.0.1:9000");
+        assert_eq!(config.webhook.token_env.as_deref(), Some("HOOK_TOKEN"));
     }
 }

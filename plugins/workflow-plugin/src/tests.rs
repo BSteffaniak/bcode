@@ -796,3 +796,93 @@ async fn disabling_a_runtime_plugin_reports_its_scripts_as_runtime_disabled() {
         "{codes:?}"
     );
 }
+
+/// Send one webhook request to `addr` and return the status code.
+async fn post_webhook(addr: std::net::SocketAddr, path: &str, token: &str, body: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nAuthorization: Bearer \
+         {token}\r\nX-Delivery-Id: delivery-1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.expect("read");
+    response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("status")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_configured_webhook_listener_admits_runs_and_stops_with_the_host() {
+    let fixture = Fixture::new();
+    let workflows = fixture.config_dir().join("workflows");
+    std::fs::create_dir_all(&workflows).expect("config workflows");
+    std::fs::write(
+        workflows.join("on-push.workflow.toml"),
+        r#"
+name = "on-push"
+output_from = "input"
+
+[[triggers]]
+name = "push"
+kind = "signal"
+config = { webhook = true }
+input = "event.body"
+
+[[steps]]
+key = "settle"
+kind = "sleep"
+duration = "1ms"
+"#,
+    )
+    .expect("write");
+    let host = fixture.host_with("daemon-a", &[], |config| {
+        config.webhook.enabled = true;
+        config.webhook.bind = "127.0.0.1:0".into();
+        config.webhook.token = Some("secret".into());
+    });
+    let client = client(&host);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.trigger_status().await.expect("status").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the binding was never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let addr = host.webhook_addr().expect("the listener is running");
+    assert!(addr.ip().is_loopback());
+
+    assert_eq!(
+        post_webhook(addr, "/webhooks/push", "wrong", "{}").await,
+        401,
+        "a request without the token is refused"
+    );
+    let status = post_webhook(addr, "/webhooks/push", "secret", r#"{"ref":"main"}"#).await;
+    assert!((200..300).contains(&status), "{status}");
+    let runs = client
+        .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
+        .await
+        .expect("runs")
+        .list
+        .runs;
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let done = watch_until(&client, &runs[0].run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(done.output, Some(json!({ "ref": "main" })));
+
+    host.stop();
+    assert_eq!(host.webhook_addr(), None);
+    assert!(
+        tokio::net::TcpStream::connect(addr).await.is_err(),
+        "the listener stops with the host"
+    );
+}

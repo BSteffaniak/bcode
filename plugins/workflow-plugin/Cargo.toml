@@ -22,7 +22,7 @@ bcode_ipc                    = { workspace = true }
 bcode_plugin_sdk             = { workspace = true }
 bcode_session_models         = { workspace = true }
 bcode_shell_plugin           = { workspace = true, optional = true, features = ["workflow-step"] }
-bcode_workflow               = { workspace = true }
+bcode_workflow               = { workspace = true, features = ["webhook"] }
 bcode_workflow_js_plugin     = { workspace = true, optional = true }
 bcode_workflow_lua_plugin    = { workspace = true, optional = true }
 bcode_workflow_plugin_models = { workspace = true }

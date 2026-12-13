@@ -202,7 +202,8 @@ impl RustPlugin for WorkflowPlugin {
 
 impl ConcurrentRustPlugin for WorkflowPlugin {
     /// Start the engine host. Activation runs only for the backend component; the engine
-    /// begins driving runs after the configured start delay or at the first service call.
+    /// begins driving runs (and the webhook listener, when configured) after the configured
+    /// start delay or at the first service call.
     fn activate_concurrent(&self) -> Result<(), PluginError> {
         let mut host = self.host.lock().unwrap_or_else(PoisonError::into_inner);
         if host.is_none() {
@@ -215,7 +216,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         Ok(())
     }
 
-    /// Stop the engine host and its triggers.
+    /// Stop the engine host, its triggers and its webhook listener.
     fn deactivate_concurrent(&self) -> Result<(), PluginError> {
         let host = self
             .host

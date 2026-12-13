@@ -8,7 +8,8 @@
 //! * drives runs with [`Engine::drive`], whose heartbeat renews every held run lease on its
 //!   own schedule, independently of scheduling passes;
 //! * supervises trigger bindings with [`Engine::run_triggers`];
-//! * rediscovers the trigger roots periodically and rebinds their triggers when they change.
+//! * rediscovers the trigger roots periodically and rebinds their triggers when they change;
+//! * runs the loopback webhook listener when the configuration enables it.
 //!
 //! What the registrations left out (disabled plugins, skipped contributions) is logged when the
 //! engine starts and reported with every catalog as catalog-level diagnostics.
@@ -32,6 +33,7 @@ use bcode_workflow::hash::content_hash;
 use bcode_workflow::models::{
     Catalog, Diagnostic, DiscoveryRoot, OwnerId, RootKind, WebhookDelivery,
 };
+use bcode_workflow::webhook::WebhookListener;
 use bcode_workflow::{
     CelEvaluator, EmittedEvent, Engine, EngineConfig, ScriptRuntimes, SqliteStorage, Storage,
     TriggerError, TriggerKinds,
@@ -294,6 +296,7 @@ struct Shared {
     changed: Condvar,
     start_now: Notify,
     stop: watch::Sender<bool>,
+    webhook_addr: Mutex<Option<std::net::SocketAddr>>,
 }
 
 impl Shared {
@@ -346,6 +349,7 @@ impl WorkflowHost {
             changed: Condvar::new(),
             start_now: Notify::new(),
             stop,
+            webhook_addr: Mutex::new(None),
         });
         let thread = std::thread::Builder::new()
             .name("bcode-workflow-engine".into())
@@ -454,6 +458,17 @@ impl WorkflowHost {
         self.shared.current().ok().flatten().map(|hosted| Ingress {
             engine: hosted.engine.clone(),
         })
+    }
+
+    /// The address the webhook listener is bound to; `None` until the engine is up, or when the
+    /// listener is off or failed to start.
+    #[must_use]
+    pub fn webhook_addr(&self) -> Option<std::net::SocketAddr> {
+        *self
+            .shared
+            .webhook_addr
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The running engine, for embedding and tests; `None` until it is up.
@@ -599,6 +614,18 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
         config_dir: options.config_dir,
         state_dir: options.state_dir,
     });
+    let webhook = match WebhookListener::start(engine.clone(), &hosted.config.webhook).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::warn!(%error, "workflow: webhook listener not started");
+            None
+        }
+    };
+    *shared
+        .webhook_addr
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        webhook.as_ref().map(WebhookListener::local_addr);
     shared.set(State::Running(Arc::clone(&hosted)));
     tracing::debug!("workflow: engine started");
     let drive = async {
@@ -622,6 +649,13 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
         supervise,
         hosted.bind_triggers(shutdown_signal(&shared))
     );
+    if let Some(webhook) = webhook {
+        webhook.stop().await;
+    }
+    *shared
+        .webhook_addr
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     tracing::debug!("workflow: engine stopped");
 }
 
