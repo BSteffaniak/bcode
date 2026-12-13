@@ -452,7 +452,10 @@ Two refinements:
 
 * the permission profile, inherited by children;
 * configurable limits: depth, descendants, concurrency, budget and wall time, with no hard-coded caps;
-* named **pools** and a **priority** used to order runs.
+* named **pools** and a **priority** used to order runs. A pool's limit is configured on, and
+  enforced by, each daemon's engine over the runs it drives. A run has one driver at a time, so
+  pools need no cross-daemon coordination; with several daemons the effective bound is the sum
+  of their limits, which deployments size accordingly.
 
 **One engine.** There is no separate in-process executor. Tests and embedded uses run the same engine
 over an in-memory storage backend.

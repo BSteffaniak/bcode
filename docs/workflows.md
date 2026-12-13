@@ -261,6 +261,14 @@ max_wall_time_ms = 3600000  # the run is aborted past this
 
 All limits are optional; nothing is capped unless you set it.
 
+Pools are configured on the engine, each with the most tasks it may run at once, and each
+daemon's engine enforces its own pools over the runs it drives. Each run is driven by one daemon
+at a time, so with one daemon a pool is a global bound; with several daemons sharing a store,
+each applies the bound separately, and the total can reach the limit times the number of
+daemons. Give each daemon its share of the limit when that matters. A task holds a pool slot,
+like a `max_concurrency` slot, while one of its phases executes. A task that is waiting,
+sleeping or parked on external work it will reattach to holds none.
+
 A retry policy is `{ max_attempts, initial_backoff_ms, max_backoff_ms, multiplier_percent }`.
 `max_attempts` counts the first attempt. Retries apply only to transient failures; schema
 violations, denials, cancellations and timeouts are terminal. A step's own `retry` replaces

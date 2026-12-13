@@ -45,7 +45,9 @@ pub struct EngineConfig {
     pub restart_limit: Option<u32>,
     /// Limits for runs whose definition and submission leave them unset.
     pub default_limits: AdmissionLimits,
-    /// Maximum tasks running at once per named pool, across this engine's runs.
+    /// Maximum tasks running a phase at once per named pool, across the runs this engine
+    /// drives. Each engine enforces its own pools: engines sharing a store each apply the
+    /// limit to their own runs, so a bound across them is the sum of their limits.
     pub pools: BTreeMap<String, u32>,
     /// Acquire active runs that are unowned or whose holder's lease expired.
     pub adopt_runs: bool,
