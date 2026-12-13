@@ -35,6 +35,11 @@ impl Fixtures for Lua {
             Scenario::Thrown => include_str!("scenarios/thrown.lua"),
             Scenario::TimeLimit => include_str!("scenarios/time_limit.lua"),
             Scenario::MemoryLimit => include_str!("scenarios/memory_limit.lua"),
+            Scenario::SwallowedTimeLimit => include_str!("scenarios/swallowed_time_limit.lua"),
+            Scenario::SwallowedMemoryLimit => {
+                include_str!("scenarios/swallowed_memory_limit.lua")
+            }
+            Scenario::ImitatedLimit => include_str!("scenarios/imitated_limit.lua"),
             Scenario::Sandbox => include_str!("scenarios/sandbox.lua"),
             Scenario::Outline => include_str!("scenarios/outline.lua"),
             Scenario::StaticDefinition => include_str!("scenarios/static_definition.lua"),

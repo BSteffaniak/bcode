@@ -170,8 +170,14 @@ impl ScriptRuntime for LuaRuntime {
     ) -> Result<ScriptModule, Vec<Diagnostic>> {
         let session = Session::new(limits, None)
             .map_err(|error| vec![Diagnostic::error("module_error", error.to_string())])?;
-        let module = evaluate(&session, &source.name, &source.text)
-            .map_err(|error| vec![load_diagnostic(&session, &error)])?;
+        let module = evaluate(&session, &source.name, &source.text);
+        if let Some(failure) = session.breached() {
+            return Err(vec![Diagnostic::error(
+                failure.kind.code(),
+                failure.message,
+            )]);
+        }
+        let module = module.map_err(|error| vec![load_diagnostic(&session, &error)])?;
         let exports = read_exports(&session, &module)?;
         Ok(ScriptModule {
             language: LANGUAGE.to_owned(),
@@ -201,6 +207,9 @@ impl ScriptRuntime for LuaRuntime {
             let wf: Value = session.lua.globals().get("wf")?;
             main.call::<Value>(wf)
         });
+        if let Some(failure) = session.breached() {
+            return ScriptResult::Failed(failure);
+        }
         if session.halts.suspended.get() {
             return ScriptResult::Suspended;
         }

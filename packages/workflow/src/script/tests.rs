@@ -343,9 +343,13 @@ impl Fixtures for RustFixtures {
             Scenario::Outline => "outline",
             Scenario::StaticDefinition => "static",
             // Limits and sandboxing belong to embedded languages.
-            Scenario::TimeLimit | Scenario::MemoryLimit | Scenario::Sandbox | Scenario::Stalled => {
-                return None;
-            }
+            Scenario::TimeLimit
+            | Scenario::MemoryLimit
+            | Scenario::SwallowedTimeLimit
+            | Scenario::SwallowedMemoryLimit
+            | Scenario::ImitatedLimit
+            | Scenario::Sandbox
+            | Scenario::Stalled => return None,
         };
         Some(name.to_owned())
     }

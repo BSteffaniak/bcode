@@ -485,6 +485,67 @@ pub async fn memory_limit(fixtures: &dyn Fixtures, backend: Backend) {
     assert_eq!(harness.failure(&run).await.code, "script_memory_limit");
 }
 
+/// [`Scenario::SwallowedTimeLimit`]: catching the time limit's error does not let the script
+/// go on; it fails with the time limit, not with its own result.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn swallowed_time_limit(fixtures: &dyn Fixtures, backend: Backend) {
+    let limits = ScriptLimits {
+        max_execution: Duration::from_millis(200),
+        ..test_limits()
+    };
+    let harness = Harness::new(fixtures, backend, limits).await;
+    let Some(run) = harness
+        .submit(Scenario::SwallowedTimeLimit, Value::Null)
+        .await
+    else {
+        return;
+    };
+    harness.settle().await;
+    assert_eq!(harness.failure(&run).await.code, "script_time_limit");
+}
+
+/// [`Scenario::SwallowedMemoryLimit`]: catching an allocation failure does not let the script
+/// go on; it fails with the memory limit, not with its own result.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn swallowed_memory_limit(fixtures: &dyn Fixtures, backend: Backend) {
+    let limits = ScriptLimits {
+        max_memory_bytes: 8 * 1024 * 1024,
+        ..test_limits()
+    };
+    let harness = Harness::new(fixtures, backend, limits).await;
+    let Some(run) = harness
+        .submit(Scenario::SwallowedMemoryLimit, Value::Null)
+        .await
+    else {
+        return;
+    };
+    harness.settle().await;
+    assert_eq!(harness.failure(&run).await.code, "script_memory_limit");
+}
+
+/// [`Scenario::ImitatedLimit`]: an error that merely reads like a limit error is an ordinary
+/// script error; only the runtime's own enforcement reports a limit.
+///
+/// # Panics
+///
+/// * When the runtime does not conform.
+pub async fn imitated_limit(fixtures: &dyn Fixtures, backend: Backend) {
+    let harness = Harness::new(fixtures, backend, test_limits()).await;
+    let Some(run) = harness.submit(Scenario::ImitatedLimit, Value::Null).await else {
+        return;
+    };
+    harness.settle().await;
+    let error = harness.failure(&run).await;
+    assert_eq!(error.code, "script_error");
+    assert!(error.message.contains("imitated"), "{}", error.message);
+}
+
 /// [`Scenario::Sandbox`]: nothing outside `wf` and pure functions is reachable.
 ///
 /// # Panics

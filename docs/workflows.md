@@ -569,6 +569,12 @@ randomness, only `wf` and pure standard-library functions. Each execution has a 
 too many times fails with `script_rerun_limit`. An uncaught error fails the step with
 `script_error`.
 
+A breached limit is final. `try`/`catch`, promise handlers, `pcall` and `xpcall` cannot catch
+it: the runtime keeps stopping the script, and the step fails with the limit even when the
+script caught an error and returned. Only the runtime's own enforcement reports a limit; a
+script throwing an error that reads like one (`out of memory`, `not enough memory`) fails with
+`script_error`.
+
 ## Packages
 
 A package is a directory holding `workflow-package.toml` (or `.yaml`, `.json`):

@@ -183,7 +183,14 @@ impl ScriptRuntime for JsRuntime {
             })?;
             let namespace = module.namespace().map_err(|error| module_error(&error))?;
             read_exports(&ctx, &namespace)
-        })?;
+        });
+        if let Some(failure) = session.breached() {
+            return Err(vec![Diagnostic::error(
+                failure.kind.code(),
+                failure.message,
+            )]);
+        }
+        let exports = exports?;
         Ok(ScriptModule {
             language: LANGUAGE.to_owned(),
             name: source.name.clone(),
@@ -197,7 +204,7 @@ impl ScriptRuntime for JsRuntime {
             Ok(session) => session,
             Err(failure) => return ScriptResult::Failed(failure),
         };
-        session.context.with(|ctx| {
+        let result = session.context.with(|ctx| {
             let failed = |error: &rquickjs::Error| {
                 ScriptResult::Failed(
                     session.failure(ScriptFailureKind::Thrown, exception_text(&ctx, error)),
@@ -237,7 +244,8 @@ impl ScriptRuntime for JsRuntime {
                 Some(Err(error)) => failed(&error),
                 Some(Ok(value)) => completed(&ctx, value),
             }
-        })
+        });
+        session.breached().map_or(result, ScriptResult::Failed)
     }
 }
 

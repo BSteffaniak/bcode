@@ -143,22 +143,43 @@ impl Session {
         Ok(Self { lua, halts })
     }
 
+    /// The limit this execution breached, if any. Once breached, the execution fails with it
+    /// however it ended, even when the script caught the error and returned.
+    pub fn breached(&self) -> Option<ScriptFailure> {
+        if self.halts.timed_out.get() {
+            return Some(ScriptFailure::new(
+                ScriptFailureKind::TimeLimit,
+                "the script ran past its time limit",
+            ));
+        }
+        self.halts.exhausted.get().then(|| {
+            ScriptFailure::new(
+                ScriptFailureKind::MemoryLimit,
+                "the script used more than its memory limit",
+            )
+        })
+    }
+
     /// How a failed evaluation should be reported: a limit when one was hit, otherwise `kind`
     /// with the error's text.
     pub fn failure(&self, kind: ScriptFailureKind, error: &mlua::Error) -> ScriptFailure {
-        if self.halts.timed_out.get() {
-            return ScriptFailure::new(
-                ScriptFailureKind::TimeLimit,
-                "the script ran past its time limit",
-            );
+        if is_memory_error(error) {
+            self.halts.exhausted.set(true);
         }
-        if self.halts.exhausted.get() || matches!(error, mlua::Error::MemoryError(_)) {
-            return ScriptFailure::new(
-                ScriptFailureKind::MemoryLimit,
-                "the script used more than its memory limit",
-            );
+        self.breached()
+            .unwrap_or_else(|| ScriptFailure::new(kind, error.to_string()))
+    }
+}
+
+/// Whether `error` is an allocation failure: the interpreter's own, which only its status
+/// reports, or one a host call hit. A script raising the same message is not one.
+pub fn is_memory_error(error: &mlua::Error) -> bool {
+    match error {
+        mlua::Error::MemoryError(_) => true,
+        mlua::Error::CallbackError { cause, .. } | mlua::Error::WithContext { cause, .. } => {
+            is_memory_error(cause)
         }
-        ScriptFailure::new(kind, error.to_string())
+        _ => false,
     }
 }
 
@@ -351,6 +372,12 @@ fn natives(lua: &Lua, context: Option<&ScriptContext>, halts: &Rc<Halts>) -> mlu
         lua.create_function(move |_, ()| {
             flags.exhausted.set(true);
             Ok(())
+        })?,
+    )?;
+    table.raw_set(
+        "is_memory_error",
+        lua.create_function(|_, value: Value| {
+            Ok(matches!(value, Value::Error(error) if is_memory_error(&error)))
         })?,
     )?;
     let flags = Rc::clone(halts);

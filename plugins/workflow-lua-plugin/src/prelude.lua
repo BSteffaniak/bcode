@@ -7,9 +7,39 @@
 local native = __wf
 __wf = nil
 
-local raw_pcall, raw_xpcall, raw_error = pcall, xpcall, error
+local raw_xpcall, raw_error = xpcall, error
 local pack, unpack = table.pack, table.unpack
 local MEMORY = "not enough memory"
+
+-- Lua turns any error whose value is exactly its allocation-failure message into an allocation
+-- failure. A script raising that message gets it marked as its own instead, so only the
+-- interpreter can report running out of memory.
+local function own(message)
+  if rawequal(message, MEMORY) then
+    return MEMORY .. " (raised by the script)"
+  end
+  return message
+end
+
+error = function(message, level)
+  if level == nil then
+    level = 1
+  end
+  if type(level) == "number" and level > 0 then
+    level = level + 1
+  end
+  raw_error(own(message), level)
+end
+
+assert = function(value, message, ...)
+  if value then
+    return value, message, ...
+  end
+  if message == nil then
+    message = "assertion failed!"
+  end
+  raw_error(own(message), 0)
+end
 
 local Error = {}
 Error.__index = Error
@@ -28,33 +58,43 @@ local function call(value, err)
   return value
 end
 
--- Rethrow what a script must not survive: a halt (suspension, a limit, a diverged rerun) or
--- an allocation failure.
-local function guard(ok, ...)
-  if not ok then
-    local err = ...
-    if err == MEMORY then
+-- Call `f` protected, with `handler` as its message handler when given. Every raised error
+-- passes through the message handler; an allocation failure inside the interpreter does not,
+-- which tells a genuine one apart from a script raising the same message. Allocation failures,
+-- genuine ones and those a host call reports, mark the memory limit as breached.
+local function protect(f, handler, ...)
+  local raised = false
+  local function observe(err)
+    raised = true
+    if native.is_memory_error(err) then
       native.exhausted()
     end
-    if native.halted() then
-      raw_error(err, 0)
+    if handler ~= nil then
+      return handler(err)
     end
+    return err
   end
-  return ok, ...
+  local outcome = pack(raw_xpcall(f, observe, ...))
+  if not outcome[1] and not raised and outcome[2] == MEMORY then
+    native.exhausted()
+  end
+  return outcome
+end
+
+-- Rethrow what a script must not survive: a halt (suspension, a limit, a diverged rerun).
+local function guard(outcome)
+  if not outcome[1] and native.halted() then
+    raw_error(outcome[2], 0)
+  end
+  return unpack(outcome, 1, outcome.n)
 end
 
 pcall = function(f, ...)
-  return guard(raw_pcall(f, ...))
+  return guard(protect(f, nil, ...))
 end
 
 xpcall = function(f, handler, ...)
-  local function observe(err)
-    if err == MEMORY then
-      native.exhausted()
-    end
-    return handler(err)
-  end
-  return guard(raw_xpcall(f, observe, ...))
+  return guard(protect(f, handler, ...))
 end
 
 local Handle = {}
@@ -137,7 +177,7 @@ wf = {
     local results = {}
     for index, item in ipairs(items) do
       native.enter(scope, index - 1)
-      local outcome = pack(raw_pcall(mapper, item, index))
+      local outcome = protect(mapper, nil, item, index)
       native.leave()
       if not outcome[1] then
         raw_error(outcome[2], 0)

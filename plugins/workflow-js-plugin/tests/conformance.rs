@@ -35,6 +35,11 @@ impl Fixtures for JavaScript {
             Scenario::Thrown => include_str!("scenarios/thrown.js"),
             Scenario::TimeLimit => include_str!("scenarios/time_limit.js"),
             Scenario::MemoryLimit => include_str!("scenarios/memory_limit.js"),
+            Scenario::SwallowedTimeLimit => include_str!("scenarios/swallowed_time_limit.js"),
+            Scenario::SwallowedMemoryLimit => {
+                include_str!("scenarios/swallowed_memory_limit.js")
+            }
+            Scenario::ImitatedLimit => include_str!("scenarios/imitated_limit.js"),
             Scenario::Sandbox => include_str!("scenarios/sandbox.js"),
             Scenario::Stalled => include_str!("scenarios/stalled.js"),
             Scenario::Outline => include_str!("scenarios/outline.js"),

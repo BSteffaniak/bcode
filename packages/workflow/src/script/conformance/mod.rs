@@ -27,9 +27,10 @@ use serde_json::{Value, json};
 
 pub use self::discovery::{outline, static_definition};
 pub use self::scenarios::{
-    all_fails_fast, all_settled, any, call, context, crash_reattaches, fan_out_all, keys,
-    map_function, map_spec, memory_limit, reordered_explicit, reordered_fails, rerun_limit,
-    sandbox, sequential, stalled, thrown, time_limit, wait_and_sleep,
+    all_fails_fast, all_settled, any, call, context, crash_reattaches, fan_out_all, imitated_limit,
+    keys, map_function, map_spec, memory_limit, reordered_explicit, reordered_fails, rerun_limit,
+    sandbox, sequential, stalled, swallowed_memory_limit, swallowed_time_limit, thrown, time_limit,
+    wait_and_sleep,
 };
 use super::{ScriptKind, ScriptLimits, ScriptRuntime, ScriptRuntimes};
 use crate::registry::{PhaseResult, TaskKind, TaskRegistry};
@@ -112,6 +113,16 @@ pub enum Scenario {
     TimeLimit,
     /// Allocate memory without bound.
     MemoryLimit,
+    /// Loop forever inside every construct the language has for catching errors, swallowing
+    /// what they catch, then return `"survived"`.
+    SwallowedTimeLimit,
+    /// Allocate small values without bound inside every construct the language has for catching
+    /// errors, swallowing what they catch, drop what was allocated and return `"survived"`.
+    SwallowedMemoryLimit,
+    /// Throw and catch errors whose messages read like limit errors (`out of memory`,
+    /// `interrupted`, `not enough memory`, the time limit's message), then throw one uncaught
+    /// whose message contains `imitated`.
+    ImitatedLimit,
     /// Try every way the language offers to reach the filesystem, network, processes, module
     /// loading, dynamic code loading, ambient time and randomness. Return a string listing the
     /// names of those that worked, joined by `,`: empty when the sandbox holds.
@@ -223,7 +234,8 @@ macro_rules! script_conformance_tests {
         $crate::script_conformance_tests!(@backends $fixtures;
             sequential fan_out_all crash_reattaches all_fails_fast any all_settled keys
             reordered_fails reordered_explicit wait_and_sleep context map_function map_spec call
-            rerun_limit thrown time_limit memory_limit sandbox stalled);
+            rerun_limit thrown time_limit memory_limit swallowed_time_limit
+            swallowed_memory_limit imitated_limit sandbox stalled);
 
         #[test]
         fn outline() {

@@ -17,7 +17,7 @@ crate-type = ["rlib"]
 bcode_plugin_sdk      = { workspace = true }
 bcode_workflow        = { workspace = true }
 bcode_workflow_models = { workspace = true }
-rquickjs              = { workspace = true }
+rquickjs              = { workspace = true, features = ["allocator"] }
 serde                 = { workspace = true, features = ["derive", "std"] }
 serde_json            = { workspace = true, features = ["std"] }
 swc_common            = { workspace = true }
