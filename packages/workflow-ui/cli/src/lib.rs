@@ -28,8 +28,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use bcode_workflow_ui::models::Diagnostic;
-use bcode_workflow_ui::{HostFuture, WorkflowUiHost};
+use bcode_workflow_ui::models::{BindingId, Diagnostic, TriggerEventOutcome, TriggerStatus};
+use bcode_workflow_ui::{HostError, HostFuture, WorkflowUiHost};
 use clap::{Args, Parser, Subcommand};
 
 pub use commands::execute;
@@ -69,11 +69,47 @@ impl From<Outcome> for ExitCode {
     }
 }
 
+/// What an emitted named event did on one trigger binding.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EmittedBinding {
+    /// The binding.
+    pub binding: BindingId,
+    /// What happened.
+    pub outcome: TriggerEventOutcome,
+}
+
+/// What an emitted named event did.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct EmittedSignal {
+    /// The event's identity; sending it again returns the runs it started.
+    pub event_id: String,
+    /// One entry per binding the event reached.
+    pub emitted: Vec<EmittedBinding>,
+}
+
 /// What the command line needs beyond the UI host.
 pub trait WorkflowCliHost: WorkflowUiHost {
     /// Load and validate the definition at `path` without registering it; its diagnostics
     /// (empty when it is valid).
     fn validate(&self, path: PathBuf) -> HostFuture<Vec<Diagnostic>>;
+
+    /// Emit a named event to the `signal` trigger bindings `target` names (a signal name, or
+    /// a binding identity `<workflow>#<binding>`). `event_id` makes the emission idempotent;
+    /// the host picks one when it is absent.
+    fn emit_signal(
+        &self,
+        target: String,
+        event_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> HostFuture<EmittedSignal> {
+        let _ = (target, event_id, payload);
+        Box::pin(async { Err(HostError::failed("this host has no trigger ingress")) })
+    }
+
+    /// Every trigger binding's status.
+    fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
+        Box::pin(async { Err(HostError::failed("this host has no triggers")) })
+    }
 }
 
 /// `workflows` arguments.
@@ -137,17 +173,29 @@ pub enum WorkflowsCommand {
         #[command(flatten)]
         output: Output,
     },
-    /// Deliver a signal to a waiting step or task.
+    /// Emit a named event to `signal` triggers (`signal <name>`), or deliver a signal to a
+    /// run's waiting step or task (`signal <run> <target> <signal>`).
     Signal {
-        /// The run.
-        run: String,
+        /// A signal name, or a binding identity `<workflow>#<binding>`; with a target and a
+        /// signal following, the run.
+        name: String,
         /// The receiving step's key, or a task id written `t<N>`.
-        target: String,
+        target: Option<String>,
         /// The signal, as `name` (keyed by the target step) or `name/key`.
-        signal: String,
-        /// The signal value, as JSON.
+        signal: Option<String>,
+        /// The event payload or signal value, as JSON (`null` when absent).
         #[arg(long, value_name = "VALUE")]
-        json: String,
+        json: Option<String>,
+        /// The event's identity, for a named event: sending it again returns the runs it
+        /// started instead of starting more.
+        #[arg(long)]
+        event_id: Option<String>,
+    },
+    /// Show every trigger binding's status.
+    Triggers {
+        /// Output.
+        #[command(flatten)]
+        output: Output,
     },
     /// Abort a run, or one task of it.
     Abort {

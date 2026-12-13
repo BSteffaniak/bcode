@@ -5,7 +5,8 @@ use std::io::Write;
 use std::sync::Arc;
 
 use bcode_workflow_ui::models::{
-    NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId, has_errors,
+    NodeStatus, RunId, RunStatus, SignalDelivery, SignalKey, StepKey, TaskId, TriggerEventOutcome,
+    TriggerHealth, has_errors,
 };
 use bcode_workflow_ui::ui_models::FeedState;
 use bcode_workflow_ui::ui_models::{AbortTarget, RunSnapshot, SignalTarget, StartRun, TaskTarget};
@@ -188,6 +189,84 @@ async fn follow(
     }
 }
 
+const fn health_label(health: &TriggerHealth) -> &'static str {
+    match health {
+        TriggerHealth::Pending => "pending",
+        TriggerHealth::Running => "running",
+        TriggerHealth::Standby { .. } => "standby",
+        TriggerHealth::Backoff { .. } => "backoff",
+        TriggerHealth::Failed { .. } => "failed",
+        TriggerHealth::Finished => "finished",
+    }
+}
+
+/// Emit a named event and report the runs it reached.
+async fn emit_signal(
+    host: &dyn WorkflowCliHost,
+    name: String,
+    event_id: Option<String>,
+    payload: Value,
+    out: &mut (dyn Write + Send),
+) -> Result<Outcome> {
+    let emitted = host
+        .emit_signal(name, event_id, payload)
+        .await
+        .map_err(|error| host_failure("signal", &error))?;
+    line(out, &format!("event {}", emitted.event_id))?;
+    for binding in &emitted.emitted {
+        let what = match &binding.outcome {
+            TriggerEventOutcome::Admitted { run_id } => format!("started {run_id}"),
+            TriggerEventOutcome::Existing { run_id } => format!("already started {run_id}"),
+            TriggerEventOutcome::Rejected { reason } => format!("rejected: {reason}"),
+        };
+        line(out, &format!("{} {what}", binding.binding))?;
+    }
+    Ok(Outcome::Completed)
+}
+
+/// Deliver a signal to a run's waiting step or task.
+async fn deliver_signal(
+    host: &dyn WorkflowCliHost,
+    run: String,
+    target: &str,
+    signal: &str,
+    value: Value,
+    out: &mut (dyn Write + Send),
+) -> Result<Outcome> {
+    let task = parse_target(target);
+    let key = match (signal.split_once('/'), &task) {
+        (Some((name, key)), _) => SignalKey::new(name, key),
+        (None, TaskTarget::Step(step)) => SignalKey::new(signal, step.as_str()),
+        (None, TaskTarget::Task(_)) => {
+            return Err(usage("a task target needs the signal as name/key"));
+        }
+    };
+    let delivery = host
+        .signal(
+            SignalTarget {
+                run: RunId::new(run),
+                task,
+                key,
+            },
+            value,
+        )
+        .await
+        .map_err(|error| host_failure("signal", &error))?;
+    match delivery {
+        SignalDelivery::Delivered => {
+            line(out, "delivered")?;
+            Ok(Outcome::Completed)
+        }
+        SignalDelivery::Duplicate => {
+            line(out, "duplicate: delivered before")?;
+            Ok(Outcome::Completed)
+        }
+        SignalDelivery::Closed => Err(usage("the gate has closed")),
+        SignalDelivery::NotFound => Err(usage("no task waits for that signal")),
+        SignalDelivery::Invalid => Err(usage("the value does not match the gate")),
+    }
+}
+
 /// Run `command` (the UI when `None`) against `host`, writing results to `out` and progress
 /// and errors to `err`; returns the outcome (the exit code).
 pub async fn execute(
@@ -305,45 +384,46 @@ async fn command_outcome(
             .await
         }
         WorkflowsCommand::Signal {
-            run,
+            name,
             target,
             signal,
             json,
+            event_id,
         } => {
-            let task = parse_target(&target);
-            let key = match (signal.split_once('/'), &task) {
-                (Some((name, key)), _) => SignalKey::new(name, key),
-                (None, TaskTarget::Step(step)) => SignalKey::new(signal.as_str(), step.as_str()),
-                (None, TaskTarget::Task(_)) => {
-                    return Err(usage("a task target needs the signal as name/key"));
-                }
+            let value: Value = match json {
+                Some(json) => serde_json::from_str(&json)
+                    .map_err(|error| usage(format!("--json is not JSON: {error}")))?,
+                None => Value::Null,
             };
-            let value: Value = serde_json::from_str(&json)
-                .map_err(|error| usage(format!("--json is not JSON: {error}")))?;
-            let delivery = host
-                .signal(
-                    SignalTarget {
-                        run: RunId::new(run),
-                        task,
-                        key,
-                    },
-                    value,
-                )
-                .await
-                .map_err(|error| host_failure("signal", &error))?;
-            match delivery {
-                SignalDelivery::Delivered => {
-                    line(out, "delivered")?;
-                    Ok(Outcome::Completed)
+            match (target, signal) {
+                (None, None) => emit_signal(host.as_ref(), name, event_id, value, out).await,
+                (Some(target), Some(signal)) => {
+                    if event_id.is_some() {
+                        return Err(usage("--event-id applies to named events only"));
+                    }
+                    deliver_signal(host.as_ref(), name, &target, &signal, value, out).await
                 }
-                SignalDelivery::Duplicate => {
-                    line(out, "duplicate: delivered before")?;
-                    Ok(Outcome::Completed)
-                }
-                SignalDelivery::Closed => Err(usage("the gate has closed")),
-                SignalDelivery::NotFound => Err(usage("no task waits for that signal")),
-                SignalDelivery::Invalid => Err(usage("the value does not match the gate")),
+                _ => Err(usage(
+                    "give a signal name alone, or a run, a target and a signal",
+                )),
             }
+        }
+        WorkflowsCommand::Triggers { output } => {
+            let bindings = host
+                .trigger_status()
+                .await
+                .map_err(|error| host_failure("triggers", &error))?;
+            if output.json {
+                write_json(out, &bindings, true)?;
+            } else {
+                for binding in &bindings {
+                    line(
+                        out,
+                        &format!("{:<10} {}", health_label(&binding.health), binding.binding),
+                    )?;
+                }
+            }
+            Ok(Outcome::Completed)
         }
         WorkflowsCommand::Abort { run, task, reason } => {
             let run = RunId::new(run);

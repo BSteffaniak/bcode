@@ -69,6 +69,7 @@ struct Calls {
     started: Vec<StartRun>,
     signals: Vec<(SignalTarget, Value)>,
     aborts: Vec<AbortTarget>,
+    emitted: Vec<(String, Option<String>, Value)>,
 }
 
 struct FakeHost {
@@ -197,6 +198,33 @@ impl WorkflowUiHost for FakeHost {
 }
 
 impl WorkflowCliHost for FakeHost {
+    fn emit_signal(
+        &self,
+        target: String,
+        event_id: Option<String>,
+        payload: Value,
+    ) -> HostFuture<crate::EmittedSignal> {
+        self.calls
+            .lock()
+            .unwrap()
+            .emitted
+            .push((target.clone(), event_id.clone(), payload));
+        Box::pin(async move {
+            Ok(crate::EmittedSignal {
+                event_id: event_id.unwrap_or_else(|| "generated".into()),
+                emitted: vec![crate::EmittedBinding {
+                    binding: bcode_workflow_ui::models::BindingId::new(
+                        &format!("on-{target}"),
+                        &target,
+                    ),
+                    outcome: bcode_workflow_ui::models::TriggerEventOutcome::Admitted {
+                        run_id: RunId::new("r42"),
+                    },
+                }],
+            })
+        })
+    }
+
     fn validate(&self, path: PathBuf) -> HostFuture<Vec<Diagnostic>> {
         Box::pin(async move {
             if path.ends_with("broken.toml") {
@@ -290,6 +318,38 @@ async fn usage_and_infrastructure_failures_have_their_own_codes() {
     assert_eq!(outcome.code(), 4, "{err}");
     assert!(err.contains("r1 started"));
     assert!(err.contains("build running"));
+}
+
+#[tokio::test]
+async fn a_signal_name_alone_emits_a_named_event() {
+    let host = FakeHost::new(Vec::new());
+    let (outcome, out, err) = exec(&host, &["signal", "deploy", "--json", "{\"v\": 1}"]).await;
+    assert_eq!(outcome, Outcome::Completed, "{err}");
+    assert_eq!(out, "event generated\non-deploy#deploy started r42\n");
+    let (outcome, _, _) = exec(&host, &["signal", "deploy", "--event-id", "e1"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    let (outcome, _, err) = exec(&host, &["signal", "r9", "approve"]).await;
+    assert_eq!(outcome, Outcome::Usage, "{err}");
+    let (outcome, _, err) = exec(
+        &host,
+        &["signal", "r9", "approve", "approval", "--event-id", "e1"],
+    )
+    .await;
+    assert_eq!(outcome, Outcome::Usage, "{err}");
+    assert_eq!(
+        host.calls.lock().unwrap().emitted,
+        vec![
+            ("deploy".to_owned(), None, json!({"v": 1})),
+            ("deploy".to_owned(), Some("e1".to_owned()), Value::Null),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn hosts_without_triggers_report_an_infrastructure_failure() {
+    let host = FakeHost::new(Vec::new());
+    let (outcome, _, err) = exec(&host, &["triggers"]).await;
+    assert_eq!(outcome, Outcome::Infrastructure, "{err}");
 }
 
 #[tokio::test]
