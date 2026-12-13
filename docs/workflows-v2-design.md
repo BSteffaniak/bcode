@@ -668,8 +668,11 @@ CLI tree that is owned by the plugin.
   the terminal to `bcode tui <session>` to open an agent step's session and resume after it.
   `bcode-workflows` (`packages/workflow-ui/standalone`) connects with
   `BcodeClient::for_installed_bcode`, or `--bcode`, and hosts no engine of its own.
-* The standalone hosts use the default component theme; resolving bcode's appearance for
-  them is not done yet.
+* The standalone hosts present bcode's appearance: `ServiceHost::with_bcode_appearance`
+  resolves `[tui.theme]` under the palette and profile saved in user state (or the workflow
+  UI's own `[apps.workflows.theme]`), as the standalone git and review apps do, when the UI
+  starts, and an appearance watcher restyles it when configuration, user state or theme
+  files change.
 
 **BMUX work (additive).** These items gate the run plane and authoring:
 

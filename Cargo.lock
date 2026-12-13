@@ -4537,12 +4537,17 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "async-trait",
  "bcode_client",
+ "bcode_config_layers",
+ "bcode_tui_theme",
  "bcode_workflow_plugin_models",
  "bcode_workflow_ui",
  "bcode_workflow_ui_cli",
+ "bmux_tui",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]

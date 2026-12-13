@@ -94,7 +94,8 @@ async fn main() -> ExitCode {
         },
         tokio::runtime::Handle::current(),
     )
-    .on_terminal(executable);
+    .on_terminal(executable)
+    .with_bcode_appearance();
     let host: Arc<dyn WorkflowCliHost> = Arc::new(host);
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();

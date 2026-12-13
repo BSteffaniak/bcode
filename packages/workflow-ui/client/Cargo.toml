@@ -13,14 +13,19 @@ version     = { workspace = true }
 [dependencies]
 async-trait                  = { workspace = true }
 bcode_client                 = { workspace = true }
+bcode_config_layers          = { workspace = true }
+bcode_tui_theme              = { workspace = true, features = ["components"] }
 bcode_workflow_plugin_models = { workspace = true }
 bcode_workflow_ui            = { workspace = true }
 bcode_workflow_ui_cli        = { workspace = true }
+bmux_tui                     = { workspace = true }
 serde                        = { workspace = true, features = ["std"] }
 serde_json                   = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+toml  = { workspace = true, features = ["parse", "std"] }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [features]

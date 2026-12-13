@@ -12,7 +12,9 @@
 //! * [`WorkflowClient`]: typed methods for every operation;
 //! * [`ServiceHost`]: a [`WorkflowUiHost`] and [`WorkflowCliHost`] over a client, which is what
 //!   `/workflows`, `bcode workflows` and `bcode-workflows` run the UI and the command line
-//!   with.
+//!   with;
+//! * [`appearance`]: bcode's configured appearance, for the hosts that draw on a terminal of
+//!   their own ([`ServiceHost::with_bcode_appearance`]).
 //!
 //! # Feeds
 //!
@@ -20,6 +22,8 @@
 //! new snapshot. When a call fails the feed reports [`FeedState::Disconnected`], retries with
 //! backoff, reports [`FeedState::Resynchronizing`] once the service answers again, and then
 //! sends a fresh snapshot. Dropping the feed ends the task at its next poll.
+
+pub mod appearance;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -391,9 +395,23 @@ pub struct ServiceHost {
     client: WorkflowClient,
     options: ServiceHostOptions,
     runtime: tokio::runtime::Handle,
-    redraw: Mutex<Option<Redraw>>,
+    redraw: Arc<Mutex<Option<Redraw>>>,
+    /// The theme presented and its generation.
+    theme: Arc<Mutex<(ComponentTheme, u64)>>,
+    /// Set by [`Self::with_bcode_appearance`]: bcode's appearance, once the UI starts.
+    appearance: Mutex<Option<Appearance>>,
     /// Set by [`Self::on_terminal`]: the UI runs on this process's terminal.
     terminal: Option<Terminal>,
+}
+
+/// Following bcode's appearance.
+enum Appearance {
+    /// Asked for; resolved when the UI starts.
+    Pending,
+    /// Presented, and followed by the watcher until the host is dropped.
+    Following {
+        _watcher: appearance::AppearanceWatcher,
+    },
 }
 
 /// What a host on this process's terminal has beside the service.
@@ -408,6 +426,19 @@ impl std::fmt::Debug for ServiceHost {
             .field("options", &self.options)
             .finish_non_exhaustive()
     }
+}
+
+/// How often bcode's appearance sources are checked for changes.
+const APPEARANCE_POLL: Duration = Duration::from_secs(1);
+
+/// Make `theme` the presented theme, advancing its generation; whether it changed.
+fn present_theme(current: &Mutex<(ComponentTheme, u64)>, theme: &ComponentTheme) -> bool {
+    let mut current = current.lock().unwrap_or_else(PoisonError::into_inner);
+    if current.0 == *theme {
+        return false;
+    }
+    *current = (*theme, current.1 + 1);
+    true
 }
 
 /// Where a feed's task sends, and how it asks for a frame.
@@ -492,13 +523,73 @@ impl ServiceHost {
         options: ServiceHostOptions,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        let theme = Arc::new(Mutex::new((options.theme, 0)));
         Self {
             client,
             options,
             runtime,
-            redraw: Mutex::new(None),
+            redraw: Arc::new(Mutex::new(None)),
+            theme,
+            appearance: Mutex::new(None),
             terminal: None,
         }
+    }
+
+    /// This host presenting bcode's configured appearance, as seen from its workspace (else the
+    /// current directory), and restyling when it changes ([`appearance`]). For hosts that draw
+    /// on a terminal of their own; a host inside bcode presents the theme bcode gives it. The
+    /// appearance is resolved when the UI starts ([`WorkflowUiHost::connect_redraw`]), so
+    /// commands that print need not read themes.
+    #[must_use]
+    pub fn with_bcode_appearance(self) -> Self {
+        *self
+            .appearance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Appearance::Pending);
+        self
+    }
+
+    /// Resolve bcode's appearance and follow it, once, when [`Self::with_bcode_appearance`]
+    /// asked for it.
+    fn follow_appearance(&self) {
+        let mut appearance = self
+            .appearance
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*appearance, Some(Appearance::Pending)) {
+            return;
+        }
+        let workspace = self
+            .options
+            .workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let (sources, _) = appearance::appearance_sources(&workspace);
+        let background = bmux_tui::capabilities::TerminalCapabilities::detect().background;
+        self.present(&appearance::component_theme(&sources.resolve(background)));
+        let theme = Arc::clone(&self.theme);
+        let redraw = Arc::clone(&self.redraw);
+        let watcher = appearance::AppearanceWatcher::spawn(
+            sources,
+            background,
+            APPEARANCE_POLL,
+            move || appearance::appearance_sources(&workspace).0,
+            move |resolution| {
+                let component = appearance::component_theme(&resolution);
+                if present_theme(&theme, &component)
+                    && let Some(redraw) = &*redraw.lock().unwrap_or_else(PoisonError::into_inner)
+                {
+                    redraw();
+                }
+            },
+        );
+        *appearance = Some(Appearance::Following { _watcher: watcher });
+    }
+
+    /// Present `theme`; whether it changed.
+    fn present(&self, theme: &ComponentTheme) -> bool {
+        present_theme(&self.theme, theme)
     }
 
     /// This host with its UI on this process's terminal: an agent step's session opens in
@@ -553,7 +644,11 @@ impl ServiceHost {
 
 impl WorkflowUiHost for ServiceHost {
     fn theme(&self) -> ComponentTheme {
-        self.options.theme
+        self.theme.lock().unwrap_or_else(PoisonError::into_inner).0
+    }
+
+    fn theme_generation(&self) -> u64 {
+        self.theme.lock().unwrap_or_else(PoisonError::into_inner).1
     }
 
     fn keymap_overrides(&self) -> BTreeMap<String, BTreeMap<String, String>> {
@@ -735,6 +830,7 @@ impl WorkflowUiHost for ServiceHost {
 
     fn connect_redraw(&self, redraw: Redraw) {
         *self.redraw.lock().unwrap_or_else(PoisonError::into_inner) = Some(redraw);
+        self.follow_appearance();
     }
 }
 

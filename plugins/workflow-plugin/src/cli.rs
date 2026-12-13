@@ -37,6 +37,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
         if let Ok(bcode) = std::env::current_exe() {
             host = host.on_terminal(bcode);
         }
+        let host = host.with_bcode_appearance();
         let host: Arc<dyn WorkflowCliHost> = Arc::new(host);
         let mut out = std::io::stdout();
         let mut err = std::io::stderr();
