@@ -134,8 +134,11 @@ pub enum CommandEffect {
         surface_id: String,
     },
     /// Open a plugin-contributed TUI surface.
+    ///
+    /// The kind resolves against the invoking plugin first; a kind it does not declare opens
+    /// the surface of the one loaded frontend plugin that does.
     OpenPluginSurface {
-        /// Surface kind declared by the owning plugin.
+        /// Surface kind declared by the invoking plugin or by exactly one other plugin.
         surface_kind: String,
         /// Surface instance id.
         instance_id: String,

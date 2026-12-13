@@ -1005,6 +1005,28 @@ impl PluginTuiPresentation {
         surface_kind: &str,
         request: PluginTuiSurfaceOpenRequest,
     ) -> Result<BoxedPluginTuiSurface, PluginLoadError> {
+        let owner = self.sole_surface_owner(surface_kind)?;
+        self.open_surface(&owner, surface_kind, request).await
+    }
+
+    /// The plugin that serves `surface_kind` when `plugin_id` asks for it: `plugin_id` itself
+    /// when it declares the kind, otherwise the one selected frontend that does. A command may
+    /// so open a surface another plugin owns, such as a run in the workflow UI.
+    ///
+    /// # Errors
+    /// Rejects a kind no selected frontend declares, or that several declare.
+    pub fn surface_owner(
+        &self,
+        plugin_id: &str,
+        surface_kind: &str,
+    ) -> Result<String, PluginLoadError> {
+        if self.backend.declares_surface(plugin_id, surface_kind) {
+            return Ok(plugin_id.to_owned());
+        }
+        self.sole_surface_owner(surface_kind)
+    }
+
+    fn sole_surface_owner(&self, surface_kind: &str) -> Result<String, PluginLoadError> {
         let mut owners = self
             .frontend_plugin_ids()
             .into_iter()
@@ -1023,7 +1045,7 @@ impl PluginTuiPresentation {
                 ),
             });
         }
-        self.open_surface(&owner, surface_kind, request).await
+        Ok(owner)
     }
 
     fn frontend_plugin_ids(&self) -> BTreeSet<String> {
@@ -3483,6 +3505,45 @@ library = "libcomposer_fixture.dylib"
             .await
             .unwrap();
         assert!(command.invoke().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn surface_kind_resolves_to_the_invoking_plugin_or_its_sole_declaring_owner() {
+        let plugins = vec![
+            StaticBundledPlugin::from_definition(
+                include_str!("../../../plugins/shell-plugin/bcode-plugin.toml"),
+                bcode_shell_plugin::plugin_definition,
+            ),
+            StaticBundledPlugin::from_definition(
+                include_str!("../../../plugins/question-plugin/bcode-plugin.toml"),
+                bcode_question_plugin::plugin_definition,
+            ),
+        ];
+        let presentation = tokio::task::spawn_blocking(move || {
+            load_default_presentation_with_static_bundled(
+                &bcode_plugin::PluginSelection::all_enabled(),
+                bcode_config::TuiVisualAdapterConfig::default(),
+                &plugins,
+            )
+        })
+        .await
+        .unwrap()
+        .expect("bundled plugins deploy as frontends");
+        let kind = "bcode.question.inline";
+        assert_eq!(
+            presentation.surface_owner("bcode.question", kind).unwrap(),
+            "bcode.question"
+        );
+        assert_eq!(
+            presentation.surface_owner("bcode.shell", kind).unwrap(),
+            "bcode.question"
+        );
+        assert!(
+            presentation
+                .surface_owner("bcode.shell", "bcode.missing.surface")
+                .is_err()
+        );
+        drop(presentation);
     }
 
     #[tokio::test(flavor = "current_thread")]

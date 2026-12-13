@@ -284,10 +284,10 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
 pub const OPEN_COMMAND: &str = "workflows.open";
 
 /// The surface it opens.
-pub const SURFACE_KIND: &str = "workflows";
+pub const SURFACE_KIND: &str = bcode_workflow_plugin_models::SURFACE_KIND;
 
 /// Surface option naming a catalog entry to launch or a run to open.
-pub const TARGET_OPTION: &str = "target";
+pub const TARGET_OPTION: &str = bcode_workflow_plugin_models::SURFACE_TARGET_OPTION;
 
 /// The `/workflows` command: opens the workflow UI, at the launch form of the catalog entry
 /// or the run its argument names.

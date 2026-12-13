@@ -1,8 +1,9 @@
 //! `/loop` and `/goal`: thin launchers for the `loop` and `goal` workflow templates.
 //!
 //! Each command starts a run through the workflow service, associated with the invoking
-//! session and working in its directory, and answers with the run to follow. `status` reports
-//! the session's newest run of the template; `stop` aborts it.
+//! session and working in its directory, and opens the workflow UI on the new run. The reply
+//! also names the run in text, which is what a frontend without the workflow UI shows.
+//! `status` reports the session's newest run of the template; `stop` aborts it.
 
 use std::collections::BTreeSet;
 
@@ -187,6 +188,34 @@ pub fn parse_goal(arguments: &str) -> Result<Action, String> {
     Ok(Action::Start(Value::Object(params)))
 }
 
+/// What a command answers: text, and the run to open in the workflow UI when it started one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Reply {
+    text: String,
+    run: Option<String>,
+}
+
+impl From<String> for Reply {
+    fn from(text: String) -> Self {
+        Self { text, run: None }
+    }
+}
+
+/// Open the workflow UI on `run`.
+fn open_run(run: &str) -> CommandEffect {
+    CommandEffect::OpenPluginSurface {
+        surface_kind: bcode_workflow_plugin_models::SURFACE_KIND.to_owned(),
+        instance_id: bcode_workflow_plugin_models::SURFACE_KIND.to_owned(),
+        options: serde_json::json!({ bcode_workflow_plugin_models::SURFACE_TARGET_OPTION: run }),
+    }
+}
+
+fn reply(reply: Reply) -> InvokeCommandResponse {
+    let mut response = text(reply.text, true);
+    response.effects.extend(reply.run.as_deref().map(open_run));
+    response
+}
+
 fn text(message: String, success: bool) -> InvokeCommandResponse {
     InvokeCommandResponse {
         success,
@@ -206,16 +235,19 @@ async fn act(
     template: &'static str,
     action: Action,
     launch: Launch,
-) -> Result<String, String> {
+) -> Result<Reply, String> {
     match action {
         Action::Start(params) => {
             let started = workflows.start(&launch.request(template, params)).await?;
-            Ok(format!(
-                "Started {template} run {run}. Its agents work in child sessions of this one.\n\
-                 Follow it in /workflows, or with `bcode workflows watch {run}`; \
-                 `/{template} status` shows its iterations and `/{template} stop` stops it.",
-                run = started.run_id
-            ))
+            Ok(Reply {
+                text: format!(
+                    "Started {template} run {run}. Its agents work in child sessions of this \
+                     one.\nFollow it with `/workflows {run}` or `bcode workflows watch {run}`; \
+                     `/{template} status` shows its iterations and `/{template} stop` stops it.",
+                    run = started.run_id
+                ),
+                run: Some(started.run_id.to_string()),
+            })
         }
         Action::Status | Action::Stop => {
             let Some(session) = launch.session.as_deref() else {
@@ -229,16 +261,16 @@ async fn act(
                 ));
             };
             let Some(run) = workflows.latest_for_session(template, session).await? else {
-                return Ok(format!("This session has no {template} run."));
+                return Ok(format!("This session has no {template} run.").into());
             };
             if action == Action::Stop {
                 workflows
                     .abort(&run.run_id, &format!("stopped with /{template} stop"))
                     .await?;
-                return Ok(format!("Stopping {template} run {}.", run.run_id));
+                return Ok(format!("Stopping {template} run {}.", run.run_id).into());
             }
             let snapshot = workflows.inspect(&run.run_id).await?;
-            Ok(runs::describe(&snapshot))
+            Ok(runs::describe(&snapshot).into())
         }
     }
 }
@@ -268,7 +300,7 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
             .map(|session| session.to_string()),
     };
     match runs::block_on(act(Workflows::default_endpoint(), template, action, launch)) {
-        Ok(message) => text(message, true),
+        Ok(answer) => reply(answer),
         Err(error) => text(format!("/{template}: {error}"), false),
     }
 }
@@ -304,6 +336,31 @@ mod tests {
         assert!(parse_loop("--until done").is_err());
         assert!(parse_loop("fix --until done --max 0").is_err());
         assert!(parse_loop("fix --until done --sideways").is_err());
+    }
+
+    #[test]
+    fn a_started_run_opens_the_workflow_ui_on_it_after_its_text() {
+        let response = reply(Reply {
+            text: "Started loop run run-1.".to_owned(),
+            run: Some("run-1".to_owned()),
+        });
+        assert!(response.success);
+        assert_eq!(
+            response.effects,
+            vec![
+                CommandEffect::AppendText {
+                    text: "Started loop run run-1.".to_owned(),
+                    format: CommandTextFormat::PlainText,
+                },
+                CommandEffect::OpenPluginSurface {
+                    surface_kind: "workflows".to_owned(),
+                    instance_id: "workflows".to_owned(),
+                    options: json!({ "target": "run-1" }),
+                },
+            ]
+        );
+        let status = reply("This session has no loop run.".to_owned().into());
+        assert_eq!(status.effects.len(), 1);
     }
 
     #[test]

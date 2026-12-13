@@ -46,6 +46,13 @@ pub const WORKFLOW_PLUGIN_ID: &str = "bcode.workflow";
 /// The versioned workflow service interface.
 pub const WORKFLOW_SERVICE_INTERFACE_ID: &str = "bcode.workflow/v1";
 
+/// The TUI surface kind of the workflow UI, which `/workflows` opens and other plugins may
+/// open through a command effect.
+pub const SURFACE_KIND: &str = "workflows";
+
+/// Option of [`SURFACE_KIND`] naming a catalog entry to launch or a run to open.
+pub const SURFACE_TARGET_OPTION: &str = "target";
+
 /// The longest a watch waits before answering with nothing new, in milliseconds.
 pub const MAX_WATCH_WAIT_MS: u64 = 10_000;
 

@@ -293,8 +293,8 @@ pub fn describe(snapshot: &RunSnapshot) -> String {
     }
     let _ = write!(
         text,
-        "\nfollow it in /workflows, or with `bcode workflows watch {}`",
-        summary.run_id
+        "\nfollow it with `/workflows {run}` or `bcode workflows watch {run}`",
+        run = summary.run_id
     );
     text
 }

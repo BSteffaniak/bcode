@@ -3881,7 +3881,7 @@ impl TuiEffect {
                 working_directory,
                 session_id,
             } => {
-                let result = async {
+                let opened = async {
                     let options = super::palette_flow::hydrate_root_plugin_surface_options(
                         &client, session_id, options,
                     )
@@ -3890,9 +3890,17 @@ impl TuiEffect {
                         code: "frontend_unavailable".to_owned(),
                         message: "no selected frontend presentation is available".to_owned(),
                     })?;
-                    presentation
+                    let surface_failed =
+                        |error: bcode_plugin::PluginLoadError| TuiError::PluginService {
+                            code: "tui_surface_open_failed".to_owned(),
+                            message: error.to_string(),
+                        };
+                    let owner = presentation
+                        .surface_owner(&plugin_id, &surface_kind)
+                        .map_err(surface_failed)?;
+                    let surface = presentation
                         .open_surface(
-                            &plugin_id,
+                            &owner,
                             &surface_kind,
                             bcode_plugin_sdk::tui::PluginTuiSurfaceOpenRequest {
                                 instance_id,
@@ -3903,13 +3911,21 @@ impl TuiEffect {
                             },
                         )
                         .await
-                        .map_err(|error| TuiError::PluginService {
-                            code: "tui_surface_open_failed".to_owned(),
-                            message: error.to_string(),
-                        })
+                        .map_err(surface_failed);
+                    drop(presentation);
+                    Ok((owner, surface?))
                 }
                 .await;
-                TuiEffectResult::PluginSurfaceOpened { plugin_id, result }
+                match opened {
+                    Ok((owner, surface)) => TuiEffectResult::PluginSurfaceOpened {
+                        plugin_id: owner,
+                        result: Ok(surface),
+                    },
+                    Err(error) => TuiEffectResult::PluginSurfaceOpened {
+                        plugin_id,
+                        result: Err(error),
+                    },
+                }
             }
             Self::AnnounceExternalConnections => TuiEffectResult::ExternalConnectionsAnnounced {
                 result: announce_external_connections(&client).await,

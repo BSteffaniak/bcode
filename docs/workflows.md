@@ -947,8 +947,9 @@ step, and thin launchers. Disabling the plugin removes all of it.
 | `bcode goal <objective> [options]` | the `goal` template, followed until it ends |
 
 The slash commands start the run in the session's directory, as the session's run, so its
-agents work in child sessions of the session. They answer with the run to follow in
-`/workflows` or with `bcode workflows watch <run>`. `/loop status` and `/goal status` list
+agents work in child sessions of the session. In the terminal UI they open `/workflows` on
+the new run; their reply also names the run, to follow with `/workflows <run>` or
+`bcode workflows watch <run>` where no workflow UI is at hand. `/loop status` and `/goal status` list
 the session's newest run's iterations; `/loop stop` and `/goal stop` abort it.
 
 `bcode goal` takes `--stop-condition`, `--guidance`, `--max-iterations`, `--max-stalled`,
