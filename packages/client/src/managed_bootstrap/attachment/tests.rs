@@ -99,6 +99,7 @@ fn retained_input_is_confined_to_bound_session_and_submit_operation() {
     let control = HarnessControlRequest {
         target: snapshot(owner).target,
         mutation_id: "interrupt".into(),
+        expected_submission_id: None,
     };
     let interrupt = HarnessRequest {
         request_id: "interrupt".into(),

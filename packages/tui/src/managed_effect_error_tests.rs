@@ -79,7 +79,11 @@ fn rejected_status_hydration_does_not_turn_connected_host_into_offline_state() {
 #[test]
 fn failed_managed_interrupt_does_not_claim_delivery_or_settlement() {
     let session_id = SessionId::new();
-    let result = TuiEffect::CancelTurn { session_id }.application_access_failed(rejected());
+    let result = TuiEffect::CancelTurn {
+        session_id,
+        expected_submission_id: None,
+    }
+    .application_access_failed(rejected());
     assert!(matches!(
         result.daemon_observation(),
         DaemonObservation::Failed(_)

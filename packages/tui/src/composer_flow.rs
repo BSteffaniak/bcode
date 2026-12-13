@@ -87,6 +87,71 @@ fn managed_input_available(
     true
 }
 
+/// How long a repeated interrupt keeps targeting the turn the first one named. A quick
+/// second press (Esc Esc) means "stop that turn", not "also stop the follow-up that started
+/// the moment it ended".
+pub const INTERRUPT_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Which native submission an interrupt should name, so a late or repeated interrupt never
+/// stops a later turn. A display-side hint only: the plugin compares it with its own active
+/// submission and acknowledges without effect on mismatch.
+#[derive(Debug, Clone, Default)]
+pub struct NativeInterruptTarget {
+    /// Submission whose native turn canonical events show running.
+    running: Option<String>,
+    /// Submission the last interrupt named, and when that interrupt was last requested.
+    last: Option<(Option<String>, std::time::Instant)>,
+}
+
+impl NativeInterruptTarget {
+    pub(crate) fn observe(&mut self, event: &bcode_session_models::SessionEvent) {
+        use bcode_harness_models::{HarnessExecutionEvent, HarnessObservationKind as Kind};
+        use bcode_session_models::external_harness::{
+            ExternalHarnessOperationRecord as Record, ExternalHarnessRequestKind as Request,
+        };
+        let bcode_session_models::SessionEventKind::ExternalHarnessOperation { operation } =
+            &event.kind
+        else {
+            return;
+        };
+        match &operation.record {
+            Record::Configured { .. }
+            | Record::RecoveryPrepared { .. }
+            | Record::TransportReleased { .. } => self.running = None,
+            Record::DeliveryClaimed { request } => {
+                if let Request::Submit { submission, .. } = &request.kind {
+                    self.running = Some(submission.submission_id.clone());
+                }
+            }
+            Record::ObservationPage { page, .. } => {
+                for observation in &page.observations {
+                    if let Kind::Execution {
+                        event: HarnessExecutionEvent::SubmissionTerminal { attempt, .. },
+                    } = &observation.kind
+                        && self.running.as_deref() == Some(attempt.submission_id.as_str())
+                    {
+                        self.running = None;
+                    }
+                }
+            }
+            Record::DeliveryCompleted { .. } => {}
+        }
+    }
+
+    /// The submission an interrupt requested at `now` should name: the running one, or, for a
+    /// repeat within [`INTERRUPT_REPEAT_WINDOW`], the one the previous interrupt named.
+    pub(crate) fn target(&mut self, now: std::time::Instant) -> Option<String> {
+        let target = match &self.last {
+            Some((named, at)) if now.saturating_duration_since(*at) < INTERRUPT_REPEAT_WINDOW => {
+                named.clone()
+            }
+            _ => self.running.clone(),
+        };
+        self.last = Some((target.clone(), now));
+        target
+    }
+}
+
 /// A hint for the next Enter, never authority to dispatch. Only the native acceptance
 /// observation supplies an exact turn; a submission ID or a spinner cannot stand in for it.
 #[derive(Debug, Clone, Default)]

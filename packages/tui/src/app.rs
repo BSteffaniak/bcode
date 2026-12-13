@@ -239,6 +239,8 @@ pub struct ManagedComposerState {
     pub requests: std::collections::BTreeMap<String, bcode_session_models::ExternalHarnessRequest>,
     pub placement: Option<bcode_harness_models::HarnessPlacement>,
     pub(crate) turn: super::composer_flow::NativeComposerTurn,
+    /// Submission an interrupt should name (see `NativeInterruptTarget`).
+    pub(crate) interrupt_target: super::composer_flow::NativeInterruptTarget,
     execution: ManagedExecutionPolicy,
     settings: ManagedSessionSettings,
     /// Display name of the native executor, for example `Claude Code`.
@@ -3620,6 +3622,7 @@ impl BmuxApp {
                     self.apply_external_activity(&activity);
                 }
                 self.managed_composer.turn.observe(event);
+                self.managed_composer.interrupt_target.observe(event);
                 self.update_native_background_status();
             }
             SessionEventKind::SubmissionAccepted { submission } => {

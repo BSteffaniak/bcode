@@ -621,6 +621,22 @@ impl ManagedSessionCommandHandle {
         generation: u64,
         mutation_id: String,
     ) -> Result<HarnessServiceResponse, ClientError> {
+        self.interrupt_turn(generation, mutation_id, None).await
+    }
+
+    /// Request native interruption of the turn of `expected_submission_id` only.
+    ///
+    /// Name the submission the caller saw running: a plugin that tracks its active submission
+    /// acknowledges without native effect once that turn has ended, so a repeated or late
+    /// interrupt never stops the next turn. `None` interrupts whatever runs.
+    /// # Errors
+    /// Rejects stale canonical targets and delegates authorization/effects to managed admission.
+    pub async fn interrupt_turn(
+        &self,
+        generation: u64,
+        mutation_id: String,
+        expected_submission_id: Option<String>,
+    ) -> Result<HarnessServiceResponse, ClientError> {
         let snapshot = self.binding().await?;
         snapshot
             .target
@@ -639,6 +655,7 @@ impl ManagedSessionCommandHandle {
                         kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
                             target: snapshot.target,
                             mutation_id,
+                            expected_submission_id,
                         }),
                     },
                     parent_session_id: None,

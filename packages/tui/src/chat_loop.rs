@@ -5108,7 +5108,11 @@ fn apply_root_slash_command_outcome(
         }
         SlashCommandOutcome::NewDraftSession => session_flow::switch_to_draft_session(chat),
         SlashCommandOutcome::CancelTurn { session_id } => {
-            chat.start_effect(TuiEffect::CancelTurn { session_id });
+            let expected_submission_id = interrupt_target(chat);
+            chat.start_effect(TuiEffect::CancelTurn {
+                session_id,
+                expected_submission_id,
+            });
             chat.app.set_cancelling();
             chat.app.set_status("requesting cancellation…".to_owned());
         }
@@ -6157,13 +6161,26 @@ fn apply_cancel_turn_result(
     }
 }
 
+/// In a managed conversation, the native submission an interrupt requested now should name.
+fn interrupt_target(chat: &mut ActiveChat) -> Option<String> {
+    chat.app.managed_execution_session()?;
+    chat.app
+        .managed_composer
+        .interrupt_target
+        .target(std::time::Instant::now())
+}
+
 pub fn start_cancel_turn(chat: &mut ActiveChat, _loop_state: &mut ChatLoopState) {
     let Some(session_id) = chat.app.session_id() else {
         chat.app.set_status("No active session".to_owned());
         return;
     };
     {
-        let effect = TuiEffect::CancelTurn { session_id };
+        let expected_submission_id = interrupt_target(chat);
+        let effect = TuiEffect::CancelTurn {
+            session_id,
+            expected_submission_id,
+        };
         if chat.pending_effects.contains_effect(&effect) {
             chat.app
                 .set_status("turn cancellation already requested".to_owned());

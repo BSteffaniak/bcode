@@ -574,6 +574,20 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
         owner: &HarnessOwner,
         mutation_id: String,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        self.cancel_turn(owner, mutation_id, None).await
+    }
+
+    /// Like [`Self::cancel`], limited to the turn of `expected_submission_id` when given: a
+    /// plugin that tracks its active submission acknowledges without native effect when another
+    /// turn (or none) runs, so a stale or repeated interrupt never stops the next turn.
+    /// # Errors
+    /// Rejects stale ownership, unsupported interruption and ambiguous control delivery.
+    pub async fn cancel_turn(
+        &self,
+        owner: &HarnessOwner,
+        mutation_id: String,
+        expected_submission_id: Option<String>,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         let _ownership = self.store.acquire(owner).await?;
         let session = self.store.load(owner).await?;
         // The plugin enforces native constraints (e.g. a retained active turn).
@@ -590,6 +604,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 HarnessRequestKind::Interrupt(HarnessControlRequest {
                     target,
                     mutation_id,
+                    expected_submission_id,
                 }),
             )
             .await?;
@@ -656,6 +671,7 @@ impl<S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessRuntime<S
                 HarnessRequestKind::Close(HarnessControlRequest {
                     target,
                     mutation_id,
+                    expected_submission_id: None,
                 }),
             )
             .await?;

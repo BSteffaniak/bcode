@@ -150,6 +150,7 @@ fn control(owner: &ExternalHarnessOwner, mutation_id: &str) -> HarnessControlReq
     HarnessControlRequest {
         target: HarnessSessionTarget::Confirmed(binding(owner)),
         mutation_id: mutation_id.into(),
+        expected_submission_id: None,
     }
 }
 

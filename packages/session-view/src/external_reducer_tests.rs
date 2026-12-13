@@ -1885,6 +1885,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
         ExternalHarnessRequestKind::Close(bcode_harness_models::HarnessControlRequest {
             target: confirmed,
             mutation_id: "shutdown-1".into(),
+            expected_submission_id: None,
         }),
         "shutdown-1",
     );

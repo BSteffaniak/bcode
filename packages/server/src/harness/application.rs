@@ -320,8 +320,25 @@ impl<'a, S: ManagedHarnessStore, T: ManagedHarnessTransport> ManagedHarnessAppli
         session_id: SessionId,
         mutation_id: String,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        self.cancel_turn(session_id, mutation_id, None).await
+    }
+
+    /// Request interruption of the turn of `expected_submission_id` only (see
+    /// the runtime's `cancel_turn`).
+    /// # Errors
+    /// Rejects scope conflicts, unsupported interruption or ambiguous previous delivery.
+    pub async fn cancel_turn(
+        &self,
+        session_id: SessionId,
+        mutation_id: String,
+        expected_submission_id: Option<String>,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
         self.runtime
-            .cancel(&self.owner(session_id).await?, mutation_id)
+            .cancel_turn(
+                &self.owner(session_id).await?,
+                mutation_id,
+                expected_submission_id,
+            )
             .await
     }
 

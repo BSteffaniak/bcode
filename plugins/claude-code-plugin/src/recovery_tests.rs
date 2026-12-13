@@ -35,6 +35,7 @@ fn release_requires_exact_retained_close_after_reap() {
     let control = HarnessControlRequest {
         target: HarnessSessionTarget::Confirmed(open.resume.unwrap()),
         mutation_id: "close-exact".into(),
+        expected_submission_id: None,
     };
     assert!(validate_release(false, Some(&control), &control).is_err());
     assert!(validate_release(true, None, &control).is_err());

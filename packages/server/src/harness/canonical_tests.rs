@@ -555,6 +555,7 @@ async fn acknowledge_answer_and_interrupt(
         kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
             target: HarnessSessionTarget::Confirmed(binding),
             mutation_id: "interrupt".into(),
+            expected_submission_id: None,
         }),
     };
     for request in [&answer, &interrupt] {

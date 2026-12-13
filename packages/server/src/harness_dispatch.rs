@@ -439,6 +439,7 @@ async fn record_shutdown_transport_release(
             request: bcode_harness_models::HarnessControlRequest {
                 target: target.clone(),
                 mutation_id: mutation_id.clone(),
+                expected_submission_id: None,
             },
         },
     };
@@ -1608,6 +1609,24 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
         }
     }
 
+    /// Interrupt only the turn the caller named, through the client application when present.
+    async fn interrupt_admitted(
+        &self,
+        application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
+        owner: &HarnessOwner,
+        control: bcode_harness_models::HarnessControlRequest,
+    ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        let expected = control.expected_submission_id;
+        if let Some(app) = application {
+            app.cancel_turn(owner.session_id, control.mutation_id, expected)
+                .await
+        } else {
+            self.runtime
+                .cancel_turn(owner, control.mutation_id, expected)
+                .await
+        }
+    }
+
     async fn inspect_admitted(
         &self,
         application: Option<&crate::harness::ManagedHarnessApplication<'_, S, DaemonTransport>>,
@@ -1777,11 +1796,8 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
             }
             HarnessRequestKind::Interrupt(value) => {
                 check(value.target.session_id(), value.target.generation())?;
-                if let Some(app) = &application {
-                    app.cancel(owner.session_id, value.mutation_id).await
-                } else {
-                    self.runtime.cancel(owner, value.mutation_id).await
-                }
+                self.interrupt_admitted(application.as_ref(), owner, value)
+                    .await
             }
             HarnessRequestKind::Close(value) => {
                 check(value.target.session_id(), value.target.generation())?;
@@ -2300,6 +2316,7 @@ mod recovery_route_tests {
                         },
                     ),
                     mutation_id: "close".into(),
+                    expected_submission_id: None,
                 },
             },
         }

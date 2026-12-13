@@ -945,6 +945,7 @@ fn interrupt(
         kind: HarnessRequestKind::Interrupt(HarnessControlRequest {
             target: existing.target,
             mutation_id,
+            expected_submission_id: None,
         }),
     };
     let result = harness_call(

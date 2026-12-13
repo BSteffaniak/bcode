@@ -609,6 +609,7 @@ pub(crate) async fn cancel_selected_prompt(
         HarnessRequestKind::Interrupt(bcode_harness_models::HarnessControlRequest {
             target,
             mutation_id: call.harness.request_id.clone(),
+            expected_submission_id: None,
         });
     let backend = state
         .managed_sessions
@@ -2012,6 +2013,7 @@ async fn cancel_receipt_inner(
         HarnessRequestKind::Interrupt(bcode_harness_models::HarnessControlRequest {
             target,
             mutation_id: mutation_id.clone(),
+            expected_submission_id: None,
         });
     // Typed semantic evidence is renderer-neutral; only explicit assignment settlement
     // can complete this block. Generic status/result observations remain non-terminal.

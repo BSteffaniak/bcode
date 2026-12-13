@@ -608,11 +608,16 @@ fn with_steering_refusal_hint(error: ClientError, hint: Option<&str>) -> ClientE
 async fn request_native_interrupt(
     commands: &bcode_client::ManagedSessionCommandHandle,
     generation: Option<u64>,
+    expected_submission_id: Option<String>,
 ) -> Result<(), ClientError> {
     let expected =
         generation.ok_or_else(|| ClientError::Protocol("Managed generation is missing".into()))?;
     let response = commands
-        .interrupt(expected, uuid::Uuid::new_v4().to_string())
+        .interrupt_turn(
+            expected,
+            uuid::Uuid::new_v4().to_string(),
+            expected_submission_id,
+        )
         .await?;
     interrupt_acknowledged(&response.kind)
 }
@@ -662,7 +667,7 @@ async fn managed_slash_command(
             }
             ["/auth", ..] => return Err(ClientError::Protocol("Managed /auth is bound to the attached configured instance. Only /auth status is currently available; provider/account selectors and credential input are not accepted in chat".into())),
             ["/native", "interrupt"] | ["/stop"] => {
-                request_native_interrupt(commands, generation).await?;
+                request_native_interrupt(commands, generation, None).await?;
                 return Ok(SlashCommandOutcome::Handled("Stop requested; this does not confirm the agent stopped".into()));
             }
             ["/native", "respond", supplied_generation, request_id, response_id, rest @ ..] => {
@@ -839,7 +844,10 @@ mod managed_model_filter_tests {
         assert!(hosts.iter().all(TuiEffect::is_managed_host_operation));
         drop(hosts);
         let denied = [
-            TuiEffect::CancelTurn { session_id },
+            TuiEffect::CancelTurn {
+                session_id,
+                expected_submission_id: None,
+            },
             TuiEffect::CompactContext { session_id },
             TuiEffect::ListPermissions,
             TuiEffect::ResolvePermission {
@@ -1306,7 +1314,12 @@ pub enum TuiEffect {
         after_revision: u64,
     },
     /// Request cancellation of the active turn for a session.
-    CancelTurn { session_id: SessionId },
+    CancelTurn {
+        session_id: SessionId,
+        /// In a managed conversation, the native submission whose turn the user saw running;
+        /// the native backend ignores the interrupt once a different turn runs.
+        expected_submission_id: Option<String>,
+    },
     /// Resolve one pending permission request.
     ResolvePermission {
         /// Permission request id.
@@ -2262,7 +2275,7 @@ impl TuiEffect {
                     result: Err(client_error),
                 }
             }
-            Self::CancelTurn { session_id } => TuiEffectResult::CancelTurn {
+            Self::CancelTurn { session_id, .. } => TuiEffectResult::CancelTurn {
                 session_id,
                 result: Err(client_error),
             },
@@ -2928,7 +2941,7 @@ impl TuiEffect {
             Self::CreateWorktree { .. } | Self::WaitWorktreeCreate { .. } => {
                 EffectKey::CreateWorktree
             }
-            Self::CancelTurn { session_id } => EffectKey::CancelTurn(*session_id),
+            Self::CancelTurn { session_id, .. } => EffectKey::CancelTurn(*session_id),
             Self::ResolvePermission { permission_id, .. } => {
                 EffectKey::ResolvePermission(permission_id.clone())
             }
@@ -3106,10 +3119,14 @@ impl TuiEffect {
                 ))
                 .await
             }
-            Self::CancelTurn { session_id: owner } if owner == session_id => {
-                let result = request_native_interrupt(&commands, generation)
-                    .await
-                    .map(|()| true);
+            Self::CancelTurn {
+                session_id: owner,
+                expected_submission_id,
+            } if owner == session_id => {
+                let result =
+                    request_native_interrupt(&commands, generation, expected_submission_id)
+                        .await
+                        .map(|()| true);
                 TuiEffectResult::CancelTurn { session_id, result }
             }
             Self::ExecuteSlashCommand {
@@ -3890,7 +3907,7 @@ impl TuiEffect {
                     .wait_worktree_create(operation_id, after_revision, 30_000)
                     .await,
             },
-            Self::CancelTurn { session_id } => TuiEffectResult::CancelTurn {
+            Self::CancelTurn { session_id, .. } => TuiEffectResult::CancelTurn {
                 session_id,
                 result: match execute_session_view_action(
                     &client,

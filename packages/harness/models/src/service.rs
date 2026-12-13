@@ -144,6 +144,13 @@ pub struct HarnessObserveRequest {
 pub struct HarnessControlRequest {
     pub target: HarnessSessionTarget,
     pub mutation_id: String,
+    /// For an interrupt: the submission whose turn the caller saw running when it asked.
+    ///
+    /// A plugin that tracks its active submission interrupts only that turn; when a different
+    /// turn (or none) is active, the interrupt is acknowledged without native effect, so a
+    /// stale or repeated interrupt never stops the next turn. `None` interrupts whatever runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_submission_id: Option<String>,
 }
 /// Native permission posture selectable mid-session.
 ///
@@ -338,8 +345,7 @@ impl HarnessRequest {
                 // Plugin must also validate_for the exact outstanding interaction.
             }
             HarnessRequestKind::Interrupt(value) | HarnessRequestKind::Close(value) => {
-                id(&value.mutation_id)?;
-                validate_target_instance(&value.target, &self.instance)?;
+                validate_control(value, &self.instance)?;
             }
             HarnessRequestKind::Configure(value) => {
                 id(&value.mutation_id)?;
@@ -809,6 +815,17 @@ fn validate_reconciliation_for(
         return Err(HarnessContractError::WrongOwner);
     }
     Ok(())
+}
+
+fn validate_control(
+    control: &HarnessControlRequest,
+    instance: &HarnessInstance,
+) -> Result<(), HarnessContractError> {
+    id(&control.mutation_id)?;
+    if let Some(expected) = &control.expected_submission_id {
+        id(expected)?;
+    }
+    validate_target_instance(&control.target, instance)
 }
 
 fn validate_target_instance(

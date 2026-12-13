@@ -171,7 +171,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
         assert!(
             request(HarnessRequestKind::Interrupt(HarnessControlRequest {
                 target: target.clone(),
-                mutation_id: "interrupt".into()
+                mutation_id: "interrupt".into(),
+                expected_submission_id: None,
             }))
             .validate()
             .is_err()
@@ -179,7 +180,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
         assert!(
             request(HarnessRequestKind::Close(HarnessControlRequest {
                 target,
-                mutation_id: "close".into()
+                mutation_id: "close".into(),
+                expected_submission_id: None,
             }))
             .validate()
             .is_err()
@@ -208,7 +210,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
     assert!(
         request(HarnessRequestKind::Interrupt(HarnessControlRequest {
             target: target.clone(),
-            mutation_id: "interrupt".into()
+            mutation_id: "interrupt".into(),
+            expected_submission_id: None,
         }))
         .validate()
         .is_ok()
@@ -216,7 +219,8 @@ fn prepared_observe_and_control_reject_foreign_instance_and_zero_generation() {
     assert!(
         request(HarnessRequestKind::Close(HarnessControlRequest {
             target,
-            mutation_id: "close".into()
+            mutation_id: "close".into(),
+            expected_submission_id: None,
         }))
         .validate()
         .is_ok()

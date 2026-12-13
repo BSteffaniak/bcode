@@ -258,6 +258,7 @@ mod tests {
         let close = HarnessControlRequest {
             target: HarnessSessionTarget::Confirmed(open(1, "a-b", "1").resume.unwrap()),
             mutation_id: "close-1".into(),
+            expected_submission_id: None,
         };
         assert_eq!(validate_release(None, &close), Err(CodexError::Uncertain));
         let reaped = Arc::new(AtomicBool::new(true));

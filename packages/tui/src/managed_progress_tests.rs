@@ -694,3 +694,73 @@ fn the_next_message_carries_denials_the_native_agent_was_not_told() {
     assert_eq!(request.message, "try another way");
     drop(chat);
 }
+
+/// Esc Esc on a stuck native turn: the second press arrives after the queued follow-up has
+/// started, and must still name the stuck turn, so the native backend ignores it instead of
+/// stopping the follow-up. A later, separate press targets whatever runs then.
+#[test]
+fn a_repeated_interrupt_names_the_turn_the_first_press_stopped() {
+    let mut session = Session {
+        id: SessionId::new(),
+        sequence: 0,
+    };
+    let mut chat = managed_chat(&mut session);
+    let client = bcode_client::BcodeClient::default_endpoint();
+    let passive = client
+        .clone()
+        .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
+    let mut loop_state = crate::chat_loop::ChatLoopState::new(&client, &passive, false);
+    let cancel_target = |chat: &mut crate::session_flow::ActiveChat,
+                         loop_state: &mut crate::chat_loop::ChatLoopState| {
+        crate::chat_loop::start_cancel_turn(chat, loop_state);
+        chat.pending_effects
+            .drain_runtime()
+            .0
+            .into_iter()
+            .find_map(|entry| match entry.effect {
+                crate::effects::TuiEffect::CancelTurn {
+                    expected_submission_id,
+                    ..
+                } => Some(expected_submission_id),
+                _ => None,
+            })
+            .expect("cancel requested")
+    };
+
+    chat.app
+        .absorb_session_event(&session.claimed("stuck", "fix everything"));
+    assert_eq!(
+        cancel_target(&mut chat, &mut loop_state),
+        Some("stuck".into())
+    );
+
+    // The stuck turn ends and the queued follow-up starts at once.
+    chat.app
+        .absorb_session_event(&session.page(vec![HarnessObservationKind::Execution {
+            event: bcode_harness_models::HarnessExecutionEvent::SubmissionTerminal {
+                attempt: bcode_harness_models::HarnessAttemptIdentity {
+                    submission_id: "stuck".into(),
+                    attempt_id: "attempt-1".into(),
+                },
+                native_turn_id: None,
+                native_frame_id: None,
+                disposition: bcode_harness_models::HarnessTerminalDisposition::Interrupted,
+                output: None,
+            },
+        }]));
+    chat.app
+        .absorb_session_event(&session.claimed("follow-up", "queued follow-up"));
+    assert_eq!(
+        cancel_target(&mut chat, &mut loop_state),
+        Some("stuck".into()),
+        "the quick second press still names the stopped turn"
+    );
+
+    // A separate press later stops the follow-up.
+    let later = std::time::Instant::now() + crate::composer_flow::INTERRUPT_REPEAT_WINDOW * 2;
+    assert_eq!(
+        chat.app.managed_composer.interrupt_target.target(later),
+        Some("follow-up".into())
+    );
+    drop(chat);
+}
