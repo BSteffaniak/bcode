@@ -126,6 +126,7 @@ async fn managed_session_with_native_usage(root: &Path) -> SessionId {
             working_directory: "/tmp".into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     };
     sessions

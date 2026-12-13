@@ -721,6 +721,7 @@ fn delegate(
                     working_directory: scope.working_directory.clone(),
                     resume: None,
                     parent_assistance: None,
+                    bridged_tools: Vec::new(),
                 }),
             };
             let payload = managed_request(Some(&child), Some(&scope.parent_session_id), &request);

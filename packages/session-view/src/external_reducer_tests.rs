@@ -1729,6 +1729,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
             working_directory: "/workspace".into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
         "open-1",
     );
@@ -1939,6 +1940,7 @@ fn native_conversation_stream_projects_native_items_without_lifecycle_noise() {
             working_directory: "/workspace".into(),
             resume: Some(resumed_binding.clone()),
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
         "recover-1",
     );
@@ -2223,6 +2225,7 @@ fn selected_open(fixture: &mut Fixture, effective_model_id: Option<&str>) -> [Se
                     working_directory: "/work".into(),
                     resume: None,
                     parent_assistance: None,
+                    bridged_tools: Vec::new(),
                 }),
                 selection: bcode_harness_models::HarnessModelSelection {
                     model_id: "opus".into(),

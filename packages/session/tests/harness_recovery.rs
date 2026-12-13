@@ -134,6 +134,7 @@ async fn confirmed(root: &std::path::Path, sessions: &SessionManager) -> Externa
             working_directory: root.to_str().unwrap().into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     );
     deliver(
@@ -339,6 +340,7 @@ fn recovery_with(
                 working_directory: working_directory.into(),
                 resume: Some(resumed),
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
         ))
         .unwrap(),

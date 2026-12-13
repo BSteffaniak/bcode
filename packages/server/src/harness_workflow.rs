@@ -275,6 +275,7 @@ pub(crate) async fn dispatch_selected_prompt(
             working_directory: summary.working_directory.to_string_lossy().into_owned(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         },
         parent_session_id,
     )?;
@@ -2186,6 +2187,7 @@ mod tests {
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             },
             legacy.parent_session_id,
         )

@@ -952,6 +952,7 @@ fn open(owner: &ExternalHarnessOwner) -> HarnessRequest {
             working_directory: "/tmp".into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     }
 }

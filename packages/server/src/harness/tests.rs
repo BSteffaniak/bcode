@@ -559,6 +559,7 @@ async fn prepared_target_cannot_be_resumed_with_an_invented_binding() {
         working_directory: "/workspace".into(),
         resume: Some(fake_resume),
         parent_assistance: None,
+        bridged_tools: Vec::new(),
     };
     assert_eq!(
         runtime.open(&owner, open).await.unwrap_err(),
@@ -875,6 +876,7 @@ async fn selected_open_exact_completed_retry_returns_evidence_without_transport(
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
             selection: HarnessModelSelection {
                 model_id: "exact-model".into(),
@@ -917,6 +919,7 @@ async fn selected_open_failed_delivery_is_not_replayed_or_replaced() {
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
             selection: HarnessModelSelection {
                 model_id: "exact-model".into(),

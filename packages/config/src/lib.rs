@@ -33,10 +33,15 @@ pub mod edit;
 /// Explicit execution defaults, independent of provider authentication configuration.
 pub mod execution;
 pub mod external_notices;
+pub mod harness;
 pub mod host_environment;
 mod invocation_selection;
 pub mod model_choices;
 pub use execution::{ExecutionConfig, ExecutionPreference};
+pub use harness::{
+    EffectiveHarnessToolExposure, HarnessConfig, HarnessToolExposureOverride, HarnessToolsConfig,
+    ManagedToolExposureMode,
+};
 pub mod bypass_confirmation;
 pub mod judgement;
 pub mod milestones;
@@ -237,6 +242,9 @@ pub struct BcodeConfig {
     /// Explicit execution override; absent selection preserves ordinary provider defaults.
     #[serde(default)]
     pub execution: ExecutionConfig,
+    /// Managed execution harness configuration (including bridged tool exposure).
+    #[serde(default)]
+    pub harness: HarnessConfig,
     /// Per-agent permission and tool configuration.
     ///
     /// Keys are agent IDs (for example `build`, `plan`). When a key is absent,
@@ -309,6 +317,7 @@ impl Default for BcodeConfig {
             page: PageConfig::default(),
             model: ModelConfig::default(),
             execution: ExecutionConfig::default(),
+            harness: HarnessConfig::default(),
             judgement: JudgementConfig::default(),
             milestones: MilestonesConfig::default(),
             agent: BTreeMap::new(),
@@ -347,6 +356,7 @@ impl ConfigDocSchema for BcodeConfig {
     }
 
     fn field_docs() -> Vec<FieldDoc> {
+        let [execution, harness] = execution_section_docs();
         let [agent, permissions] = permission_section_docs();
         let [tui, page] = presentation_section_docs();
         vec![
@@ -363,10 +373,8 @@ impl ConfigDocSchema for BcodeConfig {
                 "milestones",
                 "Explicit opt-in paid session milestone generation.",
             ),
-            schema_section_doc::<ExecutionConfig>(
-                "execution",
-                "Explicit model, route, and nonsecret account execution preference.",
-            ),
+            execution,
+            harness,
             schema_section_doc::<ModelConfig>(
                 "model",
                 "Model provider, profile, alias, metadata, retry, and compaction settings.",
@@ -451,6 +459,20 @@ impl ConfigDocSchema for BcodeConfig {
     fn default_values() -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+}
+
+/// The top-level execution and managed-harness sections.
+fn execution_section_docs() -> [FieldDoc; 2] {
+    [
+        schema_section_doc::<ExecutionConfig>(
+            "execution",
+            "Explicit model, route, and nonsecret account execution preference.",
+        ),
+        schema_section_doc::<HarnessConfig>(
+            "harness",
+            "Managed execution harness settings and bridged tool exposure.",
+        ),
+    ]
 }
 
 /// The top-level presentation sections: the terminal UI and agent-authored pages.

@@ -230,6 +230,7 @@ fn fresh_open_call(session: SessionId, directory: &std::path::Path) -> ManagedSe
                 working_directory: directory.to_str().unwrap().into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
         },
     }

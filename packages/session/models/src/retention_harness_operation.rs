@@ -470,6 +470,7 @@ mod selected_tests {
                         working_directory: "/workspace".into(),
                         resume: None,
                         parent_assistance: None,
+                        bridged_tools: Vec::new(),
                     }),
                     selection: bcode_harness_models::HarnessModelSelection {
                         model_id: "model".into(),

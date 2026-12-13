@@ -514,6 +514,7 @@ fn managed_start_call(
                     working_directory: working_directory.into(),
                     resume: None,
                     parent_assistance: None,
+                    bridged_tools: Vec::new(),
                 },
             ),
         },

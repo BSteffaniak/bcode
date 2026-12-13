@@ -615,6 +615,7 @@ mod tests {
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             },
             bcode_session_models::SessionId::new(),
         )

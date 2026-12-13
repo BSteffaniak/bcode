@@ -355,6 +355,7 @@ mod tests {
                         working_directory: "/checkout".into(),
                         resume: None,
                         parent_assistance: None,
+                        bridged_tools: Vec::new(),
                     }),
                     selection: bcode_harness_models::HarnessModelSelection {
                         model_id: "discovered-model".into(),

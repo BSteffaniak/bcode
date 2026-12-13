@@ -834,6 +834,7 @@ async fn opened_child(
             working_directory: root.to_str().unwrap().into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     };
     state

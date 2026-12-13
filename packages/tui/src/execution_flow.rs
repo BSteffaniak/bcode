@@ -66,6 +66,7 @@ pub fn managed_start_call(
                 working_directory,
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
         },
     })

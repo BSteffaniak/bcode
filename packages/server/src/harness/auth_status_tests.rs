@@ -126,6 +126,7 @@ async fn retained_status_fixture(
             working_directory: root.to_str().unwrap().into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     };
     sessions

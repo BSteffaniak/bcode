@@ -1117,6 +1117,7 @@ mod tests {
             working_directory: "/work".into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }
     }
 

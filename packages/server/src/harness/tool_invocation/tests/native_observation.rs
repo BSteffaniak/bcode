@@ -176,6 +176,7 @@ pub(super) fn opening_request(
             working_directory: directory.to_str().unwrap().into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     }
 }

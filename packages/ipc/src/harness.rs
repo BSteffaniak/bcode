@@ -540,6 +540,7 @@ mod execution_contract_tests {
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             },
             parent_session_id: None,
         };

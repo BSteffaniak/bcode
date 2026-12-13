@@ -685,6 +685,12 @@ pub struct PluginManifest {
     /// agent can decide the native agent's permission requests.
     #[serde(default)]
     pub native_tools: Vec<NativeToolPolicyDeclaration>,
+    /// Managed-tool bridge metadata (`[managed_tools]`) declared by a harness plugin.
+    #[serde(
+        default,
+        skip_serializing_if = "ManagedToolsManifestDeclaration::is_empty"
+    )]
+    pub managed_tools: ManagedToolsManifestDeclaration,
     #[serde(default)]
     pub workflow_templates: Vec<WorkflowTemplateContribution>,
     #[serde(default)]
@@ -727,6 +733,26 @@ pub enum NativeToolOperation {
     Web,
     /// Reads nothing outside the conversation and changes nothing.
     ReadOnly,
+}
+
+/// Manifest declaration describing how a harness plugin bridges Bcode-managed tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedToolsManifestDeclaration {
+    /// Optional native tool name prefix used by the harness when invoking bridged tools.
+    #[serde(default)]
+    pub bridge_tool_prefix: Option<String>,
+    /// Canonical Bcode tool names already covered by this harness's native tools.
+    #[serde(default)]
+    pub covered_tools: Vec<String>,
+}
+
+impl ManagedToolsManifestDeclaration {
+    /// Whether no managed-tool bridge metadata is declared.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.bridge_tool_prefix.is_none() && self.covered_tools.is_empty()
+    }
 }
 
 /// Visual adapter capability declared by a plugin manifest.
@@ -7560,6 +7586,7 @@ library = "libauth_test.dylib"
             keymap_actions: Vec::new(),
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
+            managed_tools: ManagedToolsManifestDeclaration::default(),
             workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             config: Some(PluginManifestConfig {
@@ -7606,6 +7633,7 @@ library = "libauth_test.dylib"
             keymap_actions: Vec::new(),
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
+            managed_tools: ManagedToolsManifestDeclaration::default(),
             workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             config: Some(PluginManifestConfig {
@@ -12063,6 +12091,7 @@ library = "libexample_plugin.dylib"
                 keymap_actions: Vec::new(),
                 command_contributions: Vec::new(),
                 native_tools: Vec::new(),
+                managed_tools: ManagedToolsManifestDeclaration::default(),
                 workflow_templates: Vec::new(),
                 event_subscriptions: Vec::new(),
                 concurrency: PluginConcurrencyConfig::Exclusive,
@@ -12831,6 +12860,7 @@ library = "libexample_plugin.dylib"
             keymap_actions: Vec::new(),
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
+            managed_tools: ManagedToolsManifestDeclaration::default(),
             workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             concurrency: PluginConcurrencyConfig::Exclusive,
@@ -13030,5 +13060,40 @@ mod sensitive_credential_tests {
         );
         assert!(output.iter().all(|byte| *byte == 0));
         assert_eq!(ordinary_count.get(), 0);
+    }
+
+    #[test]
+    fn plugin_manifest_decodes_managed_tools_declaration_and_defaults_empty() {
+        let base = r#"
+id = "bcode.test-harness"
+name = "Test Harness"
+version = "0.1.0"
+
+[runtime]
+type = "native"
+abi_version = 1
+library = "libtest.so"
+"#;
+        let default_manifest: PluginManifest = toml::from_str(base).expect("base manifest parses");
+        assert!(default_manifest.managed_tools.is_empty());
+        assert_eq!(default_manifest.managed_tools.bridge_tool_prefix, None);
+        assert_eq!(
+            default_manifest.managed_tools.covered_tools,
+            Vec::<String>::new()
+        );
+
+        let with_bridge = format!(
+            "{base}\n[managed_tools]\nbridge_tool_prefix = \"mcp__bcode-tools__\"\ncovered_tools = [\"read\", \"shell\"]\n"
+        );
+        let parsed: PluginManifest = toml::from_str(&with_bridge).expect("bridge manifest parses");
+        assert!(!parsed.managed_tools.is_empty());
+        assert_eq!(
+            parsed.managed_tools.bridge_tool_prefix.as_deref(),
+            Some("mcp__bcode-tools__")
+        );
+        assert_eq!(parsed.managed_tools.covered_tools, vec!["read", "shell"]);
+
+        let bad_field = format!("{base}\n[managed_tools]\nunknown = true\n");
+        assert!(toml::from_str::<PluginManifest>(&bad_field).is_err());
     }
 }

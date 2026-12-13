@@ -29,6 +29,7 @@ fn request() -> HarnessRequest {
             working_directory: "/workspace".into(),
             resume: None,
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }),
     }
 }

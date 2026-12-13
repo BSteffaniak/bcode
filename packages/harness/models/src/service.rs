@@ -126,6 +126,57 @@ pub struct HarnessOpenRequest {
     /// required for activation, responses and revocation under current ownership.
     #[serde(default)]
     pub parent_assistance: Option<HarnessAssistanceGrant>,
+    /// Non-authoritative bridged Bcode tool advertisements for this session.
+    ///
+    /// Carries zero execution authority; actual discovery, authorization, and dispatch
+    /// remain gated by the host-admitted `bcode.harness.tool-queue/v1` endpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bridged_tools: Vec<crate::ManagedToolAdvertisement>,
+}
+
+impl HarnessOpenRequest {
+    /// Validate bounded open-request shape, identities, and bridged tool advertisements.
+    ///
+    /// Does not verify instance-specific ownership of `resume`; use [`validate_open_request`]
+    /// when validating against a concrete [`HarnessInstance`].
+    ///
+    /// # Errors
+    /// * Returns [`HarnessContractError::InvalidIdentity`] for malformed identifiers.
+    /// * Returns [`HarnessContractError::BoundsExceeded`] when text, advertisement count,
+    ///   or total wire size exceeds contract bounds.
+    /// * Returns [`HarnessContractError::InvalidShape`] for zero generation, blank working
+    ///   directory, invalid advertisements, or duplicate canonical/wire tool names.
+    /// * Returns [`HarnessContractError::WrongOwner`] or
+    ///   [`HarnessContractError::StaleGeneration`] when `resume` or `parent_assistance`
+    ///   conflicts with this open request.
+    pub fn validate(&self) -> Result<(), HarnessContractError> {
+        id(&self.open_id)?;
+        id(&self.session_id)?;
+        text(&self.working_directory)?;
+        if self.generation == 0 || self.working_directory.trim().is_empty() {
+            return Err(HarnessContractError::InvalidShape);
+        }
+        if let Some(binding) = &self.resume {
+            binding.validate_owner(&self.session_id, self.generation)?;
+        }
+        if let Some(grant) = &self.parent_assistance {
+            grant.validate_for(self)?;
+        }
+        if self.bridged_tools.len() > crate::MAX_BRIDGED_TOOL_ADVERTISEMENTS {
+            return Err(HarnessContractError::BoundsExceeded);
+        }
+        let mut seen_canonical = std::collections::BTreeSet::new();
+        let mut seen_wire = std::collections::BTreeSet::new();
+        for tool in &self.bridged_tools {
+            tool.validate()?;
+            if !seen_canonical.insert(tool.canonical_name.as_str())
+                || !seen_wire.insert(tool.wire_name.as_str())
+            {
+                return Err(HarnessContractError::InvalidShape);
+            }
+        }
+        wire(self, MAX_HARNESS_WIRE_BYTES)
+    }
 }
 /// Bounded observation page request. A cursor is opaque, not evidence of retention.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -707,20 +758,11 @@ pub fn validate_open_request(
     value: &HarnessOpenRequest,
     instance: &HarnessInstance,
 ) -> Result<(), HarnessContractError> {
-    id(&value.open_id)?;
-    id(&value.session_id)?;
-    text(&value.working_directory)?;
-    if value.generation == 0 || value.working_directory.trim().is_empty() {
-        return Err(HarnessContractError::InvalidShape);
-    }
-    if let Some(binding) = &value.resume {
-        binding.validate_owner(&value.session_id, value.generation)?;
-        if binding.instance_id != instance.instance_id {
-            return Err(HarnessContractError::WrongOwner);
-        }
-    }
-    if let Some(grant) = &value.parent_assistance {
-        grant.validate_for(value)?;
+    value.validate()?;
+    if let Some(binding) = &value.resume
+        && binding.instance_id != instance.instance_id
+    {
+        return Err(HarnessContractError::WrongOwner);
     }
     Ok(())
 }

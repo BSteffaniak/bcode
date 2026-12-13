@@ -122,6 +122,7 @@ impl OpenOptions {
                     working_directory,
                     resume: None,
                     parent_assistance: None,
+                    bridged_tools: Vec::new(),
                 }),
             },
             parent_session_id: self.parent.map(|id| id.to_string()),

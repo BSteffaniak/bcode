@@ -47,6 +47,7 @@ env = "BCODE_MANAGED_CATALOG_OPEN_UNSET_CREDENTIAL_714B"
                 working_directory: directory.path().to_str().unwrap().into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
         },
         parent_session_id: None,

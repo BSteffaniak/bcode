@@ -2141,6 +2141,7 @@ fn recovery_intent(
             .to_owned(),
         resume: Some(binding),
         parent_assistance: None,
+        bridged_tools: Vec::new(),
     };
     let request = bcode_harness_models::HarnessRequest {
         schema_version: 1,
@@ -2340,6 +2341,7 @@ mod recovery_route_tests {
                 working_directory: "/workspace".into(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             },
         };
         assert!(
@@ -2418,6 +2420,7 @@ mod recovery_route_tests {
             working_directory: "/workspace".into(),
             resume: Some(binding),
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         };
         let request = NativeRecoveryRequest {
             schema_version: 1,

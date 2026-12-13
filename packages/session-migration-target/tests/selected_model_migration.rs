@@ -399,6 +399,7 @@ fn selected_request(session: SessionId, root: &Path) -> HarnessModelsRequest {
                 working_directory: root.to_string_lossy().into_owned(),
                 resume: None,
                 parent_assistance: None,
+                bridged_tools: Vec::new(),
             }),
             selection: HarnessModelSelection {
                 model_id: "synthetic-exact-choice".into(),

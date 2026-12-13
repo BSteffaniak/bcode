@@ -213,6 +213,7 @@ mod tests {
                 generation,
             }),
             parent_assistance: None,
+            bridged_tools: Vec::new(),
         }
     }
 

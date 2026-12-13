@@ -322,6 +322,7 @@ fn assistance_open() -> HarnessOpenRequest {
             parent_generation: 3,
             scope: "Ask the admitted parent for implementation guidance".into(),
         }),
+        bridged_tools: Vec::new(),
     }
 }
 

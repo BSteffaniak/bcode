@@ -5680,6 +5680,7 @@ mod migration_key_tests {
                             working_directory: "/tmp".into(),
                             resume: Some(binding),
                             parent_assistance: None,
+                            bridged_tools: Vec::new(),
                         },
                     ),
                 },
@@ -5769,6 +5770,7 @@ mod migration_key_tests {
                     working_directory: "/tmp".into(),
                     resume: None,
                     parent_assistance: None,
+                    bridged_tools: Vec::new(),
                 }),
                 selection: bcode_harness_models::HarnessModelSelection {
                     model_id: model.into(),
