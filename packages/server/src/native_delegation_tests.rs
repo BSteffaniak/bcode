@@ -14,7 +14,7 @@ use bcode_session_models::{SessionChildCreateRequest, SessionSpawnRequest, TurnP
 const PLUGIN: &str = "bcode.harness";
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     state: Arc<ServerState>,
     parent: SessionSummary,
     cancel_state: TurnCancelState,
@@ -31,7 +31,7 @@ impl Fixture {
             .await
             .unwrap();
         Self {
-            _root: root,
+            root,
             state,
             parent,
             cancel_state: TurnCancelState::default(),
@@ -617,4 +617,358 @@ async fn many_parallel_delegations_all_spawn_their_children() {
         }
     }
     assert_eq!(children.len(), PARALLEL);
+}
+
+async fn set_slow_fake_turns(state: &ServerState, session_id: SessionId, delay_ms: u64) {
+    let mut settings = BTreeMap::new();
+    settings.insert("fake_turn_delay_ms".into(), delay_ms.to_string());
+    state.session_model_selections.lock().await.insert(
+        session_id,
+        SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: Some("fake-echo".into()),
+            provider_context: bcode_model::ProviderRequestContext {
+                settings,
+                ..bcode_model::ProviderRequestContext::default()
+            },
+            ..SessionModelSelection::default()
+        },
+    );
+}
+
+async fn delegate_with_invocation_id(
+    fixture: &Fixture,
+    parent_id: SessionId,
+    invocation_id: &str,
+    request: NativeDelegateRequest,
+) -> ToolInvocationServiceResolution {
+    native_delegation::invocation(
+        &fixture.state,
+        native_delegation::Caller {
+            session_id: parent_id,
+            plugin_id: PLUGIN,
+            invocation_id,
+            cancel_state: &fixture.cancel_state,
+        },
+        bcode_tool::ToolInvocationServiceRequest {
+            request_id: invocation_id.to_owned(),
+            invocation_id: invocation_id.to_owned(),
+            route_id: Some(NATIVE_DELEGATION_INTERFACE_ID.into()),
+            interface_id: NATIVE_DELEGATION_INTERFACE_ID.into(),
+            operation: NATIVE_DELEGATION_DELEGATE_OPERATION.into(),
+            payload: serde_json::to_value(request).unwrap(),
+        },
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_delegations_respect_max_active_children() {
+    const PARALLEL: usize = 12;
+    const MAX_ACTIVE: u32 = 3;
+
+    let fixture = Arc::new(Fixture::new().await);
+    set_slow_fake_turns(&fixture.state, fixture.parent.id, 1_500).await;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(PARALLEL));
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..PARALLEL {
+        let fixture = Arc::clone(&fixture);
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            let invocation_id = format!("call-limit-{index}");
+            let mut request = delegate_request(SessionId::new());
+            request.limits.max_active_children = MAX_ACTIVE;
+            let child_id = request.child_id;
+            barrier.wait().await;
+            let resolution =
+                delegate_with_invocation_id(&fixture, fixture.parent.id, &invocation_id, request)
+                    .await;
+            (child_id, resolution)
+        });
+    }
+
+    let mut admitted = BTreeSet::new();
+    let mut exhausted = 0_usize;
+    while let Some(joined) = tasks.join_next().await {
+        let (child_id, resolution) = joined.unwrap();
+        match resolution {
+            ToolInvocationServiceResolution::Responded { payload } => {
+                let response: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
+                assert_eq!(response.child.session_id, child_id);
+                assert!(!response.reused);
+                assert!(admitted.insert(child_id));
+            }
+            ToolInvocationServiceResolution::Failed { code, .. } => {
+                assert_eq!(code, "native_delegation_active_children_exhausted");
+                exhausted += 1;
+            }
+            other => panic!("unexpected delegation resolution for {child_id}: {other:?}"),
+        }
+    }
+
+    assert_eq!(admitted.len(), usize::try_from(MAX_ACTIVE).unwrap());
+    assert_eq!(exhausted, PARALLEL - usize::try_from(MAX_ACTIVE).unwrap());
+    assert!(fixture.state.delegation_reservations.is_empty());
+    assert!(
+        !fixture
+            .state
+            .delegation_reservations
+            .has_parent_lock(fixture.parent.id)
+    );
+
+    let persisted = fixture
+        .state
+        .sessions
+        .query_child_sessions(bcode_session_models::SessionChildQuery {
+            parent_id: fixture.parent.id,
+            after: None,
+            limit: 64,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        persisted.children.len(),
+        usize::try_from(MAX_ACTIVE).unwrap()
+    );
+
+    // Once the admitted children settle, slots free up and another delegation succeeds.
+    let settled: NativeSummariesResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_WAIT_OPERATION,
+            serde_json::json!({
+                "session_ids": admitted.iter().copied().collect::<Vec<_>>(),
+                "until": NativeWaitUntil::All,
+                "timeout_ms": 30_000,
+            }),
+        )
+        .await;
+    assert!(!settled.timed_out, "{settled:?}");
+
+    let mut next_request = delegate_request(SessionId::new());
+    next_request.limits.max_active_children = MAX_ACTIVE;
+    let next_id = next_request.child_id;
+    let next: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(next_request).unwrap(),
+        )
+        .await;
+    assert_eq!(next.child.session_id, next_id);
+    assert!(fixture.state.delegation_reservations.is_empty());
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_and_cancelled_delegations_release_reserved_slots() {
+    let fixture = Arc::new(Fixture::new().await);
+
+    // 1. Spawn failure after reservation releases the slot.
+    let mut bad_dir_request = delegate_request(SessionId::new());
+    bad_dir_request.limits.max_active_children = 1;
+    bad_dir_request.working_directory = Some(fixture.root.path().join("does-not-exist"));
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(bad_dir_request).unwrap(),
+            )
+            .await,
+        "native_delegation_spawn_failed"
+    );
+    assert!(fixture.state.delegation_reservations.is_empty());
+
+    // 2. Post-reservation preparation failure (unknown agent) releases the slot.
+    let mut unknown_agent = delegate_request(SessionId::new());
+    unknown_agent.limits.max_active_children = 1;
+    unknown_agent.agent = Some("nonexistent-delegation-agent".into());
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(unknown_agent).unwrap(),
+            )
+            .await,
+        "native_delegation_unknown_agent"
+    );
+    assert!(fixture.state.delegation_reservations.is_empty());
+
+    // 3. Holding an in-flight reservation blocks new children until dropped (cancellation/unwind).
+    let reserved_child = SessionId::new();
+    let guard = fixture
+        .state
+        .delegation_reservations
+        .reserve_for_test(fixture.parent.id, reserved_child);
+    let mut blocked = delegate_request(SessionId::new());
+    blocked.limits.max_active_children = 1;
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(&blocked).unwrap(),
+            )
+            .await,
+        "native_delegation_active_children_exhausted"
+    );
+    drop(guard);
+    assert!(fixture.state.delegation_reservations.is_empty());
+
+    // 4. Aborting a delegation task while waiting on the parent lock cleans up without leaking.
+    let parent_lock = fixture
+        .state
+        .delegation_reservations
+        .parent_lock_for_test(fixture.parent.id);
+    let locked = parent_lock.lock().await;
+    let fixture_for_abort = Arc::clone(&fixture);
+    let aborted_task = tokio::spawn(async move {
+        let mut req = delegate_request(SessionId::new());
+        req.limits.max_active_children = 1;
+        fixture_for_abort
+            .call(
+                fixture_for_abort.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(req).unwrap(),
+            )
+            .await
+    });
+    tokio::task::yield_now().await;
+    aborted_task.abort();
+    let _ = aborted_task.await;
+    drop(locked);
+    drop(parent_lock);
+    assert!(fixture.state.delegation_reservations.is_empty());
+    assert!(
+        !fixture
+            .state
+            .delegation_reservations
+            .has_parent_lock(fixture.parent.id)
+    );
+
+    // After all failures and cancellations, a subsequent delegation with max_active_children = 1 succeeds.
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(blocked).unwrap(),
+        )
+        .await;
+    assert!(!admitted.reused);
+    assert!(fixture.state.delegation_reservations.is_empty());
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retrying_existing_child_reconciles_without_double_counting() {
+    let fixture = Arc::new(Fixture::new().await);
+    set_slow_fake_turns(&fixture.state, fixture.parent.id, 1_500).await;
+
+    // 1. Persisted active child reconciles on retry under max_active_children = 1, while distinct
+    // children are rejected.
+    let child_id = SessionId::new();
+    let mut first = delegate_request(child_id);
+    first.limits.max_active_children = 1;
+    let first_payload = serde_json::to_value(&first).unwrap();
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            first_payload.clone(),
+        )
+        .await;
+    assert_eq!(admitted.child.session_id, child_id);
+    assert!(!admitted.reused);
+
+    let mut other = delegate_request(SessionId::new());
+    other.limits.max_active_children = 1;
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(&other).unwrap(),
+            )
+            .await,
+        "native_delegation_active_children_exhausted"
+    );
+
+    let retried: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            first_payload,
+        )
+        .await;
+    assert_eq!(retried.child.session_id, child_id);
+    assert!(retried.reused);
+
+    // 2. When a child is both persisted active and reserved in flight, union counting counts it
+    // once (not twice), so a second child is admitted under max_active_children = 2.
+    let overlapping_guard = fixture
+        .state
+        .delegation_reservations
+        .reserve_for_test(fixture.parent.id, child_id);
+    let mut second = delegate_request(SessionId::new());
+    second.limits.max_active_children = 2;
+    let second_id = second.child_id;
+    let second_admitted: NativeAdmissionResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(second).unwrap(),
+        )
+        .await;
+    assert_eq!(second_admitted.child.session_id, second_id);
+    drop(overlapping_guard);
+
+    // 3. Concurrent identical retries for the same fresh child_id under max_active_children = 1
+    // both reconcile without double-counting the child against itself.
+    let fresh_parent = fixture
+        .state
+        .sessions
+        .create_session(
+            Some("retry-parent".into()),
+            std::env::current_dir().unwrap(),
+        )
+        .await
+        .unwrap();
+    set_slow_fake_turns(&fixture.state, fresh_parent.id, 1_500).await;
+
+    let shared_child_id = SessionId::new();
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..2 {
+        let fixture = Arc::clone(&fixture);
+        let barrier = Arc::clone(&barrier);
+        tasks.spawn(async move {
+            let mut request = delegate_request(shared_child_id);
+            request.limits.max_active_children = 1;
+            barrier.wait().await;
+            fixture
+                .call(
+                    fresh_parent.id,
+                    NATIVE_DELEGATION_DELEGATE_OPERATION,
+                    serde_json::to_value(request).unwrap(),
+                )
+                .await
+        });
+    }
+    let mut responses = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        match joined.unwrap() {
+            ToolInvocationServiceResolution::Responded { payload } => {
+                let response: NativeAdmissionResponse = serde_json::from_value(payload).unwrap();
+                assert_eq!(response.child.session_id, shared_child_id);
+                responses.push(response);
+            }
+            other => panic!("concurrent identical retry failed: {other:?}"),
+        }
+    }
+    assert_eq!(responses.len(), 2);
+    assert!(fixture.state.delegation_reservations.is_empty());
+    drop(fixture);
 }

@@ -19,8 +19,8 @@
 //! * **Bounded reads.** Summaries read activity, one creation event and a bounded history tail;
 //!   they never replay a child's history.
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use bcode_session_models::delegation::{
@@ -57,6 +57,170 @@ const MAX_CANCEL_SCAN_PAGES: usize = 2;
 const MAX_CONTEXT_CHILDREN: usize = 16;
 const MAX_CONTEXT_DEPTH_WALK: u32 = 256;
 const WAIT_POLL: Duration = Duration::from_secs(2);
+
+/// Per-parent in-flight delegation slot reservations.
+///
+/// Serializes the bounded active-children check and slot insertion per parent so parallel
+/// `delegate` calls cannot collectively exceed `max_active_children`, while allowing admitted
+/// children to spawn concurrently.
+#[derive(Debug, Default)]
+pub struct DelegationReservations {
+    parent_locks: StdMutex<BTreeMap<SessionId, Weak<tokio::sync::Mutex<()>>>>,
+    in_flight: StdMutex<BTreeMap<SessionId, BTreeMap<SessionId, usize>>>,
+}
+
+impl DelegationReservations {
+    /// Acquire a handle to `parent`'s admission lock without holding it yet.
+    fn parent_lock(&self, parent: SessionId) -> ParentLockHandle<'_> {
+        let mut locks = self
+            .parent_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let lock = locks
+            .get(&parent)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(parent, Arc::downgrade(&lock));
+                lock
+            });
+        drop(locks);
+        ParentLockHandle {
+            reservations: self,
+            parent,
+            lock,
+        }
+    }
+
+    /// Distinct child identities currently reserved in flight for `parent`.
+    fn reserved_for(&self, parent: SessionId) -> BTreeSet<SessionId> {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&parent)
+            .map(|children| children.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Record an in-flight reservation for `(parent, child)` until the returned guard drops.
+    fn reserve(&self, parent: SessionId, child: SessionId) -> DelegationReservationGuard<'_> {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = in_flight
+            .entry(parent)
+            .or_default()
+            .entry(child)
+            .or_insert(0);
+        *count = count.saturating_add(1);
+        drop(in_flight);
+        DelegationReservationGuard {
+            reservations: self,
+            parent,
+            child,
+        }
+    }
+
+    /// Release one in-flight reservation for `(parent, child)`.
+    fn release(&self, parent: SessionId, child: SessionId) {
+        let mut in_flight = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remove_parent = in_flight.get_mut(&parent).is_some_and(|children| {
+            if let Some(count) = children.get_mut(&child) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    children.remove(&child);
+                }
+            }
+            children.is_empty()
+        });
+        if remove_parent {
+            in_flight.remove(&parent);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn has_parent_lock(&self, parent: SessionId) -> bool {
+        self.parent_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&parent)
+    }
+
+    #[cfg(test)]
+    pub fn reserve_for_test(
+        &self,
+        parent: SessionId,
+        child: SessionId,
+    ) -> DelegationReservationGuard<'_> {
+        self.reserve(parent, child)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn parent_lock_for_test(&self, parent: SessionId) -> ParentLockHandle<'_> {
+        self.parent_lock(parent)
+    }
+}
+
+/// Keeps a parent's admission mutex alive for one check-and-reserve call and prunes dead entries
+/// from the lock table on drop.
+pub struct ParentLockHandle<'a> {
+    reservations: &'a DelegationReservations,
+    parent: SessionId,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl ParentLockHandle<'_> {
+    /// Lock `parent`'s admission mutex.
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+}
+
+impl Drop for ParentLockHandle<'_> {
+    fn drop(&mut self) {
+        let mut locks = self
+            .reservations
+            .parent_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if Arc::strong_count(&self.lock) == 1
+            && locks
+                .get(&self.parent)
+                .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(&self.lock)))
+        {
+            locks.remove(&self.parent);
+        }
+    }
+}
+
+/// RAII guard holding one in-flight delegation slot reservation for `(parent, child)`.
+#[must_use = "dropping the reservation guard releases the reserved delegation slot"]
+pub struct DelegationReservationGuard<'a> {
+    reservations: &'a DelegationReservations,
+    parent: SessionId,
+    child: SessionId,
+}
+
+impl Drop for DelegationReservationGuard<'_> {
+    fn drop(&mut self) {
+        self.reservations.release(self.parent, self.child);
+    }
+}
 
 /// A typed operation failure returned to the invoking plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -426,14 +590,20 @@ fn is_active(states: &[SessionActivityState]) -> bool {
     })
 }
 
-/// Count active direct children of `parent`, stopping once `bound` is reached.
+/// Count active direct children of `parent` together with in-flight reservations, stopping once
+/// `bound` is reached.
 async fn active_children(
     state: &ServerState,
     parent: SessionId,
     excluding: SessionId,
     bound: u32,
 ) -> Result<u32, Failure> {
-    let mut active = 0_u32;
+    let mut active = state.delegation_reservations.reserved_for(parent);
+    active.remove(&excluding);
+    let bound_usize = usize::try_from(bound).unwrap_or(usize::MAX);
+    if active.len() >= bound_usize {
+        return Ok(u32::try_from(active.len()).unwrap_or(u32::MAX));
+    }
     let mut after = None;
     for _ in 0..MAX_CHILD_PAGES {
         let page = crate::session_operations::activity(
@@ -447,29 +617,30 @@ async fn active_children(
         )
         .await
         .map_err(|error| session_failure(&error))?;
-        active = active.saturating_add(
-            u32::try_from(
-                page.descendants
-                    .iter()
-                    .filter(|child| child.session_id != excluding && is_active(&child.states))
-                    .count(),
-            )
-            .unwrap_or(u32::MAX),
-        );
-        if active >= bound || page.next_after.is_none() {
+        for child in page
+            .descendants
+            .iter()
+            .filter(|child| child.session_id != excluding && is_active(&child.states))
+        {
+            active.insert(child.session_id);
+            if active.len() >= bound_usize {
+                return Ok(u32::try_from(active.len()).unwrap_or(u32::MAX));
+            }
+        }
+        if page.next_after.is_none() {
             break;
         }
         after = page.next_after;
     }
-    Ok(active)
+    Ok(u32::try_from(active.len()).unwrap_or(u32::MAX))
 }
 
-async fn enforce_limits(
-    state: &ServerState,
+async fn enforce_limits<'a>(
+    state: &'a ServerState,
     parent: &SessionSummary,
     child_id: SessionId,
     limits: NativeDelegationLimits,
-) -> Result<(), Failure> {
+) -> Result<DelegationReservationGuard<'a>, Failure> {
     if let Some(max_depth) = limits.max_depth {
         // The child sits one level below the parent.
         let parent_bound = max_depth.saturating_sub(1);
@@ -480,6 +651,8 @@ async fn enforce_limits(
             ));
         }
     }
+    let parent_lock = state.delegation_reservations.parent_lock(parent.id);
+    let lock_guard = parent_lock.lock().await;
     let active = active_children(state, parent.id, child_id, limits.max_active_children).await?;
     if active >= limits.max_active_children {
         return Err(Failure::new(
@@ -490,7 +663,9 @@ async fn enforce_limits(
             ),
         ));
     }
-    Ok(())
+    let reservation = state.delegation_reservations.reserve(parent.id, child_id);
+    drop(lock_guard);
+    Ok(reservation)
 }
 
 fn register_turn_dependent(
@@ -649,9 +824,11 @@ async fn delegate(
         .await
         .ok()
         .flatten();
-    if existing.is_none() {
-        enforce_limits(state, &parent, input.child_id, input.limits).await?;
-    }
+    let _reservation = if existing.is_none() {
+        Some(enforce_limits(state, &parent, input.child_id, input.limits).await?)
+    } else {
+        None
+    };
     let turn = delegating_turn(state, caller).await;
     let intent = SessionDelegationIntent {
         version: SESSION_DELEGATION_INTENT_VERSION,
@@ -1368,5 +1545,45 @@ mod tests {
             NativeWaitUntil::Any,
             &[summary(NativeChildStatus::Running)]
         ));
+    }
+
+    #[tokio::test]
+    async fn reservation_guards_deduplicate_refcount_and_prune_parent_locks() {
+        let reservations = DelegationReservations::default();
+        let parent = SessionId::new();
+        let child_a = SessionId::new();
+        let child_b = SessionId::new();
+
+        let guard_a1 = reservations.reserve(parent, child_a);
+        let guard_a2 = reservations.reserve(parent, child_a);
+        let guard_b = reservations.reserve(parent, child_b);
+        assert_eq!(
+            reservations.reserved_for(parent),
+            BTreeSet::from([child_a, child_b])
+        );
+
+        // Dropping one of two guards for the same child keeps its slot reserved.
+        drop(guard_a1);
+        assert_eq!(
+            reservations.reserved_for(parent),
+            BTreeSet::from([child_a, child_b])
+        );
+
+        drop(guard_a2);
+        assert_eq!(reservations.reserved_for(parent), BTreeSet::from([child_b]));
+
+        drop(guard_b);
+        assert!(reservations.is_empty());
+
+        let handle_1 = reservations.parent_lock(parent);
+        let handle_2 = reservations.parent_lock(parent);
+        assert!(reservations.has_parent_lock(parent));
+        let locked = handle_1.lock().await;
+        drop(locked);
+        drop(handle_1);
+        // Second handle still keeps the lock entry alive.
+        assert!(reservations.has_parent_lock(parent));
+        drop(handle_2);
+        assert!(!reservations.has_parent_lock(parent));
     }
 }

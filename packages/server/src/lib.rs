@@ -631,6 +631,9 @@ pub struct ServerState {
     /// creation intent remains authoritative; this only avoids scanning. See
     /// [`native_delegation::cancel_turn_dependents`].
     delegated_turn_dependents: StdMutex<BTreeMap<(SessionId, String), BTreeSet<SessionId>>>,
+    /// Per-parent in-flight native delegation slot reservations, synchronizing `max_active_children`
+    /// enforcement across concurrent `delegate` calls. See [`native_delegation`].
+    delegation_reservations: native_delegation::DelegationReservations,
     pending_tool_exchanges: Mutex<BTreeMap<String, PendingToolExchange>>,
     recovered_interaction_owners:
         Mutex<BTreeMap<(SessionId, String), Arc<durable_interaction::RecoveredTurnBinding>>>,
@@ -2890,6 +2893,7 @@ impl ServerState {
             session_permission_modes: StdMutex::default(),
             delegated_inherit_children: StdMutex::default(),
             delegated_turn_dependents: StdMutex::default(),
+            delegation_reservations: native_delegation::DelegationReservations::default(),
             pending_tool_exchanges: Mutex::default(),
             recovered_interaction_owners: Mutex::default(),
             interaction_controllers: Mutex::default(),
