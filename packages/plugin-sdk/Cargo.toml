@@ -41,6 +41,11 @@ toml = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
 zeroize = { workspace = true }
 
+# Hosts linking the SDK drive plugin IO and timers on Tokio. In a packaged dylib, BMUX
+# supplies the injected Switchy backend; enabling Tokio there would override it.
+[target.'cfg(not(bmux_plugin_dylib))'.dependencies]
+switchy = { workspace = true, features = ["async-tokio"] }
+
 [dev-dependencies]
 bcode_plugin_sdk = { path = ".", features = ["tui"] }
 tempfile         = { workspace = true }
