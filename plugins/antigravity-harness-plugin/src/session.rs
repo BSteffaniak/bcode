@@ -408,7 +408,7 @@ impl AcpSession {
             session_id: submission.session_id.clone(),
             generation: submission.generation,
             state: HarnessDeliveryState::DeliveryAttempted,
-            native_request_id: Some(format!("acp-rpc-{rpc_id}")),
+            native_request_id: Some(self.frame_id(rpc_id)),
         };
         if self.submissions.len() >= MAX_RETAINED_SUBMISSIONS {
             self.submissions.pop_first();
@@ -1014,7 +1014,7 @@ impl AcpSession {
             self.push_observation(flushed, Vec::new());
         }
 
-        let frame_id = format!("acp-rpc-{id}");
+        let frame_id = self.frame_id(id);
         if let Some(err) = message.get("error") {
             let code = classify_acp_error(err);
             self.push_observation(
@@ -1280,6 +1280,15 @@ impl AcpSession {
                 Vec::new(),
             );
         }
+    }
+
+    /// Native correlation for one ACP request of this connection. JSON-RPC ids restart with
+    /// every `agy` process, and a resumed session's first prompt reuses the same id, so the id
+    /// is scoped by ownership generation (as observation ids are): canonical storage treats a
+    /// native correlation as one native turn for the whole session and refuses a second
+    /// generation's result for it.
+    fn frame_id(&self, rpc_id: u64) -> String {
+        format!("acp-rpc-{}-{rpc_id}", self.binding.generation)
     }
 
     fn push_observation(&mut self, kind: HarnessObservationKind, native_correlations: Vec<String>) {

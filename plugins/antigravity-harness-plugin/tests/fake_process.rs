@@ -468,3 +468,78 @@ fn acp_tool_kind_names_native_tools_without_an_explicit_name() {
             if interaction.tool_name.as_deref() == Some("execute")
     )));
 }
+
+/// One completed turn: the receipt's native request and every native correlation its
+/// observations carried, including the turn's result and terminal frame.
+fn completed_turn(
+    session: &mut AcpSession,
+    submission: &HarnessSubmission,
+) -> (String, Vec<String>) {
+    let receipt = session.submit(submission).expect("submit");
+    let observations = drain_until(session, |all| {
+        all.iter().any(|o| {
+            matches!(
+                &o.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { .. }
+                }
+            )
+        })
+    });
+    let terminal_frame = observations.iter().find_map(|o| match &o.kind {
+        HarnessObservationKind::Execution {
+            event:
+                HarnessExecutionEvent::SubmissionTerminal {
+                    native_frame_id, ..
+                },
+        } => native_frame_id.clone(),
+        _ => None,
+    });
+    let request = receipt.native_request_id.expect("native request");
+    assert_eq!(terminal_frame.as_deref(), Some(request.as_str()));
+    assert!(
+        observations
+            .iter()
+            .any(|o| matches!(&o.kind, HarnessObservationKind::Result { .. })
+                && o.native_correlations.contains(&request))
+    );
+    let correlations = observations
+        .into_iter()
+        .flat_map(|o| o.native_correlations)
+        .collect();
+    (request, correlations)
+}
+
+#[test]
+fn a_resumed_session_never_reuses_an_earlier_generations_native_correlation() {
+    // JSON-RPC ids restart with every native process, so the first prompt after a resume has
+    // the same id as an earlier generation's. Canonical storage refuses a second generation's
+    // result for one native correlation, which would leave that turn unrecorded forever.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let mut first =
+        AcpSession::open_with_model(&launch, initial_binding(), false, None).expect("open");
+    let (_, earlier) = completed_turn(&mut first, &submission("sub-1", "hello"));
+    let mut resume_binding = first.binding().clone();
+    let reaped = first.reap_flag();
+    first.send_close();
+    drop(first);
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    resume_binding.generation = 2;
+    let mut resumed =
+        AcpSession::open_with_model(&launch, resume_binding, true, None).expect("resume");
+    let next = HarnessSubmission {
+        generation: 2,
+        ..submission("sub-2", "again")
+    };
+    let (request, later) = completed_turn(&mut resumed, &next);
+    assert!(
+        later
+            .iter()
+            .all(|correlation| !earlier.contains(correlation)),
+        "generation 2 reused {request} from {earlier:?}"
+    );
+}
