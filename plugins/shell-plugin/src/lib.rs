@@ -32,6 +32,8 @@ pub mod shell_run_tui;
 mod shell_summary;
 #[cfg(feature = "native")]
 mod terminal_clean;
+#[cfg(feature = "workflow-step")]
+pub mod workflow_step;
 
 #[cfg(any(feature = "native", feature = "presentation"))]
 mod shell_output;

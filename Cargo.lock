@@ -3922,6 +3922,7 @@ dependencies = [
 name = "bcode_shell_plugin"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "async-trait",
  "bcode_agent_profile",
  "bcode_config",
  "bcode_plugin_models",
@@ -3933,6 +3934,7 @@ dependencies = [
  "bcode_tool",
  "bcode_tool_runtime",
  "bcode_tui_components",
+ "bcode_workflow",
  "bmux_keyboard",
  "bmux_pty",
  "bmux_terminal_grid",
