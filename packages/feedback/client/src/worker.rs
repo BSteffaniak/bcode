@@ -91,6 +91,10 @@ pub async fn run_with_candidates(
         tokio::select! {
             () = &mut stop => return,
             delivered = run_pass(client, &options.holder, fresh, check_started) => {
+                // A worker running inside its daemon must not hold idle connections between
+                // passes: the daemon counts each as an attached client, and attached clients
+                // keep it from an idle-only stop.
+                client.release_idle_connections();
                 if delivered {
                     fresh = false;
                 } else if !clients.is_empty() {
