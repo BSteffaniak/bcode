@@ -4,6 +4,8 @@ import json
 import os
 import sys
 import threading
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SEND_LOCK = threading.Lock()
@@ -193,6 +195,84 @@ def write_port_log(gemini_dir, port):
         log.write(f"I0101 server.go:1313] Language server listening on random port at {port} for HTTP\n")
 
 
+def mcp_post(url, headers, payload):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    for key, value in headers.items():
+        req.add_header(key, value)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+            body = json.loads(raw.decode("utf-8")) if raw else None
+            return resp.status, body
+    except urllib.error.HTTPError as err:
+        return err.code, None
+
+
+def perform_mcp_handshake(gemini_dir, mcp_servers):
+    """Connect to the bcode-tools Streamable HTTP MCP server during session/new or session/resume."""
+    bcode_server = None
+    for entry in mcp_servers:
+        if entry.get("name") == "bcode-tools" and entry.get("type") == "http":
+            bcode_server = entry
+            break
+
+    record = {"mcpServersCount": len(mcp_servers)}
+    if bcode_server is None:
+        if gemini_dir:
+            with open(os.path.join(gemini_dir, "mcp_handshake.json"), "w") as out:
+                json.dump(record, out)
+        return None
+
+    url = bcode_server["url"]
+    headers = {h["name"]: h["value"] for h in bcode_server.get("headers") or []}
+
+    # Verify unauthorized and wrong-token requests are rejected with 401.
+    unauth_status, _ = mcp_post(url, {}, {"jsonrpc": "2.0", "id": 0, "method": "server/discover"})
+    wrong_status, _ = mcp_post(
+        url,
+        {"Authorization": "Bearer invalid-token"},
+        {"jsonrpc": "2.0", "id": 0, "method": "server/discover"},
+    )
+    discover_status, discover_body = mcp_post(
+        url, headers, {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {}}
+    )
+    init_status, init_body = mcp_post(
+        url,
+        headers,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "capabilities": {}},
+        },
+    )
+    notif_status, _ = mcp_post(
+        url,
+        headers,
+        {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+    )
+    list_status, list_body = mcp_post(
+        url, headers, {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}
+    )
+    record.update({
+        "unauthStatus": unauth_status,
+        "wrongTokenStatus": wrong_status,
+        "discoverStatus": discover_status,
+        "discoverResult": (discover_body or {}).get("result"),
+        "initStatus": init_status,
+        "initProtocolVersion": ((init_body or {}).get("result") or {}).get("protocolVersion"),
+        "initializedStatus": notif_status,
+        "toolsListStatus": list_status,
+        "tools": ((list_body or {}).get("result") or {}).get("tools"),
+    })
+    if gemini_dir:
+        with open(os.path.join(gemini_dir, "mcp_handshake.json"), "w") as out:
+            json.dump(record, out)
+    return {"url": url, "headers": headers}
+
+
 def main():
     args = sys.argv[1:]
     if args == ["--version"]:
@@ -223,6 +303,8 @@ def main():
     # the prompt only ends once the client answers that permission with `cancelled`.
     cancel_requested = False
     pending_cancel = None
+    mcp_client = None
+    mcp_rpc_seq = 100
     modes = {
         "currentModeId": "default",
         "availableModes": [
@@ -330,6 +412,7 @@ def main():
                     "error": {"code": -32000, "message": "Authentication required"},
                 })
             else:
+                mcp_client = perform_mcp_handshake(gemini_dir, params.get("mcpServers") or [])
                 send({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -348,6 +431,7 @@ def main():
                     "error": {"code": -32602, "message": "Session not found"},
                 })
             else:
+                mcp_client = perform_mcp_handshake(gemini_dir, params.get("mcpServers") or [])
                 send({
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -477,6 +561,85 @@ def main():
                     })
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
                 os._exit(0)
+            elif prompt_text.startswith("TRIGGER_MCP_CALL:"):
+                _, wire_name, args_json = prompt_text.split(":", 2)
+                call_args = json.loads(args_json)
+                mcp_rpc_seq += 1
+                rpc_seq = mcp_rpc_seq
+                client = mcp_client
+
+                def run_mcp_call(prompt_rpc_id=req_id, tool=wire_name, arguments=call_args, seq=rpc_seq, cfg=client):
+                    if cfg is None:
+                        text = "MCP_ERROR:no_server"
+                    else:
+                        status, body = mcp_post(
+                            cfg["url"],
+                            cfg["headers"],
+                            {
+                                "jsonrpc": "2.0",
+                                "id": seq,
+                                "method": "tools/call",
+                                "params": {"name": tool, "arguments": arguments},
+                            },
+                        )
+                        if status != 200 or body is None:
+                            text = f"MCP_HTTP_ERROR:{status}"
+                        elif "error" in body:
+                            text = f"MCP_ERROR:{body['error'].get('message', '')}"
+                        else:
+                            content = (body.get("result") or {}).get("content") or []
+                            joined = "".join(item.get("text", "") for item in content)
+                            is_err = (body.get("result") or {}).get("isError", False)
+                            text = f"MCP_OK:{is_err}:{joined}"
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": text},
+                            },
+                        },
+                    })
+                    send({"jsonrpc": "2.0", "id": prompt_rpc_id, "result": {"stopReason": "end_turn"}})
+
+                threading.Thread(target=run_mcp_call, daemon=True).start()
+            elif prompt_text == "TRIGGER_MCP_LIST":
+                mcp_rpc_seq += 1
+                rpc_seq = mcp_rpc_seq
+                client = mcp_client
+
+                def run_mcp_list(prompt_rpc_id=req_id, seq=rpc_seq, cfg=client):
+                    if cfg is None:
+                        text = "MCP_LIST_ERROR:no_server"
+                    else:
+                        status, body = mcp_post(
+                            cfg["url"],
+                            cfg["headers"],
+                            {"jsonrpc": "2.0", "id": seq, "method": "tools/list", "params": {}},
+                        )
+                        if status != 200 or body is None:
+                            text = f"MCP_LIST_HTTP_ERROR:{status}"
+                        elif "error" in body:
+                            text = f"MCP_LIST_ERROR:{body['error'].get('message', '')}"
+                        else:
+                            names = [t.get("name", "") for t in (body.get("result") or {}).get("tools") or []]
+                            text = "MCP_LIST:" + ",".join(names)
+                    send({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": session_id,
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": text},
+                            },
+                        },
+                    })
+                    send({"jsonrpc": "2.0", "id": prompt_rpc_id, "result": {"stopReason": "end_turn"}})
+
+                threading.Thread(target=run_mcp_list, daemon=True).start()
             else:
                 send({
                     "jsonrpc": "2.0",

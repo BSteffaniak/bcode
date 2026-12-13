@@ -15,6 +15,7 @@ mod retention;
 pub mod session;
 mod subagents;
 mod terminal_auth;
+pub mod tool_bridge;
 pub mod transport;
 
 use bcode_harness_models::{
@@ -57,6 +58,8 @@ const MAX_RETAINED_CONFIGURES: usize = 64;
 const MAX_OWNERS: usize = 32;
 /// Concurrent client-terminal login flows.
 const MAX_TERMINAL_FLOWS: usize = 32;
+/// Maximum retained ephemeral managed-tool queues.
+const MAX_TOOL_QUEUES: usize = 128;
 
 struct Owner {
     instance: HarnessInstance,
@@ -111,6 +114,8 @@ pub(crate) struct PluginState {
     /// Short-TTL cache for `agy models` discovery, keyed by `(executable, config_namespace)`.
     cached_models:
         BTreeMap<(String, String), (Instant, String, Vec<bcode_harness_models::HarnessModel>)>,
+    /// Per-session ephemeral host-issued managed-tool queues (`bcode.harness.tool-queue/v1`).
+    tool_queues: BTreeMap<String, Arc<Mutex<tool_bridge::Queue>>>,
 }
 
 /// What an open request needs after the state lock is released.
@@ -118,7 +123,11 @@ enum OpenPlan {
     /// The exact open already completed.
     Existing(HarnessSessionBinding, Option<String>),
     /// Launch the native session, then call [`PluginState::finish_open`].
-    Spawn(Launch, HarnessSessionBinding),
+    Spawn(
+        Launch,
+        HarnessSessionBinding,
+        Option<Arc<Mutex<tool_bridge::Queue>>>,
+    ),
 }
 
 /// Native plugin service owner. Host must admit/retain mutations and suppress sensitive traces
@@ -141,6 +150,11 @@ impl RustPlugin for AntigravityHarnessPlugin {
 impl ConcurrentRustPlugin for AntigravityHarnessPlugin {
     fn deactivate_concurrent(&self) -> Result<(), PluginError> {
         if let Ok(mut state) = self.state.lock() {
+            for queue in std::mem::take(&mut state.tool_queues).into_values() {
+                if let Ok(mut guard) = queue.lock() {
+                    guard.shutdown();
+                }
+            }
             state.owners.clear();
             state.terminal_flows.clear();
             state.cached_inspect.clear();
@@ -302,6 +316,9 @@ impl AntigravityHarnessPlugin {
                 bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID => {
                     return terminal_auth::prepare_login_service(context);
                 }
+                bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID => {
+                    return self.tool_queue_service(context);
+                }
                 _ => {}
             }
         }
@@ -390,6 +407,26 @@ impl AntigravityHarnessPlugin {
         }
     }
 
+    fn tool_queue_service(&self, context: &NativeServiceContext) -> ServiceResponse {
+        use bcode_harness_models::{
+            MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolQueueRequest as Request,
+            ManagedToolQueueResponse as Response,
+        };
+        if context.request.payload.len() > MAX_MANAGED_TOOL_MESSAGE_BYTES {
+            return ServiceResponse::json(&Response::Rejected)
+                .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"));
+        }
+        let result = context
+            .request
+            .payload_json::<Request>()
+            .ok()
+            .filter(|req| req.validate().is_ok() && req.operation() == context.request.operation)
+            .and_then(|req| self.state.lock().ok()?.handle_tool_queue(req))
+            .unwrap_or(Response::Rejected);
+        ServiceResponse::json(&result)
+            .unwrap_or_else(|_| ServiceResponse::error("invalid_request", "Queue rejected"))
+    }
+
     /// Open (or return the completed exact open of) a native session. The native launch runs
     /// with the state lock released; the owner is retained as `opening` meanwhile so identical
     /// retries never spawn twice.
@@ -400,15 +437,16 @@ impl AntigravityHarnessPlugin {
         selection: Option<&bcode_harness_models::HarnessModelSelection>,
     ) -> Result<(HarnessSessionBinding, Option<String>), AcpError> {
         let plan = self.lock()?.prepare_open(instance, open, selection)?;
-        let (launch, binding) = match plan {
+        let (launch, binding, tool_queue) = match plan {
             OpenPlan::Existing(binding, model) => return Ok((binding, model)),
-            OpenPlan::Spawn(launch, binding) => (launch, binding),
+            OpenPlan::Spawn(launch, binding, tool_queue) => (launch, binding, tool_queue),
         };
         let result = AcpSession::open_tracked(
             &launch,
             binding,
             open.resume.is_some(),
             selection.map(|selected| selected.model_id.as_str()),
+            tool_queue,
         );
         self.lock()?.finish_open(open, result)
     }
@@ -504,6 +542,93 @@ impl AntigravityHarnessPlugin {
 }
 
 impl PluginState {
+    fn handle_tool_queue(
+        &mut self,
+        request: bcode_harness_models::ManagedToolQueueRequest,
+    ) -> Option<bcode_harness_models::ManagedToolQueueResponse> {
+        use bcode_harness_models::{
+            ManagedToolQueueRequest as Request, ManagedToolQueueResponse as Response,
+        };
+        let scope = request.scope().clone();
+        match request {
+            Request::Bind { .. } => {
+                if let Some(owner) = self.owners.get(&scope.session_id) {
+                    if owner.released.is_some()
+                        || owner.session.is_none()
+                        || owner.open.generation != scope.generation
+                    {
+                        return None;
+                    }
+                    let current = self.tool_queues.get(&scope.session_id)?;
+                    let bound = {
+                        let mut queue = current.lock().ok()?;
+                        queue.scope() == Some(&scope)
+                            || (queue.scope().is_none() && queue.bind(scope))
+                    };
+                    return bound.then_some(Response::Bound);
+                }
+                let owners = &self.owners;
+                self.tool_queues.retain(|id, queue| {
+                    owners.contains_key(id)
+                        || queue.lock().is_ok_and(|queue| queue.scope().is_some())
+                });
+                if self.tool_queues.len() >= MAX_TOOL_QUEUES {
+                    return None;
+                }
+                let queue = self
+                    .tool_queues
+                    .entry(scope.session_id.clone())
+                    .or_default();
+                let bound = queue.lock().ok()?.bind(scope);
+                bound.then_some(Response::Bound)
+            }
+            Request::Drain { .. } => {
+                if !self.owner_allows_queue_scope(&scope) {
+                    return None;
+                }
+                let requests = self
+                    .tool_queues
+                    .get(&scope.session_id)?
+                    .lock()
+                    .ok()?
+                    .drain(&scope)?;
+                Some(Response::Requests { requests })
+            }
+            Request::Complete { response, .. } => {
+                if !self.owner_allows_queue_scope(&scope) {
+                    return None;
+                }
+                self.tool_queues
+                    .get(&scope.session_id)?
+                    .lock()
+                    .ok()?
+                    .complete(&scope, response)
+                    .ok()?;
+                Some(Response::Completed)
+            }
+            Request::Revoke { .. } => {
+                let revoked = self
+                    .tool_queues
+                    .get(&scope.session_id)?
+                    .lock()
+                    .ok()?
+                    .revoke(&scope);
+                revoked.then_some(Response::Revoked)
+            }
+        }
+    }
+
+    fn owner_allows_queue_scope(
+        &self,
+        scope: &bcode_harness_models::ManagedToolQueueScope,
+    ) -> bool {
+        self.owners.get(&scope.session_id).is_none_or(|owner| {
+            owner.released.is_none()
+                && owner.session.is_some()
+                && owner.open.generation == scope.generation
+        })
+    }
+
     fn has_connected_session(&self, instance: &HarnessInstance) -> bool {
         self.owners.values().any(|owner| {
             owner.instance.executable == instance.executable
@@ -733,7 +858,35 @@ impl PluginState {
         owner.selection = selection.cloned();
         owner.opening = true;
         self.owners.insert(open.session_id.clone(), owner);
-        Ok(OpenPlan::Spawn(launch, binding))
+        let queue = self.prepare_tool_queue(&open.session_id, open.generation, &open.bridged_tools);
+        let bridge_queue = (!open.bridged_tools.is_empty()).then_some(queue);
+        Ok(OpenPlan::Spawn(launch, binding, bridge_queue))
+    }
+
+    fn prepare_tool_queue(
+        &mut self,
+        session_id: &str,
+        generation: u64,
+        bridged_tools: &[bcode_harness_models::ManagedToolAdvertisement],
+    ) -> Arc<Mutex<tool_bridge::Queue>> {
+        if let Some(existing) = self.tool_queues.get(session_id)
+            && let Ok(mut guard) = existing.lock()
+        {
+            if guard
+                .scope()
+                .is_some_and(|scope| scope.generation == generation)
+            {
+                guard.set_advertisements(bridged_tools);
+                return Arc::clone(existing);
+            }
+            guard.shutdown();
+        }
+        let queue = Arc::new(Mutex::new(tool_bridge::Queue::with_advertisements(
+            bridged_tools,
+        )));
+        self.tool_queues
+            .insert(session_id.to_owned(), Arc::clone(&queue));
+        queue
     }
 
     fn finish_open(
@@ -761,6 +914,11 @@ impl PluginState {
                 Ok((binding, model))
             }
             Err(failure) => {
+                if let Some(queue) = self.tool_queues.remove(&open.session_id)
+                    && let Ok(mut guard) = queue.lock()
+                {
+                    guard.shutdown();
+                }
                 // Only failures that provably created nothing release the owner for a retry;
                 // otherwise the open stays uncertain so a retry cannot duplicate a session.
                 if !failure.native_session_possible {
@@ -801,6 +959,11 @@ impl PluginState {
         session.send_close();
         owner.session.take();
         owner.released = Some((control.clone(), reaped));
+        if let Some(queue) = self.tool_queues.remove(&binding.session_id)
+            && let Ok(mut guard) = queue.lock()
+        {
+            guard.shutdown();
+        }
         Ok(HarnessServiceResponseKind::Acknowledged {
             mutation_id: control.mutation_id.clone(),
         })
@@ -1199,6 +1362,109 @@ mod tests {
         // before delivery instead of routing it here; the reason is shown to the user.
         assert_eq!(declared.steering.support, HarnessSupportLevel::Unsupported);
         assert_eq!(declared.steering.constraints.len(), 1);
+    }
+
+    #[test]
+    fn manifest_declares_managed_tool_queue_service_and_metadata() {
+        let definition = plugin_definition();
+        let manifest_toml = definition
+            .metadata
+            .manifest_toml
+            .as_deref()
+            .expect("embedded manifest");
+        assert!(manifest_toml.contains(bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID));
+        assert!(manifest_toml.contains("bridge_tool_prefix = \"mcp__bcode-tools__\""));
+        assert!(manifest_toml.contains("shell.run"));
+    }
+
+    #[test]
+    fn tool_queue_service_enforces_scope_and_operation_matching() {
+        use bcode_harness_models::{
+            MANAGED_TOOL_QUEUE_INTERFACE_ID, ManagedToolQueueRequest, ManagedToolQueueResponse,
+            ManagedToolQueueScope,
+        };
+        let plugin = AntigravityHarnessPlugin::default();
+        let invoke_queue = |operation: &str, request: &ManagedToolQueueRequest| {
+            let context = NativeServiceContext {
+                plugin_id: PLUGIN_ID.into(),
+                request: ServiceRequest {
+                    interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+                    operation: operation.into(),
+                    payload: serde_json::to_vec(request).expect("encode"),
+                },
+                config: bcode_plugin_sdk::PluginConfigContext::default(),
+                events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+                cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+                bridge: ServiceBridge::new(
+                    None,
+                    std::ptr::null_mut(),
+                    bcode_plugin_sdk::ServiceCancellation::default(),
+                ),
+                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+            };
+            let response = plugin.invoke_service_concurrent(context);
+            serde_json::from_slice::<ManagedToolQueueResponse>(&response.payload)
+                .expect("decode response")
+        };
+
+        let scope = ManagedToolQueueScope {
+            session_id: "sess-1".into(),
+            generation: 1,
+            bridge_id: "bridge-1".into(),
+        };
+        // Operation mismatch fails closed.
+        assert_eq!(
+            invoke_queue(
+                "drain",
+                &ManagedToolQueueRequest::Bind {
+                    scope: scope.clone()
+                }
+            ),
+            ManagedToolQueueResponse::Rejected
+        );
+        // Bind -> idempotent Bind -> Drain -> Revoke -> Drain rejected.
+        assert_eq!(
+            invoke_queue(
+                "bind",
+                &ManagedToolQueueRequest::Bind {
+                    scope: scope.clone()
+                }
+            ),
+            ManagedToolQueueResponse::Bound
+        );
+        assert_eq!(
+            invoke_queue(
+                "bind",
+                &ManagedToolQueueRequest::Bind {
+                    scope: scope.clone()
+                }
+            ),
+            ManagedToolQueueResponse::Bound
+        );
+        assert_eq!(
+            invoke_queue(
+                "drain",
+                &ManagedToolQueueRequest::Drain {
+                    scope: scope.clone()
+                }
+            ),
+            ManagedToolQueueResponse::Requests {
+                requests: Vec::new()
+            }
+        );
+        assert_eq!(
+            invoke_queue(
+                "revoke",
+                &ManagedToolQueueRequest::Revoke {
+                    scope: scope.clone()
+                }
+            ),
+            ManagedToolQueueResponse::Revoked
+        );
+        assert_eq!(
+            invoke_queue("drain", &ManagedToolQueueRequest::Drain { scope }),
+            ManagedToolQueueResponse::Rejected
+        );
     }
 }
 

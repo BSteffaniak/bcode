@@ -9,6 +9,7 @@ use crate::display::{
 use crate::language_server::WaitingApproval;
 use crate::retention::Retention;
 use crate::subagents::{SubagentBridge, SubagentView};
+use crate::tool_bridge::{McpBridgeServer, Queue as ToolQueue};
 use crate::transport::{AcpError, AcpServer, InboundEvent, Launch, PendingCall, Readiness, Wake};
 use bcode_harness_models::{
     HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAttemptIdentity, HarnessAttention,
@@ -23,8 +24,8 @@ use bcode_harness_models::{
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 const MAX_RETAINED_SUBMISSIONS: usize = 64;
 const MAX_RETAINED_RESPONSES: usize = 64;
@@ -85,6 +86,8 @@ pub struct AcpSession {
     subagent_status: BTreeMap<String, String>,
     /// Bridge snapshot version last applied.
     bridge_version: Option<u64>,
+    /// Ephemeral loopback MCP bridge serving host-authorized Bcode tools for this session.
+    mcp_bridge: Option<McpBridgeServer>,
 }
 
 /// Failure to open a native session, with whether a native session may already exist.
@@ -140,10 +143,12 @@ impl AcpSession {
         resume: bool,
         selected_model: Option<&str>,
     ) -> Result<Self, AcpError> {
-        Self::open_tracked(launch, binding, resume, selected_model).map_err(|failure| failure.error)
+        Self::open_tracked(launch, binding, resume, selected_model, None)
+            .map_err(|failure| failure.error)
     }
 
-    /// Like [`Self::open_with_model`], also reporting whether a native session may exist.
+    /// Like [`Self::open_with_model`], also reporting whether a native session may exist and
+    /// optionally starting a loopback MCP tool bridge when bridged Bcode tools are advertised.
     ///
     /// # Errors
     /// * Same conditions as [`Self::open_with_model`].
@@ -152,6 +157,7 @@ impl AcpSession {
         mut binding: HarnessSessionBinding,
         resume: bool,
         selected_model: Option<&str>,
+        tool_queue: Option<Arc<Mutex<ToolQueue>>>,
     ) -> Result<Self, OpenFailure> {
         let mut server = AcpServer::spawn(launch).map_err(OpenFailure::definite)?;
         let native_version = server.initialize(launch).map_err(OpenFailure::definite)?;
@@ -162,6 +168,18 @@ impl AcpSession {
             .working_directory
             .to_str()
             .ok_or(OpenFailure::definite(AcpError::Configuration))?;
+        let mcp_bridge = match tool_queue {
+            Some(queue) => Some(
+                McpBridgeServer::start(queue)
+                    .map_err(|_| OpenFailure::definite(AcpError::Disconnected))?,
+            ),
+            None => None,
+        };
+        let mcp_servers: Vec<Value> = mcp_bridge
+            .as_ref()
+            .map(McpBridgeServer::mcp_server_config)
+            .into_iter()
+            .collect();
         // Only an unresumed open can create a native session; an explicit JSON-RPC rejection
         // of `session/new` proves none was created.
         let created = |error: AcpError| OpenFailure {
@@ -176,7 +194,7 @@ impl AcpSession {
                     &json!({
                         "sessionId": binding.native_session_id,
                         "cwd": cwd,
-                        "mcpServers": [],
+                        "mcpServers": mcp_servers,
                     }),
                 )
                 .map_err(OpenFailure::definite)?
@@ -186,7 +204,7 @@ impl AcpSession {
                     "session/new",
                     &json!({
                         "cwd": cwd,
-                        "mcpServers": [],
+                        "mcpServers": mcp_servers,
                     }),
                 )
                 .map_err(created)?
@@ -203,22 +221,13 @@ impl AcpSession {
         binding.native_version = native_version;
 
         let mut display = Display::default();
-        let current_model = open_result
-            .get("models")
-            .and_then(|m| m.get("currentModelId"))
-            .and_then(Value::as_str);
-        display.set_model(current_model);
-        let available_modes = open_result
-            .get("modes")
-            .and_then(|modes| modes.get("availableModes"))
-            .and_then(Value::as_array)
-            .map(|modes| {
-                modes
-                    .iter()
-                    .take(MAX_HARNESS_ITEMS)
-                    .filter_map(|mode| bounded_id(mode.get("id")))
-                    .collect::<BTreeSet<_>>()
-            });
+        display.set_model(
+            open_result
+                .get("models")
+                .and_then(|m| m.get("currentModelId"))
+                .and_then(Value::as_str),
+        );
+        let available_modes = parse_available_modes(&open_result);
 
         if let Some(model_id) = selected_model {
             server
@@ -239,7 +248,25 @@ impl AcpSession {
             binding.native_session_id.clone(),
             server.wake(),
         );
-        Ok(Self {
+        Ok(Self::from_parts(
+            server,
+            binding,
+            display,
+            available_modes,
+            subagents,
+            mcp_bridge,
+        ))
+    }
+
+    fn from_parts(
+        server: AcpServer,
+        binding: HarnessSessionBinding,
+        display: Display,
+        available_modes: Option<BTreeSet<String>>,
+        subagents: SubagentBridge,
+        mcp_bridge: Option<McpBridgeServer>,
+    ) -> Self {
+        Self {
             subagents,
             server,
             binding,
@@ -260,7 +287,14 @@ impl AcpSession {
             answered: BTreeSet::new(),
             subagent_status: BTreeMap::new(),
             bridge_version: None,
-        })
+            mcp_bridge,
+        }
+    }
+
+    /// Loopback address of the session's MCP tool bridge, when active.
+    #[must_use]
+    pub fn mcp_bridge_addr(&self) -> Option<std::net::SocketAddr> {
+        self.mcp_bridge.as_ref().map(McpBridgeServer::addr)
     }
 
     /// Confirmed native session binding.
@@ -752,6 +786,7 @@ impl AcpSession {
     /// reply is not awaited: stdin closes next and the supervisor grants the native process a
     /// bounded grace before forcing termination.
     pub fn send_close(&mut self) {
+        self.mcp_bridge = None;
         if self.server.capabilities().close && !self.server.is_closed() {
             let _ = self.server.send_request_detached(
                 "session/close",
@@ -1308,6 +1343,20 @@ impl AcpSession {
             self.staged.push_back(observation);
         }
     }
+}
+
+fn parse_available_modes(open_result: &Value) -> Option<BTreeSet<String>> {
+    open_result
+        .get("modes")
+        .and_then(|modes| modes.get("availableModes"))
+        .and_then(Value::as_array)
+        .map(|modes| {
+            modes
+                .iter()
+                .take(MAX_HARNESS_ITEMS)
+                .filter_map(|mode| bounded_id(mode.get("id")))
+                .collect::<BTreeSet<_>>()
+        })
 }
 
 fn classify_acp_error(err: &Value) -> &'static str {

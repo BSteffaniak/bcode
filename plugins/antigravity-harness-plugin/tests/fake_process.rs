@@ -1,21 +1,35 @@
 //! Offline integration tests against the deterministic fake ACP server fixture.
 #![cfg(unix)]
 
+use bcode_antigravity_harness_plugin::AntigravityHarnessPlugin;
 use bcode_antigravity_harness_plugin::auth;
 use bcode_antigravity_harness_plugin::session::AcpSession;
+use bcode_antigravity_harness_plugin::tool_bridge::Queue as ToolQueue;
 use bcode_antigravity_harness_plugin::transport::{
     AcpError, Launch, probe_version, run_bounded_cli,
 };
 use bcode_harness_models::{
-    HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding, HarnessAuthCustody,
-    HarnessCompleteness, HarnessConnectivity, HarnessExecutionEvent, HarnessObservation,
-    HarnessObservationKind, HarnessPermissionMode, HarnessPlacement, HarnessResponse,
-    HarnessResponseValue, HarnessSessionBinding, HarnessSessionSetting, HarnessSubmission,
-    HarnessTerminalDisposition,
+    HARNESS_INTERFACE_ID, HARNESS_SCHEMA_VERSION, HarnessActivity, HarnessAuthBinding,
+    HarnessAuthCustody, HarnessCompleteness, HarnessConnectivity, HarnessControlRequest,
+    HarnessExecutionEvent, HarnessInstance, HarnessObservation, HarnessObservationKind,
+    HarnessObserveRequest, HarnessOpenRequest, HarnessPermissionMode, HarnessPlacement,
+    HarnessRequest, HarnessRequestKind, HarnessResponse, HarnessResponseValue,
+    HarnessServiceResponse, HarnessServiceResponseKind, HarnessSessionBinding,
+    HarnessSessionSetting, HarnessSessionTarget, HarnessSubmission, HarnessTerminalDisposition,
+    MANAGED_TOOL_BRIDGE_VERSION, MANAGED_TOOL_QUEUE_INTERFACE_ID, ManagedToolAdvertisement,
+    ManagedToolOperation, ManagedToolOutcome, ManagedToolQueueRequest, ManagedToolQueueResponse,
+    ManagedToolQueueScope, ManagedToolResponse,
 };
+use bcode_plugin_sdk::prelude::{
+    ConcurrentRustPlugin, NativeServiceContext, ServiceBridge, ServiceRequest,
+};
+use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
 use bcode_provider_auth_models::managed::AuthReadiness;
+use serde_json::{Value, json};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// One executable wrapper per test binary, written before any test spawns a process: writing
@@ -542,4 +556,592 @@ fn a_resumed_session_never_reuses_an_earlier_generations_native_correlation() {
             .all(|correlation| !earlier.contains(correlation)),
         "generation 2 reused {request} from {earlier:?}"
     );
+}
+
+fn plugin_instance(launch: &Launch) -> HarnessInstance {
+    let ns = launch.gemini_dir.to_string_lossy().into_owned();
+    HarnessInstance {
+        instance_id: "antigravity".into(),
+        plugin_id: "bcode.antigravity-harness".into(),
+        executable: launch.executable.to_string_lossy().into_owned(),
+        config_namespace: ns.clone(),
+        auth: HarnessAuthBinding {
+            provider_id: "bcode.antigravity".into(),
+            profile: "native".into(),
+            credential_namespace: ns,
+            custody: HarnessAuthCustody::NativeManaged,
+        },
+    }
+}
+
+fn invoke_harness(
+    plugin: &AntigravityHarnessPlugin,
+    instance: &HarnessInstance,
+    request_id: &str,
+    kind: HarnessRequestKind,
+) -> HarnessServiceResponseKind {
+    let operation = kind.operation().as_str().to_owned();
+    let request = HarnessRequest {
+        schema_version: HARNESS_SCHEMA_VERSION,
+        request_id: request_id.into(),
+        instance: instance.clone(),
+        kind,
+    };
+    let context = NativeServiceContext {
+        plugin_id: "bcode.antigravity-harness".into(),
+        request: ServiceRequest {
+            interface_id: HARNESS_INTERFACE_ID.into(),
+            operation,
+            payload: serde_json::to_vec(&request).expect("encode harness request"),
+        },
+        config: PluginConfigContext::default(),
+        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+        cancellation: ServiceCancellation::default(),
+        bridge: ServiceBridge::new(None, std::ptr::null_mut(), ServiceCancellation::default()),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    };
+    let raw = plugin.invoke_service_concurrent(context);
+    assert!(
+        raw.error.is_none(),
+        "unexpected service error: {:?}",
+        raw.error
+    );
+    let decoded: HarnessServiceResponse =
+        serde_json::from_slice(&raw.payload).expect("decode harness response");
+    decoded.kind
+}
+
+fn invoke_tool_queue(
+    plugin: &AntigravityHarnessPlugin,
+    request: &ManagedToolQueueRequest,
+) -> ManagedToolQueueResponse {
+    let context = NativeServiceContext {
+        plugin_id: "bcode.antigravity-harness".into(),
+        request: ServiceRequest {
+            interface_id: MANAGED_TOOL_QUEUE_INTERFACE_ID.into(),
+            operation: request.operation().into(),
+            payload: serde_json::to_vec(request).expect("encode queue request"),
+        },
+        config: PluginConfigContext::default(),
+        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+        cancellation: ServiceCancellation::default(),
+        bridge: ServiceBridge::new(None, std::ptr::null_mut(), ServiceCancellation::default()),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    };
+    let raw = plugin.invoke_service_concurrent(context);
+    assert!(
+        raw.error.is_none(),
+        "unexpected queue error: {:?}",
+        raw.error
+    );
+    serde_json::from_slice(&raw.payload).expect("decode queue response")
+}
+
+fn observe_plugin_until<F>(
+    plugin: &AntigravityHarnessPlugin,
+    instance: &HarnessInstance,
+    binding: &HarnessSessionBinding,
+    after: &mut Option<String>,
+    mut pred: F,
+) -> Vec<HarnessObservation>
+where
+    F: FnMut(&[HarnessObservation]) -> bool,
+{
+    let mut all = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seq = 0_u64;
+    while Instant::now() < deadline {
+        seq += 1;
+        let kind = invoke_harness(
+            plugin,
+            instance,
+            &format!("obs-{seq}"),
+            HarnessRequestKind::Observe(HarnessObserveRequest {
+                target: HarnessSessionTarget::Confirmed(binding.clone()),
+                after: after.clone(),
+                limit: 16,
+                wait_millis: 50,
+                retention: None,
+            }),
+        );
+        let HarnessServiceResponseKind::Observations(page) = kind else {
+            panic!("expected Observations, got {kind:?}");
+        };
+        if let Some(next) = page.next_after {
+            *after = Some(next);
+        }
+        all.extend(page.observations);
+        if pred(&all) {
+            return all;
+        }
+    }
+    all
+}
+
+fn ocr_advertisement() -> ManagedToolAdvertisement {
+    ManagedToolAdvertisement {
+        canonical_name: "ocr.extract".into(),
+        wire_name: "ocr_extract".into(),
+        description: "Extract text from an image".into(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "path": { "type": "string" }
+            }
+        }),
+    }
+}
+
+#[test]
+fn managed_tool_bridge_end_to_end_handshake_bound_call_revoke_and_resume() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let instance = plugin_instance(&launch);
+    let plugin = AntigravityHarnessPlugin::default();
+
+    let opened = invoke_harness(
+        &plugin,
+        &instance,
+        "open-1",
+        HarnessRequestKind::Open(HarnessOpenRequest {
+            open_id: "open-1".into(),
+            session_id: "bcode-sess-bridge".into(),
+            generation: 1,
+            working_directory: launch.working_directory.to_string_lossy().into_owned(),
+            resume: None,
+            parent_assistance: None,
+            bridged_tools: vec![ocr_advertisement()],
+        }),
+    );
+    let HarnessServiceResponseKind::Opened(binding) = opened else {
+        panic!("expected Opened, got {opened:?}");
+    };
+
+    // During `session/new` (before any Bind), `acp_server.py` verified 401 auth rejection,
+    // completed `server/discover`, `initialize`, `notifications/initialized`, and `tools/list`.
+    let handshake: Value = serde_json::from_str(
+        &std::fs::read_to_string(launch.gemini_dir.join("mcp_handshake.json"))
+            .expect("mcp_handshake.json written during session/new"),
+    )
+    .expect("handshake json");
+    assert_eq!(handshake["mcpServersCount"], 1);
+    assert_eq!(handshake["unauthStatus"], 401);
+    assert_eq!(handshake["wrongTokenStatus"], 401);
+    assert_eq!(handshake["discoverStatus"], 200);
+    assert_eq!(handshake["initStatus"], 200);
+    assert_eq!(handshake["initProtocolVersion"], "2025-11-25");
+    assert_eq!(handshake["initializedStatus"], 202);
+    assert_eq!(handshake["toolsListStatus"], 200);
+    assert_eq!(handshake["tools"][0]["name"], "ocr_extract");
+
+    let mut after = None;
+    let is_terminal = |all: &[HarnessObservation]| {
+        all.iter().any(|o| {
+            matches!(
+                &o.kind,
+                HarnessObservationKind::Execution {
+                    event: HarnessExecutionEvent::SubmissionTerminal { .. }
+                }
+            )
+        })
+    };
+
+    // 1. Unbound `tools/call` fails closed immediately.
+    let _ = invoke_harness(
+        &plugin,
+        &instance,
+        "sub-unbound",
+        HarnessRequestKind::Submit {
+            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            submission: HarnessSubmission {
+                submission_id: "sub-unbound".into(),
+                attempt_id: "att-unbound".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 1,
+                text: r#"TRIGGER_MCP_CALL:ocr_extract:{"path":"receipt.png"}"#.into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        },
+    );
+    let obs = observe_plugin_until(&plugin, &instance, &binding, &mut after, is_terminal);
+    assert!(obs.iter().any(|o| matches!(
+        &o.kind,
+        HarnessObservationKind::Text { text, .. } if text == "MCP_ERROR:Host tool queue unavailable"
+    )));
+
+    // 2. Bind queue scope and complete bound `tools/list` via host Catalog.
+    let scope = ManagedToolQueueScope {
+        session_id: "bcode-sess-bridge".into(),
+        generation: 1,
+        bridge_id: "bridge-turn-1".into(),
+    };
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }
+        ),
+        ManagedToolQueueResponse::Bound
+    );
+    let _ = invoke_harness(
+        &plugin,
+        &instance,
+        "sub-list",
+        HarnessRequestKind::Submit {
+            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            submission: HarnessSubmission {
+                submission_id: "sub-list".into(),
+                attempt_id: "att-list".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 1,
+                text: "TRIGGER_MCP_LIST".into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        },
+    );
+    let catalog_req = loop {
+        let ManagedToolQueueResponse::Requests { requests } = invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Drain {
+                scope: scope.clone(),
+            },
+        ) else {
+            panic!("expected Requests");
+        };
+        if let Some(req) = requests.into_iter().next() {
+            break req;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(matches!(
+        catalog_req.operation,
+        ManagedToolOperation::Catalog { .. }
+    ));
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: catalog_req.request_id,
+                    outcome: ManagedToolOutcome::Catalog {
+                        tools: vec![
+                            json!({
+                                "name": "ocr.extract",
+                                "description": "Extract text",
+                                "input_schema": {"type": "object", "properties": {}}
+                            }),
+                            json!({
+                                "name": "docs.search",
+                                "description": "Search docs",
+                                "input_schema": {"type": "object", "properties": {}}
+                            }),
+                        ],
+                        next: None,
+                    },
+                },
+            },
+        ),
+        ManagedToolQueueResponse::Completed
+    );
+    let obs = observe_plugin_until(&plugin, &instance, &binding, &mut after, is_terminal);
+    assert!(obs.iter().any(|o| matches!(
+        &o.kind,
+        HarnessObservationKind::Text { text, .. } if text == "MCP_LIST:ocr_extract,docs_search"
+    )));
+
+    // 3. Bound `tools/call` executes Prepare -> Prepared -> Invoke -> Recorded with canonical dot-name.
+    let _ = invoke_harness(
+        &plugin,
+        &instance,
+        "sub-call",
+        HarnessRequestKind::Submit {
+            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            submission: HarnessSubmission {
+                submission_id: "sub-call".into(),
+                attempt_id: "att-call".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 1,
+                text: r#"TRIGGER_MCP_CALL:ocr_extract:{"path":"receipt.png"}"#.into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        },
+    );
+    let prepare_req = loop {
+        let ManagedToolQueueResponse::Requests { requests } = invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Drain {
+                scope: scope.clone(),
+            },
+        ) else {
+            panic!("expected Requests");
+        };
+        if let Some(req) = requests.into_iter().next() {
+            break req;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let ManagedToolOperation::Prepare {
+        invocation_id,
+        tool_name,
+        arguments,
+    } = prepare_req.operation
+    else {
+        panic!("expected Prepare");
+    };
+    assert_eq!(tool_name, "ocr.extract");
+    assert_eq!(arguments, json!({ "path": "receipt.png" }));
+
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: prepare_req.request_id,
+                    outcome: ManagedToolOutcome::Prepared {
+                        invocation_id: invocation_id.clone(),
+                        preparation_sha256: "b".repeat(64),
+                    },
+                },
+            },
+        ),
+        ManagedToolQueueResponse::Completed
+    );
+    let ManagedToolQueueResponse::Requests { mut requests } = invoke_tool_queue(
+        &plugin,
+        &ManagedToolQueueRequest::Drain {
+            scope: scope.clone(),
+        },
+    ) else {
+        panic!("expected Invoke");
+    };
+    assert_eq!(requests.len(), 1);
+    let invoke_req = requests.remove(0);
+    assert_eq!(
+        invoke_req.operation,
+        ManagedToolOperation::Invoke {
+            invocation_id,
+            preparation_sha256: "b".repeat(64),
+        }
+    );
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: invoke_req.request_id,
+                    outcome: ManagedToolOutcome::Recorded {
+                        result: json!({
+                            "model_output": "TOTAL $12.34",
+                            "is_error": false,
+                        }),
+                    },
+                },
+            },
+        ),
+        ManagedToolQueueResponse::Completed
+    );
+    let obs = observe_plugin_until(&plugin, &instance, &binding, &mut after, is_terminal);
+    assert!(obs.iter().any(|o| matches!(
+        &o.kind,
+        HarnessObservationKind::Text { text, .. } if text == "MCP_OK:False:TOTAL $12.34"
+    )));
+
+    // 4. Revoke unblocks an in-flight bound `tools/call` immediately.
+    let _ = invoke_harness(
+        &plugin,
+        &instance,
+        "sub-revoke",
+        HarnessRequestKind::Submit {
+            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            submission: HarnessSubmission {
+                submission_id: "sub-revoke".into(),
+                attempt_id: "att-revoke".into(),
+                session_id: "bcode-sess-bridge".into(),
+                generation: 1,
+                text: r#"TRIGGER_MCP_CALL:ocr_extract:{"path":"pending.png"}"#.into(),
+                placement: HarnessPlacement::NextTurn,
+            },
+        },
+    );
+    loop {
+        let ManagedToolQueueResponse::Requests { requests } = invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Drain {
+                scope: scope.clone(),
+            },
+        ) else {
+            panic!("expected Requests");
+        };
+        if !requests.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        invoke_tool_queue(&plugin, &ManagedToolQueueRequest::Revoke { scope }),
+        ManagedToolQueueResponse::Revoked
+    );
+    let obs = observe_plugin_until(&plugin, &instance, &binding, &mut after, is_terminal);
+    assert!(obs.iter().any(|o| matches!(
+        &o.kind,
+        HarnessObservationKind::Text { text, .. } if text == "MCP_ERROR:Host tool grant revoked"
+    )));
+
+    // 5. Close generation 1 and resume generation 2 with bridged tools.
+    let _ = invoke_harness(
+        &plugin,
+        &instance,
+        "close-1",
+        HarnessRequestKind::Close(HarnessControlRequest {
+            mutation_id: "close-1".into(),
+            target: HarnessSessionTarget::Confirmed(binding.clone()),
+            expected_submission_id: None,
+        }),
+    );
+    std::fs::remove_file(launch.gemini_dir.join("mcp_handshake.json")).expect("clear handshake");
+    let mut resume_binding = binding;
+    resume_binding.generation = 2;
+    let resumed = invoke_harness(
+        &plugin,
+        &instance,
+        "open-2",
+        HarnessRequestKind::Open(HarnessOpenRequest {
+            open_id: "open-2".into(),
+            session_id: "bcode-sess-bridge".into(),
+            generation: 2,
+            working_directory: launch.working_directory.to_string_lossy().into_owned(),
+            resume: Some(resume_binding),
+            parent_assistance: None,
+            bridged_tools: vec![ocr_advertisement()],
+        }),
+    );
+    assert!(matches!(resumed, HarnessServiceResponseKind::Opened(_)));
+    let resume_handshake: Value = serde_json::from_str(
+        &std::fs::read_to_string(launch.gemini_dir.join("mcp_handshake.json"))
+            .expect("mcp_handshake.json written during session/resume"),
+    )
+    .expect("resume handshake json");
+    assert_eq!(resume_handshake["mcpServersCount"], 1);
+    assert_eq!(resume_handshake["toolsListStatus"], 200);
+    assert_eq!(resume_handshake["tools"][0]["name"], "ocr_extract");
+}
+
+#[test]
+fn empty_bridged_tools_passes_empty_mcp_servers_and_keeps_queue_service_bindable() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let instance = plugin_instance(&launch);
+    let plugin = AntigravityHarnessPlugin::default();
+
+    let opened = invoke_harness(
+        &plugin,
+        &instance,
+        "open-empty",
+        HarnessRequestKind::Open(HarnessOpenRequest {
+            open_id: "open-empty".into(),
+            session_id: "bcode-sess-empty".into(),
+            generation: 1,
+            working_directory: launch.working_directory.to_string_lossy().into_owned(),
+            resume: None,
+            parent_assistance: None,
+            bridged_tools: Vec::new(),
+        }),
+    );
+    assert!(matches!(opened, HarnessServiceResponseKind::Opened(_)));
+
+    let handshake: Value = serde_json::from_str(
+        &std::fs::read_to_string(launch.gemini_dir.join("mcp_handshake.json"))
+            .expect("mcp_handshake.json written"),
+    )
+    .expect("handshake json");
+    assert_eq!(handshake["mcpServersCount"], 0);
+
+    // Host `ToolQueueHost::install` binds on `Submit` whenever the plugin declares
+    // `bcode.harness.tool-queue/v1`; inert sessions stay bindable with an empty queue.
+    let scope = ManagedToolQueueScope {
+        session_id: "bcode-sess-empty".into(),
+        generation: 1,
+        bridge_id: "bridge-empty".into(),
+    };
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }
+        ),
+        ManagedToolQueueResponse::Bound
+    );
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Drain {
+                scope: scope.clone()
+            }
+        ),
+        ManagedToolQueueResponse::Requests {
+            requests: Vec::new()
+        }
+    );
+    assert_eq!(
+        invoke_tool_queue(&plugin, &ManagedToolQueueRequest::Revoke { scope }),
+        ManagedToolQueueResponse::Revoked
+    );
+}
+
+#[test]
+fn session_close_shuts_down_mcp_bridge_listener_cleanly() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launch = test_launch(tmp.path());
+    let queue = Arc::new(Mutex::new(ToolQueue::with_advertisements(&[
+        ocr_advertisement(),
+    ])));
+    let mut session = AcpSession::open_tracked(
+        &launch,
+        initial_binding(),
+        false,
+        None,
+        Some(Arc::clone(&queue)),
+    )
+    .expect("open with bridge");
+    let addr = session.mcp_bridge_addr().expect("bridge listener active");
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok());
+
+    let scope = ManagedToolQueueScope {
+        session_id: "bcode-sess-1".into(),
+        generation: 1,
+        bridge_id: "bridge-close".into(),
+    };
+    assert!(queue.lock().expect("lock").bind(scope.clone()));
+    session
+        .submit(&submission(
+            "close-inflight",
+            r#"TRIGGER_MCP_CALL:ocr_extract:{"path":"pending.png"}"#,
+        ))
+        .expect("submit");
+    loop {
+        if !queue
+            .lock()
+            .expect("lock")
+            .drain(&scope)
+            .expect("bound")
+            .is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Closing the session immediately unblocks the pending HTTP handler and closes the listener.
+    session.send_close();
+    drop(session);
+    assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
 }

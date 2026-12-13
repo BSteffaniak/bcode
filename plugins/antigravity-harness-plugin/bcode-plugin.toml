@@ -32,6 +32,31 @@ description  = "Namespace-bound client-terminal agy acp --login plan; declaratio
 interface_id = "bcode.harness.terminal-auth/v1"
 name         = "Antigravity native terminal login preparation"
 
+[[services]]
+class        = "service"
+description  = "Ephemeral bounded queue; daemon admission only, no credentials or synchronous nested tool calls"
+interface_id = "bcode.harness.tool-queue/v1"
+name         = "Host-issued ordinary-tool queue"
+
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+covered_tools = [
+    "shell.run",
+    "filesystem.read",
+    "filesystem.exists",
+    "filesystem.list",
+    "filesystem.find",
+    "filesystem.grep",
+    "filesystem.stat",
+    "filesystem.write",
+    "filesystem.edit",
+    "filesystem.multi_edit",
+    "web.fetch",
+    "web.search",
+    "question",
+    "ask",
+]
+
 # Native tool rows show their main argument in the transcript.
 [[presentation.tools]]
 target_fields = ["CommandLine", "command"]

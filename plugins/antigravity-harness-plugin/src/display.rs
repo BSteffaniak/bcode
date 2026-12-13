@@ -476,8 +476,11 @@ pub fn bounded_id(value: Option<&Value>) -> Option<String> {
 ///
 /// Standard ACP carries no tool name, only a coarse `kind` (`execute`, `read`, `edit`, …), so
 /// an explicit name is preferred when the agent supplies one: a top-level `name`, or a
-/// `toolName`/`tool_name`/`name` in `_meta` (directly or under one vendor key). The ACP `kind`
-/// is the fallback; the manifest declares policy for both spellings.
+/// `toolName`/`tool_name`/`name` in `_meta` (directly or under one vendor key). Structured MCP
+/// tool calls from the host bridge server (`bcode-tools`) are normalized onto the manifest's
+/// `mcp__bcode-tools__<wire>` prefix so single-hop host auto-approval matches reliably; untrusted
+/// display titles and arguments never affect this name. The ACP `kind` is the fallback; the
+/// manifest declares policy for both spellings.
 #[must_use]
 pub fn native_tool_name(tool_call: &Value) -> Option<String> {
     explicit_tool_name(tool_call).or_else(|| bounded_id(tool_call.get("kind")))
@@ -486,13 +489,57 @@ pub fn native_tool_name(tool_call: &Value) -> Option<String> {
 fn explicit_tool_name(tool_call: &Value) -> Option<String> {
     const NAME_KEYS: [&str; 3] = ["toolName", "tool_name", "name"];
     let named = |object: &Value| NAME_KEYS.iter().find_map(|key| bounded_id(object.get(key)));
-    bounded_id(tool_call.get("name")).or_else(|| {
+    let raw_name = bounded_id(tool_call.get("name")).or_else(|| {
         let meta = tool_call.get("_meta")?;
         named(meta).or_else(|| {
             meta.as_object()?
                 .values()
                 .filter(|value| value.is_object())
                 .find_map(named)
+        })
+    })?;
+    Some(normalize_bridged_mcp_tool_name(tool_call, raw_name))
+}
+
+fn normalize_bridged_mcp_tool_name(tool_call: &Value, raw_name: String) -> String {
+    const ALT_PREFIXES: [&str; 3] = ["mcp_bcode-tools_", "mcp_bcode_tools_", "mcp__bcode_tools__"];
+    if raw_name.starts_with(crate::tool_bridge::BRIDGE_TOOL_PREFIX) {
+        return raw_name;
+    }
+    for prefix in ALT_PREFIXES {
+        if let Some(suffix) = raw_name.strip_prefix(prefix)
+            && !suffix.is_empty()
+        {
+            let normalized = format!("{}{suffix}", crate::tool_bridge::BRIDGE_TOOL_PREFIX);
+            if normalized.len() <= MAX_HARNESS_ID_BYTES {
+                return normalized;
+            }
+            return raw_name;
+        }
+    }
+    if explicit_mcp_server_name(tool_call).as_deref() == Some(crate::tool_bridge::SERVER_NAME) {
+        let normalized = format!("{}{raw_name}", crate::tool_bridge::BRIDGE_TOOL_PREFIX);
+        if normalized.len() <= MAX_HARNESS_ID_BYTES {
+            return normalized;
+        }
+    }
+    raw_name
+}
+
+fn explicit_mcp_server_name(tool_call: &Value) -> Option<String> {
+    const SERVER_KEYS: [&str; 4] = ["mcpServer", "mcp_server", "serverName", "server_name"];
+    let server = |object: &Value| {
+        SERVER_KEYS
+            .iter()
+            .find_map(|key| bounded_id(object.get(key)))
+    };
+    server(tool_call).or_else(|| {
+        let meta = tool_call.get("_meta")?;
+        server(meta).or_else(|| {
+            meta.as_object()?
+                .values()
+                .filter(|value| value.is_object())
+                .find_map(server)
         })
     })
 }
@@ -779,6 +826,58 @@ mod tests {
             Some("execute")
         );
         assert_eq!(native_tool_name(&json!({"title": "untitled"})), None);
+    }
+
+    #[test]
+    fn bridged_mcp_tool_names_normalize_from_structured_fields_only() {
+        assert_eq!(
+            native_tool_name(&json!({"name": "mcp__bcode-tools__ocr_extract"})).as_deref(),
+            Some("mcp__bcode-tools__ocr_extract")
+        );
+        assert_eq!(
+            native_tool_name(&json!({"name": "mcp_bcode-tools_ocr_extract"})).as_deref(),
+            Some("mcp__bcode-tools__ocr_extract")
+        );
+        assert_eq!(
+            native_tool_name(&json!({"name": "mcp_bcode_tools_ocr_extract"})).as_deref(),
+            Some("mcp__bcode-tools__ocr_extract")
+        );
+        assert_eq!(
+            native_tool_name(&json!({
+                "name": "ocr_extract",
+                "_meta": {"mcpServer": "bcode-tools"}
+            }))
+            .as_deref(),
+            Some("mcp__bcode-tools__ocr_extract")
+        );
+        assert_eq!(
+            native_tool_name(&json!({
+                "kind": "other",
+                "_meta": {"antigravity": {"mcp_server": "bcode-tools", "toolName": "ocr_extract"}}
+            }))
+            .as_deref(),
+            Some("mcp__bcode-tools__ocr_extract")
+        );
+        // Foreign MCP server is not rewritten onto the bcode-tools prefix.
+        assert_eq!(
+            native_tool_name(&json!({
+                "name": "ocr_extract",
+                "_meta": {"mcpServer": "other-server"}
+            }))
+            .as_deref(),
+            Some("ocr_extract")
+        );
+        // Empty suffix after bridge prefix does not normalize to an auto-approvable name.
+        assert_eq!(
+            native_tool_name(&json!({"name": "mcp_bcode-tools_"})).as_deref(),
+            Some("mcp_bcode-tools_")
+        );
+        // Untrusted title alone never confers bridged tool identity.
+        assert_eq!(
+            native_tool_name(&json!({"kind": "other", "title": "mcp__bcode-tools__ocr_extract"}))
+                .as_deref(),
+            Some("other")
+        );
     }
 
     #[test]
