@@ -4,9 +4,9 @@
 //! command, a read or write of paths, a web fetch). For each committed native approval, the
 //! host evaluates that operation under the conversation's agent exactly as for Bcode's own
 //! tools: an allow or deny is answered for the user, anything else is left for the user to
-//! answer. Undeclared tools and unreadable inputs are left to the user, except while the
-//! session is in permission bypass: then everything the agent would leave to the user is
-//! approved, and only the agent's denials stand (see [`host_decision`]).
+//! answer. Undeclared tools and unreadable inputs are left to the user. While the session is
+//! in permission bypass the agent's policy is not consulted at all and every native approval is
+//! approved, exactly as bypass skips agent policy for Bcode's own tools (see [`host_decision`]).
 //!
 //! Decisions are made before the page that raised the approval is committed and are committed
 //! with it, so an approval the host answers is never offered to the user, and the answer (with
@@ -150,7 +150,12 @@ pub async fn decide_page(
         if interaction.kind != HarnessInteractionKind::Approval {
             continue;
         }
-        let decided = agent_decision(state, session_id, plugin_id, interaction).await;
+        // Bypass skips agent policy entirely, as it does for Bcode's own tools.
+        let decided = if bypass {
+            None
+        } else {
+            agent_decision(state, session_id, plugin_id, interaction).await
+        };
         decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
     decisions
@@ -168,10 +173,10 @@ pub struct AgentAnswer {
 const DEFAULT_DENIAL: &str = "the conversation's agent permission rules do not allow it";
 
 /// The host's decision for one native approval given the agent's answer (`None`: leave it to
-/// the user) and whether the session is in permission bypass. Bypass answers for the user what
-/// the agent would ask them about, including tools it cannot evaluate; the agent's denials
-/// (such as a read-only agent's) still stand, as they do for Bcode's own tools. A denial
-/// always carries a reason, so the native agent can adapt instead of guessing.
+/// the user) and whether the session is in permission bypass. Bypass approves every native
+/// approval, overriding the agent's denials as well as what it would ask about, exactly as it
+/// skips agent policy for Bcode's own tools. Outside bypass a denial always carries a reason, so
+/// the native agent can adapt instead of guessing.
 #[must_use]
 pub fn host_decision(
     request_id: &str,
@@ -179,7 +184,8 @@ pub fn host_decision(
     bypass: bool,
 ) -> Option<HostApprovalDecision> {
     let (approved, decided_by, reason) = match (decided, bypass) {
-        (Some(AgentAnswer { approved, reason }), _) => (
+        (_, true) => (true, HostApprovalAuthority::PermissionBypass, None),
+        (Some(AgentAnswer { approved, reason }), false) => (
             approved,
             HostApprovalAuthority::AgentPolicy,
             if approved {
@@ -188,7 +194,6 @@ pub fn host_decision(
                 Some(bounded_reason(reason.as_deref().unwrap_or(DEFAULT_DENIAL)))
             },
         ),
-        (None, true) => (true, HostApprovalAuthority::PermissionBypass, None),
         (None, false) => return None,
     };
     Some(HostApprovalDecision {
@@ -293,7 +298,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bypass_answers_what_would_be_asked_but_keeps_denials() {
+    fn bypass_approves_everything_including_agent_denials() {
         let allow = || {
             Some(AgentAnswer {
                 approved: true,
@@ -332,18 +337,14 @@ mod tests {
                 Some(DEFAULT_DENIAL.to_owned())
             ))
         );
-        // Bypass: nothing is left to the user, but a denial is still a denial.
+        // Bypass: nothing is left to the user, and the agent's denials are overridden.
         assert_eq!(
             answer(host_decision("r", None, true)),
             Some((true, HostApprovalAuthority::PermissionBypass, None))
         );
         assert_eq!(
-            answer(host_decision("r", deny(Some("read-only agent")), true)),
-            Some((
-                false,
-                HostApprovalAuthority::AgentPolicy,
-                Some("read-only agent".to_owned())
-            ))
+            answer(host_decision("r", deny(Some("`git commit` denied")), true)),
+            Some((true, HostApprovalAuthority::PermissionBypass, None))
         );
     }
 

@@ -154,8 +154,8 @@ A native conversation uses the same Bcode agents as any conversation:
   never offered to the user: clients show one settled line ("Claude Code may not run Bash:
   …"), and the daemon then delivers exactly the committed answer (a `host-decision-` response
   identity). Anything the agent would ask about, and any tool or input the declarations do not
-  cover, is left for the user, except in permission bypass, which allows it (the agent's
-  denials still stand).
+  cover, is left for the user. Permission bypass approves every native approval without
+  consulting the agent's policy, overriding its denials, exactly as for Bcode's own tools.
 * A denial always says why. The decision carries the policy's reason (or a plain default),
   and approval answers carry an optional `reason` that plugins deliver through the native
   protocol where it has a place for one (Claude Code's deny `message`); the user's own denial
