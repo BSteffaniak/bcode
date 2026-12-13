@@ -4058,6 +4058,7 @@ impl WorkflowStatusSurface {
                 background: Some(theme.canvas),
                 border: theme.warning,
                 focused_border: theme.error,
+                ..PaneStyles::DEFAULT
             });
         let mut state = PaneState::new(area);
         state.interaction = state.interaction.focused(true);
@@ -4115,6 +4116,7 @@ impl WorkflowStatusSurface {
                 background: Some(theme.canvas),
                 border: theme.component.border,
                 focused_border: theme.focused,
+                ..PaneStyles::DEFAULT
             });
         let mut state = PaneState::new(area);
         state.interaction = state.interaction.focused(true);
@@ -4277,6 +4279,7 @@ impl WorkflowStatusSurface {
                 background: Some(theme.canvas),
                 border: theme.component.border,
                 focused_border: theme.focused,
+                ..PaneStyles::DEFAULT
             });
         let mut state = PaneState::new(area);
         state.interaction = state.interaction.focused(true);
@@ -4552,6 +4555,7 @@ impl WorkflowStatusSurface {
                 background: Some(theme.canvas),
                 border: theme.component.border,
                 focused_border: theme.focused,
+                ..PaneStyles::DEFAULT
             });
         let pane_state = PaneState::new(area);
         let retained = std::cell::Cell::new(pane_state);
@@ -5787,6 +5791,7 @@ fn workflow_pane(title: &'static str, theme: &WorkflowSurfaceTheme) -> Pane<'sta
             background: Some(theme.canvas),
             border: theme.component.border,
             focused_border: theme.focused,
+            ..PaneStyles::DEFAULT
         })
 }
 

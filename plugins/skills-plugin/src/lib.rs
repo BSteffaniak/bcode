@@ -352,6 +352,7 @@ impl SkillsCommandSurface {
                 background: Some(theme.canvas),
                 border: theme.component.border,
                 focused_border: theme.focused,
+                ..PaneStyles::DEFAULT
             });
         let pane_state =
             std::cell::Cell::new(PaneState::new(Rect::new(0, 0, area.width, area.height)));

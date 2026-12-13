@@ -5340,6 +5340,8 @@ impl ReviewSurface {
             background: None,
             border: self.theme.border,
             focused_border: self.theme.border_focused,
+            title: self.theme.pane_title,
+            focused_title: self.theme.pane_title_focused,
         }
     }
 

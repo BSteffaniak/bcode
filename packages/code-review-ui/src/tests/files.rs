@@ -28,7 +28,7 @@ fn open_with(
 
 /// A row's text inside the review panel's borders, trimmed.
 fn inner(row: &str) -> String {
-    row.trim_matches(|cell: char| cell == '│' || cell == '█' || cell.is_whitespace())
+    row.trim_matches(|cell: char| cell == '│' || cell == '┃' || cell.is_whitespace())
         .to_owned()
 }
 

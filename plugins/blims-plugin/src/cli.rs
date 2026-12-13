@@ -3612,6 +3612,7 @@ const fn blims_pane_styles(accent: Color, background: Color) -> PaneStyles {
             .fg(accent)
             .bg(background)
             .add_modifier(Modifier::BOLD),
+        ..PaneStyles::DEFAULT
     }
 }
 

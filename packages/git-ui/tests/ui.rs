@@ -1827,9 +1827,9 @@ fn popups_scroll_with_the_mouse_wheel() {
     let (thumb_y, thumb_line) = screen
         .lines()
         .enumerate()
-        .find(|(_, line)| line.contains('█'))
+        .find(|(_, line)| line.contains('┃'))
         .unwrap();
-    let column = u16::try_from(thumb_line.chars().position(|ch| ch == '█').unwrap()).unwrap();
+    let column = u16::try_from(thumb_line.chars().position(|ch| ch == '┃').unwrap()).unwrap();
     let thumb_y = u16::try_from(thumb_y).unwrap();
     harness.mouse(MouseEventKind::Down(MouseButton::Left), column, thumb_y);
     harness.mouse(MouseEventKind::Drag(MouseButton::Left), column, 29);

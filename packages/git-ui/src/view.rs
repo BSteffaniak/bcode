@@ -938,6 +938,8 @@ fn pane<'a>(
             background: None,
             border: app.theme.border,
             focused_border: app.theme.border_focused,
+            title: app.theme.title,
+            focused_title: app.theme.title_focused,
         }),
         state,
         child,
@@ -992,6 +994,8 @@ fn pane_with<'a>(
         background: None,
         border: app.theme.border,
         focused_border: app.theme.border_focused,
+        title: app.theme.title,
+        focused_title: app.theme.title_focused,
     });
     for (id, label) in actions {
         chrome = chrome.action(PaneTitleAction::new(

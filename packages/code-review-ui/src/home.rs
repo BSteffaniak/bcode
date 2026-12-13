@@ -1965,6 +1965,8 @@ impl Home {
                 background: None,
                 border: theme.border,
                 focused_border: theme.border_focused,
+                title: theme.pane_title,
+                focused_title: theme.pane_title_focused,
             })
             .chrome(theme.component.chrome);
         let component = PaneComponent::new(

@@ -291,7 +291,8 @@ fn surfaces_focus_and_selection_follow_the_visual_tiers() {
         title(&scenario, &screen, REVIEW_PANE_ID, "Review").fg,
         tiers.muted.fg
     );
-    // Overlays sit on the overlay tier, their selected row marked by the bar.
+    // Overlays sit on the overlay tier, their selected row in the selection colours and marked
+    // by the bar.
     scenario.key("tab");
     scenario.key(":");
     let screen = stable(&mut scenario);
@@ -299,7 +300,10 @@ fn surfaces_focus_and_selection_follow_the_visual_tiers() {
         .find("Move down")
         .map(|point| (point.x, point.y))
         .expect("palette");
-    assert_eq!(screen.style_at(x, y).bg, tiers.overlay.bg);
+    assert_eq!(
+        screen.style_at(x, y).bg,
+        theme.overlay_component.selected.bg
+    );
     let bar = screen.cell(x - 2, y).expect("palette bar");
     assert_eq!(bar.symbol.as_str(), theme.icons.selection_bar);
     assert_eq!(bar.style.fg, tiers.accent.fg);

@@ -67,8 +67,11 @@ pub fn render_palette(
 /// Return the command palette's interactive list area.
 #[must_use]
 pub fn palette_list_area(area: Rect) -> Rect {
+    // The painted palette has a query input, and the frame reserves its row only when there is
+    // input content: lay out with a stand-in input so the list lands where it is painted.
     let component =
-        PickerFrameComponent::new("commands", command_palette_frame(), TextBlock::new(""));
+        PickerFrameComponent::new("commands", command_palette_frame(), TextBlock::new(""))
+            .input(TextBlock::new(""));
     let layout = component.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
     let panel = &layout.children[0];
     let list = panel

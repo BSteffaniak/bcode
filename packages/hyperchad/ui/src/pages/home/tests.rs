@@ -1352,9 +1352,24 @@ fn responsive_targets(
     container: &hyperchad_transformer::Container,
     targets: &mut BTreeSet<String>,
 ) {
+    fn collect(
+        condition: &hyperchad_transformer::OverrideCondition,
+        targets: &mut BTreeSet<String>,
+    ) {
+        match condition {
+            hyperchad_transformer::OverrideCondition::ResponsiveTarget { name } => {
+                targets.insert(name.clone());
+            }
+            hyperchad_transformer::OverrideCondition::UiState { .. } => {}
+            hyperchad_transformer::OverrideCondition::All(conditions) => {
+                for condition in conditions {
+                    collect(condition, targets);
+                }
+            }
+        }
+    }
     for config in &container.overrides {
-        let hyperchad_transformer::OverrideCondition::ResponsiveTarget { name } = &config.condition;
-        targets.insert(name.clone());
+        collect(&config.condition, targets);
     }
     for child in &container.children {
         responsive_targets(child, targets);
