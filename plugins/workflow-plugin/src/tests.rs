@@ -1,0 +1,595 @@
+//! The hosted engine end to end through its service, with sessions answered in process.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bcode_workflow::models::{OwnerId, RunId, RunStatus, TriggerEventOutcome};
+use bcode_workflow_plugin_models::{
+    AbortRequest, CatalogRequest, EmitTriggerEventRequest, StartRunRequest, ValidateRequest,
+    WatchRunRequest,
+};
+use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
+use bcode_workflow_ui_models::{AbortTarget, RunSnapshot};
+use serde_json::{Value, json};
+
+use crate::agent::sessions::{AgentSessions, AgentTurnRequest, SessionError, TurnEnd, TurnResult};
+use crate::config::WorkflowConfig;
+use crate::host::{Autostart, HostOptions, HostStorage, InProcessService, WorkflowHost};
+use crate::registration::builtin_registrations;
+
+/// Sessions that record every call and finish turns when told to.
+#[derive(Default)]
+struct FakeSessions {
+    finish: AtomicBool,
+    /// The first turn is lost: it never finishes and its session shows no work.
+    lose_first_turn: AtomicBool,
+    state: Mutex<FakeState>,
+}
+
+#[derive(Default, Clone)]
+struct FakeState {
+    /// Every `spawn_child` call: (parent, child).
+    spawns: Vec<(String, String)>,
+    created: Vec<String>,
+    /// Admitted turns by idempotency key: (session, turn, prompt).
+    turns: BTreeMap<String, (String, String, String)>,
+    /// Every cancellation: (session, turn).
+    cancelled: Vec<(String, Option<String>)>,
+}
+
+impl FakeSessions {
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A copy of everything recorded so far.
+    fn recorded(&self) -> FakeState {
+        self.state().clone()
+    }
+
+    fn admit(&self, session: &str, request: &AgentTurnRequest) -> String {
+        let mut state = self.state();
+        let count = state.turns.len();
+        state
+            .turns
+            .entry(request.idempotency_key.clone())
+            .or_insert_with(|| {
+                (
+                    session.to_owned(),
+                    format!("turn-{count}"),
+                    request.prompt.clone(),
+                )
+            })
+            .1
+            .clone()
+    }
+}
+
+#[async_trait]
+impl AgentSessions for FakeSessions {
+    async fn spawn_child(
+        &self,
+        parent: &str,
+        child: &str,
+        request: &AgentTurnRequest,
+    ) -> Result<String, SessionError> {
+        self.state()
+            .spawns
+            .push((parent.to_owned(), child.to_owned()));
+        Ok(self.admit(child, request))
+    }
+
+    async fn create_session(
+        &self,
+        _title: &str,
+        _directory: &Path,
+    ) -> Result<String, SessionError> {
+        let mut state = self.state();
+        let id = format!("session-{}", state.created.len());
+        state.created.push(id.clone());
+        drop(state);
+        Ok(id)
+    }
+
+    async fn submit(
+        &self,
+        session: &str,
+        request: &AgentTurnRequest,
+    ) -> Result<String, SessionError> {
+        Ok(self.admit(session, request))
+    }
+
+    async fn turn_result(
+        &self,
+        session: &str,
+        turn: &str,
+    ) -> Result<Option<TurnResult>, SessionError> {
+        let state = self.recorded();
+        if state.cancelled.iter().any(|(cancelled, cancelled_turn)| {
+            cancelled == session && cancelled_turn.as_deref().is_none_or(|t| t == turn)
+        }) {
+            return Ok(Some(TurnResult {
+                outcome: TurnEnd::Cancelled,
+                text: None,
+            }));
+        }
+        if !self.finish.load(Ordering::SeqCst)
+            || (self.lose_first_turn.load(Ordering::SeqCst) && turn == "turn-0")
+        {
+            return Ok(None);
+        }
+        let prompt = state
+            .turns
+            .values()
+            .find(|(_, admitted, _)| admitted == turn)
+            .map(|(_, _, prompt)| prompt.clone())
+            .unwrap_or_default();
+        Ok(Some(TurnResult {
+            outcome: TurnEnd::Completed,
+            text: Some(format!("reviewed: {}", prompt.lines().next().unwrap_or(""))),
+        }))
+    }
+
+    async fn is_active(&self, _session: &str) -> Result<bool, SessionError> {
+        Ok(!self.lose_first_turn.load(Ordering::SeqCst))
+    }
+
+    async fn cancel(&self, session: &str, turn: Option<&str>) -> Result<(), SessionError> {
+        self.state()
+            .cancelled
+            .push((session.to_owned(), turn.map(str::to_owned)));
+        Ok(())
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    workspace: PathBuf,
+    sessions: Arc<FakeSessions>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = std::fs::canonicalize(dir.path()).expect("canonical");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(workspace.join(".bcode").join("workflows")).expect("workspace");
+        Self {
+            _dir: dir,
+            root,
+            workspace,
+            sessions: Arc::new(FakeSessions::default()),
+        }
+    }
+
+    /// Write `<name>.workflow.toml` into the workspace.
+    fn definition(&self, name: &str, toml: &str) {
+        std::fs::write(
+            self.workspace
+                .join(".bcode")
+                .join("workflows")
+                .join(format!("{name}.workflow.toml")),
+            toml,
+        )
+        .expect("write definition");
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    /// A host over the fixture's store; each call is a new daemon.
+    fn host(&self, owner: &str) -> Arc<WorkflowHost> {
+        let sessions: Arc<dyn AgentSessions> = self.sessions.clone();
+        let store = self.root.join("store");
+        let config = WorkflowConfig {
+            start_delay_ms: 0,
+            lease_ttl_ms: 2_000,
+            state_dir: Some(store.clone()),
+            ..WorkflowConfig::default()
+        };
+        Arc::new(
+            WorkflowHost::start(HostOptions {
+                config,
+                storage: HostStorage::Directory(store),
+                registrations: Box::new(move || builtin_registrations(sessions)),
+                owner: OwnerId::new(owner),
+                config_dir: Some(self.config_dir()),
+                state_dir: Some(self.root.join("state")),
+                autostart: Autostart::Always,
+            })
+            .expect("host"),
+        )
+    }
+
+    fn start(&self, definition: &str) -> StartRunRequest {
+        StartRunRequest {
+            workspace: Some(self.workspace.clone()),
+            ..StartRunRequest::new(definition, Value::Null)
+        }
+    }
+}
+
+fn client(host: &Arc<WorkflowHost>) -> WorkflowClient {
+    WorkflowClient::new(Arc::new(InProcessService::new(Arc::clone(host))))
+}
+
+/// Follow `run` through the watch operation until `done` holds for a snapshot.
+async fn watch_until(
+    client: &WorkflowClient,
+    run: &RunId,
+    done: impl Fn(&RunSnapshot) -> bool,
+) -> RunSnapshot {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut after = None;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "run {run} did not get there in time"
+        );
+        let response = client
+            .watch_run(&WatchRunRequest {
+                run: run.clone(),
+                after_seq: after,
+                wait_ms: 1_000,
+            })
+            .await
+            .expect("watch");
+        if let Some(snapshot) = response.snapshot {
+            if after.is_some() {
+                assert!(
+                    response
+                        .commits
+                        .iter()
+                        .all(|commit| commit.seq > after.unwrap_or(0)),
+                    "a watch returns only commits after its cursor"
+                );
+            }
+            if done(&snapshot) {
+                return *snapshot;
+            }
+        }
+        after = Some(response.head_seq);
+    }
+}
+
+fn agent_session(snapshot: &RunSnapshot, step: &str) -> Option<String> {
+    snapshot
+        .tasks
+        .iter()
+        .find(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == step)
+        })
+        .and_then(|task| task.child_session.clone())
+}
+
+const REVIEW: &str = r#"
+name = "review"
+
+[[steps]]
+key = "review"
+kind = "agent"
+prompt = "Review the change."
+"#;
+
+#[cfg(feature = "shell-step")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_toml_workflow_runs_shell_and_agent_steps_to_completion() {
+    let fixture = Fixture::new();
+    fixture.definition(
+        "build-and-review",
+        r#"
+name = "build-and-review"
+output_from = "{'build': steps.build.output.stdout, 'review': steps.review.output.text}"
+
+[[steps]]
+key = "build"
+kind = "shell.exec"
+config = { command = "printf built" }
+
+[[steps]]
+key = "review"
+kind = "agent"
+needs = "build"
+prompt = "Review the build."
+input = "{'stdout': steps.build.output.stdout}"
+"#,
+    );
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let started = client
+        .start(&fixture.start("build-and-review"))
+        .await
+        .expect("start");
+    let snapshot = watch_until(&client, &started.run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        snapshot.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        snapshot.error
+    );
+    assert_eq!(
+        snapshot.output,
+        Some(json!({ "build": "built", "review": "reviewed: Review the build." }))
+    );
+    assert_eq!(
+        agent_session(&snapshot, "review").as_deref(),
+        Some("session-0")
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.created, vec!["session-0".to_owned()]);
+    assert_eq!(state.turns.len(), 1);
+    let (_, _, prompt) = state.turns.values().next().expect("a turn");
+    assert!(prompt.contains("\"stdout\": \"built\""), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_step_reattaches_to_its_session_after_the_daemon_restarts() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let parent = bcode_session_models::SessionId::new().to_string();
+    let first = fixture.host("daemon-a");
+    let run = client(&first)
+        .start(&StartRunRequest {
+            session: Some(parent.clone()),
+            ..fixture.start("review")
+        })
+        .await
+        .expect("start")
+        .run_id;
+    let running = watch_until(&client(&first), &run, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    let child = agent_session(&running, "review").expect("child session");
+    first.stop();
+
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let second = fixture.host("daemon-b");
+    let done = watch_until(&client(&second), &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    assert_eq!(agent_session(&done, "review"), Some(child.clone()));
+    let state = fixture.sessions.recorded();
+    let children: BTreeSet<_> = state
+        .spawns
+        .iter()
+        .map(|(_, child)| child.clone())
+        .collect();
+    assert_eq!(children, BTreeSet::from([child]), "one child session");
+    assert!(state.spawns.iter().all(|(owner, _)| *owner == parent));
+    assert_eq!(state.turns.len(), 1, "one admitted turn");
+    assert_eq!(state.created, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_agent_turn_is_resumed_in_the_same_session() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    fixture
+        .sessions
+        .lose_first_turn
+        .store(true, Ordering::SeqCst);
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let run = client
+        .start(&fixture.start("review"))
+        .await
+        .expect("start")
+        .run_id;
+    let done = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    let state = fixture.sessions.recorded();
+    assert_eq!(state.created.len(), 1, "one session");
+    let turns: Vec<_> = state.turns.values().cloned().collect();
+    assert_eq!(turns.len(), 2, "the lost turn and its continuation");
+    assert!(
+        turns
+            .iter()
+            .all(|(session, _, _)| *session == state.created[0])
+    );
+    assert!(turns[1].2.contains("interrupted"), "{turns:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aborting_a_run_cancels_its_agent() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let run = client
+        .start(&fixture.start("review"))
+        .await
+        .expect("start")
+        .run_id;
+    let running = watch_until(&client, &run, |snapshot| {
+        agent_session(snapshot, "review").is_some()
+    })
+    .await;
+    let session = agent_session(&running, "review").expect("session");
+    client
+        .abort(&AbortRequest {
+            target: AbortTarget::Run { run: run.clone() },
+            reason: Some("enough".into()),
+        })
+        .await
+        .expect("abort");
+    let done = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(done.summary.status, RunStatus::Aborted);
+    assert!(
+        fixture
+            .sessions
+            .recorded()
+            .cancelled
+            .iter()
+            .any(|(cancelled, _)| *cancelled == session)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signal_triggers_start_one_run_per_event_through_the_command_line() {
+    let fixture = Fixture::new();
+    let workflows = fixture.config_dir().join("workflows");
+    std::fs::create_dir_all(&workflows).expect("config workflows");
+    std::fs::write(
+        workflows.join("on-deploy.workflow.toml"),
+        r#"
+name = "on-deploy"
+output_from = "input"
+
+[[triggers]]
+kind = "signal"
+name = "deploy"
+
+[[steps]]
+key = "settle"
+kind = "sleep"
+duration = "1ms"
+"#,
+    )
+    .expect("write");
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while client.trigger_status().await.expect("status").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the binding was never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let emit = EmitTriggerEventRequest {
+        target: "deploy".into(),
+        event_id: Some("release-1".into()),
+        payload: json!({ "version": 1 }),
+    };
+    let first = client.emit_trigger_event(&emit).await.expect("emit");
+    let TriggerEventOutcome::Admitted { run_id } = &first.emitted[0].outcome else {
+        panic!("{first:?}");
+    };
+    let again = client.emit_trigger_event(&emit).await.expect("emit again");
+    assert_eq!(
+        again.emitted[0].outcome,
+        TriggerEventOutcome::Existing {
+            run_id: run_id.clone()
+        }
+    );
+    let done = watch_until(&client, run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(done.output, Some(json!({ "version": 1 })));
+
+    let cli_host = Arc::new(ServiceHost::new(
+        client.clone(),
+        ServiceHostOptions::default(),
+        tokio::runtime::Handle::current(),
+    ));
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let outcome = bcode_workflow_ui_cli::execute(
+        Some(bcode_workflow_ui_cli::WorkflowsCommand::Signal {
+            name: "deploy".into(),
+            target: None,
+            signal: None,
+            json: Some(r#"{"version":2}"#.into()),
+            event_id: Some("release-2".into()),
+        }),
+        cli_host,
+        &mut out,
+        &mut err,
+    )
+    .await;
+    let out = String::from_utf8(out).expect("utf-8");
+    assert_eq!(
+        outcome,
+        bcode_workflow_ui_cli::Outcome::Completed,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(
+        out.starts_with("event release-2\non-deploy#deploy started run-"),
+        "{out}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalog_and_validation_read_the_workspace() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    fixture.definition("broken", "name = \"broken\"\nsteps = 3\n");
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let catalog = client
+        .catalog(&CatalogRequest {
+            workspace: Some(fixture.workspace.clone()),
+        })
+        .await
+        .expect("catalog");
+    let names: BTreeSet<_> = catalog
+        .snapshot
+        .entries()
+        .iter()
+        .map(|entry| (entry.name.clone(), entry.readiness.is_runnable()))
+        .collect();
+    assert!(names.contains(&("review".to_owned(), true)), "{names:?}");
+    assert!(names.contains(&("broken".to_owned(), false)), "{names:?}");
+
+    let workflows = fixture.workspace.join(".bcode").join("workflows");
+    let valid = client
+        .validate(&ValidateRequest {
+            path: workflows.join("review.workflow.toml"),
+        })
+        .await
+        .expect("validate");
+    assert!(valid.diagnostics.is_empty(), "{:?}", valid.diagnostics);
+    let invalid = client
+        .validate(&ValidateRequest {
+            path: workflows.join("broken.workflow.toml"),
+        })
+        .await
+        .expect("validate");
+    assert!(bcode_workflow::models::has_errors(&invalid.diagnostics));
+
+    let missing = client.start(&fixture.start("nope")).await.unwrap_err();
+    assert!(missing.is_rejection(), "{missing:?}");
+    let relative = client
+        .catalog(&CatalogRequest {
+            workspace: Some(PathBuf::from("relative")),
+        })
+        .await
+        .unwrap_err();
+    assert!(relative.is_rejection(), "{relative:?}");
+}

@@ -651,6 +651,30 @@ contributing plugins depend on the models crate only.
 returns the task registry (host kinds, plugin steps and `bcode.script`), the script runtimes and
 the trigger kinds, with a diagnostic for everything skipped.
 
+**Hosting as built.**
+
+* `workflow-plugin` owns the engine's thread in the daemon. It opens `<state dir>/workflow/workflows.db`,
+  drives runs with `Engine::drive` (whose heartbeat renews leases independently of scheduling
+  passes), supervises triggers, and rediscovers the trigger roots periodically. Plugins are also
+  activated by short-lived local hosts, so the engine starts on its own only in the process
+  registered as the daemon of its state directory; elsewhere it starts only when a service call
+  reaches it.
+* The service is `bcode.workflow/v1`, with its models in `plugins/workflow-plugin/models`. Plugin
+  services answer requests and cannot push, so live views are long polls with a cursor: `run.watch`
+  returns the commits after the caller's sequence number plus a fresh snapshot, and `runs.watch`
+  and `catalog.watch` return the list or catalog when its revision changes.
+* `packages/workflow-ui/client` implements `WorkflowUiHost` and `WorkflowCliHost` over the
+  service, through `BcodeClient` or any other transport. `bcode workflows` runs on it, and so can
+  `/workflows` and `bcode-workflows`.
+* Step kinds, script runtimes and trigger kinds are registered through one `Registrations`
+  value in the plugin. It links the `shell.exec` step (from `shell-plugin`) and the JS and Lua
+  runtimes directly, until plugin-contributed kinds are collected through the SDK.
+* Runs carry a `working_directory`, set from the submitter's workspace and inherited by
+  child runs. Agent and shell steps work there.
+* The agent step talks to the daemon's own sessions as a client. When a run belongs to a session,
+  the agent's session is its child, with an id committed before the spawn. Otherwise a top-level
+  session is created and its id committed right after.
+
 ### 2.9 Rebuilt features
 
 * **Loop and goal** become bundled definitions instead of Rust graph surgery. Their state lives in

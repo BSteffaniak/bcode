@@ -51,6 +51,8 @@ members = [
     "plugins/web-search-plugin",
     "plugins/vim-edit-plugin",
     "plugins/workflow-js-plugin",
+    "plugins/workflow-plugin",
+    "plugins/workflow-plugin/models",
     "plugins/workflow-lua-plugin",
     "plugins/model-plugin",
     "plugins/compressed-session-search-plugin",
@@ -164,6 +166,7 @@ members = [
     "packages/workflow/models",
     "packages/workflow-ui",
     "packages/workflow-ui/cli",
+    "packages/workflow-ui/client",
     "packages/workflow-ui/models",
     "packages/worktree",
     "packages/worktree/models",
@@ -402,8 +405,11 @@ bcode_workflow                          = { version = "0.0.1-alpha.0", default-f
 bcode_workflow_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow/models" }
 bcode_workflow_js_plugin                = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-js-plugin" }
 bcode_workflow_lua_plugin               = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-lua-plugin" }
+bcode_workflow_plugin                   = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-plugin" }
+bcode_workflow_plugin_models            = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-plugin/models" }
 bcode_workflow_ui                       = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow-ui" }
 bcode_workflow_ui_cli                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow-ui/cli" }
+bcode_workflow_ui_client                = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow-ui/client" }
 bcode_workflow_ui_models                = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow-ui/models" }
 bcode_worktree                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree" }
 bcode_worktree_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree/models" }

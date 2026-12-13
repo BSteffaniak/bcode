@@ -1,0 +1,337 @@
+//! Workflows hosted in a real daemon, driven through `bcode workflows`.
+//!
+//! A TOML workflow runs a `shell.exec` step and then an `agent` step against the offline fake
+//! model provider. The daemon is killed while the agent's turn runs, and a new daemon on the
+//! same state finishes the run, reattaching to the agent's session instead of starting another
+//! (the turn the killed daemon was running is continued in that session).
+//!
+//! No real model provider, account or network is used.
+#![cfg(all(
+    unix,
+    feature = "app",
+    feature = "static-bundled-workflow-plugin",
+    feature = "static-bundled-fake-provider-plugin",
+    feature = "static-bundled-default-agents-plugin"
+))]
+#![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
+#![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
+#![allow(clippy::multiple_crate_versions)]
+
+use std::fmt::Write as _;
+use std::io::{Read as _, Seek as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+const OUTPUT_BUDGET: u64 = 4 * 1024 * 1024;
+
+const WORKFLOW: &str = r#"
+name = "build-and-review"
+output_from = "{'build': steps.build.output.stdout, 'review': steps.review.output.text}"
+
+[[steps]]
+key = "build"
+kind = "shell.exec"
+config = { command = "printf built" }
+
+[[steps]]
+key = "review"
+kind = "agent"
+needs = "build"
+prompt = "Review the build."
+input = "{'stdout': steps.build.output.stdout}"
+"#;
+
+/// A daemon this test started; killed (SIGKILL) and reaped when dropped.
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Reply {
+    ok: bool,
+    stdout: String,
+    stderr: String,
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    config: PathBuf,
+    workspace: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(root.path())
+            .unwrap()
+            .join("workspace");
+        let workflows = workspace.join(".bcode").join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("build-and-review.workflow.toml"), WORKFLOW).unwrap();
+        // The fake model answers each turn after a delay, long enough to kill the daemon
+        // while the agent's turn runs. Short leases let the next daemon take the run over
+        // quickly.
+        let config = root.path().join("bcode.toml");
+        std::fs::write(
+            &config,
+            r#"[plugins]
+default = "none"
+enabled = ["bcode.workflow", "bcode.fake-provider", "bcode.default-agents"]
+
+[model]
+provider_plugin_id = "bcode.fake-provider"
+model_id = "fake-echo"
+
+[model.prompt_cache]
+mode = "off"
+
+[model.settings]
+fake_turn_delay_ms = "4000"
+
+[plugins.config."bcode.workflow"]
+lease_ttl_ms = 2000
+"#,
+        )
+        .unwrap();
+        Self {
+            root,
+            config,
+            workspace,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_bcode"));
+        command
+            .env_clear()
+            .env("HOME", self.root.path())
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("PATH", "/usr/bin:/bin")
+            .env("BCODE_CONFIG", &self.config)
+            .env("BCODE_DISABLE_REMOTE_MODEL_CATALOG", "1")
+            .arg("--state-root")
+            .arg(self.root.path().join("state"))
+            .current_dir(&self.workspace)
+            .stdin(Stdio::null());
+        command
+    }
+
+    /// Start a daemon and wait until it answers the workflow service.
+    fn daemon(&self, name: &str) -> Daemon {
+        let log = std::fs::File::create(self.root.path().join(format!("{name}.log"))).unwrap();
+        let child = self
+            .command()
+            .args(["server", "run"])
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let mut daemon = Daemon(child);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon {name} exited{}",
+                self.logs()
+            );
+            if self.run(&["server", "status"]).ok && self.run(&["workflows", "list"]).ok {
+                return daemon;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon {name} never answered{}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> Reply {
+        let mut out = tempfile::tempfile().unwrap();
+        let mut err = tempfile::tempfile().unwrap();
+        let mut child = self
+            .command()
+            .args(args)
+            .stdout(Stdio::from(out.try_clone().unwrap()))
+            .stderr(Stdio::from(err.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("bounded CLI operation timed out: {args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        out.rewind().unwrap();
+        err.rewind().unwrap();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        out.take(OUTPUT_BUDGET).read_to_string(&mut stdout).unwrap();
+        err.take(OUTPUT_BUDGET).read_to_string(&mut stderr).unwrap();
+        Reply {
+            ok: status.success(),
+            stdout,
+            stderr,
+        }
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let reply = self.run(args);
+        assert!(
+            reply.ok,
+            "{args:?} failed: {}{}{}",
+            reply.stdout,
+            reply.stderr,
+            self.logs()
+        );
+        serde_json::from_str(&reply.stdout)
+            .unwrap_or_else(|error| panic!("{args:?} printed no JSON ({error}): {}", reply.stdout))
+    }
+
+    /// Inspect `run` until `done` holds.
+    fn inspect_until(&self, run: &str, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let snapshot = self.json(&["workflows", "inspect", run, "--json"]);
+            if done(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run {run} never reached {what}: {snapshot:#}{}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn logs(&self) -> String {
+        let mut logs = String::new();
+        collect_logs(self.root.path(), &mut logs, 0);
+        logs
+    }
+}
+
+fn collect_logs(directory: &Path, logs: &mut String, depth: usize) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && depth < 6 {
+            collect_logs(&path, logs, depth + 1);
+        } else if path.extension().is_some_and(|extension| extension == "log")
+            && let Ok(text) = std::fs::read_to_string(&path)
+        {
+            let start = text.len().saturating_sub(16 * 1024);
+            let start = (start..text.len())
+                .find(|index| text.is_char_boundary(*index))
+                .unwrap_or(text.len());
+            let _ = write!(logs, "\n== {}\n{}", path.display(), &text[start..]);
+        }
+    }
+}
+
+/// The child session of the task executing `step`.
+fn child_session(snapshot: &Value, step: &str) -> Option<String> {
+    snapshot["tasks"]
+        .as_array()?
+        .iter()
+        .find(|task| task["record"]["step_key"] == step)?
+        .get("child_session")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn status(snapshot: &Value) -> &str {
+    snapshot["summary"]["status"].as_str().unwrap_or_default()
+}
+
+/// Every activated submission (a prompt the session started a turn for) under `value`, as
+/// text.
+fn activated_prompts(value: &Value, found: &mut Vec<String>) {
+    match value {
+        Value::Object(object) => {
+            if let Some(text) = object
+                .get("submission_activated")
+                .and_then(|activated| activated.get("text"))
+                .and_then(Value::as_str)
+            {
+                found.push(text.to_owned());
+            }
+            for field in object.values() {
+                activated_prompts(field, found);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                activated_prompts(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// How many times the session received the step's prompt.
+fn prompts(fixture: &Fixture, session: &str) -> usize {
+    let history = fixture.json(&["session", "history", session, "--limit", "200", "--json"]);
+    let mut found = Vec::new();
+    activated_prompts(&history, &mut found);
+    found
+        .iter()
+        .filter(|message| message.contains("Review the build."))
+        .count()
+}
+
+#[test]
+fn a_workflow_survives_its_daemon_being_killed_mid_agent_turn() {
+    let fixture = Fixture::new();
+    let first = fixture.daemon("first");
+
+    let started = fixture.json(&["workflows", "run", "build-and-review", "--json"]);
+    let run = started["run_id"].as_str().expect("a run id").to_owned();
+    let running = fixture.inspect_until(&run, "a running agent step", |snapshot| {
+        child_session(snapshot, "review").is_some()
+    });
+    assert_eq!(status(&running), "active");
+    let session = child_session(&running, "review").unwrap();
+
+    // Kill the daemon outright while the agent's turn runs.
+    drop(first);
+
+    let _second = fixture.daemon("second");
+    let done = fixture.inspect_until(&run, "its end", |snapshot| status(snapshot) != "active");
+    assert_eq!(status(&done), "completed", "{done:#}{}", fixture.logs());
+    assert_eq!(done["output"]["build"], "built", "{done:#}");
+    let review = done["output"]["review"].as_str().unwrap_or_default();
+    assert!(
+        review.starts_with("fake: "),
+        "the fake model answered: {done:#}"
+    );
+    assert_eq!(
+        child_session(&done, "review").as_deref(),
+        Some(session.as_str()),
+        "the agent step kept its session"
+    );
+    // The killed daemon lost the turn it was running; the step continued it in the same
+    // session rather than starting the agent again.
+    assert_eq!(
+        prompts(&fixture, &session),
+        1,
+        "the agent's prompt was sent once"
+    );
+}

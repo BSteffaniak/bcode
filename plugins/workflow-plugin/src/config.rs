@@ -1,0 +1,121 @@
+//! The plugin's configuration, `[plugins.config."bcode.workflow"]`.
+
+use std::path::PathBuf;
+
+use bcode_workflow::models::ConfiguredBinding;
+use bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID;
+use serde::Deserialize;
+
+/// Lease lifetime when the configuration names none.
+pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
+
+/// How long an activated plugin waits before it starts driving runs, unless a service call
+/// arrives first. Only the registered daemon starts on its own; see
+/// [`Autostart::WhenDaemon`](crate::host::Autostart::WhenDaemon).
+pub const DEFAULT_START_DELAY_MS: u64 = 1_500;
+
+/// The workflow plugin's settings.
+///
+/// ```toml
+/// [plugins.config."bcode.workflow"]
+/// host = true                        # drive runs and triggers in this daemon
+/// lease_ttl_ms = 30000               # how long a run survives a silent daemon
+/// repositories = ["/srv/workflows"]  # extra discovery roots (definition directories)
+/// trigger_workspaces = ["/src/app"]  # workspaces whose own definitions' triggers run
+///
+/// [[plugins.config."bcode.workflow".bindings]]
+/// workflow = "nightly-check"
+/// kind = "cron"
+/// config = { schedule = "0 3 * * *" }
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkflowConfig {
+    /// Run the engine in this process. When false the service answers
+    /// [`unavailable`](bcode_workflow_plugin_models::error::UNAVAILABLE) and nothing runs here;
+    /// other daemons sharing the store still drive its runs.
+    pub host: bool,
+    /// The run and trigger lease lifetime, in milliseconds.
+    pub lease_ttl_ms: u64,
+    /// See [`DEFAULT_START_DELAY_MS`].
+    pub start_delay_ms: u64,
+    /// The store's directory; `<state dir>/workflow` when absent.
+    pub state_dir: Option<PathBuf>,
+    /// Extra discovery roots, scanned for every catalog at repository precedence.
+    pub repositories: Vec<PathBuf>,
+    /// Workspaces whose `.bcode/workflows` and `workflows` definitions have their triggers
+    /// bound. Triggers in the configured, user and repository roots are always bound.
+    pub trigger_workspaces: Vec<PathBuf>,
+    /// Trigger bindings added to catalog workflows.
+    pub bindings: Vec<ConfiguredBinding>,
+}
+
+impl Default for WorkflowConfig {
+    fn default() -> Self {
+        Self {
+            host: true,
+            lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            start_delay_ms: DEFAULT_START_DELAY_MS,
+            state_dir: None,
+            repositories: Vec::new(),
+            trigger_workspaces: Vec::new(),
+            bindings: Vec::new(),
+        }
+    }
+}
+
+impl WorkflowConfig {
+    /// The plugin's section of the process's bcode configuration; defaults when there is none.
+    ///
+    /// # Errors
+    ///
+    /// * When the configuration cannot be loaded or the section does not match
+    ///   [`WorkflowConfig`].
+    pub fn load() -> Result<Self, String> {
+        let config = bcode_config::load_config().map_err(|error| error.to_string())?;
+        config.plugins.config.get(WORKFLOW_PLUGIN_ID).map_or_else(
+            || Ok(Self::default()),
+            |value| {
+                value.clone().try_into().map_err(|error: toml::de::Error| {
+                    format!("[plugins.config.\"{WORKFLOW_PLUGIN_ID}\"]: {error}")
+                })
+            },
+        )
+    }
+
+    /// The store's directory.
+    #[must_use]
+    pub fn state_dir(&self) -> PathBuf {
+        self.state_dir
+            .clone()
+            .unwrap_or_else(|| bcode_config::default_state_dir().join("workflow"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_section_reads_with_defaults_for_what_it_omits() {
+        let value: toml::Value = toml::from_str(
+            r#"
+lease_ttl_ms = 5000
+repositories = ["/srv/workflows"]
+
+[[bindings]]
+workflow = "nightly"
+kind = "cron"
+config = { schedule = "0 3 * * *" }
+"#,
+        )
+        .unwrap();
+        let config: WorkflowConfig = value.try_into().unwrap();
+        assert!(config.host);
+        assert_eq!(config.lease_ttl_ms, 5000);
+        assert_eq!(config.start_delay_ms, DEFAULT_START_DELAY_MS);
+        assert_eq!(config.repositories, vec![PathBuf::from("/srv/workflows")]);
+        assert_eq!(config.bindings.len(), 1);
+        assert_eq!(config.bindings[0].workflow, "nightly");
+    }
+}

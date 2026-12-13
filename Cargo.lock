@@ -1833,6 +1833,7 @@ dependencies = [
  "bcode_workflow",
  "bcode_workflow_js_plugin",
  "bcode_workflow_lua_plugin",
+ "bcode_workflow_plugin",
  "bcode_worktree_plugin",
  "bcode_xray_plugin",
  "bmux_plugin_runtime",
@@ -4455,6 +4456,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_plugin"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "async-trait",
+ "bcode_client",
+ "bcode_config",
+ "bcode_daemon_lifecycle",
+ "bcode_ipc",
+ "bcode_plugin_sdk",
+ "bcode_session_models",
+ "bcode_shell_plugin",
+ "bcode_workflow",
+ "bcode_workflow_js_plugin",
+ "bcode_workflow_lua_plugin",
+ "bcode_workflow_plugin_models",
+ "bcode_workflow_ui",
+ "bcode_workflow_ui_cli",
+ "bcode_workflow_ui_client",
+ "bcode_workflow_ui_models",
+ "clap",
+ "futures 0.3.34",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.2+spec-1.1.0",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "bcode_workflow_plugin_models"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_workflow_models",
+ "bcode_workflow_ui_models",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bcode_workflow_ui"
 version = "0.0.1-alpha.0"
 dependencies = [
@@ -4480,6 +4522,20 @@ version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_workflow_ui",
  "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "bcode_workflow_ui_client"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "async-trait",
+ "bcode_client",
+ "bcode_workflow_plugin_models",
+ "bcode_workflow_ui",
+ "bcode_workflow_ui_cli",
  "serde",
  "serde_json",
  "tokio",

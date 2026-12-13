@@ -314,6 +314,10 @@ static-bundled-plugins = [
     "static-bundled-vox-plugin",
     "bcode_cli/static-bundled-plugins",
 ]
+static-bundled-workflow-plugin = [
+    "bundled-plugins",
+    "bcode_bundled_plugins/static-bundled-workflow-plugin",
+]
 static-bundled-question-plugin = [
     "bundled-plugins",
     "cli",

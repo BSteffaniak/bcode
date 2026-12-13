@@ -1,0 +1,28 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "The bcode workflow UI and command line over the daemon's workflow service"
+edition     = { workspace = true }
+keywords    = ["bcode", "client", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_ui_client"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+async-trait                  = { workspace = true }
+bcode_client                 = { workspace = true }
+bcode_workflow_plugin_models = { workspace = true }
+bcode_workflow_ui            = { workspace = true }
+bcode_workflow_ui_cli        = { workspace = true }
+serde                        = { workspace = true, features = ["std"] }
+serde_json                   = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[features]
+default          = []
+fail-on-warnings = []

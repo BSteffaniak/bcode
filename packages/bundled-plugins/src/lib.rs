@@ -160,6 +160,8 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(usage_plugin());
     #[cfg(feature = "static-bundled-feedback-plugin")]
     plugins.push(feedback_plugin());
+    #[cfg(feature = "static-bundled-workflow-plugin")]
+    plugins.push(workflow_plugin());
     #[cfg(feature = "static-bundled-metrics-plugin")]
     plugins.push(metrics_plugin());
     #[cfg(feature = "static-bundled-recap-plugin")]
@@ -329,6 +331,15 @@ fn feedback_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_feedback_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_feedback_plugin::cli_registration)
+}
+
+#[cfg(feature = "static-bundled-workflow-plugin")]
+fn workflow_plugin() -> bcode_plugin::StaticBundledPlugin {
+    bcode_plugin::StaticBundledPlugin::from_definition(
+        include_str!("../../../plugins/workflow-plugin/bcode-plugin.toml"),
+        bcode_workflow_plugin::plugin_definition,
+    )
+    .with_cli_registration(bcode_workflow_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-usage-plugin")]

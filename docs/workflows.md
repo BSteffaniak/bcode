@@ -176,8 +176,24 @@ input = "{'path': '.'}"
 A child bcode session. Fields: `prompt`, `profile`, `model`, `tools` (`allow` and `deny`
 lists), `context` (`fresh`, `fork` or `shared`) and `response`: `text`,
 `{ type = "schema", schema = ..., max_corrections = ... }`, or
-`{ type = "contribute", field = ... }`. Definitions with agent steps validate today; running
-them needs the agent step adapter.
+`{ type = "contribute", field = ... }`.
+
+The workflow plugin runs agent steps. The agent receives `prompt`, followed by the step's
+`input` as JSON. Its session works in the run's working directory, and is a child of the
+run's session when the run belongs to one.
+
+| `response` | Step output |
+|---|---|
+| `text` | `{ text, session_id, turn_id }` |
+| `schema` | the JSON value the agent produced, checked against `schema` with up to `max_corrections` (default 2) correction rounds |
+| `contribute` | the step input object with `field` set to the value the agent produced |
+
+An agent step survives restarts: its session and turn are recorded before anything depends
+on them, so a daemon that picks up the run reattaches to the same session instead of
+starting another. Aborting the run cancels the agent's turn. A turn that ends in error fails
+the step with `agent_failed`; an answer that is not the requested JSON fails it with
+`agent_output_invalid`. Only `context = "fresh"` runs so far; `tools.deny` is not applied
+yet.
 
 ### `script` (provided by plugins)
 
@@ -203,6 +219,36 @@ not their plugin is installed; a run waits on a step whose kind no plugin provid
 plugin declares schemas for the step's input, config or output, a value outside them fails
 the step. See [Extending workflows with plugins](#extending-workflows-with-plugins) for
 writing one.
+
+### `shell.exec`
+
+Runs one shell command (`bash -o pipefail -c`; `cmd /C` on Windows) and captures its result.
+
+```toml
+[[steps]]
+key = "test"
+kind = "shell.exec"
+effect = "idempotent"   # safe to rerun after a crash
+config = { command = "cargo test", transient_codes = [75] }
+```
+
+| Field | Where | Meaning |
+|---|---|---|
+| `command` | `config`, or the step input when `config` has none | Required. |
+| `cwd` | step input, then `config` | Working directory. Relative paths resolve against the run's working directory, which is also the default. |
+| `env` | `config`, then step input (the input wins per name) | Extra environment variables. |
+| `stdin` | step input | Text written to standard input. |
+| `max_output_bytes` | `config` | Bytes kept of stdout and of stderr each (default 1 MiB); the rest is dropped and flagged. |
+| `success_codes` | `config` | Exit codes that complete the step (default `[0]`). |
+| `transient_codes` | `config` | Failing exit codes that are retryable. Others fail terminally. |
+
+The output is `{ exit_code, signal, success, stdout, stderr, stdout_truncated,
+stderr_truncated, duration_ms }`. A failing exit fails the step with `exit_status`, carrying
+the same object as the error's detail.
+
+`shell.exec` is `unsafe` by default: a command cut off by a crash is not rerun, and the step
+fails as `interrupted`. Declare `effect = "idempotent"` on steps that are safe to repeat. An
+abort or a step timeout kills the command.
 
 ## Expressions
 
@@ -472,6 +518,68 @@ config = { repo = "/Users/me/src/app", branch = "main" }
   starts over once it admits an event again. Each binding reports its health (running, on
   standby behind another daemon, backing off, failed, finished), its cursor, its last event
   and its diagnostics.
+
+## Running workflows in bcode
+
+The bundled workflow plugin (`bcode.workflow`) runs workflows inside the bcode daemon. It is
+enabled by default. Disable it like any plugin (`[plugins] disabled = ["bcode.workflow"]`);
+bcode keeps working without it, and runs it stored stay in the store until a daemon with the
+plugin enabled picks them up.
+
+```sh
+bcode workflows list                        # the catalog, seen from the current directory
+bcode workflows validate review.workflow.toml
+bcode workflows run review --input '{"files": ["a.rs"]}' --wait
+bcode workflows watch <run>                 # follow a run until it ends
+bcode workflows inspect <run> --json
+bcode workflows signal <run> approve approval --json '{"approved": true}'
+bcode workflows signal deploy --json '{"version": "1.2.0"}' --event-id release-1.2.0
+bcode workflows triggers                    # every trigger binding's health
+bcode workflows abort <run> --reason "superseded"
+bcode workflows                             # the interactive UI
+```
+
+* `run`, `list` and `validate` resolve definitions from the current directory as the
+  workspace; the run's steps work in that directory.
+* `signal` with a run, a target and a signal delivers a value to a waiting step (`approve`)
+  or task (`t7`). `signal` with only a name emits a named event to every `signal` trigger
+  with that name, or to one binding named `<workflow>#<binding>`; resending an event id
+  returns the runs it started.
+* `run --wait`, `watch` and `--headless` exit with `0` (completed), `1` (failed), `2`
+  (aborted), `3` (usage or validation error) or `4` (infrastructure error).
+
+### Where things live
+
+* Runs are stored in `<state dir>/workflow/workflows.db`. Every daemon sharing that state
+  directory, of any bcode version, can admit runs. Each run is driven by the one daemon that
+  holds its lease; a daemon that stops releases its leases, and one that dies loses them
+  after `lease_ttl_ms`, when another daemon takes the runs over and continues them.
+* The daemon binds the triggers of definitions in `<config_dir>/workflows`,
+  `<state_dir>/workflows`, the configured `repositories`, and the configured
+  `trigger_workspaces`. It rediscovers them every 30 seconds.
+
+### Configuration
+
+```toml
+[plugins.config."bcode.workflow"]
+host = true                       # drive runs and triggers in this daemon
+lease_ttl_ms = 30000              # how long a silent daemon keeps its runs
+repositories = ["/srv/workflows"] # extra discovery roots
+trigger_workspaces = ["/src/app"] # workspaces whose own definitions' triggers are bound
+
+[[plugins.config."bcode.workflow".bindings]]
+workflow = "nightly-check"
+kind = "cron"
+config = { schedule = "0 3 * * *" }
+```
+
+### Programmatic access
+
+The daemon serves workflows as the plugin service `bcode.workflow/v1`. Its requests and
+responses are in `bcode_workflow_plugin_models`. `bcode_workflow_ui_client` wraps it as a
+typed `WorkflowClient` and as a `ServiceHost` that the workflow UI and command line run on.
+Live views are long polls: `run.watch` returns a run's new commits and its state after them,
+and `runs.watch` and `catalog.watch` return the run list or catalog when they change.
 
 ## Discovery
 

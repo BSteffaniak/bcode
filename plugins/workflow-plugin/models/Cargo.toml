@@ -1,0 +1,21 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Requests and responses of the bcode workflow service (`bcode.workflow/v1`)"
+edition     = { workspace = true }
+keywords    = ["bcode", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_plugin_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_workflow_models    = { workspace = true }
+bcode_workflow_ui_models = { workspace = true }
+serde                    = { workspace = true, features = ["derive", "std"] }
+serde_json               = { workspace = true, features = ["std"] }
+
+[features]
+default          = []
+fail-on-warnings = []
