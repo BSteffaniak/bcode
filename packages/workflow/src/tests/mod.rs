@@ -23,6 +23,7 @@ mod conformance;
 mod crash;
 mod definitions;
 mod engine;
+mod external;
 mod gaps;
 mod kinds;
 mod leases;

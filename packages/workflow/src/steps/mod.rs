@@ -19,7 +19,7 @@ mod call;
 mod gates;
 mod iterate;
 mod map;
-mod scope;
+pub(crate) mod scope;
 
 use std::sync::Arc;
 

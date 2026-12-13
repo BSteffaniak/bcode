@@ -3,6 +3,7 @@
 pub mod admission;
 pub mod assemble;
 pub mod core;
+mod external;
 mod invocation;
 mod plan_edit;
 mod reconcile;
@@ -22,6 +23,7 @@ use tokio::sync::{Mutex, watch};
 
 pub use self::admission::Submitted;
 use self::core::Core;
+pub use self::external::{Spawned, SpawnedTask, SpawnedWork};
 pub use self::scheduler::TickReport;
 pub use self::triggers::EmittedEvent;
 use crate::clock::{Clock, SystemClock};
@@ -298,6 +300,46 @@ impl Engine {
     /// * [`EngineError::Storage`].
     pub async fn edit_plan(&self, run: &RunId, edit: PlanEdit) -> Result<(), EngineError> {
         plan_edit::edit_plan(&self.core, run, edit).await
+    }
+
+    /// Add `tasks` as owned children of the live task `parent`, from outside the task's own
+    /// phases (an agent step's session adding work while its task sleeps). The children run
+    /// like any other task: the parent's `completing` hold waits for them, and aborting the
+    /// parent aborts them. Each child's step key is `<parent step key>/<key>`. Requires holding
+    /// the run's lease.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::NotOwner`] when this engine does not hold the run's lease.
+    /// * [`EngineError::TaskNotFound`], or [`EngineError::Refused`] when the parent has ended,
+    ///   is finishing or is being aborted.
+    /// * [`EngineError::Invalid`] for an empty list, an invalid key or a step key that exists.
+    /// * [`EngineError::Storage`].
+    pub async fn spawn_tasks(
+        &self,
+        run: &RunId,
+        parent: TaskId,
+        tasks: Vec<SpawnedTask>,
+    ) -> Result<Vec<Spawned>, EngineError> {
+        external::spawn_tasks(&self.core, run, parent, tasks).await
+    }
+
+    /// Admit `submission` as a child run of the live task `parent` of `run`. The child inherits
+    /// the parent run's pinned policy, so its depth and descendant limits govern recursion. A
+    /// submission whose idempotency key names an existing run returns it.
+    ///
+    /// # Errors
+    ///
+    /// * [`EngineError::RunNotFound`], [`EngineError::TaskNotFound`], or
+    ///   [`EngineError::Refused`] when the parent has ended or a limit would be exceeded.
+    /// * As [`Self::submit`].
+    pub async fn submit_child(
+        &self,
+        run: &RunId,
+        parent: TaskId,
+        submission: Submission,
+    ) -> Result<Submitted, EngineError> {
+        external::submit_child(&self.core, run, parent, submission).await
     }
 
     /// Run one scheduling pass. Phases reserved in the pass run to their next park or outcome.
