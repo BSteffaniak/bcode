@@ -519,6 +519,7 @@ pub fn static_loop_plugin() -> bcode_plugin::StaticBundledPlugin {
         include_str!("../../../plugins/loop-plugin/bcode-plugin.toml"),
         bcode_loop_plugin::plugin_definition,
     )
+    .with_cli_registration(bcode_loop_plugin::cli_registration)
 }
 
 #[cfg(feature = "static-bundled-read-plugin")]

@@ -2866,11 +2866,19 @@ dependencies = [
 name = "bcode_loop_plugin"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "async-trait",
+ "bcode_client",
+ "bcode_command",
  "bcode_model",
  "bcode_plugin_sdk",
  "bcode_tool",
+ "bcode_workflow",
+ "bcode_workflow_models",
+ "bcode_workflow_plugin_models",
+ "clap",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

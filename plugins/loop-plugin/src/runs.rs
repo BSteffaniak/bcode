@@ -1,0 +1,343 @@
+//! Starting, following and stopping loop and goal runs through the daemon's workflow service
+//! (`bcode.workflow/v1`), and describing their progress.
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use bcode_client::BcodeClient;
+use bcode_workflow_models::{RunId, RunStatus, TaskOutcome};
+use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot, RunSummary};
+use bcode_workflow_plugin_models::{
+    AbortRequest, InspectRunRequest, ListRunsRequest, MAX_WATCH_WAIT_MS, RunListResponse,
+    StartRunRequest, StartRunResponse, WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID,
+    WatchRunRequest, WatchRunResponse, op,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::judge::{JudgeOutput, Outcome};
+use crate::templates;
+
+/// How long one watch call waits.
+const WATCH_WAIT_MS: u64 = 5_000;
+
+/// The daemon's workflow service.
+#[derive(Debug, Clone)]
+pub struct Workflows {
+    client: BcodeClient,
+}
+
+impl Workflows {
+    /// The service of the daemon `client` talks to. The request timeout is raised so a watch
+    /// never times out before the service answers it.
+    #[must_use]
+    pub const fn new(client: BcodeClient) -> Self {
+        Self {
+            client: client.with_request_timeout(Duration::from_millis(MAX_WATCH_WAIT_MS + 20_000)),
+        }
+    }
+
+    /// The service of this process's default daemon.
+    #[must_use]
+    pub fn default_endpoint() -> Self {
+        Self::new(BcodeClient::default_endpoint())
+    }
+
+    async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: &Q,
+    ) -> Result<R, String> {
+        let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+        let response = self
+            .client
+            .invoke_plugin_service(
+                WORKFLOW_PLUGIN_ID.to_owned(),
+                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
+                operation.to_owned(),
+                payload,
+            )
+            .await
+            .map_err(|error| format!("the workflow service is unreachable: {error}"))?;
+        if let Some(error) = response.error {
+            return Err(error.message);
+        }
+        serde_json::from_slice(&response.payload)
+            .map_err(|error| format!("unreadable {operation} response: {error}"))
+    }
+
+    /// Start a run.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn start(&self, request: &StartRunRequest) -> Result<StartRunResponse, String> {
+        self.call(op::START, request).await
+    }
+
+    /// Read a run.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn inspect(&self, run: &RunId) -> Result<RunSnapshot, String> {
+        self.call(op::INSPECT, &InspectRunRequest { run: run.clone() })
+            .await
+    }
+
+    /// Wait for a run's commits after `after_seq`.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn watch(
+        &self,
+        run: &RunId,
+        after_seq: Option<u64>,
+    ) -> Result<WatchRunResponse, String> {
+        self.call(
+            op::WATCH_RUN,
+            &WatchRunRequest {
+                run: run.clone(),
+                after_seq,
+                wait_ms: WATCH_WAIT_MS,
+            },
+        )
+        .await
+    }
+
+    /// Abort a run.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn abort(&self, run: &RunId, reason: &str) -> Result<(), String> {
+        let _done: Value = self
+            .call(
+                op::ABORT,
+                &AbortRequest {
+                    target: AbortTarget::Run { run: run.clone() },
+                    reason: Some(reason.to_owned()),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The newest run of `template` associated with `session`.
+    ///
+    /// # Errors
+    ///
+    /// * The service's refusal or a transport failure, as text.
+    pub async fn latest_for_session(
+        &self,
+        template: &str,
+        session: &str,
+    ) -> Result<Option<RunSummary>, String> {
+        let list: RunListResponse = self
+            .call(
+                op::LIST_RUNS,
+                &ListRunsRequest {
+                    status: None,
+                    limit: Some(200),
+                },
+            )
+            .await?;
+        Ok(list
+            .list
+            .runs
+            .into_iter()
+            .find(|run| run.definition.name == template && run.session.as_deref() == Some(session)))
+    }
+}
+
+/// What starting a loop or goal needs besides its parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// The workspace the run works in.
+    pub workspace: Option<PathBuf>,
+    /// The session the run belongs to.
+    pub session: Option<String>,
+}
+
+impl Launch {
+    /// The start request for `template` with `params`.
+    #[must_use]
+    pub fn request(&self, template: &str, params: Value) -> StartRunRequest {
+        StartRunRequest {
+            params,
+            workspace: self.workspace.clone(),
+            session: self.session.clone(),
+            ..StartRunRequest::new(template, Value::Null)
+        }
+    }
+}
+
+/// The judged iterations of a run, oldest first.
+#[must_use]
+pub fn iterations(snapshot: &RunSnapshot) -> Vec<JudgeOutput> {
+    let mut judged: Vec<JudgeOutput> = snapshot
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.record.kind == format!("{}.{}", crate::judge::NAMESPACE, crate::judge::OP)
+        })
+        .filter_map(|task| match task.record.terminal_outcome() {
+            Some(TaskOutcome::Completed { result }) => {
+                serde_json::from_value::<JudgeOutput>(result.clone()).ok()
+            }
+            _ => None,
+        })
+        .collect();
+    judged.sort_by_key(|output| output.iteration);
+    judged
+}
+
+const fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Complete => "complete",
+        Outcome::Continue => "continuing",
+        Outcome::Blocked => "blocked",
+        Outcome::Stalled => "stalled",
+        Outcome::Exhausted => "exhausted",
+    }
+}
+
+fn first_line(text: &str) -> &str {
+    text.lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+}
+
+/// One line about one judged iteration.
+#[must_use]
+pub fn iteration_line(output: &JudgeOutput, max_iterations: Option<u64>) -> String {
+    let allowance = max_iterations.map_or_else(String::new, |max| format!("/{max}"));
+    let mut line = format!(
+        "iteration {}{allowance} · {}",
+        output.iterations,
+        outcome_name(output.outcome)
+    );
+    if !output.checkpoints.is_empty() {
+        let done = output
+            .checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.done)
+            .count();
+        let _ = write!(line, " · checkpoints {done}/{}", output.checkpoints.len());
+    }
+    let summary = first_line(&output.summary);
+    if !summary.is_empty() {
+        line.push_str(" · ");
+        line.push_str(summary);
+    }
+    line
+}
+
+/// Where a run is: its status, its iterations and what it produced.
+#[must_use]
+pub fn describe(snapshot: &RunSnapshot) -> String {
+    let summary = &snapshot.summary;
+    let mut text = format!(
+        "{} run {} · {}",
+        summary.definition.name,
+        summary.run_id,
+        summary.status.as_str()
+    );
+    let judged = iterations(snapshot);
+    if let Some(plan) = snapshot
+        .tasks
+        .iter()
+        .find(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == "plan")
+        })
+        .and_then(|task| match task.record.terminal_outcome() {
+            Some(TaskOutcome::Completed { result }) => Some(result.clone()),
+            _ => None,
+        })
+        && let Some(stop) = plan.get("stop_condition").and_then(Value::as_str)
+    {
+        let _ = write!(text, "\nstop condition: {}", first_line(stop));
+    }
+    for output in &judged {
+        text.push('\n');
+        text.push_str(&iteration_line(output, None));
+    }
+    match summary.status {
+        RunStatus::Active => {
+            if judged.is_empty() {
+                text.push_str("\nworking on the first iteration");
+            }
+        }
+        RunStatus::Completed => {
+            if let Some(status) = snapshot
+                .output
+                .as_ref()
+                .and_then(|output| output.get("status").or_else(|| output.get("outcome")))
+                .and_then(Value::as_str)
+            {
+                let _ = write!(text, "\nresult: {status}");
+            }
+        }
+        _ => {
+            if let Some(error) = &snapshot.error {
+                let _ = write!(text, "\nerror: {} ({})", error.message, error.code);
+            }
+        }
+    }
+    let _ = write!(
+        text,
+        "\nfollow it in /workflows, or with `bcode workflows watch {}`",
+        summary.run_id
+    );
+    text
+}
+
+/// The result a finished loop or goal run reports: `complete` or `achieved` for success.
+#[must_use]
+pub fn result_status(snapshot: &RunSnapshot) -> Option<String> {
+    let output = snapshot.output.as_ref()?;
+    let status = if snapshot.summary.definition.name == templates::GOAL {
+        output.get("status")
+    } else {
+        output.get("outcome")
+    };
+    status.and_then(Value::as_str).map(str::to_owned)
+}
+
+/// Whether a finished run reached its stop condition.
+#[must_use]
+pub fn succeeded(snapshot: &RunSnapshot) -> bool {
+    snapshot.summary.status == RunStatus::Completed
+        && matches!(
+            result_status(snapshot).as_deref(),
+            Some("complete" | "achieved")
+        )
+}
+
+/// Run `future` to completion on a runtime of its own, from synchronous plugin code.
+///
+/// # Errors
+///
+/// * The future's own error, or a failure to build the runtime.
+pub fn block_on<F, T>(future: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?
+            .block_on(future)
+    })
+    .join()
+    .map_err(|_| "the loop plugin's worker panicked".to_owned())?
+}

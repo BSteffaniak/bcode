@@ -1,0 +1,243 @@
+# The `/goal` and `bcode goal` template: plan a long-running objective into checkpoints, work
+# through them in judged iterations, then verify the result independently. Contributed by the
+# loop plugin.
+name: goal
+version: "1"
+description: Plan an objective into checkpoints, iterate until they are met, then verify
+params:
+  type: object
+  required: [objective]
+  additionalProperties: false
+  properties:
+    objective:
+      type: string
+      minLength: 1
+      description: What to achieve, in the user's words.
+    stop_condition:
+      type: string
+      minLength: 1
+      description: An authored stop condition; the planner derives one when absent.
+    guidance:
+      type: string
+      description: Extra instructions for planning and implementation.
+    agents:
+      type: string
+      enum: [auto, solo, swarm]
+      description: Whether the working agent may delegate to parallel agents (default auto).
+    max_iterations:
+      type: integer
+      minimum: 1
+      maximum: 200
+      description: Most working iterations before the goal stops as exhausted (default 20).
+    max_stalled:
+      type: integer
+      minimum: 1
+      description: Consecutive iterations without progress before the goal stops as stalled (default 3).
+    judgement:
+      type: object
+      additionalProperties: false
+      description: Optionally require a judgement model to confirm completion.
+      properties:
+        provider_plugin_id: {type: string}
+        model_id: {type: string}
+        auth_profile: {type: string}
+        threshold_percent: {type: integer, minimum: 1, maximum: 100}
+        on_failure: {type: string, enum: [withhold, agent, fail]}
+output_from: >-
+  steps.plan.output.outcome != 'ready'
+    ? {'status': 'clarification_required', 'question': steps.plan.output.clarification}
+    : steps.verify.status == 'completed'
+      ? {'status': steps.verify.output.verified ? 'achieved' : 'unverified',
+         'iterations': steps.work.output.iterations,
+         'checkpoints': steps.work.output.checkpoints,
+         'evidence': steps.verify.output.evidence,
+         'gaps': steps.verify.output.gaps,
+         'summary': steps.work.output.summary}
+      : {'status': steps.work.output.outcome,
+         'iterations': steps.work.output.iterations,
+         'checkpoints': steps.work.output.checkpoints,
+         'evidence': steps.work.output.evidence,
+         'gaps': [],
+         'summary': steps.work.output.summary}
+steps:
+  - key: plan
+    kind: agent
+    prompt: |
+      Plan a durable goal. You are planning, not implementing: inspect the repository and
+      its instructions read-only, and do not change files.
+
+      From the input's `objective` (and `guidance`), produce:
+      * `implementation_prompt`: self-contained instructions a coding agent follows every
+        iteration. Preserve the full requested scope, constraints and exclusions; spell out
+        the scope instead of repeating vague references.
+      * `stop_condition`: when the goal is complete, checkable by a read-only evaluator from
+        inspectable evidence. When the input has an authored `stop_condition`, return it
+        unchanged.
+      * `checkpoints`: the ordered, verifiable milestones on the way (at most 20), each with
+        a `title` and `done_when`.
+
+      Ground the plan in what you observed. Do not invent requirements, commands or results.
+      When `agents` is `swarm`, plan for independent parts that can run in parallel. Set
+      `outcome` to `ready` with an empty `clarification`; when the objective cannot be
+      understood without the user, set it to `clarification_required` and ask one specific
+      question in `clarification`.
+    input: >-
+      {'objective': params.objective,
+       'guidance': has(params.guidance) ? params.guidance : '',
+       'stop_condition': has(params.stop_condition) ? params.stop_condition : null,
+       'agents': has(params.agents) ? params.agents : 'auto'}
+    response:
+      type: schema
+      schema:
+        type: object
+        required: [outcome, clarification, implementation_prompt, stop_condition, checkpoints]
+        properties:
+          outcome: {type: string, enum: [ready, clarification_required]}
+          clarification: {type: string}
+          implementation_prompt: {type: string}
+          stop_condition: {type: string}
+          checkpoints:
+            type: array
+            maxItems: 20
+            items:
+              type: object
+              required: [title, done_when]
+              properties:
+                title: {type: string}
+                done_when: {type: string}
+  - key: work
+    kind: loop
+    needs: plan
+    when: steps.plan.output.outcome == 'ready'
+    max: 200
+    on_exhausted: emit
+    until: output.done
+    input: "{'objective': params.objective, 'plan': steps.plan.output}"
+    body:
+      output_from: steps.judge.output
+      steps:
+        - key: implement
+          kind: agent
+          prompt: |
+            You are one iteration of a durable goal. Follow the input's
+            `implementation_prompt` toward its `stop_condition`, checkpoint by checkpoint.
+
+            Inspect the current repository state and project instructions before choosing
+            work; `checkpoints` record what earlier iterations established, as claims to
+            re-check, not proof. Continue useful work instead of restarting it, prioritise the
+            next open checkpoint, and act on `feedback` from the previous evaluation. When the
+            same action made no progress before, change the approach or name the concrete
+            blocker. Run the relevant validation and persist deliverables so the evaluator can
+            inspect them.
+
+            When `agents` is `swarm` (or `auto` and the work splits into independent parts),
+            delegate independent parts to parallel agents with the `workflow.spawn` tool when it
+            is available, then integrate and verify their results yourself. Successful
+            delegated turns are not integrated changes. Respect normal permissions.
+
+            End with a short report: checkpoints advanced, evidence, and what remains.
+          input: >-
+            {'objective': input.objective,
+             'implementation_prompt': input.plan.implementation_prompt,
+             'stop_condition': input.plan.stop_condition,
+             'checkpoints': iteration == 0 ? input.plan.checkpoints : previous.checkpoints,
+             'feedback': iteration == 0 ? null : previous.feedback,
+             'iteration': iteration,
+             'agents': has(params.agents) ? params.agents : 'auto',
+             'guidance': has(params.guidance) ? params.guidance : ''}
+        - key: evaluate
+          kind: agent
+          needs: implement
+          prompt: |
+            Read-only loop completion evaluation. Decide which checkpoints are done and
+            whether the goal's `stop_condition` holds now. Do not change files or perform
+            implementation work.
+
+            Check every requirement against current, inspectable evidence: read the files,
+            run read-only checks. The implementer's `report` is a claim, not proof. Partial
+            completion, a blocker, or an agent saying it is done is not success. Missing,
+            truncated or stale evidence stays unverified. Never narrow the objective to the
+            work already done.
+
+            Answer with `checkpoints` (every checkpoint, `done` only with evidence),
+            `condition_met`, `evidence` (concrete observations, one per entry), a `summary`,
+            and `feedback` for the next iteration. Set `external_blocker` when only someone
+            outside the goal can unblock it.
+          input: >-
+            {'implementation_prompt': input.plan.implementation_prompt,
+             'stop_condition': input.plan.stop_condition,
+             'objective': input.objective,
+             'checkpoints': iteration == 0 ? input.plan.checkpoints : previous.checkpoints,
+             'iteration': iteration,
+             'max_iterations': has(params.max_iterations) ? params.max_iterations : 20,
+             'report': steps.implement.output.text}
+          response:
+            type: schema
+            schema:
+              type: object
+              required: [condition_met, evidence, summary, feedback, checkpoints]
+              properties:
+                condition_met: {type: boolean}
+                evidence:
+                  type: array
+                  maxItems: 32
+                  items: {type: string}
+                summary: {type: string}
+                external_blocker:
+                  type: string
+                  enum: [none, approval_required, input_required, dependency_required]
+                feedback:
+                  type: object
+                  required: [attempted_action, made_progress, next_action]
+                  properties:
+                    attempted_action: {type: string}
+                    made_progress: {type: boolean}
+                    next_action: {type: string}
+                checkpoints:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: object
+                    required: [title, done]
+                    properties:
+                      title: {type: string}
+                      done: {type: boolean}
+                      evidence: {type: string}
+        - key: judge
+          kind: loop.judge
+          needs: evaluate
+          input: >-
+            {'stop_condition': input.plan.stop_condition, 'iteration': iteration,
+             'max_iterations': has(params.max_iterations) ? params.max_iterations : 20,
+             'max_stalled': has(params.max_stalled) ? params.max_stalled : 3,
+             'verdict': steps.evaluate.output,
+             'previous': iteration == 0 ? null : previous,
+             'judgement': has(params.judgement) ? params.judgement : null}
+  - key: verify
+    kind: agent
+    needs: work
+    when: steps.work.output.outcome == 'complete'
+    prompt: |
+      Independent final verification of a goal that its loop judged complete. You did not do
+      the work and you do not change files. Inspect the repository and run read-only checks
+      to decide whether the `objective` is achieved and its `stop_condition` holds, using the
+      recorded `checkpoints` and `evidence` only as leads. Answer with `verified`, the
+      `evidence` you observed yourself, and any `gaps` that remain.
+    input: >-
+      {'objective': params.objective,
+       'stop_condition': steps.plan.output.stop_condition,
+       'checkpoints': steps.work.output.checkpoints,
+       'evidence': steps.work.output.evidence}
+    response:
+      type: schema
+      schema:
+        type: object
+        required: [verified, evidence, gaps]
+        properties:
+          verified: {type: boolean}
+          evidence:
+            type: array
+            items: {type: string}
+          gaps:
+            type: array
+            items: {type: string}

@@ -2,35 +2,85 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Advisory session progress monitoring and tool result triage for Bcode sessions.
+//! Loops and goals for Bcode, plus advisory session progress monitoring and tool result
+//! triage.
+//!
+//! * [`templates`]: the `loop` and `goal` workflow templates, contributed to the workflow
+//!   engine through `bcode.workflow-template/v1`;
+//! * [`judge`]: the `loop.judge` workflow step (`bcode.workflow-step/v1`) the templates run
+//!   after every iteration;
+//! * [`commands`]: `/loop` and `/goal`, which start those templates through the workflow
+//!   service, and `bcode goal` on the command line;
+//! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions.
 
 use bcode_plugin_sdk::prelude::*;
+use bcode_workflow_models::contract::{STEP_INTERFACE_ID, TEMPLATE_INTERFACE_ID};
 use serde::Serialize;
 
-#[cfg(test)]
-const PLUGIN_ID: &str = "bcode.loop";
-
+mod cli;
+pub mod commands;
+pub mod judge;
+pub mod runs;
 /// Typed advisory progress service for ordinary sessions.
 pub mod session_progress;
+pub mod templates;
 /// Typed loop-owned settled-result advisory service.
 pub mod tool_result_triage;
 
+#[cfg(test)]
+const PLUGIN_ID: &str = commands::PLUGIN_ID;
+
+/// The loop plugin. It holds no state, so calls run concurrently.
 #[derive(Default)]
-struct LoopPlugin;
+pub struct LoopPlugin;
 
 impl RustPlugin for LoopPlugin {
+    fn component_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+        product_registrations()
+    }
+
+    fn register_commands(&mut self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        self.register_commands_concurrent(registrar)
+    }
+
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == session_progress::INTERFACE_ID
-            && context.request.operation == session_progress::OP_OBSERVE
-        {
-            return session_progress::invoke(&context);
+        self.invoke_service_concurrent(context)
+    }
+}
+
+impl ConcurrentRustPlugin for LoopPlugin {
+    fn register_commands_concurrent(&self, registrar: CommandRegistrar) -> Result<(), PluginError> {
+        for command in commands::contributions() {
+            registrar
+                .register(&command)
+                .map_err(|error| PluginError::failed(error.to_string()))?;
         }
-        if context.request.interface_id == tool_result_triage::INTERFACE_ID
-            && context.request.operation == tool_result_triage::OP_TRIAGE
-        {
-            return tool_result_triage::invoke(&context);
+        Ok(())
+    }
+
+    fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
+        let request = &context.request;
+        match request.interface_id.as_str() {
+            session_progress::INTERFACE_ID if request.operation == session_progress::OP_OBSERVE => {
+                session_progress::invoke(&context)
+            }
+            tool_result_triage::INTERFACE_ID
+                if request.operation == tool_result_triage::OP_TRIAGE =>
+            {
+                tool_result_triage::invoke(&context)
+            }
+            STEP_INTERFACE_ID => judge::invoke(&context),
+            TEMPLATE_INTERFACE_ID => templates::invoke(&context),
+            bcode_command::COMMAND_INTERFACE_ID
+                if request.operation == bcode_command::OP_INVOKE_COMMAND =>
+            {
+                match request.payload_json::<bcode_command::InvokeCommandRequest>() {
+                    Ok(command) => json_response(&commands::respond(&command)),
+                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
+                }
+            }
+            _ => ServiceResponse::error("unsupported_operation", "unsupported loop operation"),
         }
-        ServiceResponse::error("unsupported_operation", "unsupported loop operation")
     }
 }
 
@@ -39,4 +89,22 @@ fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
         .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
 }
 
-bcode_plugin_sdk::define_plugin!(serial LoopPlugin, include_str!("../bcode-plugin.toml"));
+/// The plugin-owned `bcode goal` command.
+#[must_use]
+pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
+    cli::registration()
+}
+
+/// Component capabilities retained by the shared plugin instance.
+#[must_use]
+pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
+    bcode_plugin_sdk::definition::ProductRegistrations {
+        cli: Some(cli_registration()),
+        ..bcode_plugin_sdk::definition::ProductRegistrations::default()
+    }
+}
+
+bcode_plugin_sdk::define_plugin!(
+    concurrent LoopPlugin, include_str!("../bcode-plugin.toml"),
+    registrations = product_registrations(),
+);

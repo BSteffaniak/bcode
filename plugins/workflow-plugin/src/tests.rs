@@ -71,8 +71,7 @@ impl LinkedPlugins {
 impl bcode_workflow::PluginServices for LinkedPlugins {
     fn providers(&self, interface_id: &str) -> Vec<String> {
         if interface_id == bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID {
-            return [TEMPLATE_PLUGIN.to_owned()]
-                .into_iter()
+            return std::iter::once(TEMPLATE_PLUGIN.to_owned())
                 .filter(|plugin| !self.disabled.contains(plugin))
                 .collect();
         }

@@ -14,8 +14,28 @@ description  = "Optional advisory tool result triage"
 interface_id = "bcode.loop.tool-result-triage/v1"
 name         = "Loop Tool Result Triage"
 
+[[services]]
+class        = "service"
+description  = "The loop and goal workflow templates"
+interface_id = "bcode.workflow-template/v1"
+name         = "Loop Workflow Templates"
+
+[[services]]
+class        = "service"
+description  = "The loop.judge workflow step: stop decisions for loops and goals"
+interface_id = "bcode.workflow-step/v1"
+name         = "Loop Workflow Steps"
+
+[[services]]
+class                 = "service"
+description           = "/loop and /goal"
+interface_id          = "bcode.command/v1"
+invocation_operations = ["invoke"]
+name                  = "Loop Commands"
+
+# Commands wait on the workflow service, which may call back into this plugin.
 [concurrency]
-max  = 1
+max  = 8
 type = "limited"
 
 [runtime]

@@ -1,0 +1,121 @@
+# The `/loop` template: one agent works on a task, a read-only agent evaluates the stop
+# condition, and `loop.judge` decides whether to stop. Contributed by the loop plugin.
+name: loop
+version: "1"
+description: Repeat an agent turn until a stop condition holds, judged after every iteration
+params:
+  type: object
+  required: [prompt, stop_condition]
+  additionalProperties: false
+  properties:
+    prompt:
+      type: string
+      minLength: 1
+      description: What the working agent does every iteration.
+    stop_condition:
+      type: string
+      minLength: 1
+      description: When the work is done. A read-only evaluator checks it after every iteration.
+    max_iterations:
+      type: integer
+      minimum: 1
+      maximum: 200
+      description: Most iterations before the loop stops as exhausted (default 10).
+    max_stalled:
+      type: integer
+      minimum: 1
+      description: Consecutive iterations without progress before the loop stops as stalled (default 3).
+    judgement:
+      type: object
+      additionalProperties: false
+      description: Optionally require a judgement model to confirm completion.
+      properties:
+        provider_plugin_id: {type: string}
+        model_id: {type: string}
+        auth_profile: {type: string}
+        threshold_percent: {type: integer, minimum: 1, maximum: 100}
+        on_failure: {type: string, enum: [withhold, agent, fail]}
+output_from: steps.iterations.output
+steps:
+  - key: iterations
+    kind: loop
+    max: 200
+    on_exhausted: emit
+    until: output.done
+    body:
+      output_from: steps.judge.output
+      steps:
+        - key: work
+          kind: agent
+          prompt: |
+            You are one iteration of a durable loop. Work on the task in the input's `task`
+            until its `stop_condition` holds; a separate read-only evaluator checks it after you.
+
+            Inspect the current repository state and the applicable project instructions
+            before deciding what remains. Continue useful work instead of restarting completed
+            work. When `feedback` is present it is the evaluator's handoff from the previous
+            iteration: act on its `next_action`, and when the same action made no progress
+            before, change the approach or name the concrete blocker. Preserve the whole task;
+            do not narrow it to what is already done. Run the relevant validation and persist
+            deliverables so the evaluator can inspect them. Respect normal permissions.
+
+            End with a short report: what you changed, the evidence (commands and results),
+            and what remains.
+          input: >-
+            {'task': params.prompt, 'stop_condition': params.stop_condition,
+             'iteration': iteration,
+             'feedback': iteration == 0 ? null : previous.feedback,
+             'last_summary': iteration == 0 ? null : previous.summary}
+        - key: evaluate
+          kind: agent
+          needs: work
+          prompt: |
+            Read-only loop completion evaluation. Decide whether the input's `stop_condition`
+            holds now. Do not change files or perform implementation work.
+
+            Check every requirement of the stop condition against current, inspectable
+            evidence: read the files, run read-only checks. The working agent's `report` is a
+            claim, not proof. Partial completion, a blocker, or an agent saying it is done is
+            not success. Missing, truncated or stale evidence stays unverified.
+
+            Answer with `condition_met`, `evidence` (concrete observations, one per entry;
+            required when the condition is met), a `summary`, and `feedback` for the next
+            iteration: what was attempted, whether it made progress, and the next action.
+            Set `external_blocker` when only someone outside the loop can unblock it.
+          input: >-
+            {'implementation_prompt': params.prompt, 'stop_condition': params.stop_condition,
+             'iteration': iteration,
+             'max_iterations': has(params.max_iterations) ? params.max_iterations : 10,
+             'report': steps.work.output.text}
+          response:
+            type: schema
+            schema:
+              type: object
+              required: [condition_met, evidence, summary, feedback]
+              properties:
+                condition_met: {type: boolean}
+                evidence:
+                  type: array
+                  maxItems: 32
+                  items: {type: string}
+                summary: {type: string}
+                external_blocker:
+                  type: string
+                  enum: [none, approval_required, input_required, dependency_required]
+                feedback:
+                  type: object
+                  required: [attempted_action, made_progress, next_action]
+                  properties:
+                    attempted_action: {type: string}
+                    made_progress: {type: boolean}
+                    next_action: {type: string}
+        - key: judge
+          kind: loop.judge
+          needs: evaluate
+          input: >-
+            {'stop_condition': params.stop_condition, 'iteration': iteration,
+             'max_iterations': has(params.max_iterations) ? params.max_iterations : 10,
+             'max_stalled': has(params.max_stalled) ? params.max_stalled : 3,
+             'verdict': steps.evaluate.output,
+             'previous': iteration == 0 ? null : previous,
+             'judgement': has(params.judgement) ? params.judgement : null}
