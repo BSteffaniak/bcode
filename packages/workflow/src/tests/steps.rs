@@ -226,6 +226,67 @@ async fn loop_repeats_until_its_condition_or_maximum(backend: Backend) {
     }
 }
 
+async fn loop_and_map_inputs_become_their_bodies_input(backend: Backend) {
+    let store = Store::new(backend).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    let looped = Step::new(
+        "l".into(),
+        StepKind::Loop(LoopStep {
+            body: Body::Step(Box::new(
+                plugin("body", "echo", Value::Null).with_input("input.base + iteration"),
+            )),
+            until: Some(Expr::new("iteration >= 1")),
+            max: Some(5),
+            on_exhausted: Exhaustion::Fail,
+        }),
+    )
+    .with_needs(["seed"])
+    .with_input("{'base': steps.seed.output}");
+    let mapped = map(
+        "m",
+        "[1, 2]",
+        Body::Step(Box::new(
+            plugin("add", "echo", Value::Null).with_input("input.base + item"),
+        )),
+        JoinPolicy::AllSettled,
+        None,
+    )
+    .with_needs(["seed"])
+    .with_input("{'base': steps.seed.output}");
+    let plain = map(
+        "p",
+        "[0]",
+        Body::Step(Box::new(
+            plugin("outer", "echo", Value::Null).with_input("input"),
+        )),
+        JoinPolicy::AllSettled,
+        None,
+    );
+    let workflow = Workflow::new(
+        "scoped",
+        vec![
+            plugin("seed", "echo", Value::Null).with_input("100"),
+            looped,
+            mapped,
+            plain,
+        ],
+    )
+    .with_output_from("{'loop': steps.l.output, 'map': steps.m.output, 'plain': steps.p.output}");
+    let run = engine
+        .submit(submission(workflow, json!("outer")))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    engine.run_until_idle().await.expect("run");
+    let result = result_of(&engine, &run).await;
+    assert_eq!(result["loop"], json!(101));
+    assert_eq!(result["map"][0]["result"], json!(101));
+    assert_eq!(result["map"][1]["result"], json!(102));
+    assert_eq!(result["plain"][0]["result"], json!("outer"));
+}
+
 fn countdown() -> Workflow {
     Workflow::new(
         "countdown",
@@ -475,6 +536,7 @@ both_backends!(
     map_fail_fast_aborts_running_elements,
     map_any_takes_the_first_result_and_aborts_the_rest,
     loop_repeats_until_its_condition_or_maximum,
+    loop_and_map_inputs_become_their_bodies_input,
     recursive_calls_are_governed_only_by_limits,
     aborting_a_call_aborts_the_child_run_first,
     plan_edits_change_only_unstarted_work,

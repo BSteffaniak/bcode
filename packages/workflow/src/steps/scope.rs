@@ -292,6 +292,16 @@ pub async fn instantiate(
         },
         None => None,
     };
+    // A `map` or `loop` with an `input` hands it to its body as `input`, so a body can work
+    // on what the steps before it produced; without one the body sees the enclosing `input`.
+    let rescoped;
+    let scope = if step.input.is_some() && matches!(step.kind, StepKind::Map(_) | StepKind::Loop(_))
+    {
+        rescoped = child_scope(scope, &[("input", input.clone())]);
+        &rescoped
+    } else {
+        scope
+    };
     let (kind, version, task_input) =
         task_for_kind(runtime, step, &name, variables, scope, input).await?;
     let mut spec = ChildSpec::new(kind, task_input).with_step_key(key);
