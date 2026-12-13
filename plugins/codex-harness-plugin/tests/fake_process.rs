@@ -1431,3 +1431,738 @@ fn correlated_login_completion_survives_followup_status_failure() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+fn bridged_ads() -> Vec<bcode_harness_models::ManagedToolAdvertisement> {
+    vec![
+        bcode_harness_models::ManagedToolAdvertisement {
+            canonical_name: "ocr.extract".into(),
+            wire_name: "ocr_extract".into(),
+            description: "Extract text from an image".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"]
+            }),
+        },
+        bcode_harness_models::ManagedToolAdvertisement {
+            canonical_name: "harness.delegate".into(),
+            wire_name: "harness_delegate".into(),
+            description: "Delegate a bounded task".into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+        },
+    ]
+}
+
+fn queue_scope(
+    session_id: &str,
+    generation: u64,
+    bridge_id: &str,
+) -> bcode_harness_models::ManagedToolQueueScope {
+    bcode_harness_models::ManagedToolQueueScope {
+        session_id: session_id.into(),
+        generation,
+        bridge_id: bridge_id.into(),
+    }
+}
+
+fn invoke_plugin(
+    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
+    interface_id: &str,
+    operation: &str,
+    payload: Vec<u8>,
+) -> bcode_plugin_sdk::ServiceResponse {
+    use bcode_plugin_sdk::prelude::ConcurrentRustPlugin as _;
+    plugin.invoke_service_concurrent(bcode_plugin_sdk::NativeServiceContext {
+        plugin_id: "bcode.codex-harness".into(),
+        request: bcode_plugin_sdk::ServiceRequest {
+            interface_id: interface_id.into(),
+            operation: operation.into(),
+            payload,
+        },
+        config: bcode_plugin_sdk::PluginConfigContext::default(),
+        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+        bridge: bcode_plugin_sdk::ServiceBridge::default(),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    })
+}
+
+fn invoke_harness(
+    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
+    request: &bcode_harness_models::HarnessRequest,
+) -> bcode_harness_models::HarnessServiceResponse {
+    let response = invoke_plugin(
+        plugin,
+        bcode_harness_models::HARNESS_INTERFACE_ID,
+        request.kind.operation().as_str(),
+        serde_json::to_vec(request).unwrap(),
+    );
+    assert!(response.error.is_none(), "{:?}", response.error);
+    serde_json::from_slice(&response.payload).unwrap()
+}
+
+fn invoke_tool_queue(
+    plugin: &bcode_codex_harness_plugin::CodexHarnessPlugin,
+    request: &bcode_harness_models::ManagedToolQueueRequest,
+) -> bcode_harness_models::ManagedToolQueueResponse {
+    let response = invoke_plugin(
+        plugin,
+        bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID,
+        request.operation(),
+        serde_json::to_vec(request).unwrap(),
+    );
+    assert!(response.error.is_none(), "{:?}", response.error);
+    serde_json::from_slice(&response.payload).unwrap()
+}
+
+#[test]
+fn thread_start_advertises_bridged_tools_with_parent_assistance_and_ephemeral_stays_empty() {
+    let (temp, launch) = fixture();
+    let grant = HarnessAssistanceGrant {
+        admission_id: "assistance-admission".into(),
+        child_session_id: "bcode-session".into(),
+        child_generation: 7,
+        parent_session_id: "parent".into(),
+        parent_generation: 1,
+        scope: "context assistance".into(),
+    };
+    let mut ads = bridged_ads();
+    ads.push(bcode_harness_models::ManagedToolAdvertisement {
+        canonical_name: "bcode_parent_assistance".into(),
+        wire_name: "bcode_parent_assistance".into(),
+        description: "Must be skipped as reserved".into(),
+        input_schema: serde_json::json!({"type": "object"}),
+    });
+    let session =
+        CodexSession::open_with_tools(&launch, binding(), false, None, Some(&grant), None, &ads)
+            .unwrap();
+    drop(session);
+
+    let starts: Vec<_> = calls(&temp)
+        .into_iter()
+        .filter(|call| call["method"] == "thread/start")
+        .collect();
+    assert_eq!(starts.len(), 1);
+    let dynamic_tools = starts[0]["dynamicTools"].as_array().unwrap();
+    let names: Vec<&str> = dynamic_tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["bcode_parent_assistance", "ocr_extract", "harness_delegate"]
+    );
+    assert_eq!(dynamic_tools[1]["type"], "function");
+    assert_eq!(
+        dynamic_tools[1]["inputSchema"]["required"],
+        serde_json::json!(["path"])
+    );
+
+    // Ephemeral ChatGPT subscription threads always pass dynamicTools: [].
+    let (eph_temp, eph_launch) = fixture();
+    std::fs::write(eph_temp.path().join("chatgpt-account"), "").unwrap();
+    let eph = CodexSession::open_ephemeral(&eph_launch, binding()).unwrap();
+    drop(eph);
+    let eph_starts: Vec<_> = calls(&eph_temp)
+        .into_iter()
+        .filter(|call| call["method"] == "thread/start")
+        .collect();
+    assert_eq!(eph_starts.len(), 1);
+    assert_eq!(eph_starts[0]["dynamicTools"], serde_json::json!([]));
+}
+
+#[test]
+fn bridged_tool_call_end_to_end_via_plugin_tool_queue_service() {
+    use bcode_harness_models::{
+        HarnessInstance, HarnessObserveRequest, HarnessOpenRequest, HarnessRequest,
+        HarnessRequestKind, HarnessServiceResponseKind, HarnessSessionTarget,
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOperation, ManagedToolOutcome,
+        ManagedToolQueueRequest, ManagedToolQueueResponse, ManagedToolResponse,
+    };
+    let (temp, launch) = fixture();
+    let plugin = bcode_codex_harness_plugin::CodexHarnessPlugin::default();
+    let instance = HarnessInstance {
+        instance_id: "codex-instance".into(),
+        plugin_id: "bcode.codex-harness".into(),
+        executable: launch.executable.to_string_lossy().into_owned(),
+        config_namespace: launch.codex_home.to_string_lossy().into_owned(),
+        auth: HarnessAuthBinding {
+            provider_id: "bcode.codex".into(),
+            profile: "native".into(),
+            credential_namespace: launch.codex_home.to_string_lossy().into_owned(),
+            custody: AuthCustodyMode::NativeManaged,
+        },
+    };
+    let open = invoke_harness(
+        &plugin,
+        &HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "req-open".into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                open_id: "open-1".into(),
+                session_id: "bcode-session".into(),
+                generation: 7,
+                working_directory: launch.working_directory.to_string_lossy().into_owned(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: bridged_ads(),
+            }),
+        },
+    );
+    let HarnessServiceResponseKind::Opened(confirmed_binding) = open.kind else {
+        panic!("expected Opened, got {:?}", open.kind);
+    };
+
+    let scope = queue_scope("bcode-session", 7, "bridge-e2e");
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Bind {
+                scope: scope.clone()
+            }
+        ),
+        ManagedToolQueueResponse::Bound
+    );
+    // Wrong generation is rejected.
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Bind {
+                scope: queue_scope("bcode-session", 8, "bridge-wrong-gen"),
+            },
+        ),
+        ManagedToolQueueResponse::Rejected
+    );
+
+    let submit = invoke_harness(
+        &plugin,
+        &HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "req-submit".into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Submit {
+                target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
+                submission: HarnessSubmission {
+                    placement: HarnessPlacement::NextTurn,
+                    ..submission("bridged-ocr")
+                },
+            },
+        },
+    );
+    assert!(matches!(
+        submit.kind,
+        HarnessServiceResponseKind::Receipt(HarnessReceipt {
+            state: HarnessDeliveryState::NativeAccepted,
+            ..
+        })
+    ));
+
+    let mut after = None;
+    let mut all_observations = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let prepare = loop {
+        assert!(Instant::now() < deadline, "timed out waiting for Prepare");
+        let obs = invoke_harness(
+            &plugin,
+            &HarnessRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: format!("req-obs-{}", all_observations.len()),
+                instance: instance.clone(),
+                kind: HarnessRequestKind::Observe(HarnessObserveRequest {
+                    target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
+                    after: after.clone(),
+                    limit: 16,
+                    wait_millis: 20,
+                    retention: None,
+                }),
+            },
+        );
+        if let HarnessServiceResponseKind::Observations(page) = obs.kind {
+            after = page.next_after;
+            all_observations.extend(page.observations);
+        }
+        if let ManagedToolQueueResponse::Requests { mut requests } = invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Drain {
+                scope: scope.clone(),
+            },
+        ) && !requests.is_empty()
+        {
+            break requests.remove(0);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+
+    // Bridged tool calls must never emit a spurious parent-assistance interaction.
+    assert!(
+        !all_observations
+            .iter()
+            .any(|event| matches!(event.kind, HarnessObservationKind::Interaction { .. }))
+    );
+
+    let ManagedToolOperation::Prepare {
+        invocation_id,
+        tool_name,
+        arguments,
+    } = prepare.operation
+    else {
+        panic!("expected Prepare, got {:?}", prepare.operation);
+    };
+    assert_eq!(tool_name, "ocr.extract");
+    assert_eq!(arguments, serde_json::json!({"path": "scan.png"}));
+
+    let prep_hash = "c".repeat(64);
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: prepare.request_id,
+                    outcome: ManagedToolOutcome::Prepared {
+                        invocation_id: invocation_id.clone(),
+                        preparation_sha256: prep_hash.clone(),
+                    },
+                },
+            },
+        ),
+        ManagedToolQueueResponse::Completed
+    );
+
+    let ManagedToolQueueResponse::Requests { mut requests } = invoke_tool_queue(
+        &plugin,
+        &ManagedToolQueueRequest::Drain {
+            scope: scope.clone(),
+        },
+    ) else {
+        panic!("expected Requests after Prepared");
+    };
+    assert_eq!(requests.len(), 1);
+    let invoke = requests.remove(0);
+    assert_eq!(
+        invoke.operation,
+        ManagedToolOperation::Invoke {
+            invocation_id,
+            preparation_sha256: prep_hash,
+        }
+    );
+
+    assert_eq!(
+        invoke_tool_queue(
+            &plugin,
+            &ManagedToolQueueRequest::Complete {
+                scope: scope.clone(),
+                response: ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: invoke.request_id,
+                    outcome: ManagedToolOutcome::Recorded {
+                        result: serde_json::json!({
+                            "model_output": "hello from ocr",
+                            "is_error": false,
+                        }),
+                    },
+                },
+            },
+        ),
+        ManagedToolQueueResponse::Completed
+    );
+
+    let mut terminal = false;
+    while Instant::now() < deadline && !terminal {
+        let obs = invoke_harness(
+            &plugin,
+            &HarnessRequest {
+                schema_version: HARNESS_SCHEMA_VERSION,
+                request_id: format!("req-obs-end-{}", all_observations.len()),
+                instance: instance.clone(),
+                kind: HarnessRequestKind::Observe(HarnessObserveRequest {
+                    target: HarnessSessionTarget::Confirmed(confirmed_binding.clone()),
+                    after: after.clone(),
+                    limit: 16,
+                    wait_millis: 20,
+                    retention: None,
+                }),
+            },
+        );
+        if let HarnessServiceResponseKind::Observations(page) = obs.kind {
+            after = page.next_after;
+            for event in page.observations {
+                if matches!(
+                    event.kind,
+                    HarnessObservationKind::NativeTurnTerminal {
+                        disposition: HarnessTerminalDisposition::Completed,
+                        ..
+                    }
+                ) {
+                    terminal = true;
+                }
+                all_observations.push(event);
+            }
+        }
+    }
+    assert!(terminal, "turn must complete after tool reply");
+    assert!(all_observations.iter().any(|event| matches!(
+        &event.kind,
+        HarnessObservationKind::ToolResult { output, is_error: false, .. }
+        if output == "hello from ocr"
+    )));
+
+    let reply = calls(&temp)
+        .into_iter()
+        .find(|call| call["callback"] == 92)
+        .expect("fixture must receive JSON-RPC reply for id 92");
+    assert_eq!(
+        reply["result"],
+        serde_json::json!({
+            "contentItems": [{"type": "inputText", "text": "hello from ocr"}],
+            "success": true
+        })
+    );
+}
+
+#[test]
+fn bridged_tool_call_unbound_denied_revoked_and_namespaced_reply_with_failure() {
+    use bcode_harness_models::{
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOutcome, ManagedToolResponse,
+    };
+
+    // 1. Unbound queue replies immediately with success: false.
+    {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let events = observations(&mut session, false);
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            HarnessObservationKind::NativeTurnTerminal {
+                disposition: HarnessTerminalDisposition::Completed,
+                ..
+            }
+        )));
+        let reply = calls(&temp)
+            .into_iter()
+            .find(|call| call["callback"] == 92)
+            .unwrap();
+        assert_eq!(reply["success"], false);
+    }
+
+    // 2. Denied Prepare replies with success: false and never queues Invoke.
+    {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-deny");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let req = loop {
+            assert!(Instant::now() < deadline);
+            let _ = session.observe(16).unwrap();
+            let mut drained = session.drain_tool_queue(&scope).unwrap();
+            if !drained.is_empty() {
+                break drained.remove(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            session
+                .complete_tool_queue(
+                    &scope,
+                    ManagedToolResponse {
+                        version: MANAGED_TOOL_BRIDGE_VERSION,
+                        request_id: req.request_id,
+                        outcome: ManagedToolOutcome::Denied,
+                    },
+                )
+                .is_some()
+        );
+        assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
+        let _ = observations(&mut session, false);
+        let reply = calls(&temp)
+            .into_iter()
+            .find(|call| call["callback"] == 92)
+            .unwrap();
+        assert_eq!(reply["success"], false);
+    }
+
+    // 3. Revoke fails pending bridged call with "Host tool grant revoked".
+    {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-revoke");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline);
+            let _ = session.observe(16).unwrap();
+            if !session.drain_tool_queue(&scope).unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.revoke_tool_queue(&scope));
+        assert!(session.drain_tool_queue(&scope).is_none());
+        let _ = observations(&mut session, false);
+        let reply = calls(&temp)
+            .into_iter()
+            .find(|call| call["callback"] == 92)
+            .unwrap();
+        assert_eq!(
+            reply["result"],
+            serde_json::json!({
+                "contentItems": [{"type": "inputText", "text": "Host tool grant revoked"}],
+                "success": false
+            })
+        );
+    }
+
+    // 4. Non-null namespace is rejected immediately without queueing.
+    {
+        let (temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-ns");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-namespaced")
+            })
+            .unwrap();
+        let _ = observations(&mut session, false);
+        assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
+        let reply = calls(&temp)
+            .into_iter()
+            .find(|call| call["callback"] == 95)
+            .unwrap();
+        assert_eq!(reply["success"], false);
+    }
+}
+
+#[test]
+fn resumed_session_handles_bridged_tool_call_without_dynamic_tools_on_resume() {
+    use bcode_harness_models::{
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOperation, ManagedToolOutcome, ManagedToolResponse,
+    };
+    let (temp, launch) = fixture();
+    let ads = bridged_ads();
+    let initial =
+        CodexSession::open_with_tools(&launch, binding(), false, None, None, None, &ads).unwrap();
+    let retained = initial.binding().clone();
+    drop(initial);
+
+    let mut resumed =
+        CodexSession::open_with_tools(&launch, retained, true, None, None, None, &ads).unwrap();
+    let resume_call = calls(&temp)
+        .into_iter()
+        .find(|call| call["method"] == "thread/resume")
+        .expect("expected thread/resume RPC");
+    assert_eq!(resume_call["hasDynamicTools"], false);
+
+    let scope = queue_scope("bcode-session", 7, "bridge-resume");
+    assert!(resumed.bind_tool_queue(scope.clone()));
+    resumed
+        .submit(&HarnessSubmission {
+            placement: HarnessPlacement::NextTurn,
+            ..submission("bridged-delegate-null-args")
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let prepare = loop {
+        assert!(Instant::now() < deadline);
+        let _ = resumed.observe(16).unwrap();
+        let mut drained = resumed.drain_tool_queue(&scope).unwrap();
+        if !drained.is_empty() {
+            break drained.remove(0);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let ManagedToolOperation::Prepare {
+        invocation_id,
+        tool_name,
+        arguments,
+    } = prepare.operation
+    else {
+        panic!("expected Prepare");
+    };
+    assert_eq!(tool_name, "harness.delegate");
+    assert_eq!(arguments, serde_json::json!({}));
+
+    assert!(
+        resumed
+            .complete_tool_queue(
+                &scope,
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: prepare.request_id,
+                    outcome: ManagedToolOutcome::Prepared {
+                        invocation_id,
+                        preparation_sha256: "d".repeat(64),
+                    },
+                },
+            )
+            .is_some()
+    );
+    let invoke = resumed.drain_tool_queue(&scope).unwrap().remove(0);
+    assert!(
+        resumed
+            .complete_tool_queue(
+                &scope,
+                ManagedToolResponse {
+                    version: MANAGED_TOOL_BRIDGE_VERSION,
+                    request_id: invoke.request_id,
+                    outcome: ManagedToolOutcome::Recorded {
+                        result: serde_json::json!({
+                            "model_output": "delegated ok",
+                            "is_error": false,
+                        }),
+                    },
+                },
+            )
+            .is_some()
+    );
+    let _ = observations(&mut resumed, false);
+    let reply = calls(&temp)
+        .into_iter()
+        .find(|call| call["callback"] == 93)
+        .unwrap();
+    assert_eq!(
+        reply["result"],
+        serde_json::json!({
+            "contentItems": [{"type": "inputText", "text": "delegated ok"}],
+            "success": true
+        })
+    );
+}
+
+#[test]
+fn server_request_resolved_and_turn_interrupt_clean_up_pending_bridged_calls() {
+    use bcode_harness_models::{
+        MANAGED_TOOL_BRIDGE_VERSION, ManagedToolOutcome, ManagedToolResponse,
+    };
+
+    // serverRequest/resolved drops queued/pending call cleanly.
+    {
+        let (_temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-resolved");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-resolved")
+            })
+            .unwrap();
+        let _ = observations(&mut session, false);
+        assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
+    }
+
+    // turn/interrupt clears pending bridged call so stale completion is rejected.
+    {
+        let (_temp, launch) = fixture();
+        let mut session = CodexSession::open_with_tools(
+            &launch,
+            binding(),
+            false,
+            None,
+            None,
+            None,
+            &bridged_ads(),
+        )
+        .unwrap();
+        let scope = queue_scope("bcode-session", 7, "bridge-interrupt");
+        assert!(session.bind_tool_queue(scope.clone()));
+        session
+            .submit(&HarnessSubmission {
+                placement: HarnessPlacement::NextTurn,
+                ..submission("bridged-ocr")
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let req = loop {
+            assert!(Instant::now() < deadline);
+            let _ = session.observe(16).unwrap();
+            let mut drained = session.drain_tool_queue(&scope).unwrap();
+            if !drained.is_empty() {
+                break drained.remove(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        session.interrupt(7, "turn-1").unwrap();
+        assert!(
+            session
+                .complete_tool_queue(
+                    &scope,
+                    ManagedToolResponse {
+                        version: MANAGED_TOOL_BRIDGE_VERSION,
+                        request_id: req.request_id,
+                        outcome: ManagedToolOutcome::Denied,
+                    },
+                )
+                .is_none()
+        );
+        assert_eq!(session.drain_tool_queue(&scope).unwrap(), Vec::new());
+    }
+}

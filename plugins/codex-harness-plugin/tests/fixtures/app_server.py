@@ -44,7 +44,9 @@ for line in sys.stdin:
                               "callback": request.get("id") if method is None else None,
                               "turnId": params.get("turnId"), "threadId": params.get("threadId"),
                               "result": request.get("result"),
-                              "success": request.get("result", {}).get("success")}) + "\n")
+                              "success": request.get("result", {}).get("success"),
+                              "hasDynamicTools": "dynamicTools" in params,
+                              "dynamicTools": params.get("dynamicTools")}) + "\n")
     if method == "initialize":
         result(request, {"codexHome": "/wrong-home" if os.path.exists("wrong-home") else os.environ["CODEX_HOME"],
                          "userAgent": "bcode/0.0.0 (Linux; fixture) mutable-user-agent", "platformFamily": "unix", "platformOs": "linux"})
@@ -56,6 +58,8 @@ for line in sys.stdin:
     elif method == "account/read":
         if os.path.exists("fail-status") and ready:
             emit({"id": request["id"], "error": {"code": -32000, "message": "sensitive status failure"}})
+        elif os.path.exists("chatgpt-account"):
+            result(request, {"account": {"type": "chatgpt"}, "requiresOpenaiAuth": True})
         else:
             result(request, {"account": {"type": "apiKey"} if ready else None, "requiresOpenaiAuth": True})
     elif method == "account/login/start":
@@ -86,12 +90,16 @@ for line in sys.stdin:
             sys.exit(3)
         if method == "thread/read" and params.get("includeTurns") is not False:
             sys.exit(4)
-        if method == "thread/start" and params.get("daybreakEnabled") is not False:
+        if method == "thread/start" and not params.get("ephemeral") and params.get("daybreakEnabled") is not False:
             sys.exit(12)
         if method == "thread/resume":
             first_input = False
-        thread = {"id": params.get("threadId", "native-thread"), "status": {"type": "idle"}, "turns": [], "daybreakEnabled": False}
-        result(request, {"thread": thread})
+        if method == "thread/start" and params.get("ephemeral") is True:
+            thread = {"id": "ephemeral-thread", "status": {"type": "idle"}, "turns": [], "ephemeral": True}
+            result(request, {"thread": thread, "modelProvider": "openai", "approvalPolicy": "never", "sandbox": {"type": "readOnly"}})
+        else:
+            thread = {"id": params.get("threadId", "native-thread"), "status": {"type": "idle"}, "turns": [], "daybreakEnabled": False}
+            result(request, {"thread": thread})
         if method != "thread/read":
             emit({"method": "thread/started", "params": {"thread": thread}})
         if os.path.exists("remote-activates"):
@@ -223,6 +231,21 @@ for line in sys.stdin:
                 completed("interrupted" if text == "result-interrupted" else "failed" if text == "result-failed" else "completed")
             marker()
             continue
+        if text in ("bridged-ocr", "bridged-delegate-null-args", "bridged-resolved", "bridged-namespaced"):
+            tool_name = "harness_delegate" if text == "bridged-delegate-null-args" else "ocr_extract"
+            rpc_id = {"bridged-ocr": 92, "bridged-delegate-null-args": 93, "bridged-resolved": 94, "bridged-namespaced": 95}[text]
+            arguments = None if text == "bridged-delegate-null-args" else {"path": "scan.png"}
+            namespace = "other" if text == "bridged-namespaced" else None
+            emit({"method": "item/started", "params": {"threadId": "native-thread", "turnId": current_turn,
+                  "item": {"type": "dynamicToolCall", "id": f"dyn-{rpc_id}", "tool": tool_name,
+                           "arguments": arguments if arguments is not None else {}, "status": "inProgress"}}})
+            emit({"id": rpc_id, "method": "item/tool/call", "params": {
+                "threadId": "native-thread", "turnId": current_turn, "callId": f"call-{rpc_id}",
+                "tool": tool_name, "arguments": arguments, "namespace": namespace}})
+            if text == "bridged-resolved":
+                emit({"method": "serverRequest/resolved", "params": {"threadId": "native-thread", "requestId": rpc_id}})
+                completed()
+            continue
         if text in ("approval", "question", "multi-question", "duplicate-question", "secret-question", "resolved-question", "foreign-resolved-question", "assistance", "dynamic", "foreign"):
             callback_method = "item/commandExecution/requestApproval"
             callback_params = {"threadId": "native-thread", "turnId": "turn-1", "itemId": "item-1", "command": "echo fixture"}
@@ -260,6 +283,14 @@ for line in sys.stdin:
         result(request, {})
         completed("interrupted")
     elif method is None:
+        if request.get("id") in (92, 93, 95):
+            cb_result = request.get("result") or {}
+            cb_success = bool(cb_result.get("success"))
+            emit({"method": "item/completed", "params": {"threadId": "native-thread", "turnId": current_turn,
+                  "item": {"type": "dynamicToolCall", "id": f"dyn-{request['id']}",
+                           "tool": "harness_delegate" if request["id"] == 93 else "ocr_extract",
+                           "arguments": {}, "status": "completed" if cb_success else "failed",
+                           "contentItems": cb_result.get("contentItems", []), "success": cb_success}}})
         completed()
     else:
         emit({"id": request["id"], "error": {"code": -32601, "message": "sensitive native error"}})
