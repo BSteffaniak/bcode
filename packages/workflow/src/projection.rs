@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{
     ClusterKind, DocumentRecord, DocumentScope, EdgeKind, GraphCluster, GraphEdge, GraphNode,
-    NodeStatus, PlanDocument, RunGraph, RunId, StepKey, TaskId, TaskRecord, TaskTree, TaskTreeNode,
-    Workflow, outline_block,
+    NodeStatus, PlanDocument, RunGraph, RunId, StepKey, TaskId, TaskRecord, TaskState, TaskTree,
+    TaskTreeNode, Workflow, outline_block,
 };
 
 /// A definition's static outline, projected by the models crate so every consumer agrees.
@@ -37,6 +37,8 @@ struct GraphBuilder {
     templates: BTreeMap<StepKey, BTreeSet<StepKey>>,
     /// Clusters with at least one task.
     live_clusters: BTreeSet<StepKey>,
+    /// Planned steps of blocks that ended: they can no longer start.
+    ended: BTreeSet<StepKey>,
 }
 
 impl GraphBuilder {
@@ -109,10 +111,13 @@ impl GraphBuilder {
 
     /// Planned nodes, edges and outlined bodies from a block's plan document, which reflects
     /// plan edits.
-    fn add_plan(&mut self, plan: &PlanDocument, prefix: Option<&StepKey>) {
+    fn add_plan(&mut self, plan: &PlanDocument, prefix: Option<&StepKey>, block_ended: bool) {
         self.add_outline(outline_block(&plan.steps, prefix));
         for step in &plan.steps {
             let key = prefixed(prefix, &step.key);
+            if block_ended {
+                self.ended.insert(key.clone());
+            }
             let skipped = plan.skipped.contains(&step.key);
             let task = plan.started.get(&step.key).copied();
             if let Some(node) = self.node_mut(&key) {
@@ -188,12 +193,17 @@ impl GraphBuilder {
         }
     }
 
-    /// Settle what can no longer start: a planned member of a cluster whose step has finished
-    /// is skipped. Nodes are in outline order, so an owner is settled before its members.
+    /// Settle what can no longer start: a planned step of a block that ended, and a planned
+    /// member of a cluster whose step has finished, are skipped. Nodes are in outline order,
+    /// so an owner is settled before its members.
     fn settle_unreachable(&mut self) {
         for position in 0..self.nodes.len() {
             let node = &self.nodes[position];
             if node.status != NodeStatus::Planned {
+                continue;
+            }
+            if self.ended.contains(&node.step_key) {
+                self.nodes[position].status = NodeStatus::Skipped;
                 continue;
             }
             let owner_final = node
@@ -260,7 +270,8 @@ pub fn run_graph(
 ///   in for them until the first exists. A script's declared children are keyed as the
 ///   script keys its calls, so they turn live in place, and the script's other calls join
 ///   its cluster.
-/// * A planned member of a cluster whose step has finished can no longer start and is
+/// * A planned step of a block that ended, by finishing, failing or being aborted early, and
+///   a planned member of a cluster whose step has finished, can no longer start and are
 ///   `skipped`.
 #[must_use]
 pub fn run_graph_with_definition(
@@ -281,19 +292,39 @@ pub fn run_graph_with_definition(
             continue;
         }
         if let Ok(plan) = serde_json::from_value::<PlanDocument>(document.value.clone()) {
-            let prefix = by_id.get(&task).and_then(|block| block.step_key.as_ref());
+            let block = by_id.get(&task);
+            let prefix = block.and_then(|block| block.step_key.as_ref());
             root_planned |= prefix.is_none();
-            builder.add_plan(&plan, prefix);
+            builder.add_plan(&plan, prefix, block.is_some_and(|block| ended(block)));
         }
     }
     if !root_planned && let Some(definition) = definition {
-        builder.add_outline(outline(definition));
+        let outline = outline(definition);
+        if tasks.iter().any(|task| task.owner.is_none() && ended(task)) {
+            builder.ended.extend(
+                outline
+                    .nodes
+                    .iter()
+                    .filter(|node| node.cluster.is_none())
+                    .map(|node| node.step_key.clone()),
+            );
+        }
+        builder.add_outline(outline);
     }
     for task in tasks {
         let owner = task.owner.and_then(|owner| by_id.get(&owner).copied());
         builder.add_task(task, owner);
     }
     builder.finish(run, seq)
+}
+
+/// Whether a block can no longer start steps: it is terminal, or holding its outcome while
+/// owned work drains.
+const fn ended(block: &TaskRecord) -> bool {
+    matches!(
+        block.state,
+        TaskState::Terminal { .. } | TaskState::Completing { .. }
+    )
 }
 
 fn tree_node(

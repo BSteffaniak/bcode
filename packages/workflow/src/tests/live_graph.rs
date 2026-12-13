@@ -155,6 +155,58 @@ async fn an_outlined_body_that_never_ran_is_skipped(backend: Backend) {
     );
 }
 
+async fn steps_a_block_ended_before_are_skipped(backend: Backend) {
+    let store = Store::new(backend).await;
+    let clock = ManualClock::new(START);
+    let world = World::default();
+    let engine = engine(&store, "a", &clock, &world);
+    let failing = Workflow::new(
+        "fails-early",
+        vec![
+            plugin("first", "fail", Value::Null),
+            plugin("second", "echo", Value::Null).with_needs(["first"]),
+            map("fan", "[1]").with_needs(["second"]),
+        ],
+    );
+    let run = engine
+        .submit(submission(failing, Value::Null))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    engine.run_until_idle().await.expect("run");
+    assert_eq!(
+        statuses(&graph(&engine, &run).await),
+        [
+            ("first", NodeStatus::Failed),
+            ("second", NodeStatus::Skipped),
+            ("fan", NodeStatus::Skipped),
+            ("fan/w", NodeStatus::Skipped),
+        ]
+    );
+
+    let gated = engine
+        .submit(submission(gated_fan_out(), Value::Null))
+        .await
+        .expect("submit")
+        .run
+        .id;
+    engine.run_until_idle().await.expect("run");
+    engine
+        .abort_run(&gated, Some("stop".into()))
+        .await
+        .expect("abort");
+    engine.run_until_idle().await.expect("run");
+    assert_eq!(
+        statuses(&graph(&engine, &gated).await),
+        [
+            ("plan", NodeStatus::Aborted),
+            ("work", NodeStatus::Skipped),
+            ("work/w", NodeStatus::Skipped),
+        ]
+    );
+}
+
 async fn plan_edits_reshape_the_outline(backend: Backend) {
     let store = Store::new(backend).await;
     let clock = ManualClock::new(START);
@@ -213,5 +265,6 @@ async fn plan_edits_reshape_the_outline(backend: Backend) {
 both_backends!(
     a_live_graph_starts_from_the_whole_outline,
     an_outlined_body_that_never_ran_is_skipped,
+    steps_a_block_ended_before_are_skipped,
     plan_edits_reshape_the_outline,
 );
