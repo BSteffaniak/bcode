@@ -54112,6 +54112,10 @@ version = "0.0.1"
 name = "Tool inventory"
 interface_id = "bcode.tool/v1"
 
+[[services]]
+name = "Shell Workflow Step"
+interface_id = "bcode.workflow-step/v1"
+
 [[event_subscriptions]]
 topic = "example.subscribed"
 delivery = "barrier"
