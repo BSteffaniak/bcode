@@ -23,8 +23,29 @@ use crate::host::{
 };
 use crate::registration::{collect_registrations, linked_runtimes, linked_steps};
 
+/// The plugin that contributes [`TEMPLATE`] unless disabled.
+const TEMPLATE_PLUGIN: &str = "test.templates";
+
+/// A template: a timed pause whose length callers choose.
+const TEMPLATE: &str = r#"
+name = "pause"
+description = "Pause for a while"
+output_from = "params.ms"
+
+[params]
+type = "object"
+required = ["ms"]
+properties = { ms = { type = "integer" } }
+
+[[steps]]
+key = "wait"
+kind = "sleep"
+duration = "1ms"
+"#;
+
 /// Plugins as a daemon would list them: every plugin of a linked step or runtime is enabled
-/// unless named in `disabled`, and runtime plugins describe their runtimes.
+/// unless named in `disabled`, and runtime plugins describe their runtimes. The
+/// [`TEMPLATE_PLUGIN`] contributes [`TEMPLATE`].
 #[derive(Debug, Default)]
 struct LinkedPlugins {
     disabled: BTreeSet<String>,
@@ -40,6 +61,7 @@ impl LinkedPlugins {
                     .into_iter()
                     .map(|runtime| runtime.plugin_id),
             )
+            .chain(std::iter::once(TEMPLATE_PLUGIN.to_owned()))
             .filter(|plugin| !self.disabled.contains(plugin))
             .collect()
     }
@@ -48,6 +70,12 @@ impl LinkedPlugins {
 #[async_trait]
 impl bcode_workflow::PluginServices for LinkedPlugins {
     fn providers(&self, interface_id: &str) -> Vec<String> {
+        if interface_id == bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID {
+            return [TEMPLATE_PLUGIN.to_owned()]
+                .into_iter()
+                .filter(|plugin| !self.disabled.contains(plugin))
+                .collect();
+        }
         if interface_id != bcode_workflow::models::contract::RUNTIME_INTERFACE_ID {
             return Vec::new();
         }
@@ -62,6 +90,18 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
         &self,
         call: bcode_workflow::PluginCall,
     ) -> Result<Value, bcode_workflow::PluginCallError> {
+        if call.plugin_id == TEMPLATE_PLUGIN {
+            use bcode_workflow::models::Format;
+            use bcode_workflow::models::contract::{TemplateDescriptor, TemplatesDescription};
+            return Ok(serde_json::to_value(TemplatesDescription {
+                contract_version: 1,
+                templates: vec![TemplateDescriptor {
+                    format: Format::Toml,
+                    source: TEMPLATE.to_owned(),
+                }],
+            })
+            .expect("encode"));
+        }
         let runtime = linked_runtimes()
             .into_iter()
             .find(|runtime| runtime.plugin_id == call.plugin_id)
@@ -681,6 +721,64 @@ async fn the_catalog_and_validation_read_the_workspace() {
         .await
         .unwrap_err();
     assert!(relative.is_rejection(), "{relative:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_templates_are_cataloged_and_run_with_params() {
+    let fixture = Fixture::new();
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let catalog = client
+        .catalog(&CatalogRequest {
+            workspace: Some(fixture.workspace.clone()),
+        })
+        .await
+        .expect("catalog");
+    let entry = catalog
+        .snapshot
+        .entries()
+        .iter()
+        .find(|entry| entry.name == "pause")
+        .expect("the template is cataloged");
+    assert!(entry.readiness.is_runnable(), "{:?}", entry.diagnostics);
+    assert_eq!(
+        entry.template.as_ref().map(|source| source.plugin.as_str()),
+        Some(TEMPLATE_PLUGIN)
+    );
+    let started = client
+        .start(&StartRunRequest {
+            params: json!({ "ms": 5 }),
+            ..fixture.start("pause")
+        })
+        .await
+        .expect("start");
+    let snapshot = watch_until(&client, &started.run_id, |snapshot| {
+        snapshot.summary.status == RunStatus::Completed
+    })
+    .await;
+    assert_eq!(snapshot.output, Some(json!(5)));
+
+    let disabled = Fixture::new();
+    let host = disabled.host_with("daemon-b", &[TEMPLATE_PLUGIN], |_| {});
+    let catalog = client_of(&host, &disabled).await;
+    assert!(
+        catalog.iter().all(|name| name != "pause"),
+        "a disabled plugin contributes no template: {catalog:?}"
+    );
+}
+
+async fn client_of(host: &Arc<WorkflowHost>, fixture: &Fixture) -> Vec<String> {
+    client(host)
+        .catalog(&CatalogRequest {
+            workspace: Some(fixture.workspace.clone()),
+        })
+        .await
+        .expect("catalog")
+        .snapshot
+        .entries()
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect()
 }
 
 #[cfg(feature = "shell-step")]

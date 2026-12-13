@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bcode_workflow_models::Diagnostic;
 use bcode_workflow_models::contract::{
     CONTRACT_VERSION, OP_DESCRIBE, RUNTIME_INTERFACE_ID, RuntimeDescription, STEP_INTERFACE_ID,
-    StepKindsDescription, TRIGGER_INTERFACE_ID, TriggerKindsDescription,
+    StepKindsDescription, TEMPLATE_INTERFACE_ID, TRIGGER_INTERFACE_ID, TemplatesDescription,
+    TriggerKindsDescription,
 };
+use bcode_workflow_models::{Diagnostic, Template, TemplateSource};
 use serde_json::json;
 
 use super::{
@@ -86,6 +87,9 @@ pub struct WorkflowContributions {
     /// The host's trigger kinds plus plugin trigger kinds. Pass to
     /// [`EngineBuilder::triggers`](crate::EngineBuilder::triggers).
     pub triggers: TriggerKinds,
+    /// Templates from `bcode.workflow-template/v1` providers, parsed. Pass to discovery, which
+    /// catalogs them after every root.
+    pub templates: Vec<Template>,
     /// Everything skipped, and why.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -118,6 +122,10 @@ fn wrong_version(plugin: &str, interface: &str, version: u32) -> Diagnostic {
 /// `bcode.workflow-runtime/v1` describing the same language, and otherwise as a
 /// [`DisabledRuntime`] so scripts in its language report why they cannot run. The registry
 /// gets a [`ScriptKind`] over the resulting runtimes.
+///
+/// Templates are read from every enabled provider of `bcode.workflow-template/v1`; a template
+/// whose source does not parse is skipped with a warning. Validation is left to discovery,
+/// which reports a template's problems on its catalog entry.
 pub async fn collect_contributions(
     services: &Arc<dyn PluginServices>,
     linked: &[LinkedRuntime],
@@ -129,6 +137,7 @@ pub async fn collect_contributions(
     collect_steps(services, &mut registry, options, &mut diagnostics).await;
     collect_triggers(services, &mut triggers, options, &mut diagnostics).await;
     let runtimes = collect_runtimes(services, linked, options, &mut diagnostics).await;
+    let templates = collect_templates(services, options, &mut diagnostics).await;
     registry.register(Arc::new(
         ScriptKind::new(runtimes.clone()).with_limits(options.script_limits),
     ));
@@ -136,6 +145,7 @@ pub async fn collect_contributions(
         registry,
         runtimes,
         triggers,
+        templates,
         diagnostics,
     }
 }
@@ -267,6 +277,54 @@ async fn collect_triggers(
             }
         }
     }
+}
+
+async fn collect_templates(
+    services: &Arc<dyn PluginServices>,
+    options: ContributionOptions,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Template> {
+    let mut templates = Vec::new();
+    for plugin in services.providers(TEMPLATE_INTERFACE_ID) {
+        let description: TemplatesDescription =
+            match describe(services, &plugin, TEMPLATE_INTERFACE_ID, options).await {
+                Ok(description) => description,
+                Err(error) => {
+                    diagnostics.push(unavailable(&plugin, TEMPLATE_INTERFACE_ID, &error));
+                    continue;
+                }
+            };
+        if description.contract_version != CONTRACT_VERSION {
+            diagnostics.push(wrong_version(
+                &plugin,
+                TEMPLATE_INTERFACE_ID,
+                description.contract_version,
+            ));
+            continue;
+        }
+        for (index, descriptor) in description.templates.into_iter().enumerate() {
+            match crate::representation::parse(&descriptor.source, descriptor.format) {
+                Ok(document) => templates.push(Template {
+                    source: TemplateSource {
+                        plugin: plugin.clone(),
+                    },
+                    workflow: document.workflow,
+                }),
+                Err(errors) => {
+                    let reasons: Vec<String> =
+                        errors.into_iter().map(|error| error.message).collect();
+                    diagnostics.push(Diagnostic::warning(
+                        "template_skipped",
+                        format!(
+                            "template {index} from plugin {plugin} is skipped: {}",
+                            reasons.join("; ")
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    templates
 }
 
 async fn collect_runtimes(

@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use bcode_workflow::models::{Diagnostic, EffectClass, TaskError};
+use bcode_workflow::models::{Diagnostic, EffectClass, TaskError, Template};
 use bcode_workflow::plugin::ContributionOptions;
 use bcode_workflow::{
     LinkedRuntime, PhaseResult, PluginServices, ScriptRuntimes, TaskKind, TaskRegistry,
@@ -35,6 +35,7 @@ pub struct Registrations {
     registry: TaskRegistry,
     runtimes: ScriptRuntimes,
     triggers: TriggerKinds,
+    templates: Vec<Template>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -56,6 +57,7 @@ impl Registrations {
             registry: contributions.registry,
             runtimes: contributions.runtimes,
             triggers: contributions.triggers,
+            templates: contributions.templates,
             diagnostics: contributions.diagnostics,
         }
     }
@@ -83,6 +85,12 @@ impl Registrations {
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
+    }
+
+    /// The templates enabled plugins contribute, for discovery.
+    #[must_use]
+    pub fn templates(&self) -> &[Template] {
+        &self.templates
     }
 
     /// Split into the registry, runtimes and trigger kinds an engine is built with, and the

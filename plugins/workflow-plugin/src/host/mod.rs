@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use bcode_workflow::catalog::{self, DiscoveryRequest};
 use bcode_workflow::hash::content_hash;
 use bcode_workflow::models::{
-    Catalog, Diagnostic, DiscoveryRoot, OwnerId, RootKind, WebhookDelivery,
+    Catalog, Diagnostic, DiscoveryRoot, OwnerId, RootKind, Template, WebhookDelivery,
 };
 use bcode_workflow::webhook::WebhookListener;
 use bcode_workflow::{
@@ -151,6 +151,8 @@ pub(crate) struct Hosted {
     pub(crate) config: WorkflowConfig,
     pub(crate) runtimes: ScriptRuntimes,
     pub(crate) triggers: Arc<TriggerKinds>,
+    /// Templates contributed by enabled plugins, cataloged after every root.
+    pub(crate) templates: Vec<Template>,
     /// What the registrations left out, and why.
     pub(crate) registration_diagnostics: Vec<Diagnostic>,
     pub(crate) config_dir: Option<PathBuf>,
@@ -193,6 +195,7 @@ impl Hosted {
             roots: roots.clone(),
             triggers: Some(Arc::clone(&self.triggers)),
             scripts: self.runtimes.clone(),
+            templates: self.templates.clone(),
             ..DiscoveryRequest::default()
         };
         let mut catalog = tokio::task::spawn_blocking(move || {
@@ -637,8 +640,9 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
             }
         }
     };
-    let (registry, runtimes, triggers, registration_diagnostics) =
-        (options.registrations)().await.into_parts();
+    let registrations = (options.registrations)().await;
+    let templates = registrations.templates().to_vec();
+    let (registry, runtimes, triggers, registration_diagnostics) = registrations.into_parts();
     for diagnostic in &registration_diagnostics {
         tracing::warn!(
             code = %diagnostic.code,
@@ -658,6 +662,7 @@ async fn run_host(shared: Arc<Shared>, options: HostOptions) {
         config: options.config,
         runtimes,
         triggers: Arc::new(triggers),
+        templates,
         registration_diagnostics,
         config_dir: options.config_dir,
         state_dir: options.state_dir,

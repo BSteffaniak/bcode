@@ -16,6 +16,9 @@
 //!   [`RuntimeDescription`]. The interface makes a runtime plugin discoverable, enableable and
 //!   versioned; the runtime itself runs in the host process, because a script calls back into
 //!   the engine on every `wf.*` call.
+//! * [`TEMPLATE_INTERFACE_ID`]: workflow templates. [`OP_DESCRIBE`] returns a
+//!   [`TemplatesDescription`] holding each template's source text, which the host parses like a
+//!   definition file and catalogs after every discovery root.
 //!
 //! # Compatibility
 //!
@@ -25,7 +28,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{EffectClass, FailureClass, Schema, TriggerEvent};
+use crate::{EffectClass, FailureClass, Format, Schema, TriggerEvent};
 
 /// Plugin-contributed step kinds.
 pub const STEP_INTERFACE_ID: &str = "bcode.workflow-step/v1";
@@ -33,6 +36,8 @@ pub const STEP_INTERFACE_ID: &str = "bcode.workflow-step/v1";
 pub const TRIGGER_INTERFACE_ID: &str = "bcode.workflow-trigger/v1";
 /// Plugin-contributed script runtimes.
 pub const RUNTIME_INTERFACE_ID: &str = "bcode.workflow-runtime/v1";
+/// Plugin-contributed workflow templates.
+pub const TEMPLATE_INTERFACE_ID: &str = "bcode.workflow-template/v1";
 /// The version every contract here implements.
 pub const CONTRACT_VERSION: u32 = 1;
 
@@ -237,6 +242,27 @@ pub struct RuntimeDescription {
     /// The runtime's own version, for diagnostics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+}
+
+/// The workflow templates a plugin contributes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplatesDescription {
+    /// The contract version the plugin implements; [`CONTRACT_VERSION`].
+    #[serde(default = "contract_version")]
+    pub contract_version: u32,
+    /// The templates.
+    #[serde(default)]
+    pub templates: Vec<TemplateDescriptor>,
+}
+
+/// One template: a definition in one of the file formats, read exactly like a definition file.
+/// It must declare a `params` schema to be runnable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TemplateDescriptor {
+    /// The format `source` is written in.
+    pub format: Format,
+    /// The definition's text.
+    pub source: String,
 }
 
 /// The service error code a trigger or step reports for configuration it cannot use. A trigger

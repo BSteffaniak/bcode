@@ -567,3 +567,45 @@ async fn a_disabled_runtime_plugin_leaves_a_clear_diagnostic_instead_of_running(
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn templates_are_parsed_from_their_source_and_bad_ones_are_skipped() {
+    use bcode_workflow_models::Format;
+    use bcode_workflow_models::contract::{
+        TEMPLATE_INTERFACE_ID, TemplateDescriptor, TemplatesDescription,
+    };
+
+    let services: Arc<dyn PluginServices> = Arc::new(FakeServices::default().plugin(
+        "test.templates",
+        &[TEMPLATE_INTERFACE_ID],
+        |operation, _| {
+            assert_eq!(operation, format!("{TEMPLATE_INTERFACE_ID}:{OP_DESCRIBE}"));
+            Ok(serde_json::to_value(TemplatesDescription {
+                contract_version: 1,
+                templates: vec![
+                    TemplateDescriptor {
+                        format: Format::Yaml,
+                        source: "name: greet\nparams: {type: object}\nsteps:\n  - key: wait\n    kind: sleep\n    duration: 1s\n".into(),
+                    },
+                    TemplateDescriptor {
+                        format: Format::Toml,
+                        source: "name = [".into(),
+                    },
+                ],
+            })
+            .unwrap())
+        },
+    ));
+    let contributions = collect_contributions(
+        &services,
+        &[],
+        TaskRegistry::with_builtins(),
+        TriggerKinds::with_builtins(),
+        ContributionOptions::default(),
+    )
+    .await;
+    assert_eq!(contributions.templates.len(), 1);
+    assert_eq!(contributions.templates[0].workflow.name, "greet");
+    assert_eq!(contributions.templates[0].source.plugin, "test.templates");
+    assert_eq!(codes(&contributions.diagnostics), ["template_skipped"]);
+}
