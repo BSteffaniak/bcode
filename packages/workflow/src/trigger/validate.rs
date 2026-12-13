@@ -242,7 +242,11 @@ pub fn validate_binding(
             .on_field(format!("{field}.kind")),
         );
     }
-    for (what, mapping) in [("input", &binding.input), ("params", &binding.params)] {
+    for (what, mapping) in [
+        ("input", &binding.input),
+        ("params", &binding.params),
+        ("working_directory", &binding.working_directory),
+    ] {
         if let Some(mapping) = mapping {
             check_mapping(
                 mapping.source(),

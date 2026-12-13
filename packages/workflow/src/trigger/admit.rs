@@ -38,7 +38,10 @@ fn variables(bound: &Bound, event: &TriggerEvent) -> Variables {
 
 /// The run input and parameters for `event`, or why it has none. The input is the event's
 /// payload and the parameters `null` unless the binding maps them.
-fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<(Value, Value), String> {
+/// What an event maps to: the run's input, parameters and working directory.
+type Mapped = (Value, Value, Option<std::path::PathBuf>);
+
+fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<Mapped, String> {
     let binding = &bound.trigger.binding;
     let variables = variables(bound, event);
     let map = |what: &str, mapping: Option<&Expr>, absent: Value| {
@@ -50,7 +53,20 @@ fn map_event(core: &Core, bound: &Bound, event: &TriggerEvent) -> Result<(Value,
     };
     let input = map("input", binding.input.as_ref(), event.payload.clone())?;
     let params = map("params", binding.params.as_ref(), Value::Null)?;
-    Ok((input, params))
+    let working_directory = match map(
+        "working_directory",
+        binding.working_directory.as_ref(),
+        Value::Null,
+    )? {
+        Value::Null => None,
+        Value::String(path) if std::path::Path::new(&path).is_absolute() => Some(path.into()),
+        other => {
+            return Err(format!(
+                "working_directory mapping must give an absolute path, not {other}"
+            ));
+        }
+    };
+    Ok((input, params, working_directory))
 }
 
 /// The cursor after the stored one, at `value`.
@@ -142,7 +158,7 @@ pub async fn admit_event(
     } else {
         let prepared = match map_event(core, bound, &event) {
             Err(reason) => Err(reason),
-            Ok((input, params)) => {
+            Ok((input, params, working_directory)) => {
                 let submission = Submission {
                     target: SubmissionTarget::Reference {
                         definition: bound.trigger.definition.clone(),
@@ -153,7 +169,7 @@ pub async fn admit_event(
                     policy: None,
                     partition_key: None,
                     session: None,
-                    working_directory: None,
+                    working_directory,
                 };
                 match admission::prepare(core, submission).await {
                     Ok(admission) => Ok(admission),

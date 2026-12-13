@@ -175,6 +175,10 @@ pub struct TriggerBinding {
     /// bindings start one template with different parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Expr>,
+    /// Maps the trigger's event to the directory the run works in, an absolute path, such as
+    /// the repository a `git.commit` event names. Runs a trigger starts have none otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<Expr>,
 }
 
 impl TriggerBinding {
@@ -187,6 +191,7 @@ impl TriggerBinding {
             config,
             input: None,
             params: None,
+            working_directory: None,
         }
     }
 
@@ -208,6 +213,13 @@ impl TriggerBinding {
     #[must_use]
     pub fn with_params(mut self, params: impl Into<Expr>) -> Self {
         self.params = Some(params.into());
+        self
+    }
+
+    /// Set the working directory mapping.
+    #[must_use]
+    pub fn with_working_directory(mut self, working_directory: impl Into<Expr>) -> Self {
+        self.working_directory = Some(working_directory.into());
         self
     }
 

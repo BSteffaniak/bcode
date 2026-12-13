@@ -217,4 +217,52 @@ fn declared_bindings_are_checked_against_the_definitions_schemas() {
     );
 }
 
-both_backends!(one_template_binds_with_different_mappings);
+async fn a_binding_maps_events_to_the_runs_working_directory(backend: Backend) {
+    let store = Store::new(backend).await;
+    let engine = trigger_engine(
+        Arc::clone(&store.storage),
+        "a",
+        &ManualClock::new(START),
+        &Arc::new(Source::default()),
+    );
+    let mut workflow = Workflow::new("review", Vec::new());
+    workflow.triggers = vec![
+        signal("commit")
+            .named("commit")
+            .with_working_directory("event.repo"),
+    ];
+    let diagnostics = engine
+        .bind_triggers(&sources(&[workflow]), &[])
+        .await
+        .expect("bind");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    engine.supervise_triggers().await.expect("supervise");
+    let admitted = engine
+        .emit_trigger_event("commit", "c1", json!({ "repo": "/src/app" }))
+        .await
+        .expect("emit");
+    let run = admitted[0].outcome.run_id().expect("a run").clone();
+    let record = store.storage.run(&run).await.expect("run").expect("exists");
+    assert_eq!(
+        record.working_directory,
+        Some(std::path::PathBuf::from("/src/app"))
+    );
+    let relative = engine
+        .emit_trigger_event("commit", "c2", json!({ "repo": "src/app" }))
+        .await
+        .expect("emit");
+    assert!(
+        matches!(
+            &relative[0].outcome,
+            TriggerEventOutcome::Rejected { reason } if reason.contains("absolute path")
+        ),
+        "{:?}",
+        relative[0].outcome
+    );
+    engine.stop_triggers().await.expect("stop");
+}
+
+both_backends!(
+    one_template_binds_with_different_mappings,
+    a_binding_maps_events_to_the_runs_working_directory,
+);
