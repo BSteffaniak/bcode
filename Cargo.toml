@@ -51,6 +51,7 @@ members = [
     "plugins/web-search-plugin",
     "plugins/vim-edit-plugin",
     "plugins/workflow-js-plugin",
+    "plugins/workflow-lua-plugin",
     "plugins/model-plugin",
     "plugins/compressed-session-search-plugin",
     "plugins/tantivy-session-search-plugin",
@@ -397,6 +398,7 @@ bcode_web_search_plugin                 = { version = "0.0.1-alpha.0", default-f
 bcode_workflow                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow" }
 bcode_workflow_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/workflow/models" }
 bcode_workflow_js_plugin                = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-js-plugin" }
+bcode_workflow_lua_plugin               = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/workflow-lua-plugin" }
 bcode_worktree                          = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree" }
 bcode_worktree_models                   = { version = "0.0.1-alpha.0", default-features = false, path = "packages/worktree/models" }
 bcode_worktree_plugin                   = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/worktree-plugin" }
@@ -529,6 +531,9 @@ libc = { version = "0.2.189", default-features = false }
 libloading = { version = "0.9.0", default-features = false }
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 mimalloc = { version = "0.1.52", default-features = false }
+# mlua's Lua version features are mutually exclusive: each dependent selects exactly one, and
+# the workspace is never built with --all-features.
+mlua = { version = "0.12.3", default-features = false }
 notify = { version = "8.2.1", default-features = false }
 nvim-rs = { version = "0.9.2", default-features = false }
 open = { version = "5.4.0", default-features = false }

@@ -1,0 +1,27 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Lua script workflows for bcode, on Lua 5.4"
+edition     = { workspace = true }
+keywords    = ["bcode", "lua", "plugin", "scripting", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_lua_plugin"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_workflow        = { workspace = true }
+bcode_workflow_models = { workspace = true }
+# Lua 5.4, built from vendored sources.
+mlua                  = { workspace = true, features = ["lua54", "serde", "vendored"] }
+serde                 = { workspace = true, features = ["derive", "std"] }
+serde_json            = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+bcode_workflow = { workspace = true, features = ["testing"] }
+tokio          = { workspace = true, features = ["macros", "rt"] }
+
+[features]
+default          = []
+fail-on-warnings = []
