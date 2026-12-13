@@ -1,0 +1,20 @@
+[package]
+authors     = { workspace = true }
+categories  = ["development-tools"]
+description = "Catalog, run list and run view data the bcode workflow UI exchanges with its hosts"
+edition     = { workspace = true }
+keywords    = ["bcode", "workflow"]
+license     = { workspace = true }
+name        = "bcode_workflow_ui_models"
+readme      = { workspace = true }
+repository  = { workspace = true }
+version     = { workspace = true }
+
+[dependencies]
+bcode_workflow_models = { workspace = true }
+serde                 = { workspace = true, features = ["derive", "std"] }
+serde_json            = { workspace = true, features = ["std"] }
+
+[features]
+default          = []
+fail-on-warnings = []

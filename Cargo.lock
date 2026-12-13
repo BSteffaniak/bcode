@@ -4437,6 +4437,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_ui_models"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "bcode_workflow_models",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bcode_worktree"
 version = "0.0.1-alpha.0"
 dependencies = [
