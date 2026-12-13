@@ -6,6 +6,7 @@
 /// Input indices are retained in diagnostics, regardless of source order.
 /// `allow_overlapping_matches` retains legacy single-edit occurrence counting;
 /// batch callers must pass false so overlapping occurrences are ambiguous too.
+#[cfg(test)]
 pub fn replace_snapshot(
     source: &str,
     edits: &[(&str, &str)],

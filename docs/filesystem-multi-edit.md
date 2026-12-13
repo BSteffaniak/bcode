@@ -47,7 +47,7 @@ change is. Two limits apply, configured under
 `[plugins.config."bcode.filesystem".multi_edit]`:
 
 * `max_file_bytes` (default 16 MiB): the largest target file, and the largest
-  edited result.
+  edited result. Also bounds single-file `filesystem.edit`.
 * `max_batch_bytes` (default 64 MiB): the combined original and edited bytes
   retained across every file in the batch.
 

@@ -13,6 +13,99 @@ const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 const LIMIT_HINT: &str = "raise [plugins.config.\"bcode.filesystem\".multi_edit] \
 max_file_bytes/max_batch_bytes or split the batch";
+const SINGLE_FILE_LIMIT_HINT: &str =
+    "raise [plugins.config.\"bcode.filesystem\".multi_edit] max_file_bytes";
+
+/// Format a refusal explaining that a single-file edit target or edited result
+/// exceeded `max_file_bytes`.
+#[must_use]
+pub fn single_file_limit_exceeded(subject: &str, max_file_bytes: usize) -> String {
+    format!(
+        "{subject}, over the per-file limit of {max_file_bytes} bytes; {SINGLE_FILE_LIMIT_HINT}"
+    )
+}
+
+/// Read at most `limit` bytes from `handle` without unbounded allocation.
+///
+/// Checks `reported_len` before reserving and reads at most `limit + 1` bytes
+/// in fixed chunks so growing or non-regular files cannot exhaust memory.
+/// Returns the raw bytes and the underlying file handle for post-read metadata
+/// checks.
+///
+/// # Errors
+///
+/// * `reported_len` or the stream length exceeds `limit`.
+/// * The bounded buffer cannot be reserved.
+/// * `check_cancel` returns an error.
+/// * Reading from `handle` fails.
+pub fn read_bounded_bytes(
+    handle: std::fs::File,
+    reported_len: u64,
+    limit: usize,
+    check_cancel: &impl Fn() -> Result<(), String>,
+    on_exceeded: impl FnOnce(u64) -> String,
+) -> Result<(Vec<u8>, std::fs::File), String> {
+    use std::io::Read as _;
+    if reported_len > limit as u64 {
+        return Err(on_exceeded(reported_len));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(reported_len).unwrap_or(limit))
+        .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
+    let mut reader = handle.take((limit as u64).saturating_add(1));
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        check_cancel()?;
+        let read = reader.read(&mut chunk).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let required = bytes.len() + read;
+        if required > limit {
+            return Err(on_exceeded(required as u64));
+        }
+        if required > bytes.capacity() {
+            bytes
+                .try_reserve_exact(required - bytes.len())
+                .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok((bytes, reader.into_inner()))
+}
+
+/// Open `path` and read its complete UTF-8 contents without exceeding
+/// `max_file_bytes`.
+///
+/// # Errors
+///
+/// * Opening, inspecting, or reading `path` fails.
+/// * The target file size or read stream exceeds `max_file_bytes`.
+/// * Cancellation is requested during the read.
+/// * The file is not valid UTF-8.
+pub fn read_bounded_utf8_file(
+    path: &Path,
+    max_file_bytes: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<String, String> {
+    let handle = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let metadata = handle.metadata().map_err(|error| error.to_string())?;
+    let (bytes, _) = read_bounded_bytes(
+        handle,
+        metadata.len(),
+        max_file_bytes,
+        &|| {
+            if cancelled() {
+                Err("edit cancelled before mutation".to_owned())
+            } else {
+                Ok(())
+            }
+        },
+        |bytes| single_file_limit_exceeded(&format!("file is {bytes} bytes"), max_file_bytes),
+    )?;
+    String::from_utf8(bytes).map_err(|error| format!("cannot read UTF-8 snapshot: {error}"))
+}
 
 /// Memory bounds for the whole-file snapshots a multi-edit batch holds while it
 /// validates and publishes. Edits must match and replace against complete files,
@@ -737,7 +830,6 @@ fn validate_snapshot(
     budget: &mut SnapshotBudget,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Snapshot, String> {
-    use std::io::Read as _;
     let (parent, handle) =
         super::confined::open_target(&target.path).map_err(|error| error.to_string())?;
     let metadata = handle.metadata().map_err(|error| error.to_string())?;
@@ -750,36 +842,14 @@ fn validate_snapshot(
         return Err("prepared target identity changed".to_owned());
     }
     let limit = budget.available();
-    if metadata.len() > limit as u64 {
-        return Err(budget.exceeded_by("file", metadata.len()));
-    }
-    let mut source = Vec::new();
-    source
-        .try_reserve_exact(usize::try_from(metadata.len()).unwrap_or(limit))
-        .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
-    let mut reader = handle.take((limit as u64).saturating_add(1));
-    let mut chunk = [0u8; 8 * 1024];
-    loop {
-        check_cancelled(cancelled)?;
-        let read = reader.read(&mut chunk).map_err(|error| error.to_string())?;
-        if read == 0 {
-            break;
-        }
-        let required = source.len() + read;
-        if required > limit {
-            return Err(budget.exceeded_by("file", required as u64));
-        }
-        if required > source.capacity() {
-            source
-                .try_reserve_exact(required - source.len())
-                .map_err(|_| "cannot allocate bounded snapshot".to_owned())?;
-        }
-        source.extend_from_slice(&chunk[..read]);
-    }
-    let after = reader
-        .get_ref()
-        .metadata()
-        .map_err(|error| error.to_string())?;
+    let (source, handle) = read_bounded_bytes(
+        handle,
+        metadata.len(),
+        limit,
+        &|| check_cancelled(cancelled),
+        |bytes| budget.exceeded_by("file", bytes),
+    )?;
+    let after = handle.metadata().map_err(|error| error.to_string())?;
     if !metadata_unchanged(&metadata, &after) {
         return Err("snapshot metadata changed during read".to_owned());
     }
@@ -821,7 +891,7 @@ fn validate_snapshot(
         source,
         output,
         parent,
-        file: Some(reader.into_inner()),
+        file: Some(handle),
         permissions: metadata.permissions(),
         metadata,
     })

@@ -41,14 +41,14 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | `max_depth` | Harness plugin | Unlimited | Optional policy limit | Rejects delegation below the configured depth. |
 | `max_active_children` | Harness plugin | 32 | Configurable bounded default | Rejects delegation while the parent has this many active children. |
 
-## Filesystem multi-edit limits
+## Filesystem edit limits
 
 `[plugins.config."bcode.filesystem".multi_edit]` (see [filesystem multi-edit](filesystem-multi-edit.md)):
 
 | Limit | Owner | Default | Classification | Behavior |
 | --- | --- | ---: | --- | --- |
-| `max_file_bytes` | Filesystem plugin | 16 MiB | Configurable bounded default | Rejects a target file, or its edited result, larger than the limit before writing anything. |
-| `max_batch_bytes` | Filesystem plugin | 64 MiB | Configurable bounded default | Rejects a batch whose original plus edited file bytes exceed the limit before writing anything. |
+| `max_file_bytes` | Filesystem plugin | 16 MiB | Configurable bounded default | Rejects a `filesystem.edit` or `filesystem.multi_edit` target file, or its edited result, larger than the limit before writing anything. |
+| `max_batch_bytes` | Filesystem plugin | 64 MiB | Configurable bounded default | Rejects a `filesystem.multi_edit` batch whose original plus edited file bytes exceed the limit before writing anything. |
 
 ## Tool host preparation retries
 

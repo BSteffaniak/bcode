@@ -318,7 +318,7 @@ fn invoke_filesystem_service(context: &NativeServiceContext) -> ServiceResponse 
         path_search::OP_SEARCH_PATHS => path_search::invoke(context),
         "read" => read_file(request),
         "write" => write_file(request),
-        "edit" => edit_file(request),
+        "edit" => edit_file(context),
         "exists" => path_exists(request),
         "list" => list_directory_service(request),
         "find" => find_paths_service(request),
@@ -886,7 +886,16 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
     let response = match request.name.as_str() {
         "filesystem.read" => tool_read(arguments, cwd, &request.tool_call_id, &context.bridge),
         "filesystem.write" => tool_write(arguments, None, &request.tool_call_id),
-        "filesystem.edit" => tool_edit(arguments, None, &request.tool_call_id),
+        "filesystem.edit" => match batch_request::snapshot_limits(&context.config.config) {
+            Ok(limits) => tool_edit(
+                arguments,
+                None,
+                &request.tool_call_id,
+                limits.max_file_bytes,
+                &|| context.cancellation.is_cancelled(),
+            ),
+            Err(error) => tool_error(error),
+        },
         "filesystem.exists" => tool_exists(arguments, None, &request.tool_call_id),
         "filesystem.list" => tool_list(
             arguments,
@@ -1642,11 +1651,13 @@ fn tool_edit(
     arguments: serde_json::Value,
     cwd: Option<&Path>,
     tool_call_id: &str,
+    max_file_bytes: usize,
+    cancelled: &impl Fn() -> bool,
 ) -> ToolInvocationResponse {
     match serde_json::from_value::<EditRequest>(arguments) {
         Ok(mut request) => {
             request.path = resolve_session_path(cwd, &request.path);
-            edit_file_inner(&request).map_or_else(
+            edit_file_inner(&request, max_file_bytes, cancelled).map_or_else(
                 |error| ToolInvocationResponse {
                     output: error,
                     is_error: true,
@@ -2014,12 +2025,18 @@ fn write_file(request: &ServiceRequest) -> ServiceResponse {
     }
 }
 
-fn edit_file(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<EditRequest>() {
+fn edit_file(context: &NativeServiceContext) -> ServiceResponse {
+    let request = match context.request.payload_json::<EditRequest>() {
         Ok(request) => request,
         Err(error) => return invalid_request(&error),
     };
-    match edit_file_inner(&request) {
+    let limits = match batch_request::snapshot_limits(&context.config.config) {
+        Ok(limits) => limits,
+        Err(error) => return ServiceResponse::error("edit_error", error),
+    };
+    match edit_file_inner(&request, limits.max_file_bytes, &|| {
+        context.cancellation.is_cancelled()
+    }) {
         Ok((replacements, _)) => json_response(&EditResponse { replacements }),
         Err(error) => ServiceResponse::error("edit_error", error),
     }
@@ -2835,28 +2852,64 @@ fn write_file_inner(path: &std::path::Path, contents: &str) -> Result<usize, std
     Ok(contents.len())
 }
 
-fn edit_file_inner(request: &EditRequest) -> Result<(usize, u32), String> {
-    let contents = std::fs::read_to_string(&request.path).map_err(|error| error.to_string())?;
+fn edit_file_inner(
+    request: &EditRequest,
+    max_file_bytes: usize,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(usize, u32), String> {
+    let contents =
+        batch_request::read_bounded_utf8_file(&request.path, max_file_bytes, cancelled)?;
     let matches = contents.matches(&request.old_text).count();
     if matches != 1 {
         return Err(format!(
             "old_text must match exactly once, found {matches} matches"
         ));
     }
+    let output_bytes = contents
+        .len()
+        .checked_sub(request.old_text.len())
+        .and_then(|bytes| bytes.checked_add(request.new_text.len()));
+    let format_output_limit = || {
+        let subject = output_bytes.map_or_else(
+            || format!("edited result exceeds {max_file_bytes} bytes"),
+            |bytes| format!("edited result is {bytes} bytes"),
+        );
+        batch_request::single_file_limit_exceeded(&subject, max_file_bytes)
+    };
     // Retain legacy empty-search behavior for the existing single-edit interface.
     let (updated, match_offset) = if request.old_text.is_empty() {
+        if output_bytes.is_none_or(|bytes| bytes > max_file_bytes) {
+            return Err(format_output_limit());
+        }
+        if cancelled() {
+            return Err("edit cancelled before mutation".to_owned());
+        }
         (
             contents.replacen(&request.old_text, &request.new_text, 1),
             0,
         )
     } else {
-        replacement::replace_snapshot(
+        replacement::replace_snapshot_cancellable(
             &contents,
             &[(&request.old_text, &request.new_text)],
-            usize::MAX,
+            max_file_bytes,
             true,
-        )?
+            cancelled,
+        )
+        .map_err(|error| {
+            if error.starts_with("replacement output exceeds")
+                || error == "replacement allocation exceeds byte budget"
+                || error.ends_with("output size overflow")
+            {
+                format_output_limit()
+            } else {
+                error
+            }
+        })?
     };
+    if cancelled() {
+        return Err("edit cancelled before mutation".to_owned());
+    }
     let start_line = u32::try_from(
         contents[..match_offset]
             .bytes()
@@ -3286,6 +3339,193 @@ mod tests {
         );
         assert!(!applied.is_error, "{}", applied.output);
         assert!(std::fs::read_to_string(&path).unwrap().starts_with("HEAD\n"));
+    }
+
+    #[test]
+    fn edit_applies_configured_and_default_snapshot_limits() {
+        let root = temp_dir("edit-configured-limit");
+        let path = root.join("large.txt");
+        let original = format!("head\n{}tail\n", "x".repeat(2048));
+        std::fs::write(&path, &original).unwrap();
+        let arguments = json!({
+            "path": path,
+            "old_text": "head",
+            "new_text": "HEAD",
+        });
+
+        // Target file larger than configured max_file_bytes is refused without modifying disk.
+        let (refused, _) = invoke_configured_tool(
+            "edit-file-limited",
+            "filesystem.edit",
+            arguments.clone(),
+            &root,
+            json!({"multi_edit": {"max_file_bytes": 1024}}),
+        );
+        assert!(refused.is_error);
+        assert!(
+            refused.output.contains("per-file limit of 1024 bytes"),
+            "{}",
+            refused.output
+        );
+        assert!(
+            refused
+                .output
+                .contains("[plugins.config.\"bcode.filesystem\".multi_edit] max_file_bytes"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // Invalid configuration is refused cleanly.
+        let (invalid_cfg, _) = invoke_configured_tool(
+            "edit-invalid-limit",
+            "filesystem.edit",
+            arguments.clone(),
+            &root,
+            json!({"multi_edit": {"max_file_bytes": 0}}),
+        );
+        assert!(invalid_cfg.is_error);
+        assert!(
+            invalid_cfg.output.contains("must be positive"),
+            "{}",
+            invalid_cfg.output
+        );
+
+        // Exact boundary (file length == max_file_bytes, output length == max_file_bytes) succeeds.
+        let exact_limit = original.len();
+        let (applied_custom, _) = invoke_configured_tool(
+            "edit-exact-custom-limit",
+            "filesystem.edit",
+            arguments,
+            &root,
+            json!({"multi_edit": {"max_file_bytes": exact_limit}}),
+        );
+        assert!(!applied_custom.is_error, "{}", applied_custom.output);
+        assert!(std::fs::read_to_string(&path).unwrap().starts_with("HEAD\n"));
+
+        // Default limit (16 MiB) succeeds on a normal file.
+        let (applied_default, _) = invoke_configured_tool(
+            "edit-default-limit",
+            "filesystem.edit",
+            json!({
+                "path": path,
+                "old_text": "HEAD",
+                "new_text": "head",
+            }),
+            &root,
+            serde_json::Value::Null,
+        );
+        assert!(!applied_default.is_error, "{}", applied_default.output);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn edit_refuses_output_exceeding_max_file_bytes() {
+        let root = temp_dir("edit-output-limit");
+        let path = root.join("grow.txt");
+        let original = "hello world";
+        std::fs::write(&path, original).unwrap();
+
+        let (refused, _) = invoke_configured_tool(
+            "edit-output-limited",
+            "filesystem.edit",
+            json!({
+                "path": path,
+                "old_text": "world",
+                "new_text": "x".repeat(64),
+            }),
+            &root,
+            json!({"multi_edit": {"max_file_bytes": 32}}),
+        );
+        assert!(refused.is_error);
+        assert!(
+            refused.output.contains("edited result is 70 bytes"),
+            "{}",
+            refused.output
+        );
+        assert!(
+            refused.output.contains("per-file limit of 32 bytes"),
+            "{}",
+            refused.output
+        );
+        assert!(
+            refused
+                .output
+                .contains("[plugins.config.\"bcode.filesystem\".multi_edit] max_file_bytes"),
+            "{}",
+            refused.output
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        // Legacy empty-search insertion on an empty file is also bounded by max_file_bytes.
+        let empty_path = root.join("empty.txt");
+        std::fs::write(&empty_path, "").unwrap();
+        let (refused_empty, _) = invoke_configured_tool(
+            "edit-empty-output-limited",
+            "filesystem.edit",
+            json!({
+                "path": empty_path,
+                "old_text": "",
+                "new_text": "y".repeat(33),
+            }),
+            &root,
+            json!({"multi_edit": {"max_file_bytes": 32}}),
+        );
+        assert!(refused_empty.is_error);
+        assert!(
+            refused_empty.output.contains("edited result is 33 bytes"),
+            "{}",
+            refused_empty.output
+        );
+        assert!(
+            refused_empty.output.contains("per-file limit of 32 bytes"),
+            "{}",
+            refused_empty.output
+        );
+        assert_eq!(std::fs::read_to_string(&empty_path).unwrap(), "");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn filesystem_service_edit_enforces_configured_snapshot_limit() {
+        let root = temp_dir("service-edit-limit");
+        let path = root.join("service.txt");
+        let original = "a".repeat(200);
+        std::fs::write(&path, &original).unwrap();
+        let context = NativeServiceContext {
+            plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
+            request: ServiceRequest {
+                interface_id: FILESYSTEM_INTERFACE_ID.to_owned(),
+                operation: "edit".to_owned(),
+                payload: serde_json::to_vec(&json!({
+                    "path": path,
+                    "old_text": original,
+                    "new_text": "b",
+                }))
+                .expect("edit request"),
+            },
+            config: bcode_plugin_sdk::PluginConfigContext {
+                config: json!({"multi_edit": {"max_file_bytes": 64}}),
+                ..bcode_plugin_sdk::PluginConfigContext::default()
+            },
+            events: ServiceEventEmitter::default(),
+            cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+            bridge: bcode_plugin_sdk::ServiceBridge::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        let response = invoke_filesystem_service(&context);
+        let error = response.error.expect("oversized edit must fail");
+        assert_eq!(error.code, "edit_error");
+        assert!(
+            error.message.contains("per-file limit of 64 bytes"),
+            "{}",
+            error.message
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -3846,6 +4086,8 @@ mod tests {
             }),
             None,
             "test",
+            batch_request::SnapshotLimits::default().max_file_bytes,
+            &|| false,
         );
         assert_file_change_artifact(
             edit_response.result,
