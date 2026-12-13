@@ -118,6 +118,7 @@ impl Core {
                     root_run: Some(run.root_run.clone()),
                     after: after.clone(),
                     limit: CHILD_RUN_PAGE,
+                    ..RunQuery::default()
                 })
                 .await?;
             let full = page.len() == CHILD_RUN_PAGE;

@@ -14,7 +14,8 @@ use super::support::{Backend, START, Store};
 use crate::error::Refusal;
 use crate::storage::{
     Admission, AdmitOutcome, AdvanceOutcome, Authority, CommitBatch, CommitOutcome, LeaseOutcome,
-    OutputQuery, Precondition, RunQuery, Storage, TriggerAdvance,
+    OutputQuery, Precondition, RunCursor, RunOrder, RunQuery, Storage, StorageReader as _,
+    TriggerAdvance,
 };
 
 pub(super) fn definition() -> (Workflow, DefinitionRef) {
@@ -623,6 +624,65 @@ async fn projections_documents_and_outputs(backend: Backend) {
     ));
 }
 
+async fn run_outputs_stay_with_their_run(backend: Backend) {
+    let store = Store::new(backend).await;
+    let storage = &*store.storage;
+    let run = run_record("r1", "a", None);
+    admit(storage, run.clone(), None).await;
+    let output = |hash: &str, partition: Option<&str>| OutputRecord {
+        definition: run.definition.clone(),
+        step_key: StepKey::new("s"),
+        partition_key: partition.map(crate::models::PartitionKey::new),
+        content_hash: hash.into(),
+        code_version: None,
+        upstream: Vec::new(),
+        run_id: run.id.clone(),
+        task_id: TaskId(1),
+        value: json!(hash),
+        at: START,
+    };
+    storage
+        .commit(batch(
+            &run.id,
+            Authority::Lease(lease("a", 1)),
+            vec![
+                CommitRecord::Output(output("h1", None)),
+                CommitRecord::Output(output("p1", Some("2026-01"))),
+            ],
+        ))
+        .await
+        .expect("commit");
+    let second = run_record("r2", "a", None);
+    admit(storage, second.clone(), None).await;
+    let newer = OutputRecord {
+        run_id: second.id.clone(),
+        ..output("h3", None)
+    };
+    storage
+        .commit(batch(
+            &second.id,
+            Authority::Lease(lease("a", 1)),
+            vec![CommitRecord::Output(newer)],
+        ))
+        .await
+        .expect("commit");
+    let by_run = |outputs: Vec<OutputRecord>| -> Vec<String> {
+        outputs
+            .into_iter()
+            .map(|output| output.content_hash)
+            .collect()
+    };
+    assert_eq!(
+        by_run(storage.run_outputs(&run.id).await.expect("run outputs")),
+        ["p1"],
+        "a run keeps its task's last output even after another run supersedes the step"
+    );
+    assert_eq!(
+        by_run(storage.run_outputs(&second.id).await.expect("run outputs")),
+        ["h3"]
+    );
+}
+
 async fn cursors_run_pages_and_snapshots(backend: Backend) {
     let store = Store::new(backend).await;
     let storage = &*store.storage;
@@ -695,6 +755,48 @@ async fn cursors_run_pages_and_snapshots(backend: Backend) {
     assert_eq!(snapshot.tasks.len(), 1);
 }
 
+async fn runs_list_newest_first_in_pages(backend: Backend) {
+    let store = Store::new(backend).await;
+    let storage = &*store.storage;
+    for id in ["r1", "z0", "z1", "z2"] {
+        admit(storage, run_record(id, "a", None), None).await;
+    }
+    for (index, created) in [(0, 30), (1, 10), (2, 20), (3, 20)] {
+        admit(
+            storage,
+            RunRecord {
+                created_at: Timestamp(created),
+                ..run_record(&format!("t{index}"), "a", None)
+            },
+            None,
+        )
+        .await;
+    }
+    let mut seen = Vec::new();
+    let mut before = None;
+    loop {
+        let page = storage
+            .runs(&RunQuery {
+                order: RunOrder::NewestFirst,
+                before: before.clone(),
+                limit: 2,
+                ..RunQuery::default()
+            })
+            .await
+            .expect("runs");
+        seen.extend(page.iter().map(|run| run.id.to_string()));
+        match page.last() {
+            Some(last) if page.len() == 2 => before = Some(RunCursor::after_run(last)),
+            _ => break,
+        }
+    }
+    assert_eq!(
+        seen,
+        ["z2", "z1", "z0", "r1", "t0", "t3", "t2", "t1"],
+        "newest first, ties by descending identity, each run once across pages"
+    );
+}
+
 both_backends!(
     admission_pins_definitions_and_is_idempotent,
     stale_leases_and_conflicts_store_nothing,
@@ -703,7 +805,9 @@ both_backends!(
     leases_fence_acquire_expire_and_release,
     deliveries_reach_other_runs_atomically,
     projections_documents_and_outputs,
+    run_outputs_stay_with_their_run,
     cursors_run_pages_and_snapshots,
+    runs_list_newest_first_in_pages,
 );
 
 #[tokio::test]
@@ -743,4 +847,71 @@ async fn sqlite_rejects_unknown_schema_versions() {
         future,
         Err(crate::StorageError::UnsupportedSchema(99))
     ));
+}
+
+#[tokio::test]
+async fn sqlite_upgrades_version_two_with_its_latest_outputs() {
+    use switchy_database::Database as _;
+    use switchy_database::query::FilterableQuery as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("workflows.db");
+    let storage = crate::storage::SqliteStorage::open(&path)
+        .await
+        .expect("create");
+    let run = run_record("r1", "a", None);
+    admit(&storage, run.clone(), None).await;
+    let output = OutputRecord {
+        definition: run.definition.clone(),
+        step_key: StepKey::new("s"),
+        partition_key: None,
+        content_hash: "h1".into(),
+        code_version: None,
+        upstream: Vec::new(),
+        run_id: run.id.clone(),
+        task_id: TaskId(1),
+        value: json!(1),
+        at: START,
+    };
+    storage
+        .commit(batch(
+            &run.id,
+            Authority::Lease(lease("a", 1)),
+            vec![CommitRecord::Output(output.clone())],
+        ))
+        .await
+        .expect("commit");
+    drop(storage);
+    let options = switchy_database_connection::SqliteOpenOptions {
+        access: switchy_database_connection::SqliteAccess::ReadWrite,
+        allow_uri: false,
+        busy_timeout: std::time::Duration::from_secs(5),
+        foreign_keys: true,
+        connections: std::num::NonZeroUsize::MIN,
+    };
+    let db = switchy_database_connection::open_sqlite_rusqlite(&path, &options).expect("open");
+    for index in ["wf_runs_created", "wf_runs_status_created"] {
+        switchy_database::schema::drop_index(index, "wf_runs")
+            .execute(&db)
+            .await
+            .expect("drop index");
+    }
+    switchy_database::schema::drop_table("wf_run_outputs")
+        .execute(&db)
+        .await
+        .expect("drop table");
+    db.update("wf_meta")
+        .value("version", 2)
+        .where_eq("id", 1)
+        .execute(&db)
+        .await
+        .expect("downgrade version");
+    drop(db);
+    let storage = crate::storage::SqliteStorage::open(&path)
+        .await
+        .expect("upgrade");
+    assert_eq!(
+        storage.run_outputs(&run.id).await.expect("run outputs"),
+        vec![output]
+    );
 }

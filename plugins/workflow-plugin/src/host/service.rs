@@ -8,16 +8,17 @@ use bcode_workflow::catalog::RegisterError;
 use bcode_workflow::hash::content_hash;
 use bcode_workflow::models::{Diagnostic, Format, RunId, Submission, SubmissionTarget, TaskId};
 use bcode_workflow::representation;
-use bcode_workflow::storage::RunQuery;
+use bcode_workflow::storage::{RunCursor, RunOrder, RunQuery};
 use bcode_workflow::{EngineError, TriggerError};
 use bcode_workflow_plugin_models::{
     AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
     EmitTriggerEventRequest, EmitTriggerEventResponse, EmittedTriggerEvent, InspectRunRequest,
     ListRunsRequest, MAX_RUN_LIST, MAX_WATCH_COMMITS, MAX_WATCH_WAIT_MS, RetryRequest,
-    RetryResponse, RunListResponse, SaveDefinitionRequest, SaveDefinitionResponse, SignalRequest,
-    SignalResponse, StartRunRequest, StartRunResponse, TriggerStatusRequest, TriggerStatusResponse,
-    ValidateRequest, ValidateResponse, WatchCatalogRequest, WatchCatalogResponse, WatchRunRequest,
-    WatchRunResponse, WatchRunsRequest, WatchRunsResponse, error, op,
+    RetryResponse, RunListCursor, RunListResponse, SaveDefinitionRequest, SaveDefinitionResponse,
+    SignalRequest, SignalResponse, StartRunRequest, StartRunResponse, TriggerStatusRequest,
+    TriggerStatusResponse, ValidateRequest, ValidateResponse, WatchCatalogRequest,
+    WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest, WatchRunsResponse,
+    error, op,
 };
 use bcode_workflow_ui_models::{
     AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, TaskTarget,
@@ -432,26 +433,30 @@ async fn snapshot_head(hosted: &Hosted, run: &RunId) -> Result<u64> {
         .ok_or_else(|| ServiceFailure::new(error::NOT_FOUND, format!("no run {run}")))
 }
 
-/// The run list, newest first, and its revision.
+/// A page of the run list, newest first, and its revision.
 async fn run_list(hosted: &Hosted, request: &ListRunsRequest) -> Result<RunListResponse> {
     let limit = request.limit.unwrap_or(MAX_RUN_LIST).min(MAX_RUN_LIST) as usize;
     let reader = hosted.engine.reader();
-    // Runs are keyed by random identity, so the newest are found by reading the whole
-    // (status-filtered) list once, bounded by a generous page.
-    let mut runs = reader
+    let runs = reader
         .runs(&RunQuery {
             status: request.status,
-            limit: 10_000,
+            order: RunOrder::NewestFirst,
+            before: request.before.as_ref().map(|cursor| RunCursor {
+                created_at: cursor.created_at,
+                run_id: cursor.run.clone(),
+            }),
+            limit,
             ..RunQuery::default()
         })
         .await
         .map_err(|failure| ServiceFailure::new(error::FAILED, failure.to_string()))?;
-    runs.sort_by(|a, b| {
-        b.created_at
-            .cmp(&a.created_at)
-            .then_with(|| b.id.cmp(&a.id))
-    });
-    runs.truncate(limit);
+    let next = (runs.len() == limit)
+        .then(|| runs.last())
+        .flatten()
+        .map(|last| RunListCursor {
+            created_at: last.created_at,
+            run: last.id.clone(),
+        });
     let mut summaries = Vec::with_capacity(runs.len());
     for run in &runs {
         // Gate and failure counts come from tasks; read them only for runs still active.
@@ -467,7 +472,11 @@ async fn run_list(hosted: &Hosted, request: &ListRunsRequest) -> Result<RunListR
     }
     let list = RunList { runs: summaries };
     let revision = content_hash(&serde_json::to_value(&list).unwrap_or(Value::Null));
-    Ok(RunListResponse { revision, list })
+    Ok(RunListResponse {
+        revision,
+        list,
+        next,
+    })
 }
 
 async fn list_runs(hosted: &Hosted, request: &ListRunsRequest) -> Result<RunListResponse> {

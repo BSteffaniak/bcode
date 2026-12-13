@@ -233,6 +233,10 @@ impl StorageReader for CrashStorage {
         self.check_alive()?;
         self.inner.outputs(query).await
     }
+    async fn run_outputs(&self, run: &RunId) -> StorageResult<Vec<OutputRecord>> {
+        self.check_alive()?;
+        self.inner.run_outputs(run).await
+    }
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>> {
         self.check_alive()?;
         self.inner.trigger_cursor(binding).await

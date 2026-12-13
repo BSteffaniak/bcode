@@ -11,7 +11,9 @@ use serde::de::DeserializeOwned;
 use switchy_database::query::FilterableQuery as _;
 use switchy_database::{Database, DatabaseTransaction, DatabaseValue, Row};
 
-use super::schema::{COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS};
+use super::schema::{
+    COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUN_OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS,
+};
 use super::trigger_rows;
 use crate::error::StorageError;
 use crate::storage::StorageResult;
@@ -317,6 +319,18 @@ impl Txn for SqliteTxn {
             .value("task_id", int(output.task_id.0)?)
             .value("content_hash", output.content_hash.as_str())
             .value("at", int(output.at.0)?)
+            .value("record_json", encode(output)?)
+            .execute(db)
+            .await?;
+        db.delete(RUN_OUTPUTS)
+            .where_eq("run_id", output.run_id.as_str())
+            .where_eq("task_id", int(output.task_id.0)?)
+            .execute(db)
+            .await?;
+        db.insert(RUN_OUTPUTS)
+            .value("run_id", output.run_id.as_str())
+            .value("task_id", int(output.task_id.0)?)
+            .value("step_key", output.step_key.as_str())
             .value("record_json", encode(output)?)
             .execute(db)
             .await?;

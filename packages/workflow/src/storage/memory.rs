@@ -18,7 +18,7 @@ use super::apply::{self, Txn};
 use super::triggers;
 use super::{
     Admission, AdmitOutcome, AdvanceOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery,
-    RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
+    RunOrder, RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
 };
 
 type OutputKey = (String, StepKey, Option<PartitionKey>);
@@ -30,6 +30,7 @@ struct RunEntry {
     tasks: BTreeMap<TaskId, TaskRecord>,
     signals: BTreeMap<(TaskId, SignalKey), SignalRecord>,
     documents: BTreeMap<DocumentId, DocumentRecord>,
+    outputs: BTreeMap<TaskId, OutputRecord>,
 }
 
 #[derive(Debug, Default)]
@@ -56,6 +57,7 @@ enum Undo {
     Signal(RunId, TaskId, SignalKey, Option<SignalRecord>),
     Document(RunId, DocumentId, Option<DocumentRecord>),
     Output(OutputKey, Option<OutputRecord>),
+    RunOutput(RunId, TaskId, Option<OutputRecord>),
     Commit(RunId),
     Submission(IdempotencyKey),
     Definition(DefinitionRef),
@@ -104,6 +106,13 @@ impl MemoryTxn<'_> {
                     match previous {
                         Some(record) => state.outputs.insert(key, record),
                         None => state.outputs.remove(&key),
+                    };
+                }
+                Undo::RunOutput(run, task, previous) => {
+                    let outputs = &mut state.entry(&run).outputs;
+                    match previous {
+                        Some(record) => outputs.insert(task, record),
+                        None => outputs.remove(&task),
                     };
                 }
                 Undo::Commit(run) => {
@@ -238,6 +247,16 @@ impl Txn for MemoryTxn<'_> {
         );
         let previous = self.state.outputs.insert(key.clone(), output.clone());
         self.undo.push(Undo::Output(key, previous));
+        let previous = self
+            .state
+            .entry(&output.run_id)
+            .outputs
+            .insert(output.task_id, output.clone());
+        self.undo.push(Undo::RunOutput(
+            output.run_id.clone(),
+            output.task_id,
+            previous,
+        ));
         Ok(())
     }
 
@@ -366,11 +385,10 @@ impl StorageReader for MemoryStorage {
         } else {
             query.limit
         };
-        Ok(state
+        let mut runs: Vec<RunRecord> = state
             .runs
-            .iter()
-            .filter(|(id, _)| query.after.as_ref().is_none_or(|after| *id > after))
-            .filter_map(|(_, entry)| entry.record.as_ref())
+            .values()
+            .filter_map(|entry| entry.record.as_ref())
             .filter(|run| query.status.is_none_or(|status| run.status == status))
             .filter(|run| {
                 query
@@ -378,9 +396,28 @@ impl StorageReader for MemoryStorage {
                     .as_ref()
                     .is_none_or(|root| run.root_run == *root)
             })
-            .take(limit)
             .cloned()
-            .collect())
+            .collect();
+        drop(state);
+        match query.order {
+            RunOrder::Identity => {
+                runs.retain(|run| query.after.as_ref().is_none_or(|after| run.id > *after));
+            }
+            RunOrder::NewestFirst => {
+                runs.sort_by(|a, b| {
+                    b.created_at
+                        .cmp(&a.created_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                if let Some(before) = &query.before {
+                    runs.retain(|run| {
+                        (run.created_at, &run.id) < (before.created_at, &before.run_id)
+                    });
+                }
+            }
+        }
+        runs.truncate(limit);
+        Ok(runs)
     }
 
     async fn submission(&self, key: &IdempotencyKey) -> StorageResult<Option<RunId>> {
@@ -534,6 +571,15 @@ impl StorageReader for MemoryStorage {
             })
             .map(|(_, output)| output.clone())
             .collect())
+    }
+
+    async fn run_outputs(&self, run: &RunId) -> StorageResult<Vec<OutputRecord>> {
+        let state = self.state.lock().await;
+        Ok(state
+            .runs
+            .get(run)
+            .map(|entry| entry.outputs.values().cloned().collect())
+            .unwrap_or_default())
     }
 
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>> {

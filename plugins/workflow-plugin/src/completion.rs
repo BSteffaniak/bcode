@@ -211,6 +211,7 @@ fn offers(host: &WorkflowHost, workspace: Option<PathBuf>) -> Vec<Offer> {
     let runs = serde_json::to_vec(&ListRunsRequest {
         status: None,
         limit: Some(RECENT_RUNS),
+        before: None,
     })
     .ok()
     .and_then(|payload| host.call(op::LIST_RUNS, &payload).ok())

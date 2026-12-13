@@ -225,6 +225,16 @@ async fn sqlite_upgrades_version_one_stores_in_place() {
         .execute(&db)
         .await
         .expect("drop the version 2 table");
+    drop_table("wf_run_outputs")
+        .execute(&db)
+        .await
+        .expect("drop the version 3 table");
+    for index in ["wf_runs_created", "wf_runs_status_created"] {
+        switchy_database::schema::drop_index(index, "wf_runs")
+            .execute(&db)
+            .await
+            .expect("drop a version 3 index");
+    }
     db.update("wf_meta")
         .value("version", 1)
         .where_eq("id", 1)

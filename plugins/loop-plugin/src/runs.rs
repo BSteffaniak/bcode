@@ -142,6 +142,7 @@ impl Workflows {
                 &ListRunsRequest {
                     status: None,
                     limit: Some(200),
+                    before: None,
                 },
             )
             .await?;

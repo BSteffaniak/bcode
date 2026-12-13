@@ -19,15 +19,17 @@ use bcode_workflow_models::{
     OutputRecord, OwnerId, RunId, RunRecord, SignalKey, SignalRecord, TaskId, TaskRecord,
     Timestamp, TriggerCursor, Workflow,
 };
-use switchy_database::query::{FilterableQuery as _, SortDirection};
+use switchy_database::query::{FilterableQuery as _, SortDirection, where_and, where_eq, where_lt};
 use switchy_database::{Database, DatabaseValue, SqliteJournalMode, TransactionMode};
 use switchy_database_connection::{SqliteAccess, SqliteOpenOptions, open_sqlite_rusqlite};
 
 use self::rows::{SqliteTxn, decode, decode_all, int};
-use self::schema::{COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS};
+use self::schema::{
+    COMMITS, DEFINITIONS, DOCUMENTS, OUTPUTS, RUN_OUTPUTS, RUNS, SIGNALS, SUBMISSIONS, TASKS,
+};
 use super::{
     Admission, AdmitOutcome, AdvanceOutcome, CommitBatch, CommitOutcome, LeaseOutcome, OutputQuery,
-    RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
+    RunOrder, RunQuery, RunSnapshot, Storage, StorageReader, StorageResult, TriggerAdvance,
 };
 use super::{apply, triggers};
 use crate::error::StorageError;
@@ -122,18 +124,35 @@ impl StorageReader for SqliteStorage {
 
     async fn runs(&self, query: &RunQuery) -> StorageResult<Vec<RunRecord>> {
         let db = &*self.db;
-        let mut select = db
-            .select(RUNS)
-            .columns(&["record_json"])
-            .sort("run_id", SortDirection::Asc);
+        let mut select = db.select(RUNS).columns(&["record_json"]);
         if let Some(status) = query.status {
             select = select.where_eq("status", status.as_str());
         }
         if let Some(root) = &query.root_run {
             select = select.where_eq("root_run", root.as_str());
         }
-        if let Some(after) = &query.after {
-            select = select.where_gt("run_id", after.as_str());
+        match query.order {
+            RunOrder::Identity => {
+                select = select.sort("run_id", SortDirection::Asc);
+                if let Some(after) = &query.after {
+                    select = select.where_gt("run_id", after.as_str());
+                }
+            }
+            RunOrder::NewestFirst => {
+                select = select
+                    .sort("created_at", SortDirection::Desc)
+                    .sort("run_id", SortDirection::Desc);
+                if let Some(before) = &query.before {
+                    let created = int(before.created_at.0)?;
+                    select = select.where_or(vec![
+                        Box::new(where_lt("created_at", created)),
+                        Box::new(where_and(vec![
+                            Box::new(where_eq("created_at", created)),
+                            Box::new(where_lt("run_id", before.run_id.as_str())),
+                        ])),
+                    ]);
+                }
+            }
         }
         if query.limit > 0 {
             select = select.limit(query.limit.min(MAX_PAGE));
@@ -294,6 +313,18 @@ impl StorageReader for SqliteStorage {
             select = select.where_eq("partition_key", partition.as_str());
         }
         let rows = select.execute(db).await?;
+        decode_all(&rows, "record_json")
+    }
+
+    async fn run_outputs(&self, run: &RunId) -> StorageResult<Vec<OutputRecord>> {
+        let db = &*self.db;
+        let rows = db
+            .select(RUN_OUTPUTS)
+            .columns(&["record_json"])
+            .where_eq("run_id", run.as_str())
+            .sort("task_id", SortDirection::Asc)
+            .execute(db)
+            .await?;
         decode_all(&rows, "record_json")
     }
 

@@ -36,8 +36,8 @@ pub use bcode_workflow_ui_models as ui;
 
 use crate::ui::{AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, SignalTarget};
 use crate::workflow::{
-    BindingId, Commit, Diagnostic, PlanEdit, RunId, RunStatus, SignalDelivery, TriggerEventOutcome,
-    TriggerStatus, Workflow,
+    BindingId, Commit, Diagnostic, PlanEdit, RunId, RunStatus, SignalDelivery, Timestamp,
+    TriggerEventOutcome, TriggerStatus, Workflow,
 };
 
 /// The workflow plugin's identity.
@@ -305,6 +305,18 @@ pub struct ListRunsRequest {
     /// At most this many, capped at [`MAX_RUN_LIST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Only runs older than this position: the previous page's [`RunListResponse::next`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<RunListCursor>,
+}
+
+/// A position in the newest-first run list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunListCursor {
+    /// The admission time of the last run listed.
+    pub created_at: Timestamp,
+    /// The last run listed.
+    pub run: RunId,
 }
 
 /// The run list.
@@ -314,6 +326,9 @@ pub struct RunListResponse {
     pub revision: String,
     /// The runs, newest first.
     pub list: RunList,
+    /// Where the next page starts, when older runs may follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<RunListCursor>,
 }
 
 /// Wait for the run list to change.

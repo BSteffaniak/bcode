@@ -123,9 +123,9 @@ async fn adopt_runs(core: &Arc<Core>, now: Timestamp) -> Result<(), EngineError>
             .storage
             .runs(&RunQuery {
                 status: Some(RunStatus::Active),
-                root_run: None,
                 after: after.clone(),
                 limit: ADOPT_PAGE,
+                ..RunQuery::default()
             })
             .await?;
         let full = page.len() == ADOPT_PAGE;

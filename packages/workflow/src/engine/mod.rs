@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bcode_workflow_models::{
-    AdmissionLimits, JoinPolicy, OwnerId, PlanEdit, RunGraph, RunId, RunRecord, SignalDelivery,
-    SignalKey, Submission, TaskId, TaskRecord, TaskTree,
+    AdmissionLimits, JoinPolicy, OutputRecord, OwnerId, PlanEdit, RunGraph, RunId, RunRecord,
+    SignalDelivery, SignalKey, Submission, TaskId, TaskRecord, TaskTree,
 };
 use serde_json::Value;
 use tokio::sync::{Mutex, watch};
@@ -91,6 +91,8 @@ pub struct RunInspection {
     pub graph: RunGraph,
     /// The task tree.
     pub tree: TaskTree,
+    /// The output records the run's tasks wrote, by task.
+    pub outputs: Vec<OutputRecord>,
 }
 
 /// Builder for an [`Engine`].
@@ -504,11 +506,13 @@ impl Engine {
             definition.as_ref(),
         );
         let tree = projection::task_tree(&snapshot.run.id, snapshot.run.head_seq, &snapshot.tasks);
+        let outputs = self.core.storage.run_outputs(run).await?;
         Ok(RunInspection {
             run: snapshot.run,
             tasks: snapshot.tasks,
             graph,
             tree,
+            outputs,
         })
     }
 

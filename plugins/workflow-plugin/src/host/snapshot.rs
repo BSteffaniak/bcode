@@ -116,10 +116,8 @@ pub fn header_summary(run: &RunRecord) -> RunSummary {
     summary(run, &[])
 }
 
-/// The run view of `inspection`, with its pinned definition.
-///
-/// Output records are not included: the store indexes them by definition across runs, and a
-/// snapshot reads only what belongs to its run.
+/// The run view of `inspection`, with its pinned definition and the output records its tasks
+/// wrote.
 ///
 /// # Errors
 ///
@@ -133,6 +131,7 @@ pub async fn snapshot(
         tasks,
         graph,
         tree,
+        outputs,
     } = inspection;
     let reader = engine.reader();
     let definition = reader.definition(&run.definition).await?;
@@ -161,7 +160,7 @@ pub async fn snapshot(
         tree,
         tasks,
         gates,
-        outputs: Vec::new(),
+        outputs,
         definition,
         input,
         output,

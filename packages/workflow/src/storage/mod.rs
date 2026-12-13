@@ -139,16 +139,52 @@ pub enum LeaseOutcome {
     Refused(Refusal),
 }
 
-/// Filter for listing runs. Results are ordered by run identity.
+/// The order runs are listed in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RunOrder {
+    /// By run identity, ascending. Pages continue with [`RunQuery::after`].
+    #[default]
+    Identity,
+    /// Newest admission first, ties broken by descending identity. Pages continue with
+    /// [`RunQuery::before`].
+    NewestFirst,
+}
+
+/// A position in the newest-first run order: the last run of the previous page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCursor {
+    /// The run's admission time.
+    pub created_at: Timestamp,
+    /// The run.
+    pub run_id: RunId,
+}
+
+impl RunCursor {
+    /// The cursor just past `run` in the newest-first order.
+    #[must_use]
+    pub fn after_run(run: &RunRecord) -> Self {
+        Self {
+            created_at: run.created_at,
+            run_id: run.id.clone(),
+        }
+    }
+}
+
+/// Filter for listing runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunQuery {
     /// Only runs with this status.
     pub status: Option<RunStatus>,
     /// Only runs in this call tree.
     pub root_run: Option<RunId>,
-    /// Only runs after this identity, for keyset pagination.
+    /// The order of the results.
+    pub order: RunOrder,
+    /// With [`RunOrder::Identity`]: only runs after this identity, for keyset pagination.
     pub after: Option<RunId>,
-    /// Maximum runs returned.
+    /// With [`RunOrder::NewestFirst`]: only runs older than this position, for keyset
+    /// pagination.
+    pub before: Option<RunCursor>,
+    /// Maximum runs returned; unbounded when zero.
     pub limit: usize,
 }
 
@@ -211,6 +247,9 @@ pub trait StorageReader: Send + Sync + std::fmt::Debug {
     async fn documents(&self, run: &RunId) -> StorageResult<Vec<DocumentRecord>>;
     /// The latest output records matching `query`.
     async fn outputs(&self, query: &OutputQuery) -> StorageResult<Vec<OutputRecord>>;
+    /// Every output record a run's tasks wrote, by task identity. Unlike [`Self::outputs`],
+    /// which keeps the latest record per step across runs, these stay with their run.
+    async fn run_outputs(&self, run: &RunId) -> StorageResult<Vec<OutputRecord>>;
     /// A trigger binding's cursor.
     async fn trigger_cursor(&self, binding: &str) -> StorageResult<Option<TriggerCursor>>;
     /// A trigger binding's lease.
