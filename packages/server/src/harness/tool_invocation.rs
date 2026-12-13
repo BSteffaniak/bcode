@@ -7,8 +7,10 @@ use super::{CanonicalHarnessStore, HarnessOwner, ManagedHarnessStore};
 use crate::harness_dispatch::{ManagedCaller, ManagedSessionAdmission};
 use crate::*;
 use bcode_harness_models::{
-    MANAGED_TOOL_BRIDGE_VERSION, MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolOperation,
-    ManagedToolOutcome, ManagedToolRequest, ManagedToolResponse,
+    MANAGED_TOOL_BRIDGE_VERSION, MANAGED_TOOL_QUEUE_INTERFACE_ID, MAX_BRIDGED_TOOL_ADVERTISEMENTS,
+    MAX_HARNESS_WIRE_BYTES, MAX_MANAGED_TOOL_MESSAGE_BYTES, ManagedToolAdvertisement,
+    ManagedToolNameMap, ManagedToolOperation, ManagedToolOutcome, ManagedToolRequest,
+    ManagedToolResponse,
 };
 use bcode_ipc::harness::ManagedSessionCall;
 use bcode_session_models::{ExternalHarnessOwner, ManagedToolClaimOutcome, ManagedToolIdentity};
@@ -246,7 +248,7 @@ impl Grant {
         }
     }
 
-    fn allows(&self, name: &str) -> bool {
+    fn allows_ceiling(&self, name: &str) -> bool {
         self.ceiling.tools != bcode_session_models::TurnToolPolicy::Disabled
             && self
                 .ceiling
@@ -254,6 +256,249 @@ impl Grant {
                 .as_ref()
                 .is_none_or(|names| names.iter().any(|allowed| allowed == name))
     }
+
+    async fn allows_policy(&self, state: &ServerState, name: &str) -> bool {
+        if !self.allows_ceiling(name) {
+            return false;
+        }
+        let exposure = exposure_for_session(
+            state,
+            self.owner.session_id,
+            &self.call.harness.instance.instance_id,
+        )
+        .await;
+        let covered = covered_tools_for_plugin(state, &self.producer);
+        if !exposure.allows_tool(name, &covered) {
+            return false;
+        }
+        let available = vec![ServiceToolDefinition {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        }];
+        if let Some(context) =
+            agent_context_with_tools(state, self.owner.session_id, &self.agent_id, available).await
+            && let Some(enabled) = context.enabled_tools
+        {
+            return enabled.iter().any(|allowed| allowed == name);
+        }
+        true
+    }
+}
+
+fn covered_tools_for_plugin(state: &ServerState, plugin_id: &str) -> BTreeSet<String> {
+    state
+        .plugins
+        .registry()
+        .manifests()
+        .get(plugin_id)
+        .map(|manifest| {
+            manifest
+                .managed_tools
+                .covered_tools
+                .iter()
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn exposure_for_session(
+    state: &ServerState,
+    session_id: SessionId,
+    instance_id: &str,
+) -> bcode_config::EffectiveHarnessToolExposure {
+    state
+        .session_config(session_id)
+        .await
+        .harness
+        .tools
+        .effective_for_instance(instance_id)
+}
+
+/// Resolve the Bcode plugin tools exposed to a managed harness session under config exposure,
+/// plugin `covered_tools`, execution ceiling, and active agent profile.
+pub(super) async fn resolve_exposed_tools(
+    state: &ServerState,
+    session_id: SessionId,
+    plugin_id: &str,
+    instance_id: &str,
+    agent_id: &str,
+    ceiling: &TurnExecutionOptions,
+) -> BridgeResult<Vec<RegisteredTool>> {
+    if ceiling.tools == bcode_session_models::TurnToolPolicy::Disabled {
+        return Ok(Vec::new());
+    }
+    let exposure = exposure_for_session(state, session_id, instance_id).await;
+    if exposure.mode == bcode_config::ManagedToolExposureMode::None {
+        return Ok(Vec::new());
+    }
+    let snapshot = state
+        .tool_catalog
+        .get(
+            &state.plugins,
+            false,
+            Duration::from_millis(
+                state
+                    .startup_config
+                    .tools
+                    .execution
+                    .preparation_timeout_ms
+                    .max(1),
+            ),
+        )
+        .await;
+    if !snapshot.failures.is_empty() {
+        return Err(());
+    }
+    let catalog = snapshot
+        .catalog_for_runtime(&state.plugins)
+        .map_err(|_| ())?;
+    let discovery: BTreeMap<String, Option<bcode_tool::ToolDiscoveryPolicy>> = snapshot
+        .discovery()
+        .into_iter()
+        .map(|(definition, policy)| (definition.name, policy))
+        .collect();
+    let covered = covered_tools_for_plugin(state, plugin_id);
+    let read_only = ceiling.tools == bcode_session_models::TurnToolPolicy::ReadOnly;
+    let mut candidates = Vec::new();
+    for tool in catalog.tools() {
+        if !matches!(tool.source, ToolSource::Plugin { .. }) {
+            continue;
+        }
+        if !exposure.allows_tool(&tool.definition.name, &covered) {
+            continue;
+        }
+        if ceiling
+            .tool_allowlist
+            .as_ref()
+            .is_some_and(|names| !names.iter().any(|allowed| allowed == &tool.definition.name))
+        {
+            continue;
+        }
+        if (!ceiling.allow_user_questions || read_only)
+            && discovery
+                .get(&tool.definition.name)
+                .and_then(Option::as_ref)
+                .is_none_or(|metadata| !metadata.allows(read_only, ceiling.allow_user_questions))
+        {
+            continue;
+        }
+        candidates.push(tool);
+    }
+    let available = candidates
+        .iter()
+        .map(|tool| tool.definition.clone())
+        .collect::<Vec<_>>();
+    if let Some(context) = agent_context_with_tools(state, session_id, agent_id, available).await
+        && let Some(enabled) = context.enabled_tools
+    {
+        let enabled = enabled.into_iter().collect::<BTreeSet<_>>();
+        candidates.retain(|tool| enabled.contains(&tool.definition.name));
+    }
+    Ok(candidates)
+}
+
+/// Build bounded, non-authoritative bridged tool advertisements for an admitted `Open` request.
+///
+/// Advertisements carry zero execution authority: actual discovery, authorization, and dispatch
+/// remain gated by the host-admitted `bcode.harness.tool-queue/v1` endpoint.
+pub(super) async fn build_bridged_tool_advertisements(
+    state: &Arc<ServerState>,
+    caller: &ManagedCaller,
+    call: &ManagedSessionCall,
+) -> Vec<ManagedToolAdvertisement> {
+    if matches!(caller, ManagedCaller::Invocation { .. }) {
+        return Vec::new();
+    }
+    let plugin_id = &call.harness.instance.plugin_id;
+    let supports_queue = state
+        .plugins
+        .registry()
+        .manifests()
+        .get(plugin_id)
+        .is_some_and(|manifest| {
+            manifest
+                .services
+                .iter()
+                .any(|service| service.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID)
+        });
+    if !supports_queue {
+        return Vec::new();
+    }
+    let Ok(session_id) = super::admission::target(call) else {
+        return Vec::new();
+    };
+    let ceiling = match caller {
+        ManagedCaller::Client(_) => TurnExecutionOptions::default(),
+        ManagedCaller::Workflow {
+            run_id,
+            dispatch_identity,
+            session_id,
+            plugin_id,
+        } => {
+            let Ok(ceiling) = crate::harness_workflow::managed_tool_ceiling(
+                state,
+                run_id,
+                dispatch_identity,
+                *session_id,
+                plugin_id,
+                call,
+            )
+            .await
+            else {
+                return Vec::new();
+            };
+            ceiling
+        }
+        ManagedCaller::Invocation { .. } => return Vec::new(),
+    };
+    let agent_id = ceiling
+        .agent_profile
+        .clone()
+        .unwrap_or(session_agent_selection(state, session_id).await);
+    let Ok(mut tools) = resolve_exposed_tools(
+        state,
+        session_id,
+        plugin_id,
+        &call.harness.instance.instance_id,
+        &agent_id,
+        &ceiling,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    tools.truncate(MAX_BRIDGED_TOOL_ADVERTISEMENTS);
+    let name_map = ManagedToolNameMap::from_canonical_names(
+        tools.iter().map(|tool| tool.definition.name.as_str()),
+    );
+    let mut advertisements = Vec::with_capacity(tools.len());
+    let mut estimated_bytes = 0usize;
+    let byte_budget = MAX_HARNESS_WIRE_BYTES / 2;
+    for tool in tools {
+        let Some(wire_name) = name_map.to_wire(&tool.definition.name) else {
+            continue;
+        };
+        let ad = ManagedToolAdvertisement {
+            canonical_name: tool.definition.name,
+            wire_name: wire_name.to_owned(),
+            description: tool.definition.description,
+            input_schema: tool.definition.input_schema,
+        };
+        if ad.validate().is_err() {
+            continue;
+        }
+        let Ok(encoded_len) = serde_json::to_vec(&ad).map(|bytes| bytes.len()) else {
+            continue;
+        };
+        if estimated_bytes.saturating_add(encoded_len) > byte_budget {
+            break;
+        }
+        estimated_bytes = estimated_bytes.saturating_add(encoded_len);
+        advertisements.push(ad);
+    }
+    advertisements
 }
 
 async fn bootstrap_hash(state: &ServerState, client: ClientId) -> BridgeResult<String> {
@@ -296,9 +541,11 @@ impl Drop for ManagedToolBridge {
 impl ManagedToolBridge {
     /// Issue a live endpoint under the already host-admitted execution policy ceiling.
     /// `caller`, `ceiling` and cancellation must come from the daemon's authenticated admission,
-    /// not the request payload. Bypass permission mode is deliberately not supported here.
-    /// Exact workflow lineage is checked by `harness_workflow::authorize_call` at issuance and
-    /// again after approval. Invocation parentage is not accepted as bootstrap authority.
+    /// not the request payload. Client callers may carry session-scoped `Bypass` (narrowed at once
+    /// if the session steps out via `cancellation.revoke_bypass()`); workflow and invocation callers
+    /// never receive bypass. Exact workflow lineage is checked by
+    /// `harness_workflow::authorize_call` at issuance and again after approval. Invocation
+    /// parentage is not accepted as bootstrap authority.
     /// # Errors
     /// Rejects missing bootstrap, stale owners, wrong producer, unsupported policy and receipt mismatch.
     pub async fn issue(
@@ -320,9 +567,18 @@ impl ManagedToolBridge {
         ceiling: TurnExecutionOptions,
         cancellation: Arc<TurnCancelState>,
     ) -> BridgeResult<(ManagedToolEndpoint, Self)> {
-        if matches!(caller, ManagedCaller::Invocation { .. })
-            || ceiling.permission_mode != bcode_session_models::TurnPermissionMode::Enforce
-        {
+        let permission_mode_allowed = matches!(
+            (&caller, ceiling.permission_mode),
+            (
+                ManagedCaller::Client(_),
+                bcode_session_models::TurnPermissionMode::Enforce
+                    | bcode_session_models::TurnPermissionMode::Bypass
+            ) | (
+                ManagedCaller::Workflow { .. },
+                bcode_session_models::TurnPermissionMode::Enforce
+            )
+        );
+        if !permission_mode_allowed {
             return Err(());
         }
         let (owner, durable_owner) = {
@@ -487,20 +743,23 @@ impl ManagedToolBridge {
         bridge_stage("handle_authority_done");
         match request.operation {
             ManagedToolOperation::Catalog { after, limit } => {
-                let catalog = collect_server_tool_catalog(&self.state)
-                    .await
-                    .map_err(|_| ())?;
-                let mut tools = catalog
-                    .tools()
-                    .into_iter()
-                    .filter(|tool| self.grant.allows(&tool.definition.name))
-                    .filter(|tool| {
-                        after
-                            .as_ref()
-                            .is_none_or(|after| tool.definition.name > *after)
-                    })
-                    .take(usize::from(limit) + 1)
-                    .collect::<Vec<_>>();
+                let mut tools = resolve_exposed_tools(
+                    &self.state,
+                    self.grant.owner.session_id,
+                    &self.grant.producer,
+                    &self.grant.call.harness.instance.instance_id,
+                    &self.grant.agent_id,
+                    &self.grant.ceiling,
+                )
+                .await?
+                .into_iter()
+                .filter(|tool| {
+                    after
+                        .as_ref()
+                        .is_none_or(|after| tool.definition.name > *after)
+                })
+                .take(usize::from(limit) + 1)
+                .collect::<Vec<_>>();
                 let overflow = tools.len() > usize::from(limit);
                 tools.truncate(usize::from(limit));
                 let next = overflow
@@ -602,6 +861,21 @@ impl ManagedToolBridge {
         Ok(())
     }
 
+    async fn resolve_exposed_tool(&self, name: &str) -> BridgeResult<RegisteredTool> {
+        resolve_exposed_tools(
+            &self.state,
+            self.grant.owner.session_id,
+            &self.grant.producer,
+            &self.grant.call.harness.instance.instance_id,
+            &self.grant.agent_id,
+            &self.grant.ceiling,
+        )
+        .await?
+        .into_iter()
+        .find(|tool| tool.definition.name == name)
+        .ok_or(())
+    }
+
     async fn prepare(
         &mut self,
         id: String,
@@ -609,7 +883,7 @@ impl ManagedToolBridge {
         arguments: serde_json::Value,
     ) -> BridgeResult<ManagedToolOutcome> {
         bridge_stage("prepare_start");
-        if !self.grant.allows(&name) {
+        if !self.grant.allows_policy(&self.state, &name).await {
             return Err(());
         }
         if let Some(retained) = self.retained.get(&id) {
@@ -638,6 +912,7 @@ impl ManagedToolBridge {
             });
         }
         bridge_stage("prepare_inspect_done");
+        let tool = self.resolve_exposed_tool(&name).await?;
         self.reclaim_preparations().await?;
         bridge_stage("prepare_reclaim_done");
         let call = bcode_model::ToolCall {
@@ -645,9 +920,6 @@ impl ManagedToolBridge {
             name,
             arguments,
         };
-        let tool = registered_server_tool(&self.state, &call.name)
-            .await
-            .map_err(|_| ())?;
         let ToolSource::Plugin { plugin_id } = &tool.source else {
             return Err(());
         };
@@ -737,24 +1009,24 @@ impl InvocationRunner {
         .map(Some)
     }
 
-    async fn invoke(&self, retained: Arc<RetainedPreparation>) -> BridgeResult<ManagedToolOutcome> {
-        bridge_stage("invoke_start");
-        let _authority = self.grant.check(&self.state).await?;
-        bridge_stage("invoke_authority_done");
-        if !self.grant.allows(&retained.call.name) {
-            return Err(());
+    fn effective_permission_mode(
+        &self,
+        retained: &RetainedPreparation,
+    ) -> bcode_session_models::TurnPermissionMode {
+        let bypass_revoked = self.grant.cancellation.bypass_revoked();
+        if bypass_revoked {
+            retained.cancellation.revoke_bypass();
         }
-        // Read exact canonical evidence before asking permission again. A retry never reexecutes.
-        bridge_stage("invoke_retained_start");
-        if let Some(outcome) = self.retained_outcome(&retained).await? {
-            return Ok(outcome);
+        if self.grant.ceiling.permission_mode == bcode_session_models::TurnPermissionMode::Bypass
+            && !bypass_revoked
+        {
+            bcode_session_models::TurnPermissionMode::Bypass
+        } else {
+            bcode_session_models::TurnPermissionMode::Enforce
         }
-        bridge_stage("invoke_retained_done");
-        if retained.cancellation.is_cancelled() {
-            return Err(());
-        }
-        let mut catalog = UnifiedToolCatalog::new();
-        catalog.insert(retained.tool.clone());
+    }
+
+    async fn invoke_host_context(&self) -> BridgeResult<Vec<bcode_tool::ToolHostContextEntry>> {
         bridge_stage("invoke_context_start");
         let host_context = invocation_service_host_context_with(
             &self.state,
@@ -768,6 +1040,33 @@ impl InvocationRunner {
         .await
         .map_err(|_| ())?;
         bridge_stage("invoke_context_done");
+        Ok(host_context)
+    }
+
+    async fn invoke(&self, retained: Arc<RetainedPreparation>) -> BridgeResult<ManagedToolOutcome> {
+        bridge_stage("invoke_start");
+        let _authority = self.grant.check(&self.state).await?;
+        bridge_stage("invoke_authority_done");
+        if !self
+            .grant
+            .allows_policy(&self.state, &retained.call.name)
+            .await
+        {
+            return Err(());
+        }
+        // Read exact canonical evidence before asking permission again. A retry never reexecutes.
+        bridge_stage("invoke_retained_start");
+        if let Some(outcome) = self.retained_outcome(&retained).await? {
+            return Ok(outcome);
+        }
+        bridge_stage("invoke_retained_done");
+        if retained.cancellation.is_cancelled() {
+            return Err(());
+        }
+        let effective_permission_mode = self.effective_permission_mode(&retained);
+        let mut catalog = UnifiedToolCatalog::new();
+        catalog.insert(retained.tool.clone());
+        let host_context = self.invoke_host_context().await?;
         let outcome = Mutex::new(None);
         {
             let invoker = PinnedInvoker {
@@ -801,7 +1100,7 @@ impl InvocationRunner {
                                     &retained.cancellation,
                                     1,
                                     self.grant.ceiling.tools,
-                                    bcode_session_models::TurnPermissionMode::Enforce,
+                                    effective_permission_mode,
                                     &self.grant.agent_id,
                                 )
                             },

@@ -266,6 +266,15 @@ pub trait ManagedSessionBackend: Send + Sync {
     fn busy_native_sessions(&self) -> usize {
         0
     }
+    /// Immediately revoke permission bypass on any live managed tool queue for `session_id`.
+    fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
+        let _ = session_id;
+    }
+    /// Whether `session_id` currently has a live bound managed tool queue.
+    fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
+        let _ = session_id;
+        false
+    }
     /// Resolve auth from the same admitted canonical runtime.
     fn auth_scope<'a>(
         &'a self,
@@ -1114,6 +1123,12 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
     }
     fn native_session_busy(&self, session_id: SessionId) -> bool {
         self.runtime.native_session_busy(session_id)
+    }
+    fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
+        self.tool_queues.revoke_bypass(session_id);
+    }
+    fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
+        self.tool_queues.has_live_queue(session_id)
     }
     fn poll_owned_observations<'a>(
         &'a self,

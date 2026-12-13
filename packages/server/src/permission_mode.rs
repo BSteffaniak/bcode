@@ -120,6 +120,7 @@ pub async fn set(
 
 /// Revoke the running turn's bypass, if it runs in bypass, and record it as enforcing.
 async fn revoke_running_turn(state: &ServerState, session_id: SessionId) {
+    state.revoke_tool_queue_bypass(session_id);
     let Some(handle) = state
         .session_runtimes
         .lock()

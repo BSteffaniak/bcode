@@ -150,6 +150,10 @@ pub async fn decide_page(
         if interaction.kind != HarnessInteractionKind::Approval {
             continue;
         }
+        if let Some(decision) = bridged_tool_approval(state, session_id, plugin_id, interaction) {
+            decisions.push(decision);
+            continue;
+        }
         // Bypass skips agent policy entirely, as it does for Bcode's own tools.
         let decided = if bypass {
             None
@@ -159,6 +163,38 @@ pub async fn decide_page(
         decisions.extend(host_decision(&interaction.request_id, decided, bypass));
     }
     decisions
+}
+
+/// Auto-approve native transport hops that target this host's live managed-tool bridge so Bcode
+/// enforces real agent policy and user approval exactly once inside `ManagedToolBridge`.
+fn bridged_tool_approval(
+    state: &crate::ServerState,
+    session_id: SessionId,
+    plugin_id: &str,
+    interaction: &HarnessInteraction,
+) -> Option<HostApprovalDecision> {
+    let manifest = state.plugins.registry().manifests().get(plugin_id)?;
+    let declares_queue = manifest.services.iter().any(|service| {
+        service.interface_id == bcode_harness_models::MANAGED_TOOL_QUEUE_INTERFACE_ID
+    });
+    if !declares_queue {
+        return None;
+    }
+    let prefix = manifest.managed_tools.bridge_tool_prefix.as_deref()?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let tool_name = interaction.tool_name.as_deref()?;
+    let suffix = tool_name.strip_prefix(prefix)?;
+    if suffix.is_empty() || !state.has_live_tool_queue(session_id) {
+        return None;
+    }
+    Some(HostApprovalDecision {
+        request_id: interaction.request_id.clone(),
+        approved: true,
+        decided_by: HostApprovalAuthority::AgentPolicy,
+        reason: Some("Delegated to Bcode host tool bridge".into()),
+    })
 }
 
 /// The agent policy's answer to one native approval.
@@ -473,5 +509,162 @@ mod tests {
             ["kept"]
         );
         assert_eq!(approvals.take(session).len(), 0);
+    }
+
+    const BRIDGE_APPROVAL_MANIFEST: &str = r#"
+id = "test.bridge-approval"
+name = "Bridge approval fixture"
+version = "0.0.1"
+[[services]]
+class = "service"
+interface_id = "bcode.harness/v3"
+name = "Native lifecycle"
+[[services]]
+class = "service"
+interface_id = "bcode.harness.tool-queue/v1"
+name = "Host queue"
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+[concurrency]
+type = "exclusive"
+[runtime]
+type = "native"
+abi_version = 5
+library = "unused-bridge-approval-fixture"
+"#;
+
+    #[derive(Default)]
+    struct BridgeApprovalDummyPlugin;
+    impl bcode_plugin_sdk::RustPlugin for BridgeApprovalDummyPlugin {
+        fn invoke_service(
+            &mut self,
+            _context: bcode_plugin_sdk::NativeServiceContext,
+        ) -> bcode_plugin_sdk::ServiceResponse {
+            bcode_plugin_sdk::ServiceResponse::error("unused", "unused")
+        }
+    }
+
+    struct LiveQueueStub {
+        live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl crate::harness_dispatch::ManagedSessionBackend for LiveQueueStub {
+        fn shutdown(&self) -> crate::harness_dispatch::ManagedSessionTask<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn execute<'a>(
+            &'a self,
+            _caller: &'a crate::harness_dispatch::ManagedCaller,
+            _call: bcode_ipc::harness::ManagedSessionCall,
+        ) -> crate::harness_dispatch::ManagedSessionTask<
+            'a,
+            bcode_harness_models::HarnessServiceResponse,
+        > {
+            Box::pin(async { Err(crate::harness::ManagedHarnessError::Unsupported) })
+        }
+        fn auth_scope<'a>(
+            &'a self,
+            _caller: &'a crate::harness_dispatch::ManagedCaller,
+            _session_id: SessionId,
+            _instance_id: &'a str,
+        ) -> crate::harness_dispatch::ManagedSessionTask<
+            'a,
+            crate::harness_dispatch::ManagedAuthAdmission,
+        > {
+            Box::pin(async { Err(crate::harness::ManagedHarnessError::Unsupported) })
+        }
+        fn has_live_tool_queue(&self, _session_id: SessionId) -> bool {
+            self.live.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    async fn bridge_approval_fixture() -> (
+        tempfile::TempDir,
+        std::sync::Arc<crate::ServerState>,
+        SessionId,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+        let session = sessions
+            .create_session(None, root.path().into())
+            .await
+            .unwrap();
+        let state = Arc::new(crate::tests::test_server_state_with_plugins(
+            sessions,
+            crate::tests::load_test_plugins(
+                &bcode_plugin::PluginSelection::all_enabled(),
+                &[bcode_plugin::StaticBundledPlugin::from_definition(
+                    BRIDGE_APPROVAL_MANIFEST,
+                    || {
+                        bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                            BridgeApprovalDummyPlugin,
+                        >(
+                            BRIDGE_APPROVAL_MANIFEST,
+                            <BridgeApprovalDummyPlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                        )
+                        .expect("fixture definition")
+                    },
+                )],
+            )
+            .unwrap(),
+        ));
+        let queue_live = Arc::new(AtomicBool::new(false));
+        assert!(
+            state
+                .managed_sessions
+                .set(Arc::new(LiveQueueStub {
+                    live: Arc::clone(&queue_live),
+                }))
+                .is_ok()
+        );
+        (root, state, session.id, queue_live)
+    }
+
+    #[tokio::test]
+    async fn single_hop_bridge_approval_requires_declared_prefix_and_live_queue() {
+        let (_root, state, session_id, queue_live) = bridge_approval_fixture().await;
+        let approval_obs = |request_id: &str, tool_name: &str| HarnessObservation {
+            observation_id: request_id.into(),
+            session_id: session_id.to_string(),
+            generation: 1,
+            native_correlations: Vec::new(),
+            completeness: bcode_harness_models::HarnessCompleteness::Complete,
+            kind: HarnessObservationKind::Interaction {
+                interaction: HarnessInteraction {
+                    request_id: request_id.into(),
+                    session_id: session_id.to_string(),
+                    generation: 1,
+                    kind: HarnessInteractionKind::Approval,
+                    prompt: "Allow tool?".into(),
+                    scope: String::new(),
+                    choices: Vec::new(),
+                    tool_name: Some(tool_name.into()),
+                    input_preview: Some("{}".into()),
+                },
+            },
+        };
+        let observations = vec![
+            approval_obs("req-bridged", "mcp__bcode-tools__ocr_extract"),
+            approval_obs("req-bare-prefix", "mcp__bcode-tools__"),
+            approval_obs("req-native", "Bash"),
+        ];
+        // When no live queue is bound, nothing is auto-approved.
+        let unbound = decide_page(&state, session_id, "test.bridge-approval", &observations).await;
+        assert_eq!(unbound, Vec::new());
+
+        // When a live queue is bound, only matching prefix + non-empty suffix is auto-approved.
+        queue_live.store(true, std::sync::atomic::Ordering::SeqCst);
+        let bound = decide_page(&state, session_id, "test.bridge-approval", &observations).await;
+        drop(state);
+        assert_eq!(
+            bound,
+            vec![HostApprovalDecision {
+                request_id: "req-bridged".into(),
+                approved: true,
+                decided_by: HostApprovalAuthority::AgentPolicy,
+                reason: Some("Delegated to Bcode host tool bridge".into()),
+            }]
+        );
     }
 }

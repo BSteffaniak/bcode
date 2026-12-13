@@ -3400,6 +3400,18 @@ impl ServerState {
             .unwrap_or_else(|| self.startup_config.clone())
     }
 
+    pub(crate) fn revoke_tool_queue_bypass(&self, session_id: SessionId) {
+        if let Some(backend) = self.managed_sessions.get() {
+            backend.revoke_tool_queue_bypass(session_id);
+        }
+    }
+
+    pub(crate) fn has_live_tool_queue(&self, session_id: SessionId) -> bool {
+        self.managed_sessions
+            .get()
+            .is_some_and(|backend| backend.has_live_tool_queue(session_id))
+    }
+
     async fn client_working_directory(&self, client_id: ClientId) -> Option<PathBuf> {
         self.client_runtime_context(client_id)
             .await

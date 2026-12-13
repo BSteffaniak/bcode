@@ -782,3 +782,314 @@ fn cancelled_bind_journey(
         .expect("cancelled install must revoke native scope");
     })
 }
+
+const BYPASS_QUEUE_MANIFEST: &str = r#"
+id = "test.bypass-queue"
+name = "Bypass queue fixture"
+version = "0.0.1"
+[[services]]
+class = "service"
+interface_id = "bcode.harness/v3"
+name = "Native lifecycle"
+[[services]]
+class = "service"
+interface_id = "bcode.harness.tool-queue/v1"
+name = "Host queue"
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+[concurrency]
+type = "exclusive"
+[runtime]
+type = "native"
+abi_version = 5
+library = "unused-bypass-queue-fixture"
+"#;
+
+#[derive(Default)]
+struct BypassQueuePlugin {
+    scope: Option<ManagedToolQueueScope>,
+}
+
+impl RustPlugin for BypassQueuePlugin {
+    fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
+        if context.request.interface_id == MANAGED_TOOL_QUEUE_INTERFACE_ID {
+            let request: ManagedToolQueueRequest = context.request.payload_json().unwrap();
+            let response = match request {
+                ManagedToolQueueRequest::Bind { scope } => {
+                    self.scope = Some(scope);
+                    ManagedToolQueueResponse::Bound
+                }
+                ManagedToolQueueRequest::Revoke { scope } => {
+                    if self.scope.as_ref() == Some(&scope) {
+                        self.scope = None;
+                    }
+                    ManagedToolQueueResponse::Revoked
+                }
+                ManagedToolQueueRequest::Drain { scope } => {
+                    if self.scope.as_ref() == Some(&scope) {
+                        ManagedToolQueueResponse::Requests { requests: vec![] }
+                    } else {
+                        ManagedToolQueueResponse::Rejected
+                    }
+                }
+                ManagedToolQueueRequest::Complete { .. } => ManagedToolQueueResponse::Completed,
+            };
+            return ServiceResponse::json(&response).unwrap();
+        }
+        let request: HarnessRequest = context.request.payload_json().unwrap();
+        let kind = match &request.kind {
+            HarnessRequestKind::Inspect => {
+                HarnessServiceResponseKind::Inspection(HarnessInspection {
+                    native_version: "fixture".into(),
+                    executable_identity: request.instance.executable.clone(),
+                    config_namespace: request.instance.config_namespace.clone(),
+                    capabilities: capabilities(),
+                })
+            }
+            HarnessRequestKind::Open(open) => {
+                assert!(
+                    !open.bridged_tools.is_empty(),
+                    "queue-capable harness must receive pre-open bridged tool advertisements"
+                );
+                HarnessServiceResponseKind::Prepared(HarnessPreparedSession {
+                    open_id: open.open_id.clone(),
+                    session_id: open.session_id.clone(),
+                    instance_id: request.instance.instance_id.clone(),
+                    generation: open.generation,
+                    native_version: "fixture".into(),
+                    requested_native_session_id: Some(open.session_id.clone()),
+                })
+            }
+            HarnessRequestKind::Submit { submission, .. } => {
+                HarnessServiceResponseKind::Receipt(HarnessReceipt {
+                    submission_id: submission.submission_id.clone(),
+                    attempt_id: submission.attempt_id.clone(),
+                    session_id: submission.session_id.clone(),
+                    generation: submission.generation,
+                    state: HarnessDeliveryState::NativeAccepted,
+                    native_request_id: Some("req".into()),
+                })
+            }
+            _ => panic!("unexpected operation"),
+        };
+        ServiceResponse::json(&HarnessServiceResponse {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: request.request_id.clone(),
+            operation: request.kind.operation(),
+            kind,
+        })
+        .unwrap()
+    }
+}
+
+fn bypass_queue_server(sessions: bcode_session::SessionManager) -> Arc<ServerState> {
+    let mut server = crate::tests::test_server_state_with_plugins(
+        sessions,
+        crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &[
+                bcode_plugin::StaticBundledPlugin::from_definition(BYPASS_QUEUE_MANIFEST, || {
+                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                        BypassQueuePlugin,
+                    >(
+                        BYPASS_QUEUE_MANIFEST,
+                        <BypassQueuePlugin as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    )
+                    .expect("fixture definition")
+                }),
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
+                    bcode_filesystem_plugin::plugin_definition,
+                ),
+            ],
+        )
+        .unwrap(),
+    );
+    server.daemon_status.build_fingerprint = "bypass-queue".into();
+    server.daemon_status.instance_id = "bypass-daemon".into();
+    server.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    let state = Arc::new(server);
+    crate::harness::install_canonical_backend(&state).unwrap();
+    state
+}
+
+async fn bypass_queue_fixture() -> (
+    tempfile::TempDir,
+    Arc<ServerState>,
+    bcode_session_models::ClientId,
+    SessionId,
+    HarnessInstance,
+    HarnessSessionTarget,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("bypass-queue".into()),
+            daemon_instance_id: Some("bypass-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let state = bypass_queue_server(sessions);
+    let client = bcode_session_models::ClientId::new();
+    state
+        .set_client_runtime_context(
+            client,
+            Some(bcode_ipc::ClientRuntimeContext {
+                working_directory: Some(root.path().into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let session = SessionId::new();
+    let instance = HarnessInstance {
+        instance_id: "bypass-native".into(),
+        plugin_id: "test.bypass-queue".into(),
+        executable: "/not-executed".into(),
+        config_namespace: "/fixture".into(),
+        auth: HarnessAuthBinding {
+            provider_id: "native".into(),
+            profile: "native".into(),
+            credential_namespace: "/fixture".into(),
+            custody: HarnessAuthCustody::NativeManaged,
+        },
+    };
+    let open_call = ManagedSessionCall {
+        session_id: Some(session),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "open-1".into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Open(HarnessOpenRequest {
+                open_id: "open-1".into(),
+                session_id: session.to_string(),
+                generation: 1,
+                working_directory: root.path().to_str().unwrap().into(),
+                resume: None,
+                parent_assistance: None,
+                bridged_tools: Vec::new(),
+            }),
+        },
+    };
+    // Open receives non-empty bridged_tools (asserted inside BypassQueuePlugin).
+    crate::harness_dispatch::dispatch(
+        &state,
+        ManagedCaller::Client(client),
+        bcode_ipc::ManagedSessionRequest {
+            schema_version: bcode_ipc::harness::MANAGED_SESSION_VERSION,
+            operation: bcode_ipc::harness::ManagedSessionOperation::Start,
+            request_json: serde_json::to_string(&open_call).unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!state.has_live_tool_queue(session));
+    let target = state
+        .sessions
+        .session_external_harness_state(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .target
+        .unwrap();
+    (root, state, client, session, instance, target)
+}
+
+#[tokio::test]
+async fn queue_bypass_widens_only_at_next_submit_and_narrows_immediately_on_step_out() {
+    let (_root, state, client, session, instance, target) = Box::pin(bypass_queue_fixture()).await;
+    let submit_call = |id: &str| ManagedSessionCall {
+        session_id: Some(session),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: id.into(),
+            instance: instance.clone(),
+            kind: HarnessRequestKind::Submit {
+                target: target.clone(),
+                submission: HarnessSubmission {
+                    submission_id: id.into(),
+                    attempt_id: format!("{id}-attempt"),
+                    session_id: session.to_string(),
+                    generation: 1,
+                    text: "hello".into(),
+                    placement: HarnessPlacement::NextTurn,
+                },
+            },
+        },
+    };
+
+    let host = ToolQueueHost::default();
+    let caller = ManagedCaller::Client(client);
+
+    // 1. First Submit under Enforce installs an Enforce queue.
+    let scope_enforce = host
+        .install(&state, &caller, &submit_call("sub-1"))
+        .await
+        .unwrap()
+        .expect("enforce queue installed");
+    assert!(host.has_live_queue(session));
+    assert_eq!(
+        host.live
+            .lock()
+            .await
+            .get(&session)
+            .unwrap()
+            .admitted_permission_mode,
+        TurnPermissionMode::Enforce
+    );
+
+    // 2. Stepping INTO Bypass does NOT widen the running Enforce queue mid-turn.
+    crate::permission_mode::set(&state, session, TurnPermissionMode::Bypass).await;
+    assert_eq!(
+        host.live
+            .lock()
+            .await
+            .get(&session)
+            .unwrap()
+            .admitted_permission_mode,
+        TurnPermissionMode::Enforce
+    );
+
+    // 3. Next Submit while in Bypass replaces the Enforce queue with a Bypass queue.
+    let scope_bypass = host
+        .install(&state, &caller, &submit_call("sub-2"))
+        .await
+        .unwrap()
+        .expect("bypass queue installed");
+    assert_ne!(scope_bypass.bridge_id, scope_enforce.bridge_id);
+    assert_eq!(
+        host.live
+            .lock()
+            .await
+            .get(&session)
+            .unwrap()
+            .admitted_permission_mode,
+        TurnPermissionMode::Bypass
+    );
+
+    // 4. Revoking bypass marks the live queue's cancellation immediately without closing it.
+    host.revoke_bypass(session);
+    let revoked_entry = Arc::clone(host.live.lock().await.get(&session).unwrap());
+    assert!(revoked_entry.cancellation.bypass_revoked());
+    assert!(!revoked_entry.cancellation.is_cancelled());
+
+    // 5. Even if session is still in Bypass, a revoked Bypass queue is NOT reused on next Submit.
+    let scope_fresh_bypass = host
+        .install(&state, &caller, &submit_call("sub-3"))
+        .await
+        .unwrap()
+        .expect("fresh bypass queue installed");
+    drop(state);
+    assert_ne!(scope_fresh_bypass.bridge_id, scope_bypass.bridge_id);
+    let fresh_entry = Arc::clone(host.live.lock().await.get(&session).unwrap());
+    assert!(!fresh_entry.cancellation.bypass_revoked());
+
+    host.shutdown().await;
+    assert!(!host.has_live_queue(session));
+}

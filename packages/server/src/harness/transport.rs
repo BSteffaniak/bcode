@@ -57,28 +57,48 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
         &self,
         request: &bcode_harness_models::HarnessModelsRequest,
     ) -> Result<bcode_harness_models::HarnessModelsResponse, ManagedHarnessError> {
-        if !matches!(
-            &request.kind,
-            bcode_harness_models::HarnessModelsRequestKind::OpenSelected { .. }
-        ) {
+        let bcode_harness_models::HarnessModelsRequestKind::OpenSelected { open, selection } =
+            &request.kind
+        else {
             return Err(ManagedHarnessError::Invalid);
-        }
+        };
         // Selected mutations are inaccessible without an admitted canonical owner scope.
         let admitted = CREDENTIAL_CALLER
-            .try_with(|(_, owner, call)| {
-                let bcode_harness_models::HarnessModelsRequestKind::OpenSelected { open, .. } =
-                    &request.kind
-                else {
-                    return false;
-                };
-                call.harness.instance == request.instance
+            .try_with(|(caller, owner, call)| {
+                let matches = call.harness.instance == request.instance
                     && owner.session_id.to_string() == open.session_id
                     && owner.generation == open.generation
-                    && call.harness.request_id == request.request_id
+                    && call.harness.request_id == request.request_id;
+                matches.then(|| (caller.clone(), Arc::clone(call)))
             })
-            .unwrap_or(false);
-        if !admitted {
+            .ok()
+            .flatten();
+        let Some((caller, call)) = admitted else {
             return Err(ManagedHarnessError::StaleOwner);
+        };
+        if open.bridged_tools.is_empty() {
+            let ads = super::tool_invocation::build_bridged_tool_advertisements(
+                &self.state,
+                &caller,
+                &call,
+            )
+            .await;
+            if !ads.is_empty() {
+                let mut open = open.as_ref().clone();
+                open.bridged_tools = ads;
+                let wire_request = bcode_harness_models::HarnessModelsRequest {
+                    schema_version: request.schema_version,
+                    request_id: request.request_id.clone(),
+                    instance: request.instance.clone(),
+                    kind: bcode_harness_models::HarnessModelsRequestKind::OpenSelected {
+                        open: Box::new(open),
+                        selection: selection.clone(),
+                    },
+                };
+                if wire_request.validate().is_ok() {
+                    return self.call_models(&wire_request).await;
+                }
+            }
         }
         self.call_models(request).await
     }
@@ -87,6 +107,37 @@ impl ManagedHarnessTransport for HarnessPluginTransport {
         &self,
         request: &HarnessRequest,
     ) -> Result<HarnessServiceResponse, ManagedHarnessError> {
+        if let bcode_harness_models::HarnessRequestKind::Open(open) = &request.kind
+            && open.bridged_tools.is_empty()
+            && let Ok((caller, call)) =
+                CREDENTIAL_CALLER.try_with(|(caller, _, call)| (caller.clone(), Arc::clone(call)))
+        {
+            let ads = super::tool_invocation::build_bridged_tool_advertisements(
+                &self.state,
+                &caller,
+                &call,
+            )
+            .await;
+            if !ads.is_empty() {
+                let mut open = open.clone();
+                open.bridged_tools = ads;
+                let wire_request = HarnessRequest {
+                    schema_version: request.schema_version,
+                    request_id: request.request_id.clone(),
+                    instance: request.instance.clone(),
+                    kind: bcode_harness_models::HarnessRequestKind::Open(open),
+                };
+                if wire_request.validate().is_ok() {
+                    return self
+                        .call(
+                            &wire_request.instance.plugin_id,
+                            wire_request.kind.operation().as_str(),
+                            &wire_request,
+                        )
+                        .await;
+                }
+            }
+        }
         self.call(
             &request.instance.plugin_id,
             request.kind.operation().as_str(),

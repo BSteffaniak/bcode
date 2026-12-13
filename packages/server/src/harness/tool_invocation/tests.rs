@@ -878,3 +878,389 @@ async fn dropping_invocation_task_set_aborts_without_detaching_gate_holder() {
         .expect("task-set drop must not detach invocation authority");
     drop(guard);
 }
+
+const COVERED_BRIDGE_MANIFEST: &str = r#"
+id = "test.managed-tools-covered"
+name = "Covered managed tools fixture"
+version = "0.0.1"
+[[services]]
+class = "service"
+interface_id = "bcode.harness/v3"
+name = "Managed fixture"
+[[services]]
+class = "service"
+interface_id = "bcode.harness.tool-queue/v1"
+name = "Host queue"
+[managed_tools]
+bridge_tool_prefix = "mcp__bcode-tools__"
+covered_tools = ["filesystem.read"]
+[concurrency]
+type = "exclusive"
+[runtime]
+type = "native"
+abi_version = 5
+library = "unused-covered-fixture"
+"#;
+
+fn covered_fixture_server(
+    sessions: bcode_session::SessionManager,
+    durable: ExternalHarnessOwner,
+) -> Arc<ServerState> {
+    let bundle =
+        bcode_plugin::StaticBundledPlugin::from_definition(COVERED_BRIDGE_MANIFEST, || {
+            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<NeverNative>(
+                COVERED_BRIDGE_MANIFEST,
+                <NeverNative as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+            )
+            .expect("fixture definition")
+        });
+    let mut state = Arc::new(crate::tests::test_server_state_with_plugins(
+        sessions,
+        crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection::all_enabled(),
+            &[
+                bundle,
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    include_str!("../../../../../plugins/filesystem-plugin/bcode-plugin.toml"),
+                    bcode_filesystem_plugin::plugin_definition,
+                ),
+                bcode_plugin::StaticBundledPlugin::from_definition(
+                    include_str!("../../../../../plugins/default-agents-plugin/bcode-plugin.toml"),
+                    bcode_default_agents_plugin::plugin_definition,
+                ),
+            ],
+        )
+        .unwrap(),
+    ));
+    {
+        let host = Arc::get_mut(&mut state).unwrap();
+        host.daemon_status.instance_id = durable.daemon_id;
+        host.daemon_status.build_fingerprint = durable.artifact_id;
+        host.daemon_status.artifact_id = Some(bcode_ipc::ArtifactId::current());
+    }
+    crate::harness::install_canonical_backend(&state).unwrap();
+    state
+}
+
+async fn covered_fixture_with_agents() -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent_with_metrics_and_lease_owner(
+        root.path(),
+        bcode_metrics::MetricsRegistry::disabled(),
+        bcode_session::lease::SessionLeaseOwnerContext {
+            build_fingerprint: Some("managed-fixture".into()),
+            daemon_instance_id: Some("managed-daemon".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let session = sessions
+        .create_session(None, root.path().into())
+        .await
+        .unwrap();
+    let durable = ExternalHarnessOwner {
+        session_id: session.id,
+        generation: 1,
+        artifact_id: "managed-fixture".into(),
+        daemon_id: "managed-daemon".into(),
+    };
+    let instance = HarnessInstance {
+        instance_id: "primary-harness".into(),
+        plugin_id: "test.managed-tools-covered".into(),
+        executable: "/not-run".into(),
+        config_namespace: "/fixture".into(),
+        auth: HarnessAuthBinding {
+            provider_id: "fixture".into(),
+            profile: "native".into(),
+            credential_namespace: "fixture".into(),
+            custody: HarnessAuthCustody::NativeManaged,
+        },
+    };
+    let capability = HarnessCapability {
+        support: HarnessSupportLevel::Supported,
+        constraints: vec![],
+    };
+    let capabilities = HarnessCapabilities {
+        model_switch: HarnessCapability::unsupported(),
+        permission_mode: HarnessCapability::unsupported(),
+        resume: capability.clone(),
+        steering: capability.clone(),
+        approval: capability.clone(),
+        questions: capability.clone(),
+        assistance: capability.clone(),
+        interrupt: capability.clone(),
+        authoritative_settlement: capability.clone(),
+        background_continuation: capability.clone(),
+        authentication: capability,
+    };
+    sessions
+        .configure_external_harness(&durable, instance.clone(), capabilities)
+        .await
+        .unwrap();
+    let state = covered_fixture_server(sessions, durable);
+    let client = ClientId::new();
+    state
+        .set_client_runtime_context(
+            client,
+            Some(ClientRuntimeContext {
+                working_directory: Some(root.path().into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+    let call = ManagedSessionCall {
+        session_id: Some(session.id),
+        parent_session_id: None,
+        assistance_destination_session_id: None,
+        harness: HarnessRequest {
+            schema_version: HARNESS_SCHEMA_VERSION,
+            request_id: "host-bootstrap".into(),
+            instance,
+            kind: HarnessRequestKind::Inspect,
+        },
+    };
+    (root, state, ManagedCaller::Client(client), call)
+}
+
+async fn catalog_tool_names(bridge: &mut ManagedToolBridge) -> BTreeSet<String> {
+    let outcome = bridge
+        .handle(request(ManagedToolOperation::Catalog {
+            after: None,
+            limit: 64,
+        }))
+        .await
+        .unwrap();
+    let ManagedToolOutcome::Catalog { tools, .. } = outcome else {
+        panic!("expected catalog outcome, got {outcome:?}");
+    };
+    tools
+        .into_iter()
+        .filter_map(|value| value.get("name")?.as_str().map(ToOwned::to_owned))
+        .collect()
+}
+
+fn clone_call(call: &ManagedSessionCall) -> ManagedSessionCall {
+    serde_json::from_value(serde_json::to_value(call).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn exposure_modes_covered_tools_and_agent_profile_filter_catalog_prepare_and_advertisements()
+{
+    let (root, state, caller, call) = covered_fixture_with_agents().await;
+    let session = call.session_id.unwrap();
+    std::fs::write(root.path().join("note.txt"), "hello").unwrap();
+
+    let (_endpoint, mut bridge) = ManagedToolBridge::issue(
+        Arc::clone(&state),
+        caller.clone(),
+        clone_call(&call),
+        TurnExecutionOptions::default(),
+        Arc::new(TurnCancelState::default()),
+    )
+    .await
+    .unwrap();
+
+    // Default Complement omits covered_tools (`filesystem.read`) and includes uncovered tools.
+    let names = catalog_tool_names(&mut bridge).await;
+    assert!(!names.contains("filesystem.read"));
+    assert!(names.contains("filesystem.write"));
+    assert!(
+        bridge
+            .prepare(
+                "covered-read".into(),
+                "filesystem.read".into(),
+                serde_json::json!({"path": "note.txt"}),
+            )
+            .await
+            .is_err()
+    );
+
+    let ads = build_bridged_tool_advertisements(&state, &caller, &call).await;
+    assert!(!ads.iter().any(|ad| ad.canonical_name == "filesystem.read"));
+    assert!(ads.iter().any(|ad| {
+        ad.canonical_name == "filesystem.write" && ad.wire_name == "filesystem_write"
+    }));
+
+    // Explicit include / exclude overrides Complement.
+    let mut cfg = bcode_config::BcodeConfig::default();
+    cfg.harness.tools.include.insert("filesystem.read".into());
+    cfg.harness.tools.exclude.insert("filesystem.write".into());
+    state.session_configs.lock().await.insert(session, cfg);
+    let names = catalog_tool_names(&mut bridge).await;
+    assert!(names.contains("filesystem.read"));
+    assert!(!names.contains("filesystem.write"));
+
+    // Per-instance override: mode = All exposes covered tools.
+    let mut cfg = bcode_config::BcodeConfig::default();
+    cfg.harness.tools.instances.insert(
+        "primary-harness".into(),
+        bcode_config::HarnessToolExposureOverride {
+            mode: Some(bcode_config::ManagedToolExposureMode::All),
+            ..Default::default()
+        },
+    );
+    state.session_configs.lock().await.insert(session, cfg);
+    let names = catalog_tool_names(&mut bridge).await;
+    assert!(names.contains("filesystem.read") && names.contains("filesystem.write"));
+
+    // Per-instance override: mode = None hides every tool from Catalog, Prepare, and advertisements.
+    let mut cfg = bcode_config::BcodeConfig::default();
+    cfg.harness.tools.instances.insert(
+        "primary-harness".into(),
+        bcode_config::HarnessToolExposureOverride {
+            mode: Some(bcode_config::ManagedToolExposureMode::None),
+            include: BTreeSet::from(["filesystem.read".into()]),
+            ..Default::default()
+        },
+    );
+    state.session_configs.lock().await.insert(session, cfg);
+    assert_eq!(catalog_tool_names(&mut bridge).await, BTreeSet::new());
+    assert_eq!(
+        build_bridged_tool_advertisements(&state, &caller, &call).await,
+        Vec::new()
+    );
+    assert!(
+        bridge
+            .prepare(
+                "none-read".into(),
+                "filesystem.read".into(),
+                serde_json::json!({"path": "note.txt"}),
+            )
+            .await
+            .is_err()
+    );
+
+    // Plan agent profile excludes mutating tools even in mode = All.
+    let mut cfg = bcode_config::BcodeConfig::default();
+    cfg.harness.tools.mode = bcode_config::ManagedToolExposureMode::All;
+    state.session_configs.lock().await.insert(session, cfg);
+    let (_plan_endpoint, mut plan_bridge) = ManagedToolBridge::issue(
+        Arc::clone(&state),
+        caller,
+        call,
+        TurnExecutionOptions {
+            agent_profile: Some("plan".into()),
+            ..Default::default()
+        },
+        Arc::new(TurnCancelState::default()),
+    )
+    .await
+    .unwrap();
+    let plan_names = catalog_tool_names(&mut plan_bridge).await;
+    assert!(plan_names.contains("filesystem.read") && !plan_names.contains("filesystem.write"));
+    assert!(
+        plan_bridge
+            .prepare(
+                "plan-write".into(),
+                "filesystem.write".into(),
+                serde_json::json!({"path": "blocked.txt", "contents": "x"}),
+            )
+            .await
+            .is_err()
+    );
+}
+
+async fn prepare_and_invoke_write(
+    bridge: &mut ManagedToolBridge,
+    id: &str,
+    path: &str,
+    contents: &str,
+) -> ManagedToolOutcome {
+    let ManagedToolOutcome::Prepared {
+        preparation_sha256, ..
+    } = bridge
+        .handle(request(ManagedToolOperation::Prepare {
+            invocation_id: id.into(),
+            tool_name: "filesystem.write".into(),
+            arguments: serde_json::json!({"path": path, "contents": contents}),
+        }))
+        .await
+        .unwrap()
+    else {
+        panic!("expected prepare to succeed for {id}");
+    };
+    bridge
+        .handle(request(ManagedToolOperation::Invoke {
+            invocation_id: id.into(),
+            preparation_sha256,
+        }))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn session_scoped_bypass_allows_client_tool_calls_narrows_immediately_and_blocks_workflows() {
+    let (root, state, caller, call) = covered_fixture_with_agents().await;
+    let session = call.session_id.unwrap();
+
+    let cfg: bcode_config::BcodeConfig =
+        toml::from_str("[agent.build.permission.tools]\n\"filesystem.write\" = \"deny\"\n")
+            .unwrap();
+    state.session_configs.lock().await.insert(session, cfg);
+
+    // Workflow caller must never be issued Bypass; AlwaysAsk is rejected for all callers.
+    assert!(
+        ManagedToolBridge::issue(
+            Arc::clone(&state),
+            ManagedCaller::Workflow {
+                run_id: "run-1".into(),
+                dispatch_identity: "dispatch-1".into(),
+                session_id: session,
+                plugin_id: call.harness.instance.plugin_id.clone(),
+            },
+            clone_call(&call),
+            TurnExecutionOptions {
+                permission_mode: bcode_session_models::TurnPermissionMode::Bypass,
+                ..Default::default()
+            },
+            Arc::new(TurnCancelState::default()),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        ManagedToolBridge::issue(
+            Arc::clone(&state),
+            caller.clone(),
+            clone_call(&call),
+            TurnExecutionOptions {
+                permission_mode: bcode_session_models::TurnPermissionMode::AlwaysAsk,
+                ..Default::default()
+            },
+            Arc::new(TurnCancelState::default()),
+        )
+        .await
+        .is_err()
+    );
+
+    let cancellation = Arc::new(TurnCancelState::default());
+    let (_endpoint, mut bridge) = ManagedToolBridge::issue(
+        Arc::clone(&state),
+        caller,
+        call,
+        TurnExecutionOptions {
+            permission_mode: bcode_session_models::TurnPermissionMode::Bypass,
+            ..Default::default()
+        },
+        Arc::clone(&cancellation),
+    )
+    .await
+    .unwrap();
+
+    // Admitted in Bypass: executes without prompting (bypassing agent deny).
+    let first = prepare_and_invoke_write(&mut bridge, "bypass-1", "first.txt", "bypassed").await;
+    assert!(
+        matches!(first, ManagedToolOutcome::Recorded { .. }),
+        "expected bypass call to execute and record, got {first:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("first.txt")).unwrap(),
+        "bypassed"
+    );
+
+    // Revoking bypass narrows the SAME running grant before its next tool call.
+    cancellation.revoke_bypass();
+    let second = prepare_and_invoke_write(&mut bridge, "bypass-2", "second.txt", "blocked").await;
+    assert_eq!(second, ManagedToolOutcome::Denied);
+    assert!(!root.path().join("second.txt").exists());
+}

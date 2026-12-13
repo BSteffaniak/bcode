@@ -11,17 +11,23 @@ use bcode_harness_models::{
     ManagedToolRequest, ManagedToolResponse,
 };
 use bcode_ipc::harness::ManagedSessionCall;
-use bcode_session_models::{SessionId, TurnExecutionOptions};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use bcode_session_models::{SessionId, TurnExecutionOptions, TurnPermissionMode};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::sync::Mutex;
 
 #[derive(Default)]
 pub struct ToolQueueHost {
     live: Mutex<BTreeMap<SessionId, Arc<LiveQueue>>>,
+    cancellations: StdMutex<BTreeMap<SessionId, Arc<TurnCancelState>>>,
 }
 struct LiveQueue {
     principal: String,
     scope: ManagedToolQueueScope,
+    admitted_permission_mode: TurnPermissionMode,
     cancellation: Arc<TurnCancelState>,
     endpoint: ManagedToolEndpoint,
 }
@@ -99,6 +105,34 @@ impl Drop for PendingBind {
     }
 }
 impl ToolQueueHost {
+    /// Immediately revoke permission bypass on any live managed tool queue for `session_id`.
+    pub fn revoke_bypass(&self, session_id: SessionId) {
+        if let Ok(cancellations) = self.cancellations.lock()
+            && let Some(cancellation) = cancellations.get(&session_id)
+        {
+            cancellation.revoke_bypass();
+        }
+    }
+
+    /// Whether `session_id` currently has a live (non-cancelled) managed tool queue bound.
+    #[must_use]
+    pub fn has_live_queue(&self, session_id: SessionId) -> bool {
+        self.cancellations.lock().is_ok_and(|cancellations| {
+            cancellations
+                .get(&session_id)
+                .is_some_and(|cancellation| !cancellation.is_cancelled())
+        })
+    }
+
+    fn sync_cancellations(&self, live: &BTreeMap<SessionId, Arc<LiveQueue>>) {
+        if let Ok(mut cancellations) = self.cancellations.lock() {
+            cancellations.clear();
+            for (session_id, entry) in live {
+                cancellations.insert(*session_id, Arc::clone(&entry.cancellation));
+            }
+        }
+    }
+
     /// Called only after normal admission and canonical retained-result exclusion.
     pub async fn install(
         &self,
@@ -129,10 +163,14 @@ impl ToolQueueHost {
             } => format!("workflow:{run_id}:{dispatch_identity}"),
             ManagedCaller::Invocation { .. } => return Ok(None),
         };
+        let ceiling = admitted_ceiling(state, caller, call).await?;
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(&session) {
             if existing.principal == principal
                 && existing.scope.generation == snapshot.owner.generation
+                && existing.admitted_permission_mode == ceiling.permission_mode
+                && (ceiling.permission_mode != TurnPermissionMode::Bypass
+                    || !existing.cancellation.bypass_revoked())
                 && !existing.cancellation.is_cancelled()
                 && endpoint_live(&existing.endpoint).await
             {
@@ -153,10 +191,11 @@ impl ToolQueueHost {
         }
         live.remove(&session);
         live.retain(|_, entry| !entry.cancellation.is_cancelled());
+        self.sync_cancellations(&live);
         if live.len() >= 128 {
             return Err(ManagedHarnessError::Unavailable);
         }
-        let ceiling = admitted_ceiling(state, caller, call).await?;
+        let admitted_permission_mode = ceiling.permission_mode;
         let copy = serde_json::from_value(
             serde_json::to_value(call).map_err(|_| ManagedHarnessError::Invalid)?,
         )
@@ -181,10 +220,12 @@ impl ToolQueueHost {
         let entry = Arc::new(LiveQueue {
             principal,
             scope,
+            admitted_permission_mode,
             cancellation,
             endpoint: endpoint.clone(),
         });
         live.insert(session, Arc::clone(&entry));
+        self.sync_cancellations(&live);
         tracing::debug!(target: "bcode_server::harness", category = "bind_adopted", "managed tool queue binding lifecycle");
         binding.scope = None;
         drop(binding);
@@ -214,7 +255,10 @@ impl ToolQueueHost {
             {
                 return;
             }
-            live.remove(&session)
+            let retired = live.remove(&session);
+            self.sync_cancellations(&live);
+            drop(live);
+            retired
         };
         if let Some(live) = retired {
             tracing::warn!(target: "bcode_server::harness", category = "failed_submit_exact_scope", "managed tool queue revocation requested");
@@ -234,7 +278,13 @@ impl ToolQueueHost {
     }
 
     pub async fn revoke(&self, state: &ServerState, session: SessionId) {
-        let retired = self.live.lock().await.remove(&session);
+        let retired = {
+            let mut live = self.live.lock().await;
+            let retired = live.remove(&session);
+            self.sync_cancellations(&live);
+            drop(live);
+            retired
+        };
         if let Some(live) = retired {
             tracing::warn!(target: "bcode_server::harness", category = "explicit_session_revoke", "managed tool queue revocation requested");
             live.cancellation.close();
@@ -254,7 +304,13 @@ impl ToolQueueHost {
         }
     }
     pub async fn shutdown(&self) {
-        let retired = std::mem::take(&mut *self.live.lock().await);
+        let retired = {
+            let mut live = self.live.lock().await;
+            let retired = std::mem::take(&mut *live);
+            self.sync_cancellations(&live);
+            drop(live);
+            retired
+        };
         for live in retired.into_values() {
             tracing::debug!(target: "bcode_server::harness", category = "host_shutdown", "managed tool queue revocation requested");
             live.cancellation.close();
@@ -301,7 +357,14 @@ async fn admitted_ceiling(
         )
         .await
         .map_err(|_| ManagedHarnessError::StaleOwner),
-        ManagedCaller::Client(_) => Ok(TurnExecutionOptions::default()),
+        ManagedCaller::Client(_) => {
+            let session = super::admission::target(call)?;
+            let mut options = TurnExecutionOptions::default();
+            if crate::permission_mode::current(state, session) == TurnPermissionMode::Bypass {
+                options.permission_mode = TurnPermissionMode::Bypass;
+            }
+            Ok(options)
+        }
         ManagedCaller::Invocation { .. } => Err(ManagedHarnessError::Unsupported),
     }
 }
