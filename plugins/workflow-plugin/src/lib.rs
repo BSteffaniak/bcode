@@ -22,6 +22,7 @@ pub mod agent;
 mod cli;
 pub mod config;
 pub mod host;
+pub mod plugin_services;
 pub mod registration;
 
 use std::sync::{Arc, Mutex, PoisonError};

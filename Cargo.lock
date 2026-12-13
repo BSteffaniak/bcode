@@ -4467,6 +4467,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
  "bcode_shell_plugin",
+ "bcode_tool",
  "bcode_workflow",
  "bcode_workflow_js_plugin",
  "bcode_workflow_lua_plugin",
