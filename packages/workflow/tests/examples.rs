@@ -194,13 +194,33 @@ fn the_format_trio_is_one_definition() {
     assert_eq!(documents[0].hash(), documents[2].hash());
 }
 
+/// Stands in for the shell plugin's `shell.exec`, which a run needs registered to be admitted.
+struct ShellExec;
+
+#[async_trait::async_trait]
+impl bcode_workflow::TaskKind for ShellExec {
+    fn name(&self) -> &'static str {
+        "shell.exec"
+    }
+
+    async fn run_phase(
+        &self,
+        runtime: &mut bcode_workflow::TaskRuntime,
+    ) -> bcode_workflow::PhaseResult {
+        runtime.complete(serde_json::Value::Null).await
+    }
+}
+
 #[tokio::test]
 async fn example_triggers_bind_and_admit_events() {
+    let mut registry = bcode_workflow::TaskRegistry::with_builtins();
+    registry.register(Arc::new(ShellExec));
     let engine = Engine::builder(
         Arc::new(MemoryStorage::new()),
         EngineConfig::new("examples"),
     )
     .triggers(TriggerKinds::clone(&trigger_kinds()))
+    .registry(registry)
     .build();
     let diagnostics = engine
         .bind_catalog_triggers(&catalog(), &[])

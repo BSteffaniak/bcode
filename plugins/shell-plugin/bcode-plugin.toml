@@ -8,6 +8,13 @@ description  = "Permissioned model-callable shell execution tools"
 interface_id = "bcode.tool/v1"
 name         = "Shell Tools"
 
+# The `shell.exec` workflow step. A long command answers `pending` and is waited on in later
+# calls, so the plugin serves calls concurrently.
+[[services]]
+description  = "Workflow step running a shell command in the run's directory"
+interface_id = "bcode.workflow-step/v1"
+name         = "Shell Workflow Step"
+
 [[tool_presentations]]
 request_draft_schema         = "bcode.tool.request.shell.run"
 request_draft_schema_version = 1

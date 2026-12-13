@@ -5,15 +5,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    INVALID_CONFIG_CODE, OP_RUN_STEP, STEP_INTERFACE_ID, StepKindDescriptor, StepRunRequest,
-    StepRunResponse,
+    HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, OP_ABORT_STEP, OP_RUN_STEP, STEP_INTERFACE_ID,
+    StepAbortRequest, StepKindDescriptor, StepRunRequest, StepRunResponse,
 };
-use bcode_workflow_models::{EffectClass, TaskError};
+use bcode_workflow_models::{EffectClass, TaskError, TaskOutcome};
 use serde_json::{Value, json};
 
 use super::{PluginCallError, PluginServices, call_typed};
 use crate::registry::{PhaseResult, TaskKind};
-use crate::runtime::TaskRuntime;
+use crate::runtime::{PhaseError, RuntimeError, TaskRuntime};
 use crate::schema;
 
 /// The memo a reconcilable step commits before its first call, naming the work it starts.
@@ -31,7 +31,13 @@ const EFFECT_NAME: &str = "plugin_step";
 /// as a memo before the first call, and an unsafe kind opens an effect so a phase cut off
 /// mid-call fails as `interrupted` instead of calling again. A
 /// [`StepRunResponse::Pending`] answer is committed as a sleep whose checkpoint carries the
-/// handle, so the work is found again after a restart.
+/// handle, so the work is found again after a restart. When the plugin no longer knows the
+/// handle ([`HANDLE_UNKNOWN_CODE`]), a `pure` or `idempotent` step starts again and any other
+/// fails as `interrupted`.
+///
+/// The run's working directory travels with every call. A call in flight when an abort
+/// reaching the task is requested is left behind at once, and the abort handler sends
+/// [`OP_ABORT_STEP`] so the plugin stops the task's work.
 #[derive(Debug, Clone)]
 pub struct PluginStepKind {
     name: String,
@@ -120,6 +126,34 @@ fn call_failure(kind: &str, error: PluginCallError) -> TaskError {
     }
 }
 
+impl PluginStepKind {
+    /// One run call, stopped early when an abort reaching the task is requested.
+    async fn call_run(
+        &self,
+        runtime: &TaskRuntime,
+        request: &StepRunRequest,
+    ) -> Result<StepRunResponse, PhaseError> {
+        let mut abort = runtime.abort_signal();
+        let call = call_typed(
+            &self.services,
+            &self.plugin_id,
+            STEP_INTERFACE_ID,
+            OP_RUN_STEP,
+            request,
+            self.timeout,
+        );
+        tokio::select! {
+            response = call => response.map_err(|error| call_failure(&self.name, error).into()),
+            () = abort.requested() => Err(RuntimeError::Stopped.into()),
+        }
+    }
+}
+
+/// Whether a step whose pending work was lost may simply start again.
+const fn restartable(effect: EffectClass) -> bool {
+    matches!(effect, EffectClass::Pure | EffectClass::Idempotent)
+}
+
 #[async_trait]
 impl TaskKind for PluginStepKind {
     fn name(&self) -> &str {
@@ -144,7 +178,7 @@ impl TaskKind for PluginStepKind {
         self.check("input", self.descriptor.input.as_ref(), &input)?;
         self.check("config", self.descriptor.config.as_ref(), &config)?;
         let resume = runtime.checkpoint().get("handle").cloned();
-        let idempotency_key = format!("{}/{}", runtime.run_id(), runtime.task_id());
+        let idempotency_key = idempotency_key(runtime);
         if resume.is_none() {
             match runtime.record().effect {
                 EffectClass::Reconcilable => {
@@ -156,7 +190,7 @@ impl TaskKind for PluginStepKind {
                 EffectClass::Pure | EffectClass::Idempotent => {}
             }
         }
-        let request = StepRunRequest {
+        let mut request = StepRunRequest {
             kind: self.name.clone(),
             version: runtime.record().version,
             run_id: runtime.run_id().to_string(),
@@ -166,17 +200,27 @@ impl TaskKind for PluginStepKind {
             input,
             config,
             resume,
+            working_directory: runtime.run().working_directory.clone(),
         };
-        let response: StepRunResponse = call_typed(
-            &self.services,
-            &self.plugin_id,
-            STEP_INTERFACE_ID,
-            OP_RUN_STEP,
-            &request,
-            self.timeout,
-        )
-        .await
-        .map_err(|error| call_failure(&self.name, error))?;
+        let mut response = self.call_run(runtime, &request).await?;
+        if let StepRunResponse::Failed { code, .. } = &response
+            && code == HANDLE_UNKNOWN_CODE
+            && request.resume.is_some()
+        {
+            if !restartable(runtime.record().effect) {
+                return Err(TaskError::ambiguous(
+                    "interrupted",
+                    format!(
+                        "{} lost the work it had started, as a restart does; it is not \
+                         repeated",
+                        self.name
+                    ),
+                )
+                .into());
+            }
+            request.resume = None;
+            response = self.call_run(runtime, &request).await?;
+        }
         match response {
             StepRunResponse::Completed { output } => {
                 self.check("output", self.descriptor.output.as_ref(), &output)?;
@@ -186,7 +230,15 @@ impl TaskKind for PluginStepKind {
                 class,
                 code,
                 message,
-            } => Err(TaskError::new(class, code, message).into()),
+                detail,
+            } => {
+                let error = TaskError::new(class, code, message);
+                Err(match detail {
+                    Some(detail) => error.with_detail(detail),
+                    None => error,
+                }
+                .into())
+            }
             StepRunResponse::Pending {
                 handle,
                 poll_after_ms,
@@ -198,4 +250,51 @@ impl TaskKind for PluginStepKind {
             }
         }
     }
+
+    /// Tell the plugin, best effort, when the task called it before, then end as aborted.
+    async fn abort(&self, runtime: &mut TaskRuntime) -> PhaseResult {
+        let record = runtime.record();
+        if record.started_at.is_some() {
+            let request = StepAbortRequest {
+                kind: self.name.clone(),
+                version: record.version,
+                run_id: runtime.run_id().to_string(),
+                task_id: runtime.task_id().to_string(),
+                step_key: record.step_key.as_ref().map(ToString::to_string),
+                idempotency_key: idempotency_key(runtime),
+                handle: runtime.checkpoint().get("handle").cloned(),
+                reason: record.abort_reason.clone(),
+            };
+            let answer: Result<Value, PluginCallError> = call_typed(
+                &self.services,
+                &self.plugin_id,
+                STEP_INTERFACE_ID,
+                OP_ABORT_STEP,
+                &request,
+                self.timeout,
+            )
+            .await;
+            match answer {
+                Ok(_) => {}
+                Err(PluginCallError::Service { code, .. }) if code == UNSUPPORTED_OPERATION => {}
+                Err(error) => tracing::warn!(
+                    kind = self.name,
+                    task = runtime.task_id().0,
+                    %error,
+                    "workflow: a plugin step's work may outlive its aborted task"
+                ),
+            }
+        }
+        let reason = runtime.record().abort_reason.clone();
+        runtime.finish(TaskOutcome::Aborted { reason }).await
+    }
 }
+
+/// The key a plugin step's work is found by: stable for the task across phases, attempts,
+/// restarts and daemons.
+fn idempotency_key(runtime: &TaskRuntime) -> String {
+    format!("{}/{}", runtime.run_id(), runtime.task_id())
+}
+
+/// The service error code of a plugin that does not implement an operation.
+const UNSUPPORTED_OPERATION: &str = "unsupported_operation";

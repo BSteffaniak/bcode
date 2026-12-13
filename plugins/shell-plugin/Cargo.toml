@@ -22,7 +22,6 @@ features = ["native"]
 features = ["native", "presentation"]
 
 [dependencies]
-async-trait                         = { workspace = true, optional = true }
 bcode_agent_profile                 = { workspace = true, optional = true }
 bcode_config                        = { workspace = true, optional = true }
 bcode_plugin_models                 = { workspace = true, optional = true }
@@ -32,7 +31,7 @@ bcode_shell_command_analysis_models = { workspace = true, optional = true }
 bcode_tool                          = { workspace = true, optional = true }
 bcode_tool_runtime                  = { workspace = true, optional = true }
 bcode_tui_components                = { workspace = true, optional = true }
-bcode_workflow                      = { workspace = true, optional = true }
+bcode_workflow_models               = { workspace = true, optional = true }
 bmux_keyboard                       = { workspace = true, optional = true }
 bmux_pty                            = { workspace = true, optional = true }
 bmux_terminal_grid                  = { workspace = true, optional = true }
@@ -58,7 +57,6 @@ url                                 = { workspace = true, optional = true }
 [dev-dependencies]
 bcode_session        = { workspace = true }
 bcode_session_models = { workspace = true }
-bcode_workflow       = { workspace = true, features = ["testing"] }
 tempfile             = { workspace = true }
 tokio                = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 
@@ -78,6 +76,7 @@ embedded-python = [
 ]
 fail-on-warnings = []
 native = [
+    "workflow-step",
     "dep:bcode_agent_profile",
     "dep:bcode_config",
     "dep:bcode_plugin_sdk",
@@ -105,16 +104,8 @@ presentation = [
     "dep:shuck-ast",
     "bcode_tui_components/plugin-visual",
 ]
-# The `shell.exec` workflow step kind ([`workflow_step`]), registered by the workflow plugin.
-workflow-step = [
-    "dep:async-trait",
-    "dep:bcode_workflow",
-    "dep:tokio",
-    "tokio/io-util",
-    "tokio/macros",
-    "tokio/process",
-    "tokio/time",
-]
+# The `shell.exec` workflow step ([`workflow_step`]), served through `bcode.workflow-step/v1`.
+workflow-step = ["dep:bcode_workflow_models", "dep:libc"]
 # Frontend capability for hosts that run the native implementation; it is
 # independent of packaging. `presentation` alone stays renderer-only (browser).
 tui = [

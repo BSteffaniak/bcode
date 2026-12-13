@@ -200,6 +200,7 @@ fn the_step_answers_through_the_contract() {
         input: serde_json::to_value(input(0, verdict(true, &["ok"]))).unwrap(),
         config: Value::Null,
         resume: None,
+        working_directory: None,
     };
     let StepRunResponse::Completed { output } = run(&request, &ServiceBridge::default()) else {
         panic!("the judge completes");

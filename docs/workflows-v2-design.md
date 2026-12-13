@@ -714,7 +714,7 @@ contributing plugins depend on the models crate only.
 
 | Contract | Crosses the boundary as | Engine side |
 |---|---|---|
-| `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one). |
+| `bcode.workflow-step/v1` | Typed service calls: `describe`, then one `run` call per task phase, carrying the run's working directory. A long effect answers `pending` with a handle; the engine commits it, sleeps durably and resumes with it. `abort` tells the plugin an aborted task's work should stop. | `PluginStepKind` implements `TaskKind` and forwards each phase; it checks declared schemas and applies the declared effect class (memo before a reconcilable call, an open effect around an unsafe one, and for a handle the plugin lost, a restart or `interrupted`). |
 | `bcode.workflow-trigger/v1` | Typed service calls: `describe`, then repeated `poll` calls carrying the binding's cursor. The plugin keeps nothing durable and may wait, bounded, for a change before answering. | `PluginTriggerKind` implements `TriggerKind`; every returned event goes through the sink, which admits the run and advances the cursor in one commit. |
 | `bcode.workflow-runtime/v1` | A typed `describe` call only. A script calls back into the engine on every `wf.*` call, which a request/response boundary cannot carry, so the runtime is linked into the host process (as the bundle's TUI registries are) and runs while its plugin is enabled. | `LinkedRuntime` entries from the workflow plugin's build (`registration::linked_runtimes`, one cargo feature per runtime, selected by the bundle when it bundles the runtime's plugin); a linked runtime whose plugin is disabled is replaced by a `DisabledRuntime` that reports `runtime_disabled`. |
 | `bcode.workflow-template/v1` | A typed `describe` call returning each template's source text and format. | `collect_contributions` parses each source like a definition file and returns the templates, which the host passes to discovery; a source that does not parse is skipped with a diagnostic. |
@@ -751,22 +751,23 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   one available. The diagnostics (skipped contributions, disabled runtimes and steps, an
   unreachable plugin listing) are logged when the engine starts and added to every catalog's
   catalog-level diagnostics.
-* `shell.exec` stays an in-process step, linked from `shell-plugin` and registered only while
-  the shell plugin is enabled. Otherwise a `DisabledStep` takes its name, the registrations
-  report `step_disabled`, and its tasks fail with that code. It does not cross
-  `bcode.workflow-step/v1` because the contract cannot carry what the step needs:
-  * **Abort.** The contract has no operation that reaches the plugin when a task is aborted.
-    `PluginStepKind` commits `aborted` without telling the plugin, so a running command would
-    outlive its task. In process, an abort kills the command.
-  * **Long commands.** One `run` call is bounded by the step timeout. A command that outlasts
-    it would have to answer `pending` and be polled. That needs a process table in the plugin
-    that survives between calls and is lost on restart, and without abort it still cannot be
-    stopped.
-  * **The working directory.** `StepRunRequest` does not carry the run's working directory,
-    which relative `cwd` values resolve against.
+* `shell.exec` is served by `shell-plugin` through `bcode.workflow-step/v1`, like any other
+  plugin step:
+  * **Long commands.** A `run` call starts the command as a job named by the task's
+    idempotency key and waits for it, bounded; a command still running answers `pending`
+    with the job as its handle, and each later phase waits on it again. A repeated first call
+    (after a timed-out call) finds the running job instead of starting another.
+  * **Abort.** The contract's `abort` operation reaches the plugin for an aborted task that
+    called it before, and kills the job's process group. A call in flight when the abort is
+    requested is left at once, through the running phase's abort signal.
+  * **The working directory.** `StepRunRequest.working_directory` carries the run's
+    directory, which relative `cwd` values resolve against.
+  * **Restarts.** Jobs live in the daemon process. After a restart a handle is unknown and
+    the step answers `handle_unknown`: the engine fails the task as `interrupted` (the kind
+    is `unsafe`) or, for a step declared `idempotent`, starts it again.
 
-  Adding an `abort` operation and a `working_directory` field to the step contract would let
-  the step move. Both changes are additive.
+  A run whose plugin steps have no registered kind, because their plugin is disabled, is
+  refused at admission with `step_kind_unavailable`.
 * With `[plugins.config."bcode.workflow".webhook] enabled = true`, the host starts the loopback
   webhook listener (`bcode_workflow::webhook`, the `webhook` feature) once the engine is up,
   and stops it when the host stops: on deactivation, or when the plugin is disabled.

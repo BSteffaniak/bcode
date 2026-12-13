@@ -239,7 +239,6 @@ static-bundled-session-milestones-plugin = [
 static-bundled-shell-plugin = [
     "dep:bcode_shell_plugin",
     "bcode_shell_plugin/tui",
-    "bcode_workflow_plugin?/shell-step",
 ]
 static-bundled-skills-plugin = ["dep:bcode_skills_plugin"]
 static-bundled-tantivy-session-search-plugin = [

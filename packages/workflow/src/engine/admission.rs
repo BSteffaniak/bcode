@@ -9,10 +9,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bcode_workflow_models::{
-    AdmissionPolicy, CommitRecord, DefinitionRef, Diagnostic, EffectClass, IdempotencyKey,
-    LeaseState, RunId, RunParent, RunRecord, RunStatus, Schema, SignalDelivery, SignalKey,
-    SignalRecord, SignalState, Submission, SubmissionTarget, TaskError, TaskId, TaskRecord,
-    TaskState, Timestamp, Workflow,
+    AdmissionPolicy, Body, CommitRecord, DefinitionRef, Diagnostic, EffectClass, IdempotencyKey,
+    LeaseState, LoopStep, MapStep, RunId, RunParent, RunRecord, RunStatus, Schema, SignalDelivery,
+    SignalKey, SignalRecord, SignalState, Step, StepKind, Submission, SubmissionTarget, TaskError,
+    TaskId, TaskRecord, TaskState, Timestamp, Workflow,
 };
 use serde_json::{Value, json};
 
@@ -144,6 +144,41 @@ async fn resolve(
     }
 }
 
+/// Plugin steps, at any depth, whose kind no registered task kind provides: their plugin is
+/// disabled or missing, so a run would wait on them until it was enabled.
+fn unavailable_steps(core: &Core, steps: &[Step]) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for step in steps {
+        match &step.kind {
+            StepKind::Plugin(plugin) => {
+                let kind = format!("{}.{}", plugin.plugin, plugin.op);
+                if core.registry.get(&kind).is_none() {
+                    diagnostics.push(
+                        Diagnostic::error(
+                            "step_kind_unavailable",
+                            format!(
+                                "no enabled plugin provides the step kind {kind}; enable the \
+                                 plugin that contributes it"
+                            ),
+                        )
+                        .at_step(step.key.clone()),
+                    );
+                }
+            }
+            StepKind::Map(MapStep { body, .. }) | StepKind::Loop(LoopStep { body, .. }) => {
+                match body {
+                    Body::Step(step) => {
+                        diagnostics.extend(unavailable_steps(core, std::slice::from_ref(step)));
+                    }
+                    Body::Block(block) => diagnostics.extend(unavailable_steps(core, &block.steps)),
+                }
+            }
+            _ => {}
+        }
+    }
+    diagnostics
+}
+
 /// Validate a resolved submission and build its admission.
 fn build(
     core: &Core,
@@ -161,6 +196,7 @@ fn build(
         &submission.input,
         &submission.params,
     ));
+    diagnostics.extend(unavailable_steps(core, &workflow.steps));
     if !diagnostics.is_empty() {
         return Err(EngineError::Validation(diagnostics));
     }

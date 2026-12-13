@@ -7,7 +7,8 @@
 //!
 //! * [`STEP_INTERFACE_ID`]: step kinds run as `<namespace>.<op>` tasks. [`OP_DESCRIBE`] returns
 //!   a [`StepKindsDescription`]; [`OP_RUN_STEP`] runs one phase of one task and returns a
-//!   [`StepRunResponse`].
+//!   [`StepRunResponse`]; [`OP_ABORT_STEP`] tells the plugin that a task whose work may still
+//!   run was aborted.
 //! * [`TRIGGER_INTERFACE_ID`]: trigger kinds. [`OP_DESCRIBE`] returns a
 //!   [`TriggerKindsDescription`]; [`OP_POLL_TRIGGER`] asks for the events after a cursor and
 //!   returns a [`TriggerPollResponse`]. The plugin holds no durable state: the engine owns the
@@ -24,6 +25,8 @@
 //!
 //! * The interface identifier carries the contract version. Additive changes keep it.
 //! * Both sides tolerate unknown fields. Absent optional fields take their documented defaults.
+
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,6 +52,20 @@ pub const OP_RUN_STEP: &str = "run";
 /// Ask a trigger for its events after a cursor. Request [`TriggerPollRequest`], response
 /// [`TriggerPollResponse`].
 pub const OP_POLL_TRIGGER: &str = "poll";
+/// Stop the work of an aborted plugin step task.
+///
+/// Request [`StepAbortRequest`], response an empty object. The engine sends it, best effort, for an aborted task that called the plugin
+/// before, then ends the task as aborted whatever the answer: a plugin without the operation
+/// answers `unsupported_operation`, and one that cannot find the work answers success.
+pub const OP_ABORT_STEP: &str = "abort";
+
+/// The failure code a step answers a resumed phase with when its handle is unknown.
+///
+/// That is a [`StepRunResponse::Pending`] handle the plugin no longer knows, as when a restart
+/// lost the work the handle named. The engine reruns the step from its start when its effect class allows it (`pure` and
+/// `idempotent`) and otherwise fails the task as `interrupted`, never repeating an unsafe
+/// effect.
+pub const HANDLE_UNKNOWN_CODE: &str = "handle_unknown";
 
 /// The step kinds a plugin contributes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +141,34 @@ pub struct StepRunRequest {
     /// first phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<Value>,
+    /// The run's working directory, which relative paths in the step resolve against; absent
+    /// for a run started outside a workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<PathBuf>,
+}
+
+/// An aborted plugin step task whose work may still run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepAbortRequest {
+    /// The task kind, `<namespace>.<op>`.
+    pub kind: String,
+    /// The kind version the task was created for.
+    pub version: u32,
+    /// The run.
+    pub run_id: String,
+    /// The task.
+    pub task_id: String,
+    /// The step's path in its definition, when it executes one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_key: Option<String>,
+    /// The task's [`StepRunRequest::idempotency_key`].
+    pub idempotency_key: String,
+    /// The last [`StepRunResponse::Pending`] handle, when the task was waiting on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<Value>,
+    /// Why the task was aborted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// How one phase of a plugin step ended.
@@ -144,6 +189,9 @@ pub enum StepRunResponse {
         code: String,
         /// Human-readable description.
         message: String,
+        /// Structured detail, such as the output of a command that exited with failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<Value>,
     },
     /// The step's work continues outside the call. The engine commits `handle` durably, sleeps
     /// for `poll_after_ms`, and runs the next phase with `handle` as [`StepRunRequest::resume`].

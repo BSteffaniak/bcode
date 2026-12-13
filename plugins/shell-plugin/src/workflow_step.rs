@@ -1,8 +1,8 @@
-//! The `shell.exec` workflow step: run one shell command and capture its result.
+//! The `shell.exec` workflow step, served through `bcode.workflow-step/v1`: run one shell
+//! command and capture its result.
 //!
 //! A definition writes it as `kind = "shell.exec"` with a static `config`; scripts call it as
-//! `wf.step("shell.exec", input, { config })`. The task's input is the engine's plugin-step
-//! envelope, `{ "input": <step input>, "config": <config> }`.
+//! `wf.step("shell.exec", input, { config })`.
 //!
 //! # Configuration and input
 //!
@@ -22,46 +22,79 @@
 //! duration_ms }`. A failing exit fails the step with code `exit_status` and the same object
 //! as the error detail.
 //!
-//! # Effects
+//! # Execution
 //!
-//! The kind is `unsafe`: a command cut off by a crash is never rerun, and the step fails as
-//! `interrupted`. A step that is safe to repeat declares `effect = "idempotent"` and reruns
-//! instead. An abort kills the command.
+//! A `run` call starts the command as a job named by the task's idempotency key and waits for
+//! it, bounded. A command still running then answers `pending` with the job as its handle,
+//! and each later `run` call waits on it again, so no call stays open for the length of a long
+//! command. A call repeated with the same key, as after a timed-out call, finds the running
+//! job instead of starting another; a job's result is handed out once, and the next call
+//! starts the command again, as a retry does.
+//!
+//! `abort` kills the job's process group and refuses to start it again. Jobs live in this
+//! process: after a restart a handle is unknown, and the step answers `handle_unknown`, so
+//! the engine fails it as `interrupted` (the kind is `unsafe`) or, for a step declared
+//! `idempotent`, starts it again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
-use bcode_workflow::models::{EffectClass, TaskError};
-use bcode_workflow::{PhaseError, PhaseResult, RuntimeError, TaskKind, TaskRuntime};
+use bcode_workflow_models::contract::{
+    CONTRACT_VERSION, HANDLE_UNKNOWN_CODE, INVALID_CONFIG_CODE, OP_ABORT_STEP, OP_DESCRIBE,
+    OP_RUN_STEP, StepAbortRequest, StepKindDescriptor, StepKindsDescription, StepRunRequest,
+    StepRunResponse,
+};
+use bcode_workflow_models::{EffectClass, FailureClass};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 /// The task kind name of the step.
 pub const EXEC_KIND: &str = "shell.exec";
 
-/// The plugin whose enablement gates the step: the shell plugin's own id. A workflow host
-/// registers the step only while this plugin is enabled.
-pub const PLUGIN_ID: &str = "bcode.shell";
-
 /// Bytes of stdout and of stderr kept by default.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
-/// How often a running command checks for an abort request.
-const ABORT_POLL: Duration = Duration::from_millis(250);
+/// How long one `run` call waits for a command before answering `pending`.
+const CALL_WAIT: Duration = Duration::from_millis(1_000);
 
-/// The `shell.exec` task kind.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ExecKind;
+/// How soon the engine asks again about a running command, in milliseconds.
+const POLL_AFTER_MS: u64 = 250;
 
-/// The `shell.exec` task kind, ready to register.
-#[must_use]
-pub fn exec_kind() -> Arc<dyn TaskKind> {
-    Arc::new(ExecKind)
+/// How often a waiting call checks whether the command exited.
+const EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// How long a finished command's output readers may take to drain, for descendants that keep
+/// the pipes open.
+const DRAIN_WAIT: Duration = Duration::from_millis(500);
+
+/// Most jobs running at once.
+const MAX_JOBS: usize = 256;
+
+/// Aborted keys remembered, so a run call that raced its abort does not start the command.
+const MAX_ABORTED: usize = 1_024;
+
+/// A failed service call: a code and a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceFailure {
+    /// Stable code.
+    pub code: String,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl ServiceFailure {
+    fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -86,7 +119,7 @@ struct ExecInput {
 
 /// A fully resolved command.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Command {
+struct Resolved {
     line: String,
     cwd: PathBuf,
     env: BTreeMap<String, String>,
@@ -96,23 +129,36 @@ struct Command {
     transient_codes: Vec<i32>,
 }
 
-fn invalid(message: impl Into<String>) -> TaskError {
-    TaskError::terminal("invalid_config", message)
+fn failed(class: FailureClass, code: &str, message: impl Into<String>) -> StepRunResponse {
+    StepRunResponse::Failed {
+        class,
+        code: code.to_owned(),
+        message: message.into(),
+        detail: None,
+    }
 }
 
-/// Resolve the step envelope against the run's working directory.
-fn resolve(envelope: &Value, run_directory: Option<&Path>) -> Result<Command, TaskError> {
-    let config: ExecConfig = match envelope.get("config") {
-        None | Some(Value::Null) => ExecConfig::default(),
-        Some(config) => serde_json::from_value(config.clone())
+fn invalid(message: impl Into<String>) -> StepRunResponse {
+    failed(FailureClass::Terminal, INVALID_CONFIG_CODE, message)
+}
+
+/// Resolve the step's config and input against the run's working directory.
+fn resolve(
+    config: &Value,
+    input: &Value,
+    run_directory: Option<&Path>,
+) -> Result<Resolved, StepRunResponse> {
+    let config: ExecConfig = match config {
+        Value::Null => ExecConfig::default(),
+        config => serde_json::from_value(config.clone())
             .map_err(|error| invalid(format!("shell.exec config: {error}")))?,
     };
-    let input: ExecInput = match envelope.get("input") {
-        Some(input @ Value::Object(_)) => serde_json::from_value(input.clone())
+    let input: ExecInput = match input {
+        input @ Value::Object(_) => serde_json::from_value(input.clone())
             .map_err(|error| invalid(format!("shell.exec input: {error}")))?,
         _ => ExecInput::default(),
     };
-    let command = config
+    let line = config
         .command
         .or(input.command)
         .filter(|command| !command.trim().is_empty())
@@ -122,7 +168,8 @@ fn resolve(envelope: &Value, run_directory: Option<&Path>) -> Result<Command, Ta
         (Some(cwd), Some(base)) => base.join(cwd),
         (None, Some(base)) => base.to_owned(),
         (_, None) => {
-            return Err(TaskError::terminal(
+            return Err(failed(
+                FailureClass::Terminal,
                 "working_directory_required",
                 "shell.exec has no working directory: give the step an absolute `cwd`, or start \
                  the run from a workspace",
@@ -131,8 +178,8 @@ fn resolve(envelope: &Value, run_directory: Option<&Path>) -> Result<Command, Ta
     };
     let mut env = config.env;
     env.extend(input.env);
-    Ok(Command {
-        line: command,
+    Ok(Resolved {
+        line,
         cwd,
         env,
         stdin: input.stdin,
@@ -149,13 +196,13 @@ struct Captured {
     truncated: bool,
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> Captured {
-    let mut captured = Captured::default();
+fn capture(mut stream: impl Read, limit: usize, into: &Mutex<Captured>) {
     let mut buffer = [0_u8; 8192];
     loop {
-        match stream.read(&mut buffer).await {
-            Ok(0) | Err(_) => return captured,
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
             Ok(read) => {
+                let mut captured = into.lock().unwrap_or_else(PoisonError::into_inner);
                 let room = limit.saturating_sub(captured.bytes.len());
                 captured.bytes.extend_from_slice(&buffer[..read.min(room)]);
                 captured.truncated |= read > room;
@@ -164,17 +211,20 @@ async fn capture(mut stream: impl AsyncRead + Unpin, limit: usize) -> Captured {
     }
 }
 
-fn shell(command: &str) -> tokio::process::Command {
+fn shell(line: &str) -> Command {
     #[cfg(windows)]
     {
-        let mut shell = tokio::process::Command::new("cmd");
-        shell.arg("/C").arg(command);
+        let mut shell = Command::new("cmd");
+        shell.arg("/C").arg(line);
         shell
     }
     #[cfg(not(windows))]
     {
-        let mut shell = tokio::process::Command::new("bash");
-        shell.arg("-o").arg("pipefail").arg("-c").arg(command);
+        use std::os::unix::process::CommandExt as _;
+        let mut shell = Command::new("bash");
+        shell.arg("-o").arg("pipefail").arg("-c").arg(line);
+        // Its own process group, so an abort reaches what the command started.
+        shell.process_group(0);
         shell
     }
 }
@@ -190,116 +240,329 @@ const fn signal_name(_status: std::process::ExitStatus) -> Option<String> {
     None
 }
 
-/// How a command ended.
-#[derive(Debug)]
-enum Ended {
-    Exited(Value, bool, Option<i32>),
-    Aborted,
+/// One running command.
+struct Job {
+    child: Child,
+    command: Resolved,
+    stdout: Arc<Mutex<Captured>>,
+    stderr: Arc<Mutex<Captured>>,
+    readers: Vec<JoinHandle<()>>,
+    started: Instant,
 }
 
-async fn execute(command: &Command, runtime: &mut TaskRuntime) -> Result<Ended, TaskError> {
-    let started = Instant::now();
-    let mut process = shell(&command.line);
-    process
-        .current_dir(&command.cwd)
-        .envs(&command.env)
-        .stdin(if command.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+impl Job {
+    fn start(command: Resolved) -> Result<Self, StepRunResponse> {
+        let mut process = shell(&command.line);
+        process
+            .current_dir(&command.cwd)
+            .envs(&command.env)
+            .stdin(if command.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = process.spawn().map_err(|error| {
+            failed(
+                FailureClass::Terminal,
+                "spawn_failed",
+                format!(
+                    "cannot run `{}` in {}: {error}",
+                    command.line,
+                    command.cwd.display()
+                ),
+            )
+        })?;
+        if let (Some(text), Some(mut stdin)) = (command.stdin.clone(), child.stdin.take()) {
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+            });
+        }
+        let stdout = Arc::new(Mutex::new(Captured::default()));
+        let stderr = Arc::new(Mutex::new(Captured::default()));
+        let mut readers = Vec::new();
+        let limit = command.max_output_bytes;
+        if let Some(out) = child.stdout.take() {
+            let into = Arc::clone(&stdout);
+            readers.push(std::thread::spawn(move || capture(out, limit, &into)));
+        }
+        if let Some(err) = child.stderr.take() {
+            let into = Arc::clone(&stderr);
+            readers.push(std::thread::spawn(move || capture(err, limit, &into)));
+        }
+        Ok(Self {
+            child,
+            command,
+            stdout,
+            stderr,
+            readers,
+            started: Instant::now(),
         })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = process.spawn().map_err(|error| {
-        TaskError::terminal(
-            "spawn_failed",
-            format!(
-                "cannot run `{}` in {}: {error}",
-                command.line,
-                command.cwd.display()
-            ),
-        )
-    })?;
-    if let (Some(text), Some(mut stdin)) = (command.stdin.clone(), child.stdin.take()) {
-        tokio::spawn(async move {
-            let _ = stdin.write_all(text.as_bytes()).await;
-        });
     }
-    let stdout = child
-        .stdout
-        .take()
-        .map(|out| tokio::spawn(capture(out, command.max_output_bytes)));
-    let stderr = child
-        .stderr
-        .take()
-        .map(|err| tokio::spawn(capture(err, command.max_output_bytes)));
-    let status = loop {
-        tokio::select! {
-            status = child.wait() => break status,
-            () = tokio::time::sleep(ABORT_POLL) => {
-                if runtime.reload().await.is_ok() && runtime.record().abort_requested {
-                    let _ = child.kill().await;
-                    return Ok(Ended::Aborted);
+
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Ok(group) = i32::try_from(self.child.id()) {
+            // SAFETY: `kill` takes plain integers and only signals the process group that the
+            // command leads.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The step's answer for the exited command.
+    fn finish(mut self, status: std::process::ExitStatus) -> StepRunResponse {
+        let deadline = Instant::now() + DRAIN_WAIT;
+        for reader in std::mem::take(&mut self.readers) {
+            while !reader.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(EXIT_POLL);
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
+        let take = |captured: &Mutex<Captured>| {
+            let captured = captured.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                String::from_utf8_lossy(&captured.bytes).into_owned(),
+                captured.truncated,
+            )
+        };
+        let (stdout, stdout_truncated) = take(&self.stdout);
+        let (stderr, stderr_truncated) = take(&self.stderr);
+        let code = status.code();
+        let success = code.is_some_and(|code| self.command.success_codes.contains(&code));
+        let output = json!({
+            "exit_code": code,
+            "signal": signal_name(status),
+            "success": success,
+            "stdout": stdout,
+            "stderr": stderr,
+            "stdout_truncated": stdout_truncated,
+            "stderr_truncated": stderr_truncated,
+            "duration_ms": u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+        if success {
+            return StepRunResponse::Completed { output };
+        }
+        let message = code.map_or_else(
+            || "the command was killed by a signal".to_owned(),
+            |code| format!("the command exited with {code}"),
+        );
+        let class = if code.is_some_and(|code| self.command.transient_codes.contains(&code)) {
+            FailureClass::Transient
+        } else {
+            FailureClass::Terminal
+        };
+        StepRunResponse::Failed {
+            class,
+            code: "exit_status".to_owned(),
+            message,
+            detail: Some(output),
+        }
+    }
+}
+
+/// The commands `shell.exec` steps run in this process, by idempotency key.
+#[derive(Default)]
+pub struct Jobs {
+    state: Mutex<JobsState>,
+}
+
+impl std::fmt::Debug for Jobs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Jobs").finish_non_exhaustive()
+    }
+}
+
+#[derive(Default)]
+struct JobsState {
+    running: BTreeMap<String, Job>,
+    aborted: VecDeque<String>,
+}
+
+/// The process's jobs, shared by every call the plugin serves.
+static JOBS: LazyLock<Jobs> = LazyLock::new(Jobs::default);
+
+/// The process-wide job table the plugin serves from.
+#[must_use]
+pub fn jobs() -> &'static Jobs {
+    &JOBS
+}
+
+fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, ServiceFailure> {
+    let payload = if payload.is_empty() { b"{}" } else { payload };
+    serde_json::from_slice(payload)
+        .map_err(|error| ServiceFailure::new("invalid_request", error.to_string()))
+}
+
+fn encode<T: serde::Serialize>(value: &T) -> Result<Value, ServiceFailure> {
+    serde_json::to_value(value)
+        .map_err(|error| ServiceFailure::new("encode_failed", error.to_string()))
+}
+
+impl Jobs {
+    fn lock(&self) -> std::sync::MutexGuard<'_, JobsState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Answer one `bcode.workflow-step/v1` call.
+    ///
+    /// # Errors
+    ///
+    /// * [`ServiceFailure`] for an unknown operation or a request that cannot be decoded.
+    pub fn respond(&self, operation: &str, payload: &[u8]) -> Result<Value, ServiceFailure> {
+        match operation {
+            OP_DESCRIBE => encode(&describe()),
+            OP_RUN_STEP => encode(&self.run(&decode(payload)?)),
+            OP_ABORT_STEP => {
+                self.abort(&decode(payload)?);
+                Ok(json!({}))
+            }
+            other => Err(ServiceFailure::new(
+                "unsupported_operation",
+                format!("shell.exec does not support {other}"),
+            )),
+        }
+    }
+
+    /// Run one phase of a `shell.exec` task.
+    #[must_use]
+    pub fn run(&self, request: &StepRunRequest) -> StepRunResponse {
+        if request.kind != EXEC_KIND {
+            return invalid(format!("the shell plugin has no step {}", request.kind));
+        }
+        let key = request.idempotency_key.as_str();
+        if let Some(handle) = &request.resume {
+            let known = handle.get("job").and_then(Value::as_str) == Some(key)
+                && self.lock().running.contains_key(key);
+            if !known {
+                return failed(
+                    FailureClass::Ambiguous,
+                    HANDLE_UNKNOWN_CODE,
+                    "the command this step started is no longer known here, as after a restart",
+                );
+            }
+        } else if let Err(response) = self.start(request) {
+            return response;
+        }
+        self.wait(key, CALL_WAIT)
+    }
+
+    /// Start `request`'s command unless it runs already or its task was aborted.
+    fn start(&self, request: &StepRunRequest) -> Result<(), StepRunResponse> {
+        let key = &request.idempotency_key;
+        let mut state = self.lock();
+        if state.aborted.contains(key) {
+            return Err(failed(
+                FailureClass::Terminal,
+                "aborted",
+                "the step was aborted",
+            ));
+        }
+        if state.running.contains_key(key) {
+            return Ok(());
+        }
+        if state.running.len() >= MAX_JOBS {
+            return Err(failed(
+                FailureClass::Transient,
+                "busy",
+                format!("{MAX_JOBS} shell.exec commands are already running"),
+            ));
+        }
+        let command = resolve(
+            &request.config,
+            &request.input,
+            request.working_directory.as_deref(),
+        )?;
+        let job = Job::start(command)?;
+        state.running.insert(key.clone(), job);
+        drop(state);
+        Ok(())
+    }
+
+    /// Wait up to `budget` for `key`'s command, then answer with its result or `pending`.
+    fn wait(&self, key: &str, budget: Duration) -> StepRunResponse {
+        let deadline = Instant::now() + budget;
+        loop {
+            let mut state = self.lock();
+            let Some(job) = state.running.get_mut(key) else {
+                return failed(FailureClass::Terminal, "aborted", "the step was aborted");
+            };
+            match job.child.try_wait() {
+                Ok(Some(status)) => {
+                    let job = state.running.remove(key);
+                    drop(state);
+                    if let Some(job) = job {
+                        return job.finish(status);
+                    }
+                }
+                Ok(None) => drop(state),
+                Err(error) => {
+                    let job = state.running.remove(key);
+                    drop(state);
+                    if let Some(mut job) = job {
+                        job.kill();
+                    }
+                    return failed(FailureClass::Ambiguous, "wait_failed", error.to_string());
                 }
             }
+            if Instant::now() >= deadline {
+                return StepRunResponse::Pending {
+                    handle: json!({ "job": key }),
+                    poll_after_ms: POLL_AFTER_MS,
+                };
+            }
+            std::thread::sleep(EXIT_POLL);
         }
     }
-    .map_err(|error| TaskError::ambiguous("wait_failed", error.to_string()))?;
-    let collect = |handle: Option<tokio::task::JoinHandle<Captured>>| async move {
-        match handle {
-            Some(handle) => handle.await.unwrap_or_default(),
-            None => Captured::default(),
+
+    /// Kill an aborted task's command, and refuse to start it again.
+    pub fn abort(&self, request: &StepAbortRequest) {
+        let job = {
+            let mut state = self.lock();
+            if !state.aborted.contains(&request.idempotency_key) {
+                if state.aborted.len() >= MAX_ABORTED {
+                    state.aborted.pop_front();
+                }
+                state.aborted.push_back(request.idempotency_key.clone());
+            }
+            state.running.remove(&request.idempotency_key)
+        };
+        if let Some(mut job) = job {
+            job.kill();
         }
-    };
-    let stdout = collect(stdout).await;
-    let stderr = collect(stderr).await;
-    let code = status.code();
-    let success = code.is_some_and(|code| command.success_codes.contains(&code));
-    let output = json!({
-        "exit_code": code,
-        "signal": signal_name(status),
-        "success": success,
-        "stdout": String::from_utf8_lossy(&stdout.bytes),
-        "stderr": String::from_utf8_lossy(&stderr.bytes),
-        "stdout_truncated": stdout.truncated,
-        "stderr_truncated": stderr.truncated,
-        "duration_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-    });
-    Ok(Ended::Exited(output, success, code))
+    }
+
+    /// Whether `key`'s command is running.
+    #[must_use]
+    pub fn is_running(&self, key: &str) -> bool {
+        self.lock().running.contains_key(key)
+    }
 }
 
-#[async_trait]
-impl TaskKind for ExecKind {
-    fn name(&self) -> &'static str {
-        EXEC_KIND
-    }
-
-    fn effect(&self) -> EffectClass {
-        EffectClass::Unsafe
-    }
-
-    async fn run_phase(&self, runtime: &mut TaskRuntime) -> PhaseResult {
-        let command = resolve(runtime.input(), runtime.run().working_directory.as_deref())?;
-        if runtime.record().effect == EffectClass::Unsafe {
-            runtime.begin_effect("exec").await?;
-        }
-        match execute(&command, runtime).await? {
-            Ended::Aborted => Err(PhaseError::Runtime(RuntimeError::Stopped)),
-            Ended::Exited(output, true, _) => runtime.complete(output).await,
-            Ended::Exited(output, false, code) => {
-                let message = code.map_or_else(
-                    || "the command was killed by a signal".to_owned(),
-                    |code| format!("the command exited with {code}"),
-                );
-                let error = if code.is_some_and(|code| command.transient_codes.contains(&code)) {
-                    TaskError::transient("exit_status", message)
-                } else {
-                    TaskError::terminal("exit_status", message)
-                };
-                Err(error.with_detail(output).into())
-            }
-        }
+/// What the shell plugin contributes: the `shell.exec` kind.
+#[must_use]
+pub fn describe() -> StepKindsDescription {
+    StepKindsDescription {
+        contract_version: CONTRACT_VERSION,
+        kinds: vec![StepKindDescriptor {
+            namespace: "shell".to_owned(),
+            op: "exec".to_owned(),
+            version: 1,
+            effect: EffectClass::Unsafe,
+            description: Some(
+                "Run a shell command in the run's working directory and capture its output"
+                    .to_owned(),
+            ),
+            input: None,
+            config: None,
+            output: None,
+        }],
     }
 }
 

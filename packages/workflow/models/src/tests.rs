@@ -311,14 +311,22 @@ fn plugin_contracts_round_trip_and_tolerate_unknown_fields() {
         input: json!({"command": "true"}),
         config: Value::Null,
         resume: Some(json!({"pid": 7})),
+        working_directory: Some("/work".into()),
     };
     assert_eq!(round_trip(&request), request);
+    let older: StepRunRequest = serde_json::from_value(json!({
+        "kind": "shell.exec", "version": 1, "run_id": "r", "task_id": "t",
+        "idempotency_key": "r/t",
+    }))
+    .unwrap();
+    assert_eq!(older.working_directory, None, "the field is additive");
     for response in [
         StepRunResponse::Completed { output: json!(1) },
         StepRunResponse::Failed {
             class: FailureClass::Transient,
             code: "busy".into(),
             message: "try later".into(),
+            detail: Some(json!({"exit_code": 75})),
         },
         StepRunResponse::Pending {
             handle: json!("h"),
@@ -369,4 +377,21 @@ fn plugin_contracts_round_trip_and_tolerate_unknown_fields() {
         serde_json::from_value(json!({"language": "lua", "extensions": ["lua"]})).unwrap();
     assert_eq!(runtime.contract_version, CONTRACT_VERSION);
     assert_eq!(round_trip(&runtime), runtime);
+}
+
+#[test]
+fn step_abort_requests_round_trip() {
+    use crate::contract::StepAbortRequest;
+
+    let abort = StepAbortRequest {
+        kind: "shell.exec".into(),
+        version: 2,
+        run_id: "r".into(),
+        task_id: "t".into(),
+        step_key: None,
+        idempotency_key: "r/t".into(),
+        handle: Some(json!({"job": "r/t"})),
+        reason: Some("stop".into()),
+    };
+    assert_eq!(round_trip(&abort), abort);
 }

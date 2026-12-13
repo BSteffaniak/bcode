@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bcode_workflow_models::contract::{
-    OP_DESCRIBE, OP_POLL_TRIGGER, OP_RUN_STEP, RUNTIME_INTERFACE_ID, RuntimeDescription,
-    STEP_INTERFACE_ID, StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
+    HANDLE_UNKNOWN_CODE, OP_ABORT_STEP, OP_DESCRIBE, OP_POLL_TRIGGER, OP_RUN_STEP,
+    RUNTIME_INTERFACE_ID, RuntimeDescription, STEP_INTERFACE_ID, StepAbortRequest,
+    StepKindDescriptor, StepKindsDescription, StepRunRequest, StepRunResponse,
     TRIGGER_INTERFACE_ID, TriggerKindDescriptor, TriggerKindsDescription, TriggerPollRequest,
     TriggerPollResponse,
 };
 use bcode_workflow_models::{
-    Diagnostic, EffectClass, PluginStep, Schema, ScriptStep, Step, StepKind, Submission,
+    Diagnostic, EffectClass, PluginStep, Schema, ScriptStep, Step, StepKind, Submission, TaskId,
     TaskOutcome, Timestamp, TriggerBinding, TriggerEvent, Workflow,
 };
 use serde_json::{Value, json};
@@ -261,6 +262,135 @@ async fn plugin_steps_run_through_the_contract_and_resume_pending_work() {
         matches!(failed.terminal_outcome(), Some(TaskOutcome::Failed { .. })),
         "input outside the declared schema fails the step: {failed:?}"
     );
+}
+
+/// `job.<effect>` steps start a job and answer pending until it is lost (`lost` holds), when
+/// they answer [`HANDLE_UNKNOWN_CODE`] for its handle. Every request is recorded.
+#[derive(Default)]
+struct Jobs {
+    lost: std::sync::atomic::AtomicBool,
+    runs: Mutex<Vec<StepRunRequest>>,
+    aborts: Mutex<Vec<StepAbortRequest>>,
+}
+
+fn job_plugin(jobs: &Jobs, operation: &str, payload: Value) -> Value {
+    if operation == step_op(OP_DESCRIBE) {
+        let job = |op: &str, effect| StepKindDescriptor {
+            input: None,
+            ..descriptor("job", op, effect)
+        };
+        return serde_json::to_value(StepKindsDescription {
+            contract_version: 1,
+            kinds: vec![
+                job("unsafe", EffectClass::Unsafe),
+                job("idempotent", EffectClass::Idempotent),
+            ],
+        })
+        .unwrap();
+    }
+    if operation == step_op(OP_ABORT_STEP) {
+        jobs.aborts
+            .lock()
+            .unwrap()
+            .push(serde_json::from_value(payload).unwrap());
+        return json!({});
+    }
+    let request: StepRunRequest = serde_json::from_value(payload).unwrap();
+    jobs.runs.lock().unwrap().push(request.clone());
+    let response =
+        if request.resume.is_some() && jobs.lost.load(std::sync::atomic::Ordering::SeqCst) {
+            StepRunResponse::Failed {
+                class: bcode_workflow_models::FailureClass::Ambiguous,
+                code: HANDLE_UNKNOWN_CODE.into(),
+                message: "no such job".into(),
+                detail: None,
+            }
+        } else {
+            StepRunResponse::Pending {
+                handle: json!({ "job": request.idempotency_key }),
+                poll_after_ms: 50,
+            }
+        };
+    serde_json::to_value(response).unwrap()
+}
+
+#[tokio::test]
+async fn plugin_steps_get_the_run_directory_their_aborts_and_lost_work_by_effect() {
+    let jobs = Arc::new(Jobs::default());
+    let plugin = Arc::clone(&jobs);
+    let services: Arc<dyn PluginServices> = Arc::new(FakeServices::default().plugin(
+        "test.jobs",
+        &[STEP_INTERFACE_ID],
+        move |op, payload| Ok(job_plugin(&plugin, op, payload)),
+    ));
+    let contributions = collect_contributions(
+        &services,
+        &[],
+        TaskRegistry::with_builtins(),
+        TriggerKinds::with_builtins(),
+        ContributionOptions::default(),
+    )
+    .await;
+    let clock = ManualClock::new(Timestamp(1_000));
+    let (engine, storage) = engine(contributions, &clock);
+    let submit = |op: &str| {
+        let mut submission = Submission::new(
+            Workflow::new(op, vec![plugin_step("job", "job", op, "null")]),
+            Value::Null,
+        );
+        submission.working_directory = Some("/work/tree".into());
+        submission
+    };
+
+    // An aborted pending job is told to stop, with its handle.
+    let aborted = engine.submit(submit("unsafe")).await.unwrap().run;
+    engine.run_until_idle().await.unwrap();
+    assert_eq!(
+        jobs.runs.lock().unwrap()[0].working_directory.as_deref(),
+        Some(std::path::Path::new("/work/tree"))
+    );
+    engine
+        .abort_run(&aborted.id, Some("stop".into()))
+        .await
+        .unwrap();
+    engine.run_until_idle().await.unwrap();
+    let abort = jobs.aborts.lock().unwrap()[0].clone();
+    assert_eq!(
+        abort.idempotency_key,
+        format!("{}/{}", aborted.id, TaskId(2))
+    );
+    assert_eq!(abort.handle, Some(json!({ "job": abort.idempotency_key })));
+    assert_eq!(abort.reason.as_deref(), Some("owner cancelled"));
+
+    // Lost work: an unsafe job fails as interrupted, an idempotent one starts again.
+    let unsafe_run = engine.submit(submit("unsafe")).await.unwrap().run;
+    let idempotent_run = engine.submit(submit("idempotent")).await.unwrap().run;
+    engine.run_until_idle().await.unwrap();
+    jobs.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(50);
+    engine.run_until_idle().await.unwrap();
+    let job = |run: &bcode_workflow_models::RunRecord| {
+        let storage = Arc::clone(&storage);
+        let run = run.id.clone();
+        async move { storage.task(&run, TaskId(2)).await.unwrap().unwrap() }
+    };
+    match job(&unsafe_run).await.terminal_outcome() {
+        Some(TaskOutcome::Failed { error }) => {
+            assert_eq!(error.code, "interrupted");
+            assert_eq!(error.class, bcode_workflow_models::FailureClass::Ambiguous);
+        }
+        other => panic!("an unsafe step is not repeated: {other:?}"),
+    }
+    let idempotent = job(&idempotent_run).await;
+    assert!(idempotent.is_live(), "{idempotent:?}");
+    let restarted = jobs
+        .runs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| request.run_id == idempotent_run.id.as_str() && request.resume.is_none())
+        .count();
+    assert_eq!(restarted, 2, "the idempotent step started its job again");
 }
 
 /// Events queued per binding; the trigger answers each poll with what is queued after the

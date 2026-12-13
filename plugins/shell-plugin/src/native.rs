@@ -64,6 +64,16 @@ impl RustPlugin for ShellPlugin {
 }
 
 fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
+    if context.request.interface_id == bcode_workflow_models::contract::STEP_INTERFACE_ID {
+        return match crate::workflow_step::jobs()
+            .respond(&context.request.operation, &context.request.payload)
+        {
+            Ok(value) => ServiceResponse::json(&value).unwrap_or_else(|error| {
+                ServiceResponse::error("encode_failed", error.to_string())
+            }),
+            Err(failure) => ServiceResponse::error(failure.code, failure.message),
+        };
+    }
     if context.request.interface_id != TOOL_SERVICE_INTERFACE_ID {
         return ServiceResponse::error(
             "unsupported_interface",

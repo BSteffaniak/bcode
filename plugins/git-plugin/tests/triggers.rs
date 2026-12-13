@@ -236,12 +236,32 @@ impl PluginServices for Host {
     }
 }
 
+/// Stands in for the shell plugin's `shell.exec`, which the review examples' runs need
+/// registered to be admitted.
+struct ShellExec;
+
+#[async_trait]
+impl bcode_workflow::TaskKind for ShellExec {
+    fn name(&self) -> &'static str {
+        "shell.exec"
+    }
+
+    async fn run_phase(
+        &self,
+        runtime: &mut bcode_workflow::TaskRuntime,
+    ) -> bcode_workflow::PhaseResult {
+        runtime.complete(Value::Null).await
+    }
+}
+
 async fn engine(storage: Arc<dyn Storage>, plugin: &Arc<GitPlugin>) -> Engine {
     let services: Arc<dyn PluginServices> = Arc::new(Host(Arc::clone(plugin)));
+    let mut registry = TaskRegistry::with_builtins();
+    registry.register(Arc::new(ShellExec));
     let contributions = collect_contributions(
         &services,
         &[],
-        TaskRegistry::with_builtins(),
+        registry,
         TriggerKinds::with_builtins(),
         ContributionOptions {
             trigger_wait: Duration::from_millis(300),

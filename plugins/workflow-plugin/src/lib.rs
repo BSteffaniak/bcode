@@ -50,7 +50,7 @@ use crate::agent::sessions::{
 use crate::config::WorkflowConfig;
 use crate::host::{Autostart, HostOptions, HostStorage, WorkflowHost, process_owner};
 use crate::plugin_services::ApplicationPluginServices;
-use crate::registration::{Registrations, collect_registrations, linked_runtimes, linked_steps};
+use crate::registration::{Registrations, collect_registrations, linked_runtimes};
 
 pub use bcode_workflow_plugin_models as models;
 
@@ -92,7 +92,7 @@ fn daemon_sessions() -> Result<Arc<dyn AgentSessions>, String> {
 
 /// The daemon's enabled plugins as the engine reaches them: through the first daemon client
 /// that lists them. When none does, no plugin is enabled and a diagnostic says why.
-async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, BTreeSet<String>, Vec<Diagnostic>) {
+async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, Vec<Diagnostic>) {
     let mut failures = Vec::new();
     match daemon_clients() {
         Ok(clients) => {
@@ -100,8 +100,7 @@ async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, BTreeSet<String>,
                 match client.plugin_services().await {
                     Ok(listing) => {
                         let services = ApplicationPluginServices::new(client, listing);
-                        let enabled = services.enabled_plugins();
-                        return (Arc::new(services), enabled, Vec::new());
+                        return (Arc::new(services), Vec::new());
                     }
                     Err(error) => failures.push(error.to_string()),
                 }
@@ -120,18 +119,16 @@ async fn daemon_plugin_services() -> (Arc<dyn PluginServices>, BTreeSet<String>,
             failures.join("; ")
         ),
     );
-    (Arc::new(services), BTreeSet::new(), vec![diagnostic])
+    (Arc::new(services), vec![diagnostic])
 }
 
 /// What this process's engine runs: the base kinds and agent step over `sessions`, plus what
 /// the daemon's enabled plugins contribute.
 async fn hosted_registrations(sessions: Arc<dyn AgentSessions>) -> Registrations {
-    let (services, enabled, diagnostics) = daemon_plugin_services().await;
+    let (services, diagnostics) = daemon_plugin_services().await;
     collect_registrations(
         &services,
-        &enabled,
         sessions,
-        &linked_steps(),
         &linked_runtimes(),
         ContributionOptions::default(),
     )

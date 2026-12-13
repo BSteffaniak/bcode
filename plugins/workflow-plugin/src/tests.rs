@@ -21,7 +21,7 @@ use crate::config::WorkflowConfig;
 use crate::host::{
     Autostart, HostOptions, HostStorage, InProcessService, RegistrationsFactory, WorkflowHost,
 };
-use crate::registration::{collect_registrations, linked_runtimes, linked_steps};
+use crate::registration::{collect_registrations, linked_runtimes};
 
 /// The plugin that contributes [`TEMPLATE`] unless disabled.
 const TEMPLATE_PLUGIN: &str = "test.templates";
@@ -43,45 +43,40 @@ kind = "sleep"
 duration = "1ms"
 "#;
 
-/// Plugins as a daemon would list them: every plugin of a linked step or runtime is enabled
-/// unless named in `disabled`, and runtime plugins describe their runtimes. The
-/// [`TEMPLATE_PLUGIN`] contributes [`TEMPLATE`].
+/// The shell plugin's id.
+const SHELL_PLUGIN: &str = "bcode.shell";
+
+/// Plugins as a daemon would list them: the shell plugin, which serves `shell.exec` through
+/// the step contract, the plugins of the linked runtimes, and the [`TEMPLATE_PLUGIN`], which
+/// contributes [`TEMPLATE`], each enabled unless named in `disabled`.
 #[derive(Debug, Default)]
 struct LinkedPlugins {
     disabled: BTreeSet<String>,
 }
 
 impl LinkedPlugins {
-    fn enabled(&self) -> BTreeSet<String> {
-        linked_steps()
-            .into_iter()
-            .map(|step| step.plugin_id)
-            .chain(
-                linked_runtimes()
-                    .into_iter()
-                    .map(|runtime| runtime.plugin_id),
-            )
-            .chain(std::iter::once(TEMPLATE_PLUGIN.to_owned()))
-            .filter(|plugin| !self.disabled.contains(plugin))
-            .collect()
+    fn enabled(&self, plugin: &str) -> bool {
+        !self.disabled.contains(plugin)
     }
 }
 
 #[async_trait]
 impl bcode_workflow::PluginServices for LinkedPlugins {
     fn providers(&self, interface_id: &str) -> Vec<String> {
-        if interface_id == bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID {
-            return std::iter::once(TEMPLATE_PLUGIN.to_owned())
-                .filter(|plugin| !self.disabled.contains(plugin))
-                .collect();
-        }
-        if interface_id != bcode_workflow::models::contract::RUNTIME_INTERFACE_ID {
-            return Vec::new();
-        }
-        linked_runtimes()
+        let plugins = match interface_id {
+            bcode_workflow::models::contract::STEP_INTERFACE_ID => vec![SHELL_PLUGIN.to_owned()],
+            bcode_workflow::models::contract::RUNTIME_INTERFACE_ID => linked_runtimes()
+                .into_iter()
+                .map(|runtime| runtime.plugin_id)
+                .collect(),
+            bcode_workflow::models::contract::TEMPLATE_INTERFACE_ID => {
+                vec![TEMPLATE_PLUGIN.to_owned()]
+            }
+            _ => Vec::new(),
+        };
+        plugins
             .into_iter()
-            .map(|runtime| runtime.plugin_id)
-            .filter(|plugin| !self.disabled.contains(plugin))
+            .filter(|plugin| self.enabled(plugin))
             .collect()
     }
 
@@ -89,6 +84,9 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
         &self,
         call: bcode_workflow::PluginCall,
     ) -> Result<Value, bcode_workflow::PluginCallError> {
+        if !self.providers(&call.interface_id).contains(&call.plugin_id) {
+            return Err(bcode_workflow::PluginCallError::Unavailable(call.plugin_id));
+        }
         if call.plugin_id == TEMPLATE_PLUGIN {
             use bcode_workflow::models::Format;
             use bcode_workflow::models::contract::{TemplateDescriptor, TemplatesDescription};
@@ -100,6 +98,18 @@ impl bcode_workflow::PluginServices for LinkedPlugins {
                 }],
             })
             .expect("encode"));
+        }
+        if call.plugin_id == SHELL_PLUGIN {
+            let payload = serde_json::to_vec(&call.payload).expect("encode");
+            return tokio::task::spawn_blocking(move || {
+                bcode_shell_plugin::workflow_step::jobs().respond(&call.operation, &payload)
+            })
+            .await
+            .expect("join")
+            .map_err(|failure| bcode_workflow::PluginCallError::Service {
+                code: failure.code,
+                message: failure.message,
+            });
         }
         let runtime = linked_runtimes()
             .into_iter()
@@ -122,13 +132,10 @@ fn registrations(sessions: Arc<dyn AgentSessions>, disabled: &[&str]) -> Registr
     };
     Box::new(move || {
         Box::pin(async move {
-            let enabled = plugins.enabled();
             let services: Arc<dyn bcode_workflow::PluginServices> = Arc::new(plugins);
             collect_registrations(
                 &services,
-                &enabled,
                 sessions,
-                &linked_steps(),
                 &linked_runtimes(),
                 bcode_workflow::plugin::ContributionOptions::default(),
             )
@@ -408,7 +415,6 @@ kind = "agent"
 prompt = "Review the change."
 "#;
 
-#[cfg(feature = "shell-step")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_toml_workflow_runs_shell_and_agent_steps_to_completion() {
     let fixture = Fixture::new();
@@ -780,9 +786,8 @@ async fn client_of(host: &Arc<WorkflowHost>, fixture: &Fixture) -> Vec<String> {
         .collect()
 }
 
-#[cfg(feature = "shell-step")]
 #[tokio::test(flavor = "multi_thread")]
-async fn disabling_the_shell_plugin_disables_its_step_with_a_diagnostic() {
+async fn a_run_needing_a_disabled_plugins_step_is_refused_with_a_diagnostic() {
     let fixture = Fixture::new();
     fixture.definition(
         "build",
@@ -795,43 +800,88 @@ kind = "shell.exec"
 config = { command = "printf built" }
 "#,
     );
-    let host = fixture.host_with(
-        "daemon-a",
-        &[bcode_shell_plugin::workflow_step::PLUGIN_ID],
-        |_| {},
+    let host = fixture.host_with("daemon-a", &[SHELL_PLUGIN], |_| {});
+    let refused = client(&host)
+        .start(&fixture.start("build"))
+        .await
+        .expect_err("refused");
+    let message = refused.to_string();
+    assert!(
+        message.contains("shell.exec") && message.contains("no enabled plugin"),
+        "{message}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aborting_a_run_kills_its_running_shell_command() {
+    let fixture = Fixture::new();
+    let marker = fixture.workspace.join("finished");
+    fixture.definition(
+        "slow",
+        &format!(
+            r#"
+name = "slow"
+
+[[steps]]
+key = "build"
+kind = "shell.exec"
+config = {{ command = "sleep 20; touch {}" }}
+"#,
+            marker.display()
+        ),
+    );
+    let host = fixture.host("daemon-a");
     let client = client(&host);
-    let catalog = client
-        .catalog(&CatalogRequest {
-            workspace: Some(fixture.workspace.clone()),
+    let started = client.start(&fixture.start("slow")).await.expect("start");
+    let running = watch_until(&client, &started.run_id, |snapshot| {
+        snapshot.tasks.iter().any(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == "build")
+        })
+    })
+    .await;
+    assert_eq!(running.summary.status, RunStatus::Active);
+    let key = |snapshot: &RunSnapshot| {
+        snapshot
+            .tasks
+            .iter()
+            .find(|task| {
+                task.record
+                    .step_key
+                    .as_ref()
+                    .is_some_and(|key| key.as_str() == "build")
+            })
+            .map(|task| format!("{}/{}", started.run_id, task.record.id))
+            .expect("build task")
+    };
+    let job = key(&running);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !bcode_shell_plugin::workflow_step::jobs().is_running(&job) {
+        assert!(Instant::now() < deadline, "the command never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let aborted_at = Instant::now();
+    client
+        .abort(&AbortRequest {
+            target: AbortTarget::Run {
+                run: started.run_id.clone(),
+            },
+            reason: Some("stop".into()),
         })
         .await
-        .expect("catalog");
-    assert!(
-        catalog
-            .snapshot
-            .catalog
-            .diagnostics
-            .iter()
-            .any(|diagnostic| {
-                diagnostic.code == crate::registration::STEP_DISABLED
-                    && diagnostic.message.contains("shell.exec")
-                    && diagnostic.message.contains("bcode.shell")
-            }),
-        "{:?}",
-        catalog.snapshot.catalog.diagnostics
-    );
-    let started = client.start(&fixture.start("build")).await.expect("start");
-    let snapshot = watch_until(&client, &started.run_id, |snapshot| {
+        .expect("abort");
+    let ended = watch_until(&client, &started.run_id, |snapshot| {
         snapshot.summary.status.is_terminal()
     })
     .await;
-    assert_eq!(snapshot.summary.status, RunStatus::Failed);
-    let error = serde_json::to_string(&snapshot.error).expect("encode");
+    assert_eq!(ended.summary.status, RunStatus::Aborted);
     assert!(
-        error.contains(crate::registration::STEP_DISABLED),
-        "{error}"
+        aborted_at.elapsed() < Duration::from_secs(10),
+        "the abort did not wait for the command"
     );
+    assert!(!bcode_shell_plugin::workflow_step::jobs().is_running(&job));
 }
 
 #[cfg(feature = "js-runtime")]

@@ -29,7 +29,6 @@ bcode_plugin_sdk             = { workspace = true, features = ["tui"] }
 bcode_session_models         = { workspace = true }
 bcode_tool                   = { workspace = true }
 bcode_tui_components         = { workspace = true, optional = true, features = ["tool-card"] }
-bcode_shell_plugin           = { workspace = true, optional = true, features = ["workflow-step"] }
 bcode_workflow               = { workspace = true, features = ["webhook"] }
 bcode_workflow_js_plugin     = { workspace = true, optional = true }
 bcode_workflow_lua_plugin    = { workspace = true, optional = true }
@@ -55,9 +54,10 @@ tracing = { workspace = true }
 uuid    = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
-bmux_keyboard  = { workspace = true }
-bcode_workflow = { workspace = true, features = ["testing"] }
-tempfile       = { workspace = true }
+bmux_keyboard      = { workspace = true }
+bcode_shell_plugin = { workspace = true, features = ["workflow-step"] }
+bcode_workflow     = { workspace = true, features = ["testing"] }
+tempfile           = { workspace = true }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one
@@ -66,11 +66,9 @@ default          = []
 dynamic-backend  = []
 dynamic-frontend = []
 fail-on-warnings = []
-# Script runtimes and steps linked into the hosted engine. Each runs only while its plugin is
-# enabled; the bundle selects a feature when it bundles the plugin.
+# Script runtimes linked into the hosted engine. Each runs only while its plugin is enabled;
+# the bundle selects a feature when it bundles the plugin.
 js-runtime  = ["dep:bcode_workflow_js_plugin"]
 lua-runtime = ["dep:bcode_workflow_lua_plugin"]
-# The `shell.exec` step kind, from the shell plugin.
-shell-step = ["dep:bcode_shell_plugin"]
 # `/workflows` and the transcript's run cards.
 tui = ["dep:bcode_tui_components", "dep:bmux_tui"]

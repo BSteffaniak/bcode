@@ -553,6 +553,7 @@ fn failed(class: FailureClass, code: &str, message: impl Into<String>) -> StepRu
         class,
         code: code.to_owned(),
         message: message.into(),
+        detail: None,
     }
 }
 
