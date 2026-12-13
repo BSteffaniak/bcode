@@ -12,6 +12,7 @@ version     = { workspace = true }
 
 [dependencies]
 async-trait                 = { workspace = true }
+axum                        = { workspace = true, optional = true, features = ["http1", "json", "tokio"] }
 bcode_workflow_models       = { workspace = true }
 cel                         = { workspace = true }
 chrono                      = { workspace = true }
@@ -36,7 +37,7 @@ yaml_serde                  = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 tempfile = { workspace = true }
-tokio    = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio    = { workspace = true, features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
 
 [features]
 default          = []
@@ -44,3 +45,5 @@ fail-on-warnings = []
 # Test support for components built on the engine: reopenable stores, crash injection and the
 # script runtime conformance suite.
 testing = ["dep:tempfile"]
+# The opt-in loopback webhook listener for `signal` bindings, which the workflow host starts.
+webhook = ["dep:axum", "tokio/net"]

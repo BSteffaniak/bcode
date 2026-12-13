@@ -33,6 +33,8 @@
 //! * [`trigger`]: the trigger contract, its supervisor and the `manual`, `cron` and `signal`
 //!   kinds.
 //! * [`script`]: script workflows, the [`ScriptRuntime`] boundary and the `bcode.script` kind.
+//! * `webhook` (feature `webhook`): the opt-in loopback webhook listener for `signal`
+//!   bindings.
 //! * [`plugin`]: step kinds, trigger kinds and script runtimes contributed by plugins, and
 //!   [`collect_contributions`], which turns enabled plugins' contributions into the registries.
 
@@ -57,6 +59,8 @@ pub mod testing;
 pub mod trigger;
 pub mod validate;
 pub mod watch;
+#[cfg(feature = "webhook")]
+pub mod webhook;
 
 pub use bcode_workflow_models as models;
 
