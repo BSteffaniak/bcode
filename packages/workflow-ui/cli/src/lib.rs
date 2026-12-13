@@ -139,7 +139,11 @@ pub struct Output {
 #[derive(Debug, Subcommand)]
 pub enum WorkflowsCommand {
     /// Open the interactive UI (the default).
-    Ui,
+    Ui {
+        /// Open at this catalog entry's launch form, or at this run.
+        #[arg(value_name = "WORKFLOW|RUN")]
+        target: Option<String>,
+    },
     /// List the definitions in the catalog.
     List {
         /// Output.

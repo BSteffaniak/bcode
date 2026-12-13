@@ -453,5 +453,12 @@ async fn list_inspect_watch_and_validate_print_what_the_host_has() {
 fn the_ui_is_the_default_command() {
     let args = WorkflowsArgs::try_parse_from(["bcode-workflows"]).unwrap();
     assert!(args.command.is_none());
-    assert!(matches!(parse(&["ui"]), WorkflowsCommand::Ui));
+    assert!(matches!(
+        parse(&["ui"]),
+        WorkflowsCommand::Ui { target: None }
+    ));
+    assert!(matches!(
+        parse(&["ui", "review"]),
+        WorkflowsCommand::Ui { target: Some(target) } if target == "review"
+    ));
 }

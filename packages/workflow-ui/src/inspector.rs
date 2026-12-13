@@ -5,14 +5,15 @@
 
 use bcode_workflow_models::{RunId, RunStatus, Schema, StepKey, TaskOutcome, TaskState, Timestamp};
 use bcode_workflow_ui_models::{
-    AbortTarget, GateKind, RetryTarget, RunSnapshot, SignalTarget, TaskDetail, TaskTarget,
+    AbortTarget, GateKind, RetryTarget, RunSnapshot, SessionRole, SignalTarget, TaskDetail,
+    TaskTarget,
 };
 use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::graph::Selection;
-use crate::state::{Area, Author, Catalog, Runs};
+use crate::state::{Area, Author, Catalog, Glance, Runs};
 use crate::styles::{Styles, readiness_glyph, run_glyph, status_glyph};
 
 /// Rows of a JSON value shown at most, so a huge value cannot stall a frame.
@@ -74,6 +75,9 @@ pub const fn tabs(area: Area) -> &'static [&'static str] {
 
 /// Index of the Signals tab in [`tabs`] of [`Area::Runs`].
 pub const SIGNALS_TAB: usize = 3;
+
+/// Index of the Session tab in [`tabs`] of [`Area::Runs`].
+pub const SESSION_TAB: usize = 4;
 
 /// Everything rows are built from.
 pub struct InspectorContext<'a> {
@@ -347,16 +351,61 @@ fn runs(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
             None => b.muted("Select a step that has run."),
         },
         3 => signals(snapshot, selection.as_ref().map(Selection::key), b),
-        4 => match task.and_then(|task| task.child_session.clone()) {
+        SESSION_TAB => match task.and_then(|task| task.child_session.clone()) {
             Some(session) => {
                 b.field("session", session.clone());
-                b.blank();
                 b.action("Open the session", RowAction::OpenSession(session.clone()));
-                b.action("Copy the session id", RowAction::Copy(session));
+                b.action("Copy the session id", RowAction::Copy(session.clone()));
+                b.blank();
+                glance_rows(&context.runs.glance, &session, b);
             }
             None => b.muted("This step runs no session."),
         },
         _ => lineage(open, snapshot, node.map(|n| &n.step_key), b),
+    }
+}
+
+/// The latest glance at `session`: its activity and latest messages, oldest first.
+fn glance_rows(glance: &Glance, session: &str, b: &mut Builder<'_>) {
+    let latest = glance
+        .latest
+        .as_ref()
+        .filter(|_| glance.session.as_deref() == Some(session));
+    match latest {
+        None => b.muted("Reading the session…"),
+        Some(Err(error)) => b.line(Line::from_spans(vec![Span::styled(
+            format!("The session cannot be read: {error}"),
+            b.styles.error(),
+        )])),
+        Some(Ok(glance)) => {
+            b.field("now", glance.activity.label());
+            if glance.messages.is_empty() {
+                b.muted("No messages yet.");
+                return;
+            }
+            b.blank();
+            b.heading("Latest messages");
+            for message in &glance.messages {
+                let who = match message.role {
+                    SessionRole::User => "prompt",
+                    SessionRole::Assistant => "agent",
+                    SessionRole::Tool => "tool",
+                };
+                let mut lines = message.text.lines();
+                let first = lines.next().unwrap_or_default();
+                let mut spans = vec![
+                    Span::styled(format!("{who} › "), b.styles.muted()),
+                    Span::styled(first.to_owned(), b.styles.text()),
+                ];
+                if message.streaming {
+                    spans.push(Span::styled(" …", b.styles.accent()));
+                }
+                b.line(Line::from_spans(spans));
+                for line in lines {
+                    b.text(format!("  {line}"));
+                }
+            }
+        }
     }
 }
 

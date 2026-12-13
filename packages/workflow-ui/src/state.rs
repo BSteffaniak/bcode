@@ -4,7 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use bcode_workflow_models::{CatalogEntry, RunGraph, RunId, Severity, StepKey, Workflow};
-use bcode_workflow_ui_models::{CatalogSnapshot, RunList, RunSnapshot, RunSummary, SignalTarget};
+use bcode_workflow_ui_models::{
+    CatalogSnapshot, RunList, RunSnapshot, RunSummary, SessionGlance, SignalTarget,
+};
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui_components::plane::{ConnectorFlow, PlaneEditor, PlaneEditorConfig};
 use bmux_tui_components::selectable_list::SelectableListState;
@@ -315,6 +317,19 @@ pub struct Runs {
     pub cursor: ListCursor,
     /// The run on the plane.
     pub open: Option<RunView>,
+    /// The latest glance at the selected agent step's session.
+    pub glance: Glance,
+}
+
+/// The Session tab's view of an agent step's session, refreshed while the tab shows it.
+#[derive(Debug, Default)]
+pub struct Glance {
+    /// The session glanced at.
+    pub session: Option<String>,
+    /// The latest answer, or why there is none.
+    pub latest: Option<Result<SessionGlance, String>>,
+    /// A request is on its way.
+    pub in_flight: bool,
 }
 
 impl Runs {

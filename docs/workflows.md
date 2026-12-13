@@ -555,8 +555,10 @@ bcode workflows                             # the interactive UI
 ### In the terminal UI: `/workflows`
 
 `/workflows` (or **Workflows: Open** in the command palette) opens the workflow UI over the
-whole chat screen; `/workflows <run-id>` opens it at that run. It has three areas, switched
-with `1`, `2`, `3` or `[`/`]`:
+whole chat screen. `/workflows <name>` opens it at the launch form of that catalog entry, and
+`/workflows <run-id>` at that run; the composer completes the argument with catalog entries,
+the workflows of recent runs and recent run ids. It has three areas, switched with `1`, `2`,
+`3` or `[`/`]`:
 
 * **Discover:** the catalog seen from the session's working directory, with each entry's
   outline and diagnostics. `r` opens the launch form, built from the definition's input
@@ -565,8 +567,10 @@ with `1`, `2`, `3` or `[`/`]`:
 * **Runs:** the run list and the live run graph. The graph grows as tasks appear; `map` and
   `loop` steps form clusters (`space` folds one). The inspector beside the graph has an
   overview, input and output, attempts, signals and gates (`a` approve, `d` deny, `i`
-  answer), the agent step's session, and the definition and lineage. `o` opens the selected
-  agent step's session in bcode's chat view.
+  answer), the agent step's session, and the definition and lineage. The Session tab shows
+  what the session is doing and its latest messages, refreshed while the tab is open. `o`
+  opens the selected agent step's session in bcode's chat view; leaving the chat with bcode's
+  exit key (`ctrl+d` by default) returns to `/workflows` where you left it.
 * **Author:** the same graph as an editor; `ctrl+s` saves the definition.
 
 `y` copies the selection's id. `q` or `esc` closes the UI. Every key is an action in a
@@ -591,13 +595,16 @@ running for the current state and configuration scope. It takes the same subcomm
 
 ```sh
 bcode-workflows                     # the UI, full screen
+bcode-workflows ui review           # the UI, at the launch form of `review`
 bcode-workflows list
 bcode-workflows run review --wait --json
 bcode-workflows watch <run>
 ```
 
 In the standalone UI (and in `bcode workflows`), `o` opens an agent step's session with
-`bcode tui <session>` on the same terminal and returns to the workflows when it exits.
+`bcode tui <session>` on the same terminal and returns to the workflows when it exits. Both
+present bcode's theme: `[tui.theme]` under the palette and profile chosen in bcode's
+appearance picker, followed as they change.
 
 ### Agent tools
 

@@ -276,7 +276,7 @@ pub async fn execute(
     err: &mut (dyn Write + Send),
 ) -> Outcome {
     match Box::pin(command_outcome(
-        command.unwrap_or(WorkflowsCommand::Ui),
+        command.unwrap_or(WorkflowsCommand::Ui { target: None }),
         host,
         out,
         err,
@@ -299,12 +299,13 @@ async fn command_outcome(
     err: &mut (dyn Write + Send),
 ) -> Result<Outcome> {
     match command {
-        WorkflowsCommand::Ui => {
+        WorkflowsCommand::Ui { target } => {
             let handoff = host.take_handoff();
             let ui_host: Arc<dyn WorkflowUiHost> = host;
             Box::pin(bcode_workflow_ui::run(RunOptions {
                 host: ui_host,
                 ui: UiOptions::default(),
+                target,
                 handoff,
             }))
             .await

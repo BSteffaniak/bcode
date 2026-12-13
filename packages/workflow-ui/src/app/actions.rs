@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, StepKey, outline};
 use bcode_workflow_ui_models::{
-    AbortTarget, GateKind, RetryTarget, SignalTarget, StartRun, TaskTarget, approval_value,
+    AbortTarget, GateKind, RetryTarget, SessionGlance, SignalTarget, StartRun, TaskTarget,
+    approval_value,
 };
 
 use super::WorkflowUi;
@@ -16,6 +17,9 @@ use crate::graph::Selection;
 use crate::host::{HostError, HostFuture};
 use crate::inspector::{self, InspectorContext, Row, RowAction};
 use crate::state::{Area, Modal, Pane};
+
+/// How long the Session tab waits between glances at a session.
+const GLANCE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// A finished host action.
 #[derive(Debug)]
@@ -40,6 +44,13 @@ pub enum Completion {
     Retried(Result<RunId, HostError>),
     /// The edited definition was saved.
     Saved(Result<PathBuf, HostError>),
+    /// A glance at a session arrived.
+    Glanced {
+        /// The session.
+        session: String,
+        /// The glance.
+        result: Result<SessionGlance, HostError>,
+    },
 }
 
 impl WorkflowUi {
@@ -59,6 +70,13 @@ impl WorkflowUi {
 
     pub(super) fn complete(&mut self, completion: Completion, now: Instant) {
         match completion {
+            Completion::Glanced { session, result } => {
+                let glance = &mut self.runs.glance;
+                glance.in_flight = false;
+                if glance.session.as_deref() == Some(session.as_str()) {
+                    glance.latest = Some(result.map_err(|error| error.message));
+                }
+            }
             Completion::Started { definition, result } => match result {
                 Ok(run) => {
                     if matches!(self.modal, Some(Modal::Launch { .. })) {
@@ -191,6 +209,52 @@ impl WorkflowUi {
                 }
             }
         }
+    }
+
+    /// The session the Session tab shows: the selected agent step's, while that tab is open.
+    pub(super) fn shown_session(&self) -> Option<String> {
+        if self.area != Area::Runs
+            || self.inspector.tabs[self.area.index()] != inspector::SESSION_TAB
+        {
+            return None;
+        }
+        let open = self.runs.open.as_ref()?;
+        let snapshot = open.live.snapshot()?;
+        let Some(Selection::Node(key)) = open.graph.selection() else {
+            return None;
+        };
+        let task = open.graph.model().node(key)?.task?;
+        snapshot.task(task)?.child_session.clone()
+    }
+
+    /// Keep the Session tab's glance fresh: ask at once for a newly shown session, then again
+    /// [`GLANCE_INTERVAL`] after each answer while the tab shows it. One request at a time.
+    pub(super) fn refresh_glance(&mut self) {
+        let Some(session) = self.shown_session() else {
+            return;
+        };
+        let glance = &mut self.runs.glance;
+        if glance.in_flight {
+            return;
+        }
+        let fresh = glance.session.as_deref() != Some(session.as_str());
+        if fresh {
+            glance.session = Some(session.clone());
+            glance.latest = None;
+        }
+        glance.in_flight = true;
+        let host = self.host.clone();
+        let asked = session.clone();
+        let future: HostFuture<SessionGlance> = Box::pin(async move {
+            if !fresh {
+                tokio::time::sleep(GLANCE_INTERVAL).await;
+            }
+            host.session_glance(asked).await
+        });
+        self.spawn(future, move |result| Completion::Glanced {
+            session,
+            result,
+        });
     }
 
     /// The inspector rows as shown.

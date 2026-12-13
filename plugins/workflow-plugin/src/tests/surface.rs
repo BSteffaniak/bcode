@@ -8,6 +8,7 @@ use bcode_plugin_sdk::tui::{
     PluginTask, PluginTuiAction, PluginTuiHost, PluginTuiHostError, PluginTuiSurface,
 };
 use bcode_workflow_ui::keymap::Action;
+use bcode_workflow_ui::state::{Area, Modal};
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
@@ -54,7 +55,7 @@ impl PluginTuiHost for FakeBcode {
 fn surface(
     fixture: &Fixture,
     host: &Arc<crate::host::WorkflowHost>,
-    run: Option<&str>,
+    target: Option<&str>,
 ) -> (WorkflowSurface, Arc<SurfaceHost>) {
     let service = ServiceHost::new(
         bcode_workflow_ui_client::WorkflowClient::new(Arc::new(InProcessService::new(Arc::clone(
@@ -67,13 +68,7 @@ fn surface(
         tokio::runtime::Handle::current(),
     );
     let host = Arc::new(SurfaceHost::new(service));
-    (
-        WorkflowSurface::new(
-            Arc::clone(&host),
-            run.map(bcode_workflow_ui::models::RunId::new),
-        ),
-        host,
-    )
+    (WorkflowSurface::new(Arc::clone(&host), target), host)
 }
 
 /// Render `surface` at 120×32 and return its rows.
@@ -165,7 +160,15 @@ fn the_slash_command_opens_the_surface_at_the_named_run() {
         vec![bcode_command::CommandEffect::OpenPluginSurface {
             surface_kind: "workflows".into(),
             instance_id: "workflows".into(),
-            options: json!({ "run": "run-7" }),
+            options: json!({ "target": "run-7" }),
+        }]
+    );
+    assert_eq!(
+        invoke(json!({ "arguments": "review" })),
+        vec![bcode_command::CommandEffect::OpenPluginSurface {
+            surface_kind: "workflows".into(),
+            instance_id: "workflows".into(),
+            options: json!({ "target": "review" }),
         }]
     );
     assert_eq!(
@@ -210,12 +213,19 @@ async fn the_surface_shows_the_catalog_and_follows_a_run_to_its_session() {
     bcode_workflow_ui::WorkflowUiHost::open_session(&*surface_host, session.to_string())
         .await
         .expect("accepted");
+    let shown = (view.ui().area(), view.ui().open_run_id().cloned());
     assert_eq!(
         view.poll(&bcode),
         PluginTuiAction::OpenSession {
             session_id: session
         }
     );
+    // bcode keeps the surface while the session is open and hands it back when the user
+    // leaves the session: the UI is where it was.
+    view.session_navigation_finished(session, Ok(()));
+    let text = screen(&mut view, &bcode);
+    assert!(text.contains("review"), "{text}");
+    assert_eq!((view.ui().area(), view.ui().open_run_id().cloned()), shown);
     let refused =
         bcode_workflow_ui::WorkflowUiHost::open_session(&*surface_host, "not-a-session".into())
             .await;
@@ -234,6 +244,45 @@ async fn the_surface_shows_the_catalog_and_follows_a_run_to_its_session() {
     );
     let quit = view.handle_event_result(&Event::Key(KeyStroke::simple(KeyCode::Char('q'))), &bcode);
     assert!(matches!(quit.action, PluginTuiAction::Close { .. }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_name_opens_its_launch_form_and_a_run_id_its_run() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let bcode = FakeBcode::default();
+
+    let (mut launch, _) = surface(&fixture, &host, Some("review"));
+    screen_until(&mut launch, &bcode, |text| text.contains("Run review")).await;
+    assert_eq!(launch.ui().area(), Area::Discover);
+    assert!(matches!(
+        launch.ui().modal(),
+        Some(Modal::Launch { definition, .. }) if definition == "review"
+    ));
+
+    let run = client(&host)
+        .start(&fixture.start("review"))
+        .await
+        .expect("start")
+        .run_id;
+    let (opened, _) = surface(&fixture, &host, Some(run.as_str()));
+    assert_eq!(opened.ui().area(), Area::Runs);
+    assert_eq!(opened.ui().open_run_id(), Some(&run));
+    assert!(opened.ui().modal().is_none());
+
+    // A name that is neither a catalog entry nor a listed run says so.
+    let (mut unknown, _) = surface(&fixture, &host, Some("nothing-here"));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while unknown.ui().toast().is_none() {
+        let _ = unknown.poll(&bcode);
+        assert!(Instant::now() < deadline, "the target never resolved");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let toast = unknown.ui().toast().expect("a message");
+    assert!(toast.error, "{toast:?}");
+    assert!(toast.text.contains("nothing-here"), "{toast:?}");
+    assert!(unknown.ui().open_run_id().is_none());
 }
 
 #[test]

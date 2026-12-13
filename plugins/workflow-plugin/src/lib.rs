@@ -16,7 +16,7 @@
 //!   `workflow.context`, `workflow.signal`);
 //! * `bcode workflows`, the command line over the service;
 //! * `/workflows` (with the `tui` feature): the workflow UI as a bcode surface, and run cards
-//!   in the transcript ([`tui`]).
+//!   in the transcript ([`tui`]); its argument completes in the composer ([`completion`]).
 //!
 //! The server only routes service calls here; it holds no workflow logic. Disabling the
 //! plugin removes workflows and nothing else: runs stay in the store, and a daemon with the
@@ -24,7 +24,9 @@
 
 pub mod agent;
 mod cli;
+pub mod completion;
 pub mod config;
+pub mod glance;
 pub mod host;
 pub mod plugin_services;
 pub mod registration;
@@ -253,6 +255,9 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         if context.request.interface_id == bcode_command::COMMAND_INTERFACE_ID {
             return invoke_command(&context.request);
         }
+        if context.request.interface_id == bcode_plugin_sdk::composer::COMPOSER_INTERFACE_ID {
+            return complete(self.host().as_deref(), &context);
+        }
         if context.request.interface_id != WORKFLOW_SERVICE_INTERFACE_ID {
             return ServiceResponse::error(
                 "unsupported_interface",
@@ -265,6 +270,9 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
                 "the workflow engine is not hosted in this process",
             );
         };
+        if context.request.operation == bcode_workflow_plugin_models::op::SESSION_GLANCE {
+            return session_glance(&host, &context.request);
+        }
         match host.call(&context.request.operation, &context.request.payload) {
             Ok(payload) => ServiceResponse::ok(payload),
             Err(failure) => ServiceResponse::error(failure.code, failure.message),
@@ -278,14 +286,20 @@ pub const OPEN_COMMAND: &str = "workflows.open";
 /// The surface it opens.
 pub const SURFACE_KIND: &str = "workflows";
 
-/// The `/workflows` command: opens the workflow UI, at the run its argument names.
+/// Surface option naming a catalog entry to launch or a run to open.
+pub const TARGET_OPTION: &str = "target";
+
+/// The `/workflows` command: opens the workflow UI, at the launch form of the catalog entry
+/// or the run its argument names.
 #[must_use]
 pub fn open_command() -> bcode_command::CommandContribution {
     bcode_command::CommandContribution {
         id: OPEN_COMMAND.into(),
         title: "Workflows: Open".into(),
         description: Some(
-            "Discover, start and watch workflows; `/workflows <run-id>` opens a run".into(),
+            "Discover, start and watch workflows; a workflow name opens its launch form, a \
+             run id its run"
+                .into(),
         ),
         category: Some("workflow".into()),
         surfaces: BTreeSet::from([
@@ -296,7 +310,12 @@ pub fn open_command() -> bcode_command::CommandContribution {
             name: "workflows".into(),
             aliases: BTreeSet::new(),
         }),
-        arguments: Vec::new(),
+        arguments: vec![bcode_command::CommandArgumentContribution {
+            name: "target".into(),
+            kind: bcode_command::CommandArgumentKind::String,
+            required: false,
+            description: Some("A workflow name or a run id".into()),
+        }],
         session: bcode_command::CommandSessionRequirement::Optional,
         execution: bcode_command::CommandExecution::Normal,
         owner: bcode_command::CommandOwner::Plugin {
@@ -309,7 +328,8 @@ pub fn open_command() -> bcode_command::CommandContribution {
     }
 }
 
-/// Answer `/workflows`: open the workflow surface, at the run named by its argument.
+/// Answer `/workflows`: open the workflow surface, at the catalog entry or run its argument
+/// names.
 fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
     if request.operation != bcode_command::OP_INVOKE_COMMAND {
         return ServiceResponse::error("unsupported_operation", "unsupported workflow command");
@@ -320,14 +340,14 @@ fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
     if request.command_id != OPEN_COMMAND {
         return ServiceResponse::error("unknown_command", "unknown workflow command");
     }
-    let run = request
-        .args
-        .get("arguments")
+    let target = ["arguments", "target"]
+        .iter()
+        .find_map(|name| request.args.get(*name))
         .map(|text| text.trim())
         .filter(|text| !text.is_empty());
-    let options = run.map_or_else(
+    let options = target.map_or_else(
         || serde_json::json!({}),
-        |run| serde_json::json!({ "run": run }),
+        |target| serde_json::json!({ TARGET_OPTION: target }),
     );
     ServiceResponse::json(&bcode_command::InvokeCommandResponse {
         success: true,
@@ -342,6 +362,54 @@ fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
         }],
     })
     .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
+}
+
+/// Answer a glance at an agent step's session, read through this process's daemon clients.
+fn session_glance(host: &WorkflowHost, request: &ServiceRequest) -> ServiceResponse {
+    let Ok(request) = request.payload_json::<bcode_workflow_plugin_models::SessionGlanceRequest>()
+    else {
+        return ServiceResponse::error(error::INVALID_REQUEST, "invalid session glance request");
+    };
+    let clients = match daemon_clients() {
+        Ok(clients) => clients,
+        Err(message) => return ServiceResponse::error(error::UNAVAILABLE, message),
+    };
+    let mut failures = Vec::new();
+    for client in clients {
+        let session = request.session.clone();
+        match host.run_blocking(async move { glance::read(&client, &session).await }) {
+            Ok(Ok(glance)) => {
+                return ServiceResponse::json(&glance).unwrap_or_else(|failure| {
+                    ServiceResponse::error(error::FAILED, failure.to_string())
+                });
+            }
+            Ok(Err(message)) => failures.push(message),
+            Err(failure) => return ServiceResponse::error(failure.code, failure.message),
+        }
+    }
+    ServiceResponse::error(error::NOT_FOUND, failures.join("; "))
+}
+
+/// Answer a composer search for `/workflows <target>`.
+fn complete(host: Option<&WorkflowHost>, context: &NativeServiceContext) -> ServiceResponse {
+    use bcode_plugin_sdk::composer::{ComposerSearchRequest, OP_COMPOSER_SEARCH};
+    let request = &context.request;
+    if request.operation != OP_COMPOSER_SEARCH {
+        return ServiceResponse::error("unsupported_operation", "unsupported composer operation");
+    }
+    let Ok(request) = request.payload_json::<ComposerSearchRequest>() else {
+        return ServiceResponse::error("invalid_request", "invalid composer request");
+    };
+    if (!request.contribution_id.is_empty()
+        && request.contribution_id != completion::CONTRIBUTION_ID)
+        || request.validate().is_err()
+    {
+        return ServiceResponse::error("invalid_request", "invalid composer request");
+    }
+    let workspace = completion::workspace(context);
+    ServiceResponse::json(&completion::search(host, workspace, &request)).unwrap_or_else(|_| {
+        ServiceResponse::error("encode_failed", "could not encode composer snapshot")
+    })
 }
 
 /// The plugin-owned `bcode workflows` command.
@@ -359,6 +427,7 @@ pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrat
         frontend: Some(tui::tui_registry),
         ..bcode_plugin_sdk::definition::ProductRegistrations::default()
     }
+    .with_composer(completion::composer_registry)
 }
 
 bcode_plugin_sdk::define_plugin!(

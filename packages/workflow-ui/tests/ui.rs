@@ -764,3 +764,85 @@ async fn connecting_two_steps_on_the_plane_adds_a_need() {
     let placed = placements(&ui);
     assert!(placed["second"].0 > placed["first"].0, "{placed:?}");
 }
+
+#[tokio::test]
+async fn the_session_tab_glances_at_the_agent_session_while_it_shows() {
+    use bcode_workflow_ui::ui_models::{
+        SessionActivity, SessionGlance, SessionMessage, SessionRole,
+    };
+
+    let host = EngineHost::new(vec![release()]);
+    host.sessions
+        .lock()
+        .unwrap()
+        .insert("build".into(), "session-1".into());
+    *host.glance.lock().unwrap() = SessionGlance {
+        session: String::new(),
+        activity: SessionActivity::Running,
+        messages: vec![
+            SessionMessage {
+                role: SessionRole::User,
+                text: "Build it.".into(),
+                streaming: false,
+            },
+            SessionMessage {
+                role: SessionRole::Assistant,
+                text: "Compiling the crate".into(),
+                streaming: true,
+            },
+        ],
+    };
+    let mut ui = ui(&host);
+    host.submit("release", json!([1])).await;
+    host.settle().await;
+    ui.set_area(Area::Runs, Instant::now());
+    settle_ui(&mut ui, Instant::now()).await;
+    host.publish().await;
+    settle_ui(&mut ui, Instant::now()).await;
+
+    render(&mut ui, WIDE);
+    let build = item_of(&ui, "build");
+    let (_, hits) = render(&mut ui, WIDE);
+    click(
+        &mut ui,
+        center(item_regions(&hits, "workflows.run")[&build]),
+    );
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(
+        !host.calls().contains(&Call::Glance("session-1".into())),
+        "no glance while the tab is hidden"
+    );
+    key(&mut ui, "tab");
+    for _ in 0..4 {
+        key(&mut ui, "l");
+    }
+    for _ in 0..3 {
+        settle_ui(&mut ui, Instant::now()).await;
+    }
+    let (buffer, _) = render(&mut ui, WIDE);
+    let screen = text(&buffer);
+    assert!(screen.contains("now: running"), "{screen}");
+    assert!(screen.contains("prompt › Build it."), "{screen}");
+    assert!(screen.contains("agent › Compiling the crate …"), "{screen}");
+    let glances = |host: &EngineHost| {
+        host.calls()
+            .iter()
+            .filter(|call| matches!(call, Call::Glance(_)))
+            .count()
+    };
+    assert_eq!(glances(&host), 1);
+
+    // While the tab shows the session, the glance is refreshed.
+    host.glance.lock().unwrap().activity = SessionActivity::Idle;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        settle_ui(&mut ui, Instant::now()).await;
+        let (buffer, _) = render(&mut ui, WIDE);
+        if text(&buffer).contains("now: idle") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the glance was never refreshed");
+    }
+    assert_eq!(glances(&host), 2);
+}

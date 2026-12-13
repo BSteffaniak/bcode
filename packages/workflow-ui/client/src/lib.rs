@@ -36,17 +36,18 @@ use bcode_workflow_plugin_models::{
     AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
     EmitTriggerEventRequest, EmitTriggerEventResponse, InspectRunRequest, ListRunsRequest,
     MAX_WATCH_WAIT_MS, RetryRequest, RetryResponse, RunListResponse, SaveDefinitionRequest,
-    SaveDefinitionResponse, SignalRequest, SignalResponse, StartRunRequest, StartRunResponse,
-    TriggerStatusRequest, TriggerStatusResponse, ValidateRequest, ValidateResponse,
-    WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, WatchCatalogRequest, WatchCatalogResponse,
-    WatchRunRequest, WatchRunResponse, WatchRunsRequest, WatchRunsResponse, error, op,
+    SaveDefinitionResponse, SessionGlanceRequest, SignalRequest, SignalResponse, StartRunRequest,
+    StartRunResponse, TriggerStatusRequest, TriggerStatusResponse, ValidateRequest,
+    ValidateResponse, WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, WatchCatalogRequest,
+    WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest, WatchRunsResponse,
+    error, op,
 };
 use bcode_workflow_ui::models::{
     Diagnostic, PlanEdit, RunId, SignalDelivery, Timestamp, TriggerStatus, Workflow,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SignalTarget,
-    StartRun,
+    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SessionGlance,
+    SignalTarget, StartRun,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, Redraw, WorkflowUiHost,
@@ -308,6 +309,21 @@ impl WorkflowClient {
         self.call::<_, Done>(op::DETACH, &DetachRequest { run: run.clone() })
             .await
             .map(|_| ())
+    }
+
+    /// Glance at an agent step's session.
+    ///
+    /// # Errors
+    ///
+    /// * [`HostError`] as [`WorkflowService::call`].
+    pub async fn session_glance(&self, session: &str) -> Result<SessionGlance, HostError> {
+        self.call(
+            op::SESSION_GLANCE,
+            &SessionGlanceRequest {
+                session: session.to_owned(),
+            },
+        )
+        .await
     }
 
     /// Edit a run's plan.
@@ -761,6 +777,11 @@ impl WorkflowUiHost for ServiceHost {
     fn detach(&self, run: RunId) -> HostFuture<()> {
         let client = self.client.clone();
         Box::pin(async move { client.detach(&run).await })
+    }
+
+    fn session_glance(&self, session_id: String) -> HostFuture<SessionGlance> {
+        let client = self.client.clone();
+        Box::pin(async move { client.session_glance(&session_id).await })
     }
 
     fn open_session(&self, session_id: String) -> HostFuture<()> {

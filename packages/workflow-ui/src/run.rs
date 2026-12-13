@@ -27,6 +27,8 @@ pub struct RunOptions {
     pub host: Arc<dyn WorkflowUiHost>,
     /// How the UI starts.
     pub ui: UiOptions,
+    /// A catalog entry or run to open first ([`WorkflowUi::open_target`]).
+    pub target: Option<String>,
     /// Commands the host wants run on the terminal, such as opening a session in bcode.
     pub handoff: Option<HandoffRequests>,
 }
@@ -233,8 +235,12 @@ pub async fn run(options: RunOptions) -> Result<(), RunError> {
             let _ = handle.send_latest(MessageKey::new("workflows.wake"), Msg::Wake);
         }
     }));
+    let mut ui = WorkflowUi::new(options.host, options.ui);
+    if let Some(open) = &options.target {
+        ui.open_target(open, std::time::Instant::now());
+    }
     let mut app = App {
-        ui: WorkflowUi::new(options.host, options.ui),
+        ui,
         target: Arc::clone(&target),
         handing_over: false,
     };

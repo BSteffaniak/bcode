@@ -3,6 +3,7 @@
 
 #![allow(dead_code, clippy::missing_panics_doc)]
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,7 +18,7 @@ use bcode_workflow_ui::models::{
 };
 use bcode_workflow_ui::ui_models::{
     AbortTarget, CatalogSnapshot, FeedState, Gate, GateKind, RetryTarget, RunList, RunSnapshot,
-    RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
+    RunSummary, SessionGlance, SignalTarget, StartRun, TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, UiOptions, WorkflowUi,
@@ -38,6 +39,7 @@ pub enum Call {
     Retry(RetryTarget),
     Detach(RunId),
     OpenSession(String),
+    Glance(String),
     Save(Option<PathBuf>, Box<Workflow>),
     Copy(String),
 }
@@ -58,6 +60,10 @@ pub struct EngineHost {
     pub calls: Mutex<Vec<Call>>,
     /// Inputs `start_run` rejects, by definition name.
     pub reject_input: Mutex<Option<String>>,
+    /// Child sessions shown for tasks, by step key, as if their steps were agents.
+    pub sessions: Mutex<BTreeMap<String, String>>,
+    /// What a glance at any session answers.
+    pub glance: Mutex<SessionGlance>,
     subscribers: Mutex<Subscribers>,
 }
 
@@ -76,6 +82,8 @@ impl EngineHost {
             started: Arc::new(Mutex::new(Vec::new())),
             calls: Mutex::new(Vec::new()),
             reject_input: Mutex::new(None),
+            sessions: Mutex::new(BTreeMap::new()),
+            glance: Mutex::new(SessionGlance::default()),
             subscribers: Mutex::new(Subscribers::default()),
         })
     }
@@ -146,7 +154,19 @@ impl EngineHost {
 
     /// The run's snapshot as the host would show it.
     pub async fn snapshot(&self, run: &RunId) -> Result<RunSnapshot, String> {
-        snapshot(&self.engine, run).await
+        let mut snapshot = snapshot(&self.engine, run).await?;
+        let sessions = self.sessions.lock().unwrap().clone();
+        for task in &mut snapshot.tasks {
+            if let Some(session) = task
+                .record
+                .step_key
+                .as_ref()
+                .and_then(|key| sessions.get(key.as_str()))
+            {
+                task.child_session = Some(session.clone());
+            }
+        }
+        Ok(snapshot)
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -381,6 +401,16 @@ impl WorkflowUiHost for EngineHost {
             .unwrap()
             .push(Call::OpenSession(session_id));
         Box::pin(async { Ok(()) })
+    }
+
+    fn session_glance(&self, session_id: String) -> HostFuture<SessionGlance> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Glance(session_id.clone()));
+        let mut glance = self.glance.lock().unwrap().clone();
+        glance.session = session_id;
+        Box::pin(async move { Ok(glance) })
     }
 
     fn save_definition(&self, path: Option<PathBuf>, workflow: Workflow) -> HostFuture<PathBuf> {

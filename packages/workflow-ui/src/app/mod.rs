@@ -38,6 +38,9 @@ use crate::view::{self, Frame, PLANE_SLOT};
 
 use actions::Completion;
 
+/// How every run id begins.
+const RUN_ID_PREFIX: &str = "run-";
+
 /// How the component starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiOptions {
@@ -156,6 +159,8 @@ pub struct WorkflowUi {
     completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
     retained: Retained,
     pending: Vec<KeyStroke>,
+    /// A catalog name or run id to open once the catalog has loaded ([`Self::open_target`]).
+    target: Option<String>,
     exit: bool,
     motion: Motion,
 }
@@ -207,6 +212,7 @@ impl WorkflowUi {
             completions: mpsc::channel(),
             retained: Retained::default(),
             pending: Vec::new(),
+            target: None,
             exit: false,
             motion: options.motion,
             host,
@@ -302,6 +308,7 @@ impl WorkflowUi {
             let selected = self.catalog.cursor.selected().unwrap_or(0);
             self.catalog.cursor.select(Some(selected), len);
             self.sync_preview(now);
+            self.resolve_target(now);
         }
         let polled = self.runs.live.poll();
         changed |= polled.changed;
@@ -312,6 +319,7 @@ impl WorkflowUi {
             if self.area == Area::Runs && self.runs.open.is_none() {
                 self.open_selected_run(now);
             }
+            self.resolve_target(now);
         }
         if let Some(open) = self.runs.open.as_mut() {
             let polled = open.live.poll();
@@ -327,6 +335,7 @@ impl WorkflowUi {
             self.complete(completion, now);
             changed = true;
         }
+        self.refresh_glance();
         if self.host.theme_generation() != self.theme_generation {
             self.theme_generation = self.host.theme_generation();
             self.styles = Styles::new(self.host.theme());
@@ -362,6 +371,63 @@ impl WorkflowUi {
             graph: GraphView::new(self.motion),
         });
         self.inspector.cursor.select(Some(0), 1);
+    }
+
+    /// Open what `target` names: the launch form of the catalog entry with that name, else
+    /// the run with that id. A run id (`run-…`) opens at once; any other name waits for the
+    /// catalog and the run list, so a workflow whose name looks like neither still resolves.
+    pub fn open_target(&mut self, target: &str, now: Instant) {
+        let target = target.trim();
+        if target.is_empty() {
+            return;
+        }
+        if target.starts_with(RUN_ID_PREFIX) {
+            self.set_area(Area::Runs, now);
+            self.open_run(RunId::new(target));
+            return;
+        }
+        self.set_area(Area::Discover, now);
+        self.target = Some(target.to_owned());
+        self.resolve_target(now);
+    }
+
+    /// Resolve a pending [`Self::open_target`] once the catalog (and, for a name it lacks, the
+    /// run list) is known.
+    fn resolve_target(&mut self, now: Instant) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if self.catalog.live.snapshot().is_none() {
+            return;
+        }
+        let index = self
+            .catalog
+            .visible()
+            .iter()
+            .position(|entry| entry.name == target);
+        if let Some(index) = index {
+            self.target = None;
+            let len = self.catalog.visible().len();
+            self.catalog.cursor.select(Some(index), len);
+            self.sync_preview(now);
+            self.open_launch();
+            return;
+        }
+        if self.runs.live.snapshot().is_none() {
+            return;
+        }
+        self.target = None;
+        if self
+            .runs
+            .runs()
+            .iter()
+            .any(|run| run.run_id.as_str() == target)
+        {
+            self.set_area(Area::Runs, now);
+            self.open_run(RunId::new(target));
+        } else {
+            self.say(format!("no workflow or run is named {target}"), true);
+        }
     }
 
     fn open_selected_run(&mut self, _now: Instant) {

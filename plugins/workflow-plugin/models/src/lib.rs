@@ -99,6 +99,9 @@ pub mod op {
     /// [`EmitTriggerEventRequest`](crate::EmitTriggerEventRequest) →
     /// [`EmitTriggerEventResponse`](crate::EmitTriggerEventResponse).
     pub const EMIT_TRIGGER_EVENT: &str = "triggers.emit";
+    /// [`SessionGlanceRequest`](crate::SessionGlanceRequest) →
+    /// [`SessionGlance`](crate::ui::SessionGlance).
+    pub const SESSION_GLANCE: &str = "session.glance";
 }
 
 /// Error codes of the workflow service.
@@ -379,6 +382,13 @@ pub struct RetryResponse {
 pub struct DetachRequest {
     /// The run.
     pub run: RunId,
+}
+
+/// Glance at an agent step's child session: its activity and latest messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionGlanceRequest {
+    /// The session.
+    pub session: String,
 }
 
 /// Edit steps of a run that have not started. Needs the run's lease, so only the daemon

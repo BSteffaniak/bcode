@@ -14,7 +14,8 @@
 //! * one run's live view ([`RunSnapshot`], [`TaskDetail`], [`Gate`]);
 //! * the targets of control actions ([`AbortTarget`], [`SignalTarget`], [`RetryTarget`],
 //!   [`StartRun`]);
-//! * the state of a live feed ([`FeedState`]).
+//! * the state of a live feed ([`FeedState`]);
+//! * a glance at an agent step's session ([`SessionGlance`]).
 //!
 //! Durable records, definitions, catalog entries, readiness, diagnostics and graph projections
 //! (including a definition's [`outline`](workflow::outline())) come from
@@ -23,6 +24,7 @@
 mod catalog;
 mod feed;
 mod runs;
+mod session;
 mod targets;
 
 pub use bcode_workflow_models as workflow;
@@ -31,6 +33,10 @@ pub use catalog::CatalogSnapshot;
 pub use feed::FeedState;
 pub use runs::{
     AttemptFailure, Gate, GateKind, RunList, RunSnapshot, RunSummary, TaskDetail, approval_value,
+};
+pub use session::{
+    MAX_GLANCE_MESSAGES, MAX_GLANCE_TEXT, SessionActivity, SessionGlance, SessionMessage,
+    SessionRole, glance_text,
 };
 pub use targets::{AbortTarget, RetryTarget, SignalTarget, StartRun, TaskTarget};
 

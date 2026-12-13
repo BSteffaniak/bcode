@@ -654,11 +654,23 @@ CLI tree that is owned by the plugin.
 **Hosts as built.**
 
 * `/workflows` is the plugin surface `workflows`, opened by the plugin command `workflows.open`
-  (slash `workflows`, palette "Workflows: Open"; an argument names a run to open). It is a
-  root surface, so it takes the whole chat screen. Its host reaches the service through the
+  (slash `workflows`, palette "Workflows: Open"). An argument names a catalog entry, whose
+  launch form opens, or a run (`WorkflowUi::open_target`); a run id opens at once, and any
+  other name is resolved against the catalog and then the run list once they load. The
+  argument completes in bcode's composer through the plugin's `bcode.composer/v1`
+  contribution: the catalog seen from the invocation's canonical workspace (resolved by the
+  host through `bcode.workspace-access/v1`), the workflows of recent runs and recent run ids. It is a root surface, so it takes
+  the whole chat screen. Its host reaches the service through the
   same `ServiceHost` as the command line, and takes the theme, clipboard and redraws from
   `PluginTuiHost`. Opening an agent step's session is bcode's own session navigation
-  (`PluginTuiAction::OpenSession`). The `workflows.*` keymap
+  (`PluginTuiAction::OpenSession`): bcode suspends the surface, lends the chat to the session,
+  and bcode's exit key in that chat returns to the suspended surface with its state, so the
+  selection is where it was.
+* The inspector's Session tab shows a glance at the agent step's session: its activity and
+  latest messages (`SessionGlance`, service operation `session.glance`, read from one bounded
+  backward history page and the session's activity), refreshed every two seconds while the tab
+  shows it. bcode's session view cannot be embedded, because the component depends on no
+  bcode crate; the glance is plain data any host can show. The `workflows.*` keymap
   actions are registered with bcode, which validates their overrides, and the surface applies
   `[tui.keybindings.scopes."workflows.*"]`.
 * The inline experience in the chat is a transcript card: a `workflow.run` result carries a

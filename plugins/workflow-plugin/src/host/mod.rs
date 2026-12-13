@@ -432,6 +432,21 @@ impl WorkflowHost {
             .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))?
     }
 
+    /// Run `future` on the engine's runtime, blocking the calling thread until it finishes.
+    /// Call it from a thread that is not driving an async runtime.
+    ///
+    /// # Errors
+    ///
+    /// * [`ServiceFailure`] when the engine is unavailable or the task fails.
+    pub fn run_blocking<T: Send + 'static>(
+        &self,
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Result<T, ServiceFailure> {
+        let hosted = self.hosted_blocking()?;
+        futures::executor::block_on(hosted.runtime.spawn(future))
+            .map_err(|join| ServiceFailure::new(error::FAILED, join.to_string()))
+    }
+
     /// Run service `operation` with a JSON `payload`.
     ///
     /// # Errors

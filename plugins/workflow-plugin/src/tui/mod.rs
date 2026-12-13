@@ -24,9 +24,9 @@ use bcode_plugin_sdk::tui::{
 use bcode_session_models::SessionId;
 use bcode_workflow_ui::keymap::Action;
 use bcode_workflow_ui::models::{RunId, Timestamp};
-use bcode_workflow_ui::state::Area;
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, SignalTarget, StartRun,
+    AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, SessionGlance, SignalTarget,
+    StartRun,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, HostError, HostFuture, HostTask, UiOptions, WorkflowUi, WorkflowUiHost,
@@ -36,7 +36,7 @@ use bmux_tui::event::{Event, EventOutcome};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
 
-pub use crate::SURFACE_KIND;
+pub use crate::{SURFACE_KIND, TARGET_OPTION};
 
 /// Option naming a run to open at once.
 pub const RUN_OPTION: &str = "run";
@@ -49,6 +49,8 @@ pub fn tui_registry() -> PluginTuiRegistry {
         registry.register_keymap_action(action.definition());
     }
     registry.register_factory(Box::new(Factory));
+    // A fresh registry has no contributor of this kind, so registering cannot conflict.
+    let _ = registry.register_composer_contributor(Box::new(crate::completion::TargetContributor));
     registry.register_visual_adapter([card::ADAPTER_ID], Box::new(card::RunCardAdapter));
     registry
 }
@@ -74,13 +76,14 @@ impl PluginTuiSurfaceFactory for Factory {
                 },
                 runtime,
             )));
-            let run = request
-                .options
-                .get(RUN_OPTION)
+            let target = [TARGET_OPTION, RUN_OPTION]
+                .iter()
+                .find_map(|option| request.options.get(*option))
                 .and_then(serde_json::Value::as_str)
-                .filter(|run| !run.trim().is_empty())
-                .map(|run| RunId::new(run.trim()));
-            Ok(Box::new(WorkflowSurface::new(host, run)) as BoxedPluginTuiSurface)
+                .map(str::trim)
+                .filter(|target| !target.is_empty())
+                .map(str::to_owned);
+            Ok(Box::new(WorkflowSurface::new(host, target.as_deref())) as BoxedPluginTuiSurface)
         })
     }
 }
@@ -199,6 +202,10 @@ impl WorkflowUiHost for SurfaceHost {
         self.service.detach(run)
     }
 
+    fn session_glance(&self, session_id: String) -> HostFuture<SessionGlance> {
+        self.service.session_glance(session_id)
+    }
+
     /// bcode opens the session in its chat view in place of the surface.
     fn open_session(&self, session_id: String) -> HostFuture<()> {
         let valid = session_id.parse::<SessionId>().is_ok();
@@ -271,21 +278,13 @@ pub struct WorkflowSurface {
 impl WorkflowSurface {
     /// The UI over `host`, opening `run` in the run view when given.
     #[must_use]
-    pub fn new(host: Arc<SurfaceHost>, run: Option<RunId>) -> Self {
-        let area = if run.is_some() {
-            Area::Runs
-        } else {
-            Area::Discover
-        };
+    pub fn new(host: Arc<SurfaceHost>, target: Option<&str>) -> Self {
         let mut ui = WorkflowUi::new(
             Arc::clone(&host) as Arc<dyn WorkflowUiHost>,
-            UiOptions {
-                area,
-                ..UiOptions::default()
-            },
+            UiOptions::default(),
         );
-        if let Some(run) = run {
-            ui.open_run(run);
+        if let Some(target) = target {
+            ui.open_target(target, Instant::now());
         }
         Self {
             host,

@@ -42,7 +42,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
         let mut out = std::io::stdout();
         let mut err = std::io::stderr();
         let outcome = Box::pin(bcode_workflow_ui_cli::execute(
-            args.command.or(Some(WorkflowsCommand::Ui)),
+            args.command.or(Some(WorkflowsCommand::Ui { target: None })),
             host,
             &mut out,
             &mut err,

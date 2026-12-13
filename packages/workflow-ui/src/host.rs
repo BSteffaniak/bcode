@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use bcode_workflow_models::{RunId, SignalDelivery, Timestamp, Workflow};
 use bcode_workflow_ui_models::{
-    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SignalTarget,
-    StartRun,
+    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SessionGlance,
+    SignalTarget, StartRun,
 };
 use bmux_tui_components::theme::ComponentTheme;
 use tokio::sync::mpsc;
@@ -180,6 +180,16 @@ pub trait WorkflowUiHost: Send + Sync {
 
     /// Open a child session (an agent step's), however this host shows sessions.
     fn open_session(&self, session_id: String) -> HostFuture<()>;
+
+    /// Glance at a child session: what it is doing and its latest messages. Hosts that cannot
+    /// read sessions reject it, and the inspector says so.
+    fn session_glance(&self, session_id: String) -> HostFuture<SessionGlance> {
+        Box::pin(async move {
+            Err(HostError::rejected(format!(
+                "this host cannot read session {session_id}"
+            )))
+        })
+    }
 
     /// Save an edited definition, to `path` or (when `None`) wherever the host chooses;
     /// returns where it was written.
