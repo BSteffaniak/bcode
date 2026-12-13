@@ -260,7 +260,7 @@ impl WorkflowUiHost for SurfaceHost {
     }
 
     fn open_url(&self, url: &str) -> Result<(), HostError> {
-        open_external(url)
+        bcode_workflow_ui::desktop::open_url(url)
     }
 
     fn spawn(&self, task: HostTask) {
@@ -275,31 +275,6 @@ impl WorkflowUiHost for SurfaceHost {
             bcode.request_redraw();
         }
     }
-}
-
-/// Open `url` with the platform opener, without waiting for it.
-///
-/// # Errors
-///
-/// * [`HostError`] when the opener cannot start.
-pub fn open_external(url: &str) -> Result<(), HostError> {
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
-        command
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
-        .map_err(|error| HostError::failed(format!("cannot open {url}: {error}")))
 }
 
 /// The `/workflows` surface: [`WorkflowUi`] over a [`SurfaceHost`].

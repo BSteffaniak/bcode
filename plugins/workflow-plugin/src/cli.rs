@@ -26,7 +26,11 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let args = WorkflowsArgs::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        let host: Arc<dyn WorkflowCliHost> = Arc::new(ServiceHost::daemon());
+        let mut host = ServiceHost::daemon();
+        if let Ok(bcode) = std::env::current_exe() {
+            host = host.on_terminal(bcode);
+        }
+        let host: Arc<dyn WorkflowCliHost> = Arc::new(host);
         let mut out = std::io::stdout();
         let mut err = std::io::stderr();
         let outcome = Box::pin(bcode_workflow_ui_cli::execute(

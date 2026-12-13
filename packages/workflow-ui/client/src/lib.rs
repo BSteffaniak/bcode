@@ -392,6 +392,13 @@ pub struct ServiceHost {
     options: ServiceHostOptions,
     runtime: tokio::runtime::Handle,
     redraw: Mutex<Option<Redraw>>,
+    /// Set by [`Self::on_terminal`]: the UI runs on this process's terminal.
+    terminal: Option<Terminal>,
+}
+
+/// What a host on this process's terminal has beside the service.
+struct Terminal {
+    handoff: Mutex<Option<bcode_workflow_ui::HandoffRequests>>,
 }
 
 impl std::fmt::Debug for ServiceHost {
@@ -490,7 +497,26 @@ impl ServiceHost {
             options,
             runtime,
             redraw: Mutex::new(None),
+            terminal: None,
         }
+    }
+
+    /// This host with its UI on this process's terminal: an agent step's session opens in
+    /// bcode (`<bcode> tui <session>`) with the terminal handed over until it exits, and the
+    /// clipboard and URLs go to the desktop.
+    #[must_use]
+    pub fn on_terminal(mut self, bcode: PathBuf) -> Self {
+        let (handoff, requests) = bcode_workflow_ui::handoff();
+        self.options.open_session = Some(Arc::new(move |session: String| {
+            handoff.run(bcode_workflow_ui::ExternalCommand {
+                program: bcode.clone(),
+                args: vec!["tui".to_owned(), session],
+            })
+        }));
+        self.terminal = Some(Terminal {
+            handoff: Mutex::new(Some(requests)),
+        });
+        self
     }
 
     /// A host of this process's default daemon, for the current directory, on the current
@@ -671,12 +697,20 @@ impl WorkflowUiHost for ServiceHost {
         Box::pin(async move { Ok(client.save_definition(&request).await?.path) })
     }
 
-    fn copy_to_clipboard(&self, _text: &str) -> Result<(), HostError> {
-        Err(HostError::failed("no clipboard is available here"))
+    fn copy_to_clipboard(&self, text: &str) -> Result<(), HostError> {
+        if self.terminal.is_some() {
+            bcode_workflow_ui::desktop::copy_to_clipboard(text)
+        } else {
+            Err(HostError::failed("no clipboard is available here"))
+        }
     }
 
-    fn open_url(&self, _url: &str) -> Result<(), HostError> {
-        Err(HostError::failed("no URL opener is available here"))
+    fn open_url(&self, url: &str) -> Result<(), HostError> {
+        if self.terminal.is_some() {
+            bcode_workflow_ui::desktop::open_url(url)
+        } else {
+            Err(HostError::failed("no URL opener is available here"))
+        }
     }
 
     fn spawn(&self, task: HostTask) {
@@ -752,6 +786,16 @@ impl WorkflowCliHost for ServiceHost {
     fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
         let client = self.client.clone();
         Box::pin(async move { client.trigger_status().await })
+    }
+
+    fn take_handoff(&self) -> Option<bcode_workflow_ui::HandoffRequests> {
+        self.terminal.as_ref().and_then(|terminal| {
+            terminal
+                .handoff
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        })
     }
 }
 

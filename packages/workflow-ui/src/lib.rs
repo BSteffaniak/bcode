@@ -33,6 +33,7 @@
 
 mod app;
 pub mod author;
+pub mod desktop;
 pub mod form;
 pub mod graph;
 pub mod host;
@@ -52,4 +53,7 @@ pub use host::{
     Feed, FeedEvent, HOST_ERROR_FAILED, HOST_ERROR_REJECTED, HostError, HostFuture, HostTask,
     Redraw, WorkflowUiHost,
 };
-pub use run::{RunError, RunOptions, render_buffer, render_text, run, run_blocking};
+pub use run::{
+    ExternalCommand, Handoff, HandoffRequests, RunError, RunOptions, handoff, render_buffer,
+    render_text, run, run_blocking,
+};

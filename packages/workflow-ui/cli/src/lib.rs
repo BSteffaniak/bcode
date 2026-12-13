@@ -110,6 +110,12 @@ pub trait WorkflowCliHost: WorkflowUiHost {
     fn trigger_status(&self) -> HostFuture<Vec<TriggerStatus>> {
         Box::pin(async { Err(HostError::failed("this host has no triggers")) })
     }
+
+    /// The commands the host wants run on the terminal while the UI is open (opening a
+    /// session in bcode); taken once, by the UI's loop.
+    fn take_handoff(&self) -> Option<bcode_workflow_ui::HandoffRequests> {
+        None
+    }
 }
 
 /// `workflows` arguments.

@@ -102,3 +102,26 @@ async fn hosts_without_session_openers_reject_opening_sessions() {
         HOST_ERROR_FAILED
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_host_hands_its_terminal_to_bcode_for_sessions() {
+    let host = ServiceHost::new(
+        WorkflowClient::new(Arc::new(Flaky {
+            failures: 0,
+            calls: AtomicUsize::new(0),
+        })),
+        ServiceHostOptions::default(),
+        tokio::runtime::Handle::current(),
+    )
+    .on_terminal(PathBuf::from("/opt/bcode/bin/bcode"));
+    let handoff = host.take_handoff();
+    assert!(handoff.is_some(), "the UI's loop takes the handoff");
+    assert!(host.take_handoff().is_none(), "once");
+    // Without a loop to hand the terminal to, opening a session fails rather than hangs.
+    drop(handoff);
+    let error = host
+        .open_session("0b6e9c0e-1d6b-4f0e-9a51-5c2f1d3e4a7b".into())
+        .await
+        .unwrap_err();
+    assert!(!error.is_rejection(), "{error}");
+}

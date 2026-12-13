@@ -300,10 +300,12 @@ async fn command_outcome(
 ) -> Result<Outcome> {
     match command {
         WorkflowsCommand::Ui => {
+            let handoff = host.take_handoff();
             let ui_host: Arc<dyn WorkflowUiHost> = host;
             Box::pin(bcode_workflow_ui::run(RunOptions {
                 host: ui_host,
                 ui: UiOptions::default(),
+                handoff,
             }))
             .await
             .map_err(|error| Failure(Outcome::Infrastructure, error.to_string()))?;

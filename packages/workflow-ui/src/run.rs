@@ -3,7 +3,8 @@
 //! Embedding hosts drive [`WorkflowUi`] from their own loop instead; this is the loop for a
 //! process that owns its terminal (`bcode workflows` and `bcode-workflows`).
 
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use bmux_tui::event::Event;
@@ -15,9 +16,10 @@ use bmux_tui_runtime::{
     MessageKey, Program, Runtime, RuntimeConfig, RuntimeEvent, RuntimeHandle, TerminalPresenter,
     TimerId, Update,
 };
+use tokio::sync::{mpsc, oneshot};
 
 use crate::app::{UiOptions, WorkflowUi};
-use crate::host::WorkflowUiHost;
+use crate::host::{HostError, HostFuture, WorkflowUiHost};
 
 /// Inputs of [`run`].
 pub struct RunOptions {
@@ -25,6 +27,72 @@ pub struct RunOptions {
     pub host: Arc<dyn WorkflowUiHost>,
     /// How the UI starts.
     pub ui: UiOptions,
+    /// Commands the host wants run on the terminal, such as opening a session in bcode.
+    pub handoff: Option<HandoffRequests>,
+}
+
+/// A program the standalone loop runs attached to the terminal, suspending the UI meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalCommand {
+    /// The executable.
+    pub program: PathBuf,
+    /// Its arguments.
+    pub args: Vec<String>,
+}
+
+struct HandoffRequest {
+    command: ExternalCommand,
+    done: oneshot::Sender<Result<(), String>>,
+}
+
+/// A host's way to run an [`ExternalCommand`] on the terminal the standalone UI owns.
+#[derive(Debug, Clone)]
+pub struct Handoff {
+    requests: mpsc::UnboundedSender<HandoffRequest>,
+}
+
+impl std::fmt::Debug for HandoffRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HandoffRequest")
+            .field("command", &self.command)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The loop's end of a [`Handoff`], given to [`run`] through [`RunOptions::handoff`].
+#[derive(Debug)]
+pub struct HandoffRequests {
+    requests: mpsc::UnboundedReceiver<HandoffRequest>,
+}
+
+/// A connected [`Handoff`] and [`HandoffRequests`].
+#[must_use]
+pub fn handoff() -> (Handoff, HandoffRequests) {
+    let (sender, requests) = mpsc::unbounded_channel();
+    (Handoff { requests: sender }, HandoffRequests { requests })
+}
+
+impl Handoff {
+    /// Run `command` with the terminal handed over; resolves once it exits and the UI is back.
+    ///
+    /// # Errors
+    ///
+    /// The future fails when no loop takes the request, or the command cannot start or
+    /// exits unsuccessfully.
+    pub fn run(&self, command: ExternalCommand) -> HostFuture<()> {
+        let (done, outcome) = oneshot::channel();
+        let sent = self.requests.send(HandoffRequest { command, done });
+        Box::pin(async move {
+            if sent.is_err() {
+                return Err(HostError::failed("no terminal to hand over"));
+            }
+            outcome.await.map_or_else(
+                |_| Err(HostError::failed("the terminal was not handed over")),
+                |result| result.map_err(HostError::failed),
+            )
+        })
+    }
 }
 
 /// Why the standalone UI stopped with an error.
@@ -52,18 +120,25 @@ impl std::error::Error for RunError {}
 enum Msg {
     /// The host asked for a frame: poll its feeds and finished actions.
     Wake,
+    /// A command waits for the terminal: leave the runtime so it can run.
+    Handoff,
 }
 
 const FRAME_TIMER: &str = "workflows.frame";
 
 struct App {
     ui: WorkflowUi,
-    handle: Arc<OnceLock<RuntimeHandle<Msg>>>,
+    /// The current session's runtime.
+    target: WakeTarget,
+    /// Set when the runtime stopped to hand the terminal over rather than to quit.
+    handing_over: bool,
 }
 
 impl App {
     fn schedule(&mut self, now: Instant) {
-        if let (Some(at), Some(handle)) = (self.ui.advance(now), self.handle.get()) {
+        if let Some(at) = self.ui.advance(now)
+            && let Some(handle) = &*self.target.lock().unwrap_or_else(PoisonError::into_inner)
+        {
             handle.schedule_timer(TimerId::new(FRAME_TIMER), at);
         }
     }
@@ -95,6 +170,10 @@ impl Program for App {
                     Update::none()
                 }
             }
+            RuntimeEvent::Message(Msg::Handoff) => {
+                self.handing_over = true;
+                return Ok(Update::exit());
+            }
             RuntimeEvent::Timer(_) => {
                 self.ui.poll(now);
                 Update::redraw()
@@ -111,30 +190,87 @@ fn paint(app: &mut App, cx: &mut PaintCx<'_, '_>) {
 
 type Presenter = TerminalPresenter<std::io::Stdout, fn(&mut App, &mut PaintCx<'_, '_>)>;
 
-/// Run the UI on this process's terminal until the user quits.
+/// The runtime of the current terminal session, which redraw requests wake.
+type WakeTarget = Arc<Mutex<Option<RuntimeHandle<Msg>>>>;
+
+fn set_target(target: &WakeTarget, handle: Option<RuntimeHandle<Msg>>) {
+    *target.lock().unwrap_or_else(PoisonError::into_inner) = handle;
+}
+
+/// Environment variable through which a session-resurrection host advertises itself. It
+/// admits only the command the shell started, so a launched child runs without it.
+const RESURRECTION_HOST_ADVERTISEMENT: &str = "APPLICATION_RESURRECTION_HOST";
+
+/// Run `command` attached to the terminal.
+fn run_external(command: &ExternalCommand) -> Result<(), String> {
+    let status = std::process::Command::new(&command.program)
+        .args(&command.args)
+        .env_remove(RESURRECTION_HOST_ADVERTISEMENT)
+        .status()
+        .map_err(|error| format!("{}: {error}", command.program.display()))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} exited with {status}",
+            command.program.display()
+        ))
+    }
+}
+
+/// Run the UI on this process's terminal until the user quits. Commands sent through the
+/// [`Handoff`] of [`RunOptions::handoff`] run with the terminal handed over in between.
 ///
 /// # Errors
 ///
 /// * [`RunError::Terminal`] when the terminal cannot be entered or written.
 /// * [`RunError::Runtime`] when the loop fails.
 pub async fn run(options: RunOptions) -> Result<(), RunError> {
+    let target = WakeTarget::default();
+    let wake_target = Arc::clone(&target);
+    options.host.connect_redraw(Arc::new(move || {
+        if let Some(handle) = &*wake_target.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = handle.send_latest(MessageKey::new("workflows.wake"), Msg::Wake);
+        }
+    }));
+    let mut app = App {
+        ui: WorkflowUi::new(options.host, options.ui),
+        target: Arc::clone(&target),
+        handing_over: false,
+    };
+    let mut requests = options.handoff.map(|handoff| handoff.requests);
+    let mut waiting: Option<HandoffRequest> = None;
+    loop {
+        let (returned, request) = Box::pin(session(app, &target, requests.as_mut())).await?;
+        app = returned;
+        if let Some(request) = request {
+            waiting = Some(request);
+        }
+        if !app.handing_over {
+            return Ok(());
+        }
+        app.handing_over = false;
+        if let Some(request) = waiting.take() {
+            let result = run_external(&request.command);
+            let _ = request.done.send(result);
+        }
+    }
+}
+
+/// One terminal session; returns the app when the user quits or a command waits for the
+/// terminal, with that command's request.
+async fn session(
+    app: App,
+    target: &WakeTarget,
+    requests: Option<&mut mpsc::UnboundedReceiver<HandoffRequest>>,
+) -> Result<(App, Option<HandoffRequest>), RunError> {
     let terminal_error = |error: std::io::Error| RunError::Terminal(error.to_string());
     let guard = TerminalGuard::enter(std::io::stdout()).map_err(terminal_error)?;
     let size = terminal_size().map_err(terminal_error)?;
     let terminal = Terminal::new(std::io::stdout(), Rect::new(0, 0, size.width, size.height));
     let presenter: Presenter = TerminalPresenter::new(terminal, paint);
-    let handle_cell = Arc::new(OnceLock::new());
-    let host = options.host.clone();
-    let app = App {
-        ui: WorkflowUi::new(options.host, options.ui),
-        handle: handle_cell.clone(),
-    };
     let (runtime, handle) = Runtime::new(app, presenter, RuntimeConfig::default());
-    let _ = handle_cell.set(handle.clone());
-    let wake = handle.clone();
-    host.connect_redraw(Arc::new(move || {
-        let _ = wake.send_latest(MessageKey::new("workflows.wake"), Msg::Wake);
-    }));
+    set_target(target, Some(handle.clone()));
     let input_handle = handle.clone();
     let input = tokio::spawn(async move {
         let mut input = bmux_tui_runtime::ManagedTerminalInput::start(64);
@@ -152,12 +288,35 @@ pub async fn run(options: RunOptions) -> Result<(), RunError> {
         input.shutdown().await;
     });
     let _ = handle.send(Msg::Wake).await;
-    let result = Box::pin(runtime.run()).await;
+    let request_slot: Arc<Mutex<Option<HandoffRequest>>> = Arc::default();
+    let result = match requests {
+        Some(requests) => {
+            let slot = Arc::clone(&request_slot);
+            let handoff_handle = handle.clone();
+            let watch = async move {
+                if let Some(request) = requests.recv().await {
+                    *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(request);
+                    let _ = handoff_handle.send(Msg::Handoff).await;
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                result = Box::pin(runtime.run()) => result,
+                () = watch => unreachable!("the handoff watch never ends"),
+            }
+        }
+        None => Box::pin(runtime.run()).await,
+    };
+    set_target(target, None);
     input.abort();
     let _ = input.await;
     drop(guard);
+    let request = request_slot
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     match result {
-        Ok(_) => Ok(()),
+        Ok(output) => Ok((output.program, request)),
         Err(bmux_tui_runtime::RuntimeError::Program { error, .. }) => Err(RunError::Runtime(error)),
         Err(bmux_tui_runtime::RuntimeError::Presenter { error, .. }) => {
             Err(RunError::Terminal(error.to_string()))
