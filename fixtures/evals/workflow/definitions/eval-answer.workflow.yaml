@@ -1,0 +1,24 @@
+# Compute a sum with one shell step and deliver it as answer.json with another.
+name: eval-answer
+description: Deliver the sum of two numbers as answer.json
+input:
+  type: object
+  required: [a, b]
+  properties:
+    a: {type: integer}
+    b: {type: integer}
+output_from: "{'delivered': steps.deliver.status == 'completed', 'sum': steps.compute.output.stdout}"
+steps:
+  - key: compute
+    kind: shell.exec
+    effect: idempotent
+    input: "{'env': {'A': string(input.a), 'B': string(input.b)}}"
+    config:
+      command: echo $((A + B))
+  - key: deliver
+    kind: shell.exec
+    needs: compute
+    effect: idempotent
+    input: "{'env': {'SUM': steps.compute.output.stdout}}"
+    config:
+      command: printf '{"sum": %d}\n' "$(echo $SUM)" > answer.json

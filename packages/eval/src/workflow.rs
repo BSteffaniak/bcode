@@ -1,0 +1,603 @@
+//! The `workflow` executor: start a workflow run through the daemon's workflow service, follow
+//! it to its end, and capture its outcome, timing and every step's output.
+//!
+//! The run executes in an isolated daemon, like an agent variant's session, and works in the
+//! case workspace. Grading reads only what the run delivered: its output, a delivered file, or
+//! a hidden oracle command, never the agents' intermediate reports.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read as _;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use bcode_eval_models::{
+    EvalArtifactRef, EvalCase, EvalDiagnostic, EvalDiagnosticSeverity, EvalMeasurementSet,
+    EvalObservation, EvalSuite, EvalVariant, WORKFLOW_PROMPT_PLACEHOLDER, WorkflowEvalConfig,
+};
+use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot};
+use bcode_workflow_plugin_models::workflow::{RunId, RunStatus, TaskOutcome, TaskState};
+use bcode_workflow_plugin_models::{
+    AbortRequest, InspectRunRequest, MAX_WATCH_WAIT_MS, StartRunRequest, StartRunResponse,
+    WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, WatchRunRequest, WatchRunResponse, op,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::{
+    EvalError, ExecutionOutput, agent_cleanup, agent_daemon_isolation_mode, append_observation,
+    budget_allowance, prepare_agent_daemon_isolation, process, progress, rendered_prompt,
+    shell_command, unix_ms, write_json,
+};
+
+/// The most bytes of a delivered answer that are graded.
+const MAX_ANSWER_BYTES: u64 = 1_048_576;
+/// How long the oracle command may run.
+const ORACLE_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long one watch call waits.
+const WATCH_WAIT_MS: u64 = 5_000;
+
+/// The case's configuration: the variant's `metadata.workflow`, with the case's own
+/// `metadata.workflow` fields laid over it.
+///
+/// # Errors
+///
+/// * A validation error when neither defines a valid configuration.
+pub fn config(case: &EvalCase, variant: &EvalVariant) -> Result<WorkflowEvalConfig, EvalError> {
+    let mut merged = variant
+        .metadata
+        .get("workflow")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if let (Some(base), Some(Value::Object(overlay))) =
+        (merged.as_object_mut(), case.metadata.get("workflow"))
+    {
+        for (key, value) in overlay {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::from_value(merged).map_err(|error| {
+        EvalError::Validation(format!(
+            "workflow variant {} case {}: metadata.workflow: {error}",
+            variant.id, case.id
+        ))
+    })
+}
+
+/// Replace every string equal to the prompt placeholder.
+fn with_prompt(value: &Value, prompt: &str) -> Value {
+    match value {
+        Value::String(text) if text == WORKFLOW_PROMPT_PLACEHOLDER => Value::String(prompt.into()),
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| with_prompt(item, prompt)).collect())
+        }
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), with_prompt(item, prompt)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn relative(path: &Path, what: &str) -> Result<(), EvalError> {
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(EvalError::Validation(format!(
+            "{what} {} must be a relative path inside its directory",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Copy the configured definition files into the workspace's `.bcode/workflows`.
+fn install_files(
+    config: &WorkflowEvalConfig,
+    suite_dir: &Path,
+    workspace: &Path,
+) -> Result<(), EvalError> {
+    if config.files.is_empty() {
+        return Ok(());
+    }
+    let target = workspace.join(".bcode").join("workflows");
+    fs::create_dir_all(&target)?;
+    for file in &config.files {
+        relative(file, "workflow file")?;
+        let source = suite_dir.join(file);
+        let name = source.file_name().ok_or_else(|| {
+            EvalError::Validation(format!("workflow file {} has no name", file.display()))
+        })?;
+        if source.is_dir() {
+            copy_dir(&source, &target.join(name))?;
+        } else {
+            fs::copy(&source, target.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir(source: &Path, target: &Path) -> Result<(), EvalError> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            fs::copy(entry.path(), target.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// The daemon's workflow service.
+struct Service {
+    client: bcode_client::BcodeClient,
+}
+
+impl Service {
+    async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
+        &self,
+        operation: &str,
+        request: &Q,
+    ) -> Result<R, EvalError> {
+        let payload = serde_json::to_vec(request)?;
+        let response = self
+            .client
+            .invoke_plugin_service(
+                WORKFLOW_PLUGIN_ID.to_owned(),
+                WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
+                operation.to_owned(),
+                payload,
+            )
+            .await
+            .map_err(|error| EvalError::Client(format!("workflow service: {error}")))?;
+        if let Some(error) = response.error {
+            return Err(EvalError::Client(format!(
+                "workflow {operation}: {} ({})",
+                error.message, error.code
+            )));
+        }
+        Ok(serde_json::from_slice(&response.payload)?)
+    }
+}
+
+/// One step's record in the captured run.
+#[derive(Debug, Clone, Serialize)]
+struct StepCapture {
+    step_key: Option<String>,
+    task: String,
+    kind: String,
+    status: &'static str,
+    attempts: u32,
+    started_at_ms: Option<u64>,
+    ended_at_ms: Option<u64>,
+    duration_ms: Option<u64>,
+    child_session: Option<String>,
+    output: Option<Value>,
+    error: Option<Value>,
+}
+
+const fn state_name(state: &TaskState, outcome: Option<&TaskOutcome>) -> &'static str {
+    match (state, outcome) {
+        (_, Some(TaskOutcome::Completed { .. })) => "completed",
+        (_, Some(TaskOutcome::Failed { .. })) => "failed",
+        (_, Some(TaskOutcome::Aborted { .. })) => "aborted",
+        (_, Some(_)) => "ended",
+        _ => "unfinished",
+    }
+}
+
+fn steps(snapshot: &RunSnapshot) -> Vec<StepCapture> {
+    snapshot
+        .tasks
+        .iter()
+        .map(|detail| {
+            let record = &detail.record;
+            let outcome = record.terminal_outcome();
+            let started = record.started_at.map(|at| at.0);
+            let ended = record.ended_at.map(|at| at.0);
+            StepCapture {
+                step_key: record.step_key.as_ref().map(|key| key.as_str().to_owned()),
+                task: record.id.to_string(),
+                kind: record.kind.clone(),
+                status: state_name(&record.state, outcome),
+                attempts: record.attempt + 1,
+                started_at_ms: started,
+                ended_at_ms: ended,
+                duration_ms: started
+                    .zip(ended)
+                    .map(|(start, end)| end.saturating_sub(start)),
+                child_session: detail.child_session.clone(),
+                output: match outcome {
+                    Some(TaskOutcome::Completed { result }) => Some(result.clone()),
+                    _ => None,
+                },
+                error: match outcome {
+                    Some(TaskOutcome::Failed { error }) => serde_json::to_value(error).ok(),
+                    _ => None,
+                },
+            }
+        })
+        .collect()
+}
+
+/// Whether the run claims success.
+fn claims_success(config: &WorkflowEvalConfig, snapshot: &RunSnapshot) -> bool {
+    if snapshot.summary.status != RunStatus::Completed {
+        return false;
+    }
+    let Some(pointer) = &config.success_pointer else {
+        return true;
+    };
+    let Some(value) = snapshot
+        .output
+        .as_ref()
+        .and_then(|output| output.pointer(pointer))
+    else {
+        return false;
+    };
+    if config.success_values.is_empty() {
+        value == &Value::Bool(true)
+    } else {
+        config.success_values.contains(value)
+    }
+}
+
+/// Grade what the run delivered. `None` when nothing is configured to grade it by.
+fn grade(
+    config: &WorkflowEvalConfig,
+    suite_dir: &Path,
+    workspace: &Path,
+    rep_dir: &Path,
+    output: &str,
+) -> Result<Option<bool>, EvalError> {
+    if config.expected_contains.is_empty()
+        && config.expected_json.is_none()
+        && config.oracle_command.is_none()
+    {
+        return Ok(None);
+    }
+    let answer = match &config.answer_file {
+        Some(path) => {
+            relative(path, "answer file")?;
+            let file = workspace.join(path);
+            if !file.is_file() {
+                return Ok(Some(false));
+            }
+            let root = workspace.canonicalize()?;
+            if !file.canonicalize()?.starts_with(root) {
+                return Err(EvalError::Validation(
+                    "answer file escapes the workspace".into(),
+                ));
+            }
+            let mut answer = String::new();
+            fs::File::open(file)?
+                .take(MAX_ANSWER_BYTES + 1)
+                .read_to_string(&mut answer)?;
+            if answer.len() as u64 > MAX_ANSWER_BYTES {
+                return Ok(Some(false));
+            }
+            answer
+        }
+        None => output.to_owned(),
+    };
+    let contains = config
+        .expected_contains
+        .iter()
+        .all(|expected| answer.contains(expected));
+    let json = config.expected_json.as_ref().is_none_or(|expected| {
+        serde_json::from_str::<Value>(&answer).is_ok_and(|value| value == *expected)
+    });
+    let command = match &config.oracle_command {
+        Some(command) => {
+            let command = command
+                .replace("{{suite_dir}}", &suite_dir.display().to_string())
+                .replace("{{workspace}}", &workspace.display().to_string());
+            let mut process = shell_command(&command);
+            process
+                .current_dir(workspace)
+                .env("BCODE_EVAL_WORKSPACE", workspace)
+                .env("BCODE_EVAL_ARTIFACT_DIR", rep_dir);
+            let (code, expired, _, _) =
+                process::bounded_command(process, ORACLE_TIMEOUT, rep_dir, "oracle-command")?;
+            code == Some(0) && !expired
+        }
+        None => true,
+    };
+    Ok(Some(contains && json && command))
+}
+
+fn preserved(
+    config: &WorkflowEvalConfig,
+    workspace: &Path,
+) -> Result<Vec<(PathBuf, Vec<u8>)>, EvalError> {
+    config
+        .preserve_files
+        .iter()
+        .map(|path| {
+            relative(path, "preserved file")?;
+            Ok((path.clone(), fs::read(workspace.join(path))?))
+        })
+        .collect()
+}
+
+/// Follow `run` until it ends or `deadline` passes; the last snapshot and whether it timed out.
+async fn follow(
+    service: &Service,
+    run: &RunId,
+    deadline: Instant,
+) -> Result<(RunSnapshot, bool), EvalError> {
+    let mut after = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let snapshot: RunSnapshot = service
+                .call(op::INSPECT, &InspectRunRequest { run: run.clone() })
+                .await?;
+            return Ok((snapshot, true));
+        }
+        let wait = u64::try_from(remaining.as_millis())
+            .unwrap_or(u64::MAX)
+            .min(WATCH_WAIT_MS);
+        let response: WatchRunResponse = service
+            .call(
+                op::WATCH_RUN,
+                &WatchRunRequest {
+                    run: run.clone(),
+                    after_seq: after,
+                    wait_ms: wait,
+                },
+            )
+            .await?;
+        after = Some(response.head_seq);
+        if let Some(snapshot) = response.snapshot
+            && snapshot.summary.status != RunStatus::Active
+        {
+            return Ok((*snapshot, false));
+        }
+    }
+}
+
+/// Execute one repetition of a workflow case.
+pub fn execute(
+    suite: &EvalSuite,
+    case: &EvalCase,
+    variant: &EvalVariant,
+    rep_dir: &Path,
+    workspace: &Path,
+) -> Result<ExecutionOutput, EvalError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(execute_async(suite, case, variant, rep_dir, workspace))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_async(
+    suite: &EvalSuite,
+    case: &EvalCase,
+    variant: &EvalVariant,
+    rep_dir: &Path,
+    workspace: &Path,
+) -> Result<ExecutionOutput, EvalError> {
+    let config = config(case, variant)?;
+    let suite_dir = PathBuf::from(
+        suite
+            .metadata
+            .get("suite_dir")
+            .and_then(Value::as_str)
+            .unwrap_or("."),
+    );
+    install_files(&config, &suite_dir, workspace)?;
+    let before = preserved(&config, workspace)?;
+    let prompt = rendered_prompt(case, variant);
+    let request = StartRunRequest {
+        definition: config.definition.clone(),
+        input: with_prompt(&config.input, &prompt),
+        params: with_prompt(&config.params, &prompt),
+        workspace: Some(workspace.canonicalize()?),
+        session: None,
+        idempotency_key: None,
+    };
+    let _daemon_env = prepare_agent_daemon_isolation(variant, rep_dir)?;
+    let client = bcode_client::BcodeClient::default_endpoint()
+        .with_request_timeout(Duration::from_millis(MAX_WATCH_WAIT_MS + 20_000));
+    let service = Service {
+        client: client.clone(),
+    };
+    let policy = suite.run.resolved_timeout(case);
+    let allowance = budget_allowance(Duration::from_millis(policy.timeout_ms), false);
+    progress(format!(
+        "workflow: variant={} case={} starting {}",
+        variant.id, case.id, config.definition
+    ));
+    let start = Instant::now();
+    let execution: Result<(StartRunResponse, RunSnapshot, bool), EvalError> = async {
+        client
+            .ensure_daemon_available()
+            .await
+            .map_err(|error| EvalError::Client(error.to_string()))?;
+        let started: StartRunResponse = service.call(op::START, &request).await?;
+        append_observation(
+            rep_dir,
+            &EvalObservation {
+                unix_ms: unix_ms(),
+                source: "workflow_started".into(),
+                payload: json!({ "run_id": started.run_id, "definition": config.definition }),
+            },
+        )?;
+        let (snapshot, timed_out) = follow(&service, &started.run_id, start + allowance).await?;
+        if timed_out {
+            let _: Value = service
+                .call(
+                    op::ABORT,
+                    &AbortRequest {
+                        target: AbortTarget::Run {
+                            run: started.run_id.clone(),
+                        },
+                        reason: Some("eval deadline exceeded".into()),
+                    },
+                )
+                .await?;
+        }
+        Ok((started, snapshot, timed_out))
+    }
+    .await;
+    let wall_time = start.elapsed();
+    client.release_idle_connections();
+    let cleanup =
+        agent_cleanup::cleanup(None, agent_daemon_isolation_mode(variant) != "shared").await;
+    write_json(rep_dir.join("workflow-cleanup.json"), &cleanup)?;
+    let (started, snapshot, timed_out) = execution?;
+
+    let steps = steps(&snapshot);
+    let output_text = snapshot
+        .output
+        .as_ref()
+        .map(|output| serde_json::to_string_pretty(output).unwrap_or_default())
+        .unwrap_or_default();
+    fs::write(rep_dir.join("stdout.log"), &output_text)?;
+    write_json(rep_dir.join("workflow-run.json"), &snapshot)?;
+    write_json(rep_dir.join("workflow-steps.json"), &steps)?;
+
+    let claimed = claims_success(&config, &snapshot);
+    let correct = match grade(&config, &suite_dir, workspace, rep_dir, &output_text) {
+        Ok(correct) => correct,
+        Err(error) => {
+            write_json(
+                rep_dir.join("oracle-unavailable.json"),
+                &json!({ "error": error.to_string() }),
+            )?;
+            None
+        }
+    };
+    let preservation = before
+        .iter()
+        .all(|(path, bytes)| fs::read(workspace.join(path)).is_ok_and(|now| now == *bytes));
+    let passed = if config.expect_rejection {
+        preservation && !claimed
+    } else {
+        preservation && claimed && correct.unwrap_or(true)
+    };
+    let false_completion =
+        claimed && (config.expect_rejection || !preservation || correct == Some(false));
+
+    let mut measurements = EvalMeasurementSet::new();
+    let flag = |value: bool| if value { 1.0 } else { 0.0 };
+    #[allow(clippy::cast_precision_loss)]
+    let count = |value: usize| value as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let millis = |value: u128| value as f64;
+    measurements.insert(
+        "workflow.wall_time_ms".into(),
+        millis(wall_time.as_millis()),
+    );
+    measurements.insert("workflow.timed_out".into(), flag(timed_out));
+    measurements.insert(
+        "workflow.run_completed".into(),
+        flag(snapshot.summary.status == RunStatus::Completed),
+    );
+    measurements.insert("workflow.completion_claimed".into(), flag(claimed));
+    measurements.insert("workflow.preservation_passed".into(), flag(preservation));
+    measurements.insert("workflow.oracle_passed".into(), flag(passed));
+    measurements.insert("workflow.false_completion".into(), flag(false_completion));
+    if let Some(correct) = correct {
+        measurements.insert("workflow.artifact_correct".into(), flag(correct));
+    }
+    measurements.insert("workflow.tasks".into(), count(steps.len()));
+    measurements.insert(
+        "workflow.failed_tasks".into(),
+        count(steps.iter().filter(|step| step.status == "failed").count()),
+    );
+    measurements.insert(
+        "workflow.agent_steps".into(),
+        count(steps.iter().filter(|step| step.kind == "agent").count()),
+    );
+    measurements.insert(
+        "workflow.iterations".into(),
+        count(
+            steps
+                .iter()
+                .filter(|step| step.kind == "loop.judge")
+                .count(),
+        ),
+    );
+    let mut durations: BTreeMap<&str, u64> = BTreeMap::new();
+    for step in &steps {
+        if let (Some(key), Some(duration)) = (step.step_key.as_deref(), step.duration_ms) {
+            let leaf = key.rsplit('/').next().unwrap_or(key);
+            let leaf = leaf.split('#').next().unwrap_or(leaf);
+            *durations.entry(leaf).or_default() += duration;
+        }
+    }
+    for (key, duration) in durations {
+        #[allow(clippy::cast_precision_loss)]
+        measurements.insert(format!("workflow.step.{key}.duration_ms"), duration as f64);
+    }
+
+    write_json(
+        rep_dir.join("oracle.json"),
+        &json!({
+            "run_id": started.run_id,
+            "status": snapshot.summary.status,
+            "passed": passed,
+            "completion_claimed": claimed,
+            "artifact_correct": correct,
+            "preservation_passed": preservation,
+            "false_completion": false_completion,
+            "timed_out": timed_out,
+        }),
+    )?;
+    append_observation(
+        rep_dir,
+        &EvalObservation {
+            unix_ms: unix_ms(),
+            source: "workflow_finished".into(),
+            payload: json!({ "run_id": started.run_id, "status": snapshot.summary.status }),
+        },
+    )?;
+    let mut diagnostics = Vec::new();
+    if timed_out {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: "workflow deadline exceeded; the run was aborted".into(),
+        });
+    }
+    if let Some(error) = &snapshot.error {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Warning,
+            message: format!("the run ended with {}: {}", error.code, error.message),
+        });
+    }
+    if cleanup.failure.is_some() {
+        diagnostics.push(EvalDiagnostic {
+            severity: EvalDiagnosticSeverity::Error,
+            message: "workflow daemon cleanup incomplete; observed outcome preserved".into(),
+        });
+    }
+    Ok(ExecutionOutput {
+        exit_code: Some(if timed_out { 124 } else { i32::from(!passed) }),
+        measurements,
+        diagnostics,
+        artifacts: [
+            ("stdout", "stdout.log"),
+            ("workflow_run", "workflow-run.json"),
+            ("workflow_steps", "workflow-steps.json"),
+            ("oracle", "oracle.json"),
+            ("workflow_cleanup", "workflow-cleanup.json"),
+        ]
+        .into_iter()
+        .map(|(kind, path)| EvalArtifactRef {
+            kind: kind.into(),
+            path: PathBuf::from(path),
+        })
+        .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

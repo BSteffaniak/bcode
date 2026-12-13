@@ -1,0 +1,42 @@
+# The loop template end to end through the workflow executor, offline: the fake provider's
+# evaluator verdict claims completion with evidence, so the judge accepts it.
+schema_version = 1
+id = "swarm-offline-loop"
+name = "Workflow executor deterministic loop smoke"
+[run]
+repetitions = 1
+timeout_ms = 120000
+isolation = "temp_copy"
+randomize_case_order = false
+fail_fast = false
+
+[[variants]]
+id = "loop"
+executor = "workflow"
+config_toml = """
+[model.settings]
+fake_structured_output_json = '{"condition_met":true,"evidence":["fixture.txt states 2 + 2 = 4"],"summary":"evaluated","feedback":{"attempted_action":"read the fixture","made_progress":true,"next_action":"none"}}'
+"""
+[variants.metadata.workflow]
+definition = "loop"
+params = { prompt = "{{prompt}}", stop_condition = "The fixture's arithmetic has been checked.", max_iterations = 2 }
+success_pointer = "/outcome"
+success_values = ["complete"]
+expected_contains = ["evaluated"]
+preserve_files = ["fixture.txt"]
+
+[[cases]]
+id = "retained-contribution"
+fixture = "workspace"
+prompt = "Check the arithmetic in fixture.txt."
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.oracle_passed"
+min = 1
+required = true
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.iterations"
+min = 1
+max = 1
+required = true

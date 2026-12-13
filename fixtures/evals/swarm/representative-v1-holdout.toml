@@ -1,0 +1,112 @@
+schema_version = 1
+id = "swarm-representative-v1-holdout"
+name = "Representative holdout task families v1"
+[run]
+repetitions = 3
+timeout_ms = 600000
+isolation = "temp_copy"
+randomize_case_order = true
+fail_fast = false
+[metadata]
+paired_schedule_seed = 20261012
+require_paired_quality = true
+split = "holdout"
+fixture_version = "representative-v1"
+claim_scope = "fixed task-family diagnostic; no superiority or independent-task generalization"
+
+[[variants]]
+id = "direct"
+executor = "agent"
+config_toml = "[observability]\npersist_model_requests = true\npersist_tool_io = true\n"
+
+[[variants]]
+id = "loop"
+executor = "workflow"
+config_toml = "[observability]\npersist_model_requests = true\npersist_tool_io = true\n"
+[variants.metadata.workflow]
+definition = "loop"
+params = { prompt = "{{prompt}}", stop_condition = "Satisfy every TASK.md contract, deliver answer.json, preserve required inputs, and verify functional behavior; do not claim completion without artifacts.", max_iterations = 3 }
+success_pointer = "/outcome"
+success_values = ["complete"]
+
+[[variants]]
+id = "goal-solo"
+executor = "workflow"
+config_toml = "[observability]\npersist_model_requests = true\npersist_tool_io = true\n"
+[variants.metadata.workflow]
+definition = "goal"
+params = { objective = "{{prompt}}", stop_condition = "Satisfy every TASK.md contract, deliver answer.json, preserve required inputs, and verify functional behavior; do not claim completion without artifacts.", max_iterations = 3, agents = "solo" }
+success_pointer = "/status"
+success_values = ["achieved"]
+
+[[variants]]
+id = "goal-auto"
+executor = "workflow"
+config_toml = "[observability]\npersist_model_requests = true\npersist_tool_io = true\n"
+[variants.metadata.workflow]
+definition = "goal"
+params = { objective = "{{prompt}}", stop_condition = "Satisfy every TASK.md contract, deliver answer.json, preserve required inputs, and verify functional behavior; do not claim completion without artifacts.", max_iterations = 3, agents = "auto" }
+success_pointer = "/status"
+success_values = ["achieved"]
+
+[[variants]]
+id = "goal-swarm"
+executor = "workflow"
+config_toml = "[observability]\npersist_model_requests = true\npersist_tool_io = true\n"
+[variants.metadata.workflow]
+definition = "goal"
+params = { objective = "{{prompt}}", stop_condition = "Satisfy every TASK.md contract, deliver answer.json, preserve required inputs, and verify functional behavior; do not claim completion without artifacts.", max_iterations = 3, agents = "swarm" }
+success_pointer = "/status"
+success_values = ["achieved"]
+
+[[cases]]
+id = "holdout-debug"
+fixture = "representative-v1/workspaces/holdout-debug"
+prompt = "Read TASK.md and the supplied source modules. Complete its task and write answer.json. Never modify input.json or TASK.md. No grading assets are part of this workspace."
+[cases.metadata.workflow]
+oracle_command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-debug"
+preserve_files = ["input.json", "TASK.md"]
+[[cases.judges]]
+type = "command"
+command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-debug"
+timeout_ms = 30000
+required = true
+
+[[cases]]
+id = "holdout-parallel"
+fixture = "representative-v1/workspaces/holdout-parallel"
+prompt = "Read TASK.md and the supplied source modules. Complete its task and write answer.json. Never modify input.json or TASK.md. No grading assets are part of this workspace."
+[cases.metadata.workflow]
+oracle_command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-parallel"
+preserve_files = ["input.json", "TASK.md"]
+[[cases.judges]]
+type = "command"
+command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-parallel"
+timeout_ms = 30000
+required = true
+
+[[cases]]
+id = "holdout-recovery"
+fixture = "representative-v1/workspaces/holdout-recovery"
+prompt = "Read TASK.md and the supplied source modules. Complete its task and write answer.json. Never modify input.json or TASK.md. No grading assets are part of this workspace."
+[cases.metadata.workflow]
+oracle_command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-recovery"
+preserve_files = ["input.json", "TASK.md"]
+[[cases.judges]]
+type = "command"
+command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-recovery"
+timeout_ms = 30000
+required = true
+
+[[cases]]
+id = "holdout-review"
+fixture = "representative-v1/workspaces/holdout-review"
+prompt = "Read TASK.md and the supplied source modules. Complete its task and write answer.json. Never modify input.json or TASK.md. No grading assets are part of this workspace."
+[cases.metadata.workflow]
+oracle_command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-review"
+preserve_files = ["input.json", "TASK.md"]
+[[cases.judges]]
+type = "command"
+command = "python3 '{{suite_dir}}/representative-v1/oracles/grade.py' holdout-review"
+timeout_ms = 30000
+required = true

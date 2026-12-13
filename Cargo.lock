@@ -2348,6 +2348,7 @@ dependencies = [
  "bcode_prompt_cache",
  "bcode_session_models",
  "bcode_tool",
+ "bcode_workflow_plugin_models",
  "bcode_xray",
  "bcode_xray_models",
  "hex",

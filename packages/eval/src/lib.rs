@@ -52,6 +52,7 @@ pub async fn inspect_session_context_observations(
 }
 
 mod trace_exports;
+mod workflow;
 
 pub use sdk::{
     AgentStepCount, LatencyAtMost, NoopSdkEvalObserver, OutputContains, SDK_EVAL_RUN_FILENAME,
@@ -264,10 +265,19 @@ pub fn validate_suite(suite: &EvalSuite) -> Result<(), EvalError> {
                 variant.id
             )));
         }
+        if variant.executor == EvalExecutorKind::Workflow {
+            for case in &suite.cases {
+                workflow::config(case, variant)?;
+            }
+        }
         if let Some(config_toml) = &variant.config_toml {
-            if variant.executor != EvalExecutorKind::Agent {
+            if !matches!(
+                variant.executor,
+                EvalExecutorKind::Agent | EvalExecutorKind::Workflow
+            ) {
                 return Err(EvalError::Validation(format!(
-                    "variant {} sets config_toml but only agent variants accept a config overlay",
+                    "variant {} sets config_toml but only agent and workflow variants accept a \
+                     config overlay",
                     variant.id
                 )));
             }
@@ -925,6 +935,7 @@ fn execute_variant(
         EvalExecutorKind::DirectTool => {
             execute_direct_tool_variant(suite, case, variant, repetition, rep_dir, workspace)
         }
+        EvalExecutorKind::Workflow => workflow::execute(suite, case, variant, rep_dir, workspace),
         EvalExecutorKind::Replay => {
             execute_replay_variant(suite, case, variant, repetition, rep_dir, workspace)
         }

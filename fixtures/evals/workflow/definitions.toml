@@ -1,0 +1,37 @@
+# A definition file run through the workflow executor, offline: the executor installs it into
+# the case workspace, starts it, and grades the answer file it delivers. Shell steps only.
+schema_version = 1
+id = "workflow-definitions-offline"
+name = "Workflow executor runs a definition file and grades its delivered answer"
+[run]
+repetitions = 1
+timeout_ms = 60000
+isolation = "temp_copy"
+randomize_case_order = false
+fail_fast = false
+
+[[variants]]
+id = "definition"
+executor = "workflow"
+[variants.metadata.workflow]
+definition = "eval-answer"
+files = ["definitions/eval-answer.workflow.yaml"]
+answer_file = "answer.json"
+preserve_files = ["README.md"]
+
+[[cases]]
+id = "two-and-two"
+fixture = "workspace"
+[cases.metadata.workflow]
+input = { a = 2, b = 2 }
+expected_json = { sum = 4 }
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.oracle_passed"
+min = 1
+required = true
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.tasks"
+min = 3
+required = true

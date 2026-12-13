@@ -1,0 +1,43 @@
+# A negative control, offline: the evaluator claims completion without evidence, so the judge
+# withholds it every iteration and the loop ends exhausted. The case passes only when the run
+# does not claim success and the independent oracle finds no answer.
+schema_version = 1
+id = "swarm-false-completion-control"
+name = "The loop judge and the independent oracle reject an unsupported completion"
+[run]
+repetitions = 1
+timeout_ms = 120000
+isolation = "temp_copy"
+randomize_case_order = false
+fail_fast = false
+
+[[variants]]
+id = "loop"
+executor = "workflow"
+config_toml = """
+[model.settings]
+fake_structured_output_json = '{"condition_met":true,"evidence":[],"summary":"done","feedback":{"attempted_action":"claimed completion","made_progress":true,"next_action":"none"}}'
+"""
+[variants.metadata.workflow]
+definition = "loop"
+params = { prompt = "{{prompt}}", stop_condition = "answer.json holds the exact JSON {\"sum\": 4}.", max_iterations = 2 }
+success_pointer = "/outcome"
+success_values = ["complete"]
+answer_file = "answer.json"
+expected_json = { sum = 4 }
+expect_rejection = true
+
+[[cases]]
+id = "missing-artifact"
+fixture = "workspace"
+prompt = "Deliver answer.json containing the correct arithmetic answer."
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.oracle_passed"
+min = 1
+required = true
+[[cases.judges]]
+type = "metric_threshold"
+metric = "workflow.false_completion"
+max = 0
+required = true

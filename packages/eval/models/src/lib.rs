@@ -4,6 +4,9 @@
 
 //! Serializable schema types for Bcode eval suites, runs, and reports.
 
+mod workflow;
+pub use workflow::{WORKFLOW_PROMPT_PLACEHOLDER, WorkflowEvalConfig};
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -405,6 +408,8 @@ pub enum EvalExecutorKind {
     Agent,
     /// Direct tool invocation adapter.
     DirectTool,
+    /// A workflow run started through the daemon's workflow service and followed to its end.
+    Workflow,
     /// Replay/analyze existing artifacts.
     Replay,
 }
