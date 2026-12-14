@@ -567,6 +567,11 @@ async fn admit_spawned_session(
                 .clone_from(&context.selected_provider_plugin_id);
         }
     }
+    if let Some(failure) = bind_inherited_account(state, session.id, runtime_context.as_ref()).await
+    {
+        result.failure = Some(failure);
+        return result;
+    }
     let mut ownership = None;
     let admission = Box::pin(session_operations::submit_turn_with_runtime_context(
         state,
@@ -613,6 +618,56 @@ async fn admit_spawned_session(
         }
     }
     result
+}
+
+/// Record a child's inherited account as its durable model selection.
+///
+/// An account reaches a session only through a checked model selection, which turns verify
+/// against the caller configuration. A child inheriting its parent's account runs under the
+/// configuration it was spawned with, so the same selection is recorded with that configuration
+/// before the initial turn; otherwise the child's turns reject the account as changed.
+pub async fn bind_inherited_account(
+    state: &ServerState,
+    child: bcode_session_models::SessionId,
+    runtime: Option<&crate::ClientRuntimeContext>,
+) -> Option<SessionSpawnFailure> {
+    let context = runtime?;
+    let account = context.provider_context.account_reference.clone()?;
+    let failure = |message: &str| {
+        tracing::warn!(child_id = %child, error = %message, "inherited child account was not bound");
+        Some(SessionSpawnFailure {
+            stage: SessionSpawnStage::Admission,
+            code: "session_spawn_selection_unavailable".into(),
+            message: "the inherited account could not be selected for the child".into(),
+        })
+    };
+    let Ok(config) = crate::provider_accounts::explicit_config(Some(context)) else {
+        return failure("caller configuration is unavailable");
+    };
+    let Some(model_id) = context.selected_model_id.clone() else {
+        return failure("missing child account model");
+    };
+    let expected_revision = match state.sessions.session_model_revision(child).await {
+        Ok(revision) => revision,
+        Err(error) => return failure(&error.to_string()),
+    };
+    match session_operations::set_model_checked(
+        state,
+        child,
+        &config,
+        session_operations::ModelChange {
+            provider_plugin_id: context.selected_provider_plugin_id.clone(),
+            model_id,
+            external_auth_binding: None,
+            account_reference: Some(account),
+            expected_revision,
+        },
+    )
+    .await
+    {
+        Ok(_) => None,
+        Err(error) => failure(&error.to_string()),
+    }
 }
 
 #[cfg(test)]

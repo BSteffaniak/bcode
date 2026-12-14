@@ -300,6 +300,12 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
         &restored, &config, session.id, &request,
     ))
     .await;
+    Box::pin(assert_child_inherits_account(
+        &restored,
+        &config,
+        root.path(),
+    ))
+    .await;
     Box::pin(assert_account_rejections(&restored, config, session.id)).await;
     // ...but never after a later selection replaces the one it authorized.
     assert!(
@@ -594,6 +600,60 @@ async fn assert_account_resume(
     .await
     .unwrap();
     assert_eq!(response.provider_turn_id, "account-dispatched");
+}
+
+/// A delegated child inheriting the parent's account records it durably, so the child's own
+/// turns authorize the account under the configuration it was spawned with.
+async fn assert_child_inherits_account(
+    state: &ServerState,
+    config: &bcode_config::BcodeConfig,
+    root: &std::path::Path,
+) {
+    let child = state
+        .sessions
+        .create_session(None, root.to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let mut runtime = caller(config);
+    runtime.selected_provider_plugin_id = Some(PROVIDER.into());
+    runtime.selected_model_id = Some("glm-5".into());
+    runtime.provider_context.account_reference = Some("go".into());
+    assert!(
+        crate::session_spawning::bind_inherited_account(state, child, Some(&runtime))
+            .await
+            .is_none()
+    );
+    let durable = state
+        .sessions
+        .current_runtime_selection(child)
+        .await
+        .unwrap();
+    assert_eq!(durable.account_reference.as_deref(), Some("go"));
+    let mut selection = crate::session_model_selection(state, child).await;
+    assert_eq!(
+        selection.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    assert!(
+        authorized_turn_config(state, child, Some(&runtime), &mut selection, u64::MAX)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // An account the configuration does not own is refused before any turn.
+    let other = state
+        .sessions
+        .create_session(None, root.to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    runtime.provider_context.account_reference = Some("not-owned".into());
+    assert!(
+        crate::session_spawning::bind_inherited_account(state, other, Some(&runtime))
+            .await
+            .is_some()
+    );
 }
 
 async fn assert_account_rejections(
