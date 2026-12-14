@@ -1268,6 +1268,46 @@ impl BcodeRuntimeModel {
         }
     }
 
+    /// Close the root surface and give the chat back to the session it showed when the
+    /// surface opened.
+    fn close_root_surface(&mut self) {
+        self.loop_state.close_root_plugin_surface();
+        self.return_chat_to_closed_surface_origin();
+    }
+
+    /// Close the root surface with `outcome`, as
+    /// [`ChatLoopState::close_root_plugin_surface_with_outcome`] does, and give the chat back
+    /// to the session it showed when the surface opened.
+    ///
+    /// [`ChatLoopState::close_root_plugin_surface_with_outcome`]: super::chat_loop::ChatLoopState::close_root_plugin_surface_with_outcome
+    fn close_root_surface_with_outcome(
+        &mut self,
+        outcome: Option<serde_json::Value>,
+    ) -> Option<(String, Option<serde_json::Value>)> {
+        let closed = self
+            .loop_state
+            .close_root_plugin_surface_with_outcome(outcome);
+        self.return_chat_to_closed_surface_origin();
+        closed
+    }
+
+    /// A surface that opened a session lent the chat to it; once the surface has closed, the
+    /// chat returns to the session it showed when the surface opened, so later prompts and
+    /// commands reach that session rather than the one opened from the surface.
+    fn return_chat_to_closed_surface_origin(&mut self) {
+        let Some(origin) = self.loop_state.take_closed_surface_origin() else {
+            return;
+        };
+        if self.exit_after_plugin_surface || self.chat.viewing_session_id() == Some(origin) {
+            return;
+        }
+        let initial_window_request = super::history_flow::initial_transcript_window_request(
+            super::render::transcript_area_for_frame(&self.chat.app, self.committed_area),
+        );
+        super::session_flow::start_switch_session(&mut self.chat, origin, initial_window_request);
+        self.handle_session_changed();
+    }
+
     fn resume_screen_after_session_navigation(&mut self) {
         let expected = self.suspended_screen.take();
         let active = self.active_screen();
@@ -1282,8 +1322,9 @@ impl BcodeRuntimeModel {
         plugin_id: impl Into<String>,
         surface: bcode_plugin_sdk::tui::BoxedPluginTuiSurface,
     ) {
+        let origin = self.chat.viewing_session_id();
         self.loop_state
-            .queue_root_plugin_surface(plugin_id, surface);
+            .queue_root_plugin_surface_over_session(plugin_id, surface, origin);
         let _invalidation = self.synchronize_screen();
         self.invalidation = super::invalidation::UiInvalidation::Full;
     }
@@ -1484,8 +1525,7 @@ impl BcodeRuntimeModel {
             token.recovery_required();
             return;
         };
-        let Some((plugin_id, _)) = self.loop_state.close_root_plugin_surface_with_outcome(None)
-        else {
+        let Some((plugin_id, _)) = self.close_root_surface_with_outcome(None) else {
             token.recovery_required();
             return;
         };
@@ -1651,7 +1691,7 @@ impl BcodeRuntimeModel {
                 if token.terminal_applied().is_err() {
                     token.recovery_required();
                 }
-                self.loop_state.close_root_plugin_surface();
+                self.close_root_surface();
                 Some(super::invalidation::UiInvalidation::Structural)
             }
             A::Close { outcome } => {
@@ -1701,10 +1741,7 @@ impl BcodeRuntimeModel {
             bcode_plugin_sdk::tui::PluginTuiAction::None
             | bcode_plugin_sdk::tui::PluginTuiAction::Redraw => {}
             bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome } => {
-                if let Some((plugin_id, outcome)) = self
-                    .loop_state
-                    .close_root_plugin_surface_with_outcome(outcome)
-                {
+                if let Some((plugin_id, outcome)) = self.close_root_surface_with_outcome(outcome) {
                     return self.apply_plugin_surface_close(&plugin_id, outcome);
                 }
             }
@@ -1750,7 +1787,7 @@ impl BcodeRuntimeModel {
             }
             bcode_plugin_sdk::tui::PluginTuiAction::RunCommand { command } => {
                 self.chat.app.replace_composer_with(&command);
-                self.loop_state.close_root_plugin_surface();
+                self.close_root_surface();
             }
         }
         if has_effect {
@@ -4793,9 +4830,8 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                 } else {
                     match action {
                         Some(bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome }) => {
-                            if let Some((plugin_id, outcome)) = self
-                                .loop_state
-                                .close_root_plugin_surface_with_outcome(outcome)
+                            if let Some((plugin_id, outcome)) =
+                                self.close_root_surface_with_outcome(outcome)
                             {
                                 self.apply_plugin_surface_close(&plugin_id, outcome)
                             } else {
@@ -4865,7 +4901,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                         }
                         Some(bcode_plugin_sdk::tui::PluginTuiAction::RunCommand { command }) => {
                             self.chat.app.replace_composer_with(&command);
-                            self.loop_state.close_root_plugin_surface();
+                            self.close_root_surface();
                             super::invalidation::UiInvalidation::Structural
                         }
                         Some(bcode_plugin_sdk::tui::PluginTuiAction::Redraw) => {
@@ -10721,6 +10757,120 @@ mod tests {
         assert!(!model.loop_state.root_plugin_surface_is_suspended());
         assert!(!model.loop_state.root_plugin_session_is_attached());
         assert!(!model.chat.app.should_exit());
+        drop(model);
+    }
+
+    struct LendingSurface {
+        child: bcode_session_models::SessionId,
+    }
+
+    impl bcode_plugin_sdk::tui::PluginTuiSurface for LendingSurface {
+        fn id(&self) -> &'static str {
+            "test-lending"
+        }
+
+        fn title(&self) -> &'static str {
+            "Test Lending"
+        }
+
+        fn render(
+            &mut self,
+            _area: bmux_tui::geometry::Rect,
+            _frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
+        ) {
+        }
+
+        fn handle_event(
+            &mut self,
+            event: &bmux_tui::event::Event,
+            _host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
+        ) -> bcode_plugin_sdk::tui::PluginTuiAction {
+            match event {
+                bmux_tui::event::Event::Key(stroke)
+                    if stroke.key == bmux_keyboard::KeyCode::Char('o') =>
+                {
+                    bcode_plugin_sdk::tui::PluginTuiAction::OpenSession {
+                        session_id: self.child,
+                    }
+                }
+                bmux_tui::event::Event::Key(stroke)
+                    if stroke.key == bmux_keyboard::KeyCode::Char('q') =>
+                {
+                    bcode_plugin_sdk::tui::PluginTuiAction::Close { outcome: None }
+                }
+                _ => bcode_plugin_sdk::tui::PluginTuiAction::None,
+            }
+        }
+    }
+
+    fn key(
+        key: bmux_keyboard::KeyCode,
+        ctrl: bool,
+    ) -> bmux_tui_runtime::RuntimeEvent<super::BcodeRuntimeMessage> {
+        bmux_tui_runtime::RuntimeEvent::Terminal(bmux_tui::event::Event::Key(
+            bmux_keyboard::KeyStroke {
+                key,
+                modifiers: bmux_keyboard::Modifiers {
+                    ctrl,
+                    ..bmux_keyboard::Modifiers::NONE
+                },
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn closing_a_surface_returns_the_chat_to_the_session_that_opened_it() {
+        let origin = bcode_session_models::SessionId::new();
+        let child = bcode_session_models::SessionId::new();
+        let mut model = {
+            let chat = root_test_chat_with_history(origin, &[]);
+            let settings = super::super::chat_loop::TuiRuntimeSettings::bootstrap(
+                std::path::PathBuf::from("."),
+                &[],
+            );
+            let client = bcode_client::BcodeClient::default_endpoint();
+            let passive_client = client
+                .clone()
+                .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
+            let loop_state =
+                super::super::chat_loop::ChatLoopState::new(&client, &passive_client, false);
+            super::BcodeRuntimeModel::new(chat, settings, loop_state)
+        };
+        model.queue_plugin_surface("test.plugin", Box::new(LendingSurface { child }));
+
+        bmux_tui_runtime::Program::update(
+            &mut model,
+            key(bmux_keyboard::KeyCode::Char('o'), false),
+        )
+        .expect("open the child session");
+        assert_eq!(model.chat.viewing_session_id(), Some(child));
+        model.finish_plugin_session_attach(child, Ok(()));
+        let _damage = model.synchronize_screen();
+        bmux_tui_runtime::Program::update(&mut model, key(bmux_keyboard::KeyCode::Char('d'), true))
+            .expect("return to the surface");
+        assert_eq!(model.screen, super::BcodeRuntimeScreen::PluginSurface);
+        assert_eq!(
+            model.chat.viewing_session_id(),
+            Some(child),
+            "the surface covers the lent chat until it closes"
+        );
+
+        bmux_tui_runtime::Program::update(
+            &mut model,
+            key(bmux_keyboard::KeyCode::Char('q'), false),
+        )
+        .expect("close the surface");
+        assert!(!model.loop_state.has_root_plugin_surface());
+        assert_eq!(model.screen, super::BcodeRuntimeScreen::Chat);
+        assert_eq!(model.chat.viewing_session_id(), Some(origin));
+        let (effects, _notes) = model.chat.pending_effects.drain_runtime();
+        assert!(
+            effects.iter().any(|entry| matches!(
+                entry.effect,
+                super::super::effects::TuiEffect::OpenSession { session_id, .. } if session_id == origin
+            )),
+            "the chat reopens the session that opened the surface"
+        );
         drop(model);
     }
 

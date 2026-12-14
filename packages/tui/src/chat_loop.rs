@@ -176,6 +176,9 @@ struct RootPluginSurface {
     invalidation: bmux_tui_runtime::InvalidationSignal,
     active_tasks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pending_session_navigation: Option<bcode_session_models::SessionId>,
+    /// The session the chat showed when the surface opened. Opening a session from the
+    /// surface lends the chat to it; closing the surface gives the chat back to this one.
+    origin_session: Option<bcode_session_models::SessionId>,
 }
 
 /// Input held while an operation owns a plugin surface. Pointer motion and resizes coalesce,
@@ -443,6 +446,8 @@ pub struct ChatLoopState {
     milestone_requests: super::timeline_dialog::MilestonePageRequests,
     plugin_surface: Option<RootPluginSurface>,
     parent_plugin_surfaces: Vec<RootPluginSurface>,
+    /// The origin session of the root surface that closed last, until the chat returns to it.
+    closed_surface_origin: Option<bcode_session_models::SessionId>,
     /// The open model switcher.
     pub(crate) model_switcher: Option<super::model_switcher_host::ChatModelSwitcher>,
     pub(crate) model_switcher_generation: u64,
@@ -549,6 +554,7 @@ impl ChatLoopState {
             milestone_requests: super::timeline_dialog::MilestonePageRequests::default(),
             plugin_surface: None,
             parent_plugin_surfaces: Vec::new(),
+            closed_surface_origin: None,
             model_switcher: None,
             model_switcher_generation: 0,
             model_switcher_work: Vec::new(),
@@ -1429,10 +1435,22 @@ impl ChatLoopState {
         self.plugin_surface.is_some()
     }
 
+    #[cfg(test)]
     pub fn queue_root_plugin_surface(
         &mut self,
         plugin_id: impl Into<String>,
         surface: bcode_plugin_sdk::tui::BoxedPluginTuiSurface,
+    ) {
+        self.queue_root_plugin_surface_over_session(plugin_id, surface, None);
+    }
+
+    /// Queue a root surface opened while the chat showed `origin_session`, which the chat
+    /// returns to when the surface closes.
+    pub fn queue_root_plugin_surface_over_session(
+        &mut self,
+        plugin_id: impl Into<String>,
+        surface: bcode_plugin_sdk::tui::BoxedPluginTuiSurface,
+        origin_session: Option<bcode_session_models::SessionId>,
     ) {
         if let Some(active) = self.plugin_surface.take() {
             self.parent_plugin_surfaces.push(active);
@@ -1455,6 +1473,7 @@ impl ChatLoopState {
             invalidation,
             active_tasks,
             pending_session_navigation: None,
+            origin_session,
         });
     }
 
@@ -1895,6 +1914,7 @@ impl ChatLoopState {
             return None;
         }
         let surface = self.plugin_surface.take()?;
+        self.closed_surface_origin = surface.origin_session;
         self.restore_suspended_root_plugin_surface();
         Some((surface.plugin_id, outcome))
     }
@@ -1909,8 +1929,15 @@ impl ChatLoopState {
             surface.invalidation.request();
             return;
         }
-        self.plugin_surface = None;
+        if let Some(surface) = self.plugin_surface.take() {
+            self.closed_surface_origin = surface.origin_session;
+        }
         self.restore_suspended_root_plugin_surface();
+    }
+
+    /// The session the chat showed when the root surface that closed last opened, taken once.
+    pub const fn take_closed_surface_origin(&mut self) -> Option<bcode_session_models::SessionId> {
+        self.closed_surface_origin.take()
     }
 
     fn restore_suspended_root_plugin_surface(&mut self) {
@@ -4013,7 +4040,11 @@ pub fn apply_effect_result_with_frontend(
         },
         TuiEffectResult::PluginSurfaceOpened { plugin_id, result } => match result {
             Ok(surface) => {
-                loop_state.queue_root_plugin_surface(plugin_id, surface);
+                loop_state.queue_root_plugin_surface_over_session(
+                    plugin_id,
+                    surface,
+                    chat.viewing_session_id(),
+                );
                 chat.app.set_status("plugin surface opened".to_owned());
             }
             Err(error) => report_nonfatal_tui_error(chat, "Plugin surface unavailable", &error),
