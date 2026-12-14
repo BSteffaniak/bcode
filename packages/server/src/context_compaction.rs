@@ -1507,7 +1507,7 @@ pub async fn compact_context_with_selected_backend(
         context_format.map(|format| format.version),
         context_format.map(|format| format.compatibility_key.as_str()),
     );
-    let request = bcode_model::CompactContextRequest {
+    let mut request = bcode_model::CompactContextRequest {
         session_id,
         provider_context: selection.provider_context.clone(),
         model_id: model_id.clone(),
@@ -1515,6 +1515,16 @@ pub async fn compact_context_with_selected_backend(
         messages,
         tools: Vec::new(),
     };
+    // Before the reservation below: an account that cannot be materialized sends nothing.
+    crate::provider_accounts::materialize_for_session(
+        state,
+        session_id,
+        Some(provider_plugin_id),
+        &request.model_id,
+        &mut request.provider_context,
+    )
+    .await
+    .map_err(CompactionError::Provider)?;
     // Native provider operations have no replay contract. A durable reservation fences
     // ambiguous cancellation/crash outcomes rather than silently dispatching them again.
     let native_key = format!(

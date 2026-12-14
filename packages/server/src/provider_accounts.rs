@@ -502,6 +502,35 @@ async fn materialize_inner(
 }
 
 /// Keep invocation-specific non-auth semantics while replacing all account routing/auth policy.
+/// Resolve an account-bound context's credentials for a dispatch outside the model turn.
+///
+/// Model turns materialize the selected account at dispatch; compaction dispatches its own
+/// requests and needs the same credentials, resolved with the configuration that authorized
+/// the session's current selection. Contexts without an account are left unchanged.
+///
+/// # Errors
+/// Returns an error when the account needs a provider, has not been authorized for the
+/// session's current selection, or cannot be materialized.
+pub async fn materialize_for_session(
+    state: &ServerState,
+    session: SessionId,
+    provider: Option<&str>,
+    model: &str,
+    context: &mut ProviderRequestContext,
+) -> Result<(), String> {
+    let Some(account) = context.account_reference.clone() else {
+        return Ok(());
+    };
+    let provider = provider.ok_or("an explicit provider is required for an account")?;
+    let config = authorized_account_config(state, session).await.ok_or(
+        "the selected account has not been authorized by a turn in this session; send a message to authorize it",
+    )?;
+    let mut materialized = materialize(state, &config, provider, model, &account).await?;
+    preserve_request_context(&mut materialized, context);
+    *context = materialized;
+    Ok(())
+}
+
 pub fn preserve_request_context(
     context: &mut ProviderRequestContext,
     original: &ProviderRequestContext,

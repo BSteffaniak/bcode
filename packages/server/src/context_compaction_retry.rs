@@ -133,10 +133,21 @@ async fn collect_inner(
         if cancel.is_cancelled() {
             return Err(CompactionError::Cancelled);
         }
-        let (request, mut attempt) = Box::pin(prepare_synthesis_request(
+        let (mut request, mut attempt) = Box::pin(prepare_synthesis_request(
             state, session_id, selection, transcript, prompt, contract, cancel, policy,
         ))
         .await?;
+        // Resolve account credentials before the request is reserved: a failure here sends
+        // nothing, so it must not leave the operation blocked as if a request were spent.
+        crate::provider_accounts::materialize_for_session(
+            state,
+            session_id,
+            selection.provider_plugin_id.as_deref(),
+            &request.model_id,
+            &mut request.provider_context,
+        )
+        .await
+        .map_err(CompactionError::Provider)?;
         if let Some((checkpoint, key)) = checkpoint.as_mut()
             && let Some(lifecycle) = checkpoint.request_state.as_mut()
         {

@@ -487,6 +487,19 @@ async fn assert_account_discovery_and_dispatch(
     request
 }
 
+/// The auth profile a compaction request for the `go` account dispatches with.
+async fn compaction_account_auth(
+    state: &ServerState,
+    session_id: SessionId,
+) -> Result<Option<String>, String> {
+    let mut context = ProviderRequestContext {
+        account_reference: Some("go".into()),
+        ..Default::default()
+    };
+    materialize_for_session(state, session_id, Some(PROVIDER), "glm-5", &mut context).await?;
+    Ok(context.auth.and_then(|auth| auth.profile))
+}
+
 async fn assert_account_resume(
     restored: &ServerState,
     config: &bcode_config::BcodeConfig,
@@ -502,6 +515,7 @@ async fn assert_account_resume(
             .await
             .is_none()
     );
+    assert!(compaction_account_auth(restored, session_id).await.is_err());
     assert!(
         authorized_turn_config(restored, session_id, None, &mut selected, u64::MAX)
             .await
@@ -536,6 +550,14 @@ async fn assert_account_resume(
             .await
             .as_ref(),
         Some(&verified)
+    );
+    // Compaction dispatches its own requests: they carry the account's credentials too.
+    assert_eq!(
+        compaction_account_auth(restored, session_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("go")
     );
     selected.provider_context = validate(restored, &verified, PROVIDER, "glm-5", "go")
         .await
