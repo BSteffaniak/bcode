@@ -724,6 +724,11 @@ fn spawn_request(
 // A detached parent may use ordinary startup defaults, but those defaults cannot
 // authorize a pinned account. Do not let a matching model on an attached client
 // replace the account selected by the parent, either.
+//
+// An attached client launched from configuration carries that configuration's route
+// (often a pool), not an account the user later picked for the session. The parent's
+// own turn already verified a caller configuration for its current account selection;
+// the child is spawned under that configuration and revalidates the account against it.
 async fn child_runtime(
     state: &ServerState,
     parent: SessionId,
@@ -738,17 +743,29 @@ async fn child_runtime(
             "delegation requires the parent account and caller configuration",
         )
     };
-    let context = crate::attached_client_runtime_context(state, parent, selection)
+    let attached = crate::attached_client_runtime_context(state, parent, selection).await;
+    if let Some(context) = attached.as_ref().filter(|context| {
+        context.effective_config_toml.is_some()
+            && context.provider_context.account_reference.as_ref() == Some(account)
+            && context.selected_provider_plugin_id == selection.provider_plugin_id
+            && context.selected_model_id == selection.model_id
+    }) {
+        return Ok(Some(context.clone()));
+    }
+    let config = crate::provider_accounts::authorized_account_config(state, parent)
         .await
         .ok_or_else(unavailable)?;
-    if context.effective_config_toml.is_none()
-        || context.provider_context.account_reference.as_ref() != Some(account)
-        || context.selected_provider_plugin_id != selection.provider_plugin_id
-        || context.selected_model_id != selection.model_id
-    {
-        return Err(unavailable());
-    }
-    Ok(Some(context))
+    let effective_config =
+        bcode_config::encode_effective_config(&config).map_err(|_| unavailable())?;
+    Ok(Some(crate::ClientRuntimeContext {
+        working_directory: attached.and_then(|context| context.working_directory),
+        effective_config_toml: Some(Box::new(effective_config)),
+        selected_provider_plugin_id: selection.provider_plugin_id.clone(),
+        selected_model_id: selection.model_id.clone(),
+        requested_model_id: selection.requested_model_id.clone(),
+        provider_context: selection.provider_context.clone(),
+        ..crate::ClientRuntimeContext::default()
+    }))
 }
 
 /// Spawn failures whose identical retry reconciles with the same child.
