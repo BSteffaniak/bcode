@@ -433,7 +433,7 @@ pub struct ServerState {
     /// Caller configuration that last authorized each session's account-bound model selection,
     /// keyed by the selection's model revision so a later selection never inherits it.
     session_authorized_account_configs:
-        Mutex<BTreeMap<SessionId, (u64, bcode_config::BcodeConfig)>>,
+        Mutex<BTreeMap<SessionId, provider_accounts::AuthorizedAccountCaller>>,
     session_config_launches: Mutex<BTreeMap<SessionId, bcode_config::ConfigLaunchContext>>,
     session_external_configs: Mutex<BTreeSet<SessionId>>,
     session_skills: Mutex<BTreeMap<SessionId, Option<SkillRegistry>>>,

@@ -111,28 +111,56 @@ pub async fn authorized_turn_config(
             .session_authorized_account_configs
             .lock()
             .await
-            .insert(session, (revision, config.clone()));
+            .insert(
+                session,
+                AuthorizedAccountCaller {
+                    revision,
+                    config: config.clone(),
+                    launch: runtime.and_then(|runtime| runtime.config_launch.as_deref().cloned()),
+                },
+            );
     }
     Ok(Some(config))
 }
 
-/// The caller configuration that authorized `session`'s current account-bound selection.
+/// The caller that authorized a session's account-bound selection at one model revision.
+#[derive(Debug, Clone)]
+pub struct AuthorizedAccountCaller {
+    /// Model revision of the selection this caller authorized.
+    pub revision: u64,
+    /// The caller's verified effective configuration.
+    pub config: bcode_config::BcodeConfig,
+    /// The caller's configuration launch provenance, which exact account routing keys on.
+    pub launch: Option<bcode_config::ConfigLaunchContext>,
+}
+
+/// The caller that authorized `session`'s current account-bound selection.
 ///
-/// Requests outside the model turn itself (context compaction, its repairs and budgets) route
-/// the same account and need the same verified configuration. It is only returned while the
+/// Requests outside the model turn itself (context compaction, delegated children) route the
+/// same account and need the same verified configuration. It is only returned while the
 /// selection it authorized is still the session's current one.
-pub async fn authorized_account_config(
+pub async fn authorized_account_caller(
     state: &ServerState,
     session: SessionId,
-) -> Option<bcode_config::BcodeConfig> {
-    let (revision, config) = state
+) -> Option<AuthorizedAccountCaller> {
+    let caller = state
         .session_authorized_account_configs
         .lock()
         .await
         .get(&session)
         .cloned()?;
     let current = state.sessions.session_model_revision(session).await.ok()?;
-    (current == revision).then_some(config)
+    (current == caller.revision).then_some(caller)
+}
+
+/// The configuration that authorized `session`'s current account-bound selection.
+pub async fn authorized_account_config(
+    state: &ServerState,
+    session: SessionId,
+) -> Option<bcode_config::BcodeConfig> {
+    authorized_account_caller(state, session)
+        .await
+        .map(|caller| caller.config)
 }
 
 fn metadata(

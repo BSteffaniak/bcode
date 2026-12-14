@@ -550,6 +550,12 @@ async fn assert_account_resume(
     .await
     .unwrap()
     .unwrap();
+    // The verifying caller's launch provenance is kept with its configuration for children.
+    assert!(
+        authorized_account_caller(restored, session_id)
+            .await
+            .is_some_and(|caller| caller.launch.is_some())
+    );
     // The verified configuration routes the same account for non-turn requests...
     assert_eq!(
         authorized_account_config(restored, session_id)
@@ -641,6 +647,20 @@ async fn assert_child_inherits_account(
             .unwrap()
             .is_some()
     );
+    // The child's turn pins the account itself, which needs the caller's launch provenance.
+    let mut unpinned = selection.clone();
+    let mut without_launch = runtime.clone();
+    without_launch.config_launch = None;
+    assert_eq!(
+        crate::account_routing::freeze_for_turn(state, child, &mut unpinned, Some(&without_launch))
+            .await
+            .unwrap_err(),
+        "caller configuration provenance unavailable"
+    );
+    crate::account_routing::freeze_for_turn(state, child, &mut selection, Some(&runtime))
+        .await
+        .unwrap();
+    assert!(selection.provider_context.account_routing_frozen);
     // An account the configuration does not own is refused before any turn.
     let other = state
         .sessions

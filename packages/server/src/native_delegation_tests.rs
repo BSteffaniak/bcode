@@ -577,15 +577,39 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
         .unwrap();
     let state = &fixture.state;
     let parent = fixture.parent.id;
-    let authorize = |revision| async move {
+    let authorize = |revision, launch: Option<bcode_config::ConfigLaunchContext>| async move {
         state
             .session_authorized_account_configs
             .lock()
             .await
-            .insert(parent, (revision, bcode_config::BcodeConfig::default()));
+            .insert(
+                parent,
+                crate::provider_accounts::AuthorizedAccountCaller {
+                    revision,
+                    config: bcode_config::BcodeConfig::default(),
+                    launch,
+                },
+            );
     };
     // A configuration verified for an earlier selection never authorizes the current one.
-    authorize(revision + 1).await;
+    authorize(
+        revision + 1,
+        Some(bcode_config::ConfigLaunchContext::default()),
+    )
+    .await;
+    assert_eq!(
+        fixture
+            .failure_code(
+                fixture.parent.id,
+                NATIVE_DELEGATION_DELEGATE_OPERATION,
+                serde_json::to_value(delegate_request(SessionId::new())).unwrap()
+            )
+            .await,
+        "native_delegation_account_unavailable"
+    );
+    // Without the verifying caller's launch provenance the child could not pin the account on
+    // its own turns, so it is refused before any child is created.
+    authorize(revision, None).await;
     assert_eq!(
         fixture
             .failure_code(
@@ -598,7 +622,7 @@ async fn detached_account_does_not_delegate_using_daemon_credentials() {
     );
     // The configuration the parent's turn verified for this selection carries the account to
     // the child, which revalidates it there (this fixture's configuration has no such account).
-    authorize(revision).await;
+    authorize(revision, Some(bcode_config::ConfigLaunchContext::default())).await;
     assert_ne!(
         fixture
             .failure_code(

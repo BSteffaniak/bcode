@@ -752,12 +752,16 @@ async fn child_runtime(
     }) {
         return Ok(Some(context.clone()));
     }
-    let config = crate::provider_accounts::authorized_account_config(state, parent)
+    // The child pins the account itself, which needs the configuration's launch provenance
+    // as well as its contents.
+    let caller = crate::provider_accounts::authorized_account_caller(state, parent)
         .await
         .ok_or_else(unavailable)?;
+    let launch = caller.launch.ok_or_else(unavailable)?;
     let effective_config =
-        bcode_config::encode_effective_config(&config).map_err(|_| unavailable())?;
+        bcode_config::encode_effective_config(&caller.config).map_err(|_| unavailable())?;
     Ok(Some(crate::ClientRuntimeContext {
+        config_launch: Some(Box::new(launch)),
         working_directory: attached.and_then(|context| context.working_directory),
         effective_config_toml: Some(Box::new(effective_config)),
         selected_provider_plugin_id: selection.provider_plugin_id.clone(),
