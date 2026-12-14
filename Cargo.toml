@@ -333,6 +333,7 @@ bcode_model_schema                      = { version = "0.0.1-alpha.0", default-f
 bcode_models_site                       = { version = "0.0.1-alpha.0", default-features = false, path = "packages/models-site" }
 bcode_models_site_ui                    = { version = "0.0.1-alpha.0", default-features = false, path = "packages/models-site/ui" }
 bcode_ocr_plugin                        = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/ocr-plugin" }
+bcode_open_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/open-plugin" }
 bcode_openai_compatible_provider_plugin = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/openai-compatible-provider-plugin" }
 bcode_openai_responses                  = { version = "0.0.1-alpha.0", default-features = false, path = "packages/openai-responses" }
 bcode_opencode_session_import_plugin    = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/opencode-session-import-plugin" }
@@ -357,7 +358,6 @@ bcode_provider_auth                     = { version = "0.0.1-alpha.0", default-f
 bcode_provider_auth_models              = { version = "0.0.1-alpha.0", default-features = false, path = "packages/provider-auth/models" }
 bcode_question_plugin                   = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/question-plugin" }
 bcode_read_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/read-plugin" }
-bcode_open_plugin                       = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/open-plugin" }
 bcode_sdk_session_import_plugin         = { version = "0.0.1-alpha.0", default-features = false, path = "plugins/sdk-session-import-plugin" }
 bcode_server                            = { version = "0.0.1-alpha.0", default-features = false, path = "packages/server" }
 bcode_session                           = { version = "0.0.1-alpha.0", default-features = false, path = "packages/session" }
@@ -424,39 +424,39 @@ bmux_codec = { default-features = false, features = [
     "typed-stable",
     "compression-lz4",
     "compression-zstd",
-], version = "0.0.1-alpha.4" }
-bmux_color = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_config_composition = { version = "0.0.1-alpha.4", default-features = false }
-bmux_html = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_html_models = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_html_view = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_image = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_ipc = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_keyboard = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_markdown = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_mermaid_render = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_plugin = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_plugin_runtime = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_plugin_schema = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_plugin_sdk = { default-features = false, version = "0.0.1-alpha.4" }
+], version = "0.0.1-alpha.5" }
+bmux_color = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_config_composition = { version = "0.0.1-alpha.5", default-features = false }
+bmux_html = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_html_models = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_html_view = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_image = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_ipc = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_keyboard = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_markdown = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_mermaid_render = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_plugin = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_plugin_runtime = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_plugin_schema = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_plugin_sdk = { default-features = false, version = "0.0.1-alpha.5" }
 bmux_pty = { default-features = false, features = [
     "native",
-], version = "0.0.1-alpha.4" }
-bmux_syntax_render = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_terminal = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_terminal_grid = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_terminal_protocol = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_text_edit = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_tui = { default-features = false, version = "0.0.1-alpha.4" }
+], version = "0.0.1-alpha.5" }
+bmux_syntax_render = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_terminal = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_terminal_grid = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_terminal_protocol = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_text_edit = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_tui = { default-features = false, version = "0.0.1-alpha.5" }
 # BMUX text-input currently imports scroll_view without enabling its feature. Keep
 # isolated consumer builds working until upstream text-input owns this dependency.
-bmux_tui_components = { default-features = false, version = "0.0.1-alpha.4", features = [
+bmux_tui_components = { default-features = false, version = "0.0.1-alpha.5", features = [
     "completion",
     "disclosure",
     "scroll-view",
 ] }
-bmux_tui_runtime = { default-features = false, version = "0.0.1-alpha.4" }
-bmux_web_renderer = { default-features = false, version = "0.0.1-alpha.4" }
+bmux_tui_runtime = { default-features = false, version = "0.0.1-alpha.5" }
+bmux_web_renderer = { default-features = false, version = "0.0.1-alpha.5" }
 
 # External dependencies
 anyhow = { version = "1.0.102", default-features = false }
