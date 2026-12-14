@@ -1,0 +1,74 @@
+/// Client-local Vox dictation control. No audio or final text crosses it, and
+/// the daemon's provider fails closed: only a client-local frontend binding
+/// accepts actions.
+plugin bcode.vox version 1;
+
+capability VOX_CONTROL = bcode.vox.control;
+
+/// Actions on the local dictation runtime.
+@capability(VOX_CONTROL)
+@interface-version(1)
+interface vox-actions {
+    /// A user-selected control action.
+    enum action {
+        /// Start recording.
+        start,
+        /// Stop and transcribe.
+        stop,
+        /// Toggle start/stop.
+        toggle,
+        /// Cancel current work.
+        cancel,
+    }
+
+    /// Acceptance is not a claim of transcription or delivery completion.
+    record action-response {
+        /// The local runtime accepted the action. Never retry automatically.
+        accepted: bool,
+    }
+
+    /// A normalized, secret-safe failure.
+    record vox-failure {
+        code: string,
+        message: string,
+    }
+
+    /// Accept one action on the bound local runtime.
+    command action(action: action) -> result<action-response, vox-failure>;
+}
+
+/// Redacted status of the local dictation runtime.
+@capability(VOX_CONTROL)
+@interface-version(1)
+interface vox-status {
+    /// Portable runtime state.
+    variant status {
+        /// No operation.
+        idle,
+        /// Capturing.
+        recording { operation: u64 },
+        /// Processing.
+        transcribing { operation: u64 },
+        /// Delivering final output.
+        delivering { operation: u64 },
+        /// A safe, normalized diagnostic only.
+        failed { message: string },
+    }
+
+    /// Availability and state, excluding transcripts and device details.
+    record status-response {
+        /// Whether the request reached a client-local runtime.
+        local_frontend: bool,
+        /// Absent when no local runtime is bound (never a synthetic idle).
+        status: status?,
+    }
+
+    /// A normalized, secret-safe failure.
+    record vox-failure {
+        code: string,
+        message: string,
+    }
+
+    /// Read the runtime's current state without recording or transcribing.
+    query status() -> result<status-response, vox-failure>;
+}

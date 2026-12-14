@@ -4378,6 +4378,9 @@ dependencies = [
  "bcode_command",
  "bcode_plugin_sdk",
  "bcode_vox",
+ "bmux_ipc",
+ "bmux_plugin_schema",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]

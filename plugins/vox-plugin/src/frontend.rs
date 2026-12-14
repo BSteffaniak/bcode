@@ -71,16 +71,7 @@ impl<C: LocalControl> LocalFrontend<C> {
     /// ownership, framing, or compatibility validation fails. A transport failure
     /// may follow accepted cancellation; this method never retries it.
     pub fn shutdown(&mut self) -> Result<(), ServiceResponse> {
-        let request = ServiceRequest {
-            interface_id: service::INTERFACE_ID.into(),
-            operation: "action".into(),
-            payload: br#"{"version":1,"action":"cancel"}"#.to_vec(),
-        };
-        let response = self.invoke(&request);
-        if response.error.is_some() {
-            Err(response)
-        } else {
-            Ok(())
-        }
+        service::action(service::Action::Cancel, Some(&mut self.control))
+            .map_err(|(code, message)| ServiceResponse::error(code, message))
     }
 }

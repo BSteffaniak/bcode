@@ -2392,6 +2392,47 @@ where
     )
 }
 
+/// The product invocation a generated client sends for one operation of a
+/// BPDL-generated contract: its checked request frame.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded.
+pub fn endpoint_request<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    request: &E::Request,
+) -> bmux_plugin_sdk::Result<ServiceRequest> {
+    let payload = bmux_plugin_sdk::encode_service_message(request)?;
+    Ok(ServiceRequest {
+        interface_id: E::INTERFACE_ID.as_str().to_owned(),
+        operation: E::OPERATION.as_str().to_owned(),
+        payload: bmux_plugin_sdk::service_contract::encode(
+            E::INTERFACE_ID.as_str(),
+            E::SERVICE_CONTRACT,
+            &payload,
+        )?,
+    })
+}
+
+/// Decode the checked response frame of one operation of a BPDL-generated contract.
+///
+/// # Errors
+///
+/// Returns the response's service error, or `invalid_response` when the payload is
+/// not `E`'s response frame.
+pub fn decode_endpoint_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: &ServiceResponse,
+) -> Result<E::Response, ServiceError> {
+    if let Some(error) = &response.error {
+        return Err(error.clone());
+    }
+    bmux_plugin_sdk::service_contract::decode_response(&response.payload)
+        .and_then(bmux_plugin_sdk::decode_service_message)
+        .map_err(|error| ServiceError {
+            code: "invalid_response".to_owned(),
+            message: error.to_string(),
+        })
+}
+
 /// Call one operation of a BPDL-generated contract through a product service call.
 ///
 /// `call` performs one product service invocation (a loaded plugin's service,
@@ -2738,8 +2779,8 @@ pub mod prelude {
         ServiceBridgeCallback, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
         ServiceError, ServiceEventCallback, ServiceEventEmitter, ServiceRequest, ServiceResponse,
         TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
-        decode_endpoint_request, endpoint_response, prepare_tool_from_definitions,
-        prepare_tool_service_response, serve_generated,
+        decode_endpoint_request, decode_endpoint_response, endpoint_request, endpoint_response,
+        prepare_tool_from_definitions, prepare_tool_service_response, serve_generated,
     };
     pub use crate::{ProductHostBridge, define_plugin};
 }

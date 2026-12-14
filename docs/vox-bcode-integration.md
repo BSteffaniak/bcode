@@ -16,13 +16,14 @@ Public Rust APIs:
 * `VoxPlugin: RustPlugin` registers these commands. Its native service export
   always calls `service::dispatch(request, None)`. Thus daemon actions fail with
   `local_frontend_required`; daemon status says unavailable, never synthetic Idle.
-* `service::INTERFACE_ID = "bcode.vox.control/v1"`, `VERSION = 1`.
-  `action` takes `ActionRequest { version, action: contracts::Action }`, returns
-  `ActionResponse { version, accepted }`. Acceptance does **not** mean successful
-  transcription/delivery. `status` takes `StatusRequest { version }`, returns
-  `StatusResponse { version, local_frontend, status: Option<contracts::Status> }`.
-  Typed control requests deny unknown fields, reject unsupported versions and
-  operations, and enforce a 4096-byte bound. Never retry mutations automatically.
+* The control contract is declared in BPDL (`plugins/vox-plugin/bpdl/vox-control.bpdl`)
+  and generated into `service::contract`: `vox-actions/v1` `action(action)` returns
+  `result<action-response { accepted }, vox-failure>`, and `vox-status/v1` `status()`
+  returns `result<status-response { local_frontend, status: status? }, vox-failure>`.
+  Acceptance does **not** mean successful transcription/delivery. Requests must be
+  the generated clients' checked frames (anything else, including the retired
+  `bcode.vox.control/v1` JSON, is refused); unknown operations fail closed and
+  input is bounded at 4096 bytes. Never retry mutations automatically.
 * `service::LocalControl` has `action(&mut self, Action) -> bcode_vox::Result<()>`
   and `status(&self) -> bcode_vox::Result<Status>`. All failures and Failed status
   diagnostics are normalized rather than reflecting backend strings.
@@ -122,7 +123,7 @@ Exact existing integration points inspected:
    not per session and not per command. Status polling must be bounded/coalesced.
 4. Plugin-owned registration factory for this registry should construct
    `LocalFrontend::new(LocalService)` on the selected client worker and declare
-   `bcode.vox.control/v1` plus the five `commands()` IDs. No host-side parsing of
+   `vox-actions/v1`, `vox-status/v1` and the five `commands()` IDs. No host-side parsing of
    Vox action names is needed. The factory entry cannot be implemented against
    today's SDK because this generic registry contract does not exist yet.
 

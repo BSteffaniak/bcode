@@ -1,9 +1,11 @@
 //! Behavioral coverage only: no microphone, network, shell, clipboard or inference.
-use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
+use bcode_plugin_sdk::{
+    ServiceRequest, ServiceResponse, decode_endpoint_response, endpoint_request,
+};
 use bcode_vox::contracts::{Action, Error, Status};
 use bcode_vox_plugin::{
     frontend::LocalFrontend,
-    service::{self, LocalControl, StatusResponse},
+    service::{self, LocalControl, StatusResponse, contract},
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
@@ -27,28 +29,48 @@ impl LocalControl for Fake {
         })
     }
 }
-fn request(operation: &str, payload: &str) -> ServiceRequest {
-    ServiceRequest {
-        interface_id: service::INTERFACE_ID.into(),
-        operation: operation.into(),
-        payload: payload.as_bytes().to_vec(),
+type ActionEndpoint = contract::vox_actions::client::ActionEndpoint;
+type StatusEndpoint = contract::vox_status::client::StatusEndpoint;
+
+fn action_request(action: service::Action) -> ServiceRequest {
+    endpoint_request::<ActionEndpoint>(&contract::vox_actions::client::ActionRequest { action })
+        .unwrap()
+}
+fn status_request() -> ServiceRequest {
+    endpoint_request::<StatusEndpoint>(&()).unwrap()
+}
+/// The error code of a response: the contract's failure or the invocation's own.
+fn code(response: &ServiceResponse) -> Option<String> {
+    if let Some(error) = &response.error {
+        return Some(error.code.clone());
+    }
+    match decode_endpoint_response::<ActionEndpoint>(response) {
+        Ok(result) => result.err().map(|failure| failure.code),
+        Err(_) => decode_endpoint_response::<StatusEndpoint>(response)
+            .unwrap()
+            .err()
+            .map(|failure| failure.code),
     }
 }
-fn code(response: &ServiceResponse) -> Option<&str> {
-    response.error.as_ref().map(|error| error.code.as_str())
+fn status(response: &ServiceResponse) -> StatusResponse {
+    decode_endpoint_response::<StatusEndpoint>(response)
+        .unwrap()
+        .unwrap()
 }
+const ACTIONS: [service::Action; 4] = [
+    service::Action::Start,
+    service::Action::Stop,
+    service::Action::Toggle,
+    service::Action::Cancel,
+];
 
 #[test]
 fn absent_frontend_never_claims_idle_or_accepts_actions() {
-    for action in ["start", "stop", "toggle", "cancel"] {
-        let response = service::dispatch(
-            &request("action", &format!(r#"{{"version":1,"action":"{action}"}}"#)),
-            None,
-        );
-        assert_eq!(code(&response), Some("local_frontend_required"));
+    for action in ACTIONS {
+        let response = service::dispatch(&action_request(action), None);
+        assert_eq!(code(&response).as_deref(), Some("local_frontend_required"));
     }
-    let response = service::dispatch(&request("status", r#"{"version":1}"#), None);
-    let value: StatusResponse = response.payload_json().unwrap();
+    let value = status(&service::dispatch(&status_request(), None));
     assert!(!value.local_frontend);
     assert!(value.status.is_none());
 }
@@ -58,13 +80,11 @@ fn bound_frontend_consumes_each_user_action_once() {
     let fake = Fake::default();
     let observed = fake.actions.clone();
     let mut frontend = LocalFrontend::new(fake);
-    for action in ["start", "stop", "toggle", "cancel"] {
-        let response = frontend.invoke(&request(
-            "action",
-            &format!(r#"{{"version":1,"action":"{action}"}}"#),
-        ));
-        assert!(response.error.is_none());
-        let value: service::ActionResponse = response.payload_json().unwrap();
+    for action in ACTIONS {
+        let response = frontend.invoke(&action_request(action));
+        let value = decode_endpoint_response::<ActionEndpoint>(&response)
+            .unwrap()
+            .unwrap();
         assert!(value.accepted);
     }
     assert_eq!(
@@ -81,16 +101,18 @@ fn unsafe_diagnostics_are_normalized_and_failures_not_retried() {
     };
     let observed = fake.actions.clone();
     let mut frontend = LocalFrontend::new(fake);
-    let response = frontend.invoke(&request("action", r#"{"version":1,"action":"stop"}"#));
-    assert_eq!(code(&response), Some("local_runtime_failed"));
-    assert!(!response.error.unwrap().message.contains("private"));
+    let response = frontend.invoke(&action_request(service::Action::Stop));
+    let failure = decode_endpoint_response::<ActionEndpoint>(&response)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(failure.code, "local_runtime_failed");
+    assert!(!failure.message.contains("private"));
     assert_eq!(observed.borrow().len(), 1);
-    let response = frontend.invoke(&request("status", r#"{"version":1}"#));
-    let value: StatusResponse = response.payload_json().unwrap();
+    let value = status(&frontend.invoke(&status_request()));
     assert!(value.local_frontend);
     assert_eq!(
         value.status,
-        Some(Status::Failed {
+        Some(service::Status::Failed {
             message: "Vox local operation failed".into()
         })
     );
@@ -102,24 +124,41 @@ fn invalid_payloads_cannot_select_or_spoof_locality() {
     let fake = Fake::default();
     let observed = fake.actions.clone();
     let mut frontend = LocalFrontend::new(fake);
+    let interface = contract::vox_actions::INTERFACE_ID;
+    // Anything that is not the generated client's checked frame is refused,
+    // including the retired JSON contract and its locality field.
     for payload in [
-        r#"{"version":2,"action":"start"}"#,
-        r#"{"version":1,"action":"start","local_frontend":true}"#,
-        r#"{"version":1,"action":"capture"}"#,
-        r#"{"version":1}"#,
+        br#"{"version":1,"action":"start"}"#.as_slice(),
+        br#"{"version":1,"action":"start","local_frontend":true}"#.as_slice(),
+        b"".as_slice(),
     ] {
-        assert!(frontend.invoke(&request("action", payload)).error.is_some());
+        let request = ServiceRequest {
+            interface_id: interface.as_str().into(),
+            operation: "action".into(),
+            payload: payload.to_vec(),
+        };
+        assert_eq!(
+            code(&frontend.invoke(&request)).as_deref(),
+            Some("invalid_request")
+        );
     }
+    let mut oversized = action_request(service::Action::Start);
+    oversized.payload.resize(service::MAX_REQUEST_BYTES + 1, 0);
     assert_eq!(
-        code(&frontend.invoke(&request(
-            "action",
-            &"x".repeat(service::MAX_REQUEST_BYTES + 1)
-        ))),
+        code(&frontend.invoke(&oversized)).as_deref(),
         Some("request_too_large")
     );
+    let mut unknown = action_request(service::Action::Start);
+    unknown.operation = "microphone".into();
     assert_eq!(
-        code(&frontend.invoke(&request("microphone", "{}"))),
+        code(&frontend.invoke(&unknown)).as_deref(),
         Some("unsupported_operation")
+    );
+    let mut retired = action_request(service::Action::Start);
+    retired.interface_id = "bcode.vox.control/v1".into();
+    assert_eq!(
+        code(&frontend.invoke(&retired)).as_deref(),
+        Some("unsupported_interface")
     );
     assert!(observed.borrow().is_empty());
 }
@@ -163,13 +202,13 @@ fn daemon_commands_fail_closed_and_reject_arguments() {
         payload: br#"{"command_id":"vox.start","args":{},"context":null}"#.to_vec(),
     };
     assert_eq!(
-        code(&service::dispatch(&request, None)),
+        code(&service::dispatch(&request, None)).as_deref(),
         Some("local_frontend_required")
     );
     let mut request = request;
     request.payload = br#"{"command_id":"vox.start","args":{"arguments":"clipboard"}}"#.to_vec();
     assert_eq!(
-        code(&service::dispatch(&request, None)),
+        code(&service::dispatch(&request, None)).as_deref(),
         Some("invalid_arguments")
     );
 }
