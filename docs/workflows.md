@@ -974,24 +974,52 @@ the plugin to enable.
 |---|---|
 | `/loop <prompt> --until <stop condition> [--max <iterations>]` | the `loop` template |
 | `/goal <objective> [--until <stop condition>] [--max <iterations>] [--swarm \| --solo]` | the `goal` template |
+| `/loop continue [<run>] [--max <iterations>]`, `/goal continue [<run>] [--max <iterations>]` | the same template, continuing a finished run |
+| `/goal answer <text>` | nothing new: answers the question the session's newest goal waits on |
 | `bcode goal <objective> [options]` | the `goal` template, followed until it ends |
+| `bcode goal continue <run> [--max-iterations <n>]` | the `goal` template, continuing `<run>`, followed until it ends |
+| `bcode goal answer <run> <text>` | nothing new: answers the question `<run>` waits on |
 
 The slash commands start the run in the session's directory, as the session's run, so its
 agents work in child sessions of the session. In the terminal UI they open `/workflows` on
 the new run; their reply also names the run, to follow with `/workflows <run>` or
 `bcode workflows watch <run>` where no workflow UI is at hand. `/loop status` and `/goal status` list
-the session's newest run's iterations; `/loop stop` and `/goal stop` abort it.
+the session's newest run's iterations, and the question it waits on; `/loop stop` and
+`/goal stop` abort it. `continue` and `answer` act on the session's newest run of the template
+unless `continue` names a run.
 
 `bcode goal` takes `--stop-condition`, `--guidance`, `--max-iterations`, `--max-stalled`,
 `--agents auto|solo|swarm`, `--session`, `--workspace` and the judgement options below. It
-prints a line per judged iteration and the result, and exits with `0` when the goal was
-achieved, `1` when it ended otherwise and `2` when it was aborted. `--detach` only starts the
-run; `--json` prints the started run, or the finished run's output.
+prints a line per judged iteration, the planner's questions with the command that answers
+them, and the result, and exits with `0` when the goal was achieved, `1` when it ended
+otherwise and `2` when it was aborted. `--detach` only starts the run; `--json` prints the
+started run, or the finished run's output. `bcode goal continue` takes `--detach` and `--json`
+too. An objective that begins with the word `continue` or `answer` is read as that subcommand.
+
+### Continuing a finished run
+
+A loop or goal that stopped without reaching its stop condition (`exhausted`, `stalled`,
+`blocked`, a goal's `unverified`, or a run that failed or was aborted after it had a plan) can
+be continued. Continuing reads the finished run and starts a new run of the same template with
+the same parameters, session and working directory, a fresh iteration allowance (`--max`, or
+the template's default), and a `continues` parameter that names the earlier run and carries
+what it established:
+
+* for a goal: its plan, the user's answers to the planner, the checkpoints as last evaluated,
+  the evidence and summary of its last iteration, and the evaluator's last handoff (for an
+  `unverified` goal, the gaps the verification found). The new run skips planning;
+* for a loop: the evidence, summary and handoff of its last iteration;
+* `iterations`: how many iterations the goal or loop ran before, across every run it continues.
+
+The earlier run is left as it ended; the `continues` parameter in the new run's input is the
+durable link, and `/goal status` shows it. Continuing the same run twice returns the run that
+already continues it. A run that is still active, that reached its stop condition, or a goal
+that ended before it had a plan, is not continued.
 
 ### The `loop` template
 
 Parameters: `prompt` and `stop_condition` (required), `max_iterations` (default 10, at most
-200), `max_stalled` (default 3) and `judgement`. Each iteration is a block of three steps:
+200), `max_stalled` (default 3), `judgement` and `continues`. Each iteration is a block of three steps:
 
 1. `work`, an agent that works on `prompt`, reading the previous iteration's feedback;
 2. `evaluate`, a read-only agent that checks `stop_condition` against inspectable evidence and
@@ -1005,12 +1033,20 @@ The run's output is the last judgement: `outcome` (`complete`, `blocked`, `stall
 ### The `goal` template
 
 Parameters: `objective` (required), `stop_condition`, `guidance`, `agents` (`auto`, `solo` or
-`swarm`), `max_iterations` (default 20), `max_stalled` and `judgement`.
+`swarm`), `max_iterations` (default 20), `max_stalled`, `judgement` and `continues`.
 
-1. `plan`: an agent researches the repository read-only and turns the objective into an
-   `implementation_prompt`, a `stop_condition` (the authored one, when given) and ordered
-   `checkpoints`. When it cannot understand the objective it asks one question instead, and the
-   run ends with `status = "clarification_required"` and the `question`.
+1. `planning`: a `loop` of planning rounds. In each, the `plan` agent researches the repository
+   read-only and turns the objective into an `implementation_prompt`, a `stop_condition` (the
+   authored one, when given) and ordered `checkpoints`. When it cannot understand the objective
+   it asks one question instead, and the round's `clarify` step waits for a `clarification`
+   signal with the value `{"answer": "<text>"}`. The gate shows the question in `/workflows`
+   (answer it there with `i`), in `/goal status` and in `bcode goal`'s output; `/goal answer`
+   and `bcode goal answer` deliver it. The wait is durable, so a goal keeps waiting across
+   daemon restarts. The next round plans again with every question and answer so far
+   (`clarifications`), which also reach the working and verifying agents. The tenth round does
+   not wait: a goal still unclear after nine answers ends with
+   `status = "clarification_required"` and the `question`. With `continues`, planning is
+   skipped and the earlier run's plan and answers are used.
 2. `work`: a `loop` whose `input` is the plan. Each iteration an agent implements toward the
    next open checkpoint, delegating independent parts with `workflow.spawn` when `agents` allows
    it; a read-only evaluator marks checkpoints done with evidence; `loop.judge` decides. The

@@ -7,17 +7,20 @@ use std::time::Duration;
 
 use bcode_client::BcodeClient;
 use bcode_plugin_sdk::application::{PluginApplication, PluginApplicationFailure};
-use bcode_workflow_models::{RunId, RunStatus, TaskOutcome};
-use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot, RunSummary};
+use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, TaskOutcome};
+use bcode_workflow_plugin_models::ui::{
+    AbortTarget, RunSnapshot, RunSummary, SignalTarget, TaskTarget,
+};
 use bcode_workflow_plugin_models::{
     AbortRequest, InspectRunRequest, ListRunsRequest, MAX_WATCH_WAIT_MS, RunListResponse,
-    StartRunRequest, StartRunResponse, WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID,
-    WatchRunRequest, WatchRunResponse, op,
+    SignalRequest, SignalResponse, StartRunRequest, StartRunResponse, WORKFLOW_PLUGIN_ID,
+    WORKFLOW_SERVICE_INTERFACE_ID, WatchRunRequest, WatchRunResponse, op,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+use crate::continuation;
 use crate::judge::{JudgeOutput, Outcome};
 use crate::templates;
 
@@ -60,6 +63,12 @@ impl<A: PluginApplication> Workflows<A> {
     #[must_use]
     pub const fn over(application: A) -> Self {
         Self { application }
+    }
+
+    /// The application the service is reached through.
+    #[must_use]
+    pub const fn application(&self) -> &A {
+        &self.application
     }
 
     async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
@@ -167,6 +176,69 @@ impl<A: PluginApplication> Workflows<A> {
             )
             .await?;
         Ok(())
+    }
+
+    /// Answer the clarification question `run` waits on with `answer`.
+    ///
+    /// # Errors
+    ///
+    /// * The run is not waiting for an answer, the answer was refused, or the service's
+    ///   refusal or a transport failure, as text.
+    pub async fn answer(&self, run: &RunId, answer: &str) -> Result<(), String> {
+        let snapshot = self.inspect(run).await?;
+        let Some(gate) = continuation::clarification(&snapshot) else {
+            return Err(format!(
+                "{} run {run} is not waiting for an answer",
+                snapshot.summary.definition.name
+            ));
+        };
+        let response: SignalResponse = self
+            .call(
+                op::SIGNAL,
+                &SignalRequest {
+                    target: SignalTarget {
+                        run: run.clone(),
+                        task: TaskTarget::Task(gate.task),
+                        key: gate.key.clone(),
+                    },
+                    value: continuation::answer_value(answer),
+                },
+            )
+            .await?;
+        match response.delivery {
+            SignalDelivery::Delivered => Ok(()),
+            SignalDelivery::Duplicate | SignalDelivery::Closed => {
+                Err(format!("run {run} already has its answer"))
+            }
+            SignalDelivery::NotFound => Err(format!("run {run} is gone")),
+            SignalDelivery::Invalid => Err("the answer must not be empty".to_owned()),
+        }
+    }
+
+    /// Start the run that continues the finished `template` run `run`, granting
+    /// `max_iterations`; it works in `workspace` when `run` recorded no directory.
+    ///
+    /// # Errors
+    ///
+    /// * Why `run` cannot be continued, or the service's refusal or a transport failure, as
+    ///   text.
+    pub async fn continue_run(
+        &self,
+        template: &str,
+        run: &RunId,
+        max_iterations: Option<u64>,
+        workspace: Option<PathBuf>,
+    ) -> Result<StartRunResponse, String> {
+        let snapshot = self.inspect(run).await?;
+        let name = &snapshot.summary.definition.name;
+        if name != template {
+            return Err(format!("run {run} is a {name} run, not a {template} run"));
+        }
+        let mut request = continuation::continuation(&snapshot, max_iterations)?;
+        if request.workspace.is_none() {
+            request.workspace = workspace;
+        }
+        self.start(&request).await
     }
 
     /// The newest run of `template` associated with `session`.
@@ -292,20 +364,20 @@ pub fn describe(snapshot: &RunSnapshot) -> String {
         summary.status.as_str()
     );
     let judged = iterations(snapshot);
-    if let Some(plan) = snapshot
-        .tasks
-        .iter()
-        .find(|task| {
-            task.record
-                .step_key
-                .as_ref()
-                .is_some_and(|key| key.as_str() == "plan")
-        })
-        .and_then(|task| match task.record.terminal_outcome() {
-            Some(TaskOutcome::Completed { result }) => Some(result.clone()),
-            _ => None,
-        })
-        && let Some(stop) = plan.get("stop_condition").and_then(Value::as_str)
+    let params = continuation::run_params(snapshot);
+    if let Some(earlier) = continuation::continued_run(snapshot) {
+        let _ = write!(text, "\ncontinues run {earlier}");
+        if let Some(count) = params
+            .pointer("/continues/iterations")
+            .and_then(Value::as_u64)
+        {
+            let _ = write!(text, " after {count} iterations");
+        }
+    }
+    if let Some(stop) = plan(snapshot)
+        .as_ref()
+        .and_then(|plan| plan.get("stop_condition"))
+        .and_then(Value::as_str)
     {
         let _ = write!(text, "\nstop condition: {}", first_line(stop));
     }
@@ -315,7 +387,15 @@ pub fn describe(snapshot: &RunSnapshot) -> String {
     }
     match summary.status {
         RunStatus::Active => {
-            if judged.is_empty() {
+            if let Some(gate) = continuation::clarification(snapshot) {
+                let _ = write!(
+                    text,
+                    "\nwaiting for your answer: {}\nanswer with `/goal answer <text>`, \
+                     `bcode goal answer {run} <text>` or in `/workflows {run}`",
+                    gate.prompt.as_deref().unwrap_or("(no question given)"),
+                    run = summary.run_id
+                );
+            } else if judged.is_empty() {
                 text.push_str("\nworking on the first iteration");
             }
         }
@@ -327,6 +407,21 @@ pub fn describe(snapshot: &RunSnapshot) -> String {
                 .and_then(Value::as_str)
             {
                 let _ = write!(text, "\nresult: {status}");
+                if let Some(question) = snapshot
+                    .output
+                    .as_ref()
+                    .and_then(|output| output.get("question"))
+                    .and_then(Value::as_str)
+                {
+                    let _ = write!(text, "\nunanswered question: {question}");
+                }
+            }
+            if !succeeded(snapshot) {
+                let _ = write!(
+                    text,
+                    "\ncontinue it with `/{name} continue [--max <iterations>]`",
+                    name = summary.definition.name
+                );
             }
         }
         _ => {
@@ -341,6 +436,30 @@ pub fn describe(snapshot: &RunSnapshot) -> String {
         run = summary.run_id
     );
     text
+}
+
+/// A goal run's plan: what its planning produced, or the plan it continues.
+#[must_use]
+pub fn plan(snapshot: &RunSnapshot) -> Option<Value> {
+    snapshot
+        .tasks
+        .iter()
+        .rev()
+        .filter(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str().rsplit('/').next() == Some("plan"))
+        })
+        .find_map(|task| match task.record.terminal_outcome() {
+            Some(TaskOutcome::Completed { result }) => Some(result.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            continuation::run_params(snapshot)
+                .pointer("/continues/plan")
+                .cloned()
+        })
 }
 
 /// The result a finished loop or goal run reports: `complete` or `achieved` for success.

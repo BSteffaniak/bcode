@@ -1,6 +1,8 @@
 # The `/goal` and `bcode goal` template: plan a long-running objective into checkpoints, work
-# through them in judged iterations, then verify the result independently. Contributed by the
-# loop plugin.
+# through them in judged iterations, then verify the result independently. When the planner
+# needs the user, the run waits for a `clarification` signal and plans again with the answer.
+# A run with `continues` resumes an earlier goal run's plan and state instead of planning.
+# Contributed by the loop plugin.
 name: goal
 version: "1"
 description: Plan an objective into checkpoints, iterate until they are met, then verify
@@ -43,9 +45,41 @@ params:
         auth_profile: {type: string}
         threshold_percent: {type: integer, minimum: 1, maximum: 100}
         on_failure: {type: string, enum: [withhold, agent, fail]}
+    continues:
+      type: object
+      additionalProperties: false
+      required: [run, plan, clarifications, checkpoints, evidence, feedback, summary, iterations]
+      description: >-
+        The earlier goal run this run continues, with what it established. `/goal continue`
+        and `bcode goal continue` fill it from that run; the run then skips planning.
+      properties:
+        run: {type: string, minLength: 1, description: The continued run.}
+        plan:
+          type: object
+          required: [outcome, implementation_prompt, stop_condition, checkpoints]
+          properties:
+            outcome: {type: string, enum: [ready]}
+          description: The continued run's plan.
+        clarifications:
+          type: array
+          items:
+            type: object
+            required: [question, answer]
+            properties:
+              question: {type: string}
+              answer: {type: string}
+        checkpoints: {type: array, items: {type: object}}
+        evidence: {type: array, items: {type: string}}
+        feedback: {type: [object, 'null']}
+        summary: {type: string}
+        iterations:
+          type: integer
+          minimum: 0
+          description: Iterations the goal ran before this run, across every run it continues.
 output_from: >-
-  steps.plan.output.outcome != 'ready'
-    ? {'status': 'clarification_required', 'question': steps.plan.output.clarification}
+  steps.planning.output.plan.outcome != 'ready'
+    ? {'status': 'clarification_required',
+       'question': steps.planning.output.plan.clarification}
     : steps.verify.status == 'completed'
       ? {'status': steps.verify.output.verified ? 'achieved' : 'unverified',
          'iterations': steps.work.output.iterations,
@@ -60,59 +94,105 @@ output_from: >-
          'gaps': [],
          'summary': steps.work.output.summary}
 steps:
-  - key: plan
-    kind: agent
-    prompt: |
-      Plan a durable goal. You are planning, not implementing: inspect the repository and
-      its instructions read-only, and do not change files.
+  # Planning repeats while the planner needs the user: each round parks on a `clarification`
+  # signal carrying the question, then plans again with every answer so far. The last of
+  # the ten rounds does not wait, so an objective that stays unclear ends the run.
+  - key: planning
+    kind: loop
+    max: 10
+    on_exhausted: emit
+    until: output.plan.outcome == 'ready'
+    body:
+      output_from: >-
+        has(params.continues)
+          ? {'plan': params.continues.plan,
+             'clarifications': params.continues.clarifications}
+          : {'plan': steps.plan.output,
+             'clarifications': (iteration == 0 ? [] : previous.clarifications)
+               + (steps.clarify.status == 'completed'
+                   ? [{'question': steps.plan.output.clarification,
+                       'answer': steps.clarify.output.answer}]
+                   : [])}
+      steps:
+        - key: plan
+          kind: agent
+          when: "!has(params.continues)"
+          prompt: |
+            Plan a durable goal. You are planning, not implementing: inspect the repository and
+            its instructions read-only, and do not change files.
 
-      From the input's `objective` (and `guidance`), produce:
-      * `implementation_prompt`: self-contained instructions a coding agent follows every
-        iteration. Preserve the full requested scope, constraints and exclusions; spell out
-        the scope instead of repeating vague references.
-      * `stop_condition`: when the goal is complete, checkable by a read-only evaluator from
-        inspectable evidence. When the input has an authored `stop_condition`, return it
-        unchanged.
-      * `checkpoints`: the ordered, verifiable milestones on the way (at most 20), each with
-        a `title` and `done_when`.
+            From the input's `objective` (and `guidance`), produce:
+            * `implementation_prompt`: self-contained instructions a coding agent follows every
+              iteration. Preserve the full requested scope, constraints and exclusions; spell out
+              the scope instead of repeating vague references.
+            * `stop_condition`: when the goal is complete, checkable by a read-only evaluator from
+              inspectable evidence. When the input has an authored `stop_condition`, return it
+              unchanged.
+            * `checkpoints`: the ordered, verifiable milestones on the way (at most 20), each with
+              a `title` and `done_when`.
 
-      Ground the plan in what you observed. Do not invent requirements, commands or results.
-      When `agents` is `swarm`, plan for independent parts that can run in parallel. Set
-      `outcome` to `ready` with an empty `clarification`; when the objective cannot be
-      understood without the user, set it to `clarification_required` and ask one specific
-      question in `clarification`.
-    input: >-
-      {'objective': params.objective,
-       'guidance': has(params.guidance) ? params.guidance : '',
-       'stop_condition': has(params.stop_condition) ? params.stop_condition : null,
-       'agents': has(params.agents) ? params.agents : 'auto'}
-    response:
-      type: schema
-      schema:
-        type: object
-        required: [outcome, clarification, implementation_prompt, stop_condition, checkpoints]
-        properties:
-          outcome: {type: string, enum: [ready, clarification_required]}
-          clarification: {type: string}
-          implementation_prompt: {type: string}
-          stop_condition: {type: string}
-          checkpoints:
-            type: array
-            maxItems: 20
-            items:
+            `clarifications` holds the questions you asked the user earlier and their answers;
+            plan with them and do not ask the same thing again.
+
+            Ground the plan in what you observed. Do not invent requirements, commands or results.
+            When `agents` is `swarm`, plan for independent parts that can run in parallel. Set
+            `outcome` to `ready` with an empty `clarification`; when the objective cannot be
+            understood without the user, set it to `clarification_required` and ask one specific
+            question in `clarification`.
+          input: >-
+            {'objective': params.objective,
+             'guidance': has(params.guidance) ? params.guidance : '',
+             'stop_condition': has(params.stop_condition) ? params.stop_condition : null,
+             'agents': has(params.agents) ? params.agents : 'auto',
+             'clarifications': iteration == 0 ? [] : previous.clarifications}
+          response:
+            type: schema
+            schema:
               type: object
-              required: [title, done_when]
+              required: [outcome, clarification, implementation_prompt, stop_condition, checkpoints]
               properties:
-                title: {type: string}
-                done_when: {type: string}
+                outcome: {type: string, enum: [ready, clarification_required]}
+                clarification: {type: string}
+                implementation_prompt: {type: string}
+                stop_condition: {type: string}
+                checkpoints:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: object
+                    required: [title, done_when]
+                    properties:
+                      title: {type: string}
+                      done_when: {type: string}
+        - key: clarify
+          kind: wait
+          needs: plan
+          when: steps.plan.output.outcome != 'ready' && iteration < 9
+          signal: clarification
+          prompt: steps.plan.output.clarification
+          schema:
+            type: object
+            required: [answer]
+            additionalProperties: false
+            properties:
+              answer: {type: string, minLength: 1}
   - key: work
     kind: loop
-    needs: plan
-    when: steps.plan.output.outcome == 'ready'
+    needs: planning
+    when: steps.planning.output.plan.outcome == 'ready'
     max: 200
     on_exhausted: emit
     until: output.done
-    input: "{'objective': params.objective, 'plan': steps.plan.output}"
+    input: >-
+      {'objective': params.objective, 'plan': steps.planning.output.plan,
+       'clarifications': steps.planning.output.clarifications,
+       'checkpoints': has(params.continues)
+         ? params.continues.checkpoints : steps.planning.output.plan.checkpoints,
+       'feedback': has(params.continues) ? params.continues.feedback : null,
+       'earlier': has(params.continues)
+         ? {'run': params.continues.run, 'iterations': params.continues.iterations,
+            'summary': params.continues.summary, 'evidence': params.continues.evidence}
+         : null}
     body:
       output_from: steps.judge.output
       steps:
@@ -127,8 +207,10 @@ steps:
             re-check, not proof. Continue useful work instead of restarting it, prioritise the
             next open checkpoint, and act on `feedback` from the previous evaluation. When the
             same action made no progress before, change the approach or name the concrete
-            blocker. Run the relevant validation and persist deliverables so the evaluator can
-            inspect them.
+            blocker. `clarifications` are the user's answers to the planner's questions; they
+            are part of the objective. When `earlier` is set, this goal continues an earlier
+            run that stopped: its summary and evidence are where that run left off. Run the
+            relevant validation and persist deliverables so the evaluator can inspect them.
 
             When `agents` is `swarm` (or `auto` and the work splits into independent parts),
             delegate independent parts to parallel agents with the `workflow.spawn` tool when it
@@ -140,8 +222,10 @@ steps:
             {'objective': input.objective,
              'implementation_prompt': input.plan.implementation_prompt,
              'stop_condition': input.plan.stop_condition,
-             'checkpoints': iteration == 0 ? input.plan.checkpoints : previous.checkpoints,
-             'feedback': iteration == 0 ? null : previous.feedback,
+             'checkpoints': iteration == 0 ? input.checkpoints : previous.checkpoints,
+             'feedback': iteration == 0 ? input.feedback : previous.feedback,
+             'clarifications': input.clarifications,
+             'earlier': input.earlier,
              'iteration': iteration,
              'agents': has(params.agents) ? params.agents : 'auto',
              'guidance': has(params.guidance) ? params.guidance : ''}
@@ -167,7 +251,8 @@ steps:
             {'implementation_prompt': input.plan.implementation_prompt,
              'stop_condition': input.plan.stop_condition,
              'objective': input.objective,
-             'checkpoints': iteration == 0 ? input.plan.checkpoints : previous.checkpoints,
+             'clarifications': input.clarifications,
+             'checkpoints': iteration == 0 ? input.checkpoints : previous.checkpoints,
              'iteration': iteration,
              'max_iterations': has(params.max_iterations) ? params.max_iterations : 20,
              'report': steps.implement.output.text}
@@ -225,7 +310,8 @@ steps:
       `evidence` you observed yourself, and any `gaps` that remain.
     input: >-
       {'objective': params.objective,
-       'stop_condition': steps.plan.output.stop_condition,
+       'clarifications': steps.planning.output.clarifications,
+       'stop_condition': steps.planning.output.plan.stop_condition,
        'checkpoints': steps.work.output.checkpoints,
        'evidence': steps.work.output.evidence}
     response:

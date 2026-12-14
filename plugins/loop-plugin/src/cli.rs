@@ -1,12 +1,16 @@
-//! `bcode goal`: start a run of the `goal` template from the command line and follow it.
+//! `bcode goal`: start a run of the `goal` template from the command line and follow it,
+//! continue a finished goal run, or answer the question a goal waits on.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
-use bcode_workflow_models::RunStatus;
-use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
+use bcode_workflow_models::{RunId, RunStatus, TaskId};
+use bcode_workflow_plugin_models::ui::RunSnapshot;
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
+use crate::continuation;
 use crate::runs::{self, Launch, Workflows};
 use crate::templates;
 
@@ -35,9 +39,14 @@ enum JudgeFailure {
                   into checkpoints and a stop condition, working agents iterate with a \
                   read-only evaluator and the loop judge after each iteration, and a final \
                   agent verifies the result. The run is followed until it ends unless \
-                  --detach is given; /workflows and `bcode workflows` show it too."
+                  --detach is given; /workflows and `bcode workflows` show it too. When the \
+                  planner needs you, the goal waits for `bcode goal answer`.",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct GoalArgs {
+    #[command(subcommand)]
+    command: Option<GoalCommand>,
     /// What to achieve.
     #[arg(required = true, num_args = 1.., value_name = "OBJECTIVE")]
     objective: Vec<String>,
@@ -77,12 +86,43 @@ struct GoalArgs {
     /// What an unavailable judgement model means (default withhold).
     #[arg(long, value_enum)]
     judge_failure: Option<JudgeFailure>,
+    #[command(flatten)]
+    follow: Follow,
+}
+
+/// How a started run is reported.
+#[derive(Debug, Clone, Copy, Args)]
+struct Follow {
     /// Start the run and print its id without following it.
     #[arg(long)]
     detach: bool,
     /// Print JSON: the started run with --detach, otherwise the finished run's output.
     #[arg(long)]
     json: bool,
+}
+
+/// What `bcode goal` does besides starting a goal.
+#[derive(Debug, Subcommand)]
+enum GoalCommand {
+    /// Start a run that continues a finished goal run with more iterations, carrying its
+    /// plan, checkpoints, evidence and session forward.
+    Continue {
+        /// The goal run to continue.
+        run: String,
+        /// Iterations the new run may take (default 20).
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=200))]
+        max_iterations: Option<u64>,
+        #[command(flatten)]
+        follow: Follow,
+    },
+    /// Answer the question a goal run waits on; the goal plans again with the answer.
+    Answer {
+        /// The waiting goal run.
+        run: String,
+        /// The answer.
+        #[arg(required = true, num_args = 1.., value_name = "ANSWER")]
+        answer: Vec<String>,
+    },
 }
 
 impl GoalArgs {
@@ -151,12 +191,48 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let args = GoalArgs::from_arg_matches(&matches).map_err(|error| error.to_string())?;
-        let code = run(args).await?;
+        let code = match args.command {
+            Some(command) => subcommand(command).await?,
+            None => run(args).await?,
+        };
         if code != 0 {
             std::process::exit(code);
         }
         Ok(StaticCliOutcome::default())
     })
+}
+
+/// Run a subcommand; its exit code as [`follow`]'s, or 0 for an answer.
+async fn subcommand(command: GoalCommand) -> Result<i32, String> {
+    let workflows = Workflows::default_endpoint();
+    match command {
+        GoalCommand::Continue {
+            run,
+            max_iterations,
+            follow: options,
+        } => {
+            let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+            let started = workflows
+                .continue_run(
+                    templates::GOAL,
+                    &RunId::new(run.clone()),
+                    max_iterations,
+                    Some(workspace),
+                )
+                .await?;
+            if !options.json && !options.detach {
+                eprintln!("goal run {} continues run {run}", started.run_id);
+            }
+            follow(&workflows, started.run_id, options, max_iterations).await
+        }
+        GoalCommand::Answer { run, answer } => {
+            workflows
+                .answer(&RunId::new(run.clone()), &answer.join(" "))
+                .await?;
+            println!("answered goal run {run}; it plans again with your answer");
+            Ok(0)
+        }
+    }
 }
 
 /// Start the goal and, unless detached, follow it; the exit code is 0 when the goal was
@@ -174,30 +250,61 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
     let started = workflows
         .start(&launch.request(templates::GOAL, args.params()))
         .await?;
-    let run = started.run_id;
-    if args.detach {
-        if args.json {
+    if !args.follow.json && !args.follow.detach {
+        eprintln!("goal run {} started", started.run_id);
+    }
+    follow(&workflows, started.run_id, args.follow, args.max_iterations).await
+}
+
+/// The questions in `snapshot` not yet printed, as lines telling how to answer them.
+fn new_questions(snapshot: &RunSnapshot, asked: &mut BTreeSet<TaskId>) -> Vec<String> {
+    snapshot
+        .gates
+        .iter()
+        .filter(|gate| gate.key.signal == continuation::CLARIFICATION_SIGNAL)
+        .filter(|gate| asked.insert(gate.task))
+        .map(|gate| {
+            format!(
+                "the planner asks: {}\nanswer with `bcode goal answer {run} <answer>`",
+                gate.prompt.as_deref().unwrap_or("(no question given)"),
+                run = snapshot.summary.run_id
+            )
+        })
+        .collect()
+}
+
+/// Report the started `run` and, unless detached, follow it until it ends; the exit code is 0
+/// when the goal was achieved, 1 when it ended otherwise and 2 when it was aborted.
+async fn follow(
+    workflows: &Workflows,
+    run: RunId,
+    options: Follow,
+    max_iterations: Option<u64>,
+) -> Result<i32, String> {
+    if options.detach {
+        if options.json {
             println!("{}", serde_json::json!({ "run_id": run }));
         } else {
             println!("started goal run {run}; follow it with `bcode workflows watch {run}`");
         }
         return Ok(0);
     }
-    if !args.json {
-        eprintln!("goal run {run} started");
-    }
     let mut after = None;
     let mut reported = 0;
+    let mut asked = BTreeSet::new();
     let snapshot = loop {
         let response = workflows.watch(&run, after).await?;
         after = Some(response.head_seq);
         let Some(snapshot) = response.snapshot else {
             continue;
         };
-        if !args.json {
+        if !options.json {
+            for question in new_questions(&snapshot, &mut asked) {
+                eprintln!("{question}");
+            }
             let judged = runs::iterations(&snapshot);
             for output in judged.iter().skip(reported) {
-                eprintln!("{}", runs::iteration_line(output, args.max_iterations));
+                eprintln!("{}", runs::iteration_line(output, max_iterations));
             }
             reported = judged.len();
         }
@@ -205,7 +312,7 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
             break *snapshot;
         }
     };
-    if args.json {
+    if options.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -271,5 +378,50 @@ mod tests {
                 .is_err(),
             "an objective is required"
         );
+    }
+
+    #[test]
+    fn continue_and_answer_are_subcommands() {
+        let parse = |args: &[&str]| {
+            (registration().command)()
+                .try_get_matches_from(args)
+                .map(|matches| GoalArgs::from_arg_matches(&matches).expect("args"))
+        };
+        let args = parse(&[
+            "goal",
+            "continue",
+            "run-1",
+            "--max-iterations",
+            "4",
+            "--detach",
+        ])
+        .expect("continue");
+        let Some(GoalCommand::Continue {
+            run,
+            max_iterations,
+            follow,
+        }) = args.command
+        else {
+            panic!("not a continue: {:?}", args.command);
+        };
+        assert_eq!(run, "run-1");
+        assert_eq!(max_iterations, Some(4));
+        assert!(follow.detach);
+        let args = parse(&["goal", "answer", "run-1", "use", "SQLite"]).expect("answer");
+        let Some(GoalCommand::Answer { run, answer }) = args.command else {
+            panic!("not an answer: {:?}", args.command);
+        };
+        assert_eq!(
+            (run.as_str(), answer.join(" ").as_str()),
+            ("run-1", "use SQLite")
+        );
+        assert!(
+            parse(&["goal", "answer", "run-1"]).is_err(),
+            "an answer is required"
+        );
+        assert!(parse(&["goal", "continue"]).is_err(), "a run is required");
+        let args = parse(&["goal", "ship", "it"]).expect("a start");
+        assert!(args.command.is_none());
+        assert_eq!(args.objective, ["ship", "it"]);
     }
 }

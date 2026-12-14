@@ -1,5 +1,6 @@
 # The `/loop` template: one agent works on a task, a read-only agent evaluates the stop
-# condition, and `loop.judge` decides whether to stop. Contributed by the loop plugin.
+# condition, and `loop.judge` decides whether to stop. A run with `continues` picks up where an
+# earlier loop run stopped. Contributed by the loop plugin.
 name: loop
 version: "1"
 description: Repeat an agent turn until a stop condition holds, judged after every iteration
@@ -35,6 +36,22 @@ params:
         auth_profile: {type: string}
         threshold_percent: {type: integer, minimum: 1, maximum: 100}
         on_failure: {type: string, enum: [withhold, agent, fail]}
+    continues:
+      type: object
+      additionalProperties: false
+      required: [run, evidence, feedback, summary, iterations]
+      description: >-
+        The earlier loop run this run continues, with where it stopped. `/loop continue` fills
+        it from that run.
+      properties:
+        run: {type: string, minLength: 1, description: The continued run.}
+        evidence: {type: array, items: {type: string}}
+        feedback: {type: [object, 'null']}
+        summary: {type: string}
+        iterations:
+          type: integer
+          minimum: 0
+          description: Iterations the loop ran before this run, across every run it continues.
 output_from: steps.iterations.output
 steps:
   - key: iterations
@@ -54,7 +71,7 @@ steps:
             Inspect the current repository state and the applicable project instructions
             before deciding what remains. Continue useful work instead of restarting completed
             work. When `feedback` is present it is the evaluator's handoff from the previous
-            iteration: act on its `next_action`, and when the same action made no progress
+            iteration (or, in the first iteration, from the earlier run this one continues): act on its `next_action`, and when the same action made no progress
             before, change the approach or name the concrete blocker. Preserve the whole task;
             do not narrow it to what is already done. Run the relevant validation and persist
             deliverables so the evaluator can inspect them. Respect normal permissions.
@@ -64,8 +81,10 @@ steps:
           input: >-
             {'task': params.prompt, 'stop_condition': params.stop_condition,
              'iteration': iteration,
-             'feedback': iteration == 0 ? null : previous.feedback,
-             'last_summary': iteration == 0 ? null : previous.summary}
+             'feedback': iteration > 0 ? previous.feedback
+               : has(params.continues) ? params.continues.feedback : null,
+             'last_summary': iteration > 0 ? previous.summary
+               : has(params.continues) ? params.continues.summary : null}
         - key: evaluate
           kind: agent
           needs: work

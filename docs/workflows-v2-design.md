@@ -807,7 +807,9 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   judge's output (`previous`): feedback, the no-progress count and goal checkpoints. Swarm mode
   asks the working agent to use `workflow.spawn`. The commands `/loop`, `/goal` and `bcode goal`
   stay as thin launchers over `run.start`, and link to the run in `/workflows` instead of owning
-  a UI.
+  a UI. A goal whose planner needs the user parks on a `clarification` wait and plans again
+  with the answer. Continuing a finished loop or goal starts a new run whose `continues`
+  parameter names the earlier run and carries its state; the earlier run is never changed.
 * **Eval** gets a `workflow` executor that starts any catalog entry through `run.start` in an
   isolated daemon and observes it through `run.watch` and `run.inspect`, capturing outcome,
   timing and every step's output. The swarm suites are ported with loop and goal variants.

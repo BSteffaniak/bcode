@@ -3,7 +3,9 @@
 //! Each command starts a run through the workflow service, associated with the invoking
 //! session and working in its directory, and opens the workflow UI on the new run. The reply
 //! also names the run in text, which is what a frontend without the workflow UI shows.
-//! `status` reports the session's newest run of the template; `stop` aborts it.
+//! `status` reports the session's newest run of the template; `stop` aborts it; `continue`
+//! starts a run that carries a finished one forward with more iterations; `/goal answer`
+//! answers the question a goal waits on.
 
 use std::collections::BTreeSet;
 
@@ -13,6 +15,7 @@ use bcode_command::{
     InvokeCommandResponse, SlashCommandContribution,
 };
 use bcode_plugin_sdk::application::PluginApplication;
+use bcode_workflow_models::RunId;
 use serde_json::{Map, Value};
 
 use crate::runs::{self, Launch, Workflows};
@@ -26,9 +29,10 @@ pub const LOOP_COMMAND: &str = "loop";
 pub const GOAL_COMMAND: &str = "goal";
 
 const LOOP_USAGE: &str = "usage: /loop <prompt> --until <stop condition> [--max <iterations>] \
-                          | /loop status | /loop stop";
+                          | /loop status | /loop stop | /loop continue [<run>] [--max <n>]";
 const GOAL_USAGE: &str = "usage: /goal <objective> [--until <stop condition>] [--max \
-                          <iterations>] [--swarm | --solo] | /goal status | /goal stop";
+                          <iterations>] [--swarm | --solo] | /goal status | /goal stop | \
+                          /goal continue [<run>] [--max <n>] | /goal answer <text>";
 
 /// The commands this plugin contributes.
 #[must_use]
@@ -80,6 +84,16 @@ pub enum Action {
     Status,
     /// Abort the session's newest run.
     Stop,
+    /// Start a run continuing `run` (the session's newest run when `None`) with `max`
+    /// iterations (the template's default when `None`).
+    Continue {
+        /// The run to continue.
+        run: Option<String>,
+        /// The new run's iteration allowance.
+        max: Option<u64>,
+    },
+    /// Answer the question the session's newest goal waits on.
+    Answer(String),
 }
 
 /// Leading text, and each flag with its value.
@@ -124,16 +138,47 @@ fn iterations(value: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("--max takes a number of iterations from 1 to 200, not {value:?}"))
 }
 
+/// Parse the arguments of `continue`: an optional run and `--max`.
+fn parse_continue(arguments: &str, usage: &str) -> Result<Action, String> {
+    let (run, flags) = split_flags(arguments, &[])?;
+    let mut max = None;
+    for (flag, value) in flags {
+        match flag {
+            "max" | "max-iterations" => max = Some(iterations(&value)?),
+            _ => return Err(format!("unknown or empty option --{flag}; {usage}")),
+        }
+    }
+    if run.contains(char::is_whitespace) {
+        return Err(usage.to_owned());
+    }
+    Ok(Action::Continue {
+        run: (!run.is_empty()).then_some(run),
+        max,
+    })
+}
+
+/// The subcommands both launchers share, or `None` for a start.
+fn parse_shared(arguments: &str, usage: &str) -> Option<Result<Action, String>> {
+    let arguments = arguments.trim();
+    let (first, rest) = arguments
+        .split_once(char::is_whitespace)
+        .unwrap_or((arguments, ""));
+    match (first, rest.trim()) {
+        ("status", "") => Some(Ok(Action::Status)),
+        ("stop", "") => Some(Ok(Action::Stop)),
+        ("continue", rest) => Some(parse_continue(rest, usage)),
+        _ => None,
+    }
+}
+
 /// Parse `/loop` arguments.
 ///
 /// # Errors
 ///
 /// * A usage message for a missing prompt or stop condition, or an unknown flag.
 pub fn parse_loop(arguments: &str) -> Result<Action, String> {
-    match arguments.trim() {
-        "status" => return Ok(Action::Status),
-        "stop" => return Ok(Action::Stop),
-        _ => {}
+    if let Some(action) = parse_shared(arguments, LOOP_USAGE) {
+        return action;
     }
     let (prompt, flags) = split_flags(arguments, &[])?;
     let mut params = Map::new();
@@ -161,10 +206,17 @@ pub fn parse_loop(arguments: &str) -> Result<Action, String> {
 ///
 /// * A usage message for a missing objective or an unknown flag.
 pub fn parse_goal(arguments: &str) -> Result<Action, String> {
-    match arguments.trim() {
-        "status" => return Ok(Action::Status),
-        "stop" => return Ok(Action::Stop),
-        _ => {}
+    if let Some(action) = parse_shared(arguments, GOAL_USAGE) {
+        return action;
+    }
+    if let Some(answer) = arguments.trim().strip_prefix("answer")
+        && (answer.is_empty() || answer.starts_with(char::is_whitespace))
+    {
+        let answer = answer.trim();
+        if answer.is_empty() {
+            return Err("usage: /goal answer <text>".to_owned());
+        }
+        return Ok(Action::Answer(answer.to_owned()));
     }
     let (objective, flags) = split_flags(arguments, &["swarm", "solo"])?;
     let mut params = Map::new();
@@ -187,6 +239,19 @@ pub fn parse_goal(arguments: &str) -> Result<Action, String> {
     }
     params.insert("objective".into(), objective.into());
     Ok(Action::Start(Value::Object(params)))
+}
+
+impl Action {
+    /// The subcommand's name, for messages.
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Start(_) => "start",
+            Self::Status => "status",
+            Self::Stop => "stop",
+            Self::Continue { .. } => "continue",
+            Self::Answer(_) => "answer",
+        }
+    }
 }
 
 /// What a command answers: text, and the run to open in the workflow UI when it started one.
@@ -232,7 +297,7 @@ fn text(message: String, success: bool) -> InvokeCommandResponse {
 }
 
 async fn act<A: PluginApplication>(
-    workflows: Workflows<A>,
+    workflows: &Workflows<A>,
     template: &'static str,
     action: Action,
     launch: Launch,
@@ -250,30 +315,68 @@ async fn act<A: PluginApplication>(
                 run: Some(started.run_id.to_string()),
             })
         }
-        Action::Status | Action::Stop => {
+        Action::Continue {
+            run: Some(run),
+            max,
+        } => continue_run(workflows, template, &RunId::new(run), max, launch).await,
+        Action::Status | Action::Stop | Action::Continue { run: None, .. } | Action::Answer(_) => {
             let Some(session) = launch.session.as_deref() else {
                 return Err(format!(
                     "/{template} {} needs a session; use /workflows to find runs",
-                    if action == Action::Status {
-                        "status"
-                    } else {
-                        "stop"
-                    }
+                    action.name()
                 ));
             };
             let Some(run) = workflows.latest_for_session(template, session).await? else {
                 return Ok(format!("This session has no {template} run.").into());
             };
-            if action == Action::Stop {
-                workflows
-                    .abort(&run.run_id, &format!("stopped with /{template} stop"))
-                    .await?;
-                return Ok(format!("Stopping {template} run {}.", run.run_id).into());
+            match action {
+                Action::Stop => {
+                    workflows
+                        .abort(&run.run_id, &format!("stopped with /{template} stop"))
+                        .await?;
+                    Ok(format!("Stopping {template} run {}.", run.run_id).into())
+                }
+                Action::Continue { max, .. } => {
+                    continue_run(workflows, template, &run.run_id, max, launch).await
+                }
+                Action::Answer(answer) => {
+                    workflows.answer(&run.run_id, &answer).await?;
+                    Ok(Reply {
+                        text: format!(
+                            "Answered {template} run {run}; it plans again with your answer.",
+                            run = run.run_id
+                        ),
+                        run: Some(run.run_id.to_string()),
+                    })
+                }
+                _ => {
+                    let snapshot = workflows.inspect(&run.run_id).await?;
+                    Ok(runs::describe(&snapshot).into())
+                }
             }
-            let snapshot = workflows.inspect(&run.run_id).await?;
-            Ok(runs::describe(&snapshot).into())
         }
     }
+}
+
+async fn continue_run<A: PluginApplication>(
+    workflows: &Workflows<A>,
+    template: &'static str,
+    run: &RunId,
+    max: Option<u64>,
+    launch: Launch,
+) -> Result<Reply, String> {
+    let started = workflows
+        .continue_run(template, run, max, launch.workspace)
+        .await?;
+    Ok(Reply {
+        text: format!(
+            "Started {template} run {new}, continuing run {run}.\nFollow it with `/workflows \
+             {new}` or `bcode workflows watch {new}`; `/{template} status` shows its \
+             iterations.",
+            new = started.run_id
+        ),
+        run: Some(started.run_id.to_string()),
+    })
 }
 
 /// Answer an invocation of `/loop` or `/goal`.
@@ -300,7 +403,10 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
             .and_then(|context| context.session_id)
             .map(|session| session.to_string()),
     };
-    match runs::block_on(act(Workflows::default_endpoint(), template, action, launch)) {
+    let answered = runs::block_on(async move {
+        act(&Workflows::default_endpoint(), template, action, launch).await
+    });
+    match answered {
         Ok(answer) => reply(answer),
         Err(error) => text(format!("/{template}: {error}"), false),
     }
@@ -321,13 +427,17 @@ mod tests {
     use bcode_plugin_sdk::application::{
         PluginApplicationFailure, PluginServiceContext, PluginServiceResponse, PluginServiceSummary,
     };
-    use bcode_workflow_plugin_models::{WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID};
+    use bcode_workflow_plugin_models::{WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID, op};
     use serde_json::json;
     use std::future::{Future, ready};
 
-    /// A daemon whose plugin routing refuses every call, offering `services`.
+    /// A daemon offering `services`. With a `run`, its workflow service lists that run, answers
+    /// inspections with it, and records signals and starts; otherwise routing refuses every
+    /// call.
     struct Daemon {
         services: Vec<PluginServiceSummary>,
+        run: Option<Value>,
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
     }
 
     impl Daemon {
@@ -342,6 +452,40 @@ mod tests {
                         description: None,
                     })
                     .collect(),
+                run: None,
+                calls: std::sync::Mutex::default(),
+            }
+        }
+
+        /// A daemon whose workflow service holds `run`, a run snapshot.
+        fn serving(run: Value) -> Self {
+            Self {
+                run: Some(run),
+                ..Self::offering(&[(WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID)])
+            }
+        }
+
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn serve(&self, operation: &str, payload: &[u8]) -> PluginServiceResponse {
+            let request: Value = serde_json::from_slice(payload).expect("a JSON request");
+            self.calls
+                .lock()
+                .unwrap()
+                .push((operation.to_owned(), request));
+            let run = self.run.clone().unwrap_or_default();
+            let answer = match operation {
+                op::LIST_RUNS => json!({ "revision": "1", "list": { "runs": [run["summary"]] } }),
+                op::INSPECT => run,
+                op::SIGNAL => json!({ "delivery": "delivered" }),
+                op::START => json!({ "run_id": "run-2", "status": "active" }),
+                other => panic!("unexpected operation {other}"),
+            };
+            PluginServiceResponse {
+                payload: serde_json::to_vec(&answer).expect("encode"),
+                error: None,
             }
         }
     }
@@ -373,11 +517,15 @@ mod tests {
             &self,
             _plugin_id: String,
             _interface_id: String,
-            _operation: String,
-            _payload: Vec<u8>,
+            operation: String,
+            payload: Vec<u8>,
         ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send
         {
-            ready(Err(refused()))
+            ready(if self.run.is_some() {
+                Ok(self.serve(&operation, &payload))
+            } else {
+                Err(refused())
+            })
         }
 
         fn call_plugin_service(
@@ -445,7 +593,7 @@ mod tests {
             (templates::LOOP, Action::Status),
             (templates::GOAL, Action::Stop),
         ] {
-            let error = act(Workflows::over(disabled()), template, action, launch())
+            let error = act(&Workflows::over(disabled()), template, action, launch())
                 .await
                 .expect_err("no workflow service");
             assert_eq!(error, runs::workflow_service_unavailable());
@@ -457,7 +605,7 @@ mod tests {
     async fn other_routing_failures_are_reported_as_the_daemon_gave_them() {
         let enabled = Daemon::offering(&[(WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID)]);
         let error = act(
-            Workflows::over(enabled),
+            &Workflows::over(enabled),
             templates::LOOP,
             parse_loop("fix it --until it works").unwrap(),
             launch(),
@@ -532,5 +680,142 @@ mod tests {
         );
         assert!(parse_goal("").is_err());
         assert_eq!(parse_goal("status").unwrap(), Action::Status);
+    }
+
+    /// A goal run of `session-1` waiting on its planner's question.
+    fn waiting_goal() -> Value {
+        json!({
+            "summary": {
+                "run_id": "run-1",
+                "definition": { "name": "goal", "hash": "h" },
+                "status": "active",
+                "created_at": 1,
+                "open_gates": 1,
+                "session": "session-1",
+            },
+            "graph": { "run_id": "run-1", "seq": 3, "nodes": [], "edges": [], "clusters": [] },
+            "tree": { "run_id": "run-1", "seq": 3 },
+            "gates": [{
+                "task": 7,
+                "step_key": "planning[0]/clarify",
+                "key": { "signal": "clarification", "key": "planning[0]/clarify" },
+                "kind": "input",
+                "prompt": "Which database should the cache use?",
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn an_answer_reaches_the_gate_the_goal_waits_on() {
+        let daemon = Daemon::serving(waiting_goal());
+        let workflows = Workflows::over(daemon);
+        let reply = act(
+            &workflows,
+            templates::GOAL,
+            parse_goal("answer  SQLite, with WAL ").unwrap(),
+            launch(),
+        )
+        .await
+        .expect("answered");
+        assert_eq!(reply.run.as_deref(), Some("run-1"));
+        let workflows_calls = workflows_calls(&workflows);
+        let (_, signal) = workflows_calls
+            .iter()
+            .find(|(operation, _)| operation == op::SIGNAL)
+            .expect("a signal");
+        assert_eq!(
+            signal,
+            &json!({
+                "target": {
+                    "run": "run-1",
+                    "task": { "by": "task", "value": 7 },
+                    "key": { "signal": "clarification", "key": "planning[0]/clarify" },
+                },
+                "value": { "answer": "SQLite, with WAL" },
+            })
+        );
+    }
+
+    fn workflows_calls(workflows: &Workflows<Daemon>) -> Vec<(String, Value)> {
+        workflows.application().calls()
+    }
+
+    #[tokio::test]
+    async fn status_shows_the_question_a_goal_waits_on() {
+        let reply = act(
+            &Workflows::over(Daemon::serving(waiting_goal())),
+            templates::GOAL,
+            Action::Status,
+            launch(),
+        )
+        .await
+        .expect("status");
+        assert!(
+            reply
+                .text
+                .contains("waiting for your answer: Which database should the cache use?"),
+            "{}",
+            reply.text
+        );
+        assert!(reply.text.contains("/goal answer <text>"), "{}", reply.text);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_goal_is_not_continued_and_a_loop_does_not_continue_a_goal() {
+        let workflows = Workflows::over(Daemon::serving(waiting_goal()));
+        let error = act(
+            &workflows,
+            templates::GOAL,
+            parse_goal("continue --max 3").unwrap(),
+            launch(),
+        )
+        .await
+        .expect_err("still waiting");
+        assert!(error.contains("waiting for your answer"), "{error}");
+        let error = act(
+            &workflows,
+            templates::LOOP,
+            parse_loop("continue run-1").unwrap(),
+            launch(),
+        )
+        .await
+        .expect_err("not a loop");
+        assert!(error.contains("not a loop run"), "{error}");
+        assert!(
+            workflows_calls(&workflows)
+                .iter()
+                .all(|(operation, _)| operation != op::START),
+            "nothing started"
+        );
+    }
+
+    #[test]
+    fn continue_and_answer_parse() {
+        assert_eq!(
+            parse_goal("continue --max 5").unwrap(),
+            Action::Continue {
+                run: None,
+                max: Some(5)
+            }
+        );
+        assert_eq!(
+            parse_loop("continue run-9").unwrap(),
+            Action::Continue {
+                run: Some("run-9".to_owned()),
+                max: None
+            }
+        );
+        assert!(parse_goal("continue a b").is_err());
+        assert!(parse_goal("continue --max 0").is_err());
+        assert!(parse_goal("answer").is_err());
+        assert_eq!(
+            parse_goal("answer yes").unwrap(),
+            Action::Answer("yes".to_owned())
+        );
+        assert!(
+            params_of(&parse_goal("answering machines for the office").unwrap()).is_some(),
+            "an objective that merely starts with the word is a start"
+        );
+        assert!(params_of(&parse_goal("continued fractions").unwrap()).is_some());
     }
 }
