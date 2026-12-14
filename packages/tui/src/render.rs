@@ -1208,7 +1208,7 @@ fn push_status_segment(
         StatusSegment::Message => {
             let status_text = statusline_status_text(app);
             if !status_text.is_empty() {
-                line = line.optional(status_text, muted, 90, true);
+                line = line.shrinkable(status_text, muted, 90);
             }
         }
         StatusSegment::Position => {
@@ -1226,11 +1226,19 @@ fn push_status_segment(
     line
 }
 
+/// The status message on one row: a multi-line message's lines are joined with spaces.
 fn statusline_status_text(app: &BmuxApp) -> String {
+    let status = app
+        .status()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     match app.execution_mode_indicator() {
-        Some(indicator) if app.status().is_empty() => indicator.to_owned(),
-        Some(indicator) => format!("{indicator} · {}", app.status()),
-        None => app.status().to_owned(),
+        Some(indicator) if status.is_empty() => indicator.to_owned(),
+        Some(indicator) => format!("{indicator} · {status}"),
+        None => status,
     }
 }
 

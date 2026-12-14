@@ -312,3 +312,58 @@ fn turn_summary_durations_read_in_seconds_then_minutes() {
     assert_eq!(text(7), "W 7s T");
     assert_eq!(text(65), "W 1m 5s T");
 }
+
+#[test]
+fn a_status_message_too_long_for_the_line_is_shown_shortened_not_dropped() {
+    let status_row = |message: &str, width: u16| {
+        let mut app = app_with(|_| {});
+        app.set_status(message.to_owned());
+        let area = Rect::new(0, 0, width, 20);
+        let layout = prepare_frame(&mut app, area).expect("layout");
+        let mut buffer = Buffer::empty(area);
+        render(&mut app, &mut PaintCx::new(&mut Frame::new(&mut buffer)));
+        drop(app);
+        buffer
+            .row_symbols(layout.status().y)
+            .expect("row")
+            .trim_end()
+            .to_owned()
+    };
+    for (message, head) in [
+        (
+            "/loop: loops and goals need the bcode.workflow plugin, which is not enabled; \
+             enable it in [plugins]",
+            "/loop: loops",
+        ),
+        (
+            "工作流插件未启用，请在插件设置中启用它然后重试这个命令",
+            "工作流",
+        ),
+        (
+            "🚀 the workflow plugin 👩‍👩‍👧 is disabled; enable it and retry 🎉",
+            "🚀 the",
+        ),
+        (
+            "multi-line\nfailure message that goes on and on and on",
+            "multi-line f",
+        ),
+    ] {
+        for width in [30_u16, 44, 60] {
+            let row = status_row(message, width);
+            assert!(row.contains(head), "{width}: {row:?}");
+            assert!(row.ends_with('…'), "{width}: {row:?}");
+            assert!(
+                bmux_tui::text_width::display_width(&row) <= usize::from(width),
+                "{width}: {row:?}"
+            );
+        }
+    }
+    // Widths too narrow for anything stay bounded.
+    for width in 1_u16..12 {
+        let row = status_row("a long failure message that cannot fit here", width);
+        assert!(
+            bmux_tui::text_width::display_width(&row) <= usize::from(width),
+            "{width}: {row:?}"
+        );
+    }
+}

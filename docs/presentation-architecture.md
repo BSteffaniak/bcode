@@ -172,7 +172,12 @@ composer  = { prompt = "❯ ", title = "shown", placeholder = "Ask…", controls
   hangs beside it. The marker column is the glyph's measured width plus one cell; narrower than
   four body cells, and for collapsed or summarized messages, the heading row returns.
 * `status.segments` lists the shown status segments in display order (unknown or repeated
-  names are rejected); the default shows every segment in the order above.
+  names are rejected); the default shows every segment in the order above. When the line is
+  too narrow, lower-priority segments give way first. The `message` segment shortens to a
+  prefix ending in `…` before it gives way, and is dropped only when fewer than eight cells
+  would remain for it; a multi-line message is joined onto one row. A failed plugin command's
+  full message is also added to the transcript as a notice, so a shortened one can be read
+  there.
 * `activity.placement = "line"` moves what the agent is doing from the status line to its own
   row directly above the composer block, present only while busy. `spinner` sets the spinner
   frames (one grapheme each); `verbs` replaces the detailed activity label with one verb per
