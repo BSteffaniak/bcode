@@ -185,7 +185,7 @@ impl PluginTuiSurface for Probe {
         self.updates = Some(updates);
     }
     fn poll(&mut self, _: &dyn PluginTuiHost) -> PluginTuiAction {
-        if let Some(PluginTuiSurfaceUpdate::WorkflowCatalogError { message }) = self
+        if let Some(PluginTuiSurfaceUpdate::Disconnected { message }) = self
             .updates
             .as_mut()
             .and_then(|updates| updates.try_recv().ok())
@@ -571,7 +571,7 @@ async fn author_updates_use_attached_bounded_stream_without_replaying_overflow()
                 &adapter,
                 Request::Update {
                     resource,
-                    update: PluginTuiSurfaceUpdate::WorkflowCatalogError {
+                    update: PluginTuiSurfaceUpdate::Disconnected {
                         message: index.to_string()
                     },
                 }
@@ -586,7 +586,7 @@ async fn author_updates_use_attached_bounded_stream_without_replaying_overflow()
                 call(),
                 serde_json::to_vec(&Request::Update {
                     resource,
-                    update: PluginTuiSurfaceUpdate::WorkflowCatalogError {
+                    update: PluginTuiSurfaceUpdate::Disconnected {
                         message: "overflow-must-not-replace-first".to_owned()
                     },
                 })
@@ -725,7 +725,7 @@ async fn author_wire_factory_preserves_rich_scene_and_revision_fences() {
         &adapter,
         Request::Update {
             resource,
-            update: PluginTuiSurfaceUpdate::WorkflowCatalogError {
+            update: PluginTuiSurfaceUpdate::Disconnected {
                 message: "更新".to_owned(),
             },
         },

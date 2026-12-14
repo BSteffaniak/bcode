@@ -1659,95 +1659,9 @@ impl BcodeRuntimeModel {
                 Some(super::invalidation::UiInvalidation::Structural)
             }
             _ => {
-                if let Some(invalidation) =
-                    self.apply_correlated_workflow_action(action, &mut token)
-                {
-                    return Some(invalidation);
-                }
                 token.recovery_required();
                 Some(super::invalidation::UiInvalidation::Paint)
             }
-        }
-    }
-
-    fn apply_correlated_workflow_action(
-        &mut self,
-        action: &bcode_plugin_sdk::tui::PluginTuiAction,
-        token: &mut super::plugin_tui::dynamic::FrontendEffectResponsibility,
-    ) -> Option<super::invalidation::UiInvalidation> {
-        use bcode_plugin_sdk::tui::PluginTuiAction as A;
-        match action {
-            // Subscription ownership survives until the actual read task joins.
-            A::SubscribeWorkflowRuns => {
-                // Without an attached foreground client there is no read task to own the
-                // subscription; report recovery instead of claiming a follow-up.
-                let Some(client) = self.loop_state.foreground_client() else {
-                    token.recovery_required();
-                    return Some(super::invalidation::UiInvalidation::Paint);
-                };
-                let Ok(subscription) = token.follow_up() else {
-                    token.recovery_required();
-                    return Some(super::invalidation::UiInvalidation::Paint);
-                };
-                let Some(redraw) = self.loop_state.root_plugin_surface_invalidation() else {
-                    token.recovery_required();
-                    return Some(super::invalidation::UiInvalidation::Paint);
-                };
-                let (updates, requests) =
-                    super::plugin_surface_host::subscribe_correlated_workflow_views(
-                        client,
-                        redraw,
-                        subscription,
-                    );
-                self.loop_state
-                    .attach_root_plugin_surface_updates(updates, requests);
-                if token.terminal_applied().is_err() {
-                    token.recovery_required();
-                }
-                Some(super::invalidation::UiInvalidation::Structural)
-            }
-            A::SelectWorkflowRun { run_id } => {
-                if self.loop_state.request_correlated_workflow_view(
-                    token,
-                    super::chat_loop::WorkflowViewRequest::SelectRun(run_id.clone()),
-                ) && token.terminal_applied().is_err()
-                {
-                    token.recovery_required();
-                }
-                Some(super::invalidation::UiInvalidation::Structural)
-            }
-            A::UpdateWorkflowCatalogQuery {
-                filter,
-                sort,
-                group,
-                search,
-            } => {
-                let requested = super::chat_loop::WorkflowViewRequest::UpdateQuery {
-                    filter: *filter,
-                    sort: *sort,
-                    group: *group,
-                    search: search.clone(),
-                };
-                if self
-                    .loop_state
-                    .request_correlated_workflow_view(token, requested)
-                    && token.terminal_applied().is_err()
-                {
-                    token.recovery_required();
-                }
-                Some(super::invalidation::UiInvalidation::Structural)
-            }
-            A::LoadMoreWorkflowRuns { cursor } => {
-                if self.loop_state.request_correlated_workflow_view(
-                    token,
-                    super::chat_loop::WorkflowViewRequest::LoadMore(cursor.clone()),
-                ) && token.terminal_applied().is_err()
-                {
-                    token.recovery_required();
-                }
-                Some(super::invalidation::UiInvalidation::Structural)
-            }
-            _ => None,
         }
     }
 
@@ -1814,38 +1728,11 @@ impl BcodeRuntimeModel {
                         presentation: self.chat.app.shared_plugin_presentation(),
                         plugin_id,
                         surface_kind: surface_id.clone(),
-                        instance_id: format!("workflow-related-{surface_id}"),
+                        instance_id: format!("related-{surface_id}"),
                         options,
                         working_directory: self.settings.launch_working_directory().to_path_buf(),
                         session_id: self.chat.attached_session_id(),
                     });
-            }
-            bcode_plugin_sdk::tui::PluginTuiAction::SubscribeWorkflowRuns => {
-                let (updates, requests) = super::plugin_surface_host::subscribe_workflow_views(
-                    self.loop_state
-                        .foreground_client()
-                        .expect("ordinary plugin action requires model application access"),
-                    self.loop_state
-                        .root_plugin_surface_invalidation()
-                        .expect("plugin surface invalidation"),
-                );
-                self.loop_state
-                    .attach_root_plugin_surface_updates(updates, requests);
-            }
-            bcode_plugin_sdk::tui::PluginTuiAction::SelectWorkflowRun { run_id } => {
-                self.loop_state.request_root_workflow_run(run_id);
-            }
-            bcode_plugin_sdk::tui::PluginTuiAction::UpdateWorkflowCatalogQuery {
-                filter,
-                sort,
-                group,
-                search,
-            } => {
-                self.loop_state
-                    .request_root_workflow_query(filter, sort, group, search);
-            }
-            bcode_plugin_sdk::tui::PluginTuiAction::LoadMoreWorkflowRuns { cursor } => {
-                self.loop_state.request_more_root_workflow_runs(cursor);
             }
             bcode_plugin_sdk::tui::PluginTuiAction::InvokePluginCommand {
                 plugin_id,
@@ -4946,7 +4833,7 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                                     presentation: self.chat.app.shared_plugin_presentation(),
                                     plugin_id,
                                     surface_kind: surface_id.clone(),
-                                    instance_id: format!("workflow-related-{surface_id}"),
+                                    instance_id: format!("related-{surface_id}"),
                                     options,
                                     working_directory: self
                                         .settings
@@ -4955,42 +4842,6 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                                     session_id: self.chat.attached_session_id(),
                                 },
                             );
-                            super::invalidation::UiInvalidation::Structural
-                        }
-                        Some(bcode_plugin_sdk::tui::PluginTuiAction::SubscribeWorkflowRuns) => {
-                            let (updates, requests) =
-                                super::plugin_surface_host::subscribe_workflow_views(
-                                    client,
-                                    self.loop_state
-                                        .root_plugin_surface_invalidation()
-                                        .expect("plugin surface invalidation"),
-                                );
-                            self.loop_state
-                                .attach_root_plugin_surface_updates(updates, requests);
-                            super::invalidation::UiInvalidation::Structural
-                        }
-                        Some(bcode_plugin_sdk::tui::PluginTuiAction::SelectWorkflowRun {
-                            run_id,
-                        }) => {
-                            self.loop_state.request_root_workflow_run(run_id);
-                            super::invalidation::UiInvalidation::Structural
-                        }
-                        Some(
-                            bcode_plugin_sdk::tui::PluginTuiAction::UpdateWorkflowCatalogQuery {
-                                filter,
-                                sort,
-                                group,
-                                search,
-                            },
-                        ) => {
-                            self.loop_state
-                                .request_root_workflow_query(filter, sort, group, search);
-                            super::invalidation::UiInvalidation::Structural
-                        }
-                        Some(bcode_plugin_sdk::tui::PluginTuiAction::LoadMoreWorkflowRuns {
-                            cursor,
-                        }) => {
-                            self.loop_state.request_more_root_workflow_runs(cursor);
                             super::invalidation::UiInvalidation::Structural
                         }
                         Some(bcode_plugin_sdk::tui::PluginTuiAction::InvokePluginCommand {
@@ -10727,68 +10578,6 @@ mod tests {
             Some("test-navigation")
         );
         assert_eq!(*resumed.lock().expect("resumed lock"), [session_id]);
-    }
-
-    #[tokio::test]
-    async fn nested_plugin_surface_close_restores_parent_with_workflow_subscription() {
-        struct TestSurface(&'static str);
-
-        impl bcode_plugin_sdk::tui::PluginTuiSurface for TestSurface {
-            fn id(&self) -> &'static str {
-                self.0
-            }
-
-            fn title(&self) -> &'static str {
-                self.0
-            }
-
-            fn render(
-                &mut self,
-                _area: bmux_tui::geometry::Rect,
-                _frame: &mut bmux_tui::paint::PaintCx<'_, '_>,
-            ) {
-            }
-
-            fn handle_event(
-                &mut self,
-                _event: &bmux_tui::event::Event,
-                _host: &dyn bcode_plugin_sdk::tui::PluginTuiHost,
-            ) -> bcode_plugin_sdk::tui::PluginTuiAction {
-                bcode_plugin_sdk::tui::PluginTuiAction::None
-            }
-        }
-
-        let client = bcode_client::BcodeClient::default_endpoint();
-        let passive_client = client
-            .clone()
-            .with_daemon_availability(bcode_client::DaemonAvailability::RequireRunning);
-        let mut state =
-            super::super::chat_loop::ChatLoopState::new(&client, &passive_client, false);
-        state.queue_root_plugin_surface("bcode.workflow", Box::new(TestSurface("workflow.status")));
-        let (_update_sender, updates) = tokio::sync::mpsc::channel(1);
-        let (request_sender, mut requests) = tokio::sync::mpsc::channel(1);
-        state.attach_root_plugin_surface_updates(updates, request_sender);
-
-        state.queue_root_plugin_surface("bcode.workflow", Box::new(TestSurface("workflow.author")));
-        assert_eq!(
-            state.active_root_plugin_surface_id(),
-            Some("workflow.author")
-        );
-        let closed = state
-            .close_root_plugin_surface_with_outcome(None)
-            .expect("authoring surface closes");
-        assert_eq!(closed.0, "bcode.workflow");
-        assert_eq!(
-            state.active_root_plugin_surface_id(),
-            Some("workflow.status")
-        );
-
-        state.request_root_workflow_run("run-7".to_string());
-        assert!(matches!(
-            requests.try_recv(),
-            Ok(super::super::chat_loop::WorkflowViewRequest::SelectRun(run_id))
-                if run_id == "run-7"
-        ));
     }
 
     #[tokio::test]

@@ -55,11 +55,6 @@ bcode_skill_models = { workspace = true }
 bcode_tool = { workspace = true }
 bcode_usage = { workspace = true }
 bcode_usage_models = { workspace = true }
-bcode_workflow = { workspace = true }
-bcode_workflow_discovery = { workspace = true }
-bcode_workflow_store = { workspace = true }
-bcode_workflow_view = { workspace = true }
-bcode_workflow_view_models = { workspace = true }
 bcode_worktree = { workspace = true }
 bcode_worktree_models = { workspace = true }
 bcode_xray = { workspace = true }
@@ -109,7 +104,6 @@ bcode_bundled_plugins = { workspace = true, features = [
     "static-bundled-question-plugin",
     "static-bundled-shell-plugin",
     "static-bundled-web-search-plugin",
-    "static-bundled-workflow-plugin",
 ] }
 bcode_client = { workspace = true }
 bcode_compressed_session_search_plugin = { workspace = true }
@@ -138,7 +132,6 @@ bcode_skills_plugin = { workspace = true }
 bcode_tantivy_session_search_plugin = { workspace = true }
 bcode_vim_edit_plugin = { workspace = true, features = ["tui"] }
 bcode_web_search_plugin = { workspace = true, features = ["frontend"] }
-bcode_workflow_plugin = { workspace = true }
 bcode_worktree_plugin = { workspace = true, features = ["tui"] }
 bmux_keyboard = { workspace = true }
 bmux_tui = { workspace = true }

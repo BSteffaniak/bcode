@@ -39,14 +39,12 @@ impl CliDiagnosticError {
                 diagnostic.phase = operation.as_str();
                 diagnostic
             }
-            CliError::WorkflowInspection { source } => Self::from_inspection_error(source),
             CliError::Client(error)
             | CliError::ChildSessionCreate { source: error, .. }
             | CliError::SessionListingInterrupted { source: error } => Self::from_client(error),
             CliError::DaemonStart(
                 bcode_daemon_lifecycle::DaemonStartError::NotificationTimeout { .. },
             ) => Self::notification_timeout(),
-            CliError::WorkflowApplication { code, .. } => Self::application(code),
             CliError::SessionSpawnNotAdmitted => Self::diagnostic(
                 "session_spawn_not_admitted",
                 "session_spawn",
@@ -85,11 +83,6 @@ impl CliDiagnosticError {
                     "Session storage operation failed; inspect session health through supported maintenance diagnostics before retrying.",
                 )
             }
-            CliError::WorkflowStore(_) => Self::diagnostic(
-                "workflow_storage_failed",
-                "workflow_storage",
-                "Workflow storage operation failed; inspect compatibility, maintenance status and execution ownership.",
-            ),
             CliError::InvalidArguments(_)
             | CliError::InvalidSessionHistoryRange
             | CliError::NewSessionWithCommand => Self::diagnostic(
@@ -273,31 +266,6 @@ impl CliDiagnosticError {
             return diagnostic;
         }
         match code {
-            "workflow_activity_snapshot_start_failed" => Self::diagnostic(
-                "workflow_activity_snapshot_start_failed",
-                "snapshot_start",
-                "Workflow activity could not establish a snapshot; inspect storage compatibility, capacity and ownership.",
-            ),
-            "workflow_activity_inventory_failed" => Self::diagnostic(
-                "workflow_activity_inventory_failed",
-                "inventory_read",
-                "Workflow activity inventory failed; inspect scan lifetime, cursor revision, ledger consistency and database availability.",
-            ),
-            "workflow_activity_live_observation_failed" => Self::diagnostic(
-                "workflow_activity_live_observation_failed",
-                "live_adaptation",
-                "Workflow live observation failed; inspect session provenance, ownership, resident connection and metadata readiness.",
-            ),
-            "workflow_activity_unavailable" => Self::diagnostic(
-                "workflow_activity_unavailable",
-                "workflow_activity",
-                "Workflow activity snapshot is unavailable, expired or unsupported; inspect scan identity, cursor revision, snapshot lifetime and storage health. This is not an idle or terminal observation.",
-            ),
-            "workflow_unavailable" => Self::diagnostic(
-                "workflow_unavailable",
-                "workflow",
-                "Workflow state is unavailable; inspect domain health, storage compatibility and execution ownership. This does not establish a terminal outcome.",
-            ),
             "session_database_locked" => Self::diagnostic(
                 "session_database_locked",
                 "session_create",
@@ -360,193 +328,11 @@ impl CliDiagnosticError {
             ),
         }
     }
-
-    // Keep subtype diagnostics finite: never format codec errors or their payloads.
-    fn inspection_codec_message(error: &bcode_ipc::CodecError) -> &'static str {
-        use bcode_ipc::CodecError;
-        match error {
-            CodecError::PayloadTooLarge { .. } => "Workflow inspection codec: payload_too_large.",
-            CodecError::InvalidChunk(_) => "Workflow inspection codec: invalid_chunk.",
-            CodecError::Serialize(_) => "Workflow inspection codec: serialize.",
-            CodecError::Deserialize(_) => "Workflow inspection codec: deserialize.",
-            CodecError::EventConversion(_) => "Workflow inspection codec: event_conversion.",
-            CodecError::UnsupportedVersion { .. } => {
-                "Workflow inspection codec: unsupported_version."
-            }
-            CodecError::Io(error) => match error.kind() {
-                std::io::ErrorKind::NotFound => "Workflow inspection codec: io_not_found.",
-                std::io::ErrorKind::PermissionDenied => {
-                    "Workflow inspection codec: io_permission_denied."
-                }
-                std::io::ErrorKind::ConnectionReset => {
-                    "Workflow inspection codec: io_connection_reset."
-                }
-                std::io::ErrorKind::BrokenPipe => "Workflow inspection codec: io_broken_pipe.",
-                std::io::ErrorKind::TimedOut => "Workflow inspection codec: io_timed_out.",
-                std::io::ErrorKind::UnexpectedEof => {
-                    "Workflow inspection codec: io_unexpected_eof."
-                }
-                std::io::ErrorKind::InvalidData => "Workflow inspection codec: io_invalid_data.",
-                std::io::ErrorKind::Interrupted => "Workflow inspection codec: io_interrupted.",
-                _ => "Workflow inspection codec: io_other.",
-            },
-        }
-    }
-
-    // The reader exposes ClientError, not typed collection/revision context. Do not
-    // infer such context from server codes, messages, or the current run state.
-    fn from_inspection_error(error: &bcode_client::ClientError) -> Self {
-        use bcode_client::ClientError;
-        let (code, phase, message) = match error {
-            ClientError::ConnectTimeout { .. } => (
-                "connection_timeout",
-                "connect",
-                "Verified daemon connection timed out.",
-            ),
-            ClientError::RequestTimeout { .. } => (
-                "workflow_inspection_request_timeout",
-                "workflow_inspection",
-                "Workflow inspection request timed out.",
-            ),
-            ClientError::Transport(_) => (
-                "workflow_inspection_transport_failure",
-                "workflow_inspection",
-                "Workflow inspection transport failed.",
-            ),
-            ClientError::Codec(error) => (
-                "workflow_inspection_decode_failure",
-                "workflow_inspection",
-                Self::inspection_codec_message(error),
-            ),
-            ClientError::Protocol(_)
-            | ClientError::UnexpectedResponse
-            | ClientError::UnexpectedEnvelope => (
-                "workflow_inspection_protocol_failure",
-                "workflow_inspection",
-                "Workflow inspection protocol failed.",
-            ),
-            ClientError::IncompatibleDaemon { .. } => (
-                "workflow_inspection_incompatible_daemon",
-                "workflow_inspection",
-                "Workflow inspection daemon is incompatible.",
-            ),
-            ClientError::Server { .. } => (
-                "workflow_inspection_rejected",
-                "workflow_inspection",
-                "Daemon rejected workflow inspection; cause is unavailable.",
-            ),
-            _ => ("cli_failure", "operation", "CLI operation failed."),
-        };
-        Self {
-            schema_version: 1,
-            code,
-            phase,
-            message,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn inspection_codec_subtypes_withhold_payloads() {
-        use bcode_ipc::CodecError;
-        const SECRET: &str = "SECRET_FIXTURE_MARKER";
-
-        struct SecretSerialization;
-        impl serde::Serialize for SecretSerialization {
-            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-                Err(serde::ser::Error::custom(SECRET))
-            }
-        }
-        struct SecretDeserialization;
-        impl<'de> serde::Deserialize<'de> for SecretDeserialization {
-            fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
-                Err(serde::de::Error::custom(SECRET))
-            }
-        }
-        let serialize = bcode_ipc::encode_typed_stable(&SecretSerialization).unwrap_err();
-        let bytes = bcode_ipc::encode_typed_stable(&SECRET).unwrap();
-        let Err(deserialize) = bcode_ipc::decode_typed_stable::<SecretDeserialization>(&bytes)
-        else {
-            panic!("expected decoder rejection");
-        };
-        assert!(matches!(serialize, CodecError::Serialize(_)));
-        assert!(matches!(deserialize, CodecError::Deserialize(_)));
-        let cases = [
-            (
-                CodecError::PayloadTooLarge {
-                    actual: usize::MAX,
-                    max: 1,
-                },
-                "payload_too_large",
-            ),
-            (CodecError::InvalidChunk(SECRET.into()), "invalid_chunk"),
-            (serialize, "serialize"),
-            (deserialize, "deserialize"),
-            (
-                CodecError::EventConversion(SECRET.into()),
-                "event_conversion",
-            ),
-            (
-                CodecError::UnsupportedVersion {
-                    actual: u16::MAX,
-                    expected: 1,
-                },
-                "unsupported_version",
-            ),
-        ];
-        for (codec, subtype) in cases {
-            let error = CliError::WorkflowInspection {
-                source: bcode_client::ClientError::Codec(codec),
-            };
-            let diagnostic = CliDiagnosticError::from_error(&error);
-            assert_eq!(diagnostic.schema_version, 1);
-            assert_eq!(diagnostic.code, "workflow_inspection_decode_failure");
-            assert_eq!(diagnostic.phase, "workflow_inspection");
-            assert_eq!(
-                diagnostic.message,
-                format!("Workflow inspection codec: {subtype}.")
-            );
-            let json = serde_json::to_string(&diagnostic).unwrap();
-            assert!(!json.contains(SECRET));
-            assert!(json.len() < 256);
-        }
-    }
-
-    #[test]
-    fn inspection_codec_io_kinds_are_finite_and_secret_safe() {
-        use std::io::ErrorKind;
-        for (kind, subtype) in [
-            (ErrorKind::NotFound, "not_found"),
-            (ErrorKind::PermissionDenied, "permission_denied"),
-            (ErrorKind::ConnectionReset, "connection_reset"),
-            (ErrorKind::BrokenPipe, "broken_pipe"),
-            (ErrorKind::TimedOut, "timed_out"),
-            (ErrorKind::UnexpectedEof, "unexpected_eof"),
-            (ErrorKind::InvalidData, "invalid_data"),
-            (ErrorKind::Interrupted, "interrupted"),
-            (ErrorKind::Other, "other"),
-            (ErrorKind::WouldBlock, "other"),
-        ] {
-            let error = CliError::WorkflowInspection {
-                source: bcode_client::ClientError::Codec(bcode_ipc::CodecError::Io(
-                    std::io::Error::new(kind, "SECRET_FIXTURE_MARKER"),
-                )),
-            };
-            let diagnostic = CliDiagnosticError::from_error(&error);
-            assert_eq!(diagnostic.code, "workflow_inspection_decode_failure");
-            assert_eq!(
-                diagnostic.message,
-                format!("Workflow inspection codec: io_{subtype}.")
-            );
-            let json = serde_json::to_string(&diagnostic).unwrap();
-            assert!(!json.contains("SECRET_FIXTURE_MARKER"));
-            assert!(json.len() < 256);
-        }
-    }
 
     #[test]
     fn notification_timeout_is_distinct_and_secret_safe_for_both_cli_paths() {
@@ -595,97 +381,6 @@ mod tests {
             serde_json::json!({"schema_version": 1, "code": "connection_timeout",
                 "phase": "connect", "message": "Verified daemon connection timed out."})
         );
-    }
-
-    #[test]
-    fn inspection_classifications_use_only_typed_categories_and_fixed_text() {
-        use bcode_client::ClientError;
-        let secret = "SECRET_FIXTURE_MARKER";
-        let cases = [
-            (
-                ClientError::RequestTimeout {
-                    timeout: std::time::Duration::from_secs(5),
-                },
-                "workflow_inspection_request_timeout",
-            ),
-            (
-                ClientError::Protocol(secret.into()),
-                "workflow_inspection_protocol_failure",
-            ),
-            (
-                ClientError::UnexpectedResponse,
-                "workflow_inspection_protocol_failure",
-            ),
-            (
-                ClientError::UnexpectedEnvelope,
-                "workflow_inspection_protocol_failure",
-            ),
-            (
-                ClientError::IncompatibleDaemon {
-                    message: secret.into(),
-                },
-                "workflow_inspection_incompatible_daemon",
-            ),
-            (
-                ClientError::Server {
-                    code: "connection_timeout".into(),
-                    message: secret.into(),
-                },
-                "workflow_inspection_rejected",
-            ),
-            (
-                ClientError::Server {
-                    code: format!("future_category_{secret}"),
-                    message: secret.into(),
-                },
-                "workflow_inspection_rejected",
-            ),
-            (
-                ClientError::DaemonStartupTimeout {
-                    timeout: std::time::Duration::from_secs(5),
-                },
-                "cli_failure",
-            ),
-            (
-                ClientError::WorktreeCreate {
-                    code: secret.into(),
-                    message: secret.into(),
-                    created_path: Some(secret.into()),
-                },
-                "cli_failure",
-            ),
-        ];
-        for (source, expected) in cases {
-            let diagnostic =
-                CliDiagnosticError::from_error(&CliError::WorkflowInspection { source });
-            let json = serde_json::to_value(diagnostic).unwrap();
-            assert_eq!(diagnostic.code, expected);
-            assert_eq!(diagnostic.schema_version, 1);
-            assert_eq!(json.as_object().unwrap().len(), 4);
-            assert!(!json.to_string().contains(secret));
-            assert_eq!(
-                diagnostic.phase,
-                if expected == "cli_failure" {
-                    "operation"
-                } else {
-                    "workflow_inspection"
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn inspection_connect_timeout_preserves_existing_retry_classification() {
-        let source = bcode_client::ClientError::ConnectTimeout {
-            timeout: std::time::Duration::from_secs(5),
-        };
-        let scoped = CliDiagnosticError::from_error(&CliError::WorkflowInspection { source });
-        let generic = CliDiagnosticError::from_error(&CliError::Client(
-            bcode_client::ClientError::ConnectTimeout {
-                timeout: std::time::Duration::from_secs(5),
-            },
-        ));
-        assert_eq!(scoped, generic);
     }
 
     #[test]
@@ -775,21 +470,6 @@ mod tests {
             code: "managed_session_SECRET_FIXTURE_MARKER".into(),
             message: "SECRET_FIXTURE_MARKER".into(),
         });
-        let diagnostic = CliDiagnosticError::from_error(&error);
-        assert_eq!(diagnostic.code, "unclassified_application_error");
-        assert!(
-            !serde_json::to_string(&diagnostic)
-                .unwrap()
-                .contains("SECRET_FIXTURE_MARKER")
-        );
-    }
-
-    #[test]
-    fn presentation_text_cannot_impersonate_a_connection_timeout_or_leak() {
-        let error = CliError::WorkflowApplication {
-            code: "connection_timeout".into(),
-            message: "SECRET_FIXTURE_MARKER".into(),
-        };
         let diagnostic = CliDiagnosticError::from_error(&error);
         assert_eq!(diagnostic.code, "unclassified_application_error");
         assert!(

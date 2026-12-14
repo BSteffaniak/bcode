@@ -181,8 +181,8 @@ impl CanonicalManagedAdmission {
         {
             return Err(ManagedHarnessError::StaleOwner);
         }
-        let (_cwd, _workflow) = self
-            .authorize_existing_call(caller, call, owner.session_id)
+        let _cwd = self
+            .authorize_existing_call(caller, owner.session_id)
             .await?;
         let _ownership = self.store.acquire(owner).await?;
         let selected = self.store.selected(owner).await?;
@@ -232,9 +232,9 @@ impl CanonicalManagedAdmission {
             .map_err(|_| ManagedHarnessError::Unavailable)?,
         )
         .map_err(|_| ManagedHarnessError::Unavailable)?;
-        // Resolution may touch the vault. Recheck ordinary caller/workflow grants
+        // Resolution may touch the vault. Recheck ordinary caller grants
         // and the exact canonical generation before releasing the material.
-        self.authorize_existing_call(caller, call, owner.session_id)
+        self.authorize_existing_call(caller, owner.session_id)
             .await?;
         if self.store.selected(owner).await?.instance != call.harness.instance {
             return Err(ManagedHarnessError::StaleOwner);
@@ -600,54 +600,13 @@ impl CanonicalManagedAdmission {
         Ok((admission, inspected))
     }
 
-    /// Admit only an exact workflow operation backed by the retained dispatch receipt.
-    /// Caller strings and session association alone never authorize canonical access. The
-    /// backend additionally retains its workflow guard across native delivery/completion.
+    /// Admit an existing native call only for the caller's authorized canonical session.
     async fn authorize_existing_call(
         &self,
         caller: &ManagedCaller,
-        call: &ManagedSessionCall,
         session_id: SessionId,
-    ) -> Result<(PathBuf, Option<crate::workflow_operations::AuthorityGuard>), ManagedHarnessError>
-    {
-        let ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id: granted_session,
-            plugin_id,
-        } = caller
-        else {
-            return self
-                .authorize(caller, session_id, false)
-                .await
-                .map(|cwd| (cwd, None));
-        };
-        if *granted_session != session_id {
-            return Err(ManagedHarnessError::StaleOwner);
-        }
-        let state = self.store.state()?;
-        if state
-            .shutdown_requested
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(ManagedHarnessError::Unavailable);
-        }
-        let guard = crate::harness_workflow::authorize_call(
-            &state, run_id, dispatch_identity, session_id, plugin_id, call,
-        ).await.map_err(|_| ManagedHarnessError::StaleOwner).inspect_err(|error| {
-            tracing::warn!(target: "bcode_server::harness", stage = "workflow_call_authority", category = %error, "managed workflow admission failed");
-        })?;
-        crate::session_operations::require_selected_location(&state, session_id)
-            .await
-            .map_err(|_| ManagedHarnessError::StaleOwner)?;
-        let summary = state
-            .sessions
-            .session_summary(session_id)
-            .await
-            .map_err(|_| ManagedHarnessError::Storage)?;
-        drop(state);
-        let cwd = canonical_directory(&summary.working_directory).await?;
-        Ok((cwd, Some(guard)))
+    ) -> Result<PathBuf, ManagedHarnessError> {
+        self.authorize(caller, session_id, false).await
     }
 
     async fn authorize(
@@ -703,11 +662,6 @@ impl CanonicalManagedAdmission {
                         );
                         ManagedHarnessError::StaleOwner
                     })?
-            }
-            ManagedCaller::Workflow { .. } => {
-                // Workflow execution admission belongs to its durable receipt/authority bridge;
-                // an auth namespace is never granted merely from that session association.
-                return Err(ManagedHarnessError::Unsupported);
             }
             ManagedCaller::Invocation {
                 session_id,
@@ -828,46 +782,13 @@ impl CanonicalManagedAdmission {
         caller: &ManagedCaller,
         request: &bcode_ipc::harness::ManagedSelectedStartRequest,
         creating: bool,
-    ) -> Result<(PathBuf, Option<crate::workflow_operations::AuthorityGuard>), ManagedHarnessError>
-    {
+    ) -> Result<PathBuf, ManagedHarnessError> {
         let target = request
             .open
             .session_id
             .parse::<SessionId>()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        if let ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id,
-            plugin_id,
-        } = caller
-        {
-            let state = self.store.state()?;
-            let guard = crate::harness_workflow::authorize_selected_start(
-                &state,
-                run_id,
-                dispatch_identity,
-                *session_id,
-                plugin_id,
-                request,
-            )
-            .await
-            .map_err(|_| ManagedHarnessError::StaleOwner)?;
-            crate::session_operations::require_selected_location(&state, target)
-                .await
-                .map_err(|_| ManagedHarnessError::StaleOwner)?;
-            let summary = state
-                .sessions
-                .session_summary(target)
-                .await
-                .map_err(|_| ManagedHarnessError::Storage)?;
-            drop(state);
-            return Ok((
-                canonical_directory(&summary.working_directory).await?,
-                Some(guard),
-            ));
-        }
-        Ok((self.authorize(caller, target, creating).await?, None))
+        self.authorize(caller, target, creating).await
     }
 
     /// Authorize a retained selected result without granting transport or replay authority.
@@ -884,7 +805,7 @@ impl CanonicalManagedAdmission {
             .session_id
             .parse::<SessionId>()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let (cwd, _workflow_guard) = self.selected_workspace(caller, request, false).await?;
+        let cwd = self.selected_workspace(caller, request, false).await?;
         let state = self.store.state()?;
         let summary = state
             .sessions
@@ -904,8 +825,6 @@ impl CanonicalManagedAdmission {
             .map_err(|_| ManagedHarnessError::Storage)?;
         match selected {
             Some(selected) if selected.instance == request.instance => {}
-            None if matches!(caller, ManagedCaller::Workflow { .. })
-                && summary.execution.is_some() => {}
             _ => return Err(ManagedHarnessError::Conflict),
         }
         Self::enabled(&state, &request.instance)?;
@@ -931,7 +850,7 @@ impl CanonicalManagedAdmission {
             .session_id
             .parse::<SessionId>()
             .map_err(|_| ManagedHarnessError::Invalid)?;
-        let (cwd, _workflow_guard) = self.selected_workspace(caller, request, true).await?;
+        let cwd = self.selected_workspace(caller, request, true).await?;
         if canonical_directory(Path::new(&request.open.working_directory)).await? != cwd {
             return Err(ManagedHarnessError::StaleOwner);
         }
@@ -946,7 +865,7 @@ impl CanonicalManagedAdmission {
                     self.authorize(caller, parent, false).await?;
                 }
             }
-            ManagedCaller::Workflow { .. } | ManagedCaller::Invocation { .. } => {}
+            ManagedCaller::Invocation { .. } => {}
         }
         let state = self.store.state()?;
         Self::enabled(&state, &request.instance)?;
@@ -1022,7 +941,7 @@ impl CanonicalManagedAdmission {
                     }
                 }
             }
-            _ => {}
+            ManagedCaller::Invocation { .. } => {}
         }
         let state = self.store.state()?;
         Self::enabled(&state, &call.harness.instance)?;
@@ -1635,12 +1554,6 @@ mod credential_admission_tests {
                 plugin_id: "test.api".into(),
                 invocation_id: "unregistered".into(),
             },
-            ManagedCaller::Workflow {
-                run_id: "unadmitted".into(),
-                dispatch_identity: "unadmitted".into(),
-                session_id,
-                plugin_id: "test.api".into(),
-            },
         ] {
             assert!(
                 admission
@@ -1661,16 +1574,8 @@ mod credential_admission_tests {
         let admission = CanonicalManagedAdmission::new(CanonicalHarnessStore::new(&state));
         let parent = SessionId::new();
         let child = SessionId::new();
-        // Clients and workflows use their own admission routes, never delegated control.
-        for caller in [
-            ManagedCaller::Client(bcode_session_models::ClientId::new()),
-            ManagedCaller::Workflow {
-                run_id: "run".into(),
-                dispatch_identity: "dispatch".into(),
-                session_id: parent,
-                plugin_id: "bcode.harness".into(),
-            },
-        ] {
+        // Clients use their own admission routes, never delegated control.
+        for caller in [ManagedCaller::Client(bcode_session_models::ClientId::new())] {
             assert_eq!(
                 admission.authorize_delegated_read(&caller, child).await,
                 Err(ManagedHarnessError::Unsupported)

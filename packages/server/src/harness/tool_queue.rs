@@ -156,14 +156,9 @@ impl ToolQueueHost {
             .ok_or(ManagedHarnessError::StaleOwner)?;
         let principal = match caller {
             ManagedCaller::Client(client) => format!("client:{client}"),
-            ManagedCaller::Workflow {
-                run_id,
-                dispatch_identity,
-                ..
-            } => format!("workflow:{run_id}:{dispatch_identity}"),
             ManagedCaller::Invocation { .. } => return Ok(None),
         };
-        let ceiling = admitted_ceiling(state, caller, call).await?;
+        let ceiling = admitted_ceiling(state, caller, call)?;
         let mut live = self.live.lock().await;
         if let Some(existing) = live.get(&session) {
             if existing.principal == principal
@@ -319,10 +314,8 @@ impl ToolQueueHost {
 }
 
 fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSessionCall) -> bool {
-    matches!(
-        caller,
-        ManagedCaller::Client(_) | ManagedCaller::Workflow { .. }
-    ) && matches!(call.harness.kind, HarnessRequestKind::Submit { .. })
+    matches!(caller, ManagedCaller::Client(_))
+        && matches!(call.harness.kind, HarnessRequestKind::Submit { .. })
         && state
             .plugins
             .registry()
@@ -336,27 +329,12 @@ fn queue_eligible(state: &ServerState, caller: &ManagedCaller, call: &ManagedSes
             })
 }
 
-async fn admitted_ceiling(
+fn admitted_ceiling(
     state: &ServerState,
     caller: &ManagedCaller,
     call: &ManagedSessionCall,
 ) -> Result<TurnExecutionOptions, ManagedHarnessError> {
     match caller {
-        ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id,
-            plugin_id,
-        } => crate::harness_workflow::managed_tool_ceiling(
-            state,
-            run_id,
-            dispatch_identity,
-            *session_id,
-            plugin_id,
-            call,
-        )
-        .await
-        .map_err(|_| ManagedHarnessError::StaleOwner),
         ManagedCaller::Client(_) => {
             let session = super::admission::target(call)?;
             let mut options = TurnExecutionOptions::default();

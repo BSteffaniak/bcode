@@ -164,7 +164,6 @@ async fn follow_attached(
                     BcodeEvent::Session(_)
                     | BcodeEvent::SessionLive(_)
                     | BcodeEvent::RuntimeWork(_)
-                    | BcodeEvent::Workflow(_)
                     | BcodeEvent::SessionViewResyncRequired { .. }
                     | BcodeEvent::SessionCatalogUpdated { .. }
                     | BcodeEvent::ClientToolInvocation(_)

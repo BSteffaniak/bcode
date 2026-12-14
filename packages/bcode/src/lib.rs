@@ -33,8 +33,6 @@ pub use bcode_session_models::{
 };
 /// Optional OpenTelemetry and in-process metrics adapters.
 pub mod telemetry;
-/// Typed workflow composition and Bcode agent-step adapters.
-pub mod workflow;
 use futures::Stream;
 use pin_project_lite::pin_project;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

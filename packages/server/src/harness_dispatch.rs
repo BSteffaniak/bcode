@@ -26,19 +26,11 @@ type Task<'a, T> = ManagedSessionTask<'a, T>;
 pub enum ManagedCaller {
     /// Authenticated IPC connection.
     Client(ClientId),
-    /// Tool/command/workflow invocation with its exact host-authorized session.
+    /// Tool or command invocation with its exact host-authorized session.
     Invocation {
         session_id: SessionId,
         plugin_id: String,
         invocation_id: String,
-    },
-    /// Workflow-owned application call; exact grant is checked against the retained
-    /// dispatch receipt and current workflow authority, not inferred from session parentage.
-    Workflow {
-        run_id: String,
-        dispatch_identity: String,
-        session_id: SessionId,
-        plugin_id: String,
     },
 }
 
@@ -1026,31 +1018,9 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                 .state
                 .upgrade()
                 .ok_or(ManagedHarnessError::Unavailable)?;
-            let workflow_hold = if let ManagedCaller::Workflow {
-                run_id,
-                dispatch_identity,
-                session_id,
-                plugin_id,
-            } = caller
-            {
-                Some(
-                    crate::harness_workflow::authorize_call(
-                        &state,
-                        run_id,
-                        dispatch_identity,
-                        *session_id,
-                        plugin_id,
-                        &call,
-                    )
-                    .await
-                    .map_err(|_| ManagedHarnessError::StaleOwner)?,
-                )
-            } else {
-                None
-            };
             // Retained mutation evidence is an authorized canonical read, not an owner
-            // transfer. Keep workflow authority pinned, but do not require this daemon's
-            // live native lease merely to return an identical historical outcome.
+            // transfer. Do not require this daemon's live native lease merely to return an
+            // identical historical outcome.
             if matches!(
                 &call.harness.kind,
                 HarnessRequestKind::Open(_)
@@ -1113,7 +1083,6 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> ManagedSessionBackend
                     self.tool_queues.revoke_exact(&state, &scope).await;
                 }
             }
-            drop(workflow_hold);
             drop(state);
             result
         })
@@ -1765,7 +1734,7 @@ impl<S: ManagedHarnessStore, A: ManagedSessionAdmission> CanonicalBackend<S, A> 
                 ManagedCaller::Client(client) => Some(
                     crate::harness::ManagedHarnessApplication::new(state, *client, &self.runtime),
                 ),
-                ManagedCaller::Invocation { .. } | ManagedCaller::Workflow { .. } => None,
+                ManagedCaller::Invocation { .. } => None,
             };
         let request_id = call.harness.request_id;
         let result = match call.harness.kind {
@@ -2754,7 +2723,7 @@ async fn dispatch_request(
                 }
             }
             ManagedCaller::Invocation { session_id, .. } if session_id == query.session_id => {}
-            ManagedCaller::Invocation { .. } | ManagedCaller::Workflow { .. } => {
+            ManagedCaller::Invocation { .. } => {
                 return Err(failure(ManagedHarnessError::StaleOwner));
             }
         }
@@ -2839,72 +2808,13 @@ pub(crate) async fn service(
     })
 }
 
-/// Resolve workflow caller identity from the retained dispatch link, never its parent
-/// session or request JSON. The backend subsequently holds `authorize_call`'s verified
-/// authority guard across canonical admission and native delivery.
-pub(crate) async fn workflow_invocation(
-    state: &crate::ServerState,
-    run_id: &str,
-    dispatch_identity: &str,
-    plugin_id: &str,
-    request: bcode_tool::ToolInvocationServiceRequest,
-) -> bcode_tool::ToolInvocationServiceResolution {
-    use bcode_tool::ToolInvocationServiceResolution as R;
-    if request.invocation_id != dispatch_identity {
-        return R::Failed {
-            code: "invocation_id_mismatch".into(),
-            message: "managed operation does not belong to this workflow dispatch".into(),
-        };
-    }
-    let session = async {
-        let stored = crate::workflow_representation::owner::execution_receipt(
-            state,
-            run_id,
-            dispatch_identity,
-        )
-        .await
-        .ok()??;
-        let link = crate::workflow_representation::owner::execution_session_link(
-            state,
-            run_id,
-            &stored.node_id,
-            &stored.activation_id,
-            stored.attempt,
-        )
-        .await
-        .ok()??;
-        link.session_id.parse::<SessionId>().ok()
-    }
-    .await;
-    let Some(session_id) = session else {
-        return R::Failed {
-            code: "managed_session_scope_mismatch".into(),
-            message: "managed workflow requires its canonical dispatch receipt and session link"
-                .into(),
-        };
-    };
-    invocation(
-        state,
-        ManagedCaller::Workflow {
-            run_id: run_id.into(),
-            dispatch_identity: dispatch_identity.into(),
-            session_id,
-            plugin_id: plugin_id.into(),
-        },
-        request,
-    )
-    .await
-}
-
-fn invocation_operation(operation: &str, workflow: bool) -> Option<ManagedSessionOperation> {
+fn invocation_operation(operation: &str) -> Option<ManagedSessionOperation> {
     Some(match operation {
         "start" => ManagedSessionOperation::Start,
         "inspect" => ManagedSessionOperation::Inspect,
         "followup" => ManagedSessionOperation::Followup,
         "respond" => ManagedSessionOperation::Respond,
         "interrupt" => ManagedSessionOperation::Interrupt,
-        "observe" if workflow => ManagedSessionOperation::Observe,
-        "reconcile" if workflow => ManagedSessionOperation::Reconcile,
         _ => return None,
     })
 }
@@ -2924,12 +2834,6 @@ pub(crate) async fn invocation(
             plugin_id,
             invocation_id,
         } => (session_id, plugin_id, invocation_id),
-        ManagedCaller::Workflow {
-            session_id,
-            plugin_id,
-            dispatch_identity,
-            ..
-        } => (session_id, plugin_id, dispatch_identity),
         ManagedCaller::Client(_) => return R::Unsupported,
     };
     if &request.invocation_id != invocation_id {
@@ -2963,10 +2867,7 @@ pub(crate) async fn invocation(
     {
         return delegated_read_invocation(state, &caller, request).await;
     }
-    let Some(operation) = invocation_operation(
-        &request.operation,
-        matches!(&caller, ManagedCaller::Workflow { .. }),
-    ) else {
+    let Some(operation) = invocation_operation(&request.operation) else {
         return R::Unsupported;
     };
     let Ok(request_json) = serde_json::to_string(&request.payload) else {
@@ -4093,60 +3994,6 @@ mod tests {
             result.unwrap_err().code,
             "managed_session_storage_unavailable"
         );
-        assert!(state.managed_sessions.get().is_none());
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn workflow_callback_rejects_forged_invocation_before_receipt_lookup() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let result = workflow_invocation(
-            &state,
-            "run",
-            "dispatch",
-            "plugin",
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "different-dispatch".into(),
-                request_id: "callback".into(),
-                route_id: None,
-                interface_id: MANAGED_SESSION_INTERFACE_ID.into(),
-                operation: "followup".into(),
-                payload: serde_json::json!({}),
-            },
-        )
-        .await;
-        assert!(
-            matches!(result, bcode_tool::ToolInvocationServiceResolution::Failed { code, .. } if code == "invocation_id_mismatch")
-        );
-        assert!(state.managed_sessions.get().is_none());
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn workflow_caller_cannot_use_native_service_callback() {
-        let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
-        let result = invocation(
-            &state,
-            ManagedCaller::Workflow {
-                run_id: "run".into(),
-                dispatch_identity: "dispatch".into(),
-                session_id: SessionId::new(),
-                plugin_id: "plugin".into(),
-            },
-            bcode_tool::ToolInvocationServiceRequest {
-                invocation_id: "dispatch".into(),
-                request_id: "callback".into(),
-                route_id: None,
-                interface_id: bcode_harness_models::HARNESS_INTERFACE_ID.into(),
-                operation: "submit".into(),
-                payload: serde_json::json!({}),
-            },
-        )
-        .await;
-        assert!(matches!(
-            result,
-            bcode_tool::ToolInvocationServiceResolution::Unsupported
-        ));
         assert!(state.managed_sessions.get().is_none());
         drop(state);
     }

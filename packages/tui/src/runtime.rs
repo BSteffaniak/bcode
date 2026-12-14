@@ -1329,11 +1329,7 @@ async fn run_root<W: Write + Send>(
             drop(initialized);
             RootNavigation::Managed(Some(request))
         } else {
-            run_root_runtime(
-                terminal,
-                Box::pin(build_root_model(initialized, publisher.take())).await?,
-            )
-            .await?
+            run_root_runtime(terminal, build_root_model(initialized, publisher.take())).await?
         };
         let request = match navigation {
             RootNavigation::ExecutionPicker(request) => return Ok(Some(request)),
@@ -1369,10 +1365,10 @@ async fn run_root<W: Write + Send>(
     }
 }
 
-async fn build_root_model(
+fn build_root_model(
     initialized: InitializedTui,
     publisher: Option<super::resurrection::Publisher>,
-) -> Result<root_program::BcodeRuntimeModel, TuiError> {
+) -> root_program::BcodeRuntimeModel {
     let passive_client = initialized
         .client
         .clone()
@@ -1387,7 +1383,7 @@ async fn build_root_model(
     let mut model =
         root_program::BcodeRuntimeModel::new(initialized.chat, initialized.settings, loop_state);
     model.resurrection = publisher;
-    Ok(model)
+    model
 }
 
 enum RootNavigation {

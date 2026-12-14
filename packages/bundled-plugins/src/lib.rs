@@ -60,8 +60,6 @@ pub fn tui_registry(plugin_id: &str) -> Option<bcode_plugin_sdk::tui::PluginTuiR
         "bcode.vim-edit" => Some(bcode_vim_edit_plugin::vim_edit_tui_registry()),
         #[cfg(feature = "static-bundled-web-search-plugin")]
         "bcode.web-search" => Some(bcode_web_search_plugin::web_search_tui_registry()),
-        #[cfg(feature = "static-bundled-workflow-plugin")]
-        "bcode.workflow" => Some(bcode_workflow_plugin::tui::tui_registry()),
         #[cfg(feature = "static-bundled-worktree-plugin")]
         "bcode.worktree" => Some(bcode_worktree_plugin::worktree_tui_registry()),
         _ => None,
@@ -229,8 +227,6 @@ fn append_static_bundled_plugins(plugins: &mut Vec<bcode_plugin::StaticBundledPl
     plugins.push(web_search_plugin());
     #[cfg(feature = "static-bundled-worktree-plugin")]
     plugins.push(worktree_plugin());
-    #[cfg(feature = "static-bundled-workflow-plugin")]
-    plugins.push(workflow_plugin());
 }
 
 #[cfg(feature = "static-bundled-recap-plugin")]
@@ -599,19 +595,6 @@ fn worktree_plugin() -> bcode_plugin::StaticBundledPlugin {
         bcode_worktree_plugin::plugin_definition,
     )
     .with_cli_registration(bcode_worktree_plugin::cli_registration)
-}
-
-#[cfg(feature = "static-bundled-workflow-plugin")]
-fn workflow_plugin() -> bcode_plugin::StaticBundledPlugin {
-    bcode_plugin::StaticBundledPlugin::from_definition(
-        include_str!("../../../plugins/workflow-plugin/bcode-plugin.toml"),
-        bcode_workflow_plugin::plugin_definition,
-    )
-    .with_cli_registration(bcode_workflow_plugin::cli_registration)
-    .with_package_root(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../plugins/workflow-plugin"
-    ))
 }
 
 #[cfg(test)]
@@ -998,47 +981,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[cfg(feature = "static-bundled-workflow-plugin")]
-    #[test]
-    fn disabling_workflow_removes_commands_status_and_tui() {
-        assert!(super::tui_registry("bcode.workflow").is_some());
-        let static_plugins = super::static_bundled_plugins();
-        let disabled = bcode_plugin::PluginSelection {
-            mode: bcode_plugin::PluginSelectionMode::All,
-            enabled: std::collections::BTreeSet::new(),
-            disabled: std::collections::BTreeSet::from(["bcode.workflow".to_string()]),
-        };
-        let selected =
-            bcode_plugin::filter_selected_static_registrations(&static_plugins, &disabled)
-                .expect("manifest selection");
-        assert!(
-            selected
-                .iter()
-                .all(|(manifest, _)| manifest.id != "bcode.workflow")
-        );
-        let mut host = super::test_host::load_selected(&selected).expect("host");
-        assert!(
-            host.loaded_plugins()
-                .iter()
-                .all(|plugin| plugin.manifest().id != "bcode.workflow")
-        );
-        assert!(
-            host.loaded_plugins()
-                .iter()
-                .all(|plugin| plugin.manifest().workflow_templates.is_empty()),
-            "disabled workflow plugin must contribute no templates"
-        );
-        let commands =
-            host.registered_command_contributions(&bcode_command::CommandSurface::Palette);
-        host.deactivate_all()
-            .expect("disabled workflow host deactivates");
-        assert!(
-            commands
-                .iter()
-                .all(|command| !command.id.starts_with("workflow"))
-        );
     }
 
     #[test]

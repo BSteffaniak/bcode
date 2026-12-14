@@ -490,20 +490,6 @@ impl ProgressWindow {
         }
     }
 
-    pub(crate) fn observe(
-        &mut self,
-        scope: &serde_json::Value,
-        action: &str,
-        failure_key: Option<String>,
-    ) -> Option<serde_json::Value> {
-        self.observe_with_evidence(
-            scope,
-            action,
-            failure_key,
-            &SettledProgressEvidence::Unknown,
-        )
-    }
-
     pub(crate) fn observe_with_evidence(
         &mut self,
         scope: &serde_json::Value,
@@ -1015,53 +1001,6 @@ mod observation_tests {
                 },
             },
         }
-    }
-
-    #[test]
-    fn canonical_success_evidence_is_stable_and_resets_failure_streak() {
-        let session = bcode_session_models::SessionId::new();
-        let event = successful_progress_record(session);
-        let evidence = SettledProgressEvidence::from_persisted_result(
-            session,
-            "original-call",
-            bcode_agent_runtime::ToolCallSettlement::Settled,
-            Some(&event),
-        );
-        assert!(evidence.key().is_some());
-        assert_eq!(
-            evidence.key(),
-            SettledProgressEvidence::from_persisted_result(
-                session,
-                "original-call",
-                bcode_agent_runtime::ToolCallSettlement::Settled,
-                Some(&event),
-            )
-            .key()
-        );
-        let scope = serde_json::json!({"kind":"session", "id":session});
-        let mut window = ProgressWindow::default();
-        window.set_objective("objective".into());
-        window
-            .observe(&scope, "action", Some("failure".into()))
-            .unwrap();
-        let request = window
-            .observe_with_evidence(&scope, "action", None, &evidence)
-            .unwrap();
-        assert_eq!(request["observations"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            request["observations"][0]["evidence_key"],
-            evidence.key().unwrap()
-        );
-        assert!(request["observations"][0]["failure_key"].is_null());
-        assert!(window.advice.is_none());
-        // A repeated delivery retains identity; it cannot invent another evidence key.
-        let repeated = window
-            .observe_with_evidence(&scope, "action", None, &evidence)
-            .unwrap();
-        assert_eq!(
-            repeated["observations"][0]["evidence_key"],
-            request["observations"][0]["evidence_key"]
-        );
     }
 
     #[test]

@@ -34,7 +34,6 @@ fn terminal_auth_discovery_requires_unique_exact_bound_plugin_declaration() {
             interface_id: interface.into(),
             name: None,
             description: None,
-            workflow_blocks: Vec::new(),
         };
     let generic = bcode_harness_models::TERMINAL_AUTH_INTERFACE_ID;
     assert_eq!(select_terminal_auth_interface("owner", &[]).unwrap(), None);

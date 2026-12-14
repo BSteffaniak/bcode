@@ -57,9 +57,6 @@ bcode_tui_components = { workspace = true, features = [
 bcode_tui_theme = { workspace = true, features = ["components"] }
 bcode_tui_transcript = { workspace = true }
 bcode_usage_models = { workspace = true }
-bcode_workflow = { workspace = true }
-bcode_workflow_store = { workspace = true }
-bcode_workflow_view_models = { workspace = true }
 bcode_worktree_models = { workspace = true }
 bcode_xray_inspector = { workspace = true }
 bmux_color = { workspace = true }
@@ -151,7 +148,4 @@ static-bundled-question-plugin = [
 ]
 static-bundled-shell-plugin = [
     "bcode_bundled_plugins/static-bundled-shell-plugin",
-]
-static-bundled-workflow-plugin = [
-    "bcode_bundled_plugins/static-bundled-workflow-plugin",
 ]

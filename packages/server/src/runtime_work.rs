@@ -67,10 +67,6 @@ pub enum CancellationHandle {
     PluginInvocation(PluginInvocationCancelHandle),
     /// Cancel a typed application service operation.
     ServiceCall(bcode_plugin_sdk::ServiceCancellation),
-    /// Cancel a server-hosted durable workflow run.
-    WorkflowRun(crate::WorkflowRunCancellationHandle),
-    /// Server-hosted workflow node whose active model turn is routed by a child handle.
-    WorkflowNode(Arc<TurnCancelState>),
     /// Test/no-op cancellation hook.
     #[cfg(test)]
     Test(Arc<std::sync::atomic::AtomicUsize>),
@@ -86,45 +82,28 @@ impl CancellationHandle {
     /// Request cancellation through the underlying handle.
     pub async fn cancel(&self) -> Result<(), String> {
         match self {
-            Self::SessionTurn(cancel_state) | Self::WorkflowNode(cancel_state) => {
-                cancel_state.cancel().await;
-                Ok(())
-            }
-            Self::ServiceCall(cancellation) => {
-                cancellation.cancel();
-                Ok(())
-            }
-            Self::PluginInvocation(cancel) => {
-                cancel.cancel();
-                Ok(())
-            }
-            Self::WorkflowRun(cancellation) => cancellation.cancel().await,
+            Self::SessionTurn(cancel_state) => cancel_state.cancel().await,
+            Self::ServiceCall(cancellation) => cancellation.cancel(),
+            Self::PluginInvocation(cancel) => cancel.cancel(),
             #[cfg(test)]
             Self::Test(count) => {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
             }
             #[cfg(test)]
-            Self::TestBlocked(blocked) => {
-                blocked.notified().await;
-                Ok(())
-            }
+            Self::TestBlocked(blocked) => blocked.notified().await,
             #[cfg(test)]
             Self::TestFailed(count) => {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err("test cleanup failed".to_string())
+                return Err("test cleanup failed".to_string());
             }
         }
+        Ok(())
     }
 
     /// Runtime work with a handle is cancellable.
     pub const fn is_cancellable(&self) -> bool {
         match self {
-            Self::SessionTurn(_)
-            | Self::ServiceCall(_)
-            | Self::PluginInvocation(_)
-            | Self::WorkflowRun(_)
-            | Self::WorkflowNode(_) => true,
+            Self::SessionTurn(_) | Self::ServiceCall(_) | Self::PluginInvocation(_) => true,
             #[cfg(test)]
             Self::Test(_) | Self::TestBlocked(_) | Self::TestFailed(_) => true,
         }
@@ -179,15 +158,6 @@ impl RuntimeWorkSpec {
     }
 }
 
-/// Capability bound to one registration and one observed stage revision.
-#[derive(Debug, Clone)]
-pub struct WorkObservationToken {
-    session_id: SessionId,
-    work_id: WorkId,
-    owner: Arc<()>,
-    revision: Arc<()>,
-}
-
 /// Bounded local observation, not execution authority or durable history.
 #[derive(Debug)]
 pub struct WorkObservation {
@@ -206,19 +176,9 @@ pub struct WorkObservationPage {
 
 #[derive(Debug, Clone)]
 struct ActiveRuntimeWork {
-    observation_owner: Arc<()>,
-    observation_revision: Arc<()>,
     stage: Option<(ObservedWorkStage, std::time::Instant)>,
     spec: RuntimeWorkSpec,
     cancelled: bool,
-    shared_execution: Option<std::sync::Weak<bcode_session::SharedExecutionSessionObservation>>,
-}
-
-/// Active runtime-work identity returned by recursive cancellation routing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CancelledRuntimeWork {
-    pub session_id: SessionId,
-    pub work_id: WorkId,
 }
 
 type RetiringSet = Arc<std::sync::Mutex<std::collections::BTreeSet<(SessionId, WorkId)>>>;
@@ -282,50 +242,6 @@ pub struct RuntimeWorkManager {
 }
 
 impl RuntimeWorkManager {
-    /// Capture only an existing local registration; never admit missing work.
-    pub(super) async fn observation_token(
-        &self,
-        session_id: SessionId,
-        work_id: &WorkId,
-    ) -> Option<WorkObservationToken> {
-        let active = self.active.lock().await;
-        let work = active.get(&(session_id, work_id.clone()))?;
-        let result = Some(WorkObservationToken {
-            session_id,
-            work_id: work_id.clone(),
-            owner: Arc::clone(&work.observation_owner),
-            revision: Arc::clone(&work.observation_revision),
-        });
-        drop(active);
-        result
-    }
-
-    /// Advance the observation only while both owner and revision still match.
-    /// Returned token supersedes the old token, fencing delayed stage updates.
-    pub(super) async fn observe_stage(
-        &self,
-        token: &WorkObservationToken,
-        stage: ObservedWorkStage,
-    ) -> Option<WorkObservationToken> {
-        let mut active = self.active.lock_for(token.session_id).await;
-        let work = active.get_mut(&(token.session_id, token.work_id.clone()))?;
-        if !Arc::ptr_eq(&token.owner, &work.observation_owner)
-            || !Arc::ptr_eq(&token.revision, &work.observation_revision)
-        {
-            return None;
-        }
-        work.observation_revision = Arc::new(());
-        work.stage = Some((stage, std::time::Instant::now()));
-        let result = Some(WorkObservationToken {
-            session_id: token.session_id,
-            work_id: token.work_id.clone(),
-            owner: Arc::clone(&work.observation_owner),
-            revision: Arc::clone(&work.observation_revision),
-        });
-        drop(active);
-        result
-    }
-
     /// Observe at most 128 entries through an ordered per-session range.
     /// No labels, arguments, durable rows or foreign owners are inspected.
     pub(super) async fn observation_page(
@@ -410,12 +326,9 @@ impl RuntimeWorkManager {
         let replaced = active.insert(
             (session_id, spec.work_id.clone()),
             ActiveRuntimeWork {
-                observation_owner: Arc::new(()),
-                observation_revision: Arc::new(()),
                 stage: None,
                 spec,
                 cancelled,
-                shared_execution: None,
             },
         );
         drop(active);
@@ -429,71 +342,6 @@ impl RuntimeWorkManager {
             }
         }
         (cancellable, replaced.is_none())
-    }
-
-    /// Bind a held sequential permit to an exact active workflow dispatch.
-    pub async fn bind_shared_execution(
-        &self,
-        session_id: SessionId,
-        work_id: &WorkId,
-        permit: &bcode_session::SharedExecutionSessionPermit,
-    ) -> bool {
-        if permit.session_id() != session_id {
-            return false;
-        }
-        let mut active = self.active.lock_for(session_id).await;
-        let Some(work) = active.get_mut(&(session_id, work_id.clone())) else {
-            return false;
-        };
-        if work.spec.kind != RuntimeWorkKind::WorkflowNode {
-            return false;
-        }
-        work.shared_execution = Some(permit.observation());
-        drop(active);
-        true
-    }
-
-    /// Verify exact shared-parent provenance while both dispatch and permit remain active.
-    pub async fn observes_shared_execution(
-        &self,
-        session_id: SessionId,
-        link: &bcode_workflow_store::WorkflowExecutionSessionLink,
-    ) -> bool {
-        if link.session_id != session_id.to_string() {
-            return false;
-        }
-        let identity = bcode_workflow_store::dispatch_identity(
-            &link.run_id,
-            &link.node_id,
-            &link.activation_id,
-            link.attempt,
-        );
-        let active = self.active.lock().await;
-        let Some(work) = active.get(&(session_id, WorkId::new(identity))) else {
-            return false;
-        };
-        let verified = work.spec.kind == RuntimeWorkKind::WorkflowNode
-            && work.spec.parent_work_id == Some(WorkId::new(format!("workflow:{}", link.run_id)))
-            && work
-                .shared_execution
-                .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                .is_some_and(|observation| {
-                    let Some(proof) = observation.provenance() else {
-                        return false;
-                    };
-                    proof.context_mode
-                        == bcode_session_models::ExecutionSessionContextMode::SharedSequential
-                        && proof.parent_session_id == session_id
-                        && proof.run_id == link.run_id
-                        && proof.node_id == link.node_id
-                        && proof.activation_id.as_deref() == Some(link.activation_id.as_str())
-                        && proof.attempt == link.attempt
-                        && proof.workspace_snapshot.as_deref()
-                            == Some(link.workspace_snapshot.as_str())
-                });
-        drop(active);
-        verified
     }
 
     /// Replace the cancellation handle for existing active work.
@@ -512,31 +360,6 @@ impl RuntimeWorkManager {
         };
         drop(active);
         replaced
-    }
-
-    /// Cancel active work by exact ID across sessions and return every work item newly signalled.
-    pub async fn cancel_global_with_children(&self, work_id: &WorkId) -> Vec<CancelledRuntimeWork> {
-        let session_ids = self
-            .active
-            .lock()
-            .await
-            .keys()
-            .filter(|(_, active_work_id)| active_work_id == work_id)
-            .map(|(session_id, _)| *session_id)
-            .collect::<Vec<_>>();
-        let mut cancelled = Vec::new();
-        for session_id in session_ids {
-            cancelled.extend(
-                self.cancel_with_children(session_id, work_id)
-                    .await
-                    .into_iter()
-                    .map(|work_id| CancelledRuntimeWork {
-                        session_id,
-                        work_id,
-                    }),
-            );
-        }
-        cancelled
     }
 
     /// Cancel active work by exact ID and return every work item newly signalled.
@@ -680,28 +503,6 @@ impl RuntimeWorkManager {
         &self,
     ) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<(SessionId, WorkId)>> {
         lock_retiring(&self.retiring)
-    }
-
-    /// Retire only the registration generation captured by this token.
-    ///
-    /// Stage revisions do not affect retirement authority: an older-stage token
-    /// may retire its same owner, but can never remove a replacement owner.
-    /// Missing or stale generations return `None` without changing live work.
-    pub(super) async fn take_observed(&self, token: &WorkObservationToken) -> Option<RetiringWork> {
-        let mut active = self.active.lock_for(token.session_id).await;
-        let key = (token.session_id, token.work_id.clone());
-        let matches_owner = active
-            .get(&key)
-            .is_some_and(|work| Arc::ptr_eq(&token.owner, &work.observation_owner));
-        let owned = if matches_owner {
-            active
-                .remove(&key)
-                .map(|work| RetiringWork::new(work.spec, key, &self.retiring))
-        } else {
-            None
-        };
-        drop(active);
-        owned
     }
 
     /// Remove active work and return the owned registration, if present.
@@ -946,90 +747,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn observation_stages_survive_cancellation_until_retirement() {
-        let manager = RuntimeWorkManager::default();
-        let session = SessionId::new();
-        let id = WorkId::new("observed");
-        assert!(manager.observation_token(session, &id).await.is_none());
-        start_observation_fixture(&manager, session, &id).await;
-        let initial = manager.observation_page(session, None, 1).await;
-        assert_eq!(initial.entries[0].stage, None);
-        assert_eq!(initial.entries[0].elapsed, None);
-        let mut token = manager.observation_token(session, &id).await.unwrap();
-        for stage in [
-            ObservedWorkStage::Dispatch,
-            ObservedWorkStage::ReceiptWait,
-            ObservedWorkStage::Cleanup,
-        ] {
-            token = manager.observe_stage(&token, stage).await.unwrap();
-        }
-        manager.cancel_with_children(session, &id).await;
-        let cancelled = manager.observation_page(session, None, 1).await;
-        assert_eq!(cancelled.entries[0].stage, Some(ObservedWorkStage::Cleanup));
-        assert!(cancelled.entries[0].elapsed.is_some());
-        assert!(cancelled.entries[0].cancellation_requested);
-        let session_snapshot = manager.active_for_session(session).await;
-        let all_snapshot = manager.active_all().await;
-        assert_eq!(
-            session_snapshot[0].observation.as_ref().unwrap().stage,
-            ObservedWorkStage::Cleanup
-        );
-        assert_eq!(
-            all_snapshot[0].1.observation.as_ref().unwrap().stage,
-            ObservedWorkStage::Cleanup
-        );
-        assert_eq!(session_snapshot[0].status, RuntimeWorkStatus::Cancelling);
-        token = manager
-            .observe_stage(&token, ObservedWorkStage::Retirement)
-            .await
-            .unwrap();
-        assert!(manager.finish(session, &id).await);
-        assert!(
-            manager
-                .observe_stage(&token, ObservedWorkStage::Dispatch)
-                .await
-                .is_none()
-        );
-        assert!(
-            manager
-                .observation_page(session, None, 1)
-                .await
-                .entries
-                .is_empty()
-        );
-    }
-
-    #[tokio::test]
-    async fn observation_tokens_fence_stale_revisions_and_replaced_owners() {
-        let manager = RuntimeWorkManager::default();
-        let session = SessionId::new();
-        let id = WorkId::new("replaced");
-        start_observation_fixture(&manager, session, &id).await;
-        let old = manager.observation_token(session, &id).await.unwrap();
-        let current = manager
-            .observe_stage(&old, ObservedWorkStage::Cleanup)
-            .await
-            .unwrap();
-        assert!(
-            manager
-                .observe_stage(&old, ObservedWorkStage::Dispatch)
-                .await
-                .is_none()
-        );
-        start_observation_fixture(&manager, session, &id).await;
-        assert!(
-            manager
-                .observe_stage(&current, ObservedWorkStage::Retirement)
-                .await
-                .is_none()
-        );
-        assert_eq!(
-            manager.observation_page(session, None, 1).await.entries[0].stage,
-            None
-        );
-    }
-
-    #[tokio::test]
     async fn retiring_work_stays_owned_until_released_even_when_never_finished() {
         let manager = RuntimeWorkManager::default();
         let session = SessionId::new();
@@ -1041,48 +758,6 @@ mod tests {
         // A finisher cancelled before its terminal event was saved still releases the id.
         drop(retiring);
         assert!(manager.owned_ids_for_session(session).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn observed_retirement_rejects_replaced_owner_without_removing_replacement() {
-        let manager = RuntimeWorkManager::default();
-        let session = SessionId::new();
-        let id = WorkId::new("retirement-generation");
-        start_observation_fixture(&manager, session, &id).await;
-        let original = manager.observation_token(session, &id).await.unwrap();
-        start_observation_fixture(&manager, session, &id).await;
-        let replacement = manager.observation_token(session, &id).await.unwrap();
-        assert!(manager.take_observed(&original).await.is_none());
-        assert_eq!(manager.active_for_session(session).await.len(), 1);
-        assert!(manager.take_observed(&replacement).await.is_some());
-        assert!(manager.take_observed(&original).await.is_none());
-        assert!(manager.take_observed(&replacement).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn observed_retirement_accepts_same_owner_with_expired_stage_revision() {
-        let manager = RuntimeWorkManager::default();
-        let session = SessionId::new();
-        let id = WorkId::new("retirement-revision");
-        start_observation_fixture(&manager, session, &id).await;
-        let original = manager.observation_token(session, &id).await.unwrap();
-        let current = manager
-            .observe_stage(&original, ObservedWorkStage::Retirement)
-            .await
-            .unwrap();
-        assert!(
-            manager
-                .observe_stage(&original, ObservedWorkStage::Dispatch)
-                .await
-                .is_none()
-        );
-        let retired = manager.take_observed(&original).await.unwrap();
-        assert_eq!(retired.work_id, id);
-        assert!(manager.take_observed(&current).await.is_none());
-        assert_eq!(
-            manager.active_for_session(session).await,
-            [] as [bcode_session_models::RuntimeWorkSnapshot; 0]
-        );
     }
 
     #[tokio::test]
@@ -1344,109 +1019,6 @@ mod tests {
             .start(session, test_spec("child", Arc::clone(&count)))
             .await;
         wait_for_count(&count, 3).await;
-    }
-
-    #[tokio::test]
-    async fn global_cancellation_finds_exact_work_across_sessions() {
-        let manager = RuntimeWorkManager::default();
-        let first_session = SessionId::new();
-        let second_session = SessionId::new();
-        let count = Arc::new(AtomicUsize::new(0));
-        let work_id = WorkId::new("shared-work");
-        manager
-            .start(first_session, test_spec("shared-work", Arc::clone(&count)))
-            .await;
-        manager
-            .start(second_session, test_spec("other-work", Arc::clone(&count)))
-            .await;
-        let cancelled = manager.cancel_global_with_children(&work_id).await;
-        assert_eq!(cancelled.len(), 1);
-        assert_eq!(cancelled[0].session_id, first_session);
-        assert_eq!(cancelled[0].work_id, work_id);
-        wait_for_count(&count, 1).await;
-    }
-
-    #[tokio::test]
-    async fn shared_execution_proof_is_exact_and_release_bound() {
-        let sessions = bcode_session::SessionManager::default();
-        let parent = sessions
-            .create_session(None, std::env::temp_dir())
-            .await
-            .unwrap();
-        let provenance = bcode_session_models::ExecutionSessionProvenance {
-            version: bcode_session_models::EXECUTION_SESSION_PROVENANCE_VERSION,
-            owner: "bcode.workflow".into(),
-            run_id: "run".into(),
-            node_id: "node".into(),
-            activation_id: Some("activation".into()),
-            attempt: 1,
-            parent_session_id: parent.id,
-            context_mode: bcode_session_models::ExecutionSessionContextMode::SharedSequential,
-            workspace_snapshot: Some("workspace".into()),
-            parent_generation: None,
-        };
-        let permit = sessions
-            .admit_shared_execution_session(parent.id, &provenance)
-            .await
-            .unwrap();
-        let link = bcode_workflow_store::WorkflowExecutionSessionLink::new(
-            "run".into(),
-            "node".into(),
-            "activation".into(),
-            1,
-            parent.id.to_string(),
-            "workspace".into(),
-            1,
-        );
-        let manager = RuntimeWorkManager::default();
-        let work_id = WorkId::new(bcode_workflow_store::dispatch_identity(
-            "run",
-            "node",
-            "activation",
-            1,
-        ));
-        manager
-            .start(
-                parent.id,
-                RuntimeWorkSpec::new(
-                    work_id.clone(),
-                    RuntimeWorkKind::WorkflowNode,
-                    "node".into(),
-                    CancellationHandle::Test(Arc::new(AtomicUsize::new(0))),
-                )
-                .with_parent_work_id(Some(WorkId::new("workflow:run"))),
-            )
-            .await;
-        assert!(!manager.observes_shared_execution(parent.id, &link).await);
-        assert!(
-            manager
-                .bind_shared_execution(parent.id, &work_id, &permit)
-                .await
-        );
-        assert!(manager.observes_shared_execution(parent.id, &link).await);
-        let mut spoofed = link.clone();
-        spoofed.attempt = 2;
-        assert!(!manager.observes_shared_execution(parent.id, &spoofed).await);
-        spoofed = link.clone();
-        spoofed.workspace_snapshot = "other".into();
-        assert!(!manager.observes_shared_execution(parent.id, &spoofed).await);
-        assert!(
-            !manager
-                .observes_shared_execution(SessionId::new(), &link)
-                .await
-        );
-        let retained_observation = permit.observation().upgrade().unwrap();
-        drop(permit);
-        assert!(retained_observation.provenance().is_none());
-        assert!(!manager.observes_shared_execution(parent.id, &link).await);
-        assert!(
-            sessions
-                .session_summary_non_owning(parent.id)
-                .await
-                .unwrap()
-                .execution
-                .is_none()
-        );
     }
 
     #[tokio::test]

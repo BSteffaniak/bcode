@@ -19,7 +19,8 @@ fn session_failure(state: &ServerState, error: &bcode_session::SessionError) -> 
     session_error_response_for_daemon(&state.daemon_status.instance_id, error)
 }
 
-fn validate_workflow_owner(record: &SubmissionRecord) -> Result<(), ErrorResponse> {
+/// Submissions recorded for an execution owner are never recoverable by ordinary callers.
+fn validate_execution_owner(record: &SubmissionRecord) -> Result<(), ErrorResponse> {
     let admission = &record.submission.admission;
     if admission.execution.correlation.is_some()
         || admission.origin.as_ref().is_some_and(|origin| {
@@ -37,7 +38,7 @@ fn validate_workflow_owner(record: &SubmissionRecord) -> Result<(), ErrorRespons
 }
 
 fn validate_pending(record: &SubmissionRecord, expected: u64) -> Result<(), ErrorResponse> {
-    validate_workflow_owner(record)?;
+    validate_execution_owner(record)?;
     if record.receipt.accepted_event_sequence != expected {
         return Err(rejected(
             "stale_submission",
@@ -91,7 +92,7 @@ pub async fn status(
     let Some(record) = observed.oldest.as_ref() else {
         return Ok(observed);
     };
-    if validate_workflow_owner(record).is_err() {
+    if validate_execution_owner(record).is_err() {
         observed.blocker = Some(SubmissionQueueBlocker::WorkflowAuthorityRequired);
         return Ok(observed);
     }
@@ -301,7 +302,7 @@ async fn resume_inner(
         ));
     }
     let record = exact_record(state, session_id, confirmation.submission_id.clone()).await?;
-    validate_workflow_owner(&record)?;
+    validate_execution_owner(&record)?;
     if let Some(result) = state
         .sessions
         .check_submission_recovery_retry(
@@ -403,9 +404,9 @@ pub async fn end_interrupted_turn(
         .await?;
     let lock = turn_admission_lock(state, session_id).await;
     let admission_guard = lock.lock().await;
-    let observed = status(state, session_id).await.map_err(|error| {
-        super::ServerError::WorkflowApplicationOperationUnauthorized(error.message)
-    })?;
+    let observed = status(state, session_id)
+        .await
+        .map_err(|error| super::ServerError::OperationUnauthorized(error.message))?;
     let Some(record) = observed.oldest else {
         return Ok(false);
     };
@@ -426,12 +427,9 @@ pub async fn end_interrupted_turn(
             .await
             .is_empty()
     {
-        return Err(
-            super::ServerError::WorkflowApplicationOperationUnauthorized(
-                "interrupted turn still has execution ownership; use its authorized controls"
-                    .into(),
-            ),
-        );
+        return Err(super::ServerError::OperationUnauthorized(
+            "interrupted turn still has execution ownership; use its authorized controls".into(),
+        ));
     }
     if let Some(runtime) = state
         .session_runtimes
@@ -446,11 +444,9 @@ pub async fn end_interrupted_turn(
                 .load(std::sync::atomic::Ordering::Acquire)
                 > 0)
     {
-        return Err(
-            super::ServerError::WorkflowApplicationOperationUnauthorized(
-                "turn execution is live or scheduled; retry after it settles".into(),
-            ),
-        );
+        return Err(super::ServerError::OperationUnauthorized(
+            "turn execution is live or scheduled; retry after it settles".into(),
+        ));
     }
     let generation = state
         .sessions
@@ -513,11 +509,9 @@ fn validate_interrupted_work(
         .iter()
         .any(|item| !owned.contains(&item.work_id.to_string()))
     {
-        return Err(
-            super::ServerError::WorkflowApplicationOperationUnauthorized(
-                "unrelated runtime work must settle before interrupted recovery".into(),
-            ),
-        );
+        return Err(super::ServerError::OperationUnauthorized(
+            "unrelated runtime work must settle before interrupted recovery".into(),
+        ));
     }
     Ok(())
 }
@@ -532,11 +526,9 @@ async fn interrupted_terminal_events(
     let bcode_session::InterruptedRecoveryWork { tools, work } =
         state.sessions.interrupted_recovery_work(session_id).await?;
     if tools.len() > 128 || work.len() > 256 {
-        return Err(
-            super::ServerError::WorkflowApplicationOperationUnauthorized(
-                "interrupted recovery exceeds its bounded work page".into(),
-            ),
-        );
+        return Err(super::ServerError::OperationUnauthorized(
+            "interrupted recovery exceeds its bounded work page".into(),
+        ));
     }
     validate_interrupted_work(&work, turn_id)?;
     let message = INTERRUPTED_TURN_MESSAGE;
@@ -552,11 +544,9 @@ async fn interrupted_terminal_events(
             || !matches!(interval.first().map(|event| &event.kind),
                 Some(SessionEventKind::PositionedToolCallRequested { turn_id: requested_turn, .. }) if requested_turn == turn_id)
         {
-            return Err(
-                super::ServerError::WorkflowApplicationOperationUnauthorized(
-                    "invocation ownership or bounded recovery evidence is unavailable".into(),
-                ),
-            );
+            return Err(super::ServerError::OperationUnauthorized(
+                "invocation ownership or bounded recovery evidence is unavailable".into(),
+            ));
         }
         for event in &interval {
             if let SessionEventKind::PermissionRequested { permission_id, tool_call_id, .. } = &event.kind
@@ -608,7 +598,7 @@ pub async fn cancel(
     operation_id: String,
 ) -> Result<bcode_session_models::SubmissionRecoveryResult, ErrorResponse> {
     let record = exact_record(state, session_id, id.clone()).await?;
-    validate_workflow_owner(&record)?;
+    validate_execution_owner(&record)?;
     if let Some(result) = state
         .sessions
         .check_submission_recovery_retry(

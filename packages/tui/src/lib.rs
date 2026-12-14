@@ -403,15 +403,13 @@ fn current_time_ms() -> u64 {
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 #[must_use]
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 pub fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
     bcode_bundled_plugins::static_bundled_plugins()
@@ -421,8 +419,7 @@ pub fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
 #[cfg(not(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 )))]
 #[must_use]
 pub const fn static_bundled_plugins() -> Vec<bcode_plugin::StaticBundledPlugin> {
@@ -472,8 +469,7 @@ mod local_plugin_host_tests;
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 fn bundled_interaction_adapters(
     platform_id: &str,
@@ -484,8 +480,7 @@ fn bundled_interaction_adapters(
 #[cfg(not(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 )))]
 const fn bundled_interaction_adapters(
     _platform_id: &str,
@@ -496,8 +491,7 @@ const fn bundled_interaction_adapters(
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 fn bundled_interaction_adapter(
     producer_id: &str,

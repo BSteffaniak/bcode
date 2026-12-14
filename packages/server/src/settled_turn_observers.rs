@@ -65,7 +65,7 @@ pub async fn dispatch_after_settlement(
             })
             .unwrap_or(context),
     );
-    crate::xray_workflow::fact(
+    crate::xray_turn::fact(
         context.as_ref(),
         "turn.settlement_append",
         if terminal_persisted {
@@ -75,7 +75,7 @@ pub async fn dispatch_after_settlement(
         },
     );
     if terminal_persisted {
-        crate::xray_workflow::scope(context, dispatch(state, facts, parent, commands)).await;
+        crate::xray_turn::scope(context, dispatch(state, facts, parent, commands)).await;
     }
 }
 
@@ -107,7 +107,7 @@ async fn dispatch_one(
     commands: &mut RuntimeCommandContext<'_>,
     provider: &str,
 ) -> bool {
-    let boundary = crate::xray_workflow::Boundary::new(
+    let boundary = crate::xray_turn::Boundary::new(
         bcode_xray::CaptureContext::current(),
         "turn.settled_observer",
     );
@@ -164,7 +164,7 @@ async fn dispatch_one(
         return true;
     };
     super::publish_session_event(state, &event).await;
-    let callback = crate::xray_workflow::Boundary::new(
+    let callback = crate::xray_turn::Boundary::new(
         bcode_xray::CaptureContext::current(),
         "turn.settled_observer_callback",
     );

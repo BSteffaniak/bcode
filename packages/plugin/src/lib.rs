@@ -149,7 +149,6 @@ fn validate_auth_plugin_id(plugin_id: &str) -> Result<(), AuthProviderRegistryEr
 use invocation_callbacks::{CallbackGuard, CallbackRegistration};
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -353,304 +352,6 @@ extern "C" fn native_product_bridge_callback(
     }
 }
 
-/// Stable plugin-owned workflow template contribution version.
-pub const WORKFLOW_TEMPLATE_CONTRIBUTION_VERSION: u32 = 1;
-
-/// Maximum serialized bytes accepted for one declarative workflow template definition.
-pub const MAX_WORKFLOW_TEMPLATE_DEFINITION_BYTES: usize = 1_048_576;
-/// Maximum bytes read from one plugin-owned external workflow authoring document.
-pub const MAX_WORKFLOW_TEMPLATE_AUTHORING_DOCUMENT_BYTES: usize = 1_048_576;
-
-/// Confined plugin-owned source for one maintainable workflow template.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowTemplateDocumentSource {
-    /// Path relative to the plugin package directory.
-    pub path: PathBuf,
-    /// Expected lowercase SHA-256 digest of the exact file bytes.
-    pub sha256: String,
-}
-
-impl WorkflowTemplateDocumentSource {
-    fn validate(&self) -> Result<(), String> {
-        if self.path.as_os_str().is_empty()
-            || self.path.is_absolute()
-            || self
-                .path
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
-            return Err(
-                "template document path must be a confined relative path with normal components"
-                    .to_string(),
-            );
-        }
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err("template document sha256 must be lowercase hexadecimal".to_string());
-        }
-        Ok(())
-    }
-}
-
-/// One stable plugin-owned workflow template contribution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowTemplateContribution {
-    /// Contribution contract version.
-    pub contribution_version: u32,
-    /// Stable owner-local template identity.
-    pub template_id: String,
-    /// Owner-controlled template version.
-    pub template_version: u32,
-    /// User-facing title.
-    pub title: String,
-    /// User-facing summary.
-    pub description: String,
-    /// Typed configuration schema validated before definition compilation for inline templates.
-    /// External templates derive this from their normalized authoring document.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_schema: Option<bcode_workflow::ValueSchema>,
-    /// Inline exact declarative compiled definition retained for version-1 compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<bcode_workflow::WorkflowDefinition>,
-    /// Confined plugin-owned standard authoring document source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub document_source: Option<WorkflowTemplateDocumentSource>,
-    /// Normalized authoring document loaded during discovery, never accepted from manifest input.
-    #[serde(skip)]
-    pub authoring_document: Option<bcode_workflow::WorkflowAuthoringDocument>,
-    /// Plugin IDs required by the compiled definition.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_plugins: Vec<String>,
-    /// Capability labels required from the production host.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_capabilities: Vec<String>,
-    /// Renderer-neutral bounded presentation metadata.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub presentation: BTreeMap<String, String>,
-}
-
-impl WorkflowTemplateContribution {
-    /// Project serialized metadata without retaining runtime-loaded authoring state.
-    #[must_use]
-    pub fn descriptor(
-        &self,
-    ) -> bcode_plugin_models::WorkflowTemplateDescriptor<
-        bcode_workflow::ValueSchema,
-        bcode_workflow::WorkflowDefinition,
-    > {
-        bcode_plugin_models::WorkflowTemplateDescriptor {
-            contribution_version: self.contribution_version,
-            template_id: self.template_id.clone(),
-            template_version: self.template_version,
-            title: self.title.clone(),
-            description: self.description.clone(),
-            configuration_schema: self.configuration_schema.clone(),
-            definition: self.definition.clone(),
-            document_source: self.document_source.as_ref().map(|source| {
-                bcode_plugin_models::WorkflowTemplateDocumentSource {
-                    path: source.path.clone(),
-                    sha256: source.sha256.clone(),
-                }
-            }),
-            required_plugins: self.required_plugins.clone(),
-            required_capabilities: self.required_capabilities.clone(),
-            presentation: self.presentation.clone(),
-        }
-    }
-
-    /// Return the normalized standard authoring document for an external template.
-    #[must_use]
-    pub const fn authoring_document(&self) -> Option<&bcode_workflow::WorkflowAuthoringDocument> {
-        self.authoring_document.as_ref()
-    }
-
-    /// Return the normalized template configuration schema.
-    ///
-    /// # Panics
-    ///
-    /// Panics only when called on a contribution that has not passed source-form validation.
-    #[must_use]
-    pub fn configuration_schema(&self) -> &bcode_workflow::ValueSchema {
-        self.authoring_document.as_ref().map_or_else(
-            || {
-                self.configuration_schema
-                    .as_ref()
-                    .expect("validated template source")
-            },
-            |document| &document.configuration_schema,
-        )
-    }
-
-    /// Return the exact normalized definition contributed by either template source form.
-    ///
-    /// # Panics
-    ///
-    /// Panics only when called on a contribution that has not passed source-form validation.
-    #[must_use]
-    pub fn definition(&self) -> &bcode_workflow::WorkflowDefinition {
-        self.authoring_document.as_ref().map_or_else(
-            || self.definition.as_ref().expect("validated template source"),
-            |document| &document.definition,
-        )
-    }
-
-    /// Validate this contribution without starting or persisting a workflow run.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for unsupported versions, malformed or oversized metadata, duplicate
-    /// requirements, invalid configuration schemas, or unsupported compiled definitions.
-    #[allow(clippy::too_many_lines)]
-    pub fn validate(&self) -> Result<(), bcode_workflow::WorkflowError> {
-        let invalid = |message: String| bcode_workflow::WorkflowError::Build {
-            path: self.template_id.clone(),
-            message,
-        };
-        if self.contribution_version != WORKFLOW_TEMPLATE_CONTRIBUTION_VERSION {
-            return Err(invalid(format!(
-                "unsupported workflow template contribution version {}",
-                self.contribution_version
-            )));
-        }
-        if self.template_id.trim().is_empty() || self.template_id.len() > 256 {
-            return Err(invalid(
-                "template_id must contain 1..=256 bytes".to_string(),
-            ));
-        }
-        if self.template_version == 0 {
-            return Err(invalid(
-                "template_version must be greater than zero".to_string(),
-            ));
-        }
-        if self.title.trim().is_empty() || self.title.len() > 256 || self.description.len() > 4096 {
-            return Err(invalid(
-                "template display metadata is empty or oversized".to_string(),
-            ));
-        }
-        let definition = match (
-            self.definition.as_ref(),
-            self.document_source.as_ref(),
-            self.authoring_document.as_ref(),
-        ) {
-            (Some(definition), None, None) => definition,
-            (None, Some(source), Some(document)) => {
-                source.validate().map_err(invalid)?;
-                document.validate()?;
-                &document.definition
-            }
-            (None, Some(_), None) => {
-                return Err(invalid(
-                    "external template document was not resolved during discovery".to_string(),
-                ));
-            }
-            _ => {
-                return Err(invalid(
-                    "template must declare exactly one inline definition or external document source"
-                        .to_string(),
-                ));
-            }
-        };
-        let configuration_schema = match (
-            self.configuration_schema.as_ref(),
-            self.authoring_document.as_ref(),
-        ) {
-            (Some(schema), None) => schema,
-            (None, Some(document)) => &document.configuration_schema,
-            _ => {
-                return Err(invalid(
-                    "template configuration schema must match its selected source form".to_string(),
-                ));
-            }
-        };
-        if configuration_schema.type_name.trim().is_empty()
-            || configuration_schema.type_name.len() > 256
-            || !configuration_schema.schema.is_object()
-        {
-            return Err(invalid(
-                "configuration schema must have a bounded type name and object schema".to_string(),
-            ));
-        }
-        validate_template_values("required_plugins", &self.required_plugins)?;
-        validate_template_values("required_capabilities", &self.required_capabilities)?;
-        if self.presentation.len() > 64
-            || self
-                .presentation
-                .iter()
-                .any(|(key, value)| key.trim().is_empty() || key.len() > 128 || value.len() > 4096)
-        {
-            return Err(invalid(
-                "template presentation metadata is invalid or oversized".to_string(),
-            ));
-        }
-        definition.validate()?;
-        let definition_bytes = serde_json::to_vec(definition).map_err(|error| {
-            invalid(format!("template definition cannot be serialized: {error}"))
-        })?;
-        if definition_bytes.len() > MAX_WORKFLOW_TEMPLATE_DEFINITION_BYTES {
-            return Err(invalid(format!(
-                "template definition exceeds {MAX_WORKFLOW_TEMPLATE_DEFINITION_BYTES} bytes"
-            )));
-        }
-        let admission = definition
-            .production_admission(&bcode_workflow::WorkflowProductionCapabilities::current())?;
-        if !admission.is_supported() {
-            return Err(invalid(format!(
-                "template definition is not production-supported: {}",
-                admission
-                    .diagnostics
-                    .iter()
-                    .map(|diagnostic| diagnostic.code.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
-        Ok(())
-    }
-
-    /// Derive the exact topology- and policy-sensitive compiled definition identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the contribution or definition is invalid.
-    pub fn definition_identity(
-        &self,
-        owner_plugin_id: &str,
-    ) -> Result<bcode_workflow::WorkflowDefinitionIdentity, bcode_workflow::WorkflowError> {
-        self.validate()?;
-        bcode_workflow::WorkflowDefinitionIdentity::for_definition(
-            format!(
-                "{owner_plugin_id}/{}@{}",
-                self.template_id, self.template_version
-            ),
-            self.definition(),
-        )
-    }
-}
-
-fn validate_template_values(
-    field: &str,
-    values: &[String],
-) -> Result<(), bcode_workflow::WorkflowError> {
-    let mut seen = BTreeSet::new();
-    if values.len() > 256
-        || values
-            .iter()
-            .any(|value| value.trim().is_empty() || value.len() > 256 || !seen.insert(value))
-    {
-        return Err(bcode_workflow::WorkflowError::Build {
-            path: field.to_string(),
-            message: "template requirements must be bounded, non-empty, and unique".to_string(),
-        });
-    }
-    Ok(())
-}
-
 /// Plugin manifest loaded from `bcode-plugin.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginManifest {
@@ -691,8 +392,6 @@ pub struct PluginManifest {
         skip_serializing_if = "ManagedToolsManifestDeclaration::is_empty"
     )]
     pub managed_tools: ManagedToolsManifestDeclaration,
-    #[serde(default)]
-    pub workflow_templates: Vec<WorkflowTemplateContribution>,
     #[serde(default)]
     pub event_subscriptions: Vec<PluginEventSubscription>,
     #[serde(default)]
@@ -1076,12 +775,6 @@ pub struct PluginService {
     pub concurrency: Option<PluginConcurrencyConfig>,
     #[serde(default)]
     pub class: Option<PluginInvocationClass>,
-    /// Workflow blocks exposed through this service.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workflow_blocks: Vec<bcode_workflow::WorkflowBlockDefinition>,
-    /// Concise workflow authoring actions contributed by this service.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workflow_authoring_actions: Vec<bcode_workflow::WorkflowAuthoringActionDescriptor>,
     /// Exact operations this service declares eligible for invocation-bound routing,
     /// including contextual nested service requests. Missing/empty lists expose none.
     ///
@@ -2140,12 +1833,6 @@ pub enum PluginLoadError {
     },
     #[error("manifest ID mismatch: file declared '{file_id}', library exported '{library_id}'")]
     ManifestIdMismatch { file_id: String, library_id: String },
-    #[error("plugin '{plugin_id}' workflow template '{template_id}' source is invalid: {message}")]
-    WorkflowTemplateSource {
-        plugin_id: String,
-        template_id: String,
-        message: String,
-    },
     #[error("plugin '{plugin_id}' has invalid tool presentation for '{tool_name}': {reason}")]
     InvalidToolPresentation {
         plugin_id: String,
@@ -2316,30 +2003,12 @@ pub fn static_bundled_default_plugin_ids(
 fn parse_static_bundled_manifest(
     plugin: &StaticBundledPlugin,
 ) -> Result<PluginManifest, PluginLoadError> {
-    let mut manifest: PluginManifest = toml::from_str(plugin.manifest_toml).map_err(|source| {
+    let manifest: PluginManifest = toml::from_str(plugin.manifest_toml).map_err(|source| {
         PluginLoadError::ExportedManifestParse {
             library: PathBuf::from("<static>"),
             source: Box::new(source),
         }
     })?;
-    if let Some(package_root) = plugin.package_root {
-        resolve_external_workflow_templates(&mut manifest, Path::new(package_root))?;
-    } else if manifest
-        .workflow_templates
-        .iter()
-        .any(|template| template.document_source.is_some())
-    {
-        return Err(PluginLoadError::WorkflowTemplateSource {
-            plugin_id: manifest.id.clone(),
-            template_id: manifest
-                .workflow_templates
-                .iter()
-                .find(|template| template.document_source.is_some())
-                .map_or_else(String::new, |template| template.template_id.clone()),
-            message: "static registration did not provide a trusted plugin package root"
-                .to_string(),
-        });
-    }
     Ok(manifest)
 }
 
@@ -3766,8 +3435,6 @@ impl PluginExecutorHandle {
 pub struct PluginRegistry {
     manifests: BTreeMap<String, PluginManifest>,
     keymap_actions: BTreeMap<(String, String, String), bcode_plugin_models::keymap::KeymapAction>,
-    template_order: Vec<(String, usize)>,
-    template_lookup: BTreeMap<String, BTreeMap<String, BTreeMap<u32, usize>>>,
     service_registry: PluginServiceRegistry,
     service_policies: BTreeMap<(String, String), ServiceRuntimePolicy>,
 }
@@ -3841,89 +3508,12 @@ impl PluginRegistry {
     fn from_manifests(manifests: BTreeMap<String, PluginManifest>) -> Self {
         validate_tool_presentation_declarations(manifests.values())
             .expect("loaded plugin tool presentation contracts must be valid");
-        let mut template_identities = BTreeSet::new();
-        let mut block_identities = BTreeSet::new();
-        let mut action_identities = BTreeSet::new();
-        for manifest in manifests.values() {
-            for template in &manifest.workflow_templates {
-                template
-                    .validate()
-                    .expect("manifest workflow template contract must be valid");
-                assert!(
-                    template_identities.insert((
-                        manifest.id.clone(),
-                        template.template_id.clone(),
-                        template.template_version,
-                    )),
-                    "plugin workflow template identity/version must be unique"
-                );
-            }
-            for service in &manifest.services {
-                for block in &service.workflow_blocks {
-                    assert_eq!(
-                        service.interface_id,
-                        bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID,
-                        "plugin workflow blocks must use bcode.workflow-block/v1"
-                    );
-                    assert_eq!(
-                        block.plugin_id, manifest.id,
-                        "plugin workflow block owner must match manifest"
-                    );
-                    assert!(
-                        block_identities.insert((
-                            block.plugin_id.clone(),
-                            block.block_id.clone(),
-                            block.block_version,
-                        )),
-                        "plugin workflow block identity/version must be unique"
-                    );
-                    block
-                        .validate()
-                        .expect("manifest workflow block contract must be valid");
-                }
-                for action in &service.workflow_authoring_actions {
-                    assert_eq!(
-                        action.plugin_id, manifest.id,
-                        "workflow authoring action owner must match manifest"
-                    );
-                    assert!(
-                        action_identities.insert(action.catalog_key()),
-                        "workflow authoring action identity/version must be unique"
-                    );
-                    let blocks = manifest
-                        .services
-                        .iter()
-                        .flat_map(|service| &service.workflow_blocks)
-                        .cloned()
-                        .map(|block| (bcode_workflow::workflow_block_catalog_key(&block), block))
-                        .collect::<BTreeMap<_, _>>();
-                    action
-                        .validate(&blocks)
-                        .expect("manifest workflow authoring action contract must be valid");
-                }
-            }
-        }
         let service_registry = PluginServiceRegistry::from_manifests(manifests.values());
         let service_policies = index_service_policies(&manifests);
-        let mut template_order = Vec::new();
-        let mut template_lookup = BTreeMap::<String, BTreeMap<String, BTreeMap<u32, usize>>>::new();
-        for (owner, manifest) in &manifests {
-            for (index, template) in manifest.workflow_templates.iter().enumerate() {
-                template_order.push((owner.clone(), index));
-                template_lookup
-                    .entry(owner.clone())
-                    .or_default()
-                    .entry(template.template_id.clone())
-                    .or_default()
-                    .insert(template.template_version, index);
-            }
-        }
         let keymap_actions = index_keymap_actions(&manifests);
         Self {
             manifests,
             keymap_actions,
-            template_order,
-            template_lookup,
             service_registry,
             service_policies,
         }
@@ -3966,81 +3556,6 @@ impl PluginRegistry {
     #[must_use]
     pub const fn service_registry(&self) -> &PluginServiceRegistry {
         &self.service_registry
-    }
-
-    /// Return all loaded, validated workflow block declarations in deterministic order.
-    #[must_use]
-    pub fn workflow_blocks(&self) -> Vec<bcode_workflow::WorkflowBlockDefinition> {
-        self.manifests
-            .values()
-            .flat_map(|manifest| &manifest.services)
-            .flat_map(|service| &service.workflow_blocks)
-            .cloned()
-            .collect()
-    }
-
-    /// Return all loaded, validated workflow authoring action declarations in deterministic order.
-    #[must_use]
-    pub fn workflow_authoring_actions(
-        &self,
-    ) -> Vec<bcode_workflow::WorkflowAuthoringActionDescriptor> {
-        self.manifests
-            .values()
-            .flat_map(|manifest| &manifest.services)
-            .flat_map(|service| &service.workflow_authoring_actions)
-            .cloned()
-            .collect()
-    }
-
-    /// Iterate a bounded window in owner/declaration order without scanning empty manifests.
-    ///
-    /// Offsets are valid only for this immutable registry instance, not durable cursors.
-    pub fn workflow_template_window(
-        &self,
-        offset: usize,
-        limit: usize,
-    ) -> impl Iterator<Item = (&str, &WorkflowTemplateContribution)> {
-        self.template_order
-            .get(offset..)
-            .unwrap_or_default()
-            .iter()
-            .take(limit)
-            .map(|(owner, index)| {
-                (
-                    owner.as_str(),
-                    &self.manifests[owner].workflow_templates[*index],
-                )
-            })
-    }
-
-    /// Look up an exact template identity using the immutable registration index.
-    #[must_use]
-    pub fn workflow_template(
-        &self,
-        owner: &str,
-        template_id: &str,
-        version: u32,
-    ) -> Option<&WorkflowTemplateContribution> {
-        let index = self
-            .template_lookup
-            .get(owner)?
-            .get(template_id)?
-            .get(&version)?;
-        self.manifests.get(owner)?.workflow_templates.get(*index)
-    }
-
-    /// Return all loaded, validated workflow template declarations in deterministic order.
-    #[must_use]
-    pub fn workflow_templates(&self) -> Vec<(&str, &WorkflowTemplateContribution)> {
-        self.manifests
-            .iter()
-            .flat_map(|(plugin_id, manifest)| {
-                manifest
-                    .workflow_templates
-                    .iter()
-                    .map(move |template| (plugin_id.as_str(), template))
-            })
-            .collect()
     }
 
     /// Supported composer routes for enabled plugins in deterministic precedence order.
@@ -6631,127 +6146,8 @@ fn discover_plugins_in_root(
     Ok(())
 }
 
-/// Resolve confined external workflow authoring documents relative to one trusted plugin package.
-///
-/// # Errors
-///
-/// Returns an error for malformed paths, confinement escape, non-files, oversized content,
-/// digest mismatch, malformed authoring documents, or invalid normalized contributions.
-pub fn resolve_external_workflow_templates(
-    manifest: &mut PluginManifest,
-    package_root: &Path,
-) -> Result<(), PluginLoadError> {
-    if !manifest
-        .workflow_templates
-        .iter()
-        .any(|template| template.document_source.is_some())
-    {
-        return Ok(());
-    }
-    let canonical_root = package_root.canonicalize()?;
-    for template in &mut manifest.workflow_templates {
-        let Some(source) = template.document_source.as_ref() else {
-            continue;
-        };
-        let fail = |message: String| PluginLoadError::WorkflowTemplateSource {
-            plugin_id: manifest.id.clone(),
-            template_id: template.template_id.clone(),
-            message,
-        };
-        source.validate().map_err(fail)?;
-        if template.definition.is_some() {
-            return Err(fail(
-                "external document source cannot be combined with an inline definition".to_string(),
-            ));
-        }
-        let path = package_root.join(&source.path);
-        let canonical_path = path
-            .canonicalize()
-            .map_err(|error| fail(format!("source path cannot be resolved: {error}")))?;
-        if !canonical_path.starts_with(&canonical_root) {
-            return Err(fail("source path escapes the plugin package".to_string()));
-        }
-        let metadata = std::fs::metadata(&canonical_path)
-            .map_err(|error| fail(format!("source metadata cannot be read: {error}")))?;
-        let length = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-        if !metadata.is_file() || length > MAX_WORKFLOW_TEMPLATE_AUTHORING_DOCUMENT_BYTES {
-            return Err(fail(format!(
-                "source must be a regular file no larger than {MAX_WORKFLOW_TEMPLATE_AUTHORING_DOCUMENT_BYTES} bytes"
-            )));
-        }
-        let bytes = std::fs::read(&canonical_path)
-            .map_err(|error| fail(format!("source cannot be read: {error}")))?;
-        if bytes.len() > MAX_WORKFLOW_TEMPLATE_AUTHORING_DOCUMENT_BYTES {
-            return Err(fail(
-                "source grew beyond its bounded size while reading".to_string(),
-            ));
-        }
-        let actual_digest = hex::encode(Sha256::digest(&bytes));
-        if actual_digest != source.sha256 {
-            return Err(fail(format!(
-                "source digest mismatch: expected {}, got {actual_digest}",
-                source.sha256
-            )));
-        }
-        let document: bcode_workflow::WorkflowAuthoringDocument = serde_json::from_slice(&bytes)
-            .map_err(|error| fail(format!("source is not a valid authoring document: {error}")))?;
-        document
-            .validate()
-            .map_err(|error| fail(format!("source authoring validation failed: {error}")))?;
-        template.configuration_schema = None;
-        template.required_plugins = document.requirements.plugins.iter().cloned().collect();
-        template.authoring_document = Some(document);
-        template
-            .validate()
-            .map_err(|error| fail(format!("normalized template is invalid: {error}")))?;
-    }
-    Ok(())
-}
-
-/// Check that a plugin's embedded manifest is exactly the shipped manifest declaration.
-///
-/// Embedded manifests are never host-resolved, while the shipped manifest has had its external
-/// workflow templates resolved against the trusted package root. Resolution is a pure function
-/// of the declared `document_source`, whose digest pins the loaded document, so applying the
-/// shipped resolution outputs to each matching embedded declaration is identical to resolving
-/// the embedded declaration against the same package. Every declared field, including the
-/// source path and digest, is still compared exactly.
-pub(crate) fn embedded_manifest_matches(
-    mut embedded: PluginManifest,
-    resolved: &PluginManifest,
-) -> bool {
-    if embedded.workflow_templates.len() != resolved.workflow_templates.len() {
-        return false;
-    }
-    for (declared, shipped) in embedded
-        .workflow_templates
-        .iter_mut()
-        .zip(&resolved.workflow_templates)
-    {
-        if shipped.authoring_document.is_some()
-            && shipped.document_source.is_some()
-            && declared.document_source == shipped.document_source
-        {
-            declared
-                .configuration_schema
-                .clone_from(&shipped.configuration_schema);
-            declared
-                .required_plugins
-                .clone_from(&shipped.required_plugins);
-            declared
-                .authoring_document
-                .clone_from(&shipped.authoring_document);
-        }
-    }
-    embedded == *resolved
-}
-
 fn read_registered_plugin(path: &Path) -> Result<RegisteredPlugin, PluginLoadError> {
-    let mut manifest = read_manifest(path)?;
-    resolve_external_workflow_templates(
-        &mut manifest,
-        path.parent().unwrap_or_else(|| Path::new(".")),
-    )?;
+    let manifest = read_manifest(path)?;
     Ok(RegisteredPlugin {
         manifest_path: path.to_path_buf(),
         manifest,
@@ -6812,42 +6208,6 @@ mod tests {
             Some(&["file_path".to_owned()][..])
         );
         assert_eq!(declaration.rules.len(), 2);
-    }
-
-    #[test]
-    fn shell_manifest_declares_valid_workflow_block_contract() {
-        let manifest: PluginManifest = toml::from_str(include_str!(
-            "../../../plugins/shell-plugin/bcode-plugin.toml"
-        ))
-        .expect("shell manifest");
-        let service = manifest
-            .services
-            .iter()
-            .find(|service| service.interface_id == bcode_workflow::WORKFLOW_BLOCK_INTERFACE_ID)
-            .expect("workflow block service");
-        let blocks = &service.workflow_blocks;
-        assert_eq!(blocks.len(), 1);
-        let block = &blocks[0];
-        block.validate().expect("valid workflow block");
-        assert_eq!(block.block_id, "exec");
-        assert_eq!(block.operation, "exec");
-        assert_eq!(block.block_version, 1);
-        assert_eq!(block.plugin_id, manifest.id);
-        assert_eq!(block.effect, bcode_workflow::WorkflowBlockEffect::Mutating);
-        assert!(block.authorization.explicit_grant_required);
-        assert!(block.preparation_required);
-        assert_eq!(
-            block.reconciliation,
-            bcode_workflow::WorkflowBlockReconciliation::RepairRequired
-        );
-        assert_eq!(block.input.type_name, "bcode.shell.exec/v1");
-        assert_eq!(block.output.type_name, "bcode.shell.exec-result/v1");
-        assert_eq!(service.workflow_authoring_actions.len(), 1);
-        assert_eq!(service.workflow_authoring_actions[0].catalog_key(), "run@1");
-        assert_eq!(
-            service.workflow_authoring_actions[0].target_block,
-            "bcode.shell/exec@1"
-        );
     }
 
     #[test]
@@ -7587,7 +6947,6 @@ library = "libauth_test.dylib"
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
             managed_tools: ManagedToolsManifestDeclaration::default(),
-            workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             config: Some(PluginManifestConfig {
                 section: Some("example".to_string()),
@@ -7634,7 +6993,6 @@ library = "libauth_test.dylib"
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
             managed_tools: ManagedToolsManifestDeclaration::default(),
-            workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             config: Some(PluginManifestConfig {
                 section: Some(" ".to_string()),
@@ -12079,8 +11437,6 @@ library = "libexample_plugin.dylib"
                     description: None,
                     concurrency: None,
                     class: None,
-                    workflow_blocks: Vec::new(),
-                    workflow_authoring_actions: Vec::new(),
                     invocation_operations: Vec::new(),
                 }],
                 tui_surfaces: Vec::new(),
@@ -12092,7 +11448,6 @@ library = "libexample_plugin.dylib"
                 command_contributions: Vec::new(),
                 native_tools: Vec::new(),
                 managed_tools: ManagedToolsManifestDeclaration::default(),
-                workflow_templates: Vec::new(),
                 event_subscriptions: Vec::new(),
                 concurrency: PluginConcurrencyConfig::Exclusive,
                 runtime: PluginRuntime::Native(NativePluginRuntime {
@@ -12222,8 +11577,6 @@ library = "libexample_plugin.dylib"
                 name: Some("shell".to_string()),
                 description: None,
                 class: Some(PluginInvocationClass::ToolExecution),
-                workflow_blocks: Vec::new(),
-                workflow_authoring_actions: Vec::new(),
                 invocation_operations: Vec::new(),
                 concurrency: None,
             }];
@@ -12324,8 +11677,6 @@ library = "libexample_plugin.dylib"
                 name: Some("model".to_string()),
                 description: None,
                 class: Some(PluginInvocationClass::ModelProvider),
-                workflow_blocks: Vec::new(),
-                workflow_authoring_actions: Vec::new(),
                 invocation_operations: Vec::new(),
                 concurrency: None,
             }];
@@ -12517,126 +11868,6 @@ library = "libexample_plugin.dylib"
         drop(event_registration);
         assert_eq!(events, vec![b"nested-progress".to_vec()]);
         assert!(serde_json::from_slice::<ServiceBridgeResponse>(&response[..response_len]).is_ok());
-    }
-
-    fn workflow_template() -> WorkflowTemplateContribution {
-        let schema = bcode_workflow::ValueSchema {
-            type_name: "bcode.example.config/v1".to_string(),
-            schema: serde_json::json!({"type": "object"}),
-        };
-        let definition = bcode_workflow::WorkflowDefinition {
-            schema_version: bcode_workflow::WORKFLOW_DEFINITION_SCHEMA_VERSION,
-            name: "example-template".to_string(),
-            input: schema.clone(),
-            output: schema.clone(),
-            nodes: BTreeMap::from([(
-                "transform".to_string(),
-                bcode_workflow::NodeDefinition {
-                    id: "transform".to_string(),
-                    name: "Transform".to_string(),
-                    kind: bcode_workflow::NodeKind::Input,
-                    dataflow: bcode_workflow::WorkflowNodeDataflowPolicy::Direct,
-                    input: schema.clone(),
-                    output: schema,
-                    resources: Vec::new(),
-                    configuration: serde_json::json!({"version": 1}),
-                },
-            )]),
-            entries: vec!["transform".to_string()],
-            exits: vec!["transform".to_string()],
-            edges: Vec::new(),
-        };
-        WorkflowTemplateContribution {
-            contribution_version: WORKFLOW_TEMPLATE_CONTRIBUTION_VERSION,
-            template_id: "example".to_string(),
-            template_version: 1,
-            title: "Example".to_string(),
-            description: "A declarative example workflow.".to_string(),
-            configuration_schema: Some(definition.input.clone()),
-            definition: Some(definition),
-            document_source: None,
-            authoring_document: None,
-            required_plugins: Vec::new(),
-            required_capabilities: vec!["transforms/v1".to_string()],
-            presentation: BTreeMap::from([("category".to_string(), "examples".to_string())]),
-        }
-    }
-
-    #[test]
-    fn workflow_templates_validate_without_starting_and_have_exact_identity() {
-        let template = workflow_template();
-        template.validate().expect("template validates");
-        let identity = template
-            .definition_identity("bcode.example")
-            .expect("identity");
-        assert!(
-            identity
-                .definition_id
-                .starts_with("bcode.example/example@1@")
-        );
-
-        let mut changed = template;
-        changed.definition.as_mut().expect("inline definition").name =
-            "changed-topology-policy".to_string();
-        assert_ne!(
-            identity.definition_id,
-            changed
-                .definition_identity("bcode.example")
-                .expect("changed identity")
-                .definition_id
-        );
-    }
-
-    #[test]
-    fn template_index_preserves_declaration_order_and_exact_versions() {
-        let mut owner = test_manifest("bcode.owner");
-        let mut first = workflow_template();
-        first.template_version = 2;
-        let second = workflow_template();
-        owner.workflow_templates = vec![first.clone(), second.clone()];
-        let empty = test_manifest("bcode.empty");
-        let registry = PluginRegistry::from_manifests(BTreeMap::from([
-            (owner.id.clone(), owner),
-            (empty.id.clone(), empty),
-        ]));
-        let page = registry.workflow_template_window(0, 1).collect::<Vec<_>>();
-        assert_eq!(page, vec![("bcode.owner", &first)]);
-        assert_eq!(
-            registry.workflow_template_window(1, 1).collect::<Vec<_>>(),
-            vec![("bcode.owner", &second)]
-        );
-        assert_eq!(registry.workflow_template_window(0, 0).count(), 0);
-        assert_eq!(registry.workflow_template_window(usize::MAX, 1).count(), 0);
-        assert_eq!(
-            registry.workflow_template("bcode.owner", "example", 2),
-            Some(&first)
-        );
-        assert_eq!(
-            registry.workflow_template("bcode.owner", "example", 1),
-            Some(&second)
-        );
-        assert!(
-            registry
-                .workflow_template("bcode.owner", "example", 3)
-                .is_none()
-        );
-        assert!(
-            registry
-                .workflow_template("bcode.empty", "example", 1)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn registry_exposes_only_loaded_plugin_templates() {
-        let mut enabled = test_manifest("bcode.enabled");
-        enabled.workflow_templates.push(workflow_template());
-        let registry =
-            PluginRegistry::from_manifests(BTreeMap::from([(enabled.id.clone(), enabled)]));
-        let templates = registry.workflow_templates();
-        assert_eq!(templates.len(), 1);
-        assert_eq!(templates[0].0, "bcode.enabled");
-        assert_eq!(templates[0].1.template_id, "example");
     }
 
     #[test]
@@ -12848,8 +12079,6 @@ library = "libexample_plugin.dylib"
                 description: None,
                 concurrency: None,
                 class: None,
-                workflow_blocks: Vec::new(),
-                workflow_authoring_actions: Vec::new(),
                 invocation_operations: Vec::new(),
             }],
             tui_surfaces: Vec::new(),
@@ -12861,7 +12090,6 @@ library = "libexample_plugin.dylib"
             command_contributions: Vec::new(),
             native_tools: Vec::new(),
             managed_tools: ManagedToolsManifestDeclaration::default(),
-            workflow_templates: Vec::new(),
             event_subscriptions: Vec::new(),
             concurrency: PluginConcurrencyConfig::Exclusive,
             runtime: PluginRuntime::Native(NativePluginRuntime {
@@ -12869,84 +12097,6 @@ library = "libexample_plugin.dylib"
                 library: PathBuf::from("test"),
             }),
         }
-    }
-
-    #[test]
-    fn inline_templates_do_not_require_the_build_source_directory() {
-        let mut manifest = test_manifest("portable-test");
-        let missing_root = unique_temp_dir().join("absent-build-source");
-        assert!(!missing_root.exists());
-        resolve_external_workflow_templates(&mut manifest, &missing_root)
-            .expect("no external documents require no filesystem root");
-    }
-
-    #[test]
-    fn external_template_source_is_confined_digest_verified_and_normalized() {
-        let root = unique_temp_dir();
-        std::fs::create_dir_all(root.join("templates")).expect("template directory");
-        let mut template = workflow_template();
-        let definition = template.definition.take().expect("inline definition");
-        let document = bcode_workflow::WorkflowAuthoringDocument {
-            schema_version: bcode_workflow::WORKFLOW_AUTHORING_DOCUMENT_VERSION,
-            workflow_id: "external-example".to_string(),
-            metadata: bcode_workflow::WorkflowAuthoringMetadata {
-                title: "External example".to_string(),
-                description: Some("External source".to_string()),
-                labels: BTreeMap::new(),
-            },
-            configuration_schema: template
-                .configuration_schema
-                .clone()
-                .expect("inline configuration schema"),
-            configuration_defaults: None,
-            plugin_input_defaults: BTreeMap::new(),
-            definition,
-            bindings: Vec::new(),
-            requirements: bcode_workflow::WorkflowRequirementSummary::default(),
-            run_limits: bcode_workflow::WorkflowRunLimitPolicy::default(),
-            producer: bcode_workflow::WorkflowProducerProvenance {
-                kind: bcode_workflow::WorkflowProducerKind::Plugin,
-                producer_id: Some("bcode.example".to_string()),
-                source_revision: None,
-            },
-            presentation: None,
-        };
-        let bytes = serde_json::to_vec(&document).expect("document JSON");
-        std::fs::write(root.join("templates/example.json"), &bytes).expect("template source");
-        template.document_source = Some(WorkflowTemplateDocumentSource {
-            path: PathBuf::from("templates/example.json"),
-            sha256: hex::encode(Sha256::digest(&bytes)),
-        });
-        let mut declared = test_manifest("bcode.example");
-        declared.workflow_templates.push(template);
-        let mut manifest = declared.clone();
-
-        resolve_external_workflow_templates(&mut manifest, &root).expect("external template");
-        assert!(embedded_manifest_matches(declared.clone(), &manifest));
-        let mut tampered = declared.clone();
-        tampered.workflow_templates[0]
-            .document_source
-            .as_mut()
-            .expect("external source")
-            .sha256 = "0".repeat(64);
-        assert!(!embedded_manifest_matches(tampered, &manifest));
-        let mut retitled = declared;
-        retitled.workflow_templates[0].title.push_str(" changed");
-        assert!(!embedded_manifest_matches(retitled, &manifest));
-        let normalized = &manifest.workflow_templates[0];
-        assert_eq!(normalized.authoring_document(), Some(&document));
-        normalized.validate().expect("normalized contribution");
-
-        let mut escaped = normalized.clone();
-        escaped.authoring_document = None;
-        escaped.document_source = Some(WorkflowTemplateDocumentSource {
-            path: PathBuf::from("../outside.json"),
-            sha256: "0".repeat(64),
-        });
-        let mut escaped_manifest = test_manifest("bcode.example");
-        escaped_manifest.workflow_templates.push(escaped);
-        assert!(resolve_external_workflow_templates(&mut escaped_manifest, &root).is_err());
-        std::fs::remove_dir_all(root).expect("remove temp root");
     }
 
     fn unique_temp_dir() -> std::path::PathBuf {

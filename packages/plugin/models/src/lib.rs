@@ -51,57 +51,6 @@ pub struct PluginExecutorStatus {
     pub failed: u64,
 }
 
-/// Serialized plugin-owned workflow template metadata, without loading or validation behavior.
-///
-/// Schema and definition types are supplied by the consuming workflow contract. Field
-/// names and optional-field semantics match contribution version 1; consumers must
-/// validate the contribution version before execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    deny_unknown_fields,
-    bound(deserialize = "Schema: Deserialize<'de>, Definition: Deserialize<'de>")
-)]
-pub struct WorkflowTemplateDescriptor<Schema, Definition> {
-    pub contribution_version: u32,
-    pub template_id: String,
-    pub template_version: u32,
-    pub title: String,
-    pub description: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub configuration_schema: Option<Schema>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub definition: Option<Definition>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub document_source: Option<WorkflowTemplateDocumentSource>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_plugins: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub required_capabilities: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub presentation: std::collections::BTreeMap<String, String>,
-}
-
-impl<Schema, Definition> WorkflowTemplateDescriptor<Schema, Definition> {
-    /// Return the inline schema of a validated inline contribution.
-    ///
-    /// # Panics
-    /// Panics if no inline schema exists. External templates use the separately supplied document.
-    #[must_use]
-    pub const fn configuration_schema(&self) -> &Schema {
-        self.configuration_schema
-            .as_ref()
-            .expect("validated inline template schema")
-    }
-}
-
-/// Plugin-package-relative authoring document identity. Loading must validate confinement.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowTemplateDocumentSource {
-    pub path: PathBuf,
-    pub sha256: String,
-}
-
 /// Command palette/action contribution declared by a plugin manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCommandContribution {

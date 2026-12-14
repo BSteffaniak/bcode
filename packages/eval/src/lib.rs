@@ -16,8 +16,7 @@ mod agent_progress;
 mod xray_capture;
 pub use xray_capture::{
     CaptureLimits, EvalXrayAggregate, EvalXrayAggregation, EvalXrayCapture, EvalXrayEvidence,
-    EvalXraySegment, EvalXraySessionEvidence, ExecutionCapture, ExecutionReadinessReceipt,
-    with_xray_capture,
+    EvalXraySegment, EvalXraySessionEvidence, ExecutionReadinessReceipt, with_xray_capture,
 };
 
 pub mod diagnosis;

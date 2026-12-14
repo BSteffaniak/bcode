@@ -127,10 +127,6 @@ impl PendingPermissions {
         self.entries.len()
     }
     #[cfg(test)]
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-    #[cfg(test)]
     pub(super) fn extend(&mut self, values: impl IntoIterator<Item = (String, PendingPermission)>) {
         for (id, value) in values {
             self.insert(id, value);
@@ -1435,43 +1431,29 @@ pub async fn register_pending_permission(
         }),
     );
     publish_session_event(state, &event).await;
-    notify_interaction_destination(state, &routed.summary).await;
+    notify_interaction_destination(state, &routed.summary);
     Ok(())
 }
 
 /// Notify clients to refresh the destination through the normal bounded snapshot boundary.
 /// This is only an invalidation; canonical permission state remains in the source session.
-async fn notify_interaction_destination(
+fn notify_interaction_destination(
     state: &ServerState,
     permission: &bcode_session_models::PermissionSummary,
 ) {
-    notify_route_destination(state, permission.interaction_route.as_ref()).await;
+    notify_route_destination(state, permission.interaction_route.as_ref());
 }
 
-async fn notify_route_destination(
+fn notify_route_destination(
     state: &ServerState,
     route: Option<&bcode_session_models::ExecutionInteractionRoute>,
 ) {
-    use futures::StreamExt as _;
-
     let Some(route) = route else {
         return;
     };
     let _ = state
         .interaction_invalidations
         .send(route.destination_session_id);
-    let sinks = state.workflow_event_sinks().await;
-    futures::stream::iter(sinks)
-        .for_each_concurrent(32, |sink| async move {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_secs(1),
-                sink.send(bcode_ipc::Event::SessionViewResyncRequired {
-                    session_id: route.destination_session_id,
-                }),
-            )
-            .await;
-        })
-        .await;
 }
 
 /// Read one current permission-batch decision for focused verification.
@@ -1544,7 +1526,7 @@ pub async fn restore_permission(
     }
     drop(permissions);
     drop(recovered);
-    notify_interaction_destination(state, &pending.summary).await;
+    notify_interaction_destination(state, &pending.summary);
     Ok(())
 }
 
@@ -1955,7 +1937,7 @@ async fn complete_conditional_batch(
         publish_session_event(state, event).await;
     }
     for permission in &permissions {
-        notify_interaction_destination(state, &permission.summary).await;
+        notify_interaction_destination(state, &permission.summary);
     }
     Result::Resolved {
         resolved: permissions.len(),
@@ -2159,7 +2141,7 @@ async fn resolve_recovered_permission(
         .remove(permission_id);
     let pending = state.pending_permissions.lock().await.remove(permission_id);
     if let Some(pending) = pending {
-        notify_interaction_destination(state, &pending.summary).await;
+        notify_interaction_destination(state, &pending.summary);
     }
     true
 }
@@ -2242,7 +2224,7 @@ async fn complete_pending_permission_inner(
         }),
     );
     permission.notify.notify_waiters();
-    notify_interaction_destination(state, &permission.summary).await;
+    notify_interaction_destination(state, &permission.summary);
     recorded
 }
 
@@ -2431,7 +2413,7 @@ async fn resolve_permission_batch_owned(
         publish_session_event(state, event).await;
     }
     for permission in &permissions {
-        notify_interaction_destination(state, &permission.summary).await;
+        notify_interaction_destination(state, &permission.summary);
     }
     permissions.len()
 }
@@ -2887,7 +2869,7 @@ async fn register_exchange_after_checkpoint(
             "exchange_id": request.exchange_id, "durable": durable,
         }),
     );
-    notify_route_destination(state, route.as_ref()).await;
+    notify_route_destination(state, route.as_ref());
     Ok((resolution, notify, durable))
 }
 
@@ -3107,7 +3089,7 @@ pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: Sess
         );
         drop(resolution);
         pending.notify.notify_waiters();
-        notify_route_destination(state, pending.summary.interaction_route.as_ref()).await;
+        notify_route_destination(state, pending.summary.interaction_route.as_ref());
     }
     crate::xray_tools::exchanges_cleaned(state, session_id, removed_count);
     observation.finish("completed");
@@ -3138,7 +3120,7 @@ pub async fn abort_tool_exchange(
         );
         *pending.resolution.lock().await = Some(resolution.clone());
         pending.notify.notify_waiters();
-        notify_route_destination(state, pending.summary.interaction_route.as_ref()).await;
+        notify_route_destination(state, pending.summary.interaction_route.as_ref());
     }
     drop(controllers);
     resolution
@@ -3184,7 +3166,7 @@ pub async fn complete_tool_exchange_under_controller_lock(
     );
     *request.resolution.lock().await = Some(resolution);
     request.notify.notify_waiters();
-    notify_route_destination(state, request.summary.interaction_route.as_ref()).await;
+    notify_route_destination(state, request.summary.interaction_route.as_ref());
     true
 }
 

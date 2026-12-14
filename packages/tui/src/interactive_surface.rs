@@ -984,11 +984,8 @@ impl InteractiveSurfaceState {
                     InteractiveSurfaceEventOutcome::Relayout
                 }
             }
-            PluginTuiAction::SubscribeWorkflowRuns
-            | PluginTuiAction::SelectWorkflowRun { .. }
-            | PluginTuiAction::UpdateWorkflowCatalogQuery { .. }
-            | PluginTuiAction::LoadMoreWorkflowRuns { .. }
-            | PluginTuiAction::InvokePluginCommand { .. }
+
+            PluginTuiAction::InvokePluginCommand { .. }
             | PluginTuiAction::OpenSession { .. }
             | PluginTuiAction::OpenSurface { .. } => InteractiveSurfaceEventOutcome::Consumed,
             PluginTuiAction::Close { outcome } => InteractiveSurfaceEventOutcome::Resolved(

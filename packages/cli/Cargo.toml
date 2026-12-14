@@ -52,9 +52,6 @@ bcode_skill_models = { workspace = true }
 bcode_tool_models = { workspace = true }
 bcode_tui = { workspace = true }
 bcode_tui_theme = { workspace = true }
-bcode_workflow = { workspace = true }
-bcode_workflow_discovery = { workspace = true }
-bcode_workflow_store = { workspace = true }
 bcode_worktree_models = { workspace = true }
 bcode_xray = { workspace = true }
 bcode_xray_inspector = { workspace = true }
@@ -161,7 +158,6 @@ static-bundled-plugins = [
     "static-bundled-tantivy-session-search-plugin",
     "static-bundled-web-search-plugin",
     "static-bundled-worktree-plugin",
-    "static-bundled-workflow-plugin",
     "bcode_tui/static-bundled-plugins",
 ]
 static-bundled-question-plugin = [
@@ -180,9 +176,5 @@ static-bundled-shell-plugin = [
 ]
 static-bundled-tantivy-session-search-plugin = ["_static-bundled"]
 static-bundled-web-search-plugin = ["_static-bundled"]
-static-bundled-workflow-plugin = [
-    "_static-bundled",
-    "bcode_tui/static-bundled-workflow-plugin",
-]
 static-bundled-worktree-plugin = ["_static-bundled"]
 web-renderer = ["dep:bcode_hyperchad", "bcode_hyperchad/renderer-html-actix"]

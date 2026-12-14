@@ -1414,7 +1414,7 @@ mod tests {
     }
 
     #[test]
-    fn repository_roots_anchor_to_canonical_workflow_workspace() {
+    fn repository_roots_anchor_to_canonical_workspace() {
         let workspace = Path::new("/canonical/workspace");
         let roots = vec![
             SkillSourceRoot::new(".bcode/skills", SkillSourceKind::Repository, "repo", 10),

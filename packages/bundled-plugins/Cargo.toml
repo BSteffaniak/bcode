@@ -58,7 +58,6 @@ bcode_tantivy_session_search_plugin     = { workspace = true, optional = true }
 bcode_usage_plugin                      = { workspace = true, optional = true }
 bcode_vim_edit_plugin                   = { workspace = true, optional = true }
 bcode_web_search_plugin                 = { workspace = true, optional = true }
-bcode_workflow_plugin                   = { workspace = true, optional = true }
 bcode_worktree_plugin                   = { workspace = true, optional = true }
 bcode_xray_plugin                       = { workspace = true, optional = true }
 bmux_plugin_sdk                         = { workspace = true }
@@ -209,7 +208,6 @@ static-bundled-plugins = [
     "static-bundled-vim-edit-plugin",
     "static-bundled-web-search-plugin",
     "static-bundled-worktree-plugin",
-    "static-bundled-workflow-plugin",
     "static-bundled-xray-plugin",
 ]
 static-bundled-prompt-profile-plugin = ["dep:bcode_prompt_profile_plugin"]
@@ -247,7 +245,6 @@ static-bundled-web-search-plugin = [
     "dep:bcode_web_search_plugin",
     "bcode_web_search_plugin/frontend",
 ]
-static-bundled-workflow-plugin = ["dep:bcode_workflow_plugin"]
 static-bundled-worktree-plugin = [
     "dep:bcode_worktree_plugin",
     "bcode_worktree_plugin/tui",

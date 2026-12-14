@@ -11,8 +11,6 @@ use bcode_config::{
     TuiThinkingConfig,
 };
 use bcode_plugin_sdk::path::display;
-#[cfg(test)]
-use bcode_session_models::ModelTurnOutcome;
 use bcode_session_models::{
     ProviderStreamEvent, SessionEvent, SessionEventKind, SessionId, SessionInputHistoryEntry,
     SessionLiveEvent, SessionLiveEventKind, SessionTraceEvent, SessionTracePayload,
@@ -6923,40 +6921,6 @@ mod tests {
         let status = app.status().to_owned();
         drop(app);
         assert_eq!(status, "cancellation requested");
-    }
-
-    #[test]
-    fn workflow_remains_visible_after_model_turn_finishes() {
-        let session_id = SessionId::new();
-        let mut app = BmuxApp::new_with_history(Some(session_id), &[], &[]);
-        app.absorb_session_event(&shared_projection_adapter_event(
-            session_id,
-            1,
-            SessionEventKind::RuntimeWorkStarted {
-                work_id: bcode_session_models::WorkId::new("workflow-live"),
-                kind: bcode_session_models::RuntimeWorkKind::Workflow,
-                label: "Checking completion".into(),
-                tool_call_id: None,
-                plugin_id: None,
-                service_interface: None,
-                operation: None,
-                parent_work_id: None,
-                started_at_ms: Some(1),
-                cancellable: true,
-            },
-        ));
-        app.absorb_session_event(&shared_projection_adapter_event(
-            session_id,
-            2,
-            SessionEventKind::ModelTurnFinished {
-                turn_id: "evaluation".into(),
-                outcome: ModelTurnOutcome::Completed,
-                message: None,
-            },
-        ));
-        let active = matches!(app.activity(), ActivityState::RuntimeWork { .. });
-        drop(app);
-        assert!(active);
     }
 
     #[test]

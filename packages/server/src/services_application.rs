@@ -867,7 +867,6 @@ impl bcode_daemon_lifecycle::application::RuntimeApplication for ServicesApplica
             selected_provider_plugin_id: status.selected_provider_plugin_id,
             selected_model_id: status.selected_model_id,
             idle_shutdown_blocker: status.idle_shutdown_blocker,
-            workflow_unavailable_reason: status.workflow_unavailable_reason,
         })
     }
 
@@ -1350,69 +1349,6 @@ mod tests {
             .await
             .unwrap();
         assert!(state.shutdown_admission.admit().is_err());
-        drop(reservation);
-        drop(state.shutdown_admission.admit().unwrap());
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn prepared_shutdown_excludes_direct_graph_publication_and_background_restoration() {
-        use bcode_daemon_lifecycle::application::{
-            RuntimeShutdownMode, RuntimeShutdownPreparationApplication as _,
-        };
-        let state = state();
-        let app = ServicesApplicationHandle::new(&state, ClientId::new());
-        let reservation = app
-            .prepare_runtime_shutdown(RuntimeShutdownMode::IfIdle)
-            .await
-            .unwrap();
-        let before = state.shutdown_admission.snapshot().unwrap();
-        let edit = bcode_workflow::WorkflowRunGraphEditBatch {
-            version: 1,
-            run_id: "shutdown-barrier-run".into(),
-            expected_revision: 1,
-            mutation_id: "shutdown-barrier-edit".into(),
-            edits: Vec::new(),
-            reconciliation: Vec::new(),
-        };
-        for error in [
-            state
-                .publish_workflow_run_graph_edit(ClientId::new(), edit.clone())
-                .await
-                .unwrap_err(),
-            state
-                .accept_workflow_run_graph_publication(ClientId::new(), edit.clone())
-                .await
-                .unwrap_err(),
-            state
-                .publish_workflow_run_graph_edit_from_invocation(
-                    SessionId::new(),
-                    "plugin",
-                    edit.clone(),
-                    &crate::TurnCancelState::default(),
-                )
-                .await
-                .unwrap_err(),
-            state
-                .accept_workflow_run_graph_publication_from_invocation(
-                    SessionId::new(),
-                    "plugin",
-                    edit,
-                    &crate::TurnCancelState::default(),
-                )
-                .await
-                .unwrap_err(),
-        ] {
-            assert!(
-                matches!(error, crate::ServerError::WorkflowApplicationOperationUnauthorized(message) if message == "daemon is not admitting workflow publication")
-            );
-        }
-        // Exercise the production background roots while the reservation is retained.
-        crate::restore_workflow_runtime_work(&state).await;
-        crate::settle_restored_quiescent_workflow_runtime_work(&state).await;
-        assert!(state.workflow_driver_sender.get().is_none());
-        assert_eq!(state.runtime_work.active_count().await, 0);
-        assert_eq!(state.shutdown_admission.snapshot().unwrap(), before);
         drop(reservation);
         drop(state.shutdown_admission.admit().unwrap());
         drop(state);

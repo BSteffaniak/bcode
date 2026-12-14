@@ -523,7 +523,7 @@ async fn confirmed_grant_journey(
         Arc::clone(state),
         caller.clone(),
         copy,
-        admitted_ceiling(state, caller, submit).await.unwrap(),
+        admitted_ceiling(state, caller, submit).unwrap(),
         Arc::clone(&cancellation),
     )
     .await

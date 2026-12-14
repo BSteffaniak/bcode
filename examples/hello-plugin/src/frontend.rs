@@ -4,7 +4,7 @@ use bcode_plugin_sdk::tui::{
     FocusedTextFieldEditResult, FocusedTextFieldSnapshot, PluginTuiAction, PluginTuiEventResult,
     PluginTuiFocusedTextFieldEditResult, PluginTuiHost, PluginTuiHostError, PluginTuiRegistry,
     PluginTuiSurface, PluginTuiSurfaceFactory, PluginTuiSurfaceFuture, PluginTuiSurfaceOpenRequest,
-    PluginWorkflowLookup, PluginWorkflowLookupFuture,
+    PluginWorkingDocumentFuture,
 };
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_text_edit::TextEditBuffer;
@@ -37,7 +37,7 @@ impl PluginTuiSurfaceFactory for ProbeFactory {
 }
 struct Callback {
     sequence: u64,
-    future: PluginWorkflowLookupFuture,
+    future: PluginWorkingDocumentFuture,
 }
 struct Probe {
     editor: TextEditBuffer,
@@ -169,11 +169,14 @@ impl Probe {
         }
         self.callback = Some(Callback {
             sequence,
-            future: host.associated_workflow(PluginWorkflowLookup {
-                owner_plugin_id: "example.hello".to_owned(),
-                workflow_kind: "hello.probe".to_owned(),
-                scope_key: "parity".to_owned(),
-            }),
+            future: host.session_working_document(
+                bcode_session_models::SessionWorkingDocumentRequest {
+                    version: 1,
+                    session_id: bcode_session_models::SessionId::new(),
+                    scope_id: "parity".to_owned(),
+                    initial_text: None,
+                },
+            ),
         });
         PluginTuiAction::Redraw
     }

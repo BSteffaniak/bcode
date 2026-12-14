@@ -176,7 +176,6 @@ struct RootPluginSurface {
     invalidation: bmux_tui_runtime::InvalidationSignal,
     active_tasks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pending_session_navigation: Option<bcode_session_models::SessionId>,
-    workflow_view_requests: Option<tokio::sync::mpsc::Sender<WorkflowViewRequest>>,
 }
 
 /// Input held while an operation owns a plugin surface. Pointer motion and resizes coalesce,
@@ -349,23 +348,6 @@ pub enum AuthPoolPickerRootOutcome {
     Continue,
     Cancel,
     Apply(super::auth_pool_picker::AccountAction),
-}
-
-#[derive(Debug)]
-pub enum WorkflowViewRequest {
-    /// Move actual response ownership through the existing read worker.
-    Correlated {
-        request: Box<Self>,
-        responsibility: super::plugin_tui::dynamic::FrontendEffectResponsibility,
-    },
-    SelectRun(String),
-    UpdateQuery {
-        filter: bcode_workflow_view_models::WorkflowCatalogFilter,
-        sort: bcode_workflow_view_models::WorkflowCatalogSort,
-        group: bcode_workflow_view_models::WorkflowCatalogGroup,
-        search: Option<String>,
-    },
-    LoadMore(bcode_workflow_view_models::WorkflowCatalogCursor),
 }
 
 pub enum SessionPickerRootOutcome {
@@ -1473,7 +1455,6 @@ impl ChatLoopState {
             invalidation,
             active_tasks,
             pending_session_navigation: None,
-            workflow_view_requests: None,
         });
     }
 
@@ -1897,96 +1878,6 @@ impl ChatLoopState {
             .into());
         }
         Ok(actions)
-    }
-
-    pub fn attach_root_plugin_surface_updates(
-        &mut self,
-        updates: bcode_plugin_sdk::tui::PluginTuiSurfaceUpdateReceiver,
-        workflow_view_requests: tokio::sync::mpsc::Sender<WorkflowViewRequest>,
-    ) {
-        if let Some(surface) = self.plugin_surface.as_mut() {
-            if let Some(surface) = surface.surface.as_mut() {
-                surface.attach_updates(updates);
-            }
-            surface.workflow_view_requests = Some(workflow_view_requests);
-        }
-    }
-
-    fn root_workflow_view_requests(
-        &self,
-    ) -> Option<&tokio::sync::mpsc::Sender<WorkflowViewRequest>> {
-        self.plugin_surface
-            .as_ref()
-            .and_then(|surface| surface.workflow_view_requests.as_ref())
-    }
-
-    /// Reserve a same-record follow-up before the existing workflow-view worker receives it.
-    pub fn request_correlated_workflow_view(
-        &self,
-        parent: &mut super::plugin_tui::dynamic::FrontendEffectResponsibility,
-        request: WorkflowViewRequest,
-    ) -> bool {
-        let Some(requests) = self.root_workflow_view_requests() else {
-            parent.recovery_required();
-            return false;
-        };
-        let Ok(mut token) = parent.follow_up() else {
-            parent.recovery_required();
-            return false;
-        };
-        if token.retained().is_err() {
-            parent.recovery_required();
-            return false;
-        }
-        let requested = WorkflowViewRequest::Correlated {
-            request: Box::new(request),
-            responsibility: token,
-        };
-        let sent = requests.try_send(requested);
-        if let Err(error) = sent {
-            if let WorkflowViewRequest::Correlated {
-                mut responsibility, ..
-            } = error.into_inner()
-                && responsibility.not_dispatched().is_err()
-            {
-                responsibility.recovery_required();
-            }
-            parent.recovery_required();
-            return false;
-        }
-        true
-    }
-
-    pub fn request_root_workflow_run(&self, run_id: String) {
-        if let Some(requests) = self.root_workflow_view_requests() {
-            let _ = requests.try_send(WorkflowViewRequest::SelectRun(run_id));
-        }
-    }
-
-    pub fn request_root_workflow_query(
-        &self,
-        filter: bcode_workflow_view_models::WorkflowCatalogFilter,
-        sort: bcode_workflow_view_models::WorkflowCatalogSort,
-        group: bcode_workflow_view_models::WorkflowCatalogGroup,
-        search: Option<String>,
-    ) {
-        if let Some(requests) = self.root_workflow_view_requests() {
-            let _ = requests.try_send(WorkflowViewRequest::UpdateQuery {
-                filter,
-                sort,
-                group,
-                search,
-            });
-        }
-    }
-
-    pub fn request_more_root_workflow_runs(
-        &self,
-        cursor: bcode_workflow_view_models::WorkflowCatalogCursor,
-    ) {
-        if let Some(requests) = self.root_workflow_view_requests() {
-            let _ = requests.try_send(WorkflowViewRequest::LoadMore(cursor));
-        }
     }
 
     pub fn close_root_plugin_surface_with_outcome(
@@ -7301,7 +7192,6 @@ fn absorb_bcode_event(
         BcodeEvent::Session(_)
         | BcodeEvent::SessionLive(_)
         | BcodeEvent::RuntimeWork(_)
-        | BcodeEvent::Workflow(_)
         | BcodeEvent::SessionViewResyncRequired { .. }
         | BcodeEvent::SessionCatalogUpdated { .. }
         | BcodeEvent::ClientToolInvocation(_)
@@ -7332,8 +7222,7 @@ fn interaction_surface_request(
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 fn interaction_adapter_for_summary(
     interaction: &bcode_session_view_models::InteractionViewSummary,
@@ -7349,8 +7238,7 @@ fn interaction_adapter_for_summary(
 #[cfg(not(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 )))]
 const fn interaction_adapter_for_summary(
     _interaction: &bcode_session_view_models::InteractionViewSummary,
@@ -7361,8 +7249,7 @@ const fn interaction_adapter_for_summary(
 #[cfg(not(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 )))]
 const fn tool_exchange_surface_request(
     _request: &bcode_session_models::ToolExchangeRequest,
@@ -7373,8 +7260,7 @@ const fn tool_exchange_surface_request(
 #[cfg(any(
     feature = "static-bundled-code-review-plugin",
     feature = "static-bundled-filesystem-plugin",
-    feature = "static-bundled-plugins",
-    feature = "static-bundled-workflow-plugin"
+    feature = "static-bundled-plugins"
 ))]
 fn tool_exchange_surface_request(
     request: &bcode_session_models::ToolExchangeRequest,

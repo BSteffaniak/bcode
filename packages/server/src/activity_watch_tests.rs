@@ -739,70 +739,6 @@ async fn timestamp_and_checkpoint_only_changes_are_not_semantic_updates() {
 }
 
 #[tokio::test]
-async fn runtime_progress_and_cancel_publish_scoped_notifications_and_finish_keeps_terminal_truth()
-{
-    let (state, id, owner) = fixture().await;
-    let handle = state
-        .activity_watches
-        .open(&state, owner, scope(id))
-        .unwrap();
-    pull(&state, owner, handle).await;
-    let mut changes = state.activity_changes.subscribe();
-    start_work(&state, id).await;
-    assert_eq!(changes.recv().await.unwrap(), Some(id));
-    pull(&state, owner, handle).await;
-    let token = state
-        .runtime_work
-        .observation_token(id, &WorkId::new("watch-work"))
-        .await
-        .unwrap();
-    state
-        .runtime_work
-        .observe_stage(&token, crate::runtime_work::ObservedWorkStage::Dispatch)
-        .await
-        .unwrap();
-    assert_eq!(changes.recv().await.unwrap(), Some(id));
-    state
-        .runtime_work
-        .cancel_with_children(id, &WorkId::new("watch-work"))
-        .await;
-    assert_eq!(changes.recv().await.unwrap(), Some(id));
-    state
-        .sessions
-        .append_runtime_work_finished(
-            id,
-            WorkId::new("watch-work"),
-            RuntimeWorkStatus::Cancelled,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-    state
-        .runtime_work
-        .finish(id, &WorkId::new("watch-work"))
-        .await;
-    let mut final_state = pull(&state, owner, handle).await;
-    if final_state.snapshot.activity[0]
-        .as_ref()
-        .unwrap()
-        .own
-        .states
-        .contains(&State::Running)
-    {
-        final_state = pull(&state, owner, handle).await;
-    }
-    assert!(
-        final_state.snapshot.activity[0]
-            .as_ref()
-            .unwrap()
-            .own
-            .states
-            .contains(&State::Interrupted)
-    );
-}
-
-#[tokio::test]
 async fn streamed_text_and_usage_do_not_reproject_selected_or_unrelated_activity() {
     let (state, id, owner) = fixture().await;
     let other = state
@@ -836,48 +772,6 @@ async fn streamed_text_and_usage_do_not_reproject_selected_or_unrelated_activity
                 .unwrap();
         }
     }
-    for _ in 0..30 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(
-        state.activity_watches.computations.load(Ordering::Relaxed),
-        count
-    );
-}
-
-#[tokio::test]
-async fn unrelated_runtime_register_progress_cancel_finish_do_not_reproject() {
-    let (state, id, owner) = fixture().await;
-    let other = state
-        .sessions
-        .create_session(None, std::env::current_dir().unwrap())
-        .await
-        .unwrap();
-    let handle = state
-        .activity_watches
-        .open(&state, owner, scope(id))
-        .unwrap();
-    pull(&state, owner, handle).await;
-    let count = state.activity_watches.computations.load(Ordering::Relaxed);
-    start_work(&state, other.id).await;
-    let token = state
-        .runtime_work
-        .observation_token(other.id, &WorkId::new("watch-work"))
-        .await
-        .unwrap();
-    state
-        .runtime_work
-        .observe_stage(&token, crate::runtime_work::ObservedWorkStage::Dispatch)
-        .await
-        .unwrap();
-    state
-        .runtime_work
-        .cancel_with_children(other.id, &WorkId::new("watch-work"))
-        .await;
-    state
-        .runtime_work
-        .finish(other.id, &WorkId::new("watch-work"))
-        .await;
     for _ in 0..30 {
         tokio::task::yield_now().await;
     }

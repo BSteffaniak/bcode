@@ -350,9 +350,6 @@ def materialize(args):
         raise ValueError("destination must not exist")
     if destination == ROOT or ROOT in destination.parents:
         raise ValueError("materialize outside the fixture checkout")
-    if args.mode == "swarm" and (not args.subject_binary or not Path(args.subject_binary).is_absolute()
-                                  or not Path(args.subject_binary).is_file()):
-        raise ValueError("swarm requires an absolute coordinator-approved fresh subject binary")
     if args.repetitions < 1 or args.repetitions > 100:
         raise ValueError("repetitions outside bounded materialization limit")
     destination.mkdir(parents=True)
@@ -387,37 +384,24 @@ def materialize(args):
                 schedule.append({"case_id": case["id"], "repetition": repetition,
                                  "mode": args.mode, "arm": arm,
                                  "block": block.name,
-                                 "execution_boundary": "workflow" if args.mode == "swarm" else "agent",
+                                 "execution_boundary": "agent",
                                  "trigger_evidence": "unverified"})
                 overlay = block / (arm + "-judgement.toml")
                 overlay.write_text(configuration(arm))
                 config = configuration(arm)
-                if args.mode == "swarm":
-                    config += '[workflows]\nrun_edit_plugins = ["bcode.workflow"]\nrun_publication_plugins = ["bcode.workflow"]\n'
                 text += ["[[variants]]", "id = " + json.dumps(arm),
-                         "executor = " + json.dumps("workflow" if args.mode == "swarm" else "agent"),
+                         'executor = "agent"',
                          "config_toml = " + json.dumps(config)]
-                if args.mode != "swarm":
-                    text += ['profile = "build"',
-                             'allowed_tools = ["filesystem.read", "filesystem.write", "filesystem.edit", "shell.run"]']
+                text += ['profile = "build"',
+                         'allowed_tools = ["filesystem.read", "filesystem.write", "filesystem.edit", "shell.run"]']
                 text += ["[variants.env]", "BCODE_JUDGEMENT_REQUEST = " + json.dumps(str(request)),
                          "BCODE_JUDGEMENT_ARM = " + json.dumps(arm),
                          "BCODE_JUDGEMENT_CONFIG_OVERLAY = " + json.dumps(str(overlay)),
                          "BCODE_JUDGEMENT_MODE = " + json.dumps(args.mode)]
-                if args.mode == "swarm":
-                    text += ["[variants.metadata.workflow]",
-                             "binary = " + json.dumps(args.subject_binary),
-                             'strategy = "collaborate"',
-                             'stop_condition = "Deliver answer.json satisfying the explicit task; preserve all input files."',
-                             "max_iterations = 2", "concurrency = 1", "worker_attempts = 2",
-                             'guidance = "Use bounded task evidence. Optional advice does not certify completion."']
             command = "python3 " + shlex.quote(str(ROOT / "benchmark.py")) + " oracle " + shlex.quote(args.split) + " " + shlex.quote(case["id"])
             text += ["[[cases]]", "id = " + json.dumps(case["id"]),
                      "fixture = " + json.dumps(str(fixture)),
                      "prompt = " + json.dumps(task_prompt(case))]
-            if args.mode == "swarm":
-                text += ["[cases.metadata.workflow_oracle]", "oracle_command = " + json.dumps(command),
-                         "preserve_files = " + json.dumps(list(case["files"]))]
             text += ["[[cases.judges]]", 'type = "command"',
                      "command = " + json.dumps(command), "timeout_ms = 5000", "required = true"]
             (block / "suite.toml").write_text("\n".join(text) + "\n")
@@ -474,7 +458,7 @@ def summarize(args):
     for obs in capture["observations"]:
         if set(obs) != required or obs["case_id"] not in cases or obs["arm"] not in ARMS:
             raise ValueError("unknown capture fields/case/arm")
-        if obs["mode"] not in {"direct", "swarm", "editing"} or obs["path"] not in {
+        if obs["mode"] not in {"direct", "editing"} or obs["path"] not in {
                 "application_consumer", "domain_consumer", "scorer_fixture"}:
             raise ValueError("unsupported capture provenance")
         if (type(obs["repetition"]) is not int or obs["repetition"] < 0
@@ -528,7 +512,7 @@ def summarize(args):
                 "pairs": pairs})
     coverage = []
     for feature in FEATURES:
-        for mode in ("direct", "editing", "swarm"):
+        for mode in ("direct", "editing"):
             observations = [o for o in index.values()
                             if cases[o["case_id"]]["feature"] == feature and o["mode"] == mode]
             coverage.append({
@@ -559,9 +543,8 @@ def main():
     p.add_argument("--workspace", default=".")
     p = sub.add_parser("materialize")
     p.add_argument("split", choices=("development", "held_out", "independent_public"))
-    p.add_argument("mode", choices=("direct", "swarm", "editing"))
+    p.add_argument("mode", choices=("direct", "editing"))
     p.add_argument("destination")
-    p.add_argument("--subject-binary", help="absolute fresh approved workflow subject; not executed here")
     p.add_argument("--seed", type=int, default=20261007)
     p.add_argument("--repetitions", type=int, default=2)
     p = sub.add_parser("oracle-controls")

@@ -423,8 +423,7 @@ fn evaluate_tool_request(
             return Ok(EvaluateToolCallResponse {
                 decision: AgentDecision::Deny,
                 reason: Some(
-                    "the pinned workflow authorization profile is no longer available exactly"
-                        .to_string(),
+                    "the pinned authorization profile is no longer available exactly".to_string(),
                 ),
                 shell: None,
                 uncertain: false,
@@ -987,7 +986,7 @@ read = { "**" = "deny" }
     }
 
     #[test]
-    fn later_policy_changes_fail_closed_for_pinned_workflow_identity() {
+    fn later_policy_changes_fail_closed_for_pinned_identity() {
         let _guard = ENV_LOCK.lock().expect("env lock should not be poisoned");
         let root = unique_temp_dir();
         std::fs::create_dir_all(&root).expect("temp root should be created");
@@ -1058,7 +1057,7 @@ read = { "**" = "deny" }
         }
         assert_ne!(
             first.policy_digest_sha256, legacy_hex,
-            "a workflow pinned before symbolic semantics must require reauthorization"
+            "a profile pinned before symbolic semantics must require reauthorization"
         );
         std::fs::write(
             &config_path,
@@ -1635,58 +1634,6 @@ tools = { "filesystem.read" = true }
     }
 
     #[test]
-    fn workflow_coordination_defaults_allow_but_explicit_policy_still_wins() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        let root = unique_temp_dir();
-        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
-        let defaults = manifest_defaults().unwrap();
-        for tool in defaults.build_preauthorizations {
-            let mut request = EvaluateToolCallRequest {
-                client_profile: None,
-                claimed: false,
-                session_id: SessionId::new(),
-                agent_id: BUILD_AGENT.into(),
-                tool_name: tool.clone(),
-                operation: bcode_agent_profile::ToolPolicyOperation::Mutating,
-                aliases: Vec::new(),
-                requires_permission: true,
-                policy_profile: None,
-                cwd: Some("/tmp/project".into()),
-                effective_config_toml: Some(Box::new(String::new())),
-            };
-            assert_eq!(
-                evaluate_tool_request(&request).unwrap().decision,
-                AgentDecision::Allow
-            );
-            for (action, expected) in [("ask", AgentDecision::Ask), ("deny", AgentDecision::Deny)] {
-                request.effective_config_toml = Some(Box::new(format!(
-                    "[agent.build.permission.tools]\n\"{tool}\" = \"{action}\"\n"
-                )));
-                assert_eq!(evaluate_tool_request(&request).unwrap().decision, expected);
-            }
-            request.effective_config_toml = Some(Box::new(format!(
-                "[agent.build.tools]\n\"{tool}\" = false\n"
-            )));
-            assert_eq!(
-                evaluate_tool_request(&request).unwrap().decision,
-                AgentDecision::Deny
-            );
-            request.agent_id = PLAN_AGENT.into();
-            request.effective_config_toml = Some(Box::new(String::new()));
-            let plan = if defaults.plan_preauthorizations.contains(&tool) {
-                AgentDecision::Allow
-            } else {
-                AgentDecision::Deny
-            };
-            assert_eq!(
-                evaluate_tool_request(&request).unwrap().decision,
-                plan,
-                "{tool}"
-            );
-        }
-    }
-
-    #[test]
     fn a_profile_preauthorization_applies_only_to_its_profile_and_tools_and_yields_to_rules() {
         let _guard = ENV_LOCK.lock().unwrap();
         let root = unique_temp_dir();
@@ -1743,62 +1690,6 @@ tools = { "filesystem.read" = true }
                 expected,
                 "{config}"
             );
-        }
-    }
-
-    #[test]
-    fn contributor_evidence_is_selected_for_default_plan_and_build_and_disableable() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let root = unique_temp_dir();
-        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
-        let (config, tools_config) = policy_and_tools_from_effective_toml(Some("")).unwrap();
-        let name = "workflow.contributor_evidence";
-        let available = vec![bcode_tool::ToolDefinition {
-            name: name.into(),
-            description: "bounded contributor evidence".into(),
-            input_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
-        }];
-        for profile in [PLAN_AGENT, BUILD_AGENT] {
-            let mut agent = agent_config(&config, profile);
-            apply_tool_selection(&mut agent, &tools_config, &available);
-            assert!(active_tools_for(&agent).contains(&name.into()));
-            let disabled = bcode_config::ToolsConfig {
-                disabled: BTreeSet::from([name.into()]),
-                ..Default::default()
-            };
-            apply_tool_selection(&mut agent, &disabled, &available);
-            assert!(!active_tools_for(&agent).contains(&name.into()));
-        }
-    }
-
-    #[test]
-    fn coordination_tools_are_build_only_and_explicitly_disableable() {
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let root = unique_temp_dir();
-        let _state = StateGuard::set(&root.join("missing-permissions.toml"));
-        let (config, tools_config) = policy_and_tools_from_effective_toml(Some("")).unwrap();
-        let mut build = agent_config(&config, BUILD_AGENT);
-        let mut plan = agent_config(&config, PLAN_AGENT);
-        apply_tool_selection(&mut build, &tools_config, &[]);
-        apply_tool_selection(&mut plan, &tools_config, &[]);
-        assert!(active_tools_for(&plan).contains(&"workflow.execution_context".into()));
-        for tool in [
-            "workflow.stage_delegation",
-            "workflow.stage_task_group",
-            "workflow.publish_run_graph_edit",
-            "workflow.accept_run_graph_publication",
-        ] {
-            assert!(active_tools_for(&build).contains(&tool.into()));
-            assert!(!active_tools_for(&plan).contains(&tool.into()));
-        }
-        {
-            let tool = "workflow.stage_task_group";
-            let disabled = bcode_config::ToolsConfig {
-                disabled: BTreeSet::from([tool.into()]),
-                ..Default::default()
-            };
-            apply_tool_selection(&mut build, &disabled, &[]);
-            assert!(!active_tools_for(&build).contains(&tool.into()));
         }
     }
 

@@ -27,9 +27,6 @@ pub struct PluginServiceSummary {
     pub name: Option<String>,
     /// Optional description.
     pub description: Option<String>,
-    /// Plugin-owned workflow contributions.
-    #[serde(default)]
-    pub workflow_blocks: Vec<bcode_workflow::WorkflowBlockDefinition>,
 }
 
 /// Context hints and lifetime for one caller-owned invocation.

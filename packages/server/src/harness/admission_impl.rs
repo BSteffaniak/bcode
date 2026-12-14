@@ -24,9 +24,7 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
                 return Err(ManagedHarnessError::Unsupported);
             }
             let session_id = target(call)?;
-            let (cwd, workflow_hold) = self
-                .authorize_existing_call(caller, call, session_id)
-                .await?;
+            let cwd = self.authorize_existing_call(caller, session_id).await?;
             let state = self.store.state()?;
             let summary = state
                 .sessions
@@ -78,13 +76,9 @@ impl ManagedSessionAdmission for CanonicalManagedAdmission {
                     _ => ManagedHarnessError::Storage,
                 })?;
             drop(state);
-            drop(workflow_hold);
             // Recheck exact caller authority after canonical I/O; historical evidence never
             // transfers execution ownership or authorizes replay.
-            let (_, rechecked) = self
-                .authorize_existing_call(caller, call, session_id)
-                .await?;
-            drop(rechecked);
+            self.authorize_existing_call(caller, session_id).await?;
             match retained {
                 Some(bcode_session_models::ExternalHarnessClaim::Recorded(response)) => {
                     let response = response
@@ -187,8 +181,8 @@ impl CanonicalManagedAdmission {
                 return Err(ManagedHarnessError::Unsupported);
             }
             let session_id = target(call)?;
-            let (cwd, workflow_hold) = self
-                .authorize_existing_call(caller, call, session_id)
+            let cwd = self
+                .authorize_existing_call(caller, session_id)
                 .await.inspect_err(|_| { tracing::warn!(target: "bcode_server::harness", category = "retained_caller_authority", "managed admission rejected"); })?;
             let state = self.store.state()?;
             let summary = state
@@ -259,7 +253,6 @@ impl CanonicalManagedAdmission {
             // Acquire is mandatory here as well as at runtime: admission never converts a
             // foreign daemon binding into this daemon's authority merely by rewriting its ID.
             let _ownership = self.store.acquire(&owner).await.inspect_err(|_| { tracing::warn!(target: "bcode_server::harness", category = "retained_owner_acquire", "managed admission rejected"); })?;
-            drop(workflow_hold);
             Ok(owner)
         })
     }

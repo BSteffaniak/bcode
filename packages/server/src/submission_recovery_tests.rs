@@ -118,50 +118,6 @@ async fn exact_cancel_advances_blocked_fifo_without_activating_other_input() {
     state.request_shutdown();
 }
 
-#[tokio::test]
-async fn workflow_blocker_prohibits_prepare_and_cancel_without_mutation() {
-    let sessions = SessionManager::default();
-    let session = sessions
-        .create_session(None, std::env::current_dir().unwrap())
-        .await
-        .unwrap();
-    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
-    let record = pending(&state, session.id, "workflow", true).await;
-    assert_eq!(
-        status(&state, session.id).await.unwrap().blocker,
-        Some(SubmissionQueueBlocker::WorkflowAuthorityRequired)
-    );
-    assert!(
-        prepare(
-            &state,
-            session.id,
-            ClientId::new(),
-            record.receipt.submission_id.clone(),
-            record.receipt.accepted_event_sequence
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        cancel(
-            &state,
-            session.id,
-            record.receipt.submission_id.clone(),
-            record.receipt.accepted_event_sequence,
-            "forbidden".into()
-        )
-        .await
-        .is_err()
-    );
-    let preserved = state
-        .sessions
-        .submission(session.id, record.receipt.submission_id.clone())
-        .await
-        .unwrap();
-    drop(state);
-    assert_eq!(preserved, Some(record));
-}
-
 #[test]
 fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
     let directory = tempfile::tempdir().unwrap();
@@ -837,67 +793,6 @@ async fn interrupted_turn_can_be_explicitly_ended_without_replaying_tools_or_los
     assert_eq!(recovered.receipt, later.receipt);
     assert_eq!(recovered.submission, later.submission);
     assert_eq!(recovered.status, SubmissionStatus::Pending);
-}
-
-#[tokio::test]
-async fn interrupted_recovery_refuses_workflow_and_unrelated_work_without_mutation() {
-    for workflow in [false, true] {
-        let directory = tempfile::tempdir().unwrap();
-        let sessions = SessionManager::persistent(directory.path().join("sessions")).unwrap();
-        let session = sessions
-            .create_session(None, directory.path().to_owned())
-            .await
-            .unwrap();
-        let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
-        let first = pending(&state, session.id, "fenced", workflow).await;
-        state
-            .sessions
-            .activate_submission(session.id, first.receipt.submission_id)
-            .await
-            .unwrap();
-        state
-            .sessions
-            .append_event(
-                session.id,
-                SessionEventKind::RuntimeWorkStarted {
-                    work_id: bcode_session_models::WorkId::new("unrelated"),
-                    kind: bcode_session_models::RuntimeWorkKind::ModelTurn,
-                    label: "unrelated work".into(),
-                    parent_work_id: None,
-                    started_at_ms: Some(1),
-                    cancellable: true,
-                    tool_call_id: None,
-                    plugin_id: None,
-                    service_interface: None,
-                    operation: None,
-                },
-            )
-            .await
-            .unwrap();
-        let generation = state
-            .sessions
-            .current_session_generation(session.id)
-            .await
-            .unwrap();
-        let result = crate::submission_recovery::end_interrupted_turn(
-            &state,
-            session.id,
-            &first.submission.target.turn_id().0,
-        )
-        .await;
-        if workflow {
-            assert!(!result.unwrap());
-        } else {
-            assert!(result.is_err());
-        }
-        let observed_generation = state
-            .sessions
-            .current_session_generation(session.id)
-            .await
-            .unwrap();
-        drop(state);
-        assert_eq!(observed_generation, generation);
-    }
 }
 
 #[tokio::test]

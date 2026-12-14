@@ -36,10 +36,6 @@ name              = "bcode-sdk-simulation"
 path              = "src/bin/sdk_simulation.rs"
 required-features = ["testing"]
 
-[[example]]
-name              = "typed_workflow"
-required-features = ["testing"]
-
 [dependencies]
 bcode_agent_permissions = { workspace = true }
 bcode_agent_policy = { workspace = true }
@@ -65,7 +61,6 @@ bcode_provider_auth_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_search = { workspace = true, optional = true }
 bcode_tool = { workspace = true }
-bcode_workflow = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
 jsonschema = { workspace = true }
@@ -100,8 +95,6 @@ bcode_provider_auth        = { workspace = true }
 bcode_question_plugin      = { workspace = true, features = ["tui"] }
 bcode_server               = { workspace = true }
 bcode_shell_plugin         = { workspace = true, features = ["tui"] }
-bcode_workflow_store       = { workspace = true }
-bcode_workflow_view_models = { workspace = true }
 bmux_plugin_runtime        = { workspace = true }
 bmux_plugin_sdk            = { workspace = true }
 hex                        = { workspace = true }
@@ -371,12 +364,6 @@ static-bundled-tantivy-session-search-plugin = [
 static-bundled-web-search-plugin = [
     "bundled-plugins",
     "bcode_bundled_plugins/static-bundled-web-search-plugin",
-]
-static-bundled-workflow-plugin = [
-    "bundled-plugins",
-    "cli",
-    "bcode_bundled_plugins/static-bundled-workflow-plugin",
-    "bcode_cli/static-bundled-workflow-plugin",
 ]
 static-bundled-worktree-plugin = [
     "bundled-plugins",

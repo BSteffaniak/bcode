@@ -210,7 +210,6 @@ pub fn live_input(session: SessionId, event: &BcodeEvent) -> Option<LiveInput> {
         BcodeEvent::Session(_)
         | BcodeEvent::SessionLive(_)
         | BcodeEvent::RuntimeWork(_)
-        | BcodeEvent::Workflow(_)
         | BcodeEvent::SessionViewResyncRequired { .. }
         | BcodeEvent::SessionCatalogUpdated { .. }
         | BcodeEvent::ClientToolInvocation(_)

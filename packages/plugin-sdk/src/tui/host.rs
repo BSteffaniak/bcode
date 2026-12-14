@@ -5,13 +5,7 @@ pub(super) use retained_callbacks::RetainedCallbacks;
 use super::{
     PluginSessionViewSubscriptionRequest, PluginSessionViewUpdate,
     PluginStructuredGenerationRequest, PluginStructuredGenerationResult, PluginTuiHost,
-    PluginTuiHostError, PluginWorkflowAuthoringDraft, PluginWorkflowAuthoringEditResult,
-    PluginWorkflowAuthoringPublishResult, PluginWorkflowAuthoringRevision,
-    PluginWorkflowControlAction, PluginWorkflowControlResult, PluginWorkflowGeneratedCandidate,
-    PluginWorkflowGeneratedCandidateAcceptance, PluginWorkflowInspection, PluginWorkflowLookup,
-    PluginWorkflowPackageExportStartRequest, PluginWorkflowStartRequest,
-    PluginWorkflowStartResponse, PluginWorkflowSummary, PluginWorkflowTemplateInstantiationRequest,
-    PluginWorkflowTemplateStartRequest, SessionId,
+    PluginTuiHostError, SessionId,
 };
 use bmux_plugin_sdk::definition::PluginHostServices;
 use serde::{Deserialize, Serialize};
@@ -57,9 +51,6 @@ pub enum Request {
     CancelGeneration {
         generation: uuid::Uuid,
     },
-    WorkflowSchedulingPage {
-        request: bcode_workflow::WorkflowSchedulingPageRequest,
-    },
     ValidateJudgementSetup {
         selection: bcode_model::judgement::SetupSelection,
     },
@@ -71,30 +62,6 @@ pub enum Request {
         session_id: SessionId,
         query: bcode_session_models::SessionUsageQuery,
     },
-    WorkflowDelegationPreflight {
-        plugin_id: String,
-    },
-    StartWorkflow {
-        request: PluginWorkflowStartRequest,
-    },
-    AssociatedWorkflow {
-        lookup: PluginWorkflowLookup,
-    },
-    InspectAssociatedWorkflow {
-        lookup: PluginWorkflowLookup,
-        limit: usize,
-    },
-    ControlAssociatedWorkflow {
-        lookup: PluginWorkflowLookup,
-        action: PluginWorkflowControlAction,
-    },
-    WorkflowAuthoringCatalog {},
-    WorkflowLaunchCatalog {
-        request: bcode_workflow::WorkflowLaunchCatalogRequest,
-    },
-    WorkflowLaunchDetail {
-        request: bcode_workflow::WorkflowLaunchDetailRequest,
-    },
     PrepareFreshSession {
         existing: Option<SessionId>,
     },
@@ -103,63 +70,6 @@ pub enum Request {
     },
     GenerateStructuredOutput {
         request: PluginStructuredGenerationRequest,
-    },
-    AcceptGeneratedWorkflowCandidate {
-        candidate: PluginWorkflowGeneratedCandidate,
-    },
-    InstantiateWorkflowTemplate {
-        request: PluginWorkflowTemplateInstantiationRequest,
-    },
-    WorkflowAuthoringDraft {
-        workflow_id: String,
-        draft_id: String,
-    },
-    ForkWorkflowAuthoringRevision {
-        workflow_id: String,
-        revision: u64,
-        draft_id: String,
-        producer: bcode_workflow::WorkflowProducerProvenance,
-    },
-    WorkflowAuthoringRevision {
-        workflow_id: String,
-        revision: u64,
-    },
-    ApplyWorkflowAuthoringEdits {
-        workflow_id: String,
-        draft_id: String,
-        batch: bcode_workflow::WorkflowAuthoringEditBatch,
-        producer: bcode_workflow::WorkflowProducerProvenance,
-    },
-    ValidateWorkflowAuthoring {
-        document: bcode_workflow::WorkflowAuthoringDocument,
-    },
-    ApplyWorkflowSource {
-        source_format: bcode_workflow::WorkflowSourceFormat,
-        source: String,
-        draft_id: String,
-    },
-    PreviewWorkflowAuthoring {
-        document: bcode_workflow::WorkflowAuthoringDocument,
-        configuration: Option<serde_json::Value>,
-    },
-    PublishWorkflowAuthoringDraft {
-        workflow_id: String,
-        draft_id: String,
-        expected_generation: u64,
-        activate: bool,
-    },
-    StartAuthoredWorkflowRevision {
-        workflow_id: String,
-        revision: u64,
-        parent_session_id: SessionId,
-        workspace_snapshot: Option<String>,
-        configuration: Option<serde_json::Value>,
-    },
-    StartWorkflowPackageExport {
-        request: PluginWorkflowPackageExportStartRequest,
-    },
-    StartWorkflowTemplate {
-        request: PluginWorkflowTemplateStartRequest,
     },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,62 +89,15 @@ pub enum Response {
     GenerationStarted(Result<uuid::Uuid, PluginTuiHostError>),
     GenerationStatus(Result<Box<GenerationStatus>, PluginTuiHostError>),
     CancellationRequested(Result<(), PluginTuiHostError>),
-    WorkflowSchedulingPage(
-        Result<
-            Box<
-                bcode_workflow::WorkflowSchedulingPage<
-                    bcode_workflow_view_models::WorkflowSchedulingView,
-                >,
-            >,
-            PluginTuiHostError,
-        >,
-    ),
     ValidateJudgementSetup(Result<bool, PluginTuiHostError>),
     JudgementSetup(Result<Box<bcode_model::judgement::SetupCatalog>, PluginTuiHostError>),
     UsageReport(Result<Box<bcode_usage_models::UsageReport>, PluginTuiHostError>),
     CollectUsage(Result<Box<bcode_session_models::SessionUsagePage>, PluginTuiHostError>),
-    WorkflowDelegationPreflight(
-        Result<Box<bcode_workflow::WorkflowDelegationPreflight>, PluginTuiHostError>,
-    ),
-    StartWorkflow(Result<Box<PluginWorkflowStartResponse>, PluginTuiHostError>),
-    AssociatedWorkflow(Result<Box<Option<PluginWorkflowSummary>>, PluginTuiHostError>),
-    InspectAssociatedWorkflow(Result<Box<Option<PluginWorkflowInspection>>, PluginTuiHostError>),
-    ControlAssociatedWorkflow(Result<Box<PluginWorkflowControlResult>, PluginTuiHostError>),
-    WorkflowAuthoringCatalog(
-        Result<Box<bcode_workflow::WorkflowAuthoringCatalogSnapshot>, PluginTuiHostError>,
-    ),
-    WorkflowLaunchCatalog(
-        Result<Box<bcode_workflow::WorkflowLaunchCatalogPage>, PluginTuiHostError>,
-    ),
-    WorkflowLaunchDetail(Result<Box<bcode_workflow::WorkflowLaunchDetail>, PluginTuiHostError>),
     PrepareFreshSession(Result<SessionId, PluginTuiHostError>),
     SessionWorkingDocument(
         Result<Box<Option<bcode_session_models::SessionWorkingDocument>>, PluginTuiHostError>,
     ),
     GenerateStructuredOutput(Result<Box<PluginStructuredGenerationResult>, PluginTuiHostError>),
-    AcceptGeneratedWorkflowCandidate(
-        Result<Box<PluginWorkflowGeneratedCandidateAcceptance>, PluginTuiHostError>,
-    ),
-    InstantiateWorkflowTemplate(Result<Box<PluginWorkflowAuthoringDraft>, PluginTuiHostError>),
-    WorkflowAuthoringDraft(Result<Box<Option<PluginWorkflowAuthoringDraft>>, PluginTuiHostError>),
-    ForkWorkflowAuthoringRevision(Result<Box<PluginWorkflowAuthoringDraft>, PluginTuiHostError>),
-    WorkflowAuthoringRevision(
-        Result<Box<Option<PluginWorkflowAuthoringRevision>>, PluginTuiHostError>,
-    ),
-    ApplyWorkflowAuthoringEdits(Result<Box<PluginWorkflowAuthoringEditResult>, PluginTuiHostError>),
-    ValidateWorkflowAuthoring(
-        Result<Box<bcode_workflow::WorkflowValidationReport>, PluginTuiHostError>,
-    ),
-    ApplyWorkflowSource(Result<Box<bcode_workflow::WorkflowSourceApplyResult>, PluginTuiHostError>),
-    PreviewWorkflowAuthoring(
-        Result<Box<bcode_workflow::WorkflowCompilationPreview>, PluginTuiHostError>,
-    ),
-    PublishWorkflowAuthoringDraft(
-        Result<Box<PluginWorkflowAuthoringPublishResult>, PluginTuiHostError>,
-    ),
-    StartAuthoredWorkflowRevision(Result<Box<PluginWorkflowStartResponse>, PluginTuiHostError>),
-    StartWorkflowPackageExport(Result<Box<PluginWorkflowStartResponse>, PluginTuiHostError>),
-    StartWorkflowTemplate(Result<Box<PluginWorkflowStartResponse>, PluginTuiHostError>),
 }
 /// One bounded observation of host-owned generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,9 +120,6 @@ pub async fn dispatch(host: &dyn PluginTuiHost, request: Request) -> Response {
         Request::StartGeneration { .. } => Response::GenerationStarted(Err(protocol_error())),
         Request::PollGeneration { .. } => Response::GenerationStatus(Err(protocol_error())),
         Request::CancelGeneration { .. } => Response::CancellationRequested(Err(protocol_error())),
-        Request::WorkflowSchedulingPage { request } => Response::WorkflowSchedulingPage(
-            host.workflow_scheduling_page(request).await.map(Box::new),
-        ),
         Request::ValidateJudgementSetup { selection } => {
             Response::ValidateJudgementSetup(host.validate_judgement_setup(selection).await)
         }
@@ -272,42 +132,6 @@ pub async fn dispatch(host: &dyn PluginTuiHost, request: Request) -> Response {
         Request::CollectUsage { session_id, query } => {
             Response::CollectUsage(host.collect_usage(session_id, query).await.map(Box::new))
         }
-        Request::WorkflowDelegationPreflight { plugin_id } => {
-            Response::WorkflowDelegationPreflight(
-                host.workflow_delegation_preflight(plugin_id)
-                    .await
-                    .map(Box::new),
-            )
-        }
-        Request::StartWorkflow { request } => {
-            Response::StartWorkflow(host.start_workflow(request).await.map(Box::new))
-        }
-        Request::AssociatedWorkflow { lookup } => {
-            Response::AssociatedWorkflow(host.associated_workflow(lookup).await.map(Box::new))
-        }
-        Request::InspectAssociatedWorkflow { lookup, limit } => {
-            Response::InspectAssociatedWorkflow(
-                host.inspect_associated_workflow(lookup, limit)
-                    .await
-                    .map(Box::new),
-            )
-        }
-        Request::ControlAssociatedWorkflow { lookup, action } => {
-            Response::ControlAssociatedWorkflow(
-                host.control_associated_workflow(lookup, action)
-                    .await
-                    .map(Box::new),
-            )
-        }
-        Request::WorkflowAuthoringCatalog {} => Response::WorkflowAuthoringCatalog(
-            host.workflow_authoring_catalog().await.map(Box::new),
-        ),
-        Request::WorkflowLaunchCatalog { request } => Response::WorkflowLaunchCatalog(
-            host.workflow_launch_catalog(request).await.map(Box::new),
-        ),
-        Request::WorkflowLaunchDetail { request } => {
-            Response::WorkflowLaunchDetail(host.workflow_launch_detail(request).await.map(Box::new))
-        }
         Request::PrepareFreshSession { existing } => {
             Response::PrepareFreshSession(host.prepare_fresh_session(existing).await)
         }
@@ -317,131 +141,9 @@ pub async fn dispatch(host: &dyn PluginTuiHost, request: Request) -> Response {
         Request::GenerateStructuredOutput { request } => Response::GenerateStructuredOutput(
             host.generate_structured_output(request).await.map(Box::new),
         ),
-        request => dispatch_authoring(host, request).await,
     }
 }
 
-async fn dispatch_authoring(host: &dyn PluginTuiHost, request: Request) -> Response {
-    match request {
-        Request::AcceptGeneratedWorkflowCandidate { candidate } => {
-            Response::AcceptGeneratedWorkflowCandidate(
-                host.accept_generated_workflow_candidate(candidate)
-                    .await
-                    .map(Box::new),
-            )
-        }
-        Request::InstantiateWorkflowTemplate { request } => Response::InstantiateWorkflowTemplate(
-            host.instantiate_workflow_template(request)
-                .await
-                .map(Box::new),
-        ),
-        Request::WorkflowAuthoringDraft {
-            workflow_id,
-            draft_id,
-        } => Response::WorkflowAuthoringDraft(
-            host.workflow_authoring_draft(workflow_id, draft_id)
-                .await
-                .map(Box::new),
-        ),
-        Request::ForkWorkflowAuthoringRevision {
-            workflow_id,
-            revision,
-            draft_id,
-            producer,
-        } => Response::ForkWorkflowAuthoringRevision(
-            host.fork_workflow_authoring_revision(workflow_id, revision, draft_id, producer)
-                .await
-                .map(Box::new),
-        ),
-        Request::WorkflowAuthoringRevision {
-            workflow_id,
-            revision,
-        } => Response::WorkflowAuthoringRevision(
-            host.workflow_authoring_revision(workflow_id, revision)
-                .await
-                .map(Box::new),
-        ),
-        Request::ApplyWorkflowAuthoringEdits {
-            workflow_id,
-            draft_id,
-            batch,
-            producer,
-        } => Response::ApplyWorkflowAuthoringEdits(
-            host.apply_workflow_authoring_edits(workflow_id, draft_id, batch, producer)
-                .await
-                .map(Box::new),
-        ),
-        Request::ValidateWorkflowAuthoring { document } => Response::ValidateWorkflowAuthoring(
-            host.validate_workflow_authoring(document)
-                .await
-                .map(Box::new),
-        ),
-        Request::ApplyWorkflowSource {
-            source_format,
-            source,
-            draft_id,
-        } => Response::ApplyWorkflowSource(
-            host.apply_workflow_source(source_format, source, draft_id)
-                .await
-                .map(Box::new),
-        ),
-        Request::PreviewWorkflowAuthoring {
-            document,
-            configuration,
-        } => Response::PreviewWorkflowAuthoring(
-            host.preview_workflow_authoring(document, configuration)
-                .await
-                .map(Box::new),
-        ),
-        request => dispatch_publication(host, request).await,
-    }
-}
-
-async fn dispatch_publication(host: &dyn PluginTuiHost, request: Request) -> Response {
-    match request {
-        Request::PublishWorkflowAuthoringDraft {
-            workflow_id,
-            draft_id,
-            expected_generation,
-            activate,
-        } => Response::PublishWorkflowAuthoringDraft(
-            host.publish_workflow_authoring_draft(
-                workflow_id,
-                draft_id,
-                expected_generation,
-                activate,
-            )
-            .await
-            .map(Box::new),
-        ),
-        Request::StartAuthoredWorkflowRevision {
-            workflow_id,
-            revision,
-            parent_session_id,
-            workspace_snapshot,
-            configuration,
-        } => Response::StartAuthoredWorkflowRevision(
-            host.start_authored_workflow_revision(
-                workflow_id,
-                revision,
-                parent_session_id,
-                workspace_snapshot,
-                configuration,
-            )
-            .await
-            .map(Box::new),
-        ),
-        Request::StartWorkflowPackageExport { request } => Response::StartWorkflowPackageExport(
-            host.start_workflow_package_export(request)
-                .await
-                .map(Box::new),
-        ),
-        Request::StartWorkflowTemplate { request } => Response::StartWorkflowTemplate(
-            host.start_workflow_template(request).await.map(Box::new),
-        ),
-        _ => Response::Closed(Err(protocol_error())),
-    }
-}
 #[derive(Clone)]
 pub(super) struct RemoteHost {
     pub services: PluginHostServices,

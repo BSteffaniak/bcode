@@ -94,43 +94,15 @@ impl Grant {
     async fn check(
         &self,
         state: &Arc<ServerState>,
-    ) -> BridgeResult<(
-        bcode_session::SessionOwnershipGuard,
-        Option<crate::workflow_operations::AuthorityGuard>,
-    )> {
+    ) -> BridgeResult<bcode_session::SessionOwnershipGuard> {
         if self.cancellation.is_cancelled() || state.shutdown_requested.load(Ordering::SeqCst) {
             grant_rejected("cancelled_or_shutdown");
             return Err(());
         }
-        let workflow_guard = match &self.caller {
-            ManagedCaller::Client(client) => {
-                self.check_bootstrap(state, *client).await?;
-                None
-            }
-            ManagedCaller::Workflow {
-                run_id,
-                dispatch_identity,
-                session_id,
-                plugin_id,
-            } => {
-                if *session_id != self.owner.session_id {
-                    return Err(());
-                }
-                Some(
-                    crate::harness_workflow::authorize_call(
-                        state,
-                        run_id,
-                        dispatch_identity,
-                        *session_id,
-                        plugin_id,
-                        &self.call,
-                    )
-                    .await
-                    .map_err(|_| ())?,
-                )
-            }
+        match &self.caller {
+            ManagedCaller::Client(client) => self.check_bootstrap(state, *client).await?,
             ManagedCaller::Invocation { .. } => return Err(()),
-        };
+        }
         let hold = self.check_owner(state).await?;
         bridge_stage("grant_workspace_start");
         let directory = state
@@ -148,7 +120,7 @@ impl Grant {
         }
         // A session-derived profile is live authority, not a permanent grant. In particular,
         // switching build to plan must invalidate a retained queue and any pending approval.
-        // Explicit execution profiles remain pinned by the admitted turn/workflow ceiling.
+        // Explicit execution profiles remain pinned by the admitted turn ceiling.
         if self.ceiling.agent_profile.is_none() {
             let selected = state
                 .sessions
@@ -169,7 +141,7 @@ impl Grant {
             return Err(());
         }
         bridge_stage("grant_workspace_done");
-        Ok((hold, workflow_guard))
+        Ok(hold)
     }
 
     async fn check_owner(
@@ -431,26 +403,6 @@ pub(super) async fn build_bridged_tool_advertisements(
     };
     let ceiling = match caller {
         ManagedCaller::Client(_) => TurnExecutionOptions::default(),
-        ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id,
-            plugin_id,
-        } => {
-            let Ok(ceiling) = crate::harness_workflow::managed_tool_ceiling(
-                state,
-                run_id,
-                dispatch_identity,
-                *session_id,
-                plugin_id,
-                call,
-            )
-            .await
-            else {
-                return Vec::new();
-            };
-            ceiling
-        }
         ManagedCaller::Invocation { .. } => return Vec::new(),
     };
     let agent_id = ceiling
@@ -507,7 +459,9 @@ async fn bootstrap_hash(state: &ServerState, client: ClientId) -> BridgeResult<S
     hash_value(&serde_json::to_value(context).map_err(|_| ())?)
 }
 fn hash_value(value: &serde_json::Value) -> BridgeResult<String> {
-    bcode_workflow::workflow_canonical_value_sha256(value).map_err(|_| ())
+    use sha2::Digest as _;
+    let encoded = serde_json::to_vec(value).map_err(|_| ())?;
+    Ok(hex::encode(sha2::Sha256::digest(encoded)))
 }
 
 struct RetainedPreparation {
@@ -542,10 +496,8 @@ impl ManagedToolBridge {
     /// Issue a live endpoint under the already host-admitted execution policy ceiling.
     /// `caller`, `ceiling` and cancellation must come from the daemon's authenticated admission,
     /// not the request payload. Client callers may carry session-scoped `Bypass` (narrowed at once
-    /// if the session steps out via `cancellation.revoke_bypass()`); workflow and invocation callers
-    /// never receive bypass. Exact workflow lineage is checked by
-    /// `harness_workflow::authorize_call` at issuance and again after approval. Invocation
-    /// parentage is not accepted as bootstrap authority.
+    /// if the session steps out via `cancellation.revoke_bypass()`); invocation callers never
+    /// receive bypass. Invocation parentage is not accepted as bootstrap authority.
     /// # Errors
     /// Rejects missing bootstrap, stale owners, wrong producer, unsupported policy and receipt mismatch.
     pub async fn issue(
@@ -573,9 +525,6 @@ impl ManagedToolBridge {
                 ManagedCaller::Client(_),
                 bcode_session_models::TurnPermissionMode::Enforce
                     | bcode_session_models::TurnPermissionMode::Bypass
-            ) | (
-                ManagedCaller::Workflow { .. },
-                bcode_session_models::TurnPermissionMode::Enforce
             )
         );
         if !permission_mode_allowed {

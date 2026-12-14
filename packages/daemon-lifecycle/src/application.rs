@@ -78,8 +78,6 @@ pub struct RuntimeStatus {
     pub selected_model_id: Option<String>,
     /// Why idle shutdown is deferred.
     pub idle_shutdown_blocker: Option<String>,
-    /// Why the optional workflow domain is unavailable.
-    pub workflow_unavailable_reason: Option<String>,
 }
 
 /// Explicit existing shutdown policy; force is not inferred from missing input.

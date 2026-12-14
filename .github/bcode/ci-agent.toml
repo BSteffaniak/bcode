@@ -1,12 +1,5 @@
 # Trusted maintainer CI policy. This is not an OS sandbox.
 [agent.build.tools]
-"workflow.stage_delegation" = false
-"workflow.stage_task_group" = false
-"workflow.stage_agent_task" = false
-"workflow.stage_prompt_task" = false
-"workflow.stage_run_graph_edit" = false
-"workflow.publish_run_graph_edit" = false
-"workflow.accept_run_graph_publication" = false
 "question" = false
 "ask" = false
 [agent.build.permission]

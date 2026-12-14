@@ -1838,7 +1838,6 @@ mod tests {
                 false,
                 &[],
                 shutdown.clone(),
-                None,
             ));
             let probe = async {
                 let response = client

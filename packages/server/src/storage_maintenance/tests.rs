@@ -542,7 +542,6 @@ async fn constructed_server_starts_storage_worker_and_releases_registration() {
             false,
             &[],
             shutdown,
-            None,
         )
         .await
     });

@@ -270,27 +270,17 @@ class DatasetTests(unittest.TestCase):
         orders = [e["arm"] for e in schedules[0]["entries"]]
         self.assertNotEqual(orders[:14], orders[14:28])
 
-    def test_direct_swarm_supported_executor_configs(self):
+    def test_direct_supported_executor_configs(self):
         import tomllib
         root = Path(tempfile.mkdtemp(prefix="judgement-executor-calibration-"))
-        for mode in ("direct", "swarm"):
-            args = SimpleNamespace(split="held_out", mode=mode,
-                                   destination=str(root / mode), subject_binary=None,
-                                   repetitions=1, seed=9)
-            if mode == "swarm":
-                with self.assertRaises(ValueError):
-                    b.materialize(args)
-                self.assertFalse(Path(args.destination).exists())
-                # Structural offline validation only; never execute the test subject.
-                args.subject_binary = str(Path(__file__).resolve())
-            with contextlib.redirect_stdout(io.StringIO()):
-                b.materialize(args)
-            for manifest in Path(args.destination).glob("*/suite.toml"):
-                suite = tomllib.loads(manifest.read_text())
-                for variant in suite["variants"]:
-                    self.assertEqual(variant["executor"], "workflow" if mode == "swarm" else "agent")
-                    if mode == "swarm":
-                        self.assertEqual(variant["metadata"]["workflow"]["concurrency"], 1)
+        args = SimpleNamespace(split="held_out", mode="direct",
+                               destination=str(root / "direct"), repetitions=1, seed=9)
+        with contextlib.redirect_stdout(io.StringIO()):
+            b.materialize(args)
+        for manifest in Path(args.destination).glob("*/suite.toml"):
+            suite = tomllib.loads(manifest.read_text())
+            for variant in suite["variants"]:
+                self.assertEqual(variant["executor"], "agent")
 
     def test_runnable_offline_controls(self):
         import subprocess
@@ -329,7 +319,7 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(report["observed_arms"], 0)
         self.assertTrue(all(c["accuracy_delta"] is None for c in report["comparisons"]))
         self.assertFalse(report["promotion_eligible"])
-        self.assertEqual(len(report["coverage"]), len(b.FEATURES) * 3)
+        self.assertEqual(len(report["coverage"]), len(b.FEATURES) * 2)
         self.assertTrue(all(c["scheduled_attempts"] is None and c["missing_attempts"] is None
                             and c["normal_path_gate"] == "unknown" for c in report["coverage"]))
 

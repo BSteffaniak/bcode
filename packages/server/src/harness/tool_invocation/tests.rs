@@ -640,23 +640,6 @@ async fn queue_service_is_not_a_public_or_invocation_routing_capability() {
 }
 
 #[tokio::test]
-async fn nonexistent_workflow_receipt_cannot_bootstrap_a_queue() {
-    let (_root, state, _, call) = fixture().await;
-    assert!(
-        crate::harness_workflow::managed_tool_ceiling(
-            &state,
-            "unregistered-run",
-            "native-supplied-dispatch",
-            call.session_id.unwrap(),
-            "bcode.harness",
-            &call,
-        )
-        .await
-        .is_err()
-    );
-}
-
-#[tokio::test]
 async fn preparation_capacity_is_active_pressure_not_a_session_lifetime_limit() {
     let (_root, state, caller, call) = fixture().await;
     let mut bridge = bridge(state, caller, call).await;
@@ -1190,7 +1173,7 @@ async fn prepare_and_invoke_write(
 }
 
 #[tokio::test]
-async fn session_scoped_bypass_allows_client_tool_calls_narrows_immediately_and_blocks_workflows() {
+async fn session_scoped_bypass_allows_client_tool_calls_and_narrows_immediately() {
     let (root, state, caller, call) = covered_fixture_with_agents().await;
     let session = call.session_id.unwrap();
 
@@ -1199,26 +1182,7 @@ async fn session_scoped_bypass_allows_client_tool_calls_narrows_immediately_and_
             .unwrap();
     state.session_configs.lock().await.insert(session, cfg);
 
-    // Workflow caller must never be issued Bypass; AlwaysAsk is rejected for all callers.
-    assert!(
-        ManagedToolBridge::issue(
-            Arc::clone(&state),
-            ManagedCaller::Workflow {
-                run_id: "run-1".into(),
-                dispatch_identity: "dispatch-1".into(),
-                session_id: session,
-                plugin_id: call.harness.instance.plugin_id.clone(),
-            },
-            clone_call(&call),
-            TurnExecutionOptions {
-                permission_mode: bcode_session_models::TurnPermissionMode::Bypass,
-                ..Default::default()
-            },
-            Arc::new(TurnCancelState::default()),
-        )
-        .await
-        .is_err()
-    );
+    // AlwaysAsk is rejected for every caller.
     assert!(
         ManagedToolBridge::issue(
             Arc::clone(&state),

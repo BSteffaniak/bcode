@@ -15,11 +15,8 @@ use bcode_client::xray::XrayClient;
 use bcode_xray_models::{XRAY_SCHEMA_VERSION, XrayFinalization, XrayObserveRequest};
 use serde::Serialize;
 
-mod budget;
-mod execution_consumer;
-mod segmented;
-pub use execution_consumer::ExecutionCapture;
 mod controller_consumer;
+mod segmented;
 mod session_capture;
 pub use segmented::{
     CaptureLimits, EvalXrayAggregate, EvalXrayAggregation, EvalXraySegment,

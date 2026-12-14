@@ -196,17 +196,6 @@ async fn dispatch_checkpoint(
     ) {
         return Ok(true);
     }
-    let _workflow_authority =
-        if let Some(correlation) = &record.submission.admission.execution.correlation {
-            let Some(authority) =
-                current_workflow_submission_authority(state, &correlation.execution_id).await?
-            else {
-                return Ok(true);
-            };
-            Some(authority)
-        } else {
-            None
-        };
     // Reuse exact execution descriptor verification, never the replacement daemon's defaults.
     // Checkpoint recovery may restore an activated submission, but ordinary queue recovery
     // must never reinterpret activation as permission to retry a turn.

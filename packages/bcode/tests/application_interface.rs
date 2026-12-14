@@ -257,42 +257,6 @@ async fn verify_canonical_changes<A>(
     feature = "static-bundled-fake-provider-plugin",
     feature = "static-bundled-default-agents-plugin"
 ))]
-async fn execution_consumer<A>(application: &A, directory: &Path)
-where
-    A: SessionApplication + SessionObservationApplication,
-    A::Observation: SessionObservationStream<Snapshot = SemanticSnapshot>,
-{
-    let session = application
-        .create_session(CreateSessionRequest {
-            origin: None,
-            name: Some("offline execution".to_owned()),
-            working_directory: directory.to_path_buf(),
-        })
-        .await
-        .unwrap();
-    application
-        .set_session_model(
-            session.id,
-            Some("bcode.fake-provider".to_owned()),
-            "fake-echo".to_owned(),
-        )
-        .await
-        .unwrap();
-    application
-        .set_session_agent(session.id, "build".to_owned())
-        .await
-        .unwrap();
-    // Close and drop are tested while a real accepted turn is active, not merely while idle.
-    // A third turn tests explicit cancellation and its distinct authoritative outcome.
-    for mode in 0..3 {
-        exercise_observation_lifetime(application, session.id, mode).await;
-    }
-}
-
-#[cfg(all(
-    feature = "static-bundled-fake-provider-plugin",
-    feature = "static-bundled-default-agents-plugin"
-))]
 async fn exercise_observation_lifetime<A>(application: &A, session_id: SessionId, mode: u8)
 where
     A: SessionApplication + SessionObservationApplication,
@@ -481,66 +445,6 @@ async fn host_fixture(fake_provider: bool) {
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let signal = shutdown.clone();
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    let ready: bcode_server::EmbeddedWorkflowReady = Box::new(move |application| {
-        Box::pin(async move {
-            let session = application.session_application();
-            {
-                use bcode_plugin_sdk::interaction_application::InteractionControllerError;
-                let probe = session
-                    .create_session(CreateSessionRequest {
-                        origin: None,
-                        name: Some("explicit interaction consumer".into()),
-                        working_directory: directory.clone(),
-                    })
-                    .await
-                    .unwrap();
-                let interactions = application.interaction_application();
-                assert_eq!(
-                    interactions.pending_exchanges(probe.id).await,
-                    Err(InteractionControllerError::Unauthorized)
-                );
-                assert_eq!(
-                    application
-                        .register_interaction_consumer(std::collections::BTreeSet::from([99]))
-                        .await,
-                    Err(InteractionControllerError::Unsupported)
-                );
-                assert_eq!(
-                    interactions.pending_exchanges(probe.id).await,
-                    Err(InteractionControllerError::Unauthorized)
-                );
-                application
-                    .register_interaction_consumer(std::collections::BTreeSet::from([1]))
-                    .await
-                    .unwrap();
-                assert!(
-                    interactions
-                        .pending_exchanges(probe.id)
-                        .await
-                        .unwrap()
-                        .is_empty()
-                );
-            }
-            Box::pin(lifecycle_consumer(&session, &directory, &next_directory)).await;
-            #[cfg(all(
-                feature = "static-bundled-fake-provider-plugin",
-                feature = "static-bundled-default-agents-plugin"
-            ))]
-            if fake_provider {
-                execution_consumer(&session, &directory).await;
-                spawning_consumer(&session, &directory).await;
-                #[cfg(feature = "static-bundled-question-plugin")]
-                direct_question_consumer(
-                    &session,
-                    &application.interaction_application(),
-                    &directory,
-                )
-                .await;
-            }
-            sender.send(()).unwrap();
-            signal.cancel();
-        })
-    });
     bcode_server::run_embedded_with_workflow_application(
         bcode_ipc::IpcEndpoint::unix_socket(
             std::env::current_dir().unwrap().join("application.sock"),

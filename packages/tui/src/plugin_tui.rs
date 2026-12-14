@@ -3118,7 +3118,7 @@ library = "libcomposer_fixture.dylib"
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn actual_product_host_bridge_preserves_redraw_catalog_and_application_failures() {
+    async fn actual_product_host_bridge_preserves_redraw_and_application_failures() {
         use bcode_plugin_sdk::tui::{PluginTuiHost, PluginTuiHostError, host};
         let directory = tempfile::tempdir().unwrap();
         let endpoint = bcode_ipc::IpcEndpoint::unix_socket(directory.path().join("absent.sock"));
@@ -3141,22 +3141,7 @@ library = "libcomposer_fixture.dylib"
             .activation_scope()
             .unwrap();
         let services = super::host::services(retained, scope).unwrap();
-        let requests = [
-            host::Request::Redraw {},
-            host::Request::JudgementSetup {},
-            host::Request::WorkflowAuthoringCatalog {},
-            host::Request::WorkflowDelegationPreflight {
-                plugin_id: "probe.selected".to_owned(),
-            },
-            host::Request::WorkflowAuthoringDraft {
-                workflow_id: "probe".to_owned(),
-                draft_id: "draft".to_owned(),
-            },
-            host::Request::WorkflowAuthoringRevision {
-                workflow_id: "probe".to_owned(),
-                revision: 1,
-            },
-        ];
+        let requests = [host::Request::Redraw {}, host::Request::JudgementSetup {}];
         for request in requests {
             let expected = serde_json::to_value(&request).unwrap()["operation"].clone();
             let bytes = tokio::time::timeout(
@@ -3175,14 +3160,7 @@ library = "libcomposer_fixture.dylib"
             let response: host::Response = serde_json::from_slice(&bytes).unwrap();
             match response {
                 host::Response::Redrawn => assert!(redraw.take()),
-                host::Response::JudgementSetup(Err(PluginTuiHostError::Internal(_)))
-                | host::Response::WorkflowAuthoringCatalog(Err(PluginTuiHostError::Internal(_)))
-                | host::Response::WorkflowDelegationPreflight(Err(PluginTuiHostError::Internal(
-                    _,
-                )))
-                | host::Response::WorkflowAuthoringDraft(Err(PluginTuiHostError::Internal(_)))
-                | host::Response::WorkflowAuthoringRevision(Err(PluginTuiHostError::Internal(_))) =>
-                    {}
+                host::Response::JudgementSetup(Err(PluginTuiHostError::Internal(_))) => {}
                 other => panic!("actual application callback {expected} returned {other:?}"),
             }
         }
@@ -4828,13 +4806,11 @@ library = "libcomposer_fixture.dylib"
             panic!("hello lookup does not spawn blocking work");
         }
         fn request_redraw(&self) {}
-        fn associated_workflow(
+        fn session_working_document(
             &self,
-            lookup: bcode_plugin_sdk::tui::PluginWorkflowLookup,
-        ) -> bcode_plugin_sdk::tui::PluginWorkflowLookupFuture {
-            assert_eq!(lookup.owner_plugin_id, "example.hello");
-            assert_eq!(lookup.workflow_kind, "hello.probe");
-            assert_eq!(lookup.scope_key, "parity");
+            request: bcode_session_models::SessionWorkingDocumentRequest,
+        ) -> bcode_plugin_sdk::tui::PluginWorkingDocumentFuture {
+            assert_eq!(request.scope_id, "parity");
             self.lookups.fetch_add(1, Ordering::AcqRel);
             let denied = self.denied;
             let started = self.started.clone();

@@ -401,20 +401,7 @@ impl SessionDurableInteractionStore {
             .as_ref()
             .ok_or(InteractionControllerError::Unauthorized)?
             .validate(session_id, &key)?;
-        let execution = self.execution(session_id).await?;
-        let fence = if let Some(provenance) = execution {
-            let authority = self.verify_workflow(session_id, &provenance)?;
-            Some(
-                self.state
-                    .workflow_store
-                    .lock()
-                    .map_err(|_| InteractionControllerError::Unavailable)?
-                    .execution_fence(&provenance.run_id, &authority)
-                    .map_err(|_| InteractionControllerError::Unauthorized)?,
-            )
-        } else {
-            None
-        };
+        self.execution(session_id).await?;
         let completion =
             committed_completion_for_invocation(&self.state, session_id, &key.invocation_id)
                 .await?
@@ -424,87 +411,25 @@ impl SessionDurableInteractionStore {
         {
             return Err(InteractionControllerError::InvalidContract);
         }
-        if let Some(fence) = &fence {
-            fence
-                .validate()
-                .map_err(|_| InteractionControllerError::Unauthorized)?;
-        }
         self.recovered
             .as_ref()
             .ok_or(InteractionControllerError::Unauthorized)?
             .validate(session_id, &key)?;
-        drop(fence);
         Ok(completion)
     }
 
-    async fn execution(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<bcode_session_models::ExecutionSessionProvenance>, InteractionControllerError>
-    {
+    /// Execution-owned sessions have no verifiable owner here; only ordinary sessions qualify.
+    async fn execution(&self, session_id: SessionId) -> Result<(), InteractionControllerError> {
         let summary = self
             .state
             .sessions
             .session_summary(session_id)
             .await
             .map_err(|_| InteractionControllerError::Unavailable)?;
-        let Some(execution) = summary.execution else {
-            return Ok(None);
-        };
-        let provenance = execution.provenance;
-        if provenance.version != bcode_session_models::EXECUTION_SESSION_PROVENANCE_VERSION
-            || provenance.owner != "bcode.workflow"
-        {
+        if summary.execution.is_some() {
             return Err(InteractionControllerError::Unauthorized);
         }
-        self.verify_workflow(session_id, &provenance)?;
-        Ok(Some(provenance))
-    }
-
-    // No claim, transfer, or fallback: only the exact already-owned run is admissible.
-    fn verify_workflow(
-        &self,
-        session_id: SessionId,
-        provenance: &bcode_session_models::ExecutionSessionProvenance,
-    ) -> Result<bcode_workflow_store::WorkflowExecutionAuthority, InteractionControllerError> {
-        let activation = provenance
-            .activation_id
-            .as_deref()
-            .ok_or(InteractionControllerError::Unauthorized)?;
-        let store = self
-            .state
-            .workflow_store
-            .lock()
-            .map_err(|_| InteractionControllerError::Unavailable)?;
-        let link = store
-            .execution_session_link(
-                &provenance.run_id,
-                &provenance.node_id,
-                activation,
-                provenance.attempt,
-            )
-            .map_err(|_| InteractionControllerError::Unavailable)?
-            .ok_or(InteractionControllerError::Unauthorized)?;
-        if link.session_id != session_id.to_string()
-            || Some(link.workspace_snapshot.as_str()) != provenance.workspace_snapshot.as_deref()
-        {
-            return Err(InteractionControllerError::Unauthorized);
-        }
-        let authority = store
-            .execution_authority(&provenance.run_id)
-            .map_err(|_| InteractionControllerError::Unavailable)?
-            .ok_or(InteractionControllerError::Unauthorized)?;
-        if authority.daemon_instance_id != self.state.daemon_status.instance_id
-            || authority.target_artifact_id
-                != crate::workflow_operations::current_artifact_id(&self.state)
-        {
-            return Err(InteractionControllerError::Unauthorized);
-        }
-        store
-            .verify_execution_authority(&provenance.run_id, &authority)
-            .map_err(|_| InteractionControllerError::Unauthorized)?;
-        drop(store);
-        Ok(authority)
+        Ok(())
     }
 
     async fn admit_source(
@@ -680,7 +605,6 @@ struct InteractionCommitGuard {
     recovered: Option<std::sync::Arc<RecoveredTurnBinding>>,
     recovered_commit: Option<tokio::sync::OwnedMutexGuard<()>>,
     turn_id: String,
-    workflow: Option<bcode_workflow_store::WorkflowExecutionFence>,
 }
 
 impl bcode_session::DurableInteractionCommitGuard for InteractionCommitGuard {
@@ -702,9 +626,6 @@ impl bcode_session::DurableInteractionCommitGuard for InteractionCommitGuard {
                     && binding.key.turn_id == self.turn_id
                     && !binding.revoked.load(std::sync::atomic::Ordering::SeqCst) => {}
             _ => return Err(denied()),
-        }
-        if let Some(fence) = &self.workflow {
-            fence.validate().map_err(|_| denied())?;
         }
         Ok(())
     }
@@ -875,7 +796,7 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
     ) -> Result<RetainedOperation, InteractionControllerError> {
         self.validate_commit_source(session_id, source, &operation)
             .await?;
-        let execution = self.execution(session_id).await?;
+        self.execution(session_id).await?;
         // Share the existing semantic-controller completion boundary so an ephemeral
         // resolver cannot terminalize the original wait concurrently with this CAS.
         let _controllers = self.state.interaction_controllers.lock().await;
@@ -896,7 +817,6 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
                 recovered: self.recovered.clone(),
                 recovered_commit: None,
                 turn_id: source.binding.turn_id.clone(),
-                workflow: None,
             };
             cancellation = guard
                 .turn
@@ -908,27 +828,13 @@ impl DurableInteractionStore for SessionDurableInteractionStore {
             } else {
                 None
             };
-            // No global workflow Mutex survives an await. The owned fence reserves its
-            // writer transaction until storage and the exact retained receipt read finish.
+            // The owned boundary is held until storage and the exact retained receipt read finish.
             guard.recovered_commit = if let Some(binding) = &self.recovered {
                 Some(
                     std::sync::Arc::clone(&binding.commit_boundary)
                         .lock_owned()
                         .await,
                 )
-            } else {
-                None
-            };
-            guard.workflow = if let Some(provenance) = execution {
-                let authority = self.verify_workflow(session_id, &provenance)?;
-                let fence = self
-                    .state
-                    .workflow_store
-                    .lock()
-                    .map_err(|_| InteractionControllerError::Unavailable)?
-                    .execution_fence(&provenance.run_id, &authority)
-                    .map_err(|_| InteractionControllerError::Unauthorized)?;
-                Some(fence)
             } else {
                 None
             };
@@ -2166,7 +2072,6 @@ mod tests {
             recovered: None,
             recovered_commit: None,
             turn_id: "standalone".into(),
-            workflow: None,
         };
         assert!(guard.validate().is_ok());
         assert!(current.try_lock().is_err());

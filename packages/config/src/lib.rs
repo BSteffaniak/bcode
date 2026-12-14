@@ -266,8 +266,6 @@ pub struct BcodeConfig {
     #[serde(default)]
     pub skills: SkillsConfig,
     #[serde(default)]
-    pub workflows: WorkflowsConfig,
-    #[serde(default)]
     pub invariants: InvariantsConfig,
     #[serde(default)]
     pub system_prompt: SystemPromptConfig,
@@ -327,7 +325,6 @@ impl Default for BcodeConfig {
             observability: ObservabilityConfig::default(),
             metrics: MetricsConfig::default(),
             skills: SkillsConfig::default(),
-            workflows: WorkflowsConfig::default(),
             invariants: InvariantsConfig::default(),
             system_prompt: SystemPromptConfig::default(),
             prompt_profile: PromptProfileConfig::default(),
@@ -396,10 +393,6 @@ impl ConfigDocSchema for BcodeConfig {
             schema_section_doc::<SkillsConfig>(
                 "skills",
                 "Skill discovery, activation, source, disabled-skill, and prompt catalog settings.",
-            ),
-            schema_section_doc::<WorkflowsConfig>(
-                "workflows",
-                "Workflow package discovery roots and source policy.",
             ),
             schema_section_doc::<InvariantsConfig>(
                 "invariants",
@@ -1667,64 +1660,6 @@ impl SkillsConfig {
             .cloned()
             .map(SkillId::new)
             .collect()
-    }
-}
-
-/// Workflow package discovery configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
-#[config_doc(section = "workflows")]
-pub struct WorkflowsConfig {
-    /// Whether repository `.bcode/workflows` and `workflows` roots are discovered.
-    #[serde(default = "default_true")]
-    pub include_repo_workflows: bool,
-    /// Whether the user config and state workflow roots are discovered.
-    #[serde(default = "default_true")]
-    pub include_user_workflows: bool,
-    /// Plugin identities explicitly authorized to stage edits from active workflow executions.
-    /// Does not authorize publication or bypass tool permissions. Empty denies all plugins.
-    #[serde(default)]
-    pub run_edit_plugins: BTreeSet<String>,
-    /// Plugin identities explicitly authorized to publish edits from active workflow executions.
-    /// Separate from staging; does not bypass tool permissions or execution safety checks.
-    /// Empty denies all plugins.
-    #[serde(default)]
-    pub run_publication_plugins: BTreeSet<String>,
-    /// Explicitly authorize authenticated local clients to publish staged run edits.
-    /// Disabled by default; does not grant plugin access or bypass execution safety checks.
-    #[serde(default)]
-    pub run_publication_local_clients: bool,
-    /// Maximum time allowed for owner admission, including session/permit acquisition.
-    /// Timing out does not establish that the owner accepted no work.
-    #[serde(default = "default_workflow_admission_timeout_ms")]
-    pub admission_timeout_ms: std::num::NonZeroU64,
-    /// Maximum concurrent workflow continuation workers in this daemon.
-    #[serde(default = "default_workflow_continuation_workers")]
-    pub continuation_workers: std::num::NonZeroUsize,
-    /// Additional filesystem roots scanned for workflow packages.
-    #[serde(default)]
-    pub paths: Vec<PathBuf>,
-}
-
-const fn default_workflow_admission_timeout_ms() -> std::num::NonZeroU64 {
-    std::num::NonZeroU64::new(30_000).unwrap()
-}
-
-const fn default_workflow_continuation_workers() -> std::num::NonZeroUsize {
-    std::num::NonZeroUsize::new(16).unwrap()
-}
-
-impl Default for WorkflowsConfig {
-    fn default() -> Self {
-        Self {
-            include_repo_workflows: true,
-            include_user_workflows: true,
-            run_edit_plugins: BTreeSet::new(),
-            run_publication_plugins: BTreeSet::new(),
-            run_publication_local_clients: false,
-            admission_timeout_ms: default_workflow_admission_timeout_ms(),
-            continuation_workers: default_workflow_continuation_workers(),
-            paths: Vec::new(),
-        }
     }
 }
 
@@ -8562,7 +8497,6 @@ fn config_to_toml(config: &BcodeConfig) -> String {
     }
     write_observability_toml(&mut output, &config.observability);
     write_skills_toml(&mut output, &config.skills);
-    write_workflows_toml(&mut output, &config.workflows);
     write_invariants_toml(&mut output, &config.invariants);
     write_system_prompt_toml(&mut output, &config.system_prompt);
     write_prompt_profile_toml(&mut output, &config.prompt_profile);
@@ -10089,69 +10023,6 @@ const fn skill_prompt_catalog_mode_name(mode: SkillPromptCatalogMode) -> &'stati
         SkillPromptCatalogMode::NamesOnly => "names_only",
         SkillPromptCatalogMode::Summary => "summary",
     }
-}
-
-fn write_workflows_toml(output: &mut String, workflows: &WorkflowsConfig) {
-    if workflows == &WorkflowsConfig::default() {
-        return;
-    }
-    output.push_str("[workflows]\n");
-    if workflows.admission_timeout_ms != default_workflow_admission_timeout_ms() {
-        writeln!(
-            output,
-            "admission_timeout_ms = {}",
-            workflows.admission_timeout_ms
-        )
-        .expect("write to string");
-    }
-    if workflows.continuation_workers != default_workflow_continuation_workers() {
-        writeln!(
-            output,
-            "continuation_workers = {}",
-            workflows.continuation_workers
-        )
-        .expect("write to string");
-    }
-    if !workflows.include_repo_workflows {
-        output.push_str("include_repo_workflows = false\n");
-    }
-    if !workflows.include_user_workflows {
-        output.push_str("include_user_workflows = false\n");
-    }
-    if !workflows.run_edit_plugins.is_empty() {
-        output.push_str("run_edit_plugins = [");
-        for (index, plugin) in workflows.run_edit_plugins.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(plugin));
-        }
-        output.push_str("]\n");
-    }
-    if workflows.run_publication_local_clients {
-        output.push_str("run_publication_local_clients = true\n");
-    }
-    if !workflows.run_publication_plugins.is_empty() {
-        output.push_str("run_publication_plugins = [");
-        for (index, plugin) in workflows.run_publication_plugins.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(plugin));
-        }
-        output.push_str("]\n");
-    }
-    if !workflows.paths.is_empty() {
-        output.push_str("paths = [");
-        for (index, path) in workflows.paths.iter().enumerate() {
-            if index > 0 {
-                output.push_str(", ");
-            }
-            output.push_str(&toml_string(&path.to_string_lossy()));
-        }
-        output.push_str("]\n");
-    }
-    output.push('\n');
 }
 
 fn write_observability_toml(output: &mut String, observability: &ObservabilityConfig) {
@@ -13796,18 +13667,6 @@ on_timeout = "deterministic"
             toml::from_str::<BcodeConfig>("[model.tool_output]\nfallback_argument_chars = 0\n")
                 .is_err()
         );
-    }
-
-    #[test]
-    fn workflow_admission_policy_round_trips_and_rejects_zero() {
-        let mut config = BcodeConfig::default();
-        config.workflows.admission_timeout_ms = std::num::NonZeroU64::new(1234).unwrap();
-        config.workflows.continuation_workers = std::num::NonZeroUsize::new(3).unwrap();
-        let decoded: BcodeConfig = toml::from_str(&super::config_to_toml(&config)).unwrap();
-        assert_eq!(decoded.workflows, config.workflows);
-        for field in ["admission_timeout_ms", "continuation_workers"] {
-            assert!(toml::from_str::<BcodeConfig>(&format!("[workflows]\n{field} = 0")).is_err());
-        }
     }
 
     #[test]

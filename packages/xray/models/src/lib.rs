@@ -9,7 +9,6 @@
 use serde::{Deserialize, Serialize};
 
 mod capture;
-pub mod execution_watch;
 
 pub use capture::{
     XRAY_CAPTURE_SCHEMA_VERSION, XrayCaptureAttachment, XrayCaptureAttachments, XrayCaptureError,

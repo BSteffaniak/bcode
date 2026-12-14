@@ -123,7 +123,6 @@ pub async fn discover(
     request
         .validate()
         .map_err(|_| ManagedHarnessError::Invalid)?;
-    let mut workflow_guard = None;
     let client_id = match caller {
         ManagedCaller::Client(client_id) => {
             if state.client_runtime_context(*client_id).await.is_none() {
@@ -131,30 +130,8 @@ pub async fn discover(
             }
             Some(*client_id)
         }
-        ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id,
-            ..
-        } => {
-            if request.provider_plugin_id.is_some() {
-                return Err(ManagedHarnessError::Unsupported);
-            }
-            workflow_guard = Some(
-                crate::harness_workflow::authorize_selected_discovery(
-                    state,
-                    run_id,
-                    dispatch_identity,
-                    *session_id,
-                )
-                .await
-                .map_err(|_| ManagedHarnessError::StaleOwner)?,
-            );
-            None
-        }
         ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
     };
-    let _workflow_guard = workflow_guard;
     let provider_target = match request.provider_plugin_id.clone() {
         Some(provider) => Some((client_id.ok_or(ManagedHarnessError::Unsupported)?, provider)),
         None => None,
@@ -431,32 +408,6 @@ pub async fn start_selected(
     request
         .validate()
         .map_err(|_| ManagedHarnessError::Invalid)?;
-    let _workflow_guard = match caller {
-        ManagedCaller::Client(client_id) => {
-            if state.client_runtime_context(*client_id).await.is_none() {
-                return Err(ManagedHarnessError::StaleOwner);
-            }
-            None
-        }
-        ManagedCaller::Workflow {
-            run_id,
-            dispatch_identity,
-            session_id,
-            plugin_id,
-        } => Some(
-            crate::harness_workflow::authorize_selected_start(
-                state,
-                run_id,
-                dispatch_identity,
-                *session_id,
-                plugin_id,
-                &request,
-            )
-            .await
-            .map_err(|_| ManagedHarnessError::StaleOwner)?,
-        ),
-        ManagedCaller::Invocation { .. } => return Err(ManagedHarnessError::Unsupported),
-    };
     require_selected_storage_contract()?;
     let backend = state
         .managed_sessions

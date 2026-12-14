@@ -1467,11 +1467,9 @@ pub async fn cancel_turn(
         };
         drop(owners);
         if ambiguous {
-            return Err(
-                super::ServerError::WorkflowApplicationOperationUnauthorized(
-                    "multiple recovered interactions require targeted cancellation".into(),
-                ),
-            );
+            return Err(super::ServerError::OperationUnauthorized(
+                "multiple recovered interactions require targeted cancellation".into(),
+            ));
         }
         first
     } else {
