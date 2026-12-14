@@ -106,7 +106,33 @@ pub async fn authorized_turn_config(
         );
     }
     selection.native_default = false;
+    if account_reference.is_some() {
+        state
+            .session_authorized_account_configs
+            .lock()
+            .await
+            .insert(session, (revision, config.clone()));
+    }
     Ok(Some(config))
+}
+
+/// The caller configuration that authorized `session`'s current account-bound selection.
+///
+/// Requests outside the model turn itself (context compaction, its repairs and budgets) route
+/// the same account and need the same verified configuration. It is only returned while the
+/// selection it authorized is still the session's current one.
+pub async fn authorized_account_config(
+    state: &ServerState,
+    session: SessionId,
+) -> Option<bcode_config::BcodeConfig> {
+    let (revision, config) = state
+        .session_authorized_account_configs
+        .lock()
+        .await
+        .get(&session)
+        .cloned()?;
+    let current = state.sessions.session_model_revision(session).await.ok()?;
+    (current == revision).then_some(config)
 }
 
 fn metadata(

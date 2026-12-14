@@ -430,6 +430,10 @@ pub struct ServerState {
     startup_config_authority: Option<bcode_config::recovery::ConfigSourceAuthority>,
     history_auth_gate: Arc<tokio::sync::Semaphore>,
     session_configs: Mutex<BTreeMap<SessionId, bcode_config::BcodeConfig>>,
+    /// Caller configuration that last authorized each session's account-bound model selection,
+    /// keyed by the selection's model revision so a later selection never inherits it.
+    session_authorized_account_configs:
+        Mutex<BTreeMap<SessionId, (u64, bcode_config::BcodeConfig)>>,
     session_config_launches: Mutex<BTreeMap<SessionId, bcode_config::ConfigLaunchContext>>,
     session_external_configs: Mutex<BTreeSet<SessionId>>,
     session_skills: Mutex<BTreeMap<SessionId, Option<SkillRegistry>>>,
@@ -1752,6 +1756,7 @@ impl ServerState {
             history_auth_gate: Arc::new(tokio::sync::Semaphore::new(2)),
             contextual_plugin_invocations: StdMutex::default(),
             session_configs: Mutex::default(),
+            session_authorized_account_configs: Mutex::default(),
             session_config_launches: Mutex::default(),
             session_external_configs: Mutex::default(),
             session_skills: Mutex::default(),

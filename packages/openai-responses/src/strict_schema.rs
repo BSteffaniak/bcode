@@ -9,6 +9,8 @@ const MAX_INLINED_SCHEMA_BYTES: usize = 1024 * 1024;
 /// accept `null` on the wire; [`bcode_model_schema::omit_null_optional_properties`] restores the
 /// canonical value. `default` and Rust integer/float `format` annotations are removed, annotated
 /// constant `oneOf` unions collapse to `enum`, and annotations beside `$ref` are dropped.
+/// Every subschema must constrain its type, so a tool with an unconstrained value is sent
+/// non-strict rather than failing the request.
 #[must_use]
 pub fn strict_schema_dialect() -> bcode_model_schema::SchemaDialect {
     bcode_model_schema::SchemaDialect {
@@ -25,6 +27,7 @@ pub fn strict_schema_dialect() -> bcode_model_schema::SchemaDialect {
         .collect(),
         object_properties: bcode_model_schema::ObjectPropertyPolicy::RequireAllAndClose,
         one_of: bcode_model_schema::OneOfPolicy::CollapseAnnotatedConstants,
+        require_typed_schemas: true,
         reference_siblings:
             bcode_model_schema::ReferenceSiblingPolicy::RemoveAnnotationsRejectSemantic,
         ..bcode_model_schema::SchemaDialect::default()
@@ -50,4 +53,31 @@ pub fn strict_schema(
     bcode_model_schema::normalize(schema, &strict_schema_dialect()).and_then(|schema| {
         bcode_model_schema::inline_local_references(&schema, MAX_INLINED_SCHEMA_BYTES)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn unconstrained_property_is_not_strict_portable() {
+        // An "any value" property such as a workflow run's `input` would otherwise be wrapped
+        // as `anyOf: [{}, null]`, which the provider rejects and fails the whole request.
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "workflow": {"type": "string"},
+                "input": {"description": "Run input."},
+            },
+            "additionalProperties": false,
+        });
+        let error = super::strict_schema(&schema).unwrap_err();
+        assert_eq!(error.path(), "/properties/input/anyOf/0");
+        let typed = json!({
+            "type": "object",
+            "properties": {"workflow": {"type": "string"}},
+            "additionalProperties": false,
+        });
+        assert!(super::strict_schema(&typed).is_ok());
+    }
 }

@@ -301,6 +301,32 @@ async fn independent_accounts_validate_materialize_and_resume_without_transient_
     ))
     .await;
     Box::pin(assert_account_rejections(&restored, config, session.id)).await;
+    // ...but never after a later selection replaces the one it authorized.
+    assert!(
+        authorized_account_config(&restored, session.id)
+            .await
+            .is_some()
+    );
+    restored
+        .sessions
+        .append_event(
+            session.id,
+            bcode_session_models::SessionEventKind::ModelChanged {
+                provider: PROVIDER.into(),
+                model: "glm-5".into(),
+                selection_source: bcode_session_models::ModelSelectionSource::UserExplicit,
+                external_auth_binding: None,
+                account_reference: None,
+                execution_fingerprint: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        authorized_account_config(&restored, session.id)
+            .await
+            .is_none()
+    );
     restored.sessions.shutdown_catalog_updates().await;
     drop(restored);
 }
@@ -469,6 +495,13 @@ async fn assert_account_resume(
 ) {
     let mut selected = crate::session_model_selection(restored, session_id).await;
     assert!(selected.provider_context.settings.is_empty());
+    // Nothing has authorized the restored selection yet, so requests outside a turn
+    // (compaction) cannot route the account.
+    assert!(
+        authorized_account_config(restored, session_id)
+            .await
+            .is_none()
+    );
     assert!(
         authorized_turn_config(restored, session_id, None, &mut selected, u64::MAX)
             .await
@@ -497,6 +530,13 @@ async fn assert_account_resume(
     .await
     .unwrap()
     .unwrap();
+    // The verified configuration routes the same account for non-turn requests...
+    assert_eq!(
+        authorized_account_config(restored, session_id)
+            .await
+            .as_ref(),
+        Some(&verified)
+    );
     selected.provider_context = validate(restored, &verified, PROVIDER, "glm-5", "go")
         .await
         .unwrap();

@@ -56,6 +56,14 @@ pub enum ModelRequestTargetError {
     /// Managed membership or credential ownership could not be verified.
     #[error("managed default authentication unavailable")]
     ManagedAuthentication,
+    /// An account-bound selection has no verified caller configuration to route with.
+    #[error(
+        "the selected account has not been authorized by a turn in this session; send a message to authorize it"
+    )]
+    AccountUnauthorized,
+    /// The selected account could not be routed with the authorized configuration.
+    #[error("the selected account is unavailable: {0}")]
+    AccountRoute(String),
     /// Every pool credential was rejected in this session.
     #[error(
         "all auth-pool profiles failed authentication in this session; reconnect a profile or start a new session to retry"
@@ -229,11 +237,19 @@ async fn resolve_account_route(
         let model = input
             .selected_model_id
             .ok_or(ModelRequestTargetError::SessionAuthentication)?;
-        let config = turn_config.ok_or(ModelRequestTargetError::SessionAuthentication)?;
+        let authorized = match (turn_config, input.session_id) {
+            (None, Some(session)) => {
+                provider_accounts::authorized_account_config(state, session).await
+            }
+            _ => None,
+        };
+        let config = turn_config
+            .or(authorized.as_ref())
+            .ok_or(ModelRequestTargetError::AccountUnauthorized)?;
         Some(
             provider_accounts::route(state, config, provider, account, Some(model))
                 .await
-                .map_err(|_| ModelRequestTargetError::SessionAuthentication)?,
+                .map_err(ModelRequestTargetError::AccountRoute)?,
         )
     } else {
         None

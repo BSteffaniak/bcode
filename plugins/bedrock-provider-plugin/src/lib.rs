@@ -3247,6 +3247,7 @@ fn bedrock_tool_input_schema(tool: &ToolDefinition) -> Result<&serde_json::Value
 fn bedrock_strict_tool_schema_dialect() -> bcode_model_schema::SchemaDialect {
     bcode_model_schema::SchemaDialect {
         object_properties: bcode_model_schema::ObjectPropertyPolicy::RequireAllAndClose,
+        require_typed_schemas: true,
         reject_recursive_references: false,
         ..bcode_model_schema::SchemaDialect::default()
     }

@@ -642,6 +642,11 @@ pub enum ConfigRecoveryError {
 
 /// Fingerprint normalized execution policy, excluding presentation and transport.
 ///
+/// Only values that differ from [`BcodeConfig::default`] are hashed, so the digest of an
+/// unchanged configuration survives schema evolution: adding a defaulted field, or
+/// removing one the configuration never set, does not invalidate persisted bindings.
+/// Two configurations of the same build still hash equal only if they are equal.
+///
 /// Provider/plugin settings may
 /// themselves contain sensitive values: only this opaque verification digest is
 /// retained, never the serialized input. It is not a general redaction API.
@@ -657,8 +662,32 @@ pub fn execution_fingerprint(config: &BcodeConfig) -> Result<String, ConfigRecov
     for field in EXECUTION_NEUTRAL_TABLES {
         table.remove(field);
     }
+    let defaults = serde_json::to_value(BcodeConfig::default())
+        .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    prune_defaults(&mut value, &defaults);
     let bytes = serde_json::to_vec(&value).map_err(|_| ConfigRecoveryError::InvalidSource)?;
     Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+/// Remove object members equal to the default at the same path, recursively.
+///
+/// An object is only pruned when it contains every key of its default counterpart. Struct
+/// sections always do; a map missing a default entry is kept whole, so dropping a default
+/// entry stays distinguishable from keeping it. Returns whether `value` became empty.
+fn prune_defaults(value: &mut serde_json::Value, default: &serde_json::Value) -> bool {
+    let (serde_json::Value::Object(object), serde_json::Value::Object(default)) = (value, default)
+    else {
+        return false;
+    };
+    if !default.keys().all(|key| object.contains_key(key)) {
+        return false;
+    }
+    object.retain(|key, member| {
+        default.get(key).is_none_or(|default_member| {
+            member != default_member && !prune_defaults(member, default_member)
+        })
+    });
+    object.is_empty()
 }
 
 /// Capture only after exact source replay matches the actual effective config.
@@ -1969,6 +1998,55 @@ mod tests {
                 .unwrap()
                 .contains("secret-marker")
         );
+    }
+
+    #[test]
+    fn digest_ignores_defaulted_fields_across_schema_changes() {
+        let config = BcodeConfig::default();
+        let mut value = serde_json::to_value(&config).unwrap();
+        let digest = execution_fingerprint(&config).unwrap();
+        let defaults = serde_json::to_value(BcodeConfig::default()).unwrap();
+        // A newer or older build serializing a defaulted section it no longer (or newly)
+        // knows prunes to the same value as this build's equal configuration.
+        let mut removed = value.clone();
+        removed.as_object_mut().unwrap().remove("permissions");
+        let mut with_removed_default = defaults.clone();
+        with_removed_default
+            .as_object_mut()
+            .unwrap()
+            .remove("permissions");
+        prune_defaults(&mut removed, &with_removed_default);
+        prune_defaults(&mut value, &defaults);
+        assert_eq!(removed, value);
+        assert_eq!(value, serde_json::json!({}));
+        assert_eq!(
+            execution_fingerprint(&BcodeConfig::default()).unwrap(),
+            digest
+        );
+    }
+
+    #[test]
+    fn digest_distinguishes_values_equal_to_and_differing_from_defaults() {
+        let base = BcodeConfig::default();
+        let mut set = base.clone();
+        set.model.profile = Some("astra".to_owned());
+        let mut other = base.clone();
+        other.model.profile = Some("other".to_owned());
+        let digests = [&base, &set, &other].map(|config| execution_fingerprint(config).unwrap());
+        assert_ne!(digests[0], digests[1]);
+        assert_ne!(digests[1], digests[2]);
+        assert_ne!(digests[0], digests[2]);
+        assert_eq!(digests[0].len(), 64);
+    }
+
+    #[test]
+    fn map_missing_a_default_entry_is_not_pruned_to_default() {
+        let default = serde_json::json!({"map": {"a": 1, "b": 2}, "n": 0});
+        let mut dropped = serde_json::json!({"map": {"a": 1}, "n": 0});
+        assert!(!prune_defaults(&mut dropped, &default));
+        assert_eq!(dropped, serde_json::json!({"map": {"a": 1}}));
+        let mut equal = default.clone();
+        assert!(prune_defaults(&mut equal, &default));
     }
 
     #[test]

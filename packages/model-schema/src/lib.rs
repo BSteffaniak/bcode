@@ -87,6 +87,11 @@ pub struct SchemaDialect {
     /// Policy for keywords adjacent to a `$ref`.
     #[serde(default)]
     pub reference_siblings: ReferenceSiblingPolicy,
+    /// Reject object schemas that constrain no type: no `type`, `enum`, `const`, `$ref` or
+    /// applicator union. Strict dialects such as `OpenAI`'s cannot express an unconstrained
+    /// value (for example `{"description": "Any input."}`), so such a schema is not portable.
+    #[serde(default)]
+    pub require_typed_schemas: bool,
     /// Reject references outside the current schema document.
     #[serde(default = "default_true")]
     pub reject_external_references: bool,
@@ -108,6 +113,7 @@ impl Default for SchemaDialect {
             accepted_min_items: BTreeSet::new(),
             one_of: OneOfPolicy::Preserve,
             reference_siblings: ReferenceSiblingPolicy::Preserve,
+            require_typed_schemas: false,
             reject_external_references: true,
             reject_recursive_references: true,
         }
@@ -216,6 +222,12 @@ fn normalize_object(
     }
     collapse_annotated_constant_one_of(object, dialect, path)?;
     normalize_reference_siblings(object, dialect, path)?;
+    if dialect.require_typed_schemas && !constrains_type(object) {
+        return Err(SchemaPortabilityError::new(
+            path,
+            "schema must declare a type; unconstrained values are unsupported by this dialect",
+        ));
+    }
     for (keyword, policy) in &dialect.unsupported_keywords {
         if object.contains_key(keyword) {
             match policy {
@@ -375,6 +387,13 @@ fn normalize_reference_siblings(
         ));
     }
     Ok(())
+}
+
+/// Whether an object schema constrains its value's type by any means a typed dialect accepts.
+fn constrains_type(object: &Map<String, Value>) -> bool {
+    ["type", "enum", "const", "$ref", "anyOf", "oneOf", "allOf"]
+        .into_iter()
+        .any(|keyword| object.contains_key(keyword))
 }
 
 fn is_object_schema(object: &Map<String, Value>) -> bool {
@@ -733,6 +752,42 @@ mod tests {
         )
         .expect_err("recursive reference should fail");
         assert!(recursive.message().contains("recursive"));
+    }
+
+    #[test]
+    fn typed_dialects_reject_unconstrained_schemas_at_their_location() {
+        let dialect = SchemaDialect {
+            object_properties: ObjectPropertyPolicy::RequireAllAndClose,
+            require_typed_schemas: true,
+            ..SchemaDialect::default()
+        };
+        for input in [
+            serde_json::json!({"description": "Run input."}),
+            serde_json::json!({}),
+        ] {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}, "input": input},
+                "additionalProperties": false,
+            });
+            let error = normalize(&schema, &dialect).unwrap_err();
+            assert!(error.path().starts_with("/properties/input"), "{error}");
+            // Without the requirement the schema keeps normalizing as before.
+            assert!(normalize(&schema, &SchemaDialect::default()).is_ok());
+        }
+        for typed in [
+            serde_json::json!({"type": "string"}),
+            serde_json::json!({"enum": ["a", "b"]}),
+            serde_json::json!({"anyOf": [{"type": "string"}, {"type": "integer"}]}),
+            serde_json::json!({"$ref": "#/$defs/Name"}),
+        ] {
+            let schema = serde_json::json!({
+                "type": "object",
+                "properties": {"value": typed},
+                "$defs": {"Name": {"type": "string"}},
+            });
+            assert!(normalize(&schema, &dialect).is_ok(), "{schema}");
+        }
     }
 
     #[test]
