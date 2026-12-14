@@ -285,6 +285,44 @@ async fn a_workflow_name_opens_its_launch_form_and_a_run_id_its_run() {
     assert!(unknown.ui().open_run_id().is_none());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_asks_bcode_for_a_frame_without_input() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    let host = fixture.host("daemon-a");
+    let bcode = FakeBcode::default();
+    let (mut view, _) = surface(&fixture, &host, None);
+    screen_until(&mut view, &bcode, |text| text.contains("review")).await;
+
+    // Let the first frames' animations finish so later redraws come from the feeds.
+    let mut quiet = bcode.redraws.load(Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let now = bcode.redraws.load(Ordering::SeqCst);
+        if now == quiet {
+            break;
+        }
+        quiet = now;
+        assert!(Instant::now() < deadline, "the surface never settled");
+    }
+
+    client(&host)
+        .start(&fixture.start("review"))
+        .await
+        .expect("start");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while bcode.redraws.load(Ordering::SeqCst) == quiet {
+        assert!(
+            Instant::now() < deadline,
+            "a new run never asked bcode for a frame"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let text = screen(&mut view, &bcode);
+    assert!(text.contains("Discover"), "{text}");
+}
+
 #[test]
 fn a_run_card_lists_its_steps_with_their_statuses() {
     let style = bcode_tui_components::tool_card::ToolCardStyle::from_component_theme(None);

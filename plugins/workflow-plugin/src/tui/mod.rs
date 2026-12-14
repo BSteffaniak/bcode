@@ -97,22 +97,38 @@ struct Pending {
     copies: Vec<String>,
 }
 
+/// bcode's host, once a call has lent it.
+type RetainedHost = Arc<Mutex<Option<Arc<dyn PluginTuiHost>>>>;
+
 /// The workflow UI's host inside bcode's terminal UI.
 pub struct SurfaceHost {
     service: ServiceHost,
-    /// bcode's host, retained from the first call that lends it.
-    bcode: Mutex<Option<Arc<dyn PluginTuiHost>>>,
+    /// bcode's host, retained from the first call that lends it. The service's feeds ask it
+    /// for a frame whenever they deliver.
+    bcode: RetainedHost,
     theme: Mutex<(ComponentTheme, u64)>,
     pending: Mutex<Pending>,
 }
 
 impl SurfaceHost {
-    /// A host over `service`.
+    /// A host over `service`. Every feed the service delivers asks bcode for a frame, so
+    /// the surface follows the daemon without waiting for input.
     #[must_use]
     pub fn new(service: ServiceHost) -> Self {
+        let bcode: RetainedHost = Arc::new(Mutex::new(None));
+        let retained = Arc::clone(&bcode);
+        service.connect_redraw(Arc::new(move || {
+            let host = retained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(host) = host {
+                host.request_redraw();
+            }
+        }));
         Self {
             service,
-            bcode: Mutex::new(None),
+            bcode,
             theme: Mutex::new((ComponentTheme::default(), 0)),
             pending: Mutex::new(Pending::default()),
         }
