@@ -60,6 +60,8 @@ pub const MAX_DELEGATION_BATCH: usize = 32;
 pub const MAX_DELEGATION_WAIT_MS: u64 = 10 * 60 * 1000;
 /// Largest result preview returned per child, in bytes.
 pub const MAX_DELEGATION_RESULT_PREVIEW_BYTES: usize = 8 * 1024;
+/// Largest failure message returned per child, in bytes.
+pub const MAX_DELEGATION_FAILURE_BYTES: usize = 1024;
 /// Most pending interactions reported per child.
 pub const MAX_DELEGATION_PENDING: usize = 8;
 /// Default bound on a parent's simultaneously active delegated children.
@@ -434,6 +436,9 @@ pub struct NativeChildSummary {
     /// Whether `latest_result` was truncated.
     #[serde(default)]
     pub latest_result_truncated: bool,
+    /// Why the latest turn did not complete, bounded; absent when it completed or is running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
     /// Pending interactions, at most [`MAX_DELEGATION_PENDING`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<NativePendingInteraction>,

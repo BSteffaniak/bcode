@@ -420,7 +420,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             "next": if response.timed_out {
                 "No child reached the condition before the deadline; wait again or check harness.result."
             } else {
-                "Review each child's status and latest_result. needs_attention means the user must answer a prompt in this session."
+                "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session."
             },
         })),
         Err(failure) => native_failure(None, "wait", &failure),

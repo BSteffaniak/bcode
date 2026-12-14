@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use bcode_session_models::delegation::{
-    MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES,
+    MAX_DELEGATION_FAILURE_BYTES, MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES,
     NATIVE_DELEGATION_CONTEXT_OPERATION, NATIVE_DELEGATION_CONTINUE_OPERATION,
     NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
     NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_RESULT_OPERATION,
@@ -1182,6 +1182,8 @@ struct LatestTurn {
     text: Option<String>,
     /// How the latest turn finished, when it has.
     outcome: Option<ModelTurnOutcome>,
+    /// The latest turn's recorded failure message, when it did not complete.
+    failure: Option<String>,
     /// Whether work was admitted after the latest finished turn.
     pending_work: bool,
 }
@@ -1196,9 +1198,14 @@ impl LatestTurn {
     ) -> bool {
         match kind {
             SessionEventKind::ModelTurnFinished {
-                turn_id, outcome, ..
+                turn_id,
+                outcome,
+                message,
             } if turn.is_none() => {
                 *turn = Some(turn_id);
+                if outcome != ModelTurnOutcome::Completed {
+                    self.failure = message.filter(|message| !message.trim().is_empty());
+                }
                 self.outcome = Some(outcome);
             }
             SessionEventKind::PositionedAssistantResponseSegment {
@@ -1356,6 +1363,11 @@ async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSu
     {
         status = recorded;
     }
+    let failure = latest
+        .failure
+        .as_deref()
+        .filter(|_| !latest.pending_work)
+        .map(|message| bounded(message, MAX_DELEGATION_FAILURE_BYTES).0);
     let (latest_result, latest_result_truncated) = latest.text.map_or((None, false), |text| {
         let (text, truncated) = bounded(&text, MAX_DELEGATION_RESULT_PREVIEW_BYTES);
         (Some(text), truncated)
@@ -1366,6 +1378,7 @@ async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSu
         status,
         latest_result,
         latest_result_truncated,
+        failure,
         pending,
         issue,
     }
@@ -1540,9 +1553,50 @@ mod tests {
             status,
             latest_result: None,
             latest_result_truncated: false,
+            failure: None,
             pending: Vec::new(),
             issue: None,
         }
+    }
+
+    #[test]
+    fn latest_turn_keeps_the_failure_of_a_turn_that_did_not_complete() {
+        let mut latest = LatestTurn::default();
+        let mut turn = None;
+        let mut segments = Vec::new();
+        // Newest first: the failed finish, then its start.
+        assert!(!latest.observe(
+            &mut turn,
+            &mut segments,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "t1".into(),
+                outcome: ModelTurnOutcome::ProviderUnavailable,
+                message: Some("session account selection changed or unavailable".into()),
+            },
+        ));
+        assert!(latest.observe(
+            &mut turn,
+            &mut segments,
+            SessionEventKind::ModelTurnStarted {
+                turn_id: "t1".into()
+            },
+        ));
+        assert_eq!(recorded_status(&latest), Some(NativeChildStatus::Failed));
+        assert_eq!(
+            latest.failure.as_deref(),
+            Some("session account selection changed or unavailable")
+        );
+        let mut completed = LatestTurn::default();
+        completed.observe(
+            &mut None,
+            &mut Vec::new(),
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "t2".into(),
+                outcome: ModelTurnOutcome::Completed,
+                message: Some("done".into()),
+            },
+        );
+        assert!(completed.failure.is_none());
     }
 
     #[test]
