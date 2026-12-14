@@ -962,7 +962,9 @@ ones; see [Loops and goals](#loops-and-goals).
 ## Loops and goals
 
 The loop plugin (`bcode.loop`) rebuilds loops and goals as two templates, a `loop.judge`
-step, and thin launchers. Disabling the plugin removes all of it.
+step, and thin launchers. Disabling the plugin removes all of it. The runs need the workflow
+plugin: with `bcode.workflow` disabled, the launchers stay listed but refuse at once, naming
+the plugin to enable.
 
 | Launcher | Starts |
 |---|---|

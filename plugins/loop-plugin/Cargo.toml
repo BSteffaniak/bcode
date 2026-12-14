@@ -27,9 +27,10 @@ serde_json                   = { workspace = true }
 tokio                        = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
-async-trait    = { workspace = true }
-bcode_workflow = { workspace = true }
-tokio          = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+async-trait          = { workspace = true }
+bcode_session_models = { workspace = true }
+bcode_workflow       = { workspace = true }
+tokio                = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
 
 [features]
 # `dynamic-backend`/`dynamic-frontend` are packaging roles: the packager builds one

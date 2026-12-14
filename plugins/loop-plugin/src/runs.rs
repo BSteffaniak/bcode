@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use bcode_client::BcodeClient;
+use bcode_plugin_sdk::application::{PluginApplication, PluginApplicationFailure};
 use bcode_workflow_models::{RunId, RunStatus, TaskOutcome};
 use bcode_workflow_plugin_models::ui::{AbortTarget, RunSnapshot, RunSummary};
 use bcode_workflow_plugin_models::{
@@ -23,10 +24,11 @@ use crate::templates;
 /// How long one watch call waits.
 const WATCH_WAIT_MS: u64 = 5_000;
 
-/// The daemon's workflow service.
+/// The daemon's workflow service, reached through `application`, the daemon's plugin
+/// application.
 #[derive(Debug, Clone)]
-pub struct Workflows {
-    client: BcodeClient,
+pub struct Workflows<A = BcodeClient> {
+    application: A,
 }
 
 impl Workflows {
@@ -34,15 +36,30 @@ impl Workflows {
     /// never times out before the service answers it.
     #[must_use]
     pub const fn new(client: BcodeClient) -> Self {
-        Self {
-            client: client.with_request_timeout(Duration::from_millis(MAX_WATCH_WAIT_MS + 20_000)),
-        }
+        Self::over(client.with_request_timeout(Duration::from_millis(MAX_WATCH_WAIT_MS + 20_000)))
     }
 
     /// The service of this process's default daemon.
     #[must_use]
     pub fn default_endpoint() -> Self {
         Self::new(BcodeClient::default_endpoint())
+    }
+}
+
+/// What a loop or goal reports when the daemon offers no workflow service.
+#[must_use]
+pub fn workflow_service_unavailable() -> String {
+    // Short enough for a status line, which is where a terminal UI shows a failed command.
+    format!(
+        "loops and goals need the {WORKFLOW_PLUGIN_ID} plugin, which is not enabled; enable it in [plugins]"
+    )
+}
+
+impl<A: PluginApplication> Workflows<A> {
+    /// The service reached through `application`.
+    #[must_use]
+    pub const fn over(application: A) -> Self {
+        Self { application }
     }
 
     async fn call<Q: Serialize + Sync, R: DeserializeOwned>(
@@ -51,8 +68,8 @@ impl Workflows {
         request: &Q,
     ) -> Result<R, String> {
         let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
-        let response = self
-            .client
+        let response = match self
+            .application
             .invoke_plugin_service(
                 WORKFLOW_PLUGIN_ID.to_owned(),
                 WORKFLOW_SERVICE_INTERFACE_ID.to_owned(),
@@ -60,12 +77,38 @@ impl Workflows {
                 payload,
             )
             .await
-            .map_err(|error| format!("the workflow service is unreachable: {error}"))?;
+        {
+            Ok(response) => response,
+            Err(failure) => return Err(self.routing_failure(&failure).await),
+        };
         if let Some(error) = response.error {
             return Err(error.message);
         }
         serde_json::from_slice(&response.payload)
             .map_err(|error| format!("unreadable {operation} response: {error}"))
+    }
+
+    /// Explain a call the daemon could not route: a disabled workflow plugin is named, so the
+    /// fix is plain; anything else is reported as the daemon gave it.
+    async fn routing_failure(&self, failure: &PluginApplicationFailure) -> String {
+        let offered = self
+            .application
+            .list_plugin_services()
+            .await
+            .map(|services| {
+                services.iter().any(|service| {
+                    service.plugin_id == WORKFLOW_PLUGIN_ID
+                        && service.interface_id == WORKFLOW_SERVICE_INTERFACE_ID
+                })
+            });
+        if offered == Ok(false) {
+            workflow_service_unavailable()
+        } else {
+            format!(
+                "the workflow service is unreachable: {} ({})",
+                failure.message, failure.code
+            )
+        }
     }
 
     /// Start a run.

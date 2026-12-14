@@ -12,6 +12,7 @@ use bcode_command::{
     CommandSessionRequirement, CommandSurface, CommandTextFormat, InvokeCommandRequest,
     InvokeCommandResponse, SlashCommandContribution,
 };
+use bcode_plugin_sdk::application::PluginApplication;
 use serde_json::{Map, Value};
 
 use crate::runs::{self, Launch, Workflows};
@@ -230,8 +231,8 @@ fn text(message: String, success: bool) -> InvokeCommandResponse {
     }
 }
 
-async fn act(
-    workflows: Workflows,
+async fn act<A: PluginApplication>(
+    workflows: Workflows<A>,
     template: &'static str,
     action: Action,
     launch: Launch,
@@ -317,7 +318,157 @@ pub const fn params_of(action: &Action) -> Option<&Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::application::{
+        PluginApplicationFailure, PluginServiceContext, PluginServiceResponse, PluginServiceSummary,
+    };
+    use bcode_workflow_plugin_models::{WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID};
     use serde_json::json;
+    use std::future::{Future, ready};
+
+    /// A daemon whose plugin routing refuses every call, offering `services`.
+    struct Daemon {
+        services: Vec<PluginServiceSummary>,
+    }
+
+    impl Daemon {
+        fn offering(services: &[(&str, &str)]) -> Self {
+            Self {
+                services: services
+                    .iter()
+                    .map(|(plugin_id, interface_id)| PluginServiceSummary {
+                        plugin_id: (*plugin_id).to_owned(),
+                        interface_id: (*interface_id).to_owned(),
+                        name: None,
+                        description: None,
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    fn refused() -> PluginApplicationFailure {
+        PluginApplicationFailure {
+            code: "plugin_error".to_owned(),
+            message: "plugin operation failed".to_owned(),
+        }
+    }
+
+    impl PluginApplication for Daemon {
+        fn list_plugin_services(
+            &self,
+        ) -> impl Future<Output = Result<Vec<PluginServiceSummary>, PluginApplicationFailure>> + Send
+        {
+            ready(Ok(self.services.clone()))
+        }
+
+        fn list_plugin_contributions(
+            &self,
+        ) -> impl Future<
+            Output = Result<bcode_plugin_sdk::PluginContributions, PluginApplicationFailure>,
+        > + Send {
+            ready(Err(refused()))
+        }
+
+        fn invoke_plugin_service(
+            &self,
+            _plugin_id: String,
+            _interface_id: String,
+            _operation: String,
+            _payload: Vec<u8>,
+        ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send
+        {
+            ready(Err(refused()))
+        }
+
+        fn call_plugin_service(
+            &self,
+            _interface_id: String,
+            _operation: String,
+            _payload: Vec<u8>,
+        ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send
+        {
+            ready(Err(refused()))
+        }
+
+        fn invoke_plugin_service_contextual(
+            &self,
+            _context: PluginServiceContext,
+            _plugin_id: String,
+            _interface_id: String,
+            _operation: String,
+            _payload: Vec<u8>,
+        ) -> impl Future<Output = Result<PluginServiceResponse, PluginApplicationFailure>> + Send
+        {
+            ready(Err(refused()))
+        }
+
+        fn cancel_plugin_service_invocation(
+            &self,
+            _invocation_id: String,
+        ) -> impl Future<Output = Result<bool, PluginApplicationFailure>> + Send {
+            ready(Err(refused()))
+        }
+
+        fn publish_plugin_event(
+            &self,
+            _topic: String,
+            _payload: Vec<u8>,
+        ) -> impl Future<Output = Result<usize, PluginApplicationFailure>> + Send {
+            ready(Err(refused()))
+        }
+
+        fn send_plugin_invocation_input(
+            &self,
+            _session_id: bcode_session_models::SessionId,
+            _input: bcode_tool::ToolInvocationInput,
+        ) -> impl Future<Output = Result<(), PluginApplicationFailure>> + Send {
+            ready(Err(refused()))
+        }
+    }
+
+    fn launch() -> Launch {
+        Launch {
+            workspace: Some(std::path::PathBuf::from("/work")),
+            session: Some("session-1".to_owned()),
+        }
+    }
+
+    #[tokio::test]
+    async fn loops_and_goals_name_the_workflow_plugin_when_it_is_disabled() {
+        let disabled = || Daemon::offering(&[("bcode.loop", "bcode.command/v1")]);
+        for (template, action) in [
+            (
+                templates::LOOP,
+                parse_loop("fix it --until it works").unwrap(),
+            ),
+            (templates::GOAL, parse_goal("ship it").unwrap()),
+            (templates::LOOP, Action::Status),
+            (templates::GOAL, Action::Stop),
+        ] {
+            let error = act(Workflows::over(disabled()), template, action, launch())
+                .await
+                .expect_err("no workflow service");
+            assert_eq!(error, runs::workflow_service_unavailable());
+            assert!(error.contains("bcode.workflow"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_routing_failures_are_reported_as_the_daemon_gave_them() {
+        let enabled = Daemon::offering(&[(WORKFLOW_PLUGIN_ID, WORKFLOW_SERVICE_INTERFACE_ID)]);
+        let error = act(
+            Workflows::over(enabled),
+            templates::LOOP,
+            parse_loop("fix it --until it works").unwrap(),
+            launch(),
+        )
+        .await
+        .expect_err("routing refused");
+        assert_eq!(
+            error,
+            "the workflow service is unreachable: plugin operation failed (plugin_error)"
+        );
+    }
 
     #[test]
     fn loop_arguments_need_a_prompt_and_a_stop_condition() {
