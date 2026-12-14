@@ -391,7 +391,7 @@ impl XrayHub {
     /// Observe only an exact run correlation within the authorized session.
     ///
     /// This filters instrumentation metadata; it does not discover descendants or
-    /// grant workflow authority. Missing or different run metadata never matches.
+    /// grant execution authority. Missing or different run metadata never matches.
     ///
     /// # Errors
     /// Returns attach errors or invalid identity for an empty/invalid run identity.

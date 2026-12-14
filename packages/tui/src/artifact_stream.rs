@@ -10,7 +10,7 @@ use bcode_session_models::{SessionEventKind, SessionId};
 const ACTIVE_ARTIFACT_FETCH_BYTES: u32 = 256 * 1024;
 const ACTIVE_ARTIFACT_RETRY_BASE: Duration = Duration::from_millis(100);
 const ACTIVE_ARTIFACT_RETRY_MAX: Duration = Duration::from_secs(2);
-// Presentation hydration retries are bounded per observed target, not workflow execution.
+// Presentation hydration retries are bounded per observed target, not execution lifetime.
 const ACTIVE_ARTIFACT_MAX_FAILURES: u32 = 8;
 
 type ActiveArtifactKey = (SessionId, String, String, String);

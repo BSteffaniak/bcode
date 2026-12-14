@@ -197,7 +197,7 @@ impl HostData {
 /// The live input of a daemon event for `session`, if it is transcript input for it.
 ///
 /// Canonical session events are durable inputs and live-only events stream inputs. Runtime
-/// work, workflow and catalog notifications are host-shell state, not transcript input (W2).
+/// work and catalog notifications are host-shell state, not transcript input (W2).
 #[must_use]
 pub fn live_input(session: SessionId, event: &BcodeEvent) -> Option<LiveInput> {
     match event {

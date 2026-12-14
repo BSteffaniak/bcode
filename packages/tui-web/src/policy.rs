@@ -95,7 +95,7 @@ pub struct BrowserVisualPolicy {
     pub disabled: std::collections::BTreeSet<String>,
 }
 
-/// Renderer-owned policy, independent of producer workflow state.
+/// Renderer-owned policy, independent of producer state.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserInteraction {

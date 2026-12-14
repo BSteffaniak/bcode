@@ -211,13 +211,12 @@ pub fn summary(events: &[SessionEvent]) -> Value {
             "snapshots":"not exported; occupancy is not a snapshot",
             "request_build_identity":"request-build traces lack request IDs; no inferred usage/context joins",
             "provider_timing":"round durations only when recorded; queue/retry decomposition unavailable",
-            "workflow_handoffs":"requires workflow semantic history and execution-session provenance",
             "retention":"caller-retained events only; no completeness claim for full history"},
         "session_id":events.first().map(|event|event.session_id),"retained_events":events.len(),
         "unique_events":seen.len(),"duplicate_events":events.len()-seen.len(),
         "model_requests_observed":requests,"request_blob_references":captured,"missing_request_capture":requests-captured,
         "tool_invocations":tools,"complete_model_inputs_exported":false,
-        "limitations":["Capture references are unverified; export receipts are required.","Usage observations can be cumulative; do not sum rows. Canonical eval telemetry owns accounting.","Context observations describe occupancy, not the complete model-visible input.","Trace presence does not prove complete provider/tool timing or workflow coverage."]})
+        "limitations":["Capture references are unverified; export receipts are required.","Usage observations can be cumulative; do not sum rows. Canonical eval telemetry owns accounting.","Context observations describe occupancy, not the complete model-visible input.","Trace presence does not prove complete provider/tool timing coverage."]})
 }
 
 #[cfg(test)]

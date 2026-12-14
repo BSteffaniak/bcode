@@ -4909,7 +4909,7 @@ impl BcodeClient {
     /// This read-only operation does not authorize or dispatch execution.
     ///
     /// # Errors
-    /// Returns stale acceptance, unavailable context, workflow authority, transport, or response errors.
+    /// Returns stale acceptance, unavailable context, execution authority, transport, or response errors.
     pub async fn prepare_submission_resume(
         &self,
         session_id: SessionId,
@@ -4933,7 +4933,7 @@ impl BcodeClient {
     /// This never resumes ambiguous tool execution or reopens a terminal turn.
     ///
     /// # Errors
-    /// Returns conflicting duplicate, stale confirmation, workflow authority, storage, or transport errors.
+    /// Returns conflicting duplicate, stale confirmation, execution authority, storage, or transport errors.
     pub async fn resume_submission(
         &self,
         session_id: SessionId,
@@ -4957,7 +4957,7 @@ impl BcodeClient {
     /// Retain the acceptance sequence and `operation_id` unchanged for retries.
     ///
     /// # Errors
-    /// Returns stale acceptance, conflicting duplicate, workflow authority, storage, or transport errors.
+    /// Returns stale acceptance, conflicting duplicate, execution authority, storage, or transport errors.
     pub async fn cancel_pending_submission(
         &self,
         session_id: SessionId,

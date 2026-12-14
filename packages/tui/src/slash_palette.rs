@@ -574,12 +574,12 @@ mod tests {
 
     #[test]
     fn typing_refilters_and_only_preserves_explicit_navigation() {
-        let mut palette = palette(&["/other", "/resume-progress-doc", "/workflow.resume"]);
+        let mut palette = palette(&["/other", "/resume-progress-doc", "/session.resume"]);
         palette.refilter("/resume", bcode_config::CompletionConfig::default());
         assert_eq!(palette.selected_command(), Some("/resume-progress-doc"));
         palette.move_next();
         palette.refilter("/resum", bcode_config::CompletionConfig::default());
-        assert_eq!(palette.selected_command(), Some("/workflow.resume"));
+        assert_eq!(palette.selected_command(), Some("/session.resume"));
         palette.refilter(
             "/resume-progress",
             bcode_config::CompletionConfig::default(),

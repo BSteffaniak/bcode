@@ -99,7 +99,7 @@ pub enum HarnessCompletionRequirement {
     /// Foreground plus associated background work and required continuations.
     #[default]
     AssociatedWork,
-    /// Foreground completion only after a canonical workflow destination durably adopts
+    /// Foreground completion only after a canonical destination durably adopts
     /// observation, cancellation and all retained resource responsibility.
     AsyncHandoff,
     /// Associated work plus separately established host workspace-release authority.

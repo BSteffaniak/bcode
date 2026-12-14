@@ -70,7 +70,7 @@ pub trait RecordingSink: Send {
     fn interrupt(&mut self) -> Result<RecordingManifest, RecordingError>;
 }
 
-/// Resource policy for this recording, not a total workflow/session limit.
+/// Resource policy for this recording, not a total session limit.
 #[derive(Clone, Debug)]
 pub struct RecordingOptions {
     pub max_event_bytes: usize,

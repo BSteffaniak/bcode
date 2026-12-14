@@ -23,7 +23,7 @@ pub struct SettledTurn {
     pub priority: TurnPriority,
     /// Whether a producer supplied an origin.
     pub has_origin: bool,
-    /// Whether execution carries workflow or application correlation.
+    /// Whether execution carries application correlation.
     pub correlated: bool,
     /// Whether execution was resumed by recovery.
     pub continuity: ExecutionContinuity,

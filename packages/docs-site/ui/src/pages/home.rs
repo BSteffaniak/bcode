@@ -135,7 +135,7 @@ fn features() -> Containers {
             (feature_card(
                 2,
                 "embeddable",
-                "Use Bcode's provider, tool, session, and workflow APIs without the TUI or daemon."
+                "Use Bcode's provider, tool, and session APIs without the TUI or daemon."
             ))
         }
     }

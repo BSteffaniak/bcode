@@ -10,13 +10,13 @@ use bcode_model::judgement::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-/// Eval-owned evidence boundary; workflow run identity is not a session turn identity.
+/// Eval-owned evidence boundary; run identity is not a session turn identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvalAttemptJudgementObservation {
     /// Independently evolving eval envelope version; unsupported versions reject.
     pub schema_version: u32,
-    /// Actual independently admitted workflow run, unique to this attempt.
+    /// Actual independently admitted run, unique to this attempt.
     pub run_id: String,
     /// Verified authoritative terminal outcome; unresolved cancellation remains absent.
     pub terminal: Option<bcode_model::judgement::ObservationTerminal>,
@@ -27,7 +27,7 @@ pub struct EvalAttemptJudgementObservation {
 }
 
 impl EvalAttemptJudgementObservation {
-    /// Build from the actual independently observed workflow status.
+    /// Build from the actual independently observed run status.
     #[must_use]
     pub fn new(
         run_id: String,

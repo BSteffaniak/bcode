@@ -73,7 +73,7 @@ pub enum EffectOutcome {
     },
 }
 
-/// The plugin-owned options are preserved verbatim, not interpreted as host workflow
+/// The plugin-owned options are preserved verbatim, not interpreted as host automation
 /// actions or pending-exchange authority. Native presentation remains unsupported.
 #[derive(Debug, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

@@ -361,7 +361,7 @@ pub enum ConsumerRequest {
     Service { consumer: ServiceConsumer },
     /// Runs actual application context ranking/admission over bounded original evidence.
     Context { request: ContextSelectionRequest },
-    /// Runs the same eval diagnosis request/attachment adapter used by workflow capture.
+    /// Runs the same eval diagnosis request/attachment adapter used by eval diagnosis.
     EvalDiagnosis {
         /// Independently observed oracle facts; no prompt or raw tool output.
         oracle: serde_json::Value,

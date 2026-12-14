@@ -13191,7 +13191,7 @@ mod tests {
         let settings = test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
         let mut request = test_request(Vec::new());
         request.structured_output = Some(bcode_model::StructuredOutputRequest {
-            name: "bcode_loop_plugin::LoopWorkflowIteration".to_string(),
+            name: "bcode_loop_plugin::LoopIteration".to_string(),
             schema: serde_json::json!({"type": "object"}),
             strict: true,
         });
@@ -13200,12 +13200,12 @@ mod tests {
         assert_eq!(error.code, "invalid_structured_output_name");
 
         request.structured_output.as_mut().expect("request").name =
-            "bcode_loop_plugin__LoopWorkflowIteration".to_string();
+            "bcode_loop_plugin__LoopIteration".to_string();
         validate_openai_request(&settings, &request).expect("portable name");
         let body = build_responses_request(&settings, &request, "model").expect("request");
         assert_eq!(
             body["text"]["format"]["name"],
-            "bcode_loop_plugin__LoopWorkflowIteration"
+            "bcode_loop_plugin__LoopIteration"
         );
 
         let chat_settings = test_settings(
@@ -13218,7 +13218,7 @@ mod tests {
         .expect("chat JSON");
         assert_eq!(
             chat["response_format"]["json_schema"]["name"],
-            "bcode_loop_plugin__LoopWorkflowIteration"
+            "bcode_loop_plugin__LoopIteration"
         );
     }
 
@@ -14191,7 +14191,7 @@ mod tests {
         request.model_id = model;
         request.provider_context = context;
         request.structured_output = Some(bcode_model::StructuredOutputRequest {
-            name: "bcode_loop_plugin__LoopWorkflowIteration".into(),
+            name: "bcode_loop_plugin__LoopIteration".into(),
             schema,
             strict: true,
         });
@@ -14727,7 +14727,7 @@ mod tests {
         request.provider_context.request = BTreeMap::from([
             (
                 "prompt_cache_key".into(),
-                bcode_model::ProviderRequestValue::from(serde_json::json!("stable-workflow")),
+                bcode_model::ProviderRequestValue::from(serde_json::json!("stable-session")),
             ),
             (
                 "prompt_cache_options".into(),
@@ -14737,7 +14737,7 @@ mod tests {
             ),
         ]);
         let configured = build_responses_request(&settings, &request, "gpt-6-astra").unwrap();
-        assert_eq!(configured["prompt_cache_key"], "stable-workflow");
+        assert_eq!(configured["prompt_cache_key"], "stable-session");
         assert_eq!(
             configured["prompt_cache_options"],
             serde_json::json!({"mode":"implicit", "ttl":"30m"})

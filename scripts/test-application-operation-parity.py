@@ -62,9 +62,7 @@ class NestedInventoryTests(unittest.TestCase):
     def test_each_nested_enum_rejects_an_unclassified_variant(self):
         script = (ROOT / 'scripts/check-application-operation-parity.sh').read_text()
         checker = script.split("<<'PY'\n", 1)[1].split('\nPY', 1)[0]
-        nested = ['WorkflowCommand', 'WorkflowAuthorCommand', 'WorkflowDraftCommand',
-                  'WorkflowRevisionCommand', 'WorkflowPresetCommand', 'WorkflowPackageCommand',
-                  'PluginCommand']
+        nested = ['PluginCommand']
         # Run the real source-enum checker with one in-memory mutation, without
         # editing the checkout or weakening other classifications.
         for enum in nested:

@@ -474,8 +474,7 @@ struct RetainedPreparation {
 
 /// Host-side queue driver.
 ///
-/// Construct only at authenticated client bootstrap or exact managed
-/// workflow receipt admission. Never construct from native arguments or a deserialized owner.
+/// Construct only at authenticated client bootstrap. Never construct from native arguments or a deserialized owner.
 /// The adapter must not await `serve` while holding its plugin service lock.
 pub struct ManagedToolBridge {
     state: Arc<ServerState>,

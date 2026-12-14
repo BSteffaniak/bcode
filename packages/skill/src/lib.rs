@@ -107,7 +107,7 @@ impl SkillSourceRoot {
     }
 }
 
-/// Resolve repository-relative skill roots against one canonical workflow workspace.
+/// Resolve repository-relative skill roots against one canonical workspace.
 #[must_use]
 pub fn anchor_skill_source_roots(
     roots: &[SkillSourceRoot],

@@ -554,7 +554,7 @@ pub async fn for_session(
         .await
         .map_err(|_| ManagedHarnessError::Storage)?
     else {
-        // An ordinary Bcode session (for example a workflow's parent) without a retained
+        // An ordinary Bcode session (for example an execution parent) without a retained
         // parent view runs under the daemon's loaded configuration.
         return baseline(state);
     };

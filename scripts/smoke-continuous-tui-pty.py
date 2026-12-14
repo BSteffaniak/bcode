@@ -41,7 +41,7 @@ Every step must expect
 visible content; reject:[...] fails immediately on forbidden side effects, whereas
 forbid:[...] waits for stale transition content to disappear. Completion cases
 exercise plugin-owned path discovery and keep parents open after accept/Escape;
-they do not claim submission or workflow execution acceptance.
+they do not claim submission or execution acceptance.
 Custom plans use fake-only fixtures. The dedicated xai-model-chat case enables
 bundled compatible local recommendation with a fake XAI_API_KEY, disables remote
 catalogs and sends no prompt. Darwin sandbox-exec denies IP networking for both
@@ -658,7 +658,7 @@ idle_shutdown = false
     if fixture in ("completion", "completion-review"):
         text = text.replace('"bcode.code_review"',
                             '"bcode.code_review", "bcode.file-references", "bcode.filesystem", '
-                            '"bcode.question", "bcode.loop", "bcode.workflow"')
+                            '"bcode.question", "bcode.loop"')
         text += '[tui.interactions]\nplacement = "pinned"\n'
         # Debug nested IPC needs headroom; keep the production search budget bounded.
         text += '[file_references]\ntimeout_ms = 1000\n'

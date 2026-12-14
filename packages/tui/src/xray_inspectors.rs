@@ -8,7 +8,7 @@ use bcode_session_models::SessionId;
 use bcode_xray_inspector::{InspectorHandle, LaunchOptions};
 use tokio::sync::watch;
 
-// Explicit presentation resource policy, not a limit on sessions or workflow lifetime.
+// Explicit presentation resource policy, not a limit on session lifetime.
 const MAX_INSPECTORS: usize = 8;
 
 #[derive(Default)]

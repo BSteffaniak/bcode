@@ -8,163 +8,6 @@ use std::io::Read as _;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-fn verify_catalog_admission(root: &std::path::Path, base: &serde_json::Value) {
-    let command = ["workflow", "launch-catalog", "--request", "admission.json"];
-    let write = |request: &serde_json::Value| {
-        std::fs::write(
-            root.join("admission.json"),
-            serde_json::to_vec(request).unwrap(),
-        )
-        .unwrap();
-    };
-    let mut pending = Vec::new();
-    for _ in 0..8 {
-        write(base);
-        let page = graph_cli_json(root, &command);
-        let mut request = base.clone();
-        request["discovery_token"] = page["discovery_token"].clone();
-        assert!(request["discovery_token"].is_string());
-        pending.push(request);
-    }
-    write(base);
-    let rejected = run_cli_at_root(root, &command, Stdio::piped(), Stdio::piped());
-    assert!(!rejected.status.success(), "ninth scan bypassed admission");
-    assert!(String::from_utf8_lossy(&rejected.stderr).contains("workflow_discovery_capacity"));
-    let cancelled = pending.pop().unwrap();
-    let token = cancelled["discovery_token"].as_str().unwrap();
-    let cancel = ["workflow", "cancel-discovery", token];
-    assert_eq!(graph_cli_json(root, &cancel)["released"], true);
-    assert_eq!(graph_cli_json(root, &cancel)["released"], false);
-    write(&cancelled);
-    let resumed = run_cli_at_root(root, &command, Stdio::piped(), Stdio::piped());
-    assert!(!resumed.status.success());
-    assert!(
-        String::from_utf8_lossy(&resumed.stderr)
-            .contains("workflow_discovery_continuation_invalid")
-    );
-    // Cancellation must free admission immediately, without waiting for expiry.
-    write(base);
-    let replacement = graph_cli_json(root, &command);
-    let mut replacement_request = base.clone();
-    replacement_request["discovery_token"] = replacement["discovery_token"].clone();
-    // An admitted scan can finish in one call without acquiring a second capacity permit.
-    replacement_request["incremental"] = false.into();
-    write(&replacement_request);
-    let finished = graph_cli_json(root, &command);
-    assert_eq!(finished["items"].as_array().unwrap().len(), 3);
-    assert!(finished.get("discovery_token").is_none());
-    // Drain each admitted scan in one batch continuation. Serially advancing every
-    // scan through subprocesses leaves later single-use tokens idle until expiry;
-    // incremental traversal is exercised separately below. Batch delivery must reuse
-    // the admitted permit rather than acquire a second one.
-    for mut request in pending {
-        request["incremental"] = false.into();
-        write(&request);
-        let page = graph_cli_json(root, &command);
-        assert_eq!(page["items"].as_array().unwrap().len(), 3);
-        assert!(page.get("discovery_token").is_none());
-    }
-    // Legacy requests use the same admission pool; completion must have returned the permits.
-    let mut fresh = base.clone();
-    fresh["incremental"] = false.into();
-    write(&fresh);
-    let page = graph_cli_json(root, &command);
-    assert_eq!(page["items"].as_array().unwrap().len(), 3);
-}
-
-fn verify_incremental_catalog(root: &std::path::Path, sources: &std::path::Path) {
-    let mut request = serde_json::json!({
-        "version": bcode_workflow::WORKFLOW_LAUNCH_CATALOG_VERSION,
-        "workspace": root, "limit": 10, "incremental": true,
-        "search": "Catalog acceptance", "source_kind": "standalone_source"
-    });
-    verify_catalog_admission(root, &request);
-    // Keep the capacity fixture small: idle retained tokens have a bounded lifetime.
-    // Nonmatching entries exercise bounded incremental advances, not admission.
-    for index in 0..40 {
-        std::fs::write(sources.join(format!("ignored-{index}.txt")), "ignored").unwrap();
-    }
-    let mut tokens = std::collections::BTreeSet::new();
-    let mut consumed_request = None;
-    let mut complete = false;
-    for _ in 0..32 {
-        std::fs::write(
-            root.join("incremental.json"),
-            serde_json::to_vec(&request).unwrap(),
-        )
-        .unwrap();
-        let page = graph_cli_json(
-            root,
-            &[
-                "workflow",
-                "launch-catalog",
-                "--request",
-                "incremental.json",
-            ],
-        );
-        if let Some(token) = page
-            .get("discovery_token")
-            .and_then(serde_json::Value::as_str)
-        {
-            assert!(page["items"].as_array().unwrap().is_empty());
-            assert!(page.get("next_cursor").is_none());
-            assert!(tokens.insert(token.to_string()), "token did not rotate");
-            if request.get("discovery_token").is_some() {
-                consumed_request = Some(request.clone());
-            }
-            request["discovery_token"] = token.into();
-        } else {
-            assert_eq!(page["items"].as_array().unwrap().len(), 3);
-            complete = true;
-            break;
-        }
-    }
-    assert!(complete, "incremental discovery never completed");
-    assert!(tokens.len() > 1);
-    std::fs::write(
-        root.join("incremental.json"),
-        serde_json::to_vec(&consumed_request.unwrap()).unwrap(),
-    )
-    .unwrap();
-    let replay = run_cli_at_root(
-        root,
-        &[
-            "workflow",
-            "launch-catalog",
-            "--request",
-            "incremental.json",
-        ],
-        Stdio::piped(),
-        Stdio::piped(),
-    );
-    assert!(
-        !replay.status.success(),
-        "consumed discovery token was accepted"
-    );
-    assert!(
-        String::from_utf8_lossy(&replay.stderr).contains("workflow_discovery_continuation_invalid")
-    );
-}
-
-#[test]
-fn launch_catalog_rejects_future_version_before_dispatch() {
-    let output = run_cli_with_fixture(
-        &["workflow", "launch-catalog", "--request", "catalog.json"],
-        true,
-        Stdio::piped(),
-        |root| {
-            std::fs::write(
-                root.join("catalog.json"),
-                r#"{"version":4294967295,"workspace":".","limit":1}"#,
-            )
-            .unwrap();
-        },
-    );
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported launch catalog version"));
-}
-
 fn capture_output(mut pipe: impl std::io::Read) -> std::io::Result<(Vec<u8>, bool)> {
     let mut retained = Vec::new();
     let mut truncated = false;
@@ -876,7 +719,6 @@ fn capture_diagnostic(bytes: &[u8], truncated: bool) -> String {
         "registry identity:",
         "connected clients:",
         "instance:",
-        "workflow storage",
         "startup deadline",
         "permission denied",
         "Permission denied",
@@ -982,74 +824,6 @@ fn start_graph_test_daemon_with_setup(
         std::thread::sleep(Duration::from_millis(50));
     }
     daemon
-}
-
-fn prepare_graph_test_run(root: &tempfile::TempDir) {
-    let mut source: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../fixtures/workflows/source-defined-input.workflow.json"
-    ))
-    .unwrap();
-    let mut second = source["definition"]["nodes"]["await_input"].clone();
-    second["id"] = serde_json::json!("second_input");
-    source["definition"]["nodes"]["second_input"] = second;
-    source["definition"]["exits"] = serde_json::json!(["second_input"]);
-    source["definition"]["edges"] = serde_json::json!([
-        {"from": "await_input", "to": "second_input"}
-    ]);
-    std::fs::write(
-        root.path().join("workflow.json"),
-        serde_json::to_vec(&source).unwrap(),
-    )
-    .unwrap();
-    std::fs::write(
-        root.path().join("input.json"),
-        r#"{"message":"graph test"}"#,
-    )
-    .unwrap();
-    let session = graph_cli_json(root.path(), &["session", "create", "graph-test", "--json"]);
-    let session_id = session["id"].as_str().unwrap();
-    graph_cli_json(
-        root.path(),
-        &[
-            "workflow",
-            "author",
-            "create",
-            "workflow.json",
-            "--draft-id",
-            "draft",
-        ],
-    );
-    graph_cli_json(
-        root.path(),
-        &[
-            "workflow",
-            "author",
-            "publish",
-            "--workflow-id",
-            "example/source-defined-input",
-            "--draft-id",
-            "draft",
-            "--expected-generation",
-            "1",
-            "--activate",
-        ],
-    );
-    graph_cli_json(
-        root.path(),
-        &[
-            "workflow",
-            "start",
-            "--parent-session-id",
-            session_id,
-            "--run-id",
-            "graph-test",
-            "--input",
-            "input.json",
-            "active",
-            "--workflow-id",
-            "example/source-defined-input",
-        ],
-    );
 }
 
 #[test]
@@ -1493,58 +1267,6 @@ fn presentation_note_cli_appends_without_submitting_turn() {
 }
 
 #[test]
-#[ignore = "requires BCODE_DEFAULT_AGENTS_PLUGIN_TEST_LIBRARY pointing to the built default-agents plugin"]
-fn associated_run_cli_preserves_absence_for_lookup_inspection_and_control() {
-    let root = tempfile::tempdir().unwrap();
-    let daemon = start_graph_test_daemon(&root);
-    let base = [
-        "workflow",
-        "associated-run",
-        "--owner-plugin-id",
-        "cli-test",
-        "--workflow-kind",
-        "test",
-        "--scope-key",
-        "missing",
-    ];
-    assert_eq!(graph_cli_json(root.path(), &base), serde_json::Value::Null);
-    let mut args = base.to_vec();
-    args.extend(["--inspect", "--limit", "1"]);
-    assert_eq!(graph_cli_json(root.path(), &args), serde_json::Value::Null);
-    for action in ["pause", "resume", "cancel"] {
-        let mut args = base.to_vec();
-        args.extend(["--action", action]);
-        assert_eq!(
-            graph_cli_json(root.path(), &args),
-            serde_json::json!([null, false])
-        );
-    }
-    drop(daemon);
-}
-
-#[test]
-fn associated_run_cli_rejects_conflicting_modes_and_reports_failure() {
-    let base = [
-        "workflow",
-        "associated-run",
-        "--owner-plugin-id",
-        "cli-test",
-        "--workflow-kind",
-        "test",
-        "--scope-key",
-        "missing",
-    ];
-    let mut conflict = base.to_vec();
-    conflict.extend(["--inspect", "--action", "cancel"]);
-    let invalid = run_cli_with_state(&conflict, true);
-    assert_eq!(invalid.status.code(), Some(2));
-    assert!(invalid.stdout.is_empty());
-    let failed = run_cli_with_state(&base, true);
-    assert_eq!(failed.status.code(), Some(1));
-    assert!(failed.stdout.is_empty());
-}
-
-#[test]
 fn derivation_commands_validate_identity_and_reach_daemon() {
     for command in [
         "derivation-snapshot",
@@ -1618,7 +1340,7 @@ fn live_capture_retains_partial_output_before_pipe_closes() {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             if self.first {
                 self.first = false;
-                let bytes = b"workflow storage: private-canary";
+                let bytes = b"startup deadline: private-canary";
                 buffer[..bytes.len()].copy_from_slice(bytes);
                 return Ok(bytes.len());
             }
@@ -1636,7 +1358,7 @@ fn live_capture_retains_partial_output_before_pipe_closes() {
     });
     observed.recv_timeout(Duration::from_secs(1)).unwrap();
     let diagnostic = capture.diagnostic();
-    assert!(diagnostic.contains("workflow storage"));
+    assert!(diagnostic.contains("startup deadline"));
     assert!(!diagnostic.contains("private-canary"));
     assert!(matches!(
         capture.done.try_recv(),
@@ -1650,7 +1372,7 @@ fn live_capture_retains_partial_output_before_pipe_closes() {
         .unwrap();
     assert_eq!(
         capture.state.lock().unwrap().bytes,
-        b"workflow storage: private-canary"
+        b"startup deadline: private-canary"
     );
 }
 

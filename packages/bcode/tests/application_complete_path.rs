@@ -1511,7 +1511,23 @@ async fn host() {
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let signal = shutdown.clone();
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    bcode_server::run_embedded_with_workflow_application(
+    let ready: bcode_server::EmbeddedApplicationReady = Box::new(move |_| {
+        Box::pin(async move {
+            let task = tokio::spawn(async move {
+                if mode == "full" {
+                    consumer(client, effective_config).await;
+                } else {
+                    restricted_controller_consumer(client, &mode, effective_config).await;
+                }
+            });
+            tokio::spawn(async move {
+                let result = task.await;
+                signal.cancel();
+                let _ = sender.send(result);
+            });
+        })
+    });
+    bcode_server::run_embedded_with_application(
         endpoint,
         config,
         plugins,

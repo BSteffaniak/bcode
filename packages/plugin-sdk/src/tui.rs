@@ -177,7 +177,7 @@ pub trait PluginTuiHost: Send + Sync {
         None
     }
 
-    /// Recheck one exact evaluator/account selection immediately before workflow launch.
+    /// Recheck one exact evaluator/account selection immediately before launch.
     fn validate_judgement_setup(
         &self,
         _selection: bcode_model::judgement::SetupSelection,
@@ -3561,7 +3561,7 @@ pub struct PluginFrontendTextCompletion {
     pub responsibility: Option<Box<dyn portable::settlement::FrontendCompletionResponsibility>>,
 }
 
-/// Implementations own their domain workflow.
+/// Implementations own their domain behavior.
 ///
 /// The host only invokes actions and applies final literal text to its currently
 /// focused editor. Never route these callbacks through a remote daemon or model-tool dispatch.
@@ -3590,7 +3590,7 @@ pub trait PluginFrontendCommand: Send + Sync {
             })
         })
     }
-    /// Release this frontend's workflow resources on orderly shutdown.
+    /// Release this frontend's domain resources on orderly shutdown.
     fn shutdown(&self) {}
 }
 

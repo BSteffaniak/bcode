@@ -1486,7 +1486,7 @@ impl PluginState {
                 .map_err(|_| HarnessFailure::StaleGeneration)?;
         }
         // The SDK server is inert until an explicit host Bind. Keeping the queue object
-        // from launch permits a later authorized workflow receipt to bootstrap it without
+        // from launch permits a later authorized owner to bootstrap it without
         // recreating the native process or inferring authority from its arguments.
         let tool_queue = {
             let queue = Arc::clone(self.tool_queues.entry(open.session_id.clone()).or_default());

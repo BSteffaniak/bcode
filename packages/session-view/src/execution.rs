@@ -480,7 +480,7 @@ pub(crate) fn event_label(event: &HarnessExecutionEvent) -> String {
             continuations,
             ..
         } => format!(
-            "Tracking through observation: background {background:?} · continuations {continuations:?}; not future silence or workflow success"
+            "Tracking through observation: background {background:?} · continuations {continuations:?}; not future silence or execution success"
         ),
     }
 }

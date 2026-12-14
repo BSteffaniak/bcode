@@ -9368,14 +9368,14 @@ library = "libexample_plugin.dylib"
         let plugins = discover_plugins_in_roots(&[PathBuf::from(root)]).expect("discovery");
         let plugin = plugins
             .iter()
-            .find(|plugin| plugin.manifest.id == "bcode.workflow")
-            .expect("workflow manifest");
+            .find(|plugin| plugin.manifest.id == "bcode.loop")
+            .expect("loop manifest");
         let loaded = load_registered_plugin_with_config(
             plugin,
-            crate::shared_instance_tests::fixture_config("bcode.workflow"),
+            crate::shared_instance_tests::fixture_config("bcode.loop"),
         )
-        .expect("dynamic workflow plugin loads");
-        assert_eq!(loaded.manifest().id, "bcode.workflow");
+        .expect("dynamic loop plugin loads");
+        assert_eq!(loaded.manifest().id, "bcode.loop");
     }
 
     #[test]

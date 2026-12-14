@@ -21,7 +21,7 @@ pub fn model_output_text(text: &str) -> Cow<'_, str> {
         return Cow::Borrowed("Receiving structured output…");
     };
     let mut sections = Vec::new();
-    // These are readable field labels, not workflow decisions. Never publish the input envelope.
+    // These are readable field labels, not execution decisions. Never publish the input envelope.
     for (key, label) in [
         ("clarification", "Clarification"),
         ("summary", "Summary"),

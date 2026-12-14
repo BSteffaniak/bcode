@@ -450,8 +450,8 @@ async fn pump(
             _ = interval.tick() => {
                 let Some(state) = state.upgrade() else { break "state_unavailable"; };
                 if state.shutdown_requested.load(std::sync::atomic::Ordering::SeqCst) { break "shutdown"; }
-                // Probe the endpoint each tick: durable generation, caller bootstrap and workflow
-                // receipt/cancellation are revalidated even when native has no pending requests.
+                // Probe the endpoint each tick: durable generation, caller bootstrap and
+                // cancellation are revalidated even when native has no pending requests.
                 if !endpoint_live(&endpoint).await { break "endpoint_not_live"; }
                 if pending.len() >= MAX_MANAGED_TOOL_QUEUE { continue; }
                 let Ok(ManagedToolQueueResponse::Requests { requests }) = queue_call(&state, &plugin,

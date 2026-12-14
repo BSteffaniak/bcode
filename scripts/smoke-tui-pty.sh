@@ -914,7 +914,7 @@ checks = {
     "rendered session identity": session_marker in capture,
     "rendered provider status": b"provider" in capture,
     "shell request sent": shell_request_sent,
-    "permission dialog responsive during workflow": shell_permission_responsive,
+    "permission dialog responsive during shell run": shell_permission_responsive,
     "live output visible before command completion": live_output_before_finish,
     "shell command remains visible while running": shell_command_visible,
     "shell cwd remains visible while running": shell_cwd_visible,

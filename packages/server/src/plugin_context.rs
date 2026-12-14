@@ -700,7 +700,7 @@ async fn route_nested(
     depth: usize,
 ) -> ToolInvocationServiceResolution {
     // Only registered plugin service providers participate. Application-only host routes
-    // (workflow, derivation, inference, etc.) are deliberately not granted here.
+    // (derivation, inference, etc.) are deliberately not granted here.
     let Ok(plugin) = state
         .plugins
         .registry()

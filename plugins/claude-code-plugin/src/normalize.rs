@@ -437,7 +437,7 @@ impl Normalizer {
         self.turn_id.as_ref().map_or_else(
             || vec![
                 HarnessObservationKind::Status { status: status(&Settlement::Settled) },
-                // Retained evidence for workflow settlement, not a user-facing notice: an
+                // Retained evidence for settlement, not a user-facing notice: an
                 // ordinary turn always settles this way until turn correlation is verified.
                 HarnessObservationKind::Vendor {
                     namespace: "claude_code.settlement".into(),

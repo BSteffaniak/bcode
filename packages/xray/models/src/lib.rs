@@ -28,9 +28,9 @@ pub struct XrayCorrelation {
     pub request_id: Option<String>,
     /// Originating tool invocation, when available.
     pub tool_call_id: Option<String>,
-    /// Originating workflow run, when available.
+    /// Originating execution run, when available.
     pub run_id: Option<String>,
-    /// Originating workflow activation, when available.
+    /// Originating execution activation, when available.
     pub activation_id: Option<String>,
     /// Originating execution attempt, when available.
     pub attempt_id: Option<String>,

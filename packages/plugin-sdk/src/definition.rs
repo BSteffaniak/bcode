@@ -100,7 +100,7 @@ pub struct ProductInvocationContext {
     pub config: PluginConfigContext,
     /// Progress bounds resolved by the host.
     pub transient_progress_limits: TransientProgressLimits,
-    /// Retained host port preserving workspace grants, tools, workflow and
+    /// Retained host port preserving workspace grants, tools, and
     /// generation/interaction/composer operations with normal authorization.
     pub bridge: crate::ServiceBridge,
 }

@@ -1711,18 +1711,9 @@ fn fake_structured_output_error(error: &dyn std::fmt::Display) -> ProviderError 
     }
 }
 
-/// Extract the structured JSON payload the host embedded in a prompt.
-///
-/// The host appends the structured input as the final `\n\n`-separated block, and when it also sends
-/// instructions it wraps that block in `<workflow-input-json>` delimiters so untrusted input cannot
-/// be confused with instructions. Unwrap those delimiters when present so this provider observes the
-/// same payload the host sent.
+/// Extract the structured JSON payload the host appended as the final `\n\n`-separated block.
 fn structured_input_payload(user_text: &str) -> &str {
-    let block = user_text.rsplit("\n\n").next().unwrap_or(user_text).trim();
-    block
-        .strip_prefix("<workflow-input-json>")
-        .and_then(|value| value.strip_suffix("</workflow-input-json>"))
-        .unwrap_or(block)
+    user_text.rsplit("\n\n").next().unwrap_or(user_text).trim()
 }
 
 fn configured_matching_input(
@@ -3014,7 +3005,7 @@ fn indexed_fake_tool_arguments(
 }
 
 // Opt-in acceptance fixture: inspect lines of the latest user prompt, which may
-// include instructions followed by canonical workflow JSON. Never enabled by default.
+// include instructions followed by canonical JSON. Never enabled by default.
 fn scripted_prompt_tool_call(request: &ModelTurnRequest, next_turn: u64) -> Option<ToolCall> {
     if request
         .provider_context
@@ -3647,21 +3638,12 @@ mod tests {
         }
     }
 
-    /// The host wraps structured input in delimiters whenever it also sends instructions, so payload
-    /// extraction must unwrap them. Missing this left the payload unparseable and surfaced as
-    /// `invalid_fake_structured_output`.
     #[test]
-    fn structured_input_payload_unwraps_host_delimiters() {
+    fn structured_input_payload_reads_the_final_block() {
         let payload = r#"{"iteration":1}"#;
 
         assert_eq!(structured_input_payload(payload), payload);
-        assert_eq!(
-            structured_input_payload(&format!(
-                "Implement the requested work.\n\n<workflow-input-json>{payload}</workflow-input-json>"
-            )),
-            payload
-        );
-        // Without instructions the host sends the bare payload as the final block.
+        // With instructions the host sends the bare payload as the final block.
         assert_eq!(
             structured_input_payload(&format!("Instructions.\n\n{payload}")),
             payload

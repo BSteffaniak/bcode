@@ -116,7 +116,6 @@ impl SessionCapture {
             "schema_version": 1, "session_id": self.session,
             "restart_gap": self.restart_gap, "segments": self.segments,
             "evidence_complete": summary.evidence_complete,
-            "workflow_children_complete": false,
         });
         let written = serde_json::to_vec_pretty(&receipt).is_ok_and(|bytes| {
             std::fs::write(self.directory.join("xray-segments.json"), bytes).is_ok()

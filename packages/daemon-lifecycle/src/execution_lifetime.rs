@@ -112,7 +112,7 @@ impl ExecutionMaintenance {
     }
 
     /// Remove disposable executable snapshots under this fenced state location.
-    /// The caller must separately verify that durable workflow retention permits removal.
+    /// The caller must separately verify that durable retention permits removal.
     /// Canonical state, live image leases, legacy unleased images and lifetime evidence
     /// are never removed.
     ///
@@ -197,7 +197,7 @@ fn directory(root: &Path, create: bool) -> io::Result<PathBuf> {
     }
     #[cfg(unix)]
     {
-        // Persist the directory entry before any workflow can reference this lifetime.
+        // Persist the directory entry before anything can reference this lifetime.
         if create {
             File::open(&root)?.sync_all()?;
         }

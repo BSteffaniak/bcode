@@ -110,7 +110,7 @@ impl CanonicalManagedAdmission {
             .await
             .map_err(|_| ManagedHarnessError::Storage)?;
         if summary.execution.is_some() {
-            // Interactive recovery cannot take over a workflow-owned execution. Its durable
+            // Interactive recovery cannot take over an execution-owned session. Its durable
             // receipt/authority owner must implement its own explicit recovery journey.
             return Err(ManagedHarnessError::Unsupported);
         }
@@ -549,7 +549,7 @@ impl CanonicalManagedAdmission {
         ),
         ManagedHarnessError,
     > {
-        // Sensitive frontend authentication is not delegated by parentage or workflow linkage.
+        // Sensitive frontend authentication is not delegated by parentage or execution linkage.
         if !matches!(caller, ManagedCaller::Client(_)) {
             return Err(ManagedHarnessError::Unsupported);
         }

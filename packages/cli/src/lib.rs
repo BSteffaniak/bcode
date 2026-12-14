@@ -227,7 +227,7 @@ fn client_failure_exit_code(error: &ClientError) -> u8 {
         | "invalid_invocation_input_schema"
         | "invalid_invocation_input_id"
         | "invocation_input_too_large" => 2,
-        "authorization_denied" => 3,
+        "authorization_denied" | "operation_unauthorized" => 3,
         "cancelled" | "worktree_create_cancelled" => 4,
         _ => 1,
     }
@@ -2485,8 +2485,8 @@ fn init_tracing() {
                 "info".to_string()
             } else {
                 // Background daemons are otherwise silent. Keep lifecycle diagnostics and
-                // secret-safe workflow start failures available without enabling broad logging.
-                "off,bcode_code_review_ui::notifications=warn,bcode_code_review_ui::loader=warn,bcode_server::idle_shutdown=info,bcode_server::shutdown=warn,bcode_server::accept=warn,bcode_server::session_stream=info,bcode_server::harness=warn,bcode_tui::session_stream=info,bcode_server::workflow_start=warn,bcode_server::config_admission=warn,bcode_workflow_store::run_creation=warn".to_string()
+                // secret-safe config admission failures available without enabling broad logging.
+                "off,bcode_code_review_ui::notifications=warn,bcode_code_review_ui::loader=warn,bcode_server::idle_shutdown=info,bcode_server::shutdown=warn,bcode_server::accept=warn,bcode_server::session_stream=info,bcode_server::harness=warn,bcode_tui::session_stream=info,bcode_server::config_admission=warn".to_string()
             }
         });
     let (env_filter, invalid_filter) = match tracing_subscriber::EnvFilter::try_new(filter) {
@@ -2732,9 +2732,8 @@ mod selected_cli_dispatch_tests {
             ("invalid_invocation_input_id", 2),
             ("invocation_input_too_large", 2),
             ("authorization_denied", 3),
-            ("workflow_operation_unauthorized", 3),
+            ("operation_unauthorized", 3),
             ("cancelled", 4),
-            ("workflow_computation_cancelled", 4),
             ("worktree_create_cancelled", 4),
             ("future_server_failure", 1),
         ] {
@@ -5916,93 +5915,6 @@ mod replacement_control_cli_tests {
         ] {
             assert!(super::Cli::try_parse_from(args).is_err());
         }
-    }
-
-    #[test]
-    fn exact_replacement_control_requires_run_and_known_action() {
-        use clap::Parser as _;
-        assert!(
-            super::Cli::try_parse_from([
-                "bcode",
-                "workflow",
-                "control-replacement",
-                "run-1",
-                "complete"
-            ])
-            .is_ok()
-        );
-        assert!(
-            super::Cli::try_parse_from([
-                "bcode",
-                "workflow",
-                "control-replacement",
-                "run-1",
-                "withdraw"
-            ])
-            .is_ok()
-        );
-        assert!(
-            super::Cli::try_parse_from([
-                "bcode",
-                "workflow",
-                "control-replacement",
-                "run-1",
-                "replace"
-            ])
-            .is_err()
-        );
-    }
-    #[test]
-    fn replacement_admission_requires_confirmation() {
-        use clap::Parser as _;
-        let args = [
-            "bcode",
-            "workflow",
-            "request-replacement",
-            "--request",
-            "replacement.json",
-        ];
-        assert!(super::Cli::try_parse_from(args).is_err());
-        assert!(super::Cli::try_parse_from(args.into_iter().chain(["--yes"])).is_ok());
-    }
-    use clap::Parser as _;
-
-    #[test]
-    fn completion_parses_only_as_mutually_exclusive_control() {
-        let args = [
-            "bcode",
-            "workflow",
-            "associated-run",
-            "--owner-plugin-id",
-            "test",
-            "--workflow-kind",
-            "test",
-            "--scope-key",
-            "scope",
-            "--action",
-            "complete-replacement",
-        ];
-        assert!(super::Cli::try_parse_from(args).is_ok());
-        assert!(super::Cli::try_parse_from(args.into_iter().chain(["--inspect"])).is_err());
-    }
-
-    #[test]
-    fn withdrawal_parses_only_as_mutually_exclusive_control() {
-        let args = [
-            "bcode",
-            "workflow",
-            "associated-run",
-            "--owner-plugin-id",
-            "test",
-            "--workflow-kind",
-            "test",
-            "--scope-key",
-            "scope",
-            "--action",
-            "withdraw-replacement",
-        ];
-        assert!(super::Cli::try_parse_from(args).is_ok());
-        assert!(super::Cli::try_parse_from(args.into_iter().chain(["--inspect"])).is_err());
     }
 }
 
@@ -26562,7 +26474,6 @@ mod exit_code_tests {
         );
         for code in [
             "plan_cancel_failed",
-            "workflow_cancellation_prevents_control",
             "future_cancel_state",
             "authorization_service_failed",
             "future_authorization_state",
@@ -26577,24 +26488,18 @@ mod exit_code_tests {
                 "{code}"
             );
         }
-        for code in [
-            "workflow_computation_cancelled",
-            "worktree_create_cancelled",
-        ] {
-            assert_eq!(
-                CliError::Client(ClientError::Server {
-                    code: code.to_owned(),
-                    message: "operation cancelled".to_owned(),
-                })
-                .exit_code(),
-                4,
-                "{code}"
-            );
-        }
         assert_eq!(
             CliError::Client(ClientError::Server {
-                code: "workflow_operation_unauthorized".to_owned(),
-                message: "workflow operation is not authorized".to_owned(),
+                code: "worktree_create_cancelled".to_owned(),
+                message: "operation cancelled".to_owned(),
+            })
+            .exit_code(),
+            4
+        );
+        assert_eq!(
+            CliError::Client(ClientError::Server {
+                code: "operation_unauthorized".to_owned(),
+                message: "operation is not authorized".to_owned(),
             })
             .exit_code(),
             3

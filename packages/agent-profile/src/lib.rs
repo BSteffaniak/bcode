@@ -497,7 +497,7 @@ pub struct EvaluateToolCallRequest {
     /// The claim exposes the tool; it grants no permission.
     #[serde(default)]
     pub claimed: bool,
-    /// Exact pinned policy/profile identity for workflow execution. Providers must evaluate the
+    /// Exact pinned policy/profile identity for unattended execution. Providers must evaluate the
     /// supplied normalized operation against this identity rather than ambient later policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_profile: Option<AgentPolicyProfileIdentity>,
@@ -601,7 +601,7 @@ impl EvaluateToolCallResponse {
     /// read-only (`read_only`) or not: a denial that holds only through uncertainty asks the
     /// person instead (and permission bypass allows what would be asked), except for a
     /// read-only agent, which never runs what its policy cannot check. Definite denials stand.
-    /// Unattended callers (workflows) keep [`Self::decision`].
+    /// Unattended callers keep [`Self::decision`].
     #[must_use]
     pub const fn interactive_decision(&self, read_only: bool) -> AgentDecision {
         match (self.decision, self.uncertain, read_only) {
@@ -614,7 +614,7 @@ impl EvaluateToolCallResponse {
 /// Current normalized non-secret agent policy profile identity version.
 pub const AGENT_POLICY_PROFILE_IDENTITY_VERSION: u32 = 1;
 
-/// Exact normalized policy/profile identity suitable for durable workflow pinning.
+/// Exact normalized policy/profile identity suitable for durable execution pinning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentPolicyProfileIdentity {

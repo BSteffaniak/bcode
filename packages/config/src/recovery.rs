@@ -1411,7 +1411,7 @@ mod tests {
         };
         std::fs::write(
             &client.discovered_paths[1],
-            "[workflows]\nrun_edit_plugins = [\"bcode.workflow\"]\n",
+            "[worktree]\nroot = \"../client-worktrees\"\n",
         )
         .unwrap();
         let client_effective = replay(&client, &[dir.path().to_owned()]).unwrap().0;

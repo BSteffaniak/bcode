@@ -6553,8 +6553,8 @@ mod tests {
         assert!(is_valid_structured_output_name("loop_iteration-v1"));
         assert!(!is_valid_structured_output_name("crate::Result"));
         assert_eq!(
-            structured_output_name("bcode_loop_plugin::LoopWorkflowIteration"),
-            "bcode_loop_plugin__LoopWorkflowIteration"
+            structured_output_name("bcode_loop_plugin::LoopIteration"),
+            "bcode_loop_plugin__LoopIteration"
         );
         assert_eq!(structured_output_name("::"), "__");
         assert_eq!(structured_output_name(""), "structured_output");

@@ -9,15 +9,11 @@ fn execution_failed(rep: &EvalRepetitionResult) -> bool {
 }
 
 fn complete(rep: &EvalRepetitionResult) -> bool {
-    let evidence: Vec<_> = ["eval.capture_complete", "workflow.capture_complete"]
-        .iter()
-        .filter_map(|key| rep.measurements.get(*key))
-        .collect();
     !execution_failed(rep)
-        && !evidence.is_empty()
-        && evidence
-            .iter()
-            .all(|value| value.to_bits() == 1.0_f64.to_bits())
+        && rep
+            .measurements
+            .get("eval.capture_complete")
+            .is_some_and(|value| value.to_bits() == 1.0_f64.to_bits())
 }
 
 type Identity = (String, u32);
@@ -65,8 +61,7 @@ fn outcome(rep: Option<&EvalRepetitionResult>, observed: bool) -> &'static str {
 
 fn latency(rep: &EvalRepetitionResult) -> Option<f64> {
     rep.measurements
-        .get("workflow.wall_time_ms")
-        .or_else(|| rep.measurements.get("agent_wall_time_ms"))
+        .get("agent_wall_time_ms")
         .or_else(|| rep.measurements.get("command_wall_time_ms"))
         .copied()
         .filter(|value| value.is_finite() && *value > 0.0)
@@ -361,14 +356,14 @@ mod tests {
         );
         variants[1].cases[0].repetitions[0]
             .measurements
-            .insert("workflow.capture_complete".into(), 0.0);
+            .insert("eval.capture_complete".into(), 0.0);
         assert_eq!(
             report_with_schedule(&variants, &planned)["pairs"][0]["speed_eligible"],
             false
         );
         variants[1].cases[0].repetitions[0]
             .measurements
-            .remove("workflow.capture_complete");
+            .insert("eval.capture_complete".into(), 1.0);
         for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             variants[1].cases[0].repetitions[0]
                 .measurements

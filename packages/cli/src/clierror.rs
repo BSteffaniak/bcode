@@ -493,7 +493,6 @@ mod tests {
     #[test]
     fn known_application_codes_are_actionable_without_echoing_payloads() {
         for code in [
-            "workflow_unavailable",
             "session_create_failed",
             "session_database_locked",
             "session_parent_not_found",

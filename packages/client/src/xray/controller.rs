@@ -180,7 +180,7 @@ impl XrayObservationController {
 
     /// Set the explicit in-memory attempt/fingerprint retention allowance before admission.
     /// Default: 1024. Exhaustion fails closed; it never evicts fingerprints and risks stale
-    /// reuse. This is an observer policy, not a workflow lifetime or recursion limit.
+    /// reuse. This is an observer policy, not a session lifetime or recursion limit.
     ///
     /// # Errors
     /// Rejects changing policy once any admission attempt has begun.

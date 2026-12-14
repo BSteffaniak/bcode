@@ -64,7 +64,7 @@ impl EphemeralNotice {
         self.id
     }
 
-    /// Component or workflow that produced the notice.
+    /// Component that produced the notice.
     #[must_use]
     pub fn source(&self) -> &str {
         &self.source

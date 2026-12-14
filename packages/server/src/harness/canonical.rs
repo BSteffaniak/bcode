@@ -429,7 +429,7 @@ impl CanonicalHarnessStore {
             .map_err(|error| storage_failure("selected_prepare_snapshot", &error))?
             .is_none()
         {
-            // A workflow may create its provenance-bearing child before selected Open.
+            // An execution owner may create its provenance-bearing child before selected Open.
             // Canonical preparation still verifies the existing child's parent and workspace.
             return Ok(false);
         }

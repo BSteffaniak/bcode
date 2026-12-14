@@ -27,12 +27,16 @@ semver                           = { workspace = true, features = ["serde"] }
 serde                            = { workspace = true, features = ["derive", "std"] }
 serde_json                       = { workspace = true }
 sha2                             = { workspace = true }
-switchy                          = { workspace = true, features = ["async-tokio"] }
 thiserror                        = { workspace = true, features = ["std"] }
 tokio                            = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 toml                             = { workspace = true }
 tracing                          = { workspace = true }
 uuid                             = { workspace = true }
+
+# Host builds drive plugin instances on Tokio. In a packaged dylib, BMUX supplies the
+# injected Switchy backend; enabling Tokio there would override it.
+[target.'cfg(not(bmux_plugin_dylib))'.dependencies]
+switchy = { workspace = true, features = ["async-tokio"] }
 
 [dev-dependencies]
 bcode_hello_plugin    = { workspace = true }

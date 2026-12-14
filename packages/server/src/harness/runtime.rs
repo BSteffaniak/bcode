@@ -33,7 +33,7 @@ const fn observation_failure(failure: HarnessFailure) -> ManagedHarnessError {
     }
 }
 
-/// One application boundary shared by interactive, delegated and workflow callers.
+/// One application boundary shared by interactive and delegated callers.
 ///
 /// Construct only after ordinary caller admission; the store independently verifies durable owner.
 pub struct ManagedHarnessRuntime<S, T = HarnessPluginTransport> {

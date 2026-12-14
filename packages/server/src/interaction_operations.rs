@@ -3045,7 +3045,7 @@ pub async fn wait_for_tool_exchange_resolution(
 /// Cancel residual exchanges after the canonical session turn owner has settled
 /// its inner execution, while its admission guard still prevents the next turn.
 /// Callers must await this cleanup before publishing the turn terminal outcome.
-/// This is not a concurrent session cancellation or a workflow-wide cleanup API.
+/// This is not a concurrent session cancellation or a cross-session cleanup API.
 /// Registry lock order matches semantic effects: controllers, then pending exchanges.
 pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: SessionId) {
     let mut observation =
@@ -3095,7 +3095,7 @@ pub async fn cancel_session_tool_exchanges(state: &ServerState, session_id: Sess
     observation.finish("completed");
 }
 
-/// Remove one pending exchange because its owning workflow cancelled or lost its consumer.
+/// Remove one pending exchange because its owning execution cancelled or lost its consumer.
 pub async fn abort_tool_exchange(
     state: &ServerState,
     interaction_id: &str,

@@ -66,7 +66,7 @@ pub fn with_xray_capture<T>(capture: EvalXrayCapture, run: impl FnOnce() -> T) -
 pub struct EvalXrayEvidence {
     /// Eval-derived contract, not a session storage schema.
     pub schema_version: u16,
-    /// Exact observed session; workflow children require independent observations.
+    /// Exact observed session; child sessions require independent observations.
     pub session_id: String,
     /// Whether attach returned its readiness barrier before execution submission.
     pub ready_before_submission: bool,

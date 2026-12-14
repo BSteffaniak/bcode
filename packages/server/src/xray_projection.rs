@@ -114,7 +114,7 @@ fn canonical_projection(context: &CaptureContext, event: &SessionEvent) {
     let mut correlation = context.correlation().clone();
     let mut data =
         json!({"canonical_sequence": event.sequence, "timestamp_ms": event.timestamp_ms});
-    // Generic execution correlation is owner-defined, not proof of workflow identity.
+    // Generic execution correlation is owner-defined, not proof of any run identity.
     // Preserve it in domain data without guessing an activation from a unit ID.
     let admission = match &event.kind {
         SessionEventKind::UserMessage { admission, .. }
@@ -280,7 +280,7 @@ fn canonical_scalars(event: &SessionEvent, correlation: &mut XrayCorrelation, da
             data["execution_id"] = json!(provenance.run_id);
             data["unit_id"] = json!(provenance.node_id);
             data["attempt"] = json!(provenance.attempt);
-            // The owner-defined execution identity is not universally a workflow run.
+            // The owner-defined execution identity is not universally a run.
             data["activation_id"] = json!(provenance.activation_id);
         }
         _ => canonical_invocation_scalars(event, correlation, data),

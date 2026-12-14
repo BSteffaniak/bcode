@@ -598,7 +598,6 @@ impl SessionDurableInteractionStore {
 }
 
 /// The live turn cannot be replaced while this guard is retained by the session actor.
-/// Workflow authority additionally remains reserved cross-process by its DB transaction.
 #[derive(Debug)]
 struct InteractionCommitGuard {
     turn: Option<tokio::sync::OwnedMutexGuard<Option<crate::RuntimeCurrentTurn>>>,

@@ -7781,7 +7781,7 @@ mod tests {
     fn converse_structured_output_normalizes_schema_and_builds_output_config() {
         let mut request = test_model_turn_request();
         request.structured_output = Some(bcode_model::StructuredOutputRequest {
-            name: "LoopWorkflowIteration".to_string(),
+            name: "LoopIteration".to_string(),
             schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -7802,7 +7802,7 @@ mod tests {
             .expect("structure")
             .as_json_schema()
             .expect("json schema");
-        assert_eq!(definition.name(), Some("LoopWorkflowIteration"));
+        assert_eq!(definition.name(), Some("LoopIteration"));
         let schema: serde_json::Value =
             serde_json::from_str(definition.schema()).expect("normalized schema JSON");
         assert!(

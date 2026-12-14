@@ -85,7 +85,7 @@ pub struct ExecutionCoverageView {
     pub continuations_complete: bool,
 }
 
-/// Bounded portable projection. This is display evidence, not a workflow completion verdict.
+/// Bounded portable projection. This is display evidence, not a completion verdict.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionLifecycleView {
     /// Session identity prevents cross-session observation mixing.
@@ -152,7 +152,7 @@ impl ExecutionLifecycleView {
             .count()
     }
 
-    /// Shared summary used unchanged by all renderers. Never claims workflow success.
+    /// Shared summary used unchanged by all renderers. Never claims execution success.
     #[must_use]
     pub fn summary(&self) -> String {
         let reply = self
@@ -209,7 +209,7 @@ impl ExecutionLifecycleView {
             })
         });
         format!(
-            "{reply} + {active} background · {notifications} notification pending · {continuations} continuation pending{}{} · not workflow completion",
+            "{reply} + {active} background · {notifications} notification pending · {continuations} continuation pending{}{} · not completion",
             if self.uncertain
                 || !complete
                 || self

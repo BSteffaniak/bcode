@@ -1,5 +1,5 @@
 //! Ephemeral host/adapter managed-tool queue. This ordinary non-secret service never carries
-//! credentials, ownership claims or workflow grant payloads. Only daemon-selected dispatch may
+//! credentials, ownership claims or grant payloads. Only daemon-selected dispatch may
 //! bind it; it is not reachable through the native tool/service router.
 use crate::{HarnessContractError, ManagedToolRequest, ManagedToolResponse, id, wire};
 use serde::{Deserialize, Serialize};

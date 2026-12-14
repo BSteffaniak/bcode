@@ -4,7 +4,7 @@ use super::EvalXrayEvidence;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-/// Bounded eval receipt retention, not a limit on workflow size or lifetime.
+/// Bounded eval receipt retention, not a limit on session size or lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct CaptureLimits {
     /// Maximum distinct canonical run/session links retained.

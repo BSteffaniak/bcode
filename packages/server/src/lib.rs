@@ -81,6 +81,7 @@ pub use services_application::ServicesApplicationHandle;
 mod session_bulk_migration;
 mod session_compression;
 pub use session_application::SessionApplicationHandle;
+mod embedded_application;
 mod session_observation;
 mod session_progress;
 pub mod xray_application;
@@ -90,6 +91,7 @@ pub mod xray_http;
 mod xray_projection;
 mod xray_tools;
 mod xray_turn;
+pub use embedded_application::EmbeddedApplication;
 pub use session_observation::{SessionObservation, SessionObservationDelivery};
 #[cfg(all(test, unix))]
 mod client_profiles_tests;
@@ -312,6 +314,9 @@ pub enum ServerError {
     /// The caller is not authorized for the requested operation.
     #[error("operation is unauthorized: {0}")]
     OperationUnauthorized(String),
+    /// An embedded host application callback panicked.
+    #[error("embedded application callback failed")]
+    EmbeddedApplicationCallbackFailed,
 }
 
 type ActivePresentationUpdateKey = (SessionId, String, bcode_tool::ToolPresentationIdentity);
@@ -1584,7 +1589,7 @@ impl Drop for ServerState {
 }
 
 impl ServerState {
-    /// Create a fresh workflow execution session in a registered worktree.
+    /// Create a fresh execution session in a registered worktree.
     ///
     /// # Errors
     ///
@@ -1612,7 +1617,7 @@ impl ServerState {
             .map_err(|error| error.to_string())
     }
 
-    /// Create a fixed-generation workflow execution session in a registered worktree.
+    /// Create a fixed-generation execution session in a registered worktree.
     ///
     /// # Errors
     ///
@@ -3885,6 +3890,7 @@ async fn run_with_config(
             default_plugin_ids,
             shutdown,
             locations: None,
+            application_ready: None,
         },
     ))
     .await
@@ -3988,6 +3994,7 @@ pub async fn run_embedded_with_locations_and_shutdown(
             plugin_selection,
             default_plugin_ids,
             shutdown,
+            application_ready: None,
         },
     ))
     .await
@@ -4022,6 +4029,60 @@ pub fn load_embedded_plugins_with_config(
     bcode_plugin_config::load_plugin_runtime_host(selection, Vec::new(), plugins, configs)
 }
 
+/// A finite operation invoked after embedded host recovery and before accepting IPC clients.
+///
+/// The returned future must finish before shutdown can complete. It cannot retain the borrowed
+/// application. Dropping the host future is not graceful shutdown.
+pub type EmbeddedApplicationReady = Box<
+    dyn for<'a> FnOnce(
+            &'a EmbeddedApplication<'a>,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>
+        + Send,
+>;
+
+/// Run an embedded host with a finite, lifecycle-scoped application callback.
+///
+/// Recovery, authorization, and cleanup use the normal host path. The callback is skipped if
+/// shutdown is requested before readiness. Request cancellation through the supplied shutdown
+/// token and continue polling this function to drain cleanup. No concurrent transport or
+/// durable-resume guarantee is provided by this callback. Unwinding callback panics trigger
+/// normal cleanup and a normalized error. The process panic hook still runs; aborting panics
+/// cannot be recovered. In-flight operations are not rolled back.
+///
+/// # Errors
+/// Returns the same initialization, client handling, and shutdown failures as
+/// [`run_embedded_with_services_and_shutdown`]. Operation failures belong to the callback.
+pub async fn run_embedded_with_application(
+    endpoint: IpcEndpoint,
+    config: bcode_config::BcodeConfig,
+    plugins: bcode_plugin::PluginRuntimeHost,
+    model_catalog: bcode_model_catalog::ModelCatalogResolver,
+    default_plugin_ids: Vec<String>,
+    shutdown: bcode_agent_runtime::CancellationToken,
+    ready: EmbeddedApplicationReady,
+) -> Result<(), ServerError> {
+    let plugin_selection = plugins.selection().clone();
+    Box::pin(run_with_services(
+        endpoint,
+        false,
+        config,
+        Instant::now(),
+        ServerStartupServices {
+            host: ServerHost::native(),
+            config_authority: None,
+            plugins,
+            model_catalog,
+            plugin_selection,
+            default_plugin_ids,
+            shutdown,
+            locations: None,
+            application_ready: Some(ready),
+        },
+    ))
+    .await
+}
+
 /// How the process running a server treats it.
 struct ServerHost {
     /// Whether termination and hangup signals stop the server.
@@ -4054,6 +4115,7 @@ struct ServerStartupServices {
     plugin_selection: bcode_plugin::PluginSelection,
     default_plugin_ids: Vec<String>,
     shutdown: bcode_agent_runtime::CancellationToken,
+    application_ready: Option<EmbeddedApplicationReady>,
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4073,6 +4135,7 @@ async fn run_with_services(
         default_plugin_ids,
         shutdown: host_shutdown,
         locations,
+        application_ready,
     } = services;
     if host_shutdown.is_cancelled() {
         plugins.deactivate_all().await?;
@@ -4318,17 +4381,19 @@ async fn run_with_services(
         .handles_termination_signals
         .store(host.termination_signals, Ordering::SeqCst);
     construction_phase.finish();
-    Box::pin(run_constructed_server(
+    Box::pin(run_constructed_server_inner(
         state,
         listener,
         &config.daemon,
         config.session_search.enabled,
         &configured_agent_ids,
         host_shutdown,
+        application_ready,
     ))
     .await
 }
 
+#[cfg(test)]
 fn run_constructed_server<'a>(
     state: Arc<ServerState>,
     listener: LocalIpcListener,
@@ -4344,6 +4409,7 @@ fn run_constructed_server<'a>(
         session_search_enabled,
         configured_agent_ids,
         host_shutdown,
+        None,
     ))
 }
 
@@ -4355,6 +4421,7 @@ async fn run_constructed_server_inner(
     session_search_enabled: bool,
     configured_agent_ids: &[String],
     host_shutdown: bcode_agent_runtime::CancellationToken,
+    application_ready: Option<EmbeddedApplicationReady>,
 ) -> Result<(), ServerError> {
     if state.shutdown_requested.load(Ordering::SeqCst) || host_shutdown.is_cancelled() {
         drop(listener);
@@ -4462,6 +4529,34 @@ async fn run_constructed_server_inner(
     if state.shutdown_requested.load(Ordering::SeqCst) || host_shutdown.is_cancelled() {
         drop(listener);
         return shutdown_constructed_server(state, Ok(())).await;
+    }
+    if let Some(ready) = application_ready {
+        use futures::FutureExt as _;
+        let callback_client_id = ClientId::new();
+        let callback_result = {
+            let application = EmbeddedApplication::new(&state, callback_client_id)
+                .with_embedded_consumer_registration();
+            // Construction and polling are fenced; cancellation drops the borrowed callback
+            // before caller cleanup. No detached cleanup task or owned host handle is created.
+            tokio::select! {
+                result = std::panic::AssertUnwindSafe(async { ready(&application).await }).catch_unwind() => result,
+                () = host_shutdown.cancelled() => Ok(()),
+                _ = shutdown.recv() => Ok(()),
+            }
+        };
+        let cleanup_result = state.close_client(callback_client_id).await;
+        if let Err(error) = cleanup_result {
+            drop(listener);
+            return shutdown_constructed_server(state, Err(error)).await;
+        }
+        if callback_result.is_err() {
+            drop(listener);
+            return shutdown_constructed_server(
+                state,
+                Err(ServerError::EmbeddedApplicationCallbackFailed),
+            )
+            .await;
+        }
     }
     state.metrics.record_histogram(
         "server.startup.ready_ms",
@@ -13144,7 +13239,7 @@ fn recover_pending_submission_hint_with_authority<'a>(
     state: &'a ServerState,
     session_id: SessionId,
     record: &'a bcode_session_models::SubmissionRecord,
-    workflow_authorized: bool,
+    execution_authorized: bool,
 ) -> Pin<
     Box<
         dyn Future<Output = Result<Option<FollowupCommand>, bcode_session::SessionError>>
@@ -13155,14 +13250,19 @@ fn recover_pending_submission_hint_with_authority<'a>(
     if record.status != bcode_session_models::SubmissionStatus::Pending {
         return Box::pin(async { Ok(None) });
     }
-    recover_submission_execution_hint_with_authority(state, session_id, record, workflow_authorized)
+    recover_submission_execution_hint_with_authority(
+        state,
+        session_id,
+        record,
+        execution_authorized,
+    )
 }
 
 fn recover_submission_execution_hint_with_authority<'a>(
     state: &'a ServerState,
     session_id: SessionId,
     record: &'a bcode_session_models::SubmissionRecord,
-    workflow_authorized: bool,
+    execution_authorized: bool,
 ) -> Pin<
     Box<
         dyn Future<Output = Result<Option<FollowupCommand>, bcode_session::SessionError>>
@@ -13174,7 +13274,7 @@ fn recover_submission_execution_hint_with_authority<'a>(
         state,
         session_id,
         record,
-        workflow_authorized,
+        execution_authorized,
     ))
 }
 
@@ -13182,11 +13282,11 @@ async fn recover_pending_submission_hint_with_authority_inner(
     state: &ServerState,
     session_id: SessionId,
     record: &bcode_session_models::SubmissionRecord,
-    workflow_authorized: bool,
+    execution_authorized: bool,
 ) -> Result<Option<FollowupCommand>, bcode_session::SessionError> {
     use bcode_session_models::SubmissionContextIssue;
-    // Workflow recovery must supply its ownership-fenced cancellation/completion association.
-    if record.submission.admission.execution.correlation.is_some() && !workflow_authorized {
+    // Execution-owned recovery must supply its ownership-fenced cancellation/completion association.
+    if record.submission.admission.execution.correlation.is_some() && !execution_authorized {
         return Ok(None);
     }
     if !matches!(
@@ -23673,7 +23773,7 @@ fn runtime_context_targets_selection(
 
 /// Runtime context for a child delegated by `parent_session_id`.
 ///
-/// Prefers an attached client's context, like [`workflow_runtime_context`]. A parent running
+/// Prefers an attached client's context, like other host-owned turns. A parent running
 /// with no attached client instead reproduces its own session selection (provider, model, and
 /// resolved credential context) over the startup configuration, so its children never silently
 /// fall back to the daemon's default auth profile.
@@ -35059,31 +35159,6 @@ async fn finish_owned_runtime_work(
     message: Option<String>,
     owned_work: runtime_work::RetiringWork,
 ) {
-    if owned_work.kind == RuntimeWorkKind::Workflow && status.is_terminal() {
-        let outcome = match status {
-            RuntimeWorkStatus::Completed => "Workflow completed",
-            RuntimeWorkStatus::Cancelled => {
-                "Workflow cancelled — goal completion was not established"
-            }
-            _ => "Workflow stopped with a failure — goal completion was not established",
-        };
-        let text = message.as_ref().map_or_else(
-            || format!("{outcome}.\nWork: {work_id}"),
-            |message| format!("{outcome}.\n{message}"),
-        );
-        if let Err(error) = session_operations::append_presentation_note(
-            state,
-            session_id,
-            "bcode.workflow".into(),
-            format!("{work_id}:outcome"),
-            text,
-            bcode_command::CommandTextFormat::PlainText,
-        )
-        .await
-        {
-            tracing::warn!(%session_id, %work_id, %error, "failed to persist workflow outcome presentation");
-        }
-    }
     append_runtime_work_finished_event(state, session_id, work_id.clone(), status, message).await;
     // Releases the id from the session's owned work now that its terminal event is saved.
     drop(owned_work);
@@ -36612,7 +36687,7 @@ fn forward_session_events(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             // Routed decisions do not append events to the destination's history.
-                            // Notify its actual session stream, not only workflow-watch clients.
+                            // Notify its actual session stream, not only activity-watch clients.
                             if send_session_resync_required(&sink, session_id, "interaction").await.is_err() {
                                 break;
                             }
@@ -65944,7 +66019,7 @@ library = "libbcode_shell_plugin.dylib"
                         bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
                     ),
                     state_location_id: Some(bcode_ipc::state_location_id()),
-                    instance_id: "test-workflow-daemon".to_string(),
+                    instance_id: "test-daemon".to_string(),
                     ..DaemonStatus::default()
                 },
                 daemon_record_path: None,
@@ -65957,61 +66032,6 @@ library = "libbcode_shell_plugin.dylib"
     tokio::task_local! {
         // Crash fixtures stop after canonical acceptance, before any activation is enqueued.
         pub(super) static AFTER_TURN_ACCEPTANCE: fn();
-    }
-
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn distinct_activations_of_one_node_recover_distinct_sessions() {
-        let sessions = SessionManager::default();
-        let parent = sessions
-            .create_session(Some("parent".to_string()), PathBuf::from("."))
-            .await
-            .expect("parent");
-        let state = test_server_state(sessions);
-        let run_id = "parallel-activation-run";
-        let node_id = "review";
-        let mut sessions_by_activation = BTreeMap::new();
-        for activation_id in ["activation-a", "activation-b"] {
-            let child = state
-                .sessions
-                .create_fresh_execution_session(
-                    Some(activation_id.to_string()),
-                    ExecutionSessionProvenance {
-                        version: bcode_session_models::EXECUTION_SESSION_PROVENANCE_VERSION,
-                        owner: "bcode.workflow".to_string(),
-                        run_id: run_id.to_string(),
-                        node_id: node_id.to_string(),
-                        activation_id: Some(activation_id.to_string()),
-                        attempt: 1,
-                        parent_session_id: parent.id,
-                        context_mode:
-                            bcode_session_models::ExecutionSessionContextMode::FreshIsolated,
-                        workspace_snapshot: Some("snapshot-1".to_string()),
-                        parent_generation: None,
-                    },
-                    None,
-                )
-                .await
-                .expect("child");
-            sessions_by_activation.insert(activation_id, child.id);
-        }
-        for (activation_id, expected_session_id) in sessions_by_activation {
-            let recovered = state
-                .sessions
-                .all_session_summaries()
-                .await
-                .into_iter()
-                .find(|summary| {
-                    summary.execution.as_ref().is_some_and(|execution| {
-                        execution.provenance.run_id == run_id
-                            && execution.provenance.node_id == node_id
-                            && execution.provenance.activation_id.as_deref() == Some(activation_id)
-                    })
-                })
-                .expect("activation session");
-            assert_eq!(recovered.id, expected_session_id);
-        }
-        drop(state);
     }
 
     /// The provider-turn bridge only serves `bcode.provider-auth-host` requests, and only when the

@@ -49,14 +49,14 @@ is consumer/scorer validation, not evidence that a model improves product qualit
   sequence-checked cache. `bcode_client::Client::session_categorization` reads those labels via
   `Request::SessionCategorization`, without history replay. The app harness must drive a real
   accepted/activated turn and read this method; invoking the plugin alone is insufficient.
-* Workflow eval computes measured oracle facts, calls `diagnosis::classify`, constructs the
-  allowlisted optional request, invokes `judgement optional-judge --request-json`, applies
-  `diagnosis::attach_advisory`, and writes `diagnosis.json`. The harness must inspect that file
-  and unchanged `oracle.json`/deterministic labels. Advisory labels never replace the oracle.
+* Eval diagnosis calls `diagnosis::classify` over measured oracle facts, constructs the
+  allowlisted optional request, invokes `judgement optional-judge --request-json`, and applies
+  `diagnosis::attach_advisory`. The harness must inspect the result and the unchanged
+  deterministic labels. Advisory labels never replace the oracle.
 * Context integration uses `bcode.context-selection/v1` prepare/apply over already retrieved
   candidates; the acceptance inputs cover file, history, memory and tool-result candidates.
   Only bounded supplied candidates are permitted—no canonical replay or retrieval repair.
-* Ordinary-session/applicable-workflow progress uses the loop-owned bounded observation
+* Ordinary-session progress uses the loop-owned bounded observation
   service in `plugins/loop-plugin/src/session_progress.rs`. Adapter construction belongs to
   that domain: version 1 scope/objective and strictly ordered recent settled observations.
   Stall evidence must use repeated failure identity without fresh evidence; productive cases

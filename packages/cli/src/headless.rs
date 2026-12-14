@@ -315,7 +315,7 @@ mod tests {
             serde_json::to_value(policy.permission.external_directory).unwrap(),
             "deny"
         );
-        assert!(!policy.tools["workflow.stage_delegation"]);
+        assert!(!policy.tools["question"]);
         assert_eq!(
             serde_json::to_value(policy.permission.command["cargo test*"]).unwrap(),
             "allow"

@@ -162,7 +162,7 @@ fn incomplete_capture_does_not_change_the_independent_task_judge() {
     assert!(!evidence.evidence_complete);
     assert!(evidence.watch_drained);
     let judge = crate::EvalJudgeConfig::MetricThreshold {
-        metric: "workflow.oracle_passed".into(),
+        metric: "task.oracle_passed".into(),
         min: Some(1.0),
         max: None,
         required: true,
@@ -172,7 +172,7 @@ fn incomplete_capture_does_not_change_the_independent_task_judge() {
     for task_passed in [true, false] {
         let mut measurements = crate::EvalMeasurementSet::new();
         measurements.insert(
-            "workflow.oracle_passed".into(),
+            "task.oracle_passed".into(),
             f64::from(u8::from(task_passed)),
         );
         let before = crate::run_judge(
