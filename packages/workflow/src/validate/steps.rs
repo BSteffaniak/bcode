@@ -218,6 +218,9 @@ impl Validator<'_> {
                 if let Some(signal_key) = &wait.signal_key {
                     self.expression(signal_key, &site("signal_key"));
                 }
+                if let Some(prompt) = &wait.prompt {
+                    self.expression(prompt, &site("prompt"));
+                }
                 if wait.on_timeout == TimeoutBehavior::Complete && step.timeout_ms.is_none() {
                     self.push(
                         Diagnostic::warning(

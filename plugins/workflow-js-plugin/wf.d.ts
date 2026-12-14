@@ -71,6 +71,8 @@ export interface WaitOptions extends ChildOptions {
   signal_key?: string;
   /** Schema of the signal value. */
   schema?: Schema;
+  /** The text shown to whoever answers the gate, such as a question. */
+  prompt?: string;
   /** What happens when `timeout_ms` passes first: fail (default) or complete with `null`. */
   on_timeout?: "fail" | "complete";
 }

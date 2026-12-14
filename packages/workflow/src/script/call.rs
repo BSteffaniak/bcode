@@ -76,6 +76,9 @@ pub enum ScriptCall {
         /// Schema of the signal value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema: Option<Schema>,
+        /// The text shown to whoever answers the gate.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
         /// What happens when `timeout_ms` passes first.
         #[serde(default)]
         on_timeout: TimeoutBehavior,
@@ -270,6 +273,7 @@ impl SpawnRequest {
                 signal,
                 signal_key,
                 schema,
+                prompt,
                 on_timeout,
             } => (
                 WAIT_KIND.to_owned(),
@@ -280,6 +284,7 @@ impl SpawnRequest {
                     "timeout_ms": self.timeout_ms,
                     "on_timeout": on_timeout,
                     "schema": schema,
+                    "prompt": prompt,
                 }),
             ),
             ScriptCall::Sleep { duration_ms, until } => (

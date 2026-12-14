@@ -410,6 +410,7 @@ fn wait_workflow(timeout_ms: Option<u64>) -> Workflow {
             signal: "approval".into(),
             signal_key: None,
             schema: Some(bcode_workflow_models::Schema(serde_json::json!({}))),
+            prompt: None,
             on_timeout: bcode_workflow_models::TimeoutBehavior::Fail,
         }),
     );

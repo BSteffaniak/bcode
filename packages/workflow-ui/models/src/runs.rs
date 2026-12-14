@@ -34,6 +34,9 @@ pub struct RunSummary {
     /// The run that called it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<RunId>,
+    /// The directory its steps work in, when the submitter named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_directory: Option<std::path::PathBuf>,
 }
 
 /// The run list at one moment, newest first.

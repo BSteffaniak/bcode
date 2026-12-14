@@ -283,6 +283,7 @@ pub async fn snapshot(engine: &Engine, run: &RunId) -> Result<RunSnapshot, Strin
             failed_tasks: u32::try_from(failed).unwrap_or(u32::MAX),
             session: record.session.clone(),
             parent: record.parent.as_ref().map(|p| p.run_id.clone()),
+            working_directory: None,
         },
         graph: inspection.graph,
         tree: inspection.tree,
@@ -478,6 +479,7 @@ pub fn wait(key: &str, signal: &str) -> Step {
                 "properties": { "approved": { "type": "boolean" } },
                 "required": ["approved"],
             }))),
+            prompt: None,
             on_timeout: TimeoutBehavior::Fail,
         }),
     )

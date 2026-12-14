@@ -481,7 +481,7 @@ Built-in step kinds form a small set. Everything else is contributed by plugins.
 | `call` | Runs a child workflow pinned to its exact `(name, hash)`. Recursion is allowed, subject to admission limits. |
 | `map` | Fans out a sub-step or sub-workflow over a list, with a join policy and an optional concurrency limit. Each element is its own task, keyed `step[i]`. |
 | `loop` | Repeats a body until an `Expr` holds or `max` iterations are reached. On exhaustion it either fails or emits an outcome. |
-| `wait` | Sleeps until a typed signal arrives (approval or input) or a timeout expires. Covers approval, input and external-event gates. |
+| `wait` | Sleeps until a typed signal arrives (approval or input) or a timeout expires. Covers approval, input and external-event gates. An optional `prompt` expression gives the question a gate shows. |
 | `sleep` | Waits until a time or for a duration. |
 | `script` | Runs a TS or Lua entry point in a runtime plugin (§2.4). |
 | `<plugin>.<op>` | A plugin-contributed step, such as `shell.exec` or `harness.start`, through the versioned `bcode.workflow-step/v1` contract, which declares its schemas and effect class. |
@@ -815,7 +815,8 @@ the trigger kinds and the templates, with a diagnostic for everything skipped.
   `git.commit` and a `cron` binding. Trigger bindings gained a `working_directory` mapping so
   triggered runs can work in the repository an event names.
 * **Engine additions made for these:** a `map` or `loop` step's `input` becomes its body's `input`,
-  so a loop can work on what earlier steps produced.
+  so a loop can work on what earlier steps produced; a `wait` step's `prompt` is shown on its
+  gate.
 * **Packages and templates** work as described in §2.3.
 
 ### 2.10 Resolved decisions

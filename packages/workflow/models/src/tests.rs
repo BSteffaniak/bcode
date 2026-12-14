@@ -58,6 +58,7 @@ fn sample_workflow() -> Workflow {
                     signal: "approval".into(),
                     signal_key: None,
                     schema: Some(Schema(json!({"type": "object"}))),
+                    prompt: None,
                     on_timeout: TimeoutBehavior::Complete,
                 }),
             )

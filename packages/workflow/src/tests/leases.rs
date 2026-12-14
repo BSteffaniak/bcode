@@ -25,6 +25,7 @@ fn gate() -> Workflow {
                 signal: "approval".into(),
                 signal_key: None,
                 schema: Some(bcode_workflow_models::Schema(serde_json::json!({}))),
+                prompt: None,
                 on_timeout: TimeoutBehavior::Fail,
             }),
         )],

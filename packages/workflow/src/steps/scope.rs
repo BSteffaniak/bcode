@@ -1,8 +1,8 @@
 //! Expression scopes and turning a step into a child task.
 
 use bcode_workflow_models::{
-    Block, Body, DefinitionRef, OutputRef, PartitionKey, Step, StepKey, StepKind, TaskError,
-    TaskOutcome, TaskRecord,
+    Block, Body, DefinitionRef, Expr, OutputRef, PartitionKey, Step, StepKey, StepKind, TaskError,
+    TaskOutcome, TaskRecord, WaitStep,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -147,6 +147,37 @@ pub async fn instantiate_body(
     }
 }
 
+/// The input of the task executing a `wait` step: its signal and key, deadline, schema and
+/// evaluated prompt.
+fn wait_input(
+    runtime: &TaskRuntime,
+    step: &Step,
+    wait: &WaitStep,
+    name: &str,
+    variables: &Variables,
+) -> Result<Value, TaskError> {
+    let text = |expr: &Expr| -> Result<Option<String>, TaskError> {
+        Ok(match evaluate(runtime, name, expr.source(), variables)? {
+            Value::String(text) => Some(text),
+            Value::Null => None,
+            other => Some(other.to_string()),
+        })
+    };
+    let signal_key = match &wait.signal_key {
+        Some(expr) => text(expr)?.unwrap_or_else(|| "null".to_owned()),
+        None => name.to_owned(),
+    };
+    let prompt = wait.prompt.as_ref().map(text).transpose()?.flatten();
+    Ok(json!({
+        "signal": wait.signal,
+        "key": signal_key,
+        "timeout_ms": step.timeout_ms,
+        "on_timeout": wait.on_timeout,
+        "schema": wait.schema,
+        "prompt": prompt,
+    }))
+}
+
 /// The task kind, version and input that execute `step` with its evaluated `input`.
 async fn task_for_kind(
     runtime: &TaskRuntime,
@@ -194,26 +225,11 @@ async fn task_for_kind(
             None,
             json!({ "step": step, "scope": scope }),
         ),
-        StepKind::Wait(wait) => {
-            let signal_key = match &wait.signal_key {
-                Some(expr) => match evaluate(runtime, &name, expr.source(), variables)? {
-                    Value::String(signal_key) => signal_key,
-                    other => other.to_string(),
-                },
-                None => name.clone(),
-            };
-            (
-                WAIT_KIND.to_owned(),
-                None,
-                json!({
-                    "signal": wait.signal,
-                    "key": signal_key,
-                    "timeout_ms": step.timeout_ms,
-                    "on_timeout": wait.on_timeout,
-                    "schema": wait.schema,
-                }),
-            )
-        }
+        StepKind::Wait(wait) => (
+            WAIT_KIND.to_owned(),
+            None,
+            wait_input(runtime, step, wait, &name, variables)?,
+        ),
         StepKind::Sleep(sleep) => {
             let until = match &sleep.until {
                 Some(expr) => Some(evaluate(runtime, &name, expr.source(), variables)?),

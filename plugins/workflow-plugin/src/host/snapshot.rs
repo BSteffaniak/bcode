@@ -25,7 +25,8 @@ pub fn run_params(root: Option<&TaskRecord>) -> Value {
 }
 
 /// Gates: tasks sleeping on signals. A `wait` on the signal `approval`, or one whose schema
-/// requires just `approved`, is an approval; any other is an input.
+/// requires just `approved`, is an approval; any other is an input. A `wait`'s evaluated
+/// `prompt` is what the gate shows.
 fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
     let mut gates = Vec::new();
     for task in tasks {
@@ -39,6 +40,11 @@ fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
         let approval_schema = schema
             .as_ref()
             .is_some_and(|schema| schema.get("required") == Some(&serde_json::json!(["approved"])));
+        let prompt = (task.kind == WAIT_KIND)
+            .then(|| task.input.get("prompt").and_then(Value::as_str))
+            .flatten()
+            .filter(|prompt| !prompt.trim().is_empty())
+            .map(str::to_owned);
         for key in signals {
             let kind = if key.signal == "approval" || approval_schema {
                 GateKind::Approval
@@ -51,7 +57,7 @@ fn gates(tasks: &[TaskRecord]) -> Vec<Gate> {
                 key: key.clone(),
                 kind,
                 schema: schema.clone().map(Schema),
-                prompt: None,
+                prompt: prompt.clone(),
             });
         }
     }
@@ -107,6 +113,7 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
         failed_tasks: u32::try_from(failed).unwrap_or(u32::MAX),
         session: run.session.clone(),
         parent: run.parent.as_ref().map(|parent| parent.run_id.clone()),
+        working_directory: run.working_directory.clone(),
     }
 }
 

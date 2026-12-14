@@ -17,6 +17,7 @@ fn workflow() -> Workflow {
                 signal: "approval".into(),
                 signal_key: None,
                 schema: None,
+                prompt: None,
                 on_timeout: crate::workflow::TimeoutBehavior::Fail,
             }),
         )],

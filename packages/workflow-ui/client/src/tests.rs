@@ -46,6 +46,7 @@ impl WorkflowService for Flaky {
             failed_tasks: 0,
             session: None,
             parent: None,
+            working_directory: None,
         };
         let revision = format!("r{call}");
         let response = WatchRunsResponse {

@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use bcode_workflow::models::{OwnerId, RunId, RunStatus, TriggerEventOutcome};
+use bcode_workflow::models::{OwnerId, RunId, RunStatus, SignalDelivery, TriggerEventOutcome};
 use bcode_workflow_plugin_models::{
-    AbortRequest, CatalogRequest, EmitTriggerEventRequest, StartRunRequest, ValidateRequest,
-    WatchRunRequest,
+    AbortRequest, CatalogRequest, EmitTriggerEventRequest, SignalRequest, StartRunRequest,
+    ValidateRequest, WatchRunRequest,
 };
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
-use bcode_workflow_ui_models::{AbortTarget, RunSnapshot};
+use bcode_workflow_ui_models::{AbortTarget, RunSnapshot, SignalTarget, TaskTarget};
 use serde_json::{Value, json};
 
 use crate::agent::sessions::{
@@ -579,6 +579,68 @@ async fn an_agent_step_reattaches_to_its_session_after_the_daemon_restarts() {
     assert!(state.spawns.iter().all(|(owner, _)| *owner == parent));
     assert_eq!(state.turns.len(), 1, "one admitted turn");
     assert_eq!(state.created, Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_shows_its_question_and_takes_an_answer_after_the_daemon_restarts() {
+    let fixture = Fixture::new();
+    fixture.definition(
+        "ask",
+        r#"
+name = "ask"
+output_from = "steps.question.output.answer"
+
+[[steps]]
+key = "question"
+kind = "wait"
+signal = "clarification"
+prompt = "'Which ' + input.thing + ' should it use?'"
+schema = { type = "object", required = ["answer"], properties = { answer = { type = "string" } } }
+"#,
+    );
+    let first = fixture.host("daemon-a");
+    let run = client(&first)
+        .start(&StartRunRequest {
+            input: json!({ "thing": "database" }),
+            ..fixture.start("ask")
+        })
+        .await
+        .expect("start")
+        .run_id;
+    let waiting = watch_until(&client(&first), &run, |snapshot| !snapshot.gates.is_empty()).await;
+    let gate = &waiting.gates[0];
+    assert_eq!(
+        gate.prompt.as_deref(),
+        Some("Which database should it use?")
+    );
+    assert_eq!(waiting.summary.open_gates, 1);
+    first.stop();
+
+    let second = fixture.host("daemon-b");
+    let client = client(&second);
+    let reopened = watch_until(&client, &run, |snapshot| !snapshot.gates.is_empty()).await;
+    assert_eq!(
+        reopened.gates, waiting.gates,
+        "the gate survives the restart"
+    );
+    let delivered = client
+        .signal(&SignalRequest {
+            target: SignalTarget {
+                run: run.clone(),
+                task: TaskTarget::Task(gate.task),
+                key: gate.key.clone(),
+            },
+            value: json!({ "answer": "SQLite" }),
+        })
+        .await
+        .expect("signal");
+    assert_eq!(delivered.delivery, SignalDelivery::Delivered);
+    let done = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(done.output, Some(json!("SQLite")), "{:?}", done.error);
+    assert_eq!(done.summary.open_gates, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

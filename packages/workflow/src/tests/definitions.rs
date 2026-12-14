@@ -123,6 +123,7 @@ async fn signal_values_must_match_the_wait_schema(backend: Backend) {
                     "required": ["approved"],
                     "properties": {"approved": {"type": "boolean"}}
                 }))),
+                prompt: None,
                 on_timeout: TimeoutBehavior::Fail,
             }),
         )],

@@ -561,6 +561,9 @@ pub struct WaitStep {
     /// Schema of the signal value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Schema>,
+    /// Evaluates to the text shown to whoever answers the gate, such as a question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<Expr>,
     /// Behavior when the step's timeout passes first.
     #[serde(default)]
     pub on_timeout: TimeoutBehavior,

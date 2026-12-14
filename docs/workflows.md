@@ -141,13 +141,16 @@ Parks until a typed signal arrives. `schema` is required: delivered values are c
 against it and rejected when they do not match. `timeout` sets the deadline;
 `on_timeout = "fail"` (default) fails the step and `"complete"` completes it with `null`.
 `signal_key` optionally computes the key the signal is delivered under; it defaults to the
-step path.
+step path. `prompt` is an expression giving the text shown to whoever answers, such as a
+question: `/workflows` shows it on the gate, and the run snapshot carries it as the gate's
+`prompt`.
 
 ```yaml
 - key: approve
   kind: wait
   signal: approval
   timeout: 1d
+  prompt: "'Deploy ' + input.version + '?'"
   schema:
     type: object
     required: [approved]
@@ -275,7 +278,8 @@ refused with `step_kind_unavailable`, naming the step.
 
 ## Expressions
 
-`when`, `input`, `output_from`, `over`, `until`, `signal_key`, `params` and sleep `until` are
+`when`, `input`, `output_from`, `over`, `until`, `signal_key`, wait `prompt`, `params` and
+sleep `until` are
 [CEL](https://cel.dev) expressions, written as strings. They are deterministic: no clock, no
 randomness, no I/O, and bounded in source size, iterations and result size.
 
@@ -850,7 +854,7 @@ JavaScript and an approval loop in Lua.
 | `wf.call(workflow, input, options)` | A child run of another workflow, by name or with `options.hash`. |
 | `wf.map(items, fn)` | Calls `fn(item, index)` for each item and joins the results like `wf.all`. |
 | `wf.map(items, spec)` | A durable [`map`](#map) task over a definition body: `spec.body`, `join`, `concurrency`. |
-| `wf.wait(signal, options)` | Waits for a typed signal; `schema`, `timeout_ms`, `on_timeout`, `signal_key`. |
+| `wf.wait(signal, options)` | Waits for a typed signal; `schema`, `timeout_ms`, `on_timeout`, `signal_key`, `prompt`. |
 | `wf.sleep(ms)`, `wf.sleep({ until })` | A durable timer. |
 | `wf.all(handles)` | Every output in order; the first failure aborts the others and is thrown. |
 | `wf.allSettled(handles)` (`wf.all_settled` in Lua) | Every outcome, `{ status, value }` or `{ status, error }`, once all have settled. |

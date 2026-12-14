@@ -162,6 +162,7 @@ fn checks_kinds_and_schemas() {
                     signal: "approval".into(),
                     signal_key: None,
                     schema: None,
+                    prompt: None,
                     on_timeout: TimeoutBehavior::Fail,
                 }),
             ),
@@ -269,4 +270,45 @@ fn agent_tool_deny_lists_are_refused_not_ignored() {
             Some("review".to_owned())
         )]
     );
+}
+
+#[test]
+fn a_wait_prompt_is_a_checked_expression() {
+    let wait = |key: &str, prompt: &str| {
+        Step::new(
+            key.into(),
+            StepKind::Wait(WaitStep {
+                signal: "clarification".into(),
+                signal_key: None,
+                schema: Some(Schema(json!({"type": "object"}))),
+                prompt: Some(Expr::new(prompt)),
+                on_timeout: TimeoutBehavior::Fail,
+            }),
+        )
+    };
+    let workflow = Workflow::new(
+        "ask",
+        vec![
+            plugin("plan"),
+            wait("asks", "steps.plan.output.question").with_needs(["plan"]),
+            wait("races", "steps.plan.output.question"),
+            wait("broken", "'Which one?' +"),
+        ],
+    );
+    let found = errors(&workflow);
+    assert!(
+        !found
+            .iter()
+            .any(|(_, step)| step.as_deref() == Some("asks")),
+        "{found:?}"
+    );
+    for expected in [
+        ("step_not_needed", "races"),
+        ("invalid_expression", "broken"),
+    ] {
+        assert!(
+            found.contains(&(expected.0.to_owned(), Some(expected.1.to_owned()))),
+            "{expected:?} not in {found:?}"
+        );
+    }
 }
