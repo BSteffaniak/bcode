@@ -661,6 +661,7 @@ before the session starts, and the tools find the step through it. Inside a step
 * `workflow.signal` and `workflow.edit_plan` reach the runs of the step's call tree. Outside a
   workflow they reach the runs the calling session started.
 
+The default `build` agent is offered all five; `plan` is offered only `workflow.context`.
 `workflow.context` only reads and needs no permission. The other tools start or change work:
 they ask by default, under the permission category `workflow`. Their limits are configurable:
 

@@ -49,6 +49,12 @@ build_tools = [
     "harness.interrupt",
     "harness.wait",
     "harness.context",
+    # Offered by the workflow plugin: start and steer workflow runs, and read their state.
+    "workflow.run",
+    "workflow.spawn",
+    "workflow.edit_plan",
+    "workflow.context",
+    "workflow.signal",
     # Offered by the code review plugin: reads, navigation, review changes, publishing, code
     # reads at pinned revisions, and guided-review guides.
     "code_review.list_reviews",
@@ -130,6 +136,10 @@ plan_disabled_tools = [
     "harness.continue",
     "harness.respond",
     "harness.interrupt",
+    "workflow.run",
+    "workflow.spawn",
+    "workflow.edit_plan",
+    "workflow.signal",
     "code_review.add_comment",
     "code_review.reply",
     "code_review.resolve_thread",
