@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "query"
 description  = "Load Bcode SDK JSON conversation files that the caller names for one-time import"
-interface_id = "bcode.session_import/v1"
+interface_id = "session-import/v1"
 name         = "SDK Session Import"
 
 [concurrency]

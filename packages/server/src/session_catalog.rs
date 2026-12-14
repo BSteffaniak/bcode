@@ -964,14 +964,7 @@ async fn source_plans(state: &ServerState, working_directory: &Path) -> Vec<Cata
     if !imports_enabled {
         return plans;
     }
-    let providers = state
-        .plugins
-        .registry()
-        .service_registry()
-        .providers_for(bcode_session_import::SESSION_IMPORT_INTERFACE_ID)
-        .cloned()
-        .unwrap_or_default();
-    for plugin_id in providers {
+    for plugin_id in crate::session_import::import_providers(state) {
         for source_id in state
             .session_catalog
             .import_source_ids(&plugin_id, Box::pin(import_source_ids(state, &plugin_id)))
@@ -1297,14 +1290,7 @@ fn aggregate_status<'a>(
 }
 
 async fn import_source_ids(state: &ServerState, plugin_id: &str) -> Result<Vec<String>, String> {
-    state
-        .plugins
-        .invoke_service_json::<_, bcode_session_import::ListImportSourcesResponse>(
-            plugin_id,
-            bcode_session_import::SESSION_IMPORT_INTERFACE_ID,
-            bcode_session_import::OP_LIST_IMPORT_SOURCES,
-            &serde_json::json!({}),
-        )
+    crate::session_import::provider_sources(state, plugin_id)
         .await
         .map(|response| {
             response
@@ -1322,20 +1308,17 @@ async fn discover_import_source(
     source_id: &str,
     working_directory: &Path,
 ) -> Result<SourceLoadResult, String> {
-    let response = state
-        .plugins
-        .invoke_service_json::<_, bcode_session_import::DiscoverImportableSessionsResponse>(
-            plugin_id,
-            bcode_session_import::SESSION_IMPORT_INTERFACE_ID,
-            bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS,
-            &bcode_session_import::DiscoverImportableSessionsRequest {
-                source_id: None,
-                working_directory: Some(working_directory.to_path_buf()),
-                include_diagnostics: false,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    let response = crate::session_import::provider_discover(
+        state,
+        plugin_id,
+        bcode_session_import::DiscoverImportableSessionsRequest {
+            source_id: None,
+            working_directory: Some(working_directory.to_string_lossy().into_owned()),
+            include_diagnostics: false,
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let sessions = response
         .sessions
         .into_iter()
@@ -1374,7 +1357,10 @@ fn importable_to_summary(
         client_count: 0,
         created_at_ms: summary.created_at_ms.unwrap_or(0),
         updated_at_ms: summary.updated_at_ms.or(summary.created_at_ms).unwrap_or(0),
-        working_directory: summary.working_directory.unwrap_or_default(),
+        working_directory: summary
+            .working_directory
+            .map(Into::into)
+            .unwrap_or_default(),
         import: Some(SessionImportSummary {
             content_digest: None,
             source_id: summary.source_id,

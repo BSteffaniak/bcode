@@ -13,11 +13,11 @@
 use bcode_model::{ContentBlock, MessageRole, ModelMessage};
 use bcode_plugin_sdk::prelude::*;
 use bcode_session_import::{
-    DiscoverImportableSessionsResponse, ImportSourceInfo, ImportWarning, ImportableSession,
-    ImportableSessionEvent, ImportableSessionEventKind, ImportableSessionStatus,
-    ImportableSessionSummary, ListImportSourcesResponse, LoadImportableSessionRequest,
-    OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LIST_IMPORT_SOURCES, OP_LOAD_IMPORTABLE_SESSION,
-    SESSION_IMPORT_INTERFACE_ID,
+    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
+    ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
+    ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportProviderAdapter,
+    SessionImportService,
 };
 use serde::Deserialize;
 use std::io::Read as _;
@@ -42,55 +42,70 @@ impl RustPlugin for SdkSessionImportPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != SESSION_IMPORT_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported session import service interface",
-            );
-        }
-        match context.request.operation.as_str() {
-            OP_LIST_IMPORT_SOURCES => json_response(&ListImportSourcesResponse {
-                sources: vec![ImportSourceInfo {
-                    source_id: SOURCE_ID.to_owned(),
-                    display_name: SOURCE_DISPLAY_NAME.to_owned(),
-                    description: Some(
-                        "PersistedSession JSON files named explicitly by the caller".to_owned(),
-                    ),
-                }],
-            }),
-            // There are no default roots: only files the caller names are imported.
-            OP_DISCOVER_IMPORTABLE_SESSIONS => json_response(&DiscoverImportableSessionsResponse {
-                sessions: Vec::new(),
-            }),
-            OP_LOAD_IMPORTABLE_SESSION => load_session(&context.request),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported session import operation",
-            ),
-        }
+        serve_generated(
+            &SessionImportProviderAdapter::new(std::sync::Arc::new(SdkJsonSource)),
+            &context.request,
+        )
     }
 }
 
-fn load_session(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<LoadImportableSessionRequest>() {
-        Ok(request) => request,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
-    };
+/// The SDK JSON source behind the generated session-import provider.
+struct SdkJsonSource;
+
+impl SessionImportService for SdkJsonSource {
+    fn list_sources(&self) -> Reply<'_, ListImportSourcesResponse> {
+        Box::pin(std::future::ready(ListImportSourcesResponse {
+            sources: vec![ImportSourceInfo {
+                source_id: SOURCE_ID.to_owned(),
+                display_name: SOURCE_DISPLAY_NAME.to_owned(),
+                description: Some(
+                    "PersistedSession JSON files named explicitly by the caller".to_owned(),
+                ),
+            }],
+        }))
+    }
+
+    // There are no default roots: only files the caller names are imported.
+    fn discover_sessions(
+        &self,
+        _request: DiscoverImportableSessionsRequest,
+    ) -> Reply<'_, Result<DiscoverImportableSessionsResponse, ImportFailure>> {
+        Box::pin(std::future::ready(Ok(DiscoverImportableSessionsResponse {
+            sessions: Vec::new(),
+        })))
+    }
+
+    fn load_session(
+        &self,
+        request: LoadImportableSessionRequest,
+    ) -> Reply<'_, Result<ImportableSession, ImportFailure>> {
+        Box::pin(std::future::ready(load_session(&request)))
+    }
+}
+
+type Reply<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+fn load_session(
+    request: &LoadImportableSessionRequest,
+) -> Result<ImportableSession, ImportFailure> {
     if request.source_id != SOURCE_ID {
-        return ServiceResponse::error("unsupported_source", "unsupported import source");
+        return Err(ImportFailure::new(
+            "unsupported_source",
+            "unsupported import source",
+        ));
     }
     match load_sdk_session_file(Path::new(&request.locator)) {
         Ok(session)
             if request.external_session_id.is_empty()
                 || request.external_session_id == session.summary.external_session_id =>
         {
-            json_response(&session)
+            Ok(session)
         }
-        Ok(_) => ServiceResponse::error(
+        Ok(_) => Err(ImportFailure::new(
             "external_session_mismatch",
             "the file holds a different session id than requested",
-        ),
-        Err(error) => ServiceResponse::error(error.code, error.message),
+        )),
+        Err(error) => Err(ImportFailure::new(error.code, error.message)),
     }
 }
 
@@ -322,11 +337,6 @@ fn truncate_title(text: &str) -> String {
     let mut title = line.chars().take(TITLE_MAX_CHARS - 1).collect::<String>();
     title.push('…');
     title
-}
-
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
 }
 
 /// Component capabilities retained by the same shared plugin instance. Import is a

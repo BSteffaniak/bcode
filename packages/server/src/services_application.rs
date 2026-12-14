@@ -426,7 +426,7 @@ impl PluginApplication for ServicesApplicationHandle<'_> {
         if interface_id == "bcode.harness.configuration/v1" {
             return self.call_harness_configuration(&operation, payload).await;
         }
-        let result = if interface_id == bcode_session_import::SESSION_IMPORT_INTERFACE_ID {
+        let result = if interface_id == bcode_session_import::contract::INTERFACE_ID.as_str() {
             crate::session_import::call_import_service(self.state, &operation, &payload).await
         } else {
             Box::pin(plugin_operations::call_service(

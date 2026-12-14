@@ -34,11 +34,8 @@ use bcode_config::AuthMode;
 use bcode_ipc::{ServerStatus, default_endpoint};
 use bcode_model_provider_runtime::BlockingModelProviderInvoker;
 use bcode_plugin_sdk::path::{display, display_from_current_dir};
-use bcode_session_import::{
-    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse,
-    ListImportSourcesResponse, OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LIST_IMPORT_SOURCES,
-    SESSION_IMPORT_INTERFACE_ID,
-};
+use bcode_session_import::DiscoverImportableSessionsRequest;
+use bcode_session_import::application::{ImportApplication as _, ImportApplicationFailure};
 use bcode_session_migration::{
     SessionDiagnosisClassification, SessionDiagnosisCompatibility, classify_session_diagnosis,
 };
@@ -18379,19 +18376,22 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
     }
 }
 
+fn import_application_error(failure: ImportApplicationFailure) -> CliError {
+    CliError::Client(ClientError::Server {
+        code: failure.code,
+        message: failure.message,
+    })
+}
+
 async fn handle_session_import_command(command: SessionImportCommand) -> Result<(), CliError> {
     ensure_server_running().await?;
     let client = BcodeClient::default_endpoint();
     match command {
         SessionImportCommand::Sources { json } => {
-            let response = client
-                .call_plugin_service(
-                    SESSION_IMPORT_INTERFACE_ID.to_string(),
-                    OP_LIST_IMPORT_SOURCES.to_string(),
-                    Vec::new(),
-                )
-                .await?;
-            let sources: ListImportSourcesResponse = serde_json::from_slice(&response.payload)?;
+            let sources = client
+                .import_sources()
+                .await
+                .map_err(import_application_error)?;
             if json {
                 print_json(&sources)?;
             } else {
@@ -18405,20 +18405,14 @@ async fn handle_session_import_command(command: SessionImportCommand) -> Result<
             json,
             diagnostics,
         } => {
-            let request = serde_json::to_vec(&DiscoverImportableSessionsRequest {
-                source_id: source.clone(),
-                include_diagnostics: diagnostics,
-                ..DiscoverImportableSessionsRequest::default()
-            })?;
-            let response = client
-                .call_plugin_service(
-                    SESSION_IMPORT_INTERFACE_ID.to_string(),
-                    OP_DISCOVER_IMPORTABLE_SESSIONS.to_string(),
-                    request,
-                )
-                .await?;
-            let mut sessions: DiscoverImportableSessionsResponse =
-                serde_json::from_slice(&response.payload)?;
+            let mut sessions = client
+                .discover_importable_sessions(DiscoverImportableSessionsRequest {
+                    source_id: source.clone(),
+                    include_diagnostics: diagnostics,
+                    ..DiscoverImportableSessionsRequest::default()
+                })
+                .await
+                .map_err(import_application_error)?;
             if let Some(source) = source {
                 sessions
                     .sessions

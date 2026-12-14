@@ -2313,6 +2313,166 @@ impl ServiceResponse {
     }
 }
 
+/// Serve one product invocation through a BPDL-generated provider adapter.
+///
+/// The request carries the generated client's frame for one operation of the
+/// adapter's interface; the response carries the generated response frame.
+/// Product providers are synchronous, so the operation must complete when first
+/// polled: a provider that suspends is reported as `provider_pending`, never
+/// waited on inside the invocation.
+#[must_use]
+pub fn serve_generated(
+    provider: &dyn bmux_plugin_sdk::typed_dispatch::PortableServiceProvider,
+    request: &ServiceRequest,
+) -> ServiceResponse {
+    if request.interface_id != provider.descriptor().interface_id.as_str() {
+        return ServiceResponse::error("unsupported_interface", "unsupported service interface");
+    }
+    let mut dispatch = provider.dispatch_checked(&request.operation, &request.payload, None);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match dispatch.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(Ok(payload)) => ServiceResponse::ok(payload),
+        std::task::Poll::Ready(Err(_)) => {
+            ServiceResponse::error("invalid_request", "invalid service request")
+        }
+        std::task::Poll::Pending => ServiceResponse::error(
+            "provider_pending",
+            "service provider did not finish synchronously",
+        ),
+    }
+}
+
+/// Decode a product invocation as one operation of a BPDL-generated contract.
+///
+/// The request must name `E`'s interface and operation and carry its checked
+/// frame (the contract identity the generated client binds).
+///
+/// # Errors
+///
+/// Returns the `unsupported_interface`, `unsupported_operation` or
+/// `invalid_request` response to answer with.
+pub fn decode_endpoint_request<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    request: &ServiceRequest,
+) -> Result<E::Request, ServiceResponse>
+where
+    E::Request: DeserializeOwned,
+{
+    if request.interface_id != E::INTERFACE_ID.as_str() {
+        return Err(ServiceResponse::error(
+            "unsupported_interface",
+            "unsupported service interface",
+        ));
+    }
+    if request.operation != E::OPERATION.as_str() {
+        return Err(ServiceResponse::error(
+            "unsupported_operation",
+            "unsupported service operation",
+        ));
+    }
+    bmux_plugin_sdk::service_contract::decode_for(
+        E::INTERFACE_ID.as_str(),
+        E::SERVICE_CONTRACT,
+        &request.payload,
+    )
+    .and_then(bmux_plugin_sdk::decode_service_message)
+    .map_err(|_| ServiceResponse::error("invalid_request", "invalid service request"))
+}
+
+/// Answer one operation of a BPDL-generated contract with its checked response frame.
+#[must_use]
+pub fn endpoint_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: &E::Response,
+) -> ServiceResponse
+where
+    E::Response: Serialize,
+{
+    bmux_plugin_sdk::encode_service_message(response).map_or_else(
+        |_| ServiceResponse::error("encode_failed", "service response could not be encoded"),
+        |payload| ServiceResponse::ok(bmux_plugin_sdk::service_contract::encode_response(&payload)),
+    )
+}
+
+/// Call one operation of a BPDL-generated contract through a product service call.
+///
+/// `call` performs one product service invocation (a loaded plugin's service,
+/// the daemon's plugin service application, or an invocation bridge) and maps
+/// its own failures to a [`ServiceResponse`] error. The request and response
+/// cross as the generated client's frames.
+///
+/// # Errors
+///
+/// Returns the call's own service error, or `invalid_response` when the request
+/// or response does not match the endpoint's contract.
+pub async fn call_endpoint<E, F, Fut>(
+    call: F,
+    request: &E::Request,
+) -> Result<E::Response, ServiceError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    F: FnMut(ServiceRequest) -> Fut + Send,
+    Fut: std::future::Future<Output = ServiceResponse> + Send,
+{
+    let mut transport = ProductServiceTransport {
+        call,
+        failure: None,
+    };
+    let result = bmux_plugin_sdk::invoke_typed_service::<_, E>(&mut transport, request).await;
+    result.map_err(|error| {
+        transport.failure.take().unwrap_or_else(|| ServiceError {
+            code: "invalid_response".to_owned(),
+            message: error.to_string(),
+        })
+    })
+}
+
+/// Typed dispatch over one product service call, keeping the call's own error.
+struct ProductServiceTransport<F> {
+    call: F,
+    failure: Option<ServiceError>,
+}
+
+impl<F, Fut> bmux_plugin_sdk::TypedDispatchClient for ProductServiceTransport<F>
+where
+    F: FnMut(ServiceRequest) -> Fut + Send,
+    Fut: std::future::Future<Output = ServiceResponse> + Send,
+{
+    // Generated providers accept only checked frames, which bind the contract identity.
+    fn requires_service_contracts(&self) -> bool {
+        true
+    }
+
+    fn invoke_service_raw(
+        &mut self,
+        _capability: &str,
+        _kind: bmux_ipc::InvokeServiceKind,
+        interface_id: &str,
+        operation: &str,
+        payload: Vec<u8>,
+    ) -> impl std::future::Future<Output = bmux_plugin_sdk::TypedDispatchClientResult<Vec<u8>>> + Send
+    {
+        let interface = interface_id.to_owned();
+        let operation = operation.to_owned();
+        let call = (self.call)(ServiceRequest {
+            interface_id: interface.clone(),
+            operation: operation.clone(),
+            payload,
+        });
+        async move {
+            let response = call.await;
+            match response.error {
+                None => Ok(response.payload),
+                Some(error) => {
+                    let details = error.message.clone();
+                    self.failure = Some(error);
+                    Err(bmux_plugin_sdk::TypedDispatchClientError::transport(
+                        interface, operation, details,
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Structured service error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceError {
@@ -2577,8 +2737,9 @@ pub mod prelude {
         PresentationUpdateError, PrimaryPresentationPublisher, RustPlugin, ServiceBridge,
         ServiceBridgeCallback, ServiceBridgeError, ServiceBridgeRequest, ServiceBridgeResponse,
         ServiceError, ServiceEventCallback, ServiceEventEmitter, ServiceRequest, ServiceResponse,
-        TransientProgressError, TransientProgressLimits, TransientProgressPublisher,
-        prepare_tool_from_definitions, prepare_tool_service_response,
+        TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
+        decode_endpoint_request, endpoint_response, prepare_tool_from_definitions,
+        prepare_tool_service_response, serve_generated,
     };
     pub use crate::{ProductHostBridge, define_plugin};
 }

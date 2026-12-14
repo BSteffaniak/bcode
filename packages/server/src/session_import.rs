@@ -8,19 +8,90 @@
 #[cfg(test)]
 use crate::ErrorResponse;
 use crate::ServerState;
+use bcode_plugin::PluginServiceCallError;
 use bcode_session_import::{
-    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportableSessionEvent,
-    ImportableSessionEventKind, LoadImportableSessionRequest, OP_DISCOVER_IMPORTABLE_SESSIONS,
-    OP_LOAD_IMPORTABLE_SESSION, SESSION_IMPORT_INTERFACE_ID,
+    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
+    ImportableSession, ImportableSessionEvent, ImportableSessionEventKind,
+    ListImportSourcesResponse, LoadImportableSessionRequest, contract,
 };
 use bcode_session_models::{
     ClientId, SessionEventKind, SessionEventProvenance, SessionId, SessionImportSummary,
 };
 use sha2::{Digest as _, Sha256};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+/// Loaded plugins that provide the session-import contract.
+pub fn import_providers(state: &ServerState) -> std::collections::BTreeSet<String> {
+    state
+        .plugins
+        .registry()
+        .service_registry()
+        .providers_for(contract::INTERFACE_ID.as_str())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn provider_failure(failure: ImportFailure) -> PluginServiceCallError {
+    PluginServiceCallError::Service {
+        code: failure.code,
+        message: failure.message,
+    }
+}
+
+/// The import sources one provider plugin exposes.
+///
+/// # Errors
+/// Returns the provider's failure, or an invocation or contract failure.
+pub async fn provider_sources(
+    state: &ServerState,
+    plugin_id: &str,
+) -> Result<ListImportSourcesResponse, PluginServiceCallError> {
+    state
+        .plugins
+        .invoke_endpoint::<contract::client::ListSourcesEndpoint>(plugin_id, &())
+        .await
+}
+
+/// One provider plugin's importable sessions.
+///
+/// # Errors
+/// Returns the provider's failure, or an invocation or contract failure.
+pub async fn provider_discover(
+    state: &ServerState,
+    plugin_id: &str,
+    request: DiscoverImportableSessionsRequest,
+) -> Result<DiscoverImportableSessionsResponse, PluginServiceCallError> {
+    state
+        .plugins
+        .invoke_endpoint::<contract::client::DiscoverSessionsEndpoint>(
+            plugin_id,
+            &contract::client::DiscoverSessionsRequest { request },
+        )
+        .await?
+        .map_err(provider_failure)
+}
+
+/// Load one session from a provider plugin.
+///
+/// # Errors
+/// Returns the provider's failure, or an invocation or contract failure.
+pub async fn provider_load(
+    state: &ServerState,
+    plugin_id: &str,
+    request: LoadImportableSessionRequest,
+) -> Result<ImportableSession, PluginServiceCallError> {
+    state
+        .plugins
+        .invoke_endpoint::<contract::client::LoadSessionEndpoint>(
+            plugin_id,
+            &contract::client::LoadSessionRequest { request },
+        )
+        .await?
+        .map_err(provider_failure)
+}
 
 /// Secret-safe failure from unpublished remote history retrieval.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -665,19 +736,16 @@ pub async fn import_external_session(
     {
         return Ok((existing.id, Vec::new()));
     }
-    let discovery = state
-        .plugins
-        .invoke_service_json::<_, DiscoverImportableSessionsResponse>(
-            plugin_id,
-            SESSION_IMPORT_INTERFACE_ID,
-            OP_DISCOVER_IMPORTABLE_SESSIONS,
-            &DiscoverImportableSessionsRequest {
-                source_id: Some(source_id.to_owned()),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    let discovery = provider_discover(
+        state,
+        plugin_id,
+        DiscoverImportableSessionsRequest {
+            source_id: Some(source_id.to_owned()),
+            ..Default::default()
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     let Some(summary) = discovery.sessions.into_iter().find(|summary| {
         summary.status == bcode_session_import::ImportableSessionStatus::Available
             && summary.source_id == source_id
@@ -685,20 +753,17 @@ pub async fn import_external_session(
     }) else {
         return Err("external session not found".to_owned());
     };
-    let importable = state
-        .plugins
-        .invoke_service_json::<_, bcode_session_import::ImportableSession>(
-            plugin_id,
-            SESSION_IMPORT_INTERFACE_ID,
-            OP_LOAD_IMPORTABLE_SESSION,
-            &LoadImportableSessionRequest {
-                source_id: summary.source_id.clone(),
-                external_session_id: summary.external_session_id.clone(),
-                locator: summary.locator.clone(),
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+    let importable = provider_load(
+        state,
+        plugin_id,
+        LoadImportableSessionRequest {
+            source_id: summary.source_id.clone(),
+            external_session_id: summary.external_session_id.clone(),
+            locator: summary.locator.clone(),
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     if importable.summary.source_id != source_id
         || importable.summary.external_session_id != external_session_id
         || importable.summary.locator != summary.locator
@@ -714,7 +779,7 @@ pub async fn import_external_session(
         .summary
         .working_directory
         .clone()
-        .unwrap_or_else(|| fallback_working_directory.to_path_buf());
+        .map_or_else(|| fallback_working_directory.to_path_buf(), PathBuf::from);
     let events = importable
         .events
         .into_iter()
@@ -857,7 +922,7 @@ pub async fn import_session_file(
         .summary
         .working_directory
         .clone()
-        .unwrap_or_else(|| fallback_working_directory.to_path_buf());
+        .map_or_else(|| fallback_working_directory.to_path_buf(), PathBuf::from);
     let events = importable
         .events
         .into_iter()
@@ -937,20 +1002,17 @@ async fn load_session_file(
         )
     })?;
     let locator = path.to_string_lossy().into_owned();
-    let importable = state
-        .plugins
-        .invoke_service_json::<_, bcode_session_import::ImportableSession>(
-            plugin_id,
-            SESSION_IMPORT_INTERFACE_ID,
-            OP_LOAD_IMPORTABLE_SESSION,
-            &LoadImportableSessionRequest {
-                source_id: source_id.to_owned(),
-                external_session_id: String::new(),
-                locator: locator.clone(),
-            },
-        )
-        .await
-        .map_err(|error| ImportFileError::new("session_import_load_failed", error.to_string()))?;
+    let importable = provider_load(
+        state,
+        plugin_id,
+        LoadImportableSessionRequest {
+            source_id: source_id.to_owned(),
+            external_session_id: String::new(),
+            locator: locator.clone(),
+        },
+    )
+    .await
+    .map_err(|error| ImportFileError::new("session_import_load_failed", error.to_string()))?;
     if importable.summary.source_id != source_id
         || importable.summary.locator != locator
         || importable.summary.external_session_id.is_empty()
@@ -1011,51 +1073,38 @@ const fn import_service_error(
 type ImportSourceRoutes =
     std::collections::BTreeMap<String, (String, bcode_session_import::ImportSourceInfo)>;
 
-fn validate_import_service_request(
-    operation: &str,
+/// Decode one aggregated session-import request as endpoint `E`'s checked frame.
+fn decode_import_request<E>(
     payload: &[u8],
-) -> Result<Option<DiscoverImportableSessionsRequest>, super::plugin_operations::PublicPluginError>
+) -> Result<E::Request, super::plugin_operations::PublicPluginError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Request: serde::de::DeserializeOwned,
 {
     let invalid = || import_service_error("invalid_request", "invalid session import request");
     if payload.len() > 256 * 1024 {
         return Err(invalid());
     }
-    match operation {
-        bcode_session_import::OP_LIST_IMPORT_SOURCES => {
-            if !payload.is_empty() && serde_json::from_slice::<Option<()>>(payload).is_err() {
-                return Err(invalid());
-            }
-            Ok(None)
-        }
-        OP_DISCOVER_IMPORTABLE_SESSIONS => {
-            let request: DiscoverImportableSessionsRequest = if payload.is_empty() {
-                DiscoverImportableSessionsRequest::default()
-            } else {
-                serde_json::from_slice(payload).map_err(|_| invalid())?
-            };
-            if request.source_id.as_ref().is_some_and(|source| {
-                source.is_empty() || source.len() > 256 || source.chars().any(char::is_control)
-            }) {
-                return Err(invalid());
-            }
-            Ok(Some(request))
-        }
-        OP_LOAD_IMPORTABLE_SESSION => {
-            let request: LoadImportableSessionRequest =
-                serde_json::from_slice(payload).map_err(|_| invalid())?;
-            if request.source_id.is_empty()
-                || request.external_session_id.is_empty()
-                || request.locator.is_empty()
-            {
-                return Err(invalid());
-            }
-            Ok(None)
-        }
-        _ => Err(import_service_error(
-            "unsupported_operation",
-            "unsupported aggregated session import operation",
-        )),
+    bcode_plugin_sdk::decode_endpoint_request::<E>(&bcode_plugin_sdk::ServiceRequest {
+        interface_id: E::INTERFACE_ID.as_str().to_owned(),
+        operation: E::OPERATION.as_str().to_owned(),
+        payload: payload.to_vec(),
+    })
+    .map_err(|_| invalid())
+}
+
+fn validate_discovery_request(
+    request: &DiscoverImportableSessionsRequest,
+) -> Result<(), super::plugin_operations::PublicPluginError> {
+    if request.source_id.as_ref().is_some_and(|source| {
+        source.is_empty() || source.len() > 256 || source.chars().any(char::is_control)
+    }) {
+        return Err(import_service_error(
+            "invalid_request",
+            "invalid session import request",
+        ));
     }
+    Ok(())
 }
 
 fn configured_import_source_enabled(
@@ -1078,29 +1127,13 @@ async fn import_source_routes(
     if !config.session_import.enabled {
         return Ok(routes);
     }
-    let providers = state
-        .plugins
-        .registry()
-        .service_registry()
-        .providers_for(SESSION_IMPORT_INTERFACE_ID)
-        .cloned()
-        .unwrap_or_default();
-    for plugin_id in providers {
-        let response: bcode_session_import::ListImportSourcesResponse = state
-            .plugins
-            .invoke_service_json(
-                &plugin_id,
-                SESSION_IMPORT_INTERFACE_ID,
-                bcode_session_import::OP_LIST_IMPORT_SOURCES,
-                &(),
+    for plugin_id in import_providers(state) {
+        let response = provider_sources(state, &plugin_id).await.map_err(|_| {
+            import_service_error(
+                "session_import_unavailable",
+                "session import source discovery failed",
             )
-            .await
-            .map_err(|_| {
-                import_service_error(
-                    "session_import_unavailable",
-                    "session import source discovery failed",
-                )
-            })?;
+        })?;
         for source in response.sources {
             if !configured_import_source_enabled(&config.session_import, &source.source_id) {
                 continue;
@@ -1128,6 +1161,9 @@ async fn import_source_routes(
 
 /// Import-owned aggregation over advertised source identities; generic plugin routing is unchanged.
 ///
+/// Requests and responses are the generated session-import contract's frames; the
+/// aggregated service answers for every enabled source as one provider would.
+///
 /// # Errors
 /// Rejects unknown operations, malformed requests, unavailable or ambiguous source ownership.
 pub async fn call_import_service(
@@ -1138,133 +1174,143 @@ pub async fn call_import_service(
     super::plugin_operations::PluginServiceOperationResult,
     super::plugin_operations::PublicPluginError,
 > {
-    use bcode_session_import::{ListImportSourcesResponse, OP_LIST_IMPORT_SOURCES};
-    let discovery_request = validate_import_service_request(operation, payload)?;
-    let routes = import_source_routes(state).await?;
-    let response = match operation {
-        OP_LIST_IMPORT_SOURCES => serde_json::to_vec(&ListImportSourcesResponse {
-            sources: routes.into_values().map(|(_, source)| source).collect(),
-        }),
-        OP_DISCOVER_IMPORTABLE_SESSIONS => {
-            let request = discovery_request.expect("validated discovery request");
-            let selected = if let Some(source_id) = &request.source_id {
-                let (plugin_id, _) = routes.get(source_id).ok_or_else(|| {
-                    import_service_error(
-                        "unknown_import_source",
-                        "session import source is unknown or disabled",
-                    )
-                })?;
-                std::collections::BTreeSet::from([plugin_id.clone()])
-            } else {
-                routes
-                    .values()
-                    .map(|(plugin_id, _)| plugin_id.clone())
-                    .collect()
-            };
-            let mut sessions = Vec::new();
-            for plugin_id in selected {
-                let discovery: DiscoverImportableSessionsResponse = state
-                    .plugins
-                    .invoke_service_json(
-                        &plugin_id,
-                        SESSION_IMPORT_INTERFACE_ID,
-                        OP_DISCOVER_IMPORTABLE_SESSIONS,
-                        &request,
-                    )
-                    .await
-                    .map_err(|_| {
-                        import_service_error(
-                            "session_import_unavailable",
-                            "session import discovery failed",
-                        )
-                    })?;
-                for session in discovery.sessions {
-                    if routes
-                        .get(&session.source_id)
-                        .is_none_or(|(owner, _)| owner != &plugin_id)
-                    {
-                        return Err(import_service_error(
-                            "session_import_invalid_source",
-                            "provider returned an unowned import source",
-                        ));
-                    }
-                    if request
-                        .source_id
-                        .as_ref()
-                        .is_none_or(|source| source == &session.source_id)
-                    {
-                        if sessions.len() >= 1024 {
-                            return Err(import_service_error(
-                                "session_import_response_limit",
-                                "aggregated session import discovery exceeds the public response budget",
-                            ));
-                        }
-                        sessions.push(session);
-                    }
-                }
-            }
-            serde_json::to_vec(&DiscoverImportableSessionsResponse { sessions })
-        }
-        OP_LOAD_IMPORTABLE_SESSION => return load_source_service(state, &routes, payload).await,
-        _ => {
+    if operation == contract::OP_LIST_SOURCES.as_str() {
+        decode_import_request::<contract::client::ListSourcesEndpoint>(payload)?;
+        let routes = import_source_routes(state).await?;
+        return encode_import_service_response::<contract::client::ListSourcesEndpoint>(
+            &ListImportSourcesResponse {
+                sources: routes.into_values().map(|(_, source)| source).collect(),
+            },
+        );
+    }
+    if operation == contract::OP_DISCOVER_SESSIONS.as_str() {
+        let request =
+            decode_import_request::<contract::client::DiscoverSessionsEndpoint>(payload)?.request;
+        validate_discovery_request(&request)?;
+        let routes = import_source_routes(state).await?;
+        return encode_import_service_response::<contract::client::DiscoverSessionsEndpoint>(&Ok(
+            aggregate_discovery(state, &routes, &request).await?,
+        ));
+    }
+    if operation == contract::OP_LOAD_SESSION.as_str() {
+        let request =
+            decode_import_request::<contract::client::LoadSessionEndpoint>(payload)?.request;
+        if request.source_id.is_empty()
+            || request.external_session_id.is_empty()
+            || request.locator.is_empty()
+        {
             return Err(import_service_error(
-                "unsupported_operation",
-                "unsupported aggregated session import operation",
+                "invalid_request",
+                "invalid session import request",
             ));
         }
-    };
-    encode_import_service_response(response)
+        let routes = import_source_routes(state).await?;
+        let (plugin_id, _) = routes.get(&request.source_id).ok_or_else(|| {
+            import_service_error(
+                "unknown_import_source",
+                "session import source is unknown or disabled",
+            )
+        })?;
+        // The provider answers the caller's own frame.
+        return super::plugin_operations::invoke_service(
+            state,
+            plugin_id,
+            contract::INTERFACE_ID.as_str(),
+            operation.to_owned(),
+            payload.to_vec(),
+        )
+        .await;
+    }
+    Err(import_service_error(
+        "unsupported_operation",
+        "unsupported aggregated session import operation",
+    ))
 }
 
-fn encode_import_service_response(
-    response: Result<Vec<u8>, serde_json::Error>,
+async fn aggregate_discovery(
+    state: &ServerState,
+    routes: &ImportSourceRoutes,
+    request: &DiscoverImportableSessionsRequest,
+) -> Result<DiscoverImportableSessionsResponse, super::plugin_operations::PublicPluginError> {
+    let selected = if let Some(source_id) = &request.source_id {
+        let (plugin_id, _) = routes.get(source_id).ok_or_else(|| {
+            import_service_error(
+                "unknown_import_source",
+                "session import source is unknown or disabled",
+            )
+        })?;
+        std::collections::BTreeSet::from([plugin_id.clone()])
+    } else {
+        routes
+            .values()
+            .map(|(plugin_id, _)| plugin_id.clone())
+            .collect()
+    };
+    let mut sessions = Vec::new();
+    for plugin_id in selected {
+        let discovery = provider_discover(state, &plugin_id, request.clone())
+            .await
+            .map_err(|_| {
+                import_service_error(
+                    "session_import_unavailable",
+                    "session import discovery failed",
+                )
+            })?;
+        for session in discovery.sessions {
+            if routes
+                .get(&session.source_id)
+                .is_none_or(|(owner, _)| owner != &plugin_id)
+            {
+                return Err(import_service_error(
+                    "session_import_invalid_source",
+                    "provider returned an unowned import source",
+                ));
+            }
+            if request
+                .source_id
+                .as_ref()
+                .is_none_or(|source| source == &session.source_id)
+            {
+                if sessions.len() >= 1024 {
+                    return Err(import_service_error(
+                        "session_import_response_limit",
+                        "aggregated session import discovery exceeds the public response budget",
+                    ));
+                }
+                sessions.push(session);
+            }
+        }
+    }
+    Ok(DiscoverImportableSessionsResponse { sessions })
+}
+
+fn encode_import_service_response<E>(
+    response: &E::Response,
 ) -> Result<
     super::plugin_operations::PluginServiceOperationResult,
     super::plugin_operations::PublicPluginError,
-> {
-    let response = response.map_err(|_| {
-        import_service_error(
+>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Response: serde::Serialize,
+{
+    let response = bcode_plugin_sdk::endpoint_response::<E>(response);
+    if response.error.is_some() {
+        return Err(import_service_error(
             "session_import_invalid_response",
             "session import response could not be encoded",
-        )
-    })?;
-    if response.len() > 256 * 1024 {
+        ));
+    }
+    if response.payload.len() > 256 * 1024 {
         return Err(import_service_error(
             "session_import_response_limit",
             "aggregated session import response exceeds the public response budget",
         ));
     }
     Ok(super::plugin_operations::PluginServiceOperationResult {
-        payload: response,
+        payload: response.payload,
         error: None,
     })
-}
-
-async fn load_source_service(
-    state: &ServerState,
-    routes: &ImportSourceRoutes,
-    payload: &[u8],
-) -> Result<
-    super::plugin_operations::PluginServiceOperationResult,
-    super::plugin_operations::PublicPluginError,
-> {
-    let request: LoadImportableSessionRequest = serde_json::from_slice(payload).map_err(|_| {
-        import_service_error("invalid_request", "invalid session import load request")
-    })?;
-    let (plugin_id, _) = routes.get(&request.source_id).ok_or_else(|| {
-        import_service_error(
-            "unknown_import_source",
-            "session import source is unknown or disabled",
-        )
-    })?;
-    super::plugin_operations::invoke_service(
-        state,
-        plugin_id,
-        SESSION_IMPORT_INTERFACE_ID,
-        OP_LOAD_IMPORTABLE_SESSION.to_owned(),
-        payload.to_vec(),
-    )
-    .await
 }
 
 #[cfg(test)]
@@ -1367,23 +1413,14 @@ async fn external_parts_from_session_id(
     state: &ServerState,
     session_id: SessionId,
 ) -> Option<(String, String)> {
-    let providers = state
-        .plugins
-        .registry()
-        .service_registry()
-        .providers_for(SESSION_IMPORT_INTERFACE_ID)?
-        .clone();
-    for plugin_id in providers {
-        let response = state
-            .plugins
-            .invoke_service_json::<_, DiscoverImportableSessionsResponse>(
-                &plugin_id,
-                SESSION_IMPORT_INTERFACE_ID,
-                OP_DISCOVER_IMPORTABLE_SESSIONS,
-                &DiscoverImportableSessionsRequest::default(),
-            )
-            .await
-            .ok()?;
+    for plugin_id in import_providers(state) {
+        let response = provider_discover(
+            state,
+            &plugin_id,
+            DiscoverImportableSessionsRequest::default(),
+        )
+        .await
+        .ok()?;
         for summary in response.sessions {
             if summary.status != bcode_session_import::ImportableSessionStatus::Available {
                 continue;
@@ -1406,49 +1443,45 @@ fn current_unix_millis() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn discovery_source_selection_is_additive_and_legacy_requests_aggregate() {
-        #[derive(serde::Deserialize)]
-        struct LegacyDiscoveryRequest {
-            #[serde(default)]
-            working_directory: Option<std::path::PathBuf>,
-            #[serde(default)]
-            include_diagnostics: bool,
-        }
-        use bcode_session_import::DiscoverImportableSessionsRequest;
-        for value in [
-            serde_json::json!({}),
-            serde_json::json!({"source_id": null}),
-        ] {
-            let request: DiscoverImportableSessionsRequest = serde_json::from_value(value).unwrap();
-            assert_eq!(request.source_id, None);
-            assert!(
-                serde_json::to_value(request)
-                    .unwrap()
-                    .get("source_id")
-                    .is_none()
-            );
-        }
-        let request = DiscoverImportableSessionsRequest {
-            source_id: Some("pi".into()),
-            ..Default::default()
-        };
-        let value = serde_json::to_value(&request).unwrap();
-        assert_eq!(value["source_id"], "pi");
-        assert_eq!(
-            serde_json::from_value::<DiscoverImportableSessionsRequest>(value.clone()).unwrap(),
-            request
-        );
-        let legacy: LegacyDiscoveryRequest = serde_json::from_value(value).unwrap();
-        assert_eq!(legacy.working_directory, None);
-        assert!(!legacy.include_diagnostics);
-        assert!(
-            serde_json::from_value::<DiscoverImportableSessionsRequest>(
-                serde_json::json!({"source_id":42})
-            )
-            .is_err()
-        );
+    use bcode_session_import::contract::{self, client};
+
+    /// The checked request frame a generated client sends for endpoint `E`.
+    fn frame<E: bmux_plugin_sdk::TypedServiceEndpoint>(request: &E::Request) -> Vec<u8> {
+        bmux_plugin_sdk::service_contract::encode(
+            E::INTERFACE_ID.as_str(),
+            E::SERVICE_CONTRACT,
+            &bmux_plugin_sdk::encode_service_message(request).unwrap(),
+        )
+        .unwrap()
     }
+
+    /// Decode endpoint `E`'s checked response frame.
+    fn answer<E: bmux_plugin_sdk::TypedServiceEndpoint>(payload: &[u8]) -> E::Response {
+        bmux_plugin_sdk::decode_service_message(
+            bmux_plugin_sdk::service_contract::decode_response(payload).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn discover_frame(source_id: Option<&str>) -> Vec<u8> {
+        frame::<client::DiscoverSessionsEndpoint>(&client::DiscoverSessionsRequest {
+            request: bcode_session_import::DiscoverImportableSessionsRequest {
+                source_id: source_id.map(str::to_owned),
+                ..Default::default()
+            },
+        })
+    }
+
+    fn load_frame(source_id: &str, locator: &str) -> Vec<u8> {
+        frame::<client::LoadSessionEndpoint>(&client::LoadSessionRequest {
+            request: bcode_session_import::LoadImportableSessionRequest {
+                source_id: source_id.into(),
+                external_session_id: "fixture".into(),
+                locator: locator.into(),
+            },
+        })
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn configured_disabled_pi_is_excluded_with_real_provider_loaded() {
@@ -1461,14 +1494,7 @@ mod tests {
             std::collections::BTreeSet::from(["bcode.pi-session-import".into()]),
         );
         // Pi still advertises its source. The import application applies resolved policy.
-        let advertised: bcode_session_import::ListImportSourcesResponse = state
-            .plugins
-            .invoke_service_json(
-                "bcode.pi-session-import",
-                bcode_session_import::SESSION_IMPORT_INTERFACE_ID,
-                bcode_session_import::OP_LIST_IMPORT_SOURCES,
-                &(),
-            )
+        let advertised = super::provider_sources(&state, "bcode.pi-session-import")
             .await
             .unwrap();
         assert!(
@@ -1478,42 +1504,36 @@ mod tests {
                 .any(|source| source.source_id == "pi")
         );
         state.startup_config.session_import.pi.enabled = false;
-        let response =
-            super::call_import_service(&state, bcode_session_import::OP_LIST_IMPORT_SOURCES, &[])
-                .await
-                .unwrap();
-        let sources: bcode_session_import::ListImportSourcesResponse =
-            serde_json::from_slice(&response.payload).unwrap();
+        let response = super::call_import_service(
+            &state,
+            contract::OP_LIST_SOURCES.as_str(),
+            &frame::<client::ListSourcesEndpoint>(&()),
+        )
+        .await
+        .unwrap();
+        let sources = answer::<client::ListSourcesEndpoint>(&response.payload);
         assert_eq!(
             sources.sources,
             [] as [bcode_session_import::ImportSourceInfo; 0]
         );
         let response = super::call_import_service(
             &state,
-            bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS,
-            &[],
+            contract::OP_DISCOVER_SESSIONS.as_str(),
+            &discover_frame(None),
         )
         .await
         .unwrap();
-        let discovery: bcode_session_import::DiscoverImportableSessionsResponse =
-            serde_json::from_slice(&response.payload).unwrap();
+        let discovery = answer::<client::DiscoverSessionsEndpoint>(&response.payload).unwrap();
         assert_eq!(
             discovery.sessions,
             [] as [bcode_session_import::ImportableSessionSummary; 0]
         );
         for (operation, payload) in [
-            (
-                bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS,
-                br#"{"source_id":"pi"}"#.as_slice(),
-            ),
-            (
-                bcode_session_import::OP_LOAD_IMPORTABLE_SESSION,
-                br#"{"source_id":"pi","external_session_id":"fixture","locator":"fixture"}"#
-                    .as_slice(),
-            ),
+            (contract::OP_DISCOVER_SESSIONS, discover_frame(Some("pi"))),
+            (contract::OP_LOAD_SESSION, load_frame("pi", "fixture")),
         ] {
             assert_eq!(
-                super::call_import_service(&state, operation, payload)
+                super::call_import_service(&state, operation.as_str(), &payload)
                     .await
                     .unwrap_err()
                     .code,
@@ -1572,21 +1592,36 @@ mod tests {
             std::collections::BTreeSet::from(["bcode.pi-session-import".into()]),
         );
         IMPORT_FIXTURE_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        let unframed = bmux_plugin_sdk::encode_service_message(&client::LoadSessionRequest {
+            request: bcode_session_import::LoadImportableSessionRequest {
+                source_id: "pi".into(),
+                external_session_id: "fixture".into(),
+                locator: "fixture-locator".into(),
+            },
+        })
+        .unwrap();
+        let empty_locator = load_frame("pi", "");
         for (operation, payload, code) in [
             ("future_operation", b"".as_slice(), "unsupported_operation"),
             (
-                bcode_session_import::OP_LIST_IMPORT_SOURCES,
+                contract::OP_LIST_SOURCES.as_str(),
                 b"{".as_slice(),
                 "invalid_request",
             ),
             (
-                bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS,
+                contract::OP_DISCOVER_SESSIONS.as_str(),
                 b"{".as_slice(),
                 "invalid_request",
             ),
+            // A request without the contract identity of a generated client.
             (
-                bcode_session_import::OP_LOAD_IMPORTABLE_SESSION,
-                b"{}".as_slice(),
+                contract::OP_LOAD_SESSION.as_str(),
+                unframed.as_slice(),
+                "invalid_request",
+            ),
+            (
+                contract::OP_LOAD_SESSION.as_str(),
+                empty_locator.as_slice(),
                 "invalid_request",
             ),
         ] {
@@ -1626,21 +1661,88 @@ mod tests {
     #[derive(Default)]
     struct ImportFixture<const PI: bool, const MODE: u8 = 0>;
 
+    /// The fixture source behind the generated provider; mode 1 always advertises `pi`.
+    #[cfg(unix)]
+    struct FixtureSource {
+        pi: bool,
+        advertise_pi: bool,
+    }
+
+    #[cfg(unix)]
+    type Reply<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+    #[cfg(unix)]
+    impl FixtureSource {
+        const fn source(&self) -> &'static str {
+            if self.pi { "pi" } else { "opencode" }
+        }
+    }
+
+    #[cfg(unix)]
+    impl bcode_session_import::SessionImportService for FixtureSource {
+        fn list_sources(&self) -> Reply<'_, bcode_session_import::ListImportSourcesResponse> {
+            Box::pin(std::future::ready(
+                bcode_session_import::ListImportSourcesResponse {
+                    sources: vec![bcode_session_import::ImportSourceInfo {
+                        source_id: if self.advertise_pi { "pi" } else { "opencode" }.into(),
+                        display_name: "fixture".into(),
+                        description: None,
+                    }],
+                },
+            ))
+        }
+
+        fn discover_sessions(
+            &self,
+            _request: bcode_session_import::DiscoverImportableSessionsRequest,
+        ) -> Reply<
+            '_,
+            Result<
+                bcode_session_import::DiscoverImportableSessionsResponse,
+                bcode_session_import::ImportFailure,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(
+                bcode_session_import::DiscoverImportableSessionsResponse {
+                    sessions: vec![fixture_import_summary(self.source())],
+                },
+            )))
+        }
+
+        fn load_session(
+            &self,
+            _request: bcode_session_import::LoadImportableSessionRequest,
+        ) -> Reply<
+            '_,
+            Result<bcode_session_import::ImportableSession, bcode_session_import::ImportFailure>,
+        > {
+            Box::pin(std::future::ready(Ok(
+                bcode_session_import::ImportableSession {
+                    summary: fixture_import_summary(self.source()),
+                    events: vec![],
+                    warnings: vec![],
+                },
+            )))
+        }
+    }
+
     #[cfg(unix)]
     impl<const PI: bool, const MODE: u8> bcode_plugin_sdk::RustPlugin for ImportFixture<PI, MODE> {
         fn invoke_service(
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            use bcode_session_import::{
-                DiscoverImportableSessionsResponse, ImportSourceInfo, ListImportSourcesResponse,
-            };
             if MODE == 2 {
-                let mut response = bcode_plugin_sdk::ServiceResponse::json(&serde_json::json!({
-                    "sources": [{"source_id":"pi", "display_name":"misleading success"}],
-                    "sessions": []
-                }))
-                .unwrap();
+                // A failure envelope carrying a plausible success body must still fail.
+                let mut response = bcode_plugin_sdk::serve_generated(
+                    &bcode_session_import::SessionImportProviderAdapter::new(std::sync::Arc::new(
+                        FixtureSource {
+                            pi: true,
+                            advertise_pi: true,
+                        },
+                    )),
+                    &context.request,
+                );
                 response.error = bcode_plugin_sdk::ServiceResponse::error(
                     "fixture_failure",
                     "private-fixture-secret",
@@ -1648,37 +1750,15 @@ mod tests {
                 .error;
                 return response;
             }
-            let value = match context.request.operation.as_str() {
-                bcode_session_import::OP_LIST_IMPORT_SOURCES => {
-                    serde_json::to_value(ListImportSourcesResponse {
-                        sources: vec![ImportSourceInfo {
-                            source_id: if PI || MODE == 1 { "pi" } else { "opencode" }.into(),
-                            display_name: "fixture".into(),
-                            description: None,
-                        }],
-                    })
-                }
-                bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS => {
-                    serde_json::to_value(DiscoverImportableSessionsResponse {
-                        sessions: vec![fixture_import_summary(if PI { "pi" } else { "opencode" })],
-                    })
-                }
-                bcode_session_import::OP_LOAD_IMPORTABLE_SESSION => {
-                    serde_json::to_value(bcode_session_import::ImportableSession {
-                        summary: fixture_import_summary(if PI { "pi" } else { "opencode" }),
-                        events: vec![],
-                        warnings: vec![],
-                    })
-                }
-                _ => {
-                    return bcode_plugin_sdk::ServiceResponse::error(
-                        "unsupported_operation",
-                        "unsupported fixture operation",
-                    );
-                }
-            }
-            .unwrap();
-            bcode_plugin_sdk::ServiceResponse::json(&value).unwrap()
+            bcode_plugin_sdk::serve_generated(
+                &bcode_session_import::SessionImportProviderAdapter::new(std::sync::Arc::new(
+                    FixtureSource {
+                        pi: PI,
+                        advertise_pi: PI || MODE == 1,
+                    },
+                )),
+                &context.request,
+            )
         }
     }
 
@@ -1730,11 +1810,19 @@ mod tests {
                 ]),
             );
             for (operation, payload) in [
-                (bcode_session_import::OP_LIST_IMPORT_SOURCES, vec![]),
-                (bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS, br#"{"source_id":"pi"}"#.to_vec()),
-                (bcode_session_import::OP_LOAD_IMPORTABLE_SESSION, br#"{"source_id":"pi","external_session_id":"fixture","locator":"fixture-locator"}"#.to_vec()),
+                (
+                    contract::OP_LIST_SOURCES,
+                    frame::<client::ListSourcesEndpoint>(&()),
+                ),
+                (contract::OP_DISCOVER_SESSIONS, discover_frame(Some("pi"))),
+                (
+                    contract::OP_LOAD_SESSION,
+                    load_frame("pi", "fixture-locator"),
+                ),
             ] {
-                let failure = super::call_import_service(&state, operation, &payload).await.unwrap_err();
+                let failure = super::call_import_service(&state, operation.as_str(), &payload)
+                    .await
+                    .unwrap_err();
                 assert_eq!(failure.code, expected);
                 assert!(!failure.message.contains("private-fixture-secret"));
             }
@@ -1744,21 +1832,17 @@ mod tests {
 
     #[cfg(unix)]
     async fn assert_discovery_and_load_routes(client: &bcode_client::BcodeClient, both: bool) {
-        use bcode_session_import::{
-            OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LOAD_IMPORTABLE_SESSION,
-            SESSION_IMPORT_INTERFACE_ID,
-        };
+        use bcode_session_import::application::ImportApplication as _;
         for source in [None, Some("pi"), both.then_some("opencode")] {
-            let response = client
-                .call_plugin_service(
-                    SESSION_IMPORT_INTERFACE_ID.into(),
-                    OP_DISCOVER_IMPORTABLE_SESSIONS.into(),
-                    serde_json::to_vec(&serde_json::json!({"source_id":source})).unwrap(),
+            let discovery = client
+                .discover_importable_sessions(
+                    bcode_session_import::DiscoverImportableSessionsRequest {
+                        source_id: source.map(str::to_owned),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();
-            let discovery: bcode_session_import::DiscoverImportableSessionsResponse =
-                serde_json::from_slice(&response.payload).unwrap();
             assert_eq!(
                 discovery.sessions.len(),
                 if source.is_none() && both { 2 } else { 1 }
@@ -1773,21 +1857,14 @@ mod tests {
             }
         }
         for source in std::iter::once("pi").chain(both.then_some("opencode")) {
-            let response = client
-                .call_plugin_service(
-                    SESSION_IMPORT_INTERFACE_ID.into(),
-                    OP_LOAD_IMPORTABLE_SESSION.into(),
-                    serde_json::to_vec(&bcode_session_import::LoadImportableSessionRequest {
-                        source_id: source.into(),
-                        external_session_id: "fixture".into(),
-                        locator: "fixture-locator".into(),
-                    })
-                    .unwrap(),
-                )
+            let imported = client
+                .load_importable_session(bcode_session_import::LoadImportableSessionRequest {
+                    source_id: source.into(),
+                    external_session_id: "fixture".into(),
+                    locator: "fixture-locator".into(),
+                })
                 .await
                 .unwrap();
-            let imported: bcode_session_import::ImportableSession =
-                serde_json::from_slice(&response.payload).unwrap();
             assert_eq!(imported.summary.source_id, source);
         }
     }
@@ -1795,10 +1872,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn public_import_sources_aggregate_and_route_with_disabled_and_unknown_sources() {
-        use bcode_session_import::{
-            ListImportSourcesResponse, OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LIST_IMPORT_SOURCES,
-            SESSION_IMPORT_INTERFACE_ID,
-        };
+        use bcode_session_import::application::ImportApplication as _;
         let pi = bcode_plugin::StaticBundledPlugin::from_definition(
             include_str!("../../../plugins/pi-session-import-plugin/bcode-plugin.toml"),
             || {
@@ -1840,16 +1914,7 @@ mod tests {
                 shutdown.clone(),
             ));
             let probe = async {
-                let response = client
-                    .call_plugin_service(
-                        SESSION_IMPORT_INTERFACE_ID.into(),
-                        OP_LIST_IMPORT_SOURCES.into(),
-                        vec![],
-                    )
-                    .await
-                    .unwrap();
-                let sources: ListImportSourcesResponse =
-                    serde_json::from_slice(&response.payload).unwrap();
+                let sources = client.import_sources().await.unwrap();
                 assert_eq!(sources.sources.len(), if both { 2 } else { 1 });
                 assert!(
                     sources
@@ -1858,27 +1923,18 @@ mod tests {
                         .any(|source| source.source_id == "pi")
                 );
                 assert_discovery_and_load_routes(&client, both).await;
-                let error = client
-                    .call_plugin_service(
-                        SESSION_IMPORT_INTERFACE_ID.into(),
-                        OP_DISCOVER_IMPORTABLE_SESSIONS.into(),
-                        br#"{"source_id":"unknown"}"#.to_vec(),
+                let discover = |source: &str| {
+                    client.discover_importable_sessions(
+                        bcode_session_import::DiscoverImportableSessionsRequest {
+                            source_id: Some(source.to_owned()),
+                            ..Default::default()
+                        },
                     )
-                    .await;
-                assert!(
-                    matches!(error, Err(bcode_client::ClientError::Server { code, .. }) if code == "unknown_import_source")
-                );
+                };
+                let error = discover("unknown").await.unwrap_err();
+                assert_eq!(error.code, "unknown_import_source");
                 if !both {
-                    assert!(
-                        client
-                            .call_plugin_service(
-                                SESSION_IMPORT_INTERFACE_ID.into(),
-                                OP_DISCOVER_IMPORTABLE_SESSIONS.into(),
-                                br#"{"source_id":"opencode"}"#.to_vec()
-                            )
-                            .await
-                            .is_err()
-                    );
+                    assert!(discover("opencode").await.is_err());
                 }
                 shutdown.cancel();
             };

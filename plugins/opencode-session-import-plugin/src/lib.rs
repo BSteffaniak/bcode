@@ -8,11 +8,11 @@ use bcode_config::SessionImportPathMode;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::prelude::*;
 use bcode_session_import::{
-    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportSourceInfo,
-    ImportWarning, ImportableSession, ImportableSessionEvent, ImportableSessionEventKind,
-    ImportableSessionStatus, ImportableSessionSummary, ListImportSourcesResponse,
-    LoadImportableSessionRequest, OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LIST_IMPORT_SOURCES,
-    OP_LOAD_IMPORTABLE_SESSION, SESSION_IMPORT_INTERFACE_ID,
+    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
+    ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
+    ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportProviderAdapter,
+    SessionImportService,
 };
 use futures::executor::block_on;
 use serde_json::Value;
@@ -35,59 +35,65 @@ pub struct OpenCodeSessionImportPlugin;
 
 impl RustPlugin for OpenCodeSessionImportPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != SESSION_IMPORT_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported session import service interface",
-            );
-        }
-        match context.request.operation.as_str() {
-            OP_LIST_IMPORT_SOURCES => json_response(&ListImportSourcesResponse {
-                sources: vec![ImportSourceInfo {
-                    source_id: SOURCE_ID.to_string(),
-                    display_name: SOURCE_DISPLAY_NAME.to_string(),
-                    description: Some("OpenCode SQLite session history".to_string()),
-                }],
-            }),
-            OP_DISCOVER_IMPORTABLE_SESSIONS => discover_sessions(&context.request),
-            OP_LOAD_IMPORTABLE_SESSION => load_session(&context.request),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported session import operation",
-            ),
-        }
+        serve_generated(
+            &SessionImportProviderAdapter::new(std::sync::Arc::new(OpenCodeSource)),
+            &context.request,
+        )
     }
 }
 
-fn discover_sessions(request: &ServiceRequest) -> ServiceResponse {
-    if !opencode_import_enabled() {
-        return json_response(&DiscoverImportableSessionsResponse {
-            sessions: Vec::new(),
-        });
+/// The `OpenCode` source behind the generated session-import provider.
+struct OpenCodeSource;
+
+impl SessionImportService for OpenCodeSource {
+    fn list_sources(&self) -> Reply<'_, ListImportSourcesResponse> {
+        Box::pin(std::future::ready(ListImportSourcesResponse {
+            sources: vec![ImportSourceInfo {
+                source_id: SOURCE_ID.to_string(),
+                display_name: SOURCE_DISPLAY_NAME.to_string(),
+                description: Some("OpenCode SQLite session history".to_string()),
+            }],
+        }))
     }
-    let request = match request.payload_json::<DiscoverImportableSessionsRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let sessions = discover_opencode_sessions(
-        request.working_directory.as_deref(),
-        request.include_diagnostics,
-    );
-    json_response(&DiscoverImportableSessionsResponse { sessions })
+
+    fn discover_sessions(
+        &self,
+        request: DiscoverImportableSessionsRequest,
+    ) -> Reply<'_, Result<DiscoverImportableSessionsResponse, ImportFailure>> {
+        let sessions = if opencode_import_enabled() {
+            discover_opencode_sessions(
+                request.working_directory.as_deref().map(Path::new),
+                request.include_diagnostics,
+            )
+        } else {
+            Vec::new()
+        };
+        Box::pin(std::future::ready(Ok(DiscoverImportableSessionsResponse {
+            sessions,
+        })))
+    }
+
+    fn load_session(
+        &self,
+        request: LoadImportableSessionRequest,
+    ) -> Reply<'_, Result<ImportableSession, ImportFailure>> {
+        Box::pin(std::future::ready(load_session(&request)))
+    }
 }
 
-fn load_session(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<LoadImportableSessionRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+type Reply<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+fn load_session(
+    request: &LoadImportableSessionRequest,
+) -> Result<ImportableSession, ImportFailure> {
     if request.source_id != SOURCE_ID {
-        return ServiceResponse::error("unsupported_source", "unsupported import source");
+        return Err(ImportFailure::new(
+            "unsupported_source",
+            "unsupported import source",
+        ));
     }
-    match load_opencode_session(&request.locator, &request.external_session_id) {
-        Ok(session) => json_response(&session),
-        Err(error) => ServiceResponse::error("load_failed", error.to_string()),
-    }
+    load_opencode_session(&request.locator, &request.external_session_id)
+        .map_err(|error| ImportFailure::new("load_failed", error.to_string()))
 }
 
 fn discover_opencode_sessions(
@@ -162,7 +168,7 @@ fn discover_database_sessions(
     for summary in summaries {
         let summary = summary?;
         if let Some(working_directory) = working_directory
-            && summary.working_directory.as_deref() != Some(working_directory)
+            && summary.working_directory.as_deref().map(Path::new) != Some(working_directory)
         {
             continue;
         }
@@ -187,7 +193,7 @@ fn summary_from_row(
         external_session_id,
         locator: path.to_string_lossy().into_owned(),
         title: clean_title(&title),
-        working_directory: Some(PathBuf::from(directory)),
+        working_directory: Some(directory),
         created_at_ms,
         updated_at_ms,
         message_count,
@@ -733,15 +739,6 @@ fn i64_to_u64(value: i64) -> Option<u64> {
 
 fn u64_to_u32(value: Option<u64>) -> Option<u32> {
     value.and_then(|value| u32::try_from(value).ok())
-}
-
-fn json_response<T: serde::Serialize>(payload: &T) -> ServiceResponse {
-    ServiceResponse::json(payload)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
 }
 
 #[cfg(test)]

@@ -11928,45 +11928,39 @@ impl bcode_session_search::application::SearchApplication for BcodeClient {
 }
 
 impl BcodeClient {
-    async fn typed_import_service<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    /// Call one operation of the daemon's aggregated session-import contract.
+    async fn import_service<E: bmux_plugin_sdk::TypedServiceEndpoint>(
         &self,
-        operation: &str,
-        request: T,
-    ) -> Result<R, bcode_session_import::application::ImportApplicationFailure> {
-        let payload = serde_json::to_vec(&request).map_err(|_| {
-            bcode_session_import::application::ImportApplicationFailure {
-                code: "import_invalid_request".into(),
-                message: "import request could not be encoded".into(),
-            }
-        })?;
-        let response = Self::call_plugin_service(
-            self,
-            bcode_session_import::SESSION_IMPORT_INTERFACE_ID.into(),
-            operation.into(),
-            payload,
+        request: &E::Request,
+    ) -> Result<E::Response, bcode_session_import::application::ImportApplicationFailure> {
+        bcode_plugin_sdk::call_endpoint::<E, _, _>(
+            |request: bcode_plugin_sdk::ServiceRequest| async move {
+                match self
+                    .call_plugin_service(request.interface_id, request.operation, request.payload)
+                    .await
+                {
+                    Ok(response) => bcode_plugin_sdk::ServiceResponse {
+                        payload: response.payload,
+                        error: response.error.map(|error| bcode_plugin_sdk::ServiceError {
+                            code: error.code,
+                            message: error.message,
+                        }),
+                    },
+                    Err(error) => {
+                        let error = session_application_failure(error);
+                        bcode_plugin_sdk::ServiceResponse::error(error.code, error.message)
+                    }
+                }
+            },
+            request,
         )
         .await
-        .map_err(|error| {
-            let error = session_application_failure(error);
-            bcode_session_import::application::ImportApplicationFailure {
+        .map_err(
+            |error| bcode_session_import::application::ImportApplicationFailure {
                 code: error.code,
                 message: error.message,
-            }
-        })?;
-        if let Some(error) = response.error {
-            return Err(
-                bcode_session_import::application::ImportApplicationFailure {
-                    code: error.code,
-                    message: error.message,
-                },
-            );
-        }
-        serde_json::from_slice(&response.payload).map_err(|_| {
-            bcode_session_import::application::ImportApplicationFailure {
-                code: "import_invalid_response".into(),
-                message: "import source response is incompatible".into(),
-            }
-        })
+            },
+        )
     }
 }
 impl bcode_session_import::application::ImportApplication for BcodeClient {
@@ -11976,11 +11970,8 @@ impl bcode_session_import::application::ImportApplication for BcodeClient {
         bcode_session_import::ListImportSourcesResponse,
         bcode_session_import::application::ImportApplicationFailure,
     > {
-        self.typed_import_service(
-            bcode_session_import::OP_LIST_IMPORT_SOURCES,
-            serde_json::json!({}),
-        )
-        .await
+        self.import_service::<bcode_session_import::contract::client::ListSourcesEndpoint>(&())
+            .await
     }
     async fn discover_importable_sessions(
         &self,
@@ -11989,11 +11980,11 @@ impl bcode_session_import::application::ImportApplication for BcodeClient {
         bcode_session_import::DiscoverImportableSessionsResponse,
         bcode_session_import::application::ImportApplicationFailure,
     > {
-        self.typed_import_service(
-            bcode_session_import::OP_DISCOVER_IMPORTABLE_SESSIONS,
-            request,
-        )
-        .await
+        Ok(self
+            .import_service::<bcode_session_import::contract::client::DiscoverSessionsEndpoint>(
+                &bcode_session_import::contract::client::DiscoverSessionsRequest { request },
+            )
+            .await??)
     }
     async fn load_importable_session(
         &self,
@@ -12002,8 +11993,11 @@ impl bcode_session_import::application::ImportApplication for BcodeClient {
         bcode_session_import::ImportableSession,
         bcode_session_import::application::ImportApplicationFailure,
     > {
-        self.typed_import_service(bcode_session_import::OP_LOAD_IMPORTABLE_SESSION, request)
-            .await
+        Ok(self
+            .import_service::<bcode_session_import::contract::client::LoadSessionEndpoint>(
+                &bcode_session_import::contract::client::LoadSessionRequest { request },
+            )
+            .await??)
     }
     async fn import_session(
         &self,

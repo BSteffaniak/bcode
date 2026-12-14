@@ -55,3 +55,12 @@ pub trait ImportApplication: Sync {
         request: ApplicationImportRequest,
     ) -> impl Future<Output = Result<ApplicationImportResult, ImportApplicationFailure>> + Send;
 }
+
+impl From<crate::ImportFailure> for ImportApplicationFailure {
+    fn from(failure: crate::ImportFailure) -> Self {
+        Self {
+            code: failure.code,
+            message: failure.message,
+        }
+    }
+}

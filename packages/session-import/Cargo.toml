@@ -12,8 +12,18 @@ version     = { workspace = true }
 
 [dependencies]
 bcode_session_models = { workspace = true }
+bmux_ipc             = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 serde                = { workspace = true, features = ["derive", "std"] }
+
+[build-dependencies]
+bmux_plugin_schema = { workspace = true }
 
 [features]
 default          = []
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# The BPDL code build.rs generates into OUT_DIR references `bmux_ipc` and
+# `bmux_plugin_sdk`; machete cannot trace build scripts or OUT_DIR.
+ignored = ["bmux_ipc", "bmux_plugin_schema", "bmux_plugin_sdk"]

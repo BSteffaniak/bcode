@@ -1969,6 +1969,7 @@ dependencies = [
  "bcode_worktree_models",
  "bcode_xray",
  "bcode_xray_models",
+ "bmux_plugin_sdk",
  "hex",
  "libc",
  "notify",
@@ -3296,6 +3297,7 @@ dependencies = [
  "bcode_session_view_models",
  "bcode_tool",
  "bcode_usage_models",
+ "bmux_ipc",
  "bmux_keyboard",
  "bmux_plugin",
  "bmux_plugin_runtime",
@@ -3610,6 +3612,7 @@ dependencies = [
  "bcode_xray",
  "bcode_xray_models",
  "bmux_keyboard",
+ "bmux_plugin_sdk",
  "bmux_tui",
  "chrono",
  "futures 0.3.34",
@@ -3780,6 +3783,9 @@ name = "bcode_session_import"
 version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_session_models",
+ "bmux_ipc",
+ "bmux_plugin_schema",
+ "bmux_plugin_sdk",
  "serde",
 ]
 

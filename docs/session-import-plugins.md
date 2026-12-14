@@ -105,4 +105,4 @@ When source data cannot be represented exactly, the importer emits an `ImportWar
 
 ## Architecture boundary
 
-Import plugins implement the versioned `bcode.session_import/v1` service. Plugins own source discovery and decoding; the Bcode server owns duplicate detection, provenance, and canonical session creation. Import plugins never write Bcode's canonical event history directly.
+Import plugins implement the versioned `session-import/v1` service, declared in BPDL (`packages/session-import/bpdl/session-import.bpdl`). Plugins own source discovery and decoding; the Bcode server owns duplicate detection, provenance, and canonical session creation. Import plugins never write Bcode's canonical event history directly.

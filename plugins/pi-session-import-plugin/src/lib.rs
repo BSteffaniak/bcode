@@ -8,11 +8,11 @@ use bcode_config::SessionImportPathMode;
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::prelude::*;
 use bcode_session_import::{
-    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportSourceInfo,
-    ImportWarning, ImportableSession, ImportableSessionEvent, ImportableSessionEventKind,
-    ImportableSessionStatus, ImportableSessionSummary, ListImportSourcesResponse,
-    LoadImportableSessionRequest, OP_DISCOVER_IMPORTABLE_SESSIONS, OP_LIST_IMPORT_SOURCES,
-    OP_LOAD_IMPORTABLE_SESSION, SESSION_IMPORT_INTERFACE_ID,
+    DiscoverImportableSessionsRequest, DiscoverImportableSessionsResponse, ImportFailure,
+    ImportSourceInfo, ImportWarning, ImportableSession, ImportableSessionEvent,
+    ImportableSessionEventKind, ImportableSessionStatus, ImportableSessionSummary,
+    ListImportSourcesResponse, LoadImportableSessionRequest, SessionImportProviderAdapter,
+    SessionImportService,
 };
 use serde_json::Value;
 use std::fs::{self, File};
@@ -32,61 +32,69 @@ pub struct PiSessionImportPlugin;
 
 impl RustPlugin for PiSessionImportPlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != SESSION_IMPORT_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported session import service interface",
-            );
-        }
-        match context.request.operation.as_str() {
-            OP_LIST_IMPORT_SOURCES => json_response(&ListImportSourcesResponse {
-                sources: vec![ImportSourceInfo {
-                    source_id: SOURCE_ID.to_string(),
-                    display_name: SOURCE_DISPLAY_NAME.to_string(),
-                    description: Some("Pi JSONL session history".to_string()),
-                }],
-            }),
-            OP_DISCOVER_IMPORTABLE_SESSIONS => discover_sessions(&context.request),
-            OP_LOAD_IMPORTABLE_SESSION => load_session(&context.request),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported session import operation",
-            ),
-        }
+        serve_generated(
+            &SessionImportProviderAdapter::new(std::sync::Arc::new(PiSource)),
+            &context.request,
+        )
     }
 }
 
-fn discover_sessions(request: &ServiceRequest) -> ServiceResponse {
+/// The Pi source behind the generated session-import provider.
+struct PiSource;
+
+impl SessionImportService for PiSource {
+    fn list_sources(&self) -> Reply<'_, ListImportSourcesResponse> {
+        Box::pin(std::future::ready(ListImportSourcesResponse {
+            sources: vec![ImportSourceInfo {
+                source_id: SOURCE_ID.to_string(),
+                display_name: SOURCE_DISPLAY_NAME.to_string(),
+                description: Some("Pi JSONL session history".to_string()),
+            }],
+        }))
+    }
+
+    fn discover_sessions(
+        &self,
+        request: DiscoverImportableSessionsRequest,
+    ) -> Reply<'_, Result<DiscoverImportableSessionsResponse, ImportFailure>> {
+        Box::pin(std::future::ready(discover_sessions(&request)))
+    }
+
+    fn load_session(
+        &self,
+        request: LoadImportableSessionRequest,
+    ) -> Reply<'_, Result<ImportableSession, ImportFailure>> {
+        Box::pin(std::future::ready(load_session(request)))
+    }
+}
+
+type Reply<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+fn discover_sessions(
+    request: &DiscoverImportableSessionsRequest,
+) -> Result<DiscoverImportableSessionsResponse, ImportFailure> {
     if !pi_import_enabled() {
-        return json_response(&DiscoverImportableSessionsResponse {
+        return Ok(DiscoverImportableSessionsResponse {
             sessions: Vec::new(),
         });
     }
-    let request = match request.payload_json::<DiscoverImportableSessionsRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    match discover_pi_sessions(
-        request.working_directory.as_deref(),
+    discover_pi_sessions(
+        request.working_directory.as_deref().map(Path::new),
         request.include_diagnostics,
-    ) {
-        Ok(sessions) => json_response(&DiscoverImportableSessionsResponse { sessions }),
-        Err(error) => ServiceResponse::error("discover_failed", error.to_string()),
-    }
+    )
+    .map(|sessions| DiscoverImportableSessionsResponse { sessions })
+    .map_err(|error| ImportFailure::new("discover_failed", error.to_string()))
 }
 
-fn load_session(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<LoadImportableSessionRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+fn load_session(request: LoadImportableSessionRequest) -> Result<ImportableSession, ImportFailure> {
     if request.source_id != SOURCE_ID {
-        return ServiceResponse::error("unsupported_source", "unsupported import source");
+        return Err(ImportFailure::new(
+            "unsupported_source",
+            "unsupported import source",
+        ));
     }
-    match load_pi_session(&PathBuf::from(request.locator)) {
-        Ok(session) => json_response(&session),
-        Err(error) => ServiceResponse::error("load_failed", error.to_string()),
-    }
+    load_pi_session(&PathBuf::from(request.locator))
+        .map_err(|error| ImportFailure::new("load_failed", error.to_string()))
 }
 
 fn discover_pi_sessions(
@@ -154,7 +162,7 @@ fn discover_root_sessions(
                 continue;
             };
             if let Some(working_directory) = working_directory
-                && summary.working_directory.as_deref() != Some(working_directory)
+                && summary.working_directory.as_deref().map(Path::new) != Some(working_directory)
             {
                 continue;
             }
@@ -389,7 +397,7 @@ fn read_summary(path: &Path) -> Result<ImportableSessionSummary, std::io::Error>
     });
     let created_at_ms =
         string_field(&header, "timestamp").and_then(|timestamp| parse_iso_timestamp_ms(&timestamp));
-    let working_directory = string_field(&header, "cwd").map(PathBuf::from);
+    let working_directory = string_field(&header, "cwd");
     let mut title = None;
     let mut first_user = None;
     let mut message_count = 0_u64;
@@ -436,7 +444,7 @@ fn read_summary(path: &Path) -> Result<ImportableSessionSummary, std::io::Error>
         title: title.or(first_user).or_else(|| {
             working_directory
                 .as_ref()
-                .and_then(|cwd| cwd.file_name())
+                .and_then(|cwd| Path::new(cwd).file_name())
                 .and_then(|name| name.to_str())
                 .map(ToString::to_string)
         }),
@@ -647,15 +655,6 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
     Some(i64::from(era * 146_097 + doe - 719_468))
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 bcode_plugin_sdk::define_plugin!(
     PiSessionImportPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {
@@ -693,7 +692,7 @@ mod tests {
         assert_eq!(summary.title.as_deref(), Some("Named Pi Session"));
         assert_eq!(
             summary.working_directory.as_deref(),
-            Some(Path::new("/tmp/pi-project"))
+            Some("/tmp/pi-project")
         );
         assert_eq!(summary.created_at_ms, Some(1_779_483_433_970));
         assert_eq!(summary.message_count, Some(3));

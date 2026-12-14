@@ -4689,6 +4689,44 @@ impl PluginRuntimeHost {
         decode_service_response(response)
     }
 
+    /// Call one operation of a BPDL-generated contract on a loaded plugin.
+    ///
+    /// The request and response cross as the generated client's frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when invocation fails, the plugin returns a service error, or the
+    /// request or response does not match the endpoint's contract.
+    pub async fn invoke_endpoint<E>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        bcode_plugin_sdk::call_endpoint::<E, _, _>(
+            |request: ServiceRequest| async move {
+                self.invoke_service(
+                    plugin_id,
+                    request.interface_id,
+                    request.operation,
+                    request.payload,
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    ServiceResponse::error("plugin_invocation_failed", error.to_string())
+                })
+            },
+            request,
+        )
+        .await
+        .map_err(|failure| PluginServiceCallError::Service {
+            code: failure.code,
+            message: failure.message,
+        })
+    }
+
     /// Invoke a service operation on a loaded plugin by ID with JSON payloads and explicit scope.
     ///
     /// # Errors

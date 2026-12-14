@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class        = "query"
 description  = "Discover and load Pi sessions for one-time import into Bcode"
-interface_id = "bcode.session_import/v1"
+interface_id = "session-import/v1"
 name         = "Pi Session Import"
 
 [concurrency]
