@@ -3493,21 +3493,38 @@ fn search_backfill_status_message(
     )
 }
 
+/// How a plugin command's response is shown.
+#[derive(Debug, PartialEq)]
+struct PluginCommandPresentation {
+    /// The status line text.
+    status: Option<String>,
+    /// A failure's full diagnostic, kept as a transcript notice: the status line shows only
+    /// what fits its width.
+    failure_notice: Option<String>,
+    /// Native effects to apply, in order.
+    effects: Vec<bcode_command::CommandEffect>,
+}
+
 // Failed command responses may carry diagnostics but cannot request native effects.
 fn plugin_command_presentation(
     response: bcode_command::InvokeCommandResponse,
-) -> (Option<String>, Vec<bcode_command::CommandEffect>) {
+) -> PluginCommandPresentation {
     if response.success {
-        (response.message, response.effects)
+        PluginCommandPresentation {
+            status: response.message,
+            failure_notice: None,
+            effects: response.effects,
+        }
     } else {
-        (
-            Some(
-                response
-                    .message
-                    .unwrap_or_else(|| "Plugin command failed".to_owned()),
-            ),
-            Vec::new(),
-        )
+        let message = response
+            .message
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| "Plugin command failed".to_owned());
+        PluginCommandPresentation {
+            status: Some(message.clone()),
+            failure_notice: Some(message),
+            effects: Vec::new(),
+        }
     }
 }
 
@@ -4163,9 +4180,16 @@ pub fn apply_effect_result_with_frontend(
         },
         TuiEffectResult::PluginCommandInvoked { plugin_id, result } => match result {
             Ok(response) => {
-                let (message, effects) = plugin_command_presentation(response);
-                if let Some(message) = message {
-                    chat.app.set_status(message);
+                let PluginCommandPresentation {
+                    status,
+                    failure_notice,
+                    effects,
+                } = plugin_command_presentation(response);
+                if let Some(notice) = failure_notice {
+                    chat.app.push_ephemeral_system_plain(notice);
+                }
+                if let Some(status) = status {
+                    chat.app.set_status(status);
                 }
                 for effect in effects {
                     match effect {
@@ -8112,27 +8136,41 @@ mod scheduler_tests {
 
     #[test]
     fn failed_command_preserves_diagnostic_and_suppresses_native_effects() {
-        let (message, effects) = plugin_command_presentation(command_response(false));
-        assert_eq!(message.as_deref(), Some("command diagnostic"));
-        assert_eq!(effects, [] as [bcode_command::CommandEffect; 0]);
+        let presentation = plugin_command_presentation(command_response(false));
+        assert_eq!(presentation.status.as_deref(), Some("command diagnostic"));
+        assert_eq!(
+            presentation.failure_notice.as_deref(),
+            Some("command diagnostic")
+        );
+        assert_eq!(
+            presentation.effects,
+            [] as [bcode_command::CommandEffect; 0]
+        );
     }
 
     #[test]
     fn successful_command_preserves_native_effects_in_order() {
         let response = command_response(true);
         let expected = response.effects.clone();
-        let (message, effects) = plugin_command_presentation(response);
-        assert_eq!(message.as_deref(), Some("command diagnostic"));
-        assert_eq!(effects, expected);
+        let presentation = plugin_command_presentation(response);
+        assert_eq!(presentation.status.as_deref(), Some("command diagnostic"));
+        assert_eq!(presentation.failure_notice, None);
+        assert_eq!(presentation.effects, expected);
     }
 
     #[test]
     fn failed_command_without_message_has_failure_status() {
         let mut response = command_response(false);
         response.message = None;
-        let (message, effects) = plugin_command_presentation(response);
-        assert_eq!(message.as_deref(), Some("Plugin command failed"));
-        assert_eq!(effects, [] as [bcode_command::CommandEffect; 0]);
+        let presentation = plugin_command_presentation(response);
+        assert_eq!(
+            presentation.status.as_deref(),
+            Some("Plugin command failed")
+        );
+        assert_eq!(
+            presentation.effects,
+            [] as [bcode_command::CommandEffect; 0]
+        );
     }
 
     #[test]
