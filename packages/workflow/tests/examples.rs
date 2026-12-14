@@ -253,3 +253,95 @@ async fn example_triggers_bind_and_admit_events() {
         TriggerEventOutcome::Admitted { .. }
     ));
 }
+
+/// Runs `shell.exec` the way the shell plugin does: the configured command under `bash -c`,
+/// with the environment the step input sets.
+struct RunShell;
+
+#[async_trait::async_trait]
+impl bcode_workflow::TaskKind for RunShell {
+    fn name(&self) -> &'static str {
+        "shell.exec"
+    }
+
+    async fn run_phase(
+        &self,
+        runtime: &mut bcode_workflow::TaskRuntime,
+    ) -> bcode_workflow::PhaseResult {
+        let task = runtime.input().clone();
+        let command = task["config"]["command"].as_str().expect("command");
+        let env = task["input"]["env"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(command)
+            .envs(
+                env.iter()
+                    .map(|(name, value)| (name, value.as_str().expect("text value"))),
+            )
+            .output()
+            .expect("run bash");
+        let stdout = String::from_utf8(output.stdout).expect("utf-8");
+        runtime
+            .complete(serde_json::json!({ "stdout": stdout }))
+            .await
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_format_trio_greets_the_given_name() {
+    for extension in ["toml", "yaml", "json"] {
+        let path = examples()
+            .join("formats")
+            .join(format!("greet.workflow.{extension}"));
+        let format = Format::from_workflow_path(&path).expect("format");
+        let text = fs::read_to_string(&path).expect("read");
+        let document = representation::parse(&text, format).expect("parse");
+        for (input, greeting) in [
+            (serde_json::json!({ "who": "Ada" }), "hello Ada\n"),
+            (serde_json::json!({}), "hello world\n"),
+        ] {
+            let mut registry = bcode_workflow::TaskRegistry::with_builtins();
+            registry.register(Arc::new(RunShell));
+            let engine = Engine::builder(
+                Arc::new(MemoryStorage::new()),
+                EngineConfig::new("examples"),
+            )
+            .registry(registry)
+            .build();
+            let run = engine
+                .submit(bcode_workflow::models::Submission::new(
+                    document.workflow.clone(),
+                    input,
+                ))
+                .await
+                .expect("submit")
+                .run
+                .id;
+            engine.run_until_idle().await.expect("run");
+            let hello = engine
+                .reader()
+                .tasks(&run)
+                .await
+                .expect("tasks")
+                .into_iter()
+                .find(|task| {
+                    task.step_key
+                        .as_ref()
+                        .is_some_and(|key| key.as_str() == "hello")
+                })
+                .expect("hello task");
+            assert_eq!(
+                hello.terminal_outcome(),
+                Some(&bcode_workflow::models::TaskOutcome::Completed {
+                    result: serde_json::json!({ "stdout": greeting }),
+                }),
+                "{}",
+                path.display()
+            );
+        }
+    }
+}

@@ -9,9 +9,9 @@
       "plugin": "shell",
       "op": "exec",
       "version": 1,
-      "input": "{'who': input.who}",
+      "input": "{'env': {'WHO': has(input.who) ? input.who : 'world'}}",
       "retry": {"max_attempts": 3},
-      "config": {"command": "echo hello"}
+      "config": {"command": "echo \"hello $WHO\""}
     },
     {"key": "pause", "kind": "sleep", "needs": ["hello"], "duration_ms": 1000}
   ],

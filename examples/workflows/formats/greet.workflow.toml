@@ -9,9 +9,10 @@ properties = { who = { type = "string" } }
 [[steps]]
 key = "hello"
 kind = "shell.exec"
-input = "{'who': input.who}"
+# The command reads the name from the environment the step input sets.
+input = "{'env': {'WHO': has(input.who) ? input.who : 'world'}}"
 retry = 3
-config = { command = "echo hello" }
+config = { command = 'echo "hello $WHO"' }
 
 [[steps]]
 key = "pause"
