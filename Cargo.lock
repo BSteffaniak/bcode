@@ -4437,6 +4437,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcode_workflow_ui"
+version = "0.0.1-alpha.0"
+dependencies = [
+ "async-trait",
+ "bcode_keymap",
+ "bcode_workflow",
+ "bcode_workflow_models",
+ "bcode_workflow_ui_models",
+ "bmux_arrange",
+ "bmux_color",
+ "bmux_keyboard",
+ "bmux_text_edit",
+ "bmux_tui",
+ "bmux_tui_components",
+ "bmux_tui_runtime",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "bcode_workflow_ui_models"
 version = "0.0.1-alpha.0"
 dependencies = [
@@ -5243,6 +5263,7 @@ dependencies = [
  "bmux_text_edit",
  "bmux_tui",
  "bmux_unicode_segmentation",
+ "libm",
  "serde",
  "serde_json",
  "web-time",

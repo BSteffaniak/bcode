@@ -1,0 +1,497 @@
+//! [`WorkflowUi`]: the embeddable component.
+//!
+//! The component never owns the terminal. A host loop drives it:
+//!
+//! 1. [`WorkflowUi::poll`] drains feeds and finished actions (call it when the host's redraw
+//!    callback fires, or every frame);
+//! 2. [`WorkflowUi::handle_event`] applies terminal input;
+//! 3. [`WorkflowUi::paint`] draws into a paint context;
+//! 4. [`WorkflowUi::advance`] steps animations and says when the next frame is due.
+//!
+//! [`crate::run`] is such a loop for standalone use.
+
+mod actions;
+mod keys;
+mod pointer;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use bcode_workflow_models::RunId;
+use bmux_keyboard::KeyStroke;
+use bmux_tui::component::{Constraints, EventCx, LayoutCx, LayoutId, LayoutNode};
+use bmux_tui::event::Event;
+use bmux_tui::geometry::{Rect, Size};
+use bmux_tui::paint::PaintCx;
+use bmux_tui_components::panel_group::{PanelGroupConstraints, PanelGroupState, PanelSize};
+use bmux_tui_components::tab_bar::TabBarState;
+
+use crate::graph::{GraphView, Motion, PlanePaintRequest};
+use crate::host::WorkflowUiHost;
+use crate::keymap::{Action, Keymap};
+use crate::state::{Area, Author, Catalog, Inspector, Modal, Pane, RunView, Runs};
+use crate::styles::Styles;
+use crate::view::{self, Frame, PLANE_SLOT};
+
+use actions::Completion;
+
+/// How the component starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiOptions {
+    /// The area shown first.
+    pub area: Area,
+    /// Animation.
+    pub motion: Motion,
+}
+
+impl Default for UiOptions {
+    fn default() -> Self {
+        Self {
+            area: Area::Discover,
+            motion: Motion::Full,
+        }
+    }
+}
+
+/// What handling an event asks of the loop driving the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Response {
+    /// The event was for the UI.
+    pub handled: bool,
+    /// Paint again.
+    pub redraw: bool,
+    /// The user asked to leave.
+    pub exit: bool,
+}
+
+impl Response {
+    const IGNORED: Self = Self {
+        handled: false,
+        redraw: false,
+        exit: false,
+    };
+    const HANDLED: Self = Self {
+        handled: true,
+        redraw: false,
+        exit: false,
+    };
+    const REDRAW: Self = Self {
+        handled: true,
+        redraw: true,
+        exit: false,
+    };
+}
+
+/// A message under the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    /// The text.
+    pub text: String,
+    /// It reports a failure.
+    pub error: bool,
+}
+
+/// The panel groups' sizes, kept across frames so dragged dividers stay.
+#[derive(Debug)]
+pub struct Panels {
+    pub(crate) wide: RefCell<PanelGroupState>,
+    pub(crate) medium: RefCell<PanelGroupState>,
+    pub(crate) side: RefCell<PanelGroupState>,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        let state = |sizes: Vec<PanelSize>, min: u16| {
+            let mut state = PanelGroupState::new(sizes.clone());
+            state.set_constraints(vec![PanelGroupConstraints::new(min, None); sizes.len()]);
+            RefCell::new(state)
+        };
+        Self {
+            wide: state(
+                vec![
+                    PanelSize::fixed(34),
+                    PanelSize::flex(1),
+                    PanelSize::fixed(44),
+                ],
+                16,
+            ),
+            medium: state(vec![PanelSize::fixed(36), PanelSize::flex(1)], 20),
+            side: state(vec![PanelSize::flex(1), PanelSize::flex(1)], 4),
+        }
+    }
+}
+
+/// What the last paint placed, for routing input through the same geometry.
+#[derive(Debug, Default)]
+struct Retained {
+    size: Size,
+    layout: Option<LayoutNode>,
+    plane: Option<Rect>,
+    panes: Vec<(Pane, Rect)>,
+    fields: Vec<Rect>,
+    rows: Option<Rect>,
+}
+
+/// The workflow UI. See the [module docs](self).
+pub struct WorkflowUi {
+    pub(crate) host: Arc<dyn WorkflowUiHost>,
+    pub(crate) keymap: Keymap,
+    pub(crate) hint_keys: BTreeMap<Action, String>,
+    pub(crate) styles: Styles,
+    theme_generation: u64,
+    pub(crate) area: Area,
+    pub(crate) focus: Pane,
+    pub(crate) catalog: Catalog,
+    pub(crate) runs: Runs,
+    pub(crate) author: Author,
+    pub(crate) inspector: Inspector,
+    pub(crate) modal: Option<Modal>,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) area_tabs: RefCell<TabBarState>,
+    pub(crate) page_tabs: RefCell<TabBarState>,
+    pub(crate) panels: Panels,
+    completions: (mpsc::Sender<Completion>, mpsc::Receiver<Completion>),
+    retained: Retained,
+    pending: Vec<KeyStroke>,
+    exit: bool,
+    motion: Motion,
+}
+
+impl std::fmt::Debug for WorkflowUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowUi")
+            .field("area", &self.area)
+            .field("focus", &self.focus)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkflowUi {
+    /// A UI over `host`, subscribed to the catalog and the run list.
+    #[must_use]
+    pub fn new(host: Arc<dyn WorkflowUiHost>, options: UiOptions) -> Self {
+        let (keymap, keymap_error) = match Keymap::new(host.keymap_overrides()) {
+            Ok(keymap) => (keymap, None),
+            Err(error) => (Keymap::defaults(), Some(error.0)),
+        };
+        let hint_keys = Action::ALL
+            .iter()
+            .filter_map(|action| keymap.key(*action).map(|key| (*action, key)))
+            .collect();
+        let mut catalog = Catalog::new(options.motion);
+        catalog.live.subscribe(host.subscribe_catalog());
+        let mut runs = Runs::default();
+        runs.live.subscribe(host.subscribe_runs());
+        Self {
+            styles: Styles::new(host.theme()),
+            theme_generation: host.theme_generation(),
+            keymap,
+            hint_keys,
+            area: options.area,
+            focus: Pane::List,
+            catalog,
+            runs,
+            author: Author::new(options.motion),
+            inspector: Inspector::default(),
+            modal: None,
+            toast: keymap_error.map(|error| Toast {
+                text: format!("keybindings: {error}; using the defaults"),
+                error: true,
+            }),
+            area_tabs: RefCell::new(TabBarState::new(Some(options.area.index()))),
+            page_tabs: RefCell::new(TabBarState::new(Some(0))),
+            panels: Panels::default(),
+            completions: mpsc::channel(),
+            retained: Retained::default(),
+            pending: Vec::new(),
+            exit: false,
+            motion: options.motion,
+            host,
+        }
+    }
+
+    /// The area shown.
+    #[must_use]
+    pub const fn area(&self) -> Area {
+        self.area
+    }
+
+    /// The focused pane.
+    #[must_use]
+    pub const fn focus(&self) -> Pane {
+        self.focus
+    }
+
+    /// Whether the user asked to leave.
+    #[must_use]
+    pub const fn wants_exit(&self) -> bool {
+        self.exit
+    }
+
+    /// The message under the body.
+    #[must_use]
+    pub const fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    /// The open form, when one is open.
+    #[must_use]
+    pub const fn modal(&self) -> Option<&Modal> {
+        self.modal.as_ref()
+    }
+
+    /// The definition being edited.
+    #[must_use]
+    pub const fn authored(&self) -> Option<&bcode_workflow_models::Workflow> {
+        self.author.workflow.as_ref()
+    }
+
+    /// The open run.
+    #[must_use]
+    pub fn open_run_id(&self) -> Option<&RunId> {
+        self.runs.open.as_ref().map(|open| &open.run_id)
+    }
+
+    /// The plane of the area shown.
+    #[must_use]
+    pub fn graph(&self) -> Option<&GraphView> {
+        match self.area {
+            Area::Discover => Some(&self.catalog.preview),
+            Area::Runs => self.runs.open.as_ref().map(|open| &open.graph),
+            Area::Author => Some(&self.author.graph),
+        }
+    }
+
+    pub(crate) fn graph_mut(&mut self) -> Option<&mut GraphView> {
+        match self.area {
+            Area::Discover => Some(&mut self.catalog.preview),
+            Area::Runs => self.runs.open.as_mut().map(|open| &mut open.graph),
+            Area::Author => Some(&mut self.author.graph),
+        }
+    }
+
+    /// Where the last paint put the plane.
+    #[must_use]
+    pub const fn plane_viewport(&self) -> Option<Rect> {
+        self.retained.plane
+    }
+
+    /// Show `area`, focusing its list.
+    pub fn set_area(&mut self, area: Area, now: Instant) {
+        if self.area != area {
+            self.area = area;
+            self.modal = None;
+            self.inspector.cursor.select(Some(0), 1);
+            self.pending.clear();
+        }
+        if area == Area::Runs && self.runs.open.is_none() {
+            self.open_selected_run(now);
+        }
+    }
+
+    /// Drain feeds and finished actions at `now`; returns whether anything visible changed.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        let polled = self.catalog.live.poll();
+        changed |= polled.changed;
+        if polled.fresh {
+            let len = self.catalog.visible().len();
+            let selected = self.catalog.cursor.selected().unwrap_or(0);
+            self.catalog.cursor.select(Some(selected), len);
+            self.sync_preview(now);
+        }
+        let polled = self.runs.live.poll();
+        changed |= polled.changed;
+        if polled.fresh {
+            let len = self.runs.runs().len();
+            let selected = self.selected_run_index().or(Some(0));
+            self.runs.cursor.select(selected, len);
+            if self.area == Area::Runs && self.runs.open.is_none() {
+                self.open_selected_run(now);
+            }
+        }
+        if let Some(open) = self.runs.open.as_mut() {
+            let polled = open.live.poll();
+            changed |= polled.changed;
+            if polled.fresh
+                && let Some(snapshot) = open.live.snapshot()
+            {
+                let graph = snapshot.graph.clone();
+                open.graph.set_graph(graph, now);
+            }
+        }
+        while let Ok(completion) = self.completions.1.try_recv() {
+            self.complete(completion, now);
+            changed = true;
+        }
+        if self.host.theme_generation() != self.theme_generation {
+            self.theme_generation = self.host.theme_generation();
+            self.styles = Styles::new(self.host.theme());
+            changed = true;
+        }
+        changed
+    }
+
+    /// The index of the open run in the run list.
+    fn selected_run_index(&self) -> Option<usize> {
+        let open = self.runs.open.as_ref()?;
+        self.runs
+            .runs()
+            .iter()
+            .position(|run| run.run_id == open.run_id)
+    }
+
+    /// Follow run `run` on the plane (no-op when it is already open).
+    pub fn open_run(&mut self, run: RunId) {
+        if self
+            .runs
+            .open
+            .as_ref()
+            .is_some_and(|open| open.run_id == run)
+        {
+            return;
+        }
+        let mut live = crate::live::Live::default();
+        live.subscribe(self.host.subscribe_run(run.clone()));
+        self.runs.open = Some(RunView {
+            run_id: run,
+            live,
+            graph: GraphView::new(self.motion),
+        });
+        self.inspector.cursor.select(Some(0), 1);
+    }
+
+    fn open_selected_run(&mut self, _now: Instant) {
+        if let Some(run) = self.runs.selected().map(|run| run.run_id.clone()) {
+            self.open_run(run);
+        }
+    }
+
+    /// Show the selected catalog entry's outline.
+    pub(crate) fn sync_preview(&mut self, now: Instant) {
+        let selected = self.catalog.selected_outline();
+        let name = selected.as_ref().map(|(name, _)| name.clone());
+        if name == self.catalog.previewed {
+            if let Some((_, graph)) = selected {
+                self.catalog.preview.set_graph(graph, now);
+            }
+            return;
+        }
+        self.catalog.preview.clear();
+        self.catalog.previewed = name;
+        if let Some((_, graph)) = selected {
+            self.catalog.preview.set_graph(graph, now);
+        }
+    }
+
+    /// Step animations to `now`; returns when the next frame is due (`None` when nothing
+    /// moves).
+    pub fn advance(&mut self, now: Instant) -> Option<Instant> {
+        self.graph_mut().and_then(|graph| graph.advance(now))
+    }
+
+    fn sync_tabs(&self) {
+        self.area_tabs
+            .borrow_mut()
+            .set_selected(Some(self.area.index()));
+        let page = Pane::ALL.iter().position(|p| *p == self.focus);
+        self.page_tabs.borrow_mut().set_selected(page);
+        self.inspector
+            .tab_bar
+            .borrow_mut()
+            .set_selected(Some(self.inspector.tabs[self.area.index()]));
+    }
+
+    /// Paint the UI into `cx`'s whole area at `now`. Pointer events must arrive in the same
+    /// coordinates `cx` paints in.
+    pub fn paint(&mut self, cx: &mut PaintCx<'_, '_>, now: Instant) {
+        let area = cx.area();
+        let size = Size::new(area.width, area.height);
+        self.sync_tabs();
+        let (layout, plane, panes, fields, rows) = {
+            let frame = Frame::new(self, size.width, size.height);
+            let root = view::tree(self, &frame);
+            let layout = root.layout(Constraints::tight(size), &mut LayoutCx::default());
+            root.paint(&layout, cx);
+            let placed = EventCx::new(&layout);
+            let find = |id: &str| placed.find_visible_rect(&LayoutId::new(id.to_owned()));
+            let plane = find(PLANE_SLOT);
+            let panes = Pane::ALL
+                .iter()
+                .filter_map(|pane| find(view::pane_id(*pane)).map(|rect| (*pane, rect)))
+                .collect();
+            let fields = self
+                .modal
+                .as_ref()
+                .map(|modal| {
+                    (0..modal.form().fields.len())
+                        .map(|i| find(&format!("{}.{i}", view::FORM_FIELD)).unwrap_or_default())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let rows = find(view::INSPECTOR_ROWS);
+            (layout, plane, panes, fields, rows)
+        };
+        if let Some(viewport) = plane.filter(|r| r.width > 0 && r.height > 0) {
+            let styles = &self.styles;
+            let (graph, editor, prefix) = match self.area {
+                Area::Discover => (Some(&mut self.catalog.preview), None, "workflows.outline"),
+                Area::Runs => (
+                    self.runs.open.as_mut().map(|open| &mut open.graph),
+                    None,
+                    "workflows.run",
+                ),
+                Area::Author => (
+                    Some(&mut self.author.graph),
+                    Some(&self.author.editor),
+                    "workflows.author",
+                ),
+            };
+            if let Some(graph) = graph {
+                graph.paint(
+                    cx,
+                    PlanePaintRequest {
+                        viewport,
+                        styles,
+                        now,
+                        prefix,
+                        editor,
+                    },
+                );
+            }
+        }
+        self.retained = Retained {
+            size,
+            layout: Some(layout),
+            plane,
+            panes,
+            fields,
+            rows,
+        };
+    }
+
+    /// Apply one terminal event at `now`.
+    pub fn handle_event(&mut self, event: &Event, now: Instant) -> Response {
+        let response = match event {
+            Event::Key(stroke) => self.key(*stroke, now),
+            Event::Mouse(mouse) => self.mouse(*mouse, event, now),
+            Event::Paste(text) => self.paste(text, now),
+            Event::Resize(_) => Response::REDRAW,
+            Event::Focus(_) | Event::Tick | Event::User(_) => Response::IGNORED,
+        };
+        if response.exit {
+            self.exit = true;
+        }
+        response
+    }
+
+    pub(crate) fn say(&mut self, text: impl Into<String>, error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            error,
+        });
+    }
+}
