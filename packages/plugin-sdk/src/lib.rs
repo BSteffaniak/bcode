@@ -18,6 +18,7 @@ pub mod interaction_application;
 pub mod milestones;
 pub mod prompt_contribution;
 pub mod settled_turn;
+pub mod tool_service;
 /// Human-friendly path presentation helpers.
 pub use bcode_path_display as path;
 /// Portable contributor-owned action declarations.
@@ -2201,19 +2202,15 @@ impl ServiceRequest {
 ///
 /// # Errors
 ///
-/// Returns an error when the request payload is invalid, the tool is unknown, or authorization
-/// metadata cannot be encoded.
+/// Returns an error when the tool is unknown or the owner's policy refuses the request.
 pub fn prepare_tool_from_definitions(
-    request: &ServiceRequest,
+    preparation: &bcode_tool::ToolPreparationRequest,
     definitions: impl IntoIterator<Item = bcode_tool::ToolDefinition>,
     prepare_policy: impl FnOnce(
         &bcode_tool::ToolPreparationRequest,
         &bcode_tool::ToolDefinition,
     ) -> Result<ToolPolicyPreparation, String>,
 ) -> Result<bcode_tool::ToolPreparationResponse, String> {
-    let preparation = request
-        .payload_json::<bcode_tool::ToolPreparationRequest>()
-        .map_err(|error| error.to_string())?;
     let definition = definitions
         .into_iter()
         .find(|definition| definition.name == preparation.invocation.tool_name)
@@ -2223,25 +2220,25 @@ pub fn prepare_tool_from_definitions(
                 preparation.invocation.tool_name
             )
         })?;
-    let policy = prepare_policy(&preparation, &definition)?;
-    bcode_agent_profile::prepare_tool_policy(&preparation, &definition, policy)
+    let policy = prepare_policy(preparation, &definition)?;
+    bcode_agent_profile::prepare_tool_policy(preparation, &definition, policy)
 }
 
-/// Encode plugin tool preparation as a standard service response.
-#[must_use]
-pub fn prepare_tool_service_response(
-    request: &ServiceRequest,
+/// Prepare a plugin-owned tool, answering a refusal as the call's error.
+///
+/// # Errors
+///
+/// Returns the `invalid_preparation` response when preparation fails.
+pub fn prepare_tool(
+    preparation: &bcode_tool::ToolPreparationRequest,
     definitions: impl IntoIterator<Item = bcode_tool::ToolDefinition>,
     prepare_policy: impl FnOnce(
         &bcode_tool::ToolPreparationRequest,
         &bcode_tool::ToolDefinition,
     ) -> Result<ToolPolicyPreparation, String>,
-) -> ServiceResponse {
-    match prepare_tool_from_definitions(request, definitions, prepare_policy) {
-        Ok(response) => ServiceResponse::json(&response)
-            .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
-        Err(message) => ServiceResponse::error("invalid_preparation", message),
-    }
+) -> Result<bcode_tool::ToolPreparationResponse, ServiceResponse> {
+    prepare_tool_from_definitions(preparation, definitions, prepare_policy)
+        .map_err(|message| ServiceResponse::error("invalid_preparation", message))
 }
 
 /// Service response returned by plugins.
@@ -2780,7 +2777,7 @@ pub mod prelude {
         ServiceError, ServiceEventCallback, ServiceEventEmitter, ServiceRequest, ServiceResponse,
         TransientProgressError, TransientProgressLimits, TransientProgressPublisher, call_endpoint,
         decode_endpoint_request, decode_endpoint_response, endpoint_request, endpoint_response,
-        prepare_tool_from_definitions, prepare_tool_service_response, serve_generated,
+        prepare_tool, prepare_tool_from_definitions, serve_generated, tool_service,
     };
     pub use crate::{ProductHostBridge, define_plugin};
 }

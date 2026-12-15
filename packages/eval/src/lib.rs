@@ -1366,25 +1366,23 @@ fn direct_tool_preparation_request(
     })
 }
 
-fn plugin_service_payload(
+fn decode_plugin_service_payload<E: bmux_plugin_sdk::TypedServiceEndpoint>(
     operation: &str,
     response: bcode_ipc::PluginServiceResponse,
-) -> Result<Vec<u8>, EvalError> {
-    if let Some(error) = response.error {
-        return Err(EvalError::Client(format!(
+) -> Result<E::Response, EvalError> {
+    bcode_plugin_sdk::decode_endpoint_response::<E>(&response.into()).map_err(|error| {
+        EvalError::Client(format!(
             "{operation} failed ({}): {}",
             error.code, error.message
-        )));
-    }
-    Ok(response.payload)
+        ))
+    })
 }
 
-fn decode_plugin_service_payload<T: serde::de::DeserializeOwned>(
-    operation: &str,
-    response: bcode_ipc::PluginServiceResponse,
-) -> Result<T, EvalError> {
-    let payload = plugin_service_payload(operation, response)?;
-    serde_json::from_slice(&payload).map_err(EvalError::Json)
+/// The tool contract request frame for `request`, ready for a daemon plugin call.
+fn tool_frame(
+    request: bmux_plugin_sdk::Result<bcode_plugin_sdk::ServiceRequest>,
+) -> Result<bcode_plugin_sdk::ServiceRequest, EvalError> {
+    request.map_err(|error| EvalError::Client(error.to_string()))
 }
 
 fn execute_direct_tool_variant(
@@ -1429,36 +1427,42 @@ fn execute_direct_tool_variant(
             &format!("eval:{}:{}:{}:{repetition}", suite.id, case.id, variant.id),
         )?;
         let preparation_start = Instant::now();
+        let frame = tool_frame(bcode_plugin_sdk::tool_service::prepare_tool_request(
+            preparation,
+        ))?;
         let prepared = client
             .invoke_plugin_service(
                 plugin_id.clone(),
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_string(),
-                bcode_tool::OP_PREPARE_TOOL.to_string(),
-                serde_json::to_vec(&preparation)?,
+                frame.interface_id,
+                frame.operation,
+                frame.payload,
             )
             .await
             .map_err(|error| EvalError::Client(error.to_string()))?;
-        let prepared = decode_plugin_service_payload::<bcode_tool::ToolPreparationResponse>(
-            "tool preparation",
-            prepared,
-        )?;
+        let prepared = decode_plugin_service_payload::<
+            bcode_tool::contract::client::PrepareToolEndpoint,
+        >("tool preparation", prepared)?;
         let request = bcode_tool::ToolInvocationRequest {
             tool_call_id,
             name: config.tool_name.clone(),
             arguments: config.arguments.clone(),
             preparation_descriptor: prepared.descriptor,
         };
+        let frame = tool_frame(bcode_plugin_sdk::tool_service::invoke_tool_request(request))?;
         let start = Instant::now();
         let response = client
             .invoke_plugin_service(
                 plugin_id,
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_string(),
-                bcode_tool::OP_INVOKE_TOOL.to_string(),
-                serde_json::to_vec(&request)?,
+                frame.interface_id,
+                frame.operation,
+                frame.payload,
             )
             .await
             .map_err(|error| EvalError::Client(error.to_string()))?;
-        let response = plugin_service_payload("tool invocation", response)?;
+        let tool_response = decode_plugin_service_payload::<
+            bcode_tool::contract::client::InvokeToolEndpoint,
+        >("tool invocation", response)?;
+        let response = serde_json::to_vec(&tool_response)?;
         let stdout_path = rep_dir.join("direct-tool-response.json");
         let mut measurements = EvalMeasurementSet::new();
         measurements.insert(
@@ -1471,8 +1475,6 @@ fn execute_direct_tool_variant(
         );
         measurements.insert("direct_tool_response_bytes".into(), response.len() as f64);
         fs::write(&stdout_path, &response)?;
-        let tool_response =
-            serde_json::from_slice::<bcode_tool::ToolInvocationResponse>(&response)?;
         measurements.insert(
             "tool_output_bytes".into(),
             tool_response.output.len() as f64,
@@ -1509,22 +1511,25 @@ async fn resolve_tool_plugin_id(
     let mut matches = Vec::new();
     for service in services
         .into_iter()
-        .filter(|service| service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID)
+        .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str())
     {
-        let payload = serde_json::to_vec(&bcode_tool::ListToolsRequest::default())?;
+        let frame = tool_frame(bcode_plugin_sdk::tool_service::list_tools_request())?;
         let response = client
             .invoke_plugin_service(
                 service.plugin_id.clone(),
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_string(),
-                bcode_tool::OP_LIST_TOOLS.to_string(),
-                payload,
+                frame.interface_id,
+                frame.operation,
+                frame.payload,
             )
             .await
             .map_err(|error| EvalError::Client(error.to_string()))?;
         if response.error.is_some() {
             continue;
         }
-        let list = serde_json::from_slice::<bcode_tool::ToolList>(&response.payload)?;
+        let list = decode_plugin_service_payload::<bcode_tool::contract::client::ListToolsEndpoint>(
+            "tool discovery",
+            response,
+        )?;
         if list.tools.iter().any(|tool| tool.name == tool_name) {
             matches.push(service.plugin_id);
         }
@@ -3284,25 +3289,21 @@ pub fn list_loaded_tools() -> Result<Vec<bcode_tool::ToolDefinition>, EvalError>
         let mut tools = Vec::new();
         for service in services
             .into_iter()
-            .filter(|service| service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID)
+            .filter(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str())
         {
-            let payload = serde_json::to_vec(&bcode_tool::ListToolsRequest::default())?;
+            let frame = tool_frame(bcode_plugin_sdk::tool_service::list_tools_request())?;
             let response = client
                 .invoke_plugin_service(
                     service.plugin_id,
-                    bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_string(),
-                    bcode_tool::OP_LIST_TOOLS.to_string(),
-                    payload,
+                    frame.interface_id,
+                    frame.operation,
+                    frame.payload,
                 )
                 .await
                 .map_err(|error| EvalError::Client(error.to_string()))?;
-            if let Some(error) = response.error {
-                return Err(EvalError::Client(format!(
-                    "tool provider returned {}: {}",
-                    error.code, error.message
-                )));
-            }
-            let list = serde_json::from_slice::<bcode_tool::ToolList>(&response.payload)?;
+            let list = decode_plugin_service_payload::<
+                bcode_tool::contract::client::ListToolsEndpoint,
+            >("tool provider", response)?;
             tools.extend(list.tools);
         }
         tools.sort_by(|left, right| left.name.cmp(&right.name));
@@ -5769,17 +5770,18 @@ required = false
 
     #[test]
     fn plugin_service_errors_fail_closed_before_payload_decode() {
-        let error = decode_plugin_service_payload::<bcode_tool::ToolPreparationResponse>(
-            "tool preparation",
-            bcode_ipc::PluginServiceResponse {
-                payload: b"not-json".to_vec(),
-                error: Some(bcode_ipc::PluginServiceError {
-                    code: "invalid_preparation".to_owned(),
-                    message: "owner rejected request".to_owned(),
-                }),
-            },
-        )
-        .expect_err("service error");
+        let error =
+            decode_plugin_service_payload::<bcode_tool::contract::client::PrepareToolEndpoint>(
+                "tool preparation",
+                bcode_ipc::PluginServiceResponse {
+                    payload: b"not-json".to_vec(),
+                    error: Some(bcode_ipc::PluginServiceError {
+                        code: "invalid_preparation".to_owned(),
+                        message: "owner rejected request".to_owned(),
+                    }),
+                },
+            )
+            .expect_err("service error");
 
         assert!(
             matches!(error, EvalError::Client(message) if message.contains("invalid_preparation"))

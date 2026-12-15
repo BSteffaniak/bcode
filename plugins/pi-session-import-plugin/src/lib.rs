@@ -669,7 +669,11 @@ bcode_plugin_sdk::define_plugin!(
         }],
         manifest_toml: Some(MANIFEST.into()),
     },
-    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default(),
+    registrations = bcode_plugin_sdk::definition::ProductRegistrations::default()
+        .with_service_contract(bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_session_import::contract::INTERFACE_ID,
+            bcode_session_import::contract::SERVICE_CONTRACT,
+        ),),
 );
 
 #[cfg(test)]

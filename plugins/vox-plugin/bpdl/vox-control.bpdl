@@ -22,12 +22,14 @@ interface vox-actions {
     }
 
     /// Acceptance is not a claim of transcription or delivery completion.
+    @strict
     record action-response {
         /// The local runtime accepted the action. Never retry automatically.
         accepted: bool,
     }
 
     /// A normalized, secret-safe failure.
+    @strict
     record vox-failure {
         code: string,
         message: string,
@@ -41,7 +43,9 @@ interface vox-actions {
 @capability(VOX_CONTROL)
 @interface-version(1)
 interface vox-status {
-    /// Portable runtime state.
+    /// Portable runtime state, tagged by `state` as the runtime reports it.
+    @strict
+    @tag("state")
     variant status {
         /// No operation.
         idle,
@@ -56,6 +60,7 @@ interface vox-status {
     }
 
     /// Availability and state, excluding transcripts and device details.
+    @strict
     record status-response {
         /// Whether the request reached a client-local runtime.
         local_frontend: bool,
@@ -64,6 +69,7 @@ interface vox-status {
     }
 
     /// A normalized, secret-safe failure.
+    @strict
     record vox-failure {
         code: string,
         message: string,

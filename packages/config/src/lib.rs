@@ -15595,7 +15595,7 @@ extends = ["a"]
                 plugin_id: plugin_id.to_owned(),
                 adapter_id: adapter_id.to_owned(),
                 schema: "test.visual".to_owned(),
-                service_interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+                service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
                 surfaces: vec!["tui".to_owned()],
                 priority: 0,
                 producer_default: false,

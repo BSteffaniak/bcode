@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class        = "tool_execution"
 description  = "Start, inspect, follow up, respond to, and interrupt managed external sessions through host admission"
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 name         = "Managed External Sessions"
 
 [[services]]

@@ -74,7 +74,9 @@ impl ConcurrentRustPlugin for HarnessPlugin {
             context.request.operation.as_str(),
         ) {
             (configuration::INTERFACE_ID, _) => configuration::invoke(&context),
-            (bcode_tool::TOOL_SERVICE_INTERFACE_ID, _) => tools::invoke(&context),
+            _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {
+                tools::invoke(&context)
+            }
             (COMMAND_INTERFACE_ID, OP_INVOKE_COMMAND) => invoke_command(&context),
             _ => ServiceResponse::error(
                 "unsupported_operation",

@@ -106,12 +106,11 @@ pub mod openai {
 }
 pub use bcode_tool::PreparedToolInvocation;
 pub use bcode_tool::{
-    ListToolsRequest, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifactWriteRequest,
-    ToolArtifactWriteResolution, ToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
-    ToolExchangeResponsePolicy, ToolExecutionOptions, ToolInvocationDescriptor,
-    ToolInvocationInput, ToolInvocationInputResolution, ToolInvocationLifecycleEvent,
-    ToolInvocationLifecycleStage, ToolInvocationResponse, ToolInvocationResult,
-    ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
+    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolDefinition, ToolExchangeRequest,
+    ToolExchangeResolution, ToolExchangeResponsePolicy, ToolExecutionOptions,
+    ToolInvocationDescriptor, ToolInvocationInput, ToolInvocationInputResolution,
+    ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationResponse,
+    ToolInvocationResult, ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
     ToolPreparationRequest, ToolPreparationResponse,
 };
 
@@ -4468,11 +4467,11 @@ async fn prepare_plugin_tool(
         message: "embedded plugin preparation requires a native Tokio runtime; no compatible execution host is configured".to_owned(),
     })?;
     plugins
-        .invoke_service_json_scoped(
+        .invoke_endpoint_scoped::<bcode_tool::contract::client::PrepareToolEndpoint>(
             plugin_id,
-            bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-            bcode_tool::OP_PREPARE_TOOL,
-            request,
+            &bcode_tool::contract::client::PrepareToolRequest {
+                request: request.clone(),
+            },
             bcode_plugin::PluginInvocationScope::session(session_id.to_string())
                 .with_work_id(request.invocation.invocation_id.clone()),
         )
@@ -4502,7 +4501,10 @@ async fn execute_plugin_tool(
         arguments: descriptor.arguments.clone(),
         preparation_descriptor,
     };
-    let payload = serde_json::to_vec(&request).map_err(|error| RuntimeError::ToolExecution {
+    let request = bcode_plugin::endpoint_service_request::<
+        bcode_tool::contract::client::InvokeToolEndpoint,
+    >(&bcode_tool::contract::client::InvokeToolRequest { request })
+    .map_err(|error| RuntimeError::ToolExecution {
         tool_name: descriptor.tool_name.clone(),
         message: error.to_string(),
     })?;
@@ -4523,9 +4525,9 @@ async fn execute_plugin_tool(
     let mut invocation = plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,
-            bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-            bcode_tool::OP_INVOKE_TOOL,
-            payload,
+            request.interface_id,
+            request.operation,
+            request.payload,
             plugin_scope,
             Some(bridge),
         )
@@ -4573,11 +4575,12 @@ async fn execute_plugin_tool(
                     tool_name: descriptor.tool_name.clone(),
                     message: error.to_string(),
                 })?;
-                return bcode_plugin::decode_service_response(response).map_err(|error| {
-                    RuntimeError::ToolExecution {
-                        tool_name: descriptor.tool_name.clone(),
-                        message: error.to_string(),
-                    }
+                return bcode_plugin::decode_endpoint_service_response::<
+                    bcode_tool::contract::client::InvokeToolEndpoint,
+                >(&response)
+                .map_err(|error| RuntimeError::ToolExecution {
+                    tool_name: descriptor.tool_name.clone(),
+                    message: error.to_string(),
                 });
             }
         }
@@ -6332,7 +6335,7 @@ impl Bcode {
     ///
     /// Tool definitions, policy metadata, side-effect classification, permission requirements,
     /// and UI metadata come directly from the owning plugin. Plugins without a declared
-    /// `bcode.tool/v1` service are not queried.
+    /// `tool/v1` service are not queried.
     ///
     /// # Errors
     ///
@@ -6348,10 +6351,9 @@ impl Bcode {
             .manifests()
             .values()
             .filter(|manifest| {
-                manifest
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == TOOL_SERVICE_INTERFACE_ID)
+                manifest.services.iter().any(|service| {
+                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+                })
             })
             .map(|manifest| manifest.id.clone())
             .collect::<Vec<_>>();
@@ -6361,12 +6363,7 @@ impl Bcode {
                 .plugins
                 .as_ref()
                 .ok_or(BcodeError::MissingPluginRuntime)?
-                .invoke_service_json::<_, ToolList>(
-                    &plugin_id,
-                    TOOL_SERVICE_INTERFACE_ID,
-                    OP_LIST_TOOLS,
-                    &ListToolsRequest::default(),
-                )
+                .invoke_endpoint::<bcode_tool::contract::client::ListToolsEndpoint>(&plugin_id, &())
                 .await
                 .map_err(|error| BcodeError::ToolExecution(error.to_string()))?;
             discovered.extend(
@@ -11085,16 +11082,15 @@ impl AgentBuilder {
             .clone()
             .ok_or(BcodeError::MissingPluginRuntime)?;
         let registry = plugins.registry().service_registry();
-        let Some(providers) = registry.providers_for(bcode_tool::TOOL_SERVICE_INTERFACE_ID) else {
+        let Some(providers) = registry.providers_for(bcode_tool::contract::INTERFACE_ID.as_str())
+        else {
             return Ok(self);
         };
         for plugin_id in providers {
-            let list: bcode_tool::ToolList = plugins
-                .invoke_service_json_scoped(
+            let list = plugins
+                .invoke_endpoint_scoped::<bcode_tool::contract::client::ListToolsEndpoint>(
                     plugin_id,
-                    bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                    bcode_tool::OP_LIST_TOOLS,
-                    &bcode_tool::ListToolsRequest::default(),
+                    &(),
                     bcode_plugin::PluginInvocationScope::Global,
                 )
                 .await

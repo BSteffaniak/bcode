@@ -6,13 +6,10 @@
 use bcode_agent_profile::{ToolPolicyOperation, tool_policy_authorization_metadata};
 use bcode_plugin_sdk::{
     ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest,
+    ServiceCancellation, ServiceEventEmitter,
 };
 use bcode_shell_plugin::ShellPlugin;
-use bcode_tool::{
-    OP_PREPARE_TOOL, TOOL_SERVICE_INTERFACE_ID, ToolInvocationDescriptor, ToolPreparationRequest,
-    ToolPreparationResponse,
-};
+use bcode_tool::{ToolInvocationDescriptor, ToolPreparationRequest, ToolPreparationResponse};
 
 fn context(source: &str) -> NativeServiceContext {
     let request = ToolPreparationRequest {
@@ -25,11 +22,7 @@ fn context(source: &str) -> NativeServiceContext {
     };
     NativeServiceContext {
         plugin_id: "bcode.shell".to_owned(),
-        request: ServiceRequest {
-            interface_id: TOOL_SERVICE_INTERFACE_ID.to_owned(),
-            operation: OP_PREPARE_TOOL.to_owned(),
-            payload: serde_json::to_vec(&request).unwrap(),
-        },
+        request: bcode_plugin_sdk::tool_service::prepare_tool_request(request).unwrap(),
         config: PluginConfigContext::default(),
         events: ServiceEventEmitter::default(),
         cancellation: ServiceCancellation::default(),
@@ -39,10 +32,10 @@ fn context(source: &str) -> NativeServiceContext {
 }
 
 fn preparation(source: &str) -> ToolPreparationResponse {
-    ShellPlugin
-        .invoke_service_concurrent(context(source))
-        .payload_json()
-        .expect("shell preparation should decode")
+    bcode_plugin_sdk::decode_endpoint_response::<bcode_tool::contract::client::PrepareToolEndpoint>(
+        &ShellPlugin.invoke_service_concurrent(context(source)),
+    )
+    .expect("shell preparation should decode")
 }
 
 #[test]

@@ -19,8 +19,7 @@ use bcode_provider_auth_models::{
     AuthSecretField, AuthSecretValidation,
 };
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
+    ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult,
     ToolInvocationServiceRequest, ToolInvocationServiceResolution, ToolList,
 };
@@ -133,7 +132,9 @@ impl RustPlugin for WebSearchPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => self.invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => {
+                self.invoke_tool_service(&context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported web search plugin service interface",
@@ -232,30 +233,27 @@ fn exa_auth_provider_contribution() -> AuthProviderContribution {
 
 impl WebSearchPlugin {
     fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        match context.request.operation.as_str() {
-            OP_LIST_TOOLS => {
+        tool_service::serve(
+            &context.request,
+            || {
                 let credentials = ProviderCredentials::new(context.credentials());
-                list_tools(&context.request, &context.config, &credentials)
-            }
-            bcode_tool::OP_PREPARE_TOOL => {
+                Ok(list_tools(&context.config, &credentials))
+            },
+            |preparation| {
                 let credentials = ProviderCredentials::new(context.credentials());
-                prepare_web_tool_service_response(&context.request, &context.config, &credentials)
-            }
-            OP_INVOKE_TOOL => self.invoke_tool(context),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported tool service operation",
-            ),
-        }
+                prepare_web_tool(&preparation, &context.config, &credentials)
+            },
+            |invocation| Ok(self.invoke_tool(context, &invocation)),
+        )
     }
 
-    fn invoke_tool(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let invocation = match context.request.payload_json::<ToolInvocationRequest>() {
-            Ok(invocation) => invocation,
-            Err(error) => return invalid_request(&error),
-        };
+    fn invoke_tool(
+        &self,
+        context: &NativeServiceContext,
+        invocation: &ToolInvocationRequest,
+    ) -> ToolInvocationResponse {
         if context.cancellation.is_cancelled() {
-            return json_response(&tool_error("web tool cancelled".to_string()));
+            return tool_error("web tool cancelled".to_string());
         }
         if let Some(schema) = web_request_schema(&invocation.name) {
             let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
@@ -273,12 +271,12 @@ impl WebSearchPlugin {
                 &invocation.arguments,
             ));
         }
-        let response = match invocation.name.as_str() {
+        match invocation.name.as_str() {
             "web.search" => self.invoke_search(
                 &context.config,
                 ProviderCredentials::new(context.credentials()),
                 &context.cancellation,
-                &invocation,
+                invocation,
                 context.events.clone(),
                 context.bridge.clone(),
             ),
@@ -286,14 +284,14 @@ impl WebSearchPlugin {
                 &context.config,
                 ProviderCredentials::new(context.credentials()),
                 &context.cancellation,
-                &invocation,
+                invocation,
                 context.events.clone(),
             ),
             "web.status" => {
                 let credentials = ProviderCredentials::new(context.credentials());
                 invoke_status(&context.config, &credentials)
             }
-            "web.inspect" => invoke_inspect(&invocation),
+            "web.inspect" => invoke_inspect(invocation),
             _ => ToolInvocationResponse {
                 output: format!("unsupported web tool: {}", invocation.name),
                 is_error: true,
@@ -301,8 +299,7 @@ impl WebSearchPlugin {
                 full_output: None,
                 result: None,
             },
-        };
-        json_response(&response)
+        }
     }
 
     fn invoke_search(
@@ -978,23 +975,16 @@ fn web_policy_operation(
     )
 }
 
-fn prepare_web_tool_service_response(
-    request: &ServiceRequest,
+fn prepare_web_tool(
+    preparation_request: &bcode_tool::ToolPreparationRequest,
     config: &bcode_plugin_sdk::PluginConfigContext,
     credentials: &ProviderCredentials,
-) -> ServiceResponse {
-    let preparation_request = match request.payload_json::<bcode_tool::ToolPreparationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let mut response = match prepare_tool_from_definitions(
-        request,
+) -> Result<bcode_tool::ToolPreparationResponse, ServiceResponse> {
+    let mut response = prepare_tool(
+        preparation_request,
         web_tool_definitions(config, credentials),
         web_policy_operation,
-    ) {
-        Ok(response) => response,
-        Err(message) => return ServiceResponse::error("invalid_preparation", message),
-    };
+    )?;
     if preparation_request.invocation.tool_name == "web.search" {
         let route_id = preparation_request
             .host_context
@@ -1024,7 +1014,7 @@ fn prepare_web_tool_service_response(
         })
         .unwrap_or(serde_json::Value::Null);
     }
-    json_response(&response)
+    Ok(response)
 }
 
 fn search_model_native(
@@ -1954,17 +1944,12 @@ fn web_tool_definitions(
 }
 
 fn list_tools(
-    request: &ServiceRequest,
     config: &bcode_plugin_sdk::PluginConfigContext,
     credentials: &ProviderCredentials,
-) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_discovery(
-        web_tool_definitions(config, credentials),
-        |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
-    ))
+) -> ToolList {
+    ToolList::with_discovery(web_tool_definitions(config, credentials), |_tool| {
+        bcode_tool::ToolDiscoveryPolicy::new(true)
+    })
 }
 
 fn web_request_schema(operation: &str) -> Option<&'static str> {
@@ -2913,17 +2898,6 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     input.chars().take(max_chars).collect()
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn search_tool_response(value: &SearchResponse, tool_call_id: &str) -> ToolInvocationResponse {
     match serde_json::to_string_pretty(value).and_then(|output| {
         let payload = serde_json::to_value(value)?;
@@ -2982,7 +2956,7 @@ fn web_artifact_result(
     payload: serde_json::Value,
 ) -> ToolInvocationResult {
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-web-{artifact_suffix}"),
             producer_plugin_id: WEB_SEARCH_PLUGIN_ID.to_string(),
             schema: schema.to_string(),
@@ -2991,7 +2965,7 @@ fn web_artifact_result(
             title: Some(title.to_string()),
             metadata: payload,
             refs: Vec::new(),
-        }),
+        },
     }
 }
 
@@ -3158,8 +3132,8 @@ mod tests {
         let native_context = NativeServiceContext {
             plugin_id: WEB_SEARCH_PLUGIN_ID.to_owned(),
             request: ServiceRequest {
-                interface_id: TOOL_SERVICE_INTERFACE_ID.to_owned(),
-                operation: OP_INVOKE_TOOL.to_owned(),
+                interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
+                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_owned(),
                 payload: Vec::new(),
             },
             config: context.clone(),

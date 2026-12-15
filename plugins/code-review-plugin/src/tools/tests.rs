@@ -9,10 +9,13 @@ use bcode_code_review_models::{
     ReviewFileHunksRequest, ReviewLineKind, ReviewTarget, ReviewWorkspace,
 };
 use bcode_plugin_sdk::prelude::{RustPlugin as _, ServiceResponse};
-use bcode_tool::{
-    OP_INVOKE_TOOL, OP_LIST_TOOLS, OP_PREPARE_TOOL, TOOL_SERVICE_INTERFACE_ID,
-    ToolInvocationResponse, ToolList, ToolPreparationResponse,
-};
+use bcode_plugin_sdk::{decode_endpoint_response, tool_service};
+use bcode_tool::contract::client::{InvokeToolEndpoint, ListToolsEndpoint, PrepareToolEndpoint};
+use bcode_tool::{ToolInvocationResponse, ToolList, ToolPreparationResponse};
+
+const OP_LIST_TOOLS: &str = "list_tools";
+const OP_PREPARE_TOOL: &str = "prepare_tool";
+const OP_INVOKE_TOOL: &str = "invoke_tool";
 use serde_json::{Value, json};
 
 struct Harness {
@@ -54,23 +57,35 @@ impl Harness {
 
     fn service(&mut self, operation: &str, payload: &Value) -> ServiceResponse {
         let config = self.config();
-        let context = serde_json::from_value(json!({
+        let request = match operation {
+            OP_LIST_TOOLS => tool_service::list_tools_request(),
+            OP_PREPARE_TOOL => tool_service::prepare_tool_request(
+                serde_json::from_value(payload.clone()).expect("preparation request"),
+            ),
+            _ => tool_service::invoke_tool_request(
+                serde_json::from_value(payload.clone()).expect("invocation request"),
+            ),
+        }
+        .expect("request");
+        let mut context: bcode_plugin_sdk::NativeServiceContext = serde_json::from_value(json!({
             "plugin_id": "bcode.code_review",
-            "request": {
-                "interface_id": TOOL_SERVICE_INTERFACE_ID,
-                "operation": operation,
-                "payload": serde_json::to_vec(payload).expect("payload"),
-            },
+            "request": {"interface_id": "", "operation": "", "payload": []},
             "config": { "config": config },
         }))
         .expect("context");
+        context.request = request;
         self.plugin.invoke_service(context)
+    }
+
+    fn list(&mut self) -> ToolList {
+        decode_endpoint_response::<ListToolsEndpoint>(&self.service(OP_LIST_TOOLS, &json!({})))
+            .expect("list")
     }
 
     fn prepare(&mut self, tool: &str, arguments: &Value, session: &str) -> ToolPreparationResponse {
         let response = self.prepare_raw(tool, arguments, session);
-        assert!(response.error.is_none(), "{tool}: {:?}", response.error);
-        response.payload_json().expect("preparation")
+        decode_endpoint_response::<PrepareToolEndpoint>(&response)
+            .unwrap_or_else(|error| panic!("{tool}: {error:?}"))
     }
 
     fn prepare_raw(&mut self, tool: &str, arguments: &Value, session: &str) -> ServiceResponse {
@@ -100,8 +115,8 @@ impl Harness {
                 "preparation_descriptor": prepared.descriptor,
             }),
         );
-        assert!(response.error.is_none(), "{tool}: {:?}", response.error);
-        response.payload_json().expect("invocation")
+        decode_endpoint_response::<InvokeToolEndpoint>(&response)
+            .unwrap_or_else(|error| panic!("{tool}: {error:?}"))
     }
 
     fn ok(&mut self, tool: &str, arguments: &Value, session: &str) -> String {
@@ -207,8 +222,7 @@ const SESSION: &str = "11111111-2222-4333-8444-555555555555";
 #[test]
 fn reads_are_read_only_and_changes_ask_for_permission() {
     let mut harness = Harness::new();
-    let response = harness.service(OP_LIST_TOOLS, &json!({}));
-    let list: ToolList = response.payload_json().expect("list");
+    let list = harness.list();
     let names: Vec<&str> = list.tools.iter().map(|tool| tool.name.as_str()).collect();
     for name in [
         "code_review.list_reviews",
@@ -264,10 +278,7 @@ fn reads_are_read_only_and_changes_ask_for_permission() {
 #[test]
 fn the_default_agents_are_offered_every_review_tool_they_may_use() {
     let mut harness = Harness::new();
-    let list: ToolList = harness
-        .service(OP_LIST_TOOLS, &json!({}))
-        .payload_json()
-        .expect("list");
+    let list = harness.list();
     let config = bcode_default_agents_plugin::default_config();
     let active = |agent: &str| {
         bcode_agent_policy::active_tools_for(&bcode_agent_policy::agent_config(&config, agent))

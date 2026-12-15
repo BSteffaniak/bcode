@@ -451,6 +451,49 @@ pub struct ProductRegistrations {
     pub interaction_policy: resources::InteractionResourcePolicy,
     /// Existing local composer contributor factories.
     pub composer: Option<fn() -> crate::composer::PluginComposerRegistry>,
+    /// BPDL-generated contracts this plugin serves, beyond the tool contract the SDK
+    /// serves for every tool owner.
+    pub service_contracts: Vec<ProductServiceContract>,
+}
+
+/// One BPDL-generated contract a product plugin serves: its wire interface id and
+/// contract identity, the evidence a host needs to route checked frames to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductServiceContract {
+    /// Generated wire interface id (`<name>/v<N>`).
+    pub interface_id: bmux_plugin_sdk::InterfaceId,
+    /// Generated `SERVICE_CONTRACT` identity bytes.
+    pub contract: &'static [u8],
+}
+
+impl ProductServiceContract {
+    /// Declare one served contract from its generated `INTERFACE_ID` and `SERVICE_CONTRACT`.
+    #[must_use]
+    pub const fn new(interface_id: bmux_plugin_sdk::InterfaceId, contract: &'static [u8]) -> Self {
+        Self {
+            interface_id,
+            contract,
+        }
+    }
+}
+
+impl ProductRegistrations {
+    /// Declare a served BPDL-generated contract.
+    #[must_use]
+    pub fn with_service_contract(mut self, contract: ProductServiceContract) -> Self {
+        self.service_contracts.push(contract);
+        self
+    }
+
+    /// Every served generated contract, the SDK-served tool contract included.
+    fn served_contracts(&self) -> Vec<ProductServiceContract> {
+        let mut contracts = self.service_contracts.clone();
+        contracts.push(ProductServiceContract::new(
+            bcode_tool::contract::INTERFACE_ID,
+            bcode_tool::contract::SERVICE_CONTRACT,
+        ));
+        contracts
+    }
 }
 
 impl ProductRegistrations {
@@ -1050,6 +1093,13 @@ impl<P: ProductImplementation> PluginInstance for ProductInstance<P> {
             })
             .collect())
     }
+    fn service_contract_for(&self, interface: &str) -> Option<&'static [u8]> {
+        self.registrations
+            .served_contracts()
+            .into_iter()
+            .find(|contract| contract.interface_id.as_str() == interface)
+            .map(|contract| contract.contract)
+    }
     fn register_typed_services(&self, registry: &mut TypedServiceRegistry) -> PluginResult<()> {
         let provider: Arc<dyn BcodePluginService> = Arc::new(NativeProductService {
             implementation: self.implementation.clone(),
@@ -1095,7 +1145,8 @@ pub fn rust_plugin_definition_with_registrations<P: RustPlugin>(
     registrations: ProductRegistrations,
     host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
 ) -> PluginDefinition {
-    let (metadata, declaration_error) = manifest::shared_metadata(metadata);
+    let (metadata, declaration_error) =
+        manifest::shared_metadata(metadata, &registrations.served_contracts());
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
         if let Some(error) = &declaration_error {
@@ -1147,7 +1198,8 @@ pub fn concurrent_plugin_definition_with_registrations<P: ConcurrentRustPlugin>(
     registrations: ProductRegistrations,
     host: impl Fn(PluginCreateContext) -> Arc<dyn ProductInvocationHost> + Send + Sync + 'static,
 ) -> PluginDefinition {
-    let (metadata, declaration_error) = manifest::shared_metadata(metadata);
+    let (metadata, declaration_error) =
+        manifest::shared_metadata(metadata, &registrations.served_contracts());
     let plugin_id = metadata.plugin_id.clone();
     PluginDefinition::new(metadata, move |scope: PluginCreateContext| {
         if let Some(error) = &declaration_error {

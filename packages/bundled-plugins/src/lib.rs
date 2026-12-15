@@ -934,19 +934,13 @@ mod tests {
         host.loaded_plugins()
             .iter()
             .filter(|plugin| {
-                plugin
-                    .manifest()
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID)
+                plugin.manifest().services.iter().any(|service| {
+                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+                })
             })
             .map(|plugin| {
                 let catalog = plugin
-                    .invoke_service_json::<_, bcode_tool::ToolList>(
-                        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                        bcode_tool::OP_LIST_TOOLS,
-                        &bcode_tool::ListToolsRequest::default(),
-                    )
+                    .invoke_endpoint::<bcode_tool::contract::client::ListToolsEndpoint>(&())
                     .unwrap_or_else(|error| panic!("{} catalog: {error}", plugin.manifest().id));
                 (
                     plugin.manifest().id.clone(),
@@ -1534,7 +1528,7 @@ mod tests {
                 .manifest()
                 .services
                 .iter()
-                .all(|service| service.interface_id != "bcode.tool/v1")
+                .all(|service| service.interface_id != "tool/v1")
                 || plugin.manifest().id != "bcode.vim-edit"
         }));
         assert!(
@@ -1591,7 +1585,7 @@ mod tests {
                 .manifest()
                 .services
                 .iter()
-                .any(|service| service.interface_id == "bcode.tool/v1")
+                .any(|service| service.interface_id == "tool/v1")
         );
         assert!(
             explicitly_enabled_host

@@ -2,11 +2,8 @@ use bcode_agent_profile::{
     TOOL_POLICY_AUTHORIZATION_ACTION_INVOKE, TOOL_POLICY_AUTHORIZATION_NAMESPACE,
     TOOL_POLICY_AUTHORIZATION_SCHEMA_VERSION, ToolPolicyAuthorizationMetadata,
 };
-use bcode_plugin_sdk::{ServiceRequest, prepare_tool_from_definitions};
-use bcode_tool::{
-    OP_PREPARE_TOOL, TOOL_SERVICE_INTERFACE_ID, ToolDefinition, ToolInvocationDescriptor,
-    ToolPreparationRequest,
-};
+use bcode_plugin_sdk::prepare_tool_from_definitions;
+use bcode_tool::{ToolDefinition, ToolInvocationDescriptor, ToolPreparationRequest};
 
 fn definition() -> ToolDefinition {
     ToolDefinition {
@@ -26,14 +23,9 @@ fn preparation_dispatches_to_owner_definition_without_transport_fields() {
         },
         host_context: Vec::new(),
     };
-    let service = ServiceRequest {
-        interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-        operation: OP_PREPARE_TOOL.to_string(),
-        payload: serde_json::to_vec(&preparation).expect("request should encode"),
-    };
 
     let response =
-        prepare_tool_from_definitions(&service, [definition()], |_request, _definition| {
+        prepare_tool_from_definitions(&preparation, [definition()], |_request, _definition| {
             Ok(bcode_plugin_sdk::ToolPolicyPreparation::new(
                 true,
                 bcode_plugin_sdk::ToolPolicyOperation::Mutating,
@@ -69,16 +61,12 @@ fn preparation_rejects_unknown_tool() {
         },
         host_context: Vec::new(),
     };
-    let service = ServiceRequest {
-        interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-        operation: OP_PREPARE_TOOL.to_string(),
-        payload: serde_json::to_vec(&preparation).expect("request should encode"),
-    };
 
-    let error = prepare_tool_from_definitions(&service, [definition()], |_request, _definition| {
-        Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
-    })
-    .expect_err("unknown tool must fail preparation");
+    let error =
+        prepare_tool_from_definitions(&preparation, [definition()], |_request, _definition| {
+            Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
+        })
+        .expect_err("unknown tool must fail preparation");
 
     assert!(error.contains("tool not found"));
 }

@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use bcode_agent_runtime::ToolCatalog as _;
-use bcode_tool::{ListToolsRequest, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolList};
+use bcode_tool::ToolList;
 use futures::StreamExt as _;
 use tokio::sync::Mutex;
 
@@ -236,12 +236,7 @@ impl ToolCatalogCache {
     ) -> Arc<Snapshot> {
         self.get_with_timeout(runtime, discover, timeout, |plugin_id| async move {
             runtime
-                .invoke_service_json::<_, ToolList>(
-                    &plugin_id,
-                    TOOL_SERVICE_INTERFACE_ID,
-                    OP_LIST_TOOLS,
-                    &ListToolsRequest::default(),
-                )
+                .invoke_endpoint::<bcode_tool::contract::client::ListToolsEndpoint>(&plugin_id, &())
                 .await
                 .map_err(|error| discovery_failure(&error))
         })
@@ -279,10 +274,9 @@ impl ToolCatalogCache {
             .manifests()
             .values()
             .filter(|manifest| {
-                manifest
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == TOOL_SERVICE_INTERFACE_ID)
+                manifest.services.iter().any(|service| {
+                    service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
+                })
             })
             .map(|manifest| manifest.id.clone())
             .collect();
@@ -633,7 +627,7 @@ mod tests {
         let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools": []})).unwrap();
         assert!(!legacy.is_runtime_stable());
         let future: ToolList = serde_json::from_value(serde_json::json!({
-            "tools": [], "cache_policy": {"version": 2, "runtime_stable": true}
+            "tools": [], "cache_policy": {"schema_version": 2, "runtime_stable": true}
         }))
         .unwrap();
         assert!(!future.is_runtime_stable());

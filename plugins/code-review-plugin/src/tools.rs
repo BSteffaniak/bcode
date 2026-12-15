@@ -1,4 +1,4 @@
-//! Review tools: the code review exposed to agents as `bcode.tool/v1` tools.
+//! Review tools: the code review exposed to agents as `tool/v1` tools.
 //!
 //! Any Bcode session can call them. A session the review app started for its assistant is bound
 //! to that review (see [`bcode_code_review::assistant`]), so its tools act on the review on
@@ -46,8 +46,7 @@ use bcode_code_review_models::{
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, OP_PREPARE_TOOL, ToolDefinition,
-    ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
+    ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -589,49 +588,38 @@ pub fn access(name: &str) -> Option<Access> {
         .map(|spec| spec.access)
 }
 
-/// Serve a `bcode.tool/v1` request.
+/// Serve a `tool/v1` request.
 pub fn invoke_service(data: &ReviewData, context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => {
-            if let Err(error) = request.payload_json::<ListToolsRequest>() {
-                return ServiceResponse::error("invalid_request", error.to_string());
-            }
-            json_response(&ToolList::with_runtime_stable_discovery(
+    tool_service::serve(
+        &context.request,
+        || {
+            Ok(ToolList::with_runtime_stable_discovery(
                 definitions(),
                 |tool| ToolDiscoveryPolicy::new(access(&tool.name) == Some(Access::Read)),
             ))
-        }
-        OP_PREPARE_TOOL => {
+        },
+        |preparation| {
             let settings = context
                 .config_or_default::<ToolSettings>()
                 .unwrap_or_default();
             let (guide, _) = GuideConfig::from_value(settings.guide.as_ref());
-            prepare_tool_service_response(request, definitions(), |request, definition| {
+            prepare_tool(&preparation, definitions(), |request, definition| {
                 prepare(request, definition, &guide)
             })
-        }
-        OP_INVOKE_TOOL => match request.payload_json::<ToolInvocationRequest>() {
-            Ok(invocation) => {
-                let config = context.config_or_default::<CodeReviewConfig>();
-                let settings = context.config_or_default::<ToolSettings>();
-                let response = match (config, settings) {
-                    (Ok(config), Ok(settings)) => {
-                        invoke(data, &ReviewStore::new(config), &settings, &invocation)
-                    }
-                    (Err(error), _) | (_, Err(error)) => failure(&format!(
-                        "the code review configuration is invalid: {error}"
-                    )),
-                };
-                json_response(&response)
-            }
-            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
         },
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported code review tool operation",
-        ),
-    }
+        |invocation| {
+            let config = context.config_or_default::<CodeReviewConfig>();
+            let settings = context.config_or_default::<ToolSettings>();
+            Ok(match (config, settings) {
+                (Ok(config), Ok(settings)) => {
+                    invoke(data, &ReviewStore::new(config), &settings, &invocation)
+                }
+                (Err(error), _) | (_, Err(error)) => failure(&format!(
+                    "the code review configuration is invalid: {error}"
+                )),
+            })
+        },
+    )
 }
 
 /// Review settings the tools read from the plugin configuration.
@@ -1566,11 +1554,6 @@ fn failure(message: &str) -> ToolInvocationResponse {
         full_output: None,
         result: None,
     }
-}
-
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
 }
 
 use bcode_code_review::assistant::create;

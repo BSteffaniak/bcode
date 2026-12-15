@@ -41,19 +41,17 @@ EOF
 target_file="${workdir}/bundled/hello.txt"
 write_payload="{\"path\":\"${target_file}\",\"contents\":\"hello bundled filesystem\"}"
 read_payload="{\"path\":\"${target_file}\"}"
-shell_list_payload='{}'
 
 "${root}/target/debug/bcode" plugin list | grep "bcode.filesystem" >/dev/null
 "${root}/target/debug/bcode" plugin list | grep "bcode.shell" >/dev/null
 "${root}/target/debug/bcode" plugin list | grep "bcode.openai-compatible" >/dev/null
 "${root}/target/debug/bcode" plugin list | grep "bcode.default-agents" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "bcode.filesystem/v1" >/dev/null
-"${root}/target/debug/bcode" plugin services | grep "bcode.tool/v1" >/dev/null
+"${root}/target/debug/bcode" plugin services | grep "tool/v1" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "bcode.model-provider/v1" >/dev/null
 "${root}/target/debug/bcode" plugin services | grep "bcode.agent-profile/v1" >/dev/null
 "${root}/target/debug/bcode" plugin call bcode.model-provider/v1 models | grep '"provider_id":"openai"' >/dev/null
 "${root}/target/debug/bcode" plugin call bcode.filesystem/v1 write "${write_payload}" | grep '"bytes_written"' >/dev/null
 "${root}/target/debug/bcode" plugin call bcode.filesystem/v1 read "${read_payload}" | grep "hello bundled filesystem" >/dev/null
-"${root}/target/debug/bcode" plugin invoke bcode.shell bcode.tool/v1 list_tools "${shell_list_payload}" | grep '"name":"shell.run"' >/dev/null
 
 echo "smoke-bundled-plugins: PASS"

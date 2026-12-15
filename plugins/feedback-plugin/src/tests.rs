@@ -26,10 +26,14 @@ fn context_with_config(
 ) -> NativeServiceContext {
     NativeServiceContext {
         plugin_id: crate::PLUGIN_ID.into(),
-        request: ServiceRequest {
-            interface_id: interface_id.into(),
-            operation: operation.into(),
-            payload: serde_json::to_vec(payload).unwrap(),
+        request: if interface_id == bcode_tool::contract::INTERFACE_ID.as_str() {
+            tool_frame(operation, serde_json::to_value(payload).unwrap())
+        } else {
+            ServiceRequest {
+                interface_id: interface_id.into(),
+                operation: operation.into(),
+                payload: serde_json::to_vec(payload).unwrap(),
+            }
         },
         config: bcode_plugin_sdk::PluginConfigContext {
             config,
@@ -40,6 +44,23 @@ fn context_with_config(
         bridge: bcode_plugin_sdk::ServiceBridge::default(),
         transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
     }
+}
+
+/// The generated tool contract's request frame for `operation`.
+fn tool_frame(operation: &str, payload: Value) -> ServiceRequest {
+    use bcode_plugin_sdk::tool_service;
+    if operation == bcode_tool::contract::OP_LIST_TOOLS.as_str() {
+        tool_service::list_tools_request()
+    } else if operation == bcode_tool::contract::OP_PREPARE_TOOL.as_str() {
+        tool_service::prepare_tool_request(serde_json::from_value(payload).unwrap())
+    } else {
+        tool_service::invoke_tool_request(serde_json::from_value(payload).unwrap())
+    }
+    .unwrap()
+}
+
+fn invocation(response: &ServiceResponse) -> ToolInvocationResponse {
+    decode_endpoint_response::<bcode_tool::contract::client::InvokeToolEndpoint>(response).unwrap()
 }
 
 fn service<T: serde::de::DeserializeOwned>(
@@ -66,8 +87,8 @@ fn tool_with_config(
     config: Value,
 ) -> ToolInvocationResponse {
     let response = plugin.invoke_service(context_with_config(
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_INVOKE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &ToolInvocationRequest {
             tool_call_id: "call".into(),
             name: name.into(),
@@ -77,7 +98,7 @@ fn tool_with_config(
         config,
     ));
     assert!(response.error.is_none(), "tool transport failed");
-    serde_json::from_slice(&response.payload).unwrap()
+    invocation(&response)
 }
 
 fn plugin() -> (tempfile::TempDir, FeedbackPlugin) {
@@ -593,8 +614,8 @@ fn prepare_report(
 ) -> Value {
     let arguments = json!({"title": "page_create was not offered", "what_happened": "missing"});
     let response = plugin.invoke_service(context(
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_PREPARE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &bcode_tool::ToolPreparationRequest {
             invocation: bcode_tool::ToolInvocationDescriptor {
                 invocation_id: "call".into(),
@@ -604,10 +625,9 @@ fn prepare_report(
             host_context,
         },
     ));
-    assert!(response.error.is_none(), "{:?}", response.error);
-    let prepared: bcode_tool::ToolPreparationResponse =
-        serde_json::from_slice(&response.payload).unwrap();
-    prepared.descriptor
+    decode_endpoint_response::<bcode_tool::contract::client::PrepareToolEndpoint>(&response)
+        .unwrap()
+        .descriptor
 }
 
 fn report_with(
@@ -617,8 +637,8 @@ fn report_with(
     config: Value,
 ) -> ToolInvocationResponse {
     let response = plugin.invoke_service(context_with_config(
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_INVOKE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &ToolInvocationRequest {
             tool_call_id: "call".into(),
             name: "feedback.report".into(),
@@ -627,7 +647,7 @@ fn report_with(
         },
         config,
     ));
-    serde_json::from_slice(&response.payload).unwrap()
+    invocation(&response)
 }
 
 #[test]
@@ -692,14 +712,17 @@ fn configuration_turns_agent_reports_and_detectors_off_and_sets_caps() {
     let (_dir, mut plugin) = plugin();
     let off = json!({"agent_reports": "off"});
     let listed = plugin.invoke_service(context_with_config(
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_LIST_TOOLS,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_LIST_TOOLS.as_str(),
         &json!({}),
         off.clone(),
     ));
-    let listed = String::from_utf8(listed.payload).unwrap();
-    assert!(!listed.contains("\"feedback.report\""));
-    assert!(listed.contains("\"feedback.adjudicate\""));
+    let listed =
+        decode_endpoint_response::<bcode_tool::contract::client::ListToolsEndpoint>(&listed)
+            .unwrap();
+    let listed = |name: &str| listed.tools.iter().any(|tool| tool.name == name);
+    assert!(!listed("feedback.report"));
+    assert!(listed("feedback.adjudicate"));
     let refused = report_with(
         &mut plugin,
         Value::Null,

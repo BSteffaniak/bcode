@@ -40,8 +40,8 @@ use bcode_page_models::{
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
+    ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
+    ToolInvocationResult, ToolList,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -191,7 +191,9 @@ impl RustPlugin for PagePlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => self.invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => {
+                self.invoke_tool_service(&context)
+            }
             PAGE_SERVICE_INTERFACE_ID => self.invoke_page_service(&context),
             _ => ServiceResponse::error(
                 "unsupported_interface",
@@ -556,7 +558,7 @@ fn page_response(
         content: Vec::new(),
         full_output: None,
         result: Some(ToolInvocationResult::Artifact {
-            artifact: Box::new(ToolArtifact {
+            artifact: ToolArtifact {
                 artifact_id,
                 producer_plugin_id: PAGE_PLUGIN_ID.to_owned(),
                 schema: PAGE_ARTIFACT_SCHEMA.to_owned(),
@@ -565,49 +567,34 @@ fn page_response(
                 title: Some(title),
                 metadata,
                 refs,
-            }),
+            },
         }),
     }
 }
 
 impl PagePlugin {
     fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = &context.request;
-        match request.operation.as_str() {
-            OP_LIST_TOOLS => {
-                if let Err(error) = request.payload_json::<ListToolsRequest>() {
-                    return ServiceResponse::error("invalid_request", error.to_string());
-                }
-                json_response(&ToolList::with_runtime_stable_discovery(
+        tool_service::serve(
+            &context.request,
+            || {
+                Ok(ToolList::with_runtime_stable_discovery(
                     tool_definitions(),
                     |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
                 ))
-            }
-            bcode_tool::OP_PREPARE_TOOL => {
+            },
+            |preparation| {
                 let config = PluginPageConfig::of(context);
-                bcode_plugin_sdk::prepare_tool_service_response(
-                    request,
-                    tool_definitions(),
-                    |request, definition| page_policy_operation(request, definition, &config),
-                )
-            }
-            OP_INVOKE_TOOL => {
-                let invocation = match request.payload_json::<ToolInvocationRequest>() {
-                    Ok(invocation) => invocation,
-                    Err(error) => {
-                        return ServiceResponse::error("invalid_request", error.to_string());
-                    }
-                };
+                prepare_tool(&preparation, tool_definitions(), |request, definition| {
+                    page_policy_operation(request, definition, &config)
+                })
+            },
+            |invocation| {
                 if context.cancellation.is_cancelled() {
-                    return json_response(&tool_error("page tool cancelled".to_owned()));
+                    return Ok(tool_error("page tool cancelled".to_owned()));
                 }
-                json_response(&self.invoke_tool(&invocation, &PluginPageConfig::of(context)))
-            }
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported page tool service operation",
-            ),
-        }
+                Ok(self.invoke_tool(&invocation, &PluginPageConfig::of(context)))
+            },
+        )
     }
 
     fn invoke_tool(

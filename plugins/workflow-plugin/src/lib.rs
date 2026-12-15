@@ -238,7 +238,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
             return tools::invoke_service(self.host().as_deref(), &context);
         }
         if context.request.interface_id == bcode_command::COMMAND_INTERFACE_ID {

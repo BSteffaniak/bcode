@@ -14,9 +14,9 @@ use std::{
 };
 
 const OBSERVER_MANIFEST: &str = "id='test.failure-observer'\nname='Failure observer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.host-failure-observer/v1'\nname='Observer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const TOOLS_MANIFEST: &str = "id='test.fixture-tools'\nname='Fixture tools'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const PANIC_MANIFEST: &str = "id='test.panicking-tools'\nname='Panicking tools'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
-const BROKEN_MANIFEST: &str = "id='test.broken-tools'\nname='Broken tools'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const TOOLS_MANIFEST: &str = "id='test.fixture-tools'\nname='Fixture tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[concurrency]\ntype='concurrent'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const PANIC_MANIFEST: &str = "id='test.panicking-tools'\nname='Panicking tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+const BROKEN_MANIFEST: &str = "id='test.broken-tools'\nname='Broken tools'\nversion='0.0.1'\n[[services]]\ninterface_id='tool/v1'\nname='Tools'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
 static OBSERVED: Mutex<Vec<HostFailure>> = Mutex::new(Vec::new());
 
@@ -56,51 +56,53 @@ fn fixture_definitions() -> Vec<bcode_tool::ToolDefinition> {
 /// Lists tools, echoes the session runtime host context, and rejects missing arguments.
 fn tool_service(
     context: &NativeServiceContext,
-    definitions: Vec<bcode_tool::ToolDefinition>,
+    definitions: &[bcode_tool::ToolDefinition],
 ) -> ServiceResponse {
-    match context.request.operation.as_str() {
-        bcode_tool::OP_LIST_TOOLS => ServiceResponse::json(&bcode_tool::ToolList {
-            tools: definitions,
-            discovery: BTreeMap::new(),
-            cache_policy: None,
-        })
-        .unwrap(),
-        bcode_tool::OP_PREPARE_TOOL => bcode_plugin_sdk::prepare_tool_service_response(
-            &context.request,
-            definitions,
-            |request, definition| {
-                if definition.name == "fixture.strict"
-                    && request.invocation.arguments.get("path").is_none()
-                {
-                    return Err("path is required".into());
-                }
-                let runtime =
-                    bcode_tool::ToolSessionRuntimeContext::from_host_context(&request.host_context);
-                Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()
-                    .with_descriptor(serde_json::to_value(runtime).unwrap()))
-            },
-        ),
-        _ => {
-            let invocation: bcode_tool::ToolInvocationRequest =
-                context.request.payload_json().unwrap();
+    bcode_plugin_sdk::tool_service::serve(
+        &context.request,
+        || {
+            Ok(bcode_tool::ToolList {
+                tools: definitions.to_vec(),
+                discovery: BTreeMap::new(),
+                cache_policy: None,
+            })
+        },
+        |preparation| {
+            bcode_plugin_sdk::prepare_tool(
+                &preparation,
+                definitions.to_vec(),
+                |request, definition| {
+                    if definition.name == "fixture.strict"
+                        && request.invocation.arguments.get("path").is_none()
+                    {
+                        return Err("path is required".into());
+                    }
+                    let runtime = bcode_tool::ToolSessionRuntimeContext::from_host_context(
+                        &request.host_context,
+                    );
+                    Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()
+                        .with_descriptor(serde_json::to_value(runtime).unwrap()))
+                },
+            )
+        },
+        |invocation| {
             assert_ne!(invocation.name, "fixture.panic", "fixture panic");
-            ServiceResponse::json(&bcode_tool::ToolInvocationResponse {
+            Ok(bcode_tool::ToolInvocationResponse {
                 output: invocation.preparation_descriptor.to_string(),
                 is_error: false,
                 content: Vec::new(),
                 full_output: None,
                 result: None,
             })
-            .unwrap()
-        }
-    }
+        },
+    )
 }
 
 #[derive(Default)]
 struct FixtureTools;
 impl RustPlugin for FixtureTools {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        tool_service(&context, fixture_definitions())
+        tool_service(&context, &fixture_definitions())
     }
 }
 
@@ -110,7 +112,7 @@ impl RustPlugin for PanickingTools {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         tool_service(
             &context,
-            vec![definition("fixture.panic", serde_json::json!({}))],
+            &[definition("fixture.panic", serde_json::json!({}))],
         )
     }
 }

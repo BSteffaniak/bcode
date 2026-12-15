@@ -411,7 +411,7 @@ fn operation_cancellation(
         )),
     };
     let cancel = Cancellation::default().observed(std::sync::Arc::new(activity));
-    if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+    if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
         cancel.set_process_admission(std::sync::Arc::new(
             super::process_admission::HostProcessAdmission {
                 bridge: context.bridge.clone(),

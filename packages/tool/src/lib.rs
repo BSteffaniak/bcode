@@ -25,10 +25,9 @@ pub use contracts::{
     TOOL_INVOCATION_SERVICE_ROUTES_SCHEMA, TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA,
     TOOL_SESSION_RUNTIME_CONTEXT_SCHEMA_VERSION, TOOL_WORKSPACE_CONTEXT_SCHEMA,
     TOOL_WORKSPACE_CONTEXT_SCHEMA_VERSION, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
-    ToolAuthorizationFact, ToolBcodeRuntimeContext, ToolExecutionOptions, ToolHostContextEntry,
-    ToolInvocationDescriptor, ToolInvocationServiceRequest, ToolInvocationServiceResolution,
-    ToolInvocationServiceRoute, ToolPreparationRequest, ToolPreparationResponse,
-    ToolSessionRuntimeContext, WEB_ADMISSION_INTERFACE_ID,
+    ToolBcodeRuntimeContext, ToolExecutionOptions, ToolInvocationServiceRequest,
+    ToolInvocationServiceResolution, ToolInvocationServiceRoute, ToolSessionRuntimeContext,
+    WEB_ADMISSION_INTERFACE_ID,
 };
 
 pub use interaction::{
@@ -37,56 +36,28 @@ pub use interaction::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Plugin service interface for model-callable tools.
-pub const TOOL_SERVICE_INTERFACE_ID: &str = "bcode.tool/v1";
-
-/// Operation for listing tools provided by a plugin.
-pub const OP_LIST_TOOLS: &str = "list_tools";
-
-/// Operation for preparing a tool without performing side effects.
-pub const OP_PREPARE_TOOL: &str = "prepare_tool";
-
-/// Operation for invoking a tool.
-pub const OP_INVOKE_TOOL: &str = "invoke_tool";
-
-/// List tools request.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListToolsRequest {}
-
-/// List tools response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolList {
-    pub tools: Vec<ToolDefinition>,
-    /// Argument-independent discovery policy. Missing entries are unknown, not permissive.
-    #[serde(default)]
-    pub discovery: std::collections::BTreeMap<String, ToolDiscoveryPolicy>,
-    /// Optional cache contract. Missing or unknown policies require fresh discovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_policy: Option<ToolListCachePolicy>,
+/// The tool contract generated from `bpdl/tool.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/tool.rs"));
 }
 
-/// Plugin-owned catalog freshness contract, independent of invocation authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolListCachePolicy {
-    /// Only version 1 is understood by current hosts.
-    pub version: u32,
-    /// True promises definitions and discovery policy are immutable for this loaded
-    /// runtime, including its resolved configuration and credential snapshot.
-    /// Plugins with changing definitions must leave this false or omit the policy.
-    pub runtime_stable: bool,
-}
-
-/// Plugin-owned discovery facts, never a substitute for invocation authorization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolDiscoveryPolicy {
-    /// Compatibility boundary for argument-independent discovery.
-    pub version: u32,
-    /// True only when every invocation is read-only.
-    pub read_only: bool,
-    /// Declared capabilities, including `ask_user` for user-question tools.
-    pub capabilities: Vec<String>,
-}
+/// Interface identity, operations and endpoints of the generated contract.
+pub use bpdl::tool as contract;
+pub use bpdl::tool::{
+    ImageContent, ImageMetadata, ImageRefContent, ToolArtifact, ToolArtifactRef,
+    ToolAuthorizationFact, ToolDefinition, ToolDiscoveryPolicy, ToolHostContextEntry,
+    ToolInvocationDescriptor, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult,
+    ToolList, ToolListCachePolicy, ToolPreparationRequest, ToolPreparationResponse,
+    ToolResultContent,
+};
 
 impl ToolList {
     /// Attach argument-independent policies supplied by the owning plugin.
@@ -115,7 +86,7 @@ impl ToolList {
     ) -> Self {
         let mut list = Self::with_discovery(tools, policy);
         list.cache_policy = Some(ToolListCachePolicy {
-            version: 1,
+            schema_version: 1,
             runtime_stable: true,
         });
         list
@@ -126,7 +97,7 @@ impl ToolList {
     pub fn is_runtime_stable(&self) -> bool {
         self.cache_policy
             .as_ref()
-            .is_some_and(|policy| policy.version == 1 && policy.runtime_stable)
+            .is_some_and(|policy| policy.schema_version == 1 && policy.runtime_stable)
     }
 }
 
@@ -135,7 +106,7 @@ impl ToolDiscoveryPolicy {
     #[must_use]
     pub const fn new(read_only: bool) -> Self {
         Self {
-            version: 1,
+            schema_version: 1,
             read_only,
             capabilities: Vec::new(),
         }
@@ -144,7 +115,7 @@ impl ToolDiscoveryPolicy {
     /// Whether these known discovery facts permit exposure under the supplied restrictions.
     #[must_use]
     pub fn allows(&self, read_only: bool, allow_user_questions: bool) -> bool {
-        self.version == 1
+        self.schema_version == 1
             && (!read_only || self.read_only)
             && (allow_user_questions
                 || !self
@@ -166,19 +137,11 @@ mod discovery_tests {
         policy.capabilities.push("ask_user".into());
         assert!(!policy.allows(false, false));
         assert!(policy.allows(false, true));
-        policy.version = 2;
+        policy.schema_version = 2;
         assert!(!policy.allows(false, true));
         let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools":[]})).unwrap();
         assert!(legacy.discovery.is_empty());
     }
-}
-
-/// Model-callable tool definition.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub input_schema: serde_json::Value,
 }
 
 /// Compatibility alias declared by the tool provider that owns the real tool.
@@ -268,112 +231,4 @@ pub enum ToolReferenceResolution {
     },
     /// The reference did not match any known tool metadata.
     Unknown { reference: UnresolvedToolReference },
-}
-
-/// Tool invocation request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInvocationRequest {
-    pub tool_call_id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-    /// Opaque tool-owner-produced descriptor returned by preparation.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub preparation_descriptor: serde_json::Value,
-}
-
-/// Tool invocation response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInvocationResponse {
-    pub output: String,
-    pub is_error: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub content: Vec<ToolResultContent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_output: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub result: Option<ToolInvocationResult>,
-}
-
-/// Opaque artifact produced by a tool plugin and rendered by visual adapters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolArtifact {
-    pub artifact_id: String,
-    pub producer_plugin_id: String,
-    pub schema: String,
-    pub schema_version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub metadata: serde_json::Value,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub refs: Vec<ToolArtifactRef>,
-}
-
-/// Reference to plugin-owned artifact bytes or structured sidecar data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolArtifactRef {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub storage_uri: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub byte_len: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metadata: Option<serde_json::Value>,
-}
-
-/// Semantic tool result values that UI layers can render without parsing text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolInvocationResult {
-    Text { text: String },
-    Json { value: String },
-    Artifact { artifact: Box<ToolArtifact> },
-}
-
-/// Structured model-visible tool result content.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolResultContent {
-    Text { text: String },
-    Image { image: ImageContent },
-    ImageRef { image: ImageRefContent },
-}
-
-/// Model-visible image reference returned by a tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageRefContent {
-    pub path: String,
-    pub mime_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reference_key: Option<String>,
-    #[serde(default)]
-    pub metadata: ImageMetadata,
-}
-
-/// Model-visible image content returned by a tool.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageContent {
-    pub mime_type: String,
-    pub data_base64: String,
-    #[serde(default)]
-    pub metadata: ImageMetadata,
-}
-
-/// Image metadata useful for diagnostics and transcript display.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageMetadata {
-    #[serde(default)]
-    pub width: Option<u32>,
-    #[serde(default)]
-    pub height: Option<u32>,
-    #[serde(default)]
-    pub byte_len: Option<u64>,
-    #[serde(default)]
-    pub source_path: Option<String>,
 }

@@ -4,6 +4,7 @@
 //! preparation descriptors, and contribution payloads are opaque to the runtime and are
 //! interpreted only by the tool owner and host adapters that understand them.
 
+use crate::{ToolHostContextEntry, ToolInvocationDescriptor, ToolPreparationResponse};
 use serde::{Deserialize, Serialize};
 use std::num::{NonZeroU64, NonZeroUsize};
 
@@ -29,45 +30,6 @@ impl Default for ToolExecutionOptions {
             preparation_timeout_ms: NonZeroU64::new(30_000).expect("thirty thousand is non-zero"),
         }
     }
-}
-
-/// Tool-owner-produced fact routed to an authorization coordinator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolAuthorizationFact {
-    /// Tool-owner-defined fact namespace.
-    pub namespace: String,
-    /// Version of the fact schema named by `namespace`.
-    pub schema_version: u32,
-    /// Tool-owner-defined action within `namespace`.
-    pub action: String,
-    /// Optional opaque resource identity relevant to the action.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resource: Option<String>,
-    /// Opaque structured metadata for authorization adapters that understand this fact.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub metadata: serde_json::Value,
-}
-
-/// Transport-free identity and arguments for one requested tool invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolInvocationDescriptor {
-    /// Provider-assigned call identifier.
-    pub invocation_id: String,
-    /// Registered tool name.
-    pub tool_name: String,
-    /// Opaque JSON arguments supplied by the provider.
-    pub arguments: serde_json::Value,
-}
-
-/// Opaque host context made available during side-effect-free preparation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolHostContextEntry {
-    /// Host-owned context schema.
-    pub schema: String,
-    /// Version of `schema` used by `payload`.
-    pub schema_version: u32,
-    /// Opaque context interpreted only by adapters that understand `schema`.
-    pub payload: serde_json::Value,
 }
 
 /// Host-context schema containing invocation-scoped nested service routes.
@@ -168,27 +130,6 @@ pub struct ToolInvocationServiceRoute {
     pub interface_id: String,
     /// Operations permitted through this route.
     pub operations: Vec<String>,
-}
-
-/// Request to prepare one invocation without performing its side effects.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolPreparationRequest {
-    /// Transport-free invocation identity and arguments.
-    pub invocation: ToolInvocationDescriptor,
-    /// Opaque host context available to the tool owner.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub host_context: Vec<ToolHostContextEntry>,
-}
-
-/// Neutral preparation data returned by the tool owner.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolPreparationResponse {
-    /// Facts that a host authorization coordinator must evaluate before invocation.
-    #[serde(default)]
-    pub authorization: Vec<ToolAuthorizationFact>,
-    /// Opaque tool-owner-defined descriptor passed back during invocation.
-    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
-    pub descriptor: serde_json::Value,
 }
 
 /// Fully prepared invocation passed from neutral orchestration to an invoker adapter.

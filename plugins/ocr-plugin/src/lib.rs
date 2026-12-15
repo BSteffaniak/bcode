@@ -9,8 +9,7 @@ use bcode_model_provider_runtime::ProviderRuntime;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
+    ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
     ToolResultContent,
 };
@@ -63,7 +62,9 @@ impl RustPlugin for OcrPlugin {
     }
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => self.invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => {
+                self.invoke_tool_service(&context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported OCR plugin service interface",
@@ -266,24 +267,25 @@ fn apply_ocr_preparation(
 
 impl OcrPlugin {
     fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = &context.request;
-        match request.operation.as_str() {
-            OP_LIST_TOOLS => list_tools(request),
-            bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-                request,
-                [extract_tool_definition(), status_tool_definition()],
-                ocr_policy_preparation,
-            ),
-            OP_INVOKE_TOOL => self.invoke_tool(context),
-            _ => ServiceResponse::error("unsupported_operation", "unsupported tool operation"),
-        }
+        tool_service::serve(
+            &context.request,
+            || Ok(list_tools()),
+            |preparation| {
+                prepare_tool(
+                    &preparation,
+                    [extract_tool_definition(), status_tool_definition()],
+                    ocr_policy_preparation,
+                )
+            },
+            |invocation| Ok(self.invoke_tool(context, &invocation)),
+        )
     }
 
-    fn invoke_tool(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let invocation = match context.request.payload_json::<ToolInvocationRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
+    fn invoke_tool(
+        &self,
+        context: &NativeServiceContext,
+        invocation: &ToolInvocationRequest,
+    ) -> ToolInvocationResponse {
         let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
             context.events.clone(),
             &invocation.tool_call_id,
@@ -298,8 +300,8 @@ impl OcrPlugin {
             &invocation.name,
             &invocation.arguments,
         ));
-        let response = match invocation.name.as_str() {
-            "ocr.extract" => self.invoke_extract(&invocation, context.events.clone()),
+        match invocation.name.as_str() {
+            "ocr.extract" => self.invoke_extract(invocation, context.events.clone()),
             "ocr.status" => invoke_status(&invocation.tool_call_id),
             _ => ToolInvocationResponse {
                 output: format!("unknown OCR tool: {}", invocation.name),
@@ -308,8 +310,7 @@ impl OcrPlugin {
                 full_output: None,
                 result: None,
             },
-        };
-        json_response(&response)
+        }
     }
 
     fn invoke_extract(
@@ -811,14 +812,11 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(
         vec![extract_tool_definition(), status_tool_definition()],
         |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
-    ))
+    )
 }
 
 fn extract_tool_definition() -> ToolDefinition {
@@ -979,17 +977,6 @@ fn ocr_tool_response(value: &ExtractResponse, tool_call_id: &str) -> ToolInvocat
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn json_tool_response_with_artifact<T: Serialize>(
     value: &T,
     tool_call_id: &str,
@@ -1026,7 +1013,7 @@ fn ocr_artifact_result(
     payload: serde_json::Value,
 ) -> ToolInvocationResult {
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-ocr-{artifact_suffix}"),
             producer_plugin_id: OCR_PLUGIN_ID.to_string(),
             schema: schema.to_string(),
@@ -1035,7 +1022,7 @@ fn ocr_artifact_result(
             title: Some(title.to_string()),
             metadata: payload,
             refs: Vec::new(),
-        }),
+        },
     }
 }
 

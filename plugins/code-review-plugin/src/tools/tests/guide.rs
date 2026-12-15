@@ -7,7 +7,6 @@ use bcode_code_review_models::{
     BindReviewAssistantRequest, GetGuideVersionRequest, GetReviewAssistantRequest, GrantMode,
     GuideGrant, ReviewAssistantLookup,
 };
-use bcode_tool::{OP_LIST_TOOLS, ToolList};
 use serde_json::{Value, json};
 
 const GUIDE_TOOLS: [&str; 6] = [
@@ -105,10 +104,7 @@ fn started(harness: &mut Harness) -> (String, String, u32) {
 fn guide_and_code_tools_are_listed_with_their_permissions() {
     let mut harness = Harness::new();
     harness.bind(SESSION);
-    let list: ToolList = harness
-        .service(OP_LIST_TOOLS, &json!({}))
-        .payload_json()
-        .expect("list");
+    let list = harness.list();
     for name in GUIDE_TOOLS.iter().chain(&CODE_TOOLS) {
         let tool = list
             .tools

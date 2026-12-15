@@ -343,7 +343,12 @@ fn truncate_title(text: &str) -> String {
 /// backend service only; the plugin contributes no frontend or CLI registrations.
 #[must_use]
 pub fn product_registrations() -> bcode_plugin_sdk::definition::ProductRegistrations {
-    bcode_plugin_sdk::definition::ProductRegistrations::default()
+    bcode_plugin_sdk::definition::ProductRegistrations::default().with_service_contract(
+        bcode_plugin_sdk::definition::ProductServiceContract::new(
+            bcode_session_import::contract::INTERFACE_ID,
+            bcode_session_import::contract::SERVICE_CONTRACT,
+        ),
+    )
 }
 
 // One declaration serves bundled and native packaging; implementations export no ABI symbols.

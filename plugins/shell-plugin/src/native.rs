@@ -6,10 +6,9 @@ use bcode_config::{
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolArtifactRef, ToolContributionArtifact, ToolDefinition, ToolInvocationLifecycleEvent,
-    ToolInvocationLifecycleStage, ToolInvocationRequest, ToolInvocationResponse,
-    ToolInvocationResult, ToolList,
+    ToolArtifact, ToolArtifactRef, ToolContributionArtifact, ToolDefinition,
+    ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage, ToolInvocationRequest,
+    ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use contracts::{
     DEFAULT_SHELL_TIMEOUT_MS, SHELL_INVOCATION_INPUT_SCHEMA, SHELL_RECORDING_CONTENT_TYPE,
@@ -68,28 +67,23 @@ fn invoke_shell_service(context: &NativeServiceContext) -> ServiceResponse {
         return match crate::workflow_step::jobs()
             .respond(&context.request.operation, &context.request.payload)
         {
-            Ok(value) => ServiceResponse::json(&value).unwrap_or_else(|error| {
-                ServiceResponse::error("encode_failed", error.to_string())
-            }),
+            Ok(value) => ServiceResponse::json(&value)
+                .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string())),
             Err(failure) => ServiceResponse::error(failure.code, failure.message),
         };
     }
-    if context.request.interface_id != TOOL_SERVICE_INTERFACE_ID {
+    if !tool_service::is_tool_request(&context.request) {
         return ServiceResponse::error(
             "unsupported_interface",
             "unsupported shell plugin service interface",
         );
     }
-
-    match context.request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(&context.request),
-        bcode_tool::OP_PREPARE_TOOL => prepare_shell_tool(&context.request),
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| prepare_shell_tool(&preparation),
+        |invocation| Ok(invoke_tool(context, invocation)),
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,8 +212,14 @@ fn bcode_runtime_environment(
     inherited_path: Option<std::ffi::OsString>,
 ) -> Vec<(&'static str, std::ffi::OsString)> {
     let mut environment = vec![
-        ("BCODE_EXECUTABLE", runtime.executable.clone().into_os_string()),
-        ("BCODE_STATE_DIR", runtime.state_root.clone().into_os_string()),
+        (
+            "BCODE_EXECUTABLE",
+            runtime.executable.clone().into_os_string(),
+        ),
+        (
+            "BCODE_STATE_DIR",
+            runtime.state_root.clone().into_os_string(),
+        ),
         ("BCODE_SESSION_ID", runtime.session_id.clone().into()),
     ];
     if let Some(config_file) = &runtime.config_file {
@@ -237,42 +237,43 @@ fn bcode_runtime_environment(
     environment
 }
 
-fn prepare_shell_tool(request: &ServiceRequest) -> ServiceResponse {
-    let preparation = match request.payload_json::<bcode_tool::ToolPreparationRequest>() {
-        Ok(preparation) => preparation,
-        Err(error) => return ServiceResponse::error("invalid_preparation", error.to_string()),
-    };
+fn prepare_shell_tool(
+    preparation: &bcode_tool::ToolPreparationRequest,
+) -> Result<bcode_tool::ToolPreparationResponse, ServiceResponse> {
     let definition = shell_tool_definition();
     if preparation.invocation.tool_name != definition.name {
-        return ServiceResponse::error(
+        return Err(ServiceResponse::error(
             "invalid_preparation",
             format!(
                 "tool not found during preparation: {}",
                 preparation.invocation.tool_name
             ),
-        );
+        ));
     }
-    let descriptor = match shell_preparation_descriptor(&preparation) {
+    let descriptor = match shell_preparation_descriptor(preparation) {
         Ok(descriptor) => descriptor,
-        Err(message) => return ServiceResponse::error("invalid_preparation", message),
+        Err(message) => return Err(ServiceResponse::error("invalid_preparation", message)),
     };
     match bcode_agent_profile::prepare_tool_policy_with_operation(
-        &preparation,
+        preparation,
         &definition,
         true,
         shell_policy_identity(),
-        shell_policy_operation(&preparation),
+        shell_policy_operation(preparation),
     ) {
         Ok(mut response) => {
             response.descriptor = match serde_json::to_value(descriptor) {
                 Ok(descriptor) => descriptor,
                 Err(error) => {
-                    return ServiceResponse::error("invalid_preparation", error.to_string());
+                    return Err(ServiceResponse::error(
+                        "invalid_preparation",
+                        error.to_string(),
+                    ));
                 }
             };
-            json_response(&response)
+            Ok(response)
         }
-        Err(message) => ServiceResponse::error("invalid_preparation", message),
+        Err(message) => Err(ServiceResponse::error("invalid_preparation", message)),
     }
 }
 
@@ -342,54 +343,28 @@ fn shell_tool_definition() -> ToolDefinition {
             }
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
-        vec![shell_tool_definition()],
-        |_tool| bcode_tool::ToolDiscoveryPolicy::new(false),
-    ))
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(vec![shell_tool_definition()], |_tool| {
+        bcode_tool::ToolDiscoveryPolicy::new(false)
+    })
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match context.request.payload_json::<ToolInvocationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    request: ToolInvocationRequest,
+) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<ShellPreparationDescriptor>(
         request.preparation_descriptor.clone(),
     ) {
         Ok(descriptor) => descriptor,
         Err(error) => {
-            return json_response(&ToolInvocationResponse {
+            return ToolInvocationResponse {
                 output: format!("invalid Shell preparation descriptor: {error}"),
                 is_error: true,
                 content: Vec::new(),
                 full_output: None,
                 result: None,
-            });
+            };
         }
     };
     let mut arguments = request.arguments;
@@ -422,7 +397,7 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
     if let Ok(mut presentation) = primary_presentation.lock() {
         let _ = presentation.replace(&arguments);
     }
-    let response = match request.name.as_str() {
+    match request.name.as_str() {
         "shell.run" => run_shell_tool(
             context,
             context.events.clone(),
@@ -444,8 +419,7 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
             full_output: None,
             result: None,
         },
-    };
-    json_response(&response)
+    }
 }
 
 fn run_shell_tool(
@@ -1159,7 +1133,8 @@ impl TerminalOutputEncoding<'_> {
     fn result(
         &self,
         command: (String, Option<usize>),
-        output: &LimitedOutput) -> TerminalCommandOutput {
+        output: &LimitedOutput,
+    ) -> TerminalCommandOutput {
         let output_truncated = output.truncated || output.retained_bytes < output.original_bytes;
         let full_output_path = self.full_output_path.map(|path| path.display().to_string());
         let output_notice = output_truncated.then(|| {
@@ -2338,13 +2313,6 @@ fn valid_utf8_prefix_len(bytes: &[u8], max_len: usize) -> usize {
     len
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 fn shell_run_artifact(
     tool_call_id: &str,
     result: &ShellRunResult,
@@ -2352,7 +2320,7 @@ fn shell_run_artifact(
     raw_ref: Option<ToolArtifactRef>,
 ) -> ToolInvocationResult {
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-shell-run"),
             producer_plugin_id: "bcode.shell".to_string(),
             schema: SHELL_RUN_SCHEMA.to_owned(),
@@ -2361,7 +2329,7 @@ fn shell_run_artifact(
             title: Some("Shell run".to_string()),
             metadata: serde_json::to_value(result).unwrap_or_else(|_| json!({})),
             refs: clean_ref.into_iter().chain(raw_ref).collect(),
-        }),
+        },
     }
 }
 
@@ -2484,10 +2452,6 @@ fn file_storage_uri(path: &Path) -> Option<String> {
         .map(|uri| uri.to_string())
 }
 
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 // Identity and service declarations come from the embedded manifest only.
 bcode_plugin_sdk::define_plugin!(concurrent ShellPlugin, include_str!("../bcode-plugin.toml"));
 
@@ -2537,15 +2501,6 @@ pub fn shell_tui_registry() -> bcode_plugin_sdk::tui::PluginTuiRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    
-
-
-
-
-
-
-
-
 
     #[cfg(unix)]
     #[test]
@@ -2629,8 +2584,8 @@ mod tests {
         let mut context = NativeServiceContext {
             plugin_id: "bcode.shell".to_string(),
             request: ServiceRequest {
-                interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-                operation: OP_INVOKE_TOOL.to_string(),
+                interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_string(),
+                operation: bcode_tool::contract::OP_INVOKE_TOOL.as_str().to_string(),
                 payload: Vec::new(),
             },
             config: bcode_plugin_sdk::PluginConfigContext::default(),
@@ -2656,11 +2611,8 @@ mod tests {
                 .unwrap(),
             };
             let mut service_context = context.clone();
-            service_context.request = ServiceRequest {
-                interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-                operation: OP_INVOKE_TOOL.to_string(),
-                payload: serde_json::to_vec(&request).unwrap(),
-            };
+            service_context.request =
+                bcode_plugin_sdk::tool_service::invoke_tool_request(request).unwrap();
             let encoded = serde_json::to_vec(&service_context).unwrap();
             let mut decoded: NativeServiceContext = serde_json::from_slice(&encoded).unwrap();
             // Runtime callbacks are deliberately not serialized in the portable context.
@@ -2669,10 +2621,10 @@ mod tests {
                 std::ptr::from_ref(&input_state).cast_mut().cast(),
                 bcode_plugin_sdk::ServiceCancellation::default(),
             );
-            ShellPlugin
-                .invoke_service_concurrent(decoded)
-                .payload_json::<ToolInvocationResponse>()
-                .unwrap()
+            bcode_plugin_sdk::decode_endpoint_response::<
+                bcode_tool::contract::client::InvokeToolEndpoint,
+            >(&ShellPlugin.invoke_service_concurrent(decoded))
+            .unwrap()
         };
         for invalid in [
             json!(null),
@@ -2697,39 +2649,21 @@ mod tests {
         );
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
     fn preparation_request_with_context(
         arguments: serde_json::Value,
         host_context: Vec<bcode_tool::ToolHostContextEntry>,
-    ) -> ServiceRequest {
-        let preparation = bcode_tool::ToolPreparationRequest {
+    ) -> bcode_tool::ToolPreparationRequest {
+        bcode_tool::ToolPreparationRequest {
             invocation: bcode_tool::ToolInvocationDescriptor {
                 invocation_id: "prepare-test".to_owned(),
                 tool_name: "shell.run".to_owned(),
                 arguments,
             },
             host_context,
-        };
-        ServiceRequest {
-            interface_id: TOOL_SERVICE_INTERFACE_ID.to_owned(),
-            operation: bcode_tool::OP_PREPARE_TOOL.to_owned(),
-            payload: serde_json::to_vec(&preparation).expect("preparation request should encode"),
         }
     }
 
-    fn preparation_request(arguments: serde_json::Value) -> ServiceRequest {
+    fn preparation_request(arguments: serde_json::Value) -> bcode_tool::ToolPreparationRequest {
         preparation_request_with_context(arguments, Vec::new())
     }
 
@@ -2788,10 +2722,7 @@ mod tests {
                 },
             ],
         ));
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let prepared = response
-            .payload_json::<bcode_tool::ToolPreparationResponse>()
-            .expect("preparation response");
+        let prepared = response.expect("preparation response");
 
         assert_eq!(
             serde_json::from_value::<ShellPreparationDescriptor>(prepared.descriptor)
@@ -2808,9 +2739,7 @@ mod tests {
             "command": "printf hello",
             "timeout_ms": 1_234,
         })));
-        let prepared = explicit
-            .payload_json::<bcode_tool::ToolPreparationResponse>()
-            .expect("explicit timeout preparation response");
+        let prepared = explicit.expect("explicit timeout preparation response");
         assert_eq!(
             serde_json::from_value::<ShellPreparationDescriptor>(prepared.descriptor)
                 .expect("Shell descriptor")
@@ -2818,7 +2747,6 @@ mod tests {
             1_234
         );
     }
-
 
     #[test]
     fn shell_preparation_rejects_relative_artifact_root() {
@@ -2831,8 +2759,10 @@ mod tests {
             }],
         ));
 
-        assert_eq!(response.payload, [] as [u8; 0]);
-        let error = response.error.expect("invalid preparation error");
+        let error = response
+            .expect_err("invalid preparation")
+            .error
+            .expect("invalid preparation error");
         assert_eq!(error.code, "invalid_preparation");
         assert!(error.message.contains("must be absolute"));
     }
@@ -2840,10 +2770,7 @@ mod tests {
     fn prepared_metadata(
         arguments: serde_json::Value,
     ) -> bcode_agent_profile::ToolPolicyAuthorizationMetadata {
-        let response = prepare_shell_tool(&preparation_request(arguments));
-        assert!(response.error.is_none(), "{:?}", response.error);
-        let prepared = response
-            .payload_json::<bcode_tool::ToolPreparationResponse>()
+        let prepared = prepare_shell_tool(&preparation_request(arguments))
             .expect("preparation response should decode");
         bcode_agent_profile::tool_policy_authorization_metadata(
             &prepared.authorization,
@@ -3486,17 +3413,7 @@ mod tests {
 
     #[test]
     fn shell_run_schema_does_not_expose_terminal_toggle() {
-        let request = ServiceRequest {
-            interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-            operation: OP_LIST_TOOLS.to_string(),
-            payload: serde_json::to_vec(&ListToolsRequest::default())
-                .expect("request should encode"),
-        };
-        let response = list_tools(&request);
-        assert!(response.error.is_none());
-        let tools = response
-            .payload_json::<ToolList>()
-            .expect("tool list should decode");
+        let tools = list_tools();
         let shell_run = tools
             .tools
             .iter()
@@ -3515,17 +3432,7 @@ mod tests {
 
     #[test]
     fn listed_shell_run_tool_documents_pty_lifetime_and_detachment() {
-        let request = ServiceRequest {
-            interface_id: TOOL_SERVICE_INTERFACE_ID.to_string(),
-            operation: OP_LIST_TOOLS.to_string(),
-            payload: serde_json::to_vec(&ListToolsRequest::default())
-                .expect("request should encode"),
-        };
-        let response = list_tools(&request);
-        assert!(response.error.is_none());
-        let tools = response
-            .payload_json::<ToolList>()
-            .expect("tool list should decode");
+        let tools = list_tools();
         let shell_run = tools
             .tools
             .iter()
@@ -3593,7 +3500,11 @@ mod tests {
         );
 
         assert!(!response.is_error, "{}", response.output);
-        assert!(response.output.contains("exact-bcode --version"), "{}", response.output);
+        assert!(
+            response.output.contains("exact-bcode --version"),
+            "{}",
+            response.output
+        );
         let expected = format!(
             "{}|{}|{}|session-under-test",
             executable.display(),
@@ -4501,16 +4412,28 @@ mod tests {
                 ..test_encoding("cat big.log", &output, budget)
             })
             .unwrap();
-            assert!(encoded.chars().count() <= budget, "{budget}: {}", encoded.chars().count());
+            assert!(
+                encoded.chars().count() <= budget,
+                "{budget}: {}",
+                encoded.chars().count()
+            );
             let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
             let shown = value["output"].as_str().unwrap();
             assert_eq!(shown, visible.text);
-            assert!(!shown.is_empty() && text.ends_with(shown), "the tail is shown verbatim");
+            assert!(
+                !shown.is_empty() && text.ends_with(shown),
+                "the tail is shown verbatim"
+            );
             assert_eq!(value["output_truncated"], true);
             assert_eq!(value["retained_output_bytes"], shown.len());
             assert_eq!(value["output_bytes"], text.len());
             assert_eq!(value["full_output_path"], artifact.display().to_string());
-            assert!(value["output_notice"].as_str().unwrap().contains("full_output_path"));
+            assert!(
+                value["output_notice"]
+                    .as_str()
+                    .unwrap()
+                    .contains("full_output_path")
+            );
             // The full encoding keeps everything for traces.
             let full: serde_json::Value = serde_json::from_str(&full).unwrap();
             assert_eq!(full["output"], text);
@@ -4541,7 +4464,12 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(value["output_truncated"], true);
         assert!(value.get("full_output_path").is_none());
-        assert!(value["output_notice"].as_str().unwrap().contains("no complete copy"));
+        assert!(
+            value["output_notice"]
+                .as_str()
+                .unwrap()
+                .contains("no complete copy")
+        );
     }
 
     #[test]
@@ -4558,7 +4486,9 @@ mod tests {
         assert_eq!(value["output"], "ok\n");
         let full: serde_json::Value = serde_json::from_str(&full).unwrap();
         assert_eq!(full["command"], command);
-        let short = encode_terminal_output(&test_encoding("ls", &output, 4_000)).unwrap().0;
+        let short = encode_terminal_output(&test_encoding("ls", &output, 4_000))
+            .unwrap()
+            .0;
         let short: serde_json::Value = serde_json::from_str(&short).unwrap();
         assert_eq!(short["command"], "ls");
         assert!(short.get("command_total_chars").is_none());
@@ -5912,14 +5842,17 @@ mod tests {
             let Ok(DirenvSelection::Inherit(Some(notice))) = selection else {
                 panic!("blocked .envrc must fall back to the inherited environment: {selection:?}");
             };
-            assert!(notice.contains("direnv skipped") && notice.contains(state), "{notice}");
+            assert!(
+                notice.contains("direnv skipped") && notice.contains(state),
+                "{notice}"
+            );
             assert!(notice.contains(".envrc"), "{notice}");
             let closed = ShellToolEnvConfig {
                 auto_fallback: ShellToolEnvAutoFallback::Error,
                 ..ShellToolEnvConfig::default()
             };
-            let error = select_direnv(Some(&nested), closed, |_| Ok(()), |_| approval.clone())
-                .unwrap_err();
+            let error =
+                select_direnv(Some(&nested), closed, |_| Ok(()), |_| approval.clone()).unwrap_err();
             assert!(error.contains(state), "{error}");
         }
         // Explicit direnv mode keeps direnv's own reporting and never consults approval.
@@ -5928,7 +5861,12 @@ mod tests {
             ..ShellToolEnvConfig::default()
         };
         assert_eq!(
-            select_direnv(Some(&nested), required, |_| Ok(()), |_| panic!("not consulted")),
+            select_direnv(
+                Some(&nested),
+                required,
+                |_| Ok(()),
+                |_| panic!("not consulted")
+            ),
             Ok(DirenvSelection::Use)
         );
         // The file was only inspected, not approved or changed.
@@ -6022,7 +5960,8 @@ mod tests {
             );
             assert_eq!(value["output"], "ok\n");
         }
-        let (encoded, _, _) = encode_terminal_output(&test_encoding("pwd", &output, 4_000)).unwrap();
+        let (encoded, _, _) =
+            encode_terminal_output(&test_encoding("pwd", &output, 4_000)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         assert!(value.get("environment_notice").is_none());
     }

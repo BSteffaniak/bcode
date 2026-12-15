@@ -18,7 +18,7 @@ name                  = "Path Discovery"
 [[services]]
 class        = "tool_execution"
 description  = "Model-callable filesystem tools"
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 name         = "Filesystem Tools"
 
 [[tool_presentations]]

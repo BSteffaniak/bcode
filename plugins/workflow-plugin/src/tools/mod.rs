@@ -1,4 +1,4 @@
-//! Agent tools: workflows exposed to models as `bcode.tool/v1` tools.
+//! Agent tools: workflows exposed to models as `tool/v1` tools.
 //!
 //! | Tool | Purpose |
 //! |---|---|
@@ -35,10 +35,7 @@ use std::path::PathBuf;
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyIdentity, ToolPolicyOperation, ToolPolicyPreparation};
-use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, OP_PREPARE_TOOL, ToolDefinition,
-    ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
-};
+use bcode_tool::{ToolDefinition, ToolDiscoveryPolicy, ToolInvocationResponse, ToolList};
 use serde::{Deserialize, Serialize};
 
 use crate::host::WorkflowHost;
@@ -164,56 +161,41 @@ pub fn failure(message: impl Into<String>) -> ToolInvocationResponse {
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
-}
-
-/// Serve a `bcode.tool/v1` request with `host`'s engine.
+/// Serve a `tool/v1` request with `host`'s engine.
+#[must_use]
 pub fn invoke_service(
     host: Option<&WorkflowHost>,
     context: &NativeServiceContext,
 ) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => {
-            if let Err(error) = request.payload_json::<ListToolsRequest>() {
-                return ServiceResponse::error("invalid_request", error.to_string());
-            }
-            json_response(&ToolList::with_runtime_stable_discovery(
+    tool_service::serve(
+        &context.request,
+        || {
+            Ok(ToolList::with_runtime_stable_discovery(
                 definitions(),
                 |tool| ToolDiscoveryPolicy::new(is_read_only(&tool.name)),
             ))
-        }
-        OP_PREPARE_TOOL => prepare_tool_service_response(request, definitions(), prepare),
-        OP_INVOKE_TOOL => match request.payload_json::<ToolInvocationRequest>() {
-            Ok(invocation) => {
-                let descriptor =
-                    serde_json::from_value::<Descriptor>(invocation.preparation_descriptor.clone())
-                        .unwrap_or_default();
-                let response = match host {
-                    Some(host) => host.call_tool(
-                        ToolCall {
-                            tool_call_id: invocation.tool_call_id,
-                            name: invocation.name,
-                            arguments: invocation.arguments,
-                            descriptor,
-                        },
-                        context.cancellation.clone(),
-                    ),
-                    None => failure(
-                        "workflows are not available: the workflow engine is not hosted here",
-                    ),
-                };
-                json_response(&response)
-            }
-            Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
         },
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported workflow tool operation",
-        ),
-    }
+        |preparation| prepare_tool(&preparation, definitions(), prepare),
+        |invocation| {
+            let descriptor =
+                serde_json::from_value::<Descriptor>(invocation.preparation_descriptor.clone())
+                    .unwrap_or_default();
+            Ok(match host {
+                Some(host) => host.call_tool(
+                    ToolCall {
+                        tool_call_id: invocation.tool_call_id,
+                        name: invocation.name,
+                        arguments: invocation.arguments,
+                        descriptor,
+                    },
+                    context.cancellation.clone(),
+                ),
+                None => {
+                    failure("workflows are not available: the workflow engine is not hosted here")
+                }
+            })
+        },
+    )
 }
 
 #[cfg(test)]

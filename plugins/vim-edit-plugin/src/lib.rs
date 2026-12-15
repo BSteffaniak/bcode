@@ -13,8 +13,8 @@ mod vim_edit_playback_tui;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
+    ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
+    ToolInvocationResult, ToolList,
 };
 use bcode_vim_edit::{
     VimEditFrame, VimEditMode, VimEditMultiFileEntry, VimEditMultiFileRequest,
@@ -52,7 +52,7 @@ impl RustPlugin for VimEditPlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported vim edit plugin service interface",
@@ -299,30 +299,25 @@ fn apply_vim_edit_preparation(
 }
 
 fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(request),
-        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-            request,
-            [preview_tool_definition(), apply_tool_definition()],
-            vim_edit_policy_operation,
-        ),
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported vim edit tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                [preview_tool_definition(), apply_tool_definition()],
+                vim_edit_policy_operation,
+            )
+        },
+        |invocation| Ok(invoke_tool(context, invocation)),
+    )
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(
         vec![preview_tool_definition(), apply_tool_definition()],
         |tool| bcode_tool::ToolDiscoveryPolicy::new(tool.name == "vim_edit.preview"),
-    ))
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -351,18 +346,16 @@ impl VimProgressContext {
     }
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match context.request.payload_json::<ToolInvocationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    request: ToolInvocationRequest,
+) -> ToolInvocationResponse {
     let progress = VimProgressContext {
         events: context.events.clone(),
         limits: context.transient_progress_limits,
         cancellation: context.cancellation.clone(),
     };
-    let response = invoke_tool_request_with_events(request, &progress);
-    json_response(&response)
+    invoke_tool_request_with_events(request, &progress)
 }
 
 #[cfg(test)]
@@ -1065,15 +1058,6 @@ fn resolve_path(cwd: Option<&Path>, path: &Path) -> PathBuf {
     }
 }
 
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("serialization_failed", error.to_string()))
-}
-
 fn playback_tool_response<T: serde::Serialize>(
     value: &T,
     tool_call_id: &str,
@@ -1086,7 +1070,7 @@ fn playback_tool_response<T: serde::Serialize>(
             content: Vec::new(),
             full_output: None,
             result: Some(ToolInvocationResult::Artifact {
-                artifact: Box::new(ToolArtifact {
+                artifact: ToolArtifact {
                     artifact_id: format!("{tool_call_id}-vim-edit-playback"),
                     producer_plugin_id: VIM_EDIT_PLUGIN_ID.to_owned(),
                     schema: VIM_EDIT_PLAYBACK_SCHEMA.to_owned(),
@@ -1095,7 +1079,7 @@ fn playback_tool_response<T: serde::Serialize>(
                     title: Some("Vim edit".to_owned()),
                     metadata: playback.clone(),
                     refs: Vec::new(),
-                }),
+                },
             }),
         },
         Err(error) => ToolInvocationResponse {

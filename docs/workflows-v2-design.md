@@ -560,7 +560,7 @@ Inputs are typed schemas, not opaque JSON strings.
 | `workflow.context` | Paginated view of the run tree, outputs and documents, with JSON-pointer projection. |
 | `workflow.signal` | Deliver a signal to a task the caller is allowed to address. |
 
-**As built.** The tools are contributed by `workflow-plugin` (`bcode.tool/v1`) and run in the
+**As built.** The tools are contributed by `workflow-plugin` (`tool/v1`) and run in the
 daemon against its hosted engine.
 
 * **Who calls.** The host names the calling session in the tool's workspace context. A live

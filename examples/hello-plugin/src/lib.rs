@@ -80,31 +80,31 @@ impl RustPlugin for HelloPlugin {
         if let Some(response) = render_shell_visual(&context) {
             return response;
         }
-        if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID
-            && context.request.operation == bcode_tool::OP_PREPARE_TOOL
-        {
-            return prepare_tool_service_response(
+        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
+            return bcode_plugin_sdk::tool_service::serve(
                 &context.request,
-                [hello_bridge_definition()],
-                |_request, _definition| Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only()),
+                || {
+                    Err(ServiceResponse::error(
+                        "unsupported_operation",
+                        "hello lists no tools",
+                    ))
+                },
+                |preparation| {
+                    bcode_plugin_sdk::prepare_tool(
+                        &preparation,
+                        [hello_bridge_definition()],
+                        |_request, _definition| {
+                            Ok(bcode_plugin_sdk::ToolPolicyPreparation::read_only())
+                        },
+                    )
+                },
+                |request| {
+                    if request.name != "hello_bridge" {
+                        return Err(ServiceResponse::error("unsupported_tool", request.name));
+                    }
+                    bridge_tool_response(&context, &request.tool_call_id)
+                },
             );
-        }
-        if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID
-            && context.request.operation == bcode_tool::OP_INVOKE_TOOL
-        {
-            let request = match context
-                .request
-                .payload_json::<bcode_tool::ToolInvocationRequest>()
-            {
-                Ok(request) => request,
-                Err(error) => {
-                    return ServiceResponse::error("invalid_tool_request", error.to_string());
-                }
-            };
-            if request.name != "hello_bridge" {
-                return ServiceResponse::error("unsupported_tool", request.name);
-            }
-            return bridge_tool_response(&context, &request.tool_call_id);
         }
         if context.request.interface_id != "example-hello/v1" {
             return ServiceResponse::error(
@@ -217,23 +217,20 @@ fn hello_bridge_definition() -> bcode_tool::ToolDefinition {
     }
 }
 
-fn bridge_tool_response(context: &NativeServiceContext, invocation_id: &str) -> ServiceResponse {
+fn bridge_tool_response(
+    context: &NativeServiceContext,
+    invocation_id: &str,
+) -> Result<bcode_tool::ToolInvocationResponse, ServiceResponse> {
     let response = bridge_responses(context, invocation_id);
-    if let Some(error) = response.error {
-        return ServiceResponse {
-            payload: response.payload,
-            error: Some(error),
-        };
+    if response.error.is_some() {
+        return Err(response);
     }
-    ServiceResponse::json(&bcode_tool::ToolInvocationResponse {
+    Ok(bcode_tool::ToolInvocationResponse {
         output: invocation_id.to_string(),
         is_error: false,
         content: Vec::new(),
         full_output: None,
         result: None,
-    })
-    .unwrap_or_else(|error| {
-        ServiceResponse::error("tool_response_encode_failed", error.to_string())
     })
 }
 

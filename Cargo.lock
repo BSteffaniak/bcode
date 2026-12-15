@@ -2352,6 +2352,7 @@ dependencies = [
  "bcode_workflow_plugin_models",
  "bcode_xray",
  "bcode_xray_models",
+ "bmux_plugin_sdk",
  "hex",
  "regex",
  "serde",
@@ -4073,6 +4074,9 @@ name = "bcode_tool"
 version = "0.0.1-alpha.0"
 dependencies = [
  "bcode_tool_models",
+ "bmux_ipc",
+ "bmux_plugin_schema",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]

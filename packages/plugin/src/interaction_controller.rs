@@ -1010,7 +1010,7 @@ mod tests {
                 content: vec![],
                 full_output: None,
                 result: Some(bcode_tool::ToolInvocationResult::Artifact {
-                    artifact: Box::new(bcode_tool::ToolArtifact {
+                    artifact: bcode_tool::ToolArtifact {
                         artifact_id: "artifact".into(),
                         producer_plugin_id: "producer".into(),
                         schema: "outcome".into(),
@@ -1019,7 +1019,7 @@ mod tests {
                         title: None,
                         metadata: Value::Null,
                         refs: vec![],
-                    }),
+                    },
                 }),
             })
             .unwrap(),

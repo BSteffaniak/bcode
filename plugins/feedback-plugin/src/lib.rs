@@ -6,7 +6,7 @@
 //!
 //! * `bcode.feedback/v1` serves typed store operations to clients such as `bcode feedback`
 //!   and `bcode-feedback`, acting as [`Actor::User`].
-//! * `bcode.tool/v1` gives every session `feedback.*` tools acting as [`Actor::Agent`]. Tool
+//! * `tool/v1` gives every session `feedback.*` tools acting as [`Actor::Agent`]. Tool
 //!   output redacts sensitive facet values.
 //!
 //! * While active in the daemon, a dispatcher thread delivers queued triage requests to the
@@ -349,7 +349,7 @@ impl RustPlugin for FeedbackPlugin {
                 Some(response) => response,
                 None => self.invoke_store(&context.request),
             },
-            bcode_tool::TOOL_SERVICE_INTERFACE_ID => tools::invoke(self, &context),
+            _ if tool_service::is_tool_request(&context.request) => tools::invoke(self, &context),
             bcode_plugin_sdk::host_failure::INTERFACE_ID => self.observe_failure(&context),
             bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => prompt_contribution(&context),
             _ => ServiceResponse::error("unsupported_interface", "unsupported feedback interface"),

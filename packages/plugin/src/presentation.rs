@@ -396,7 +396,7 @@ impl PluginPresentationDeclaration {
 
     /// The usable part of this declaration for the plugin `plugin_id`.
     ///
-    /// `provides_tools` says whether the plugin provides `bcode.tool/v1`. Entries are dropped,
+    /// `provides_tools` says whether the plugin provides `tool/v1`. Entries are dropped,
     /// each with a diagnostic appended to the decoding diagnostics, when:
     /// * tools are declared by a plugin that provides no tools;
     /// * they exceed [`MAX_PRESENTATION_TOOLS`] tools or [`MAX_RULES_PER_LAYER`] rules;
@@ -423,7 +423,7 @@ impl PluginPresentationDeclaration {
         };
         if !self.tools.is_empty() && !provides_tools {
             effective.diagnose(
-                "presentation tools ignored: the plugin does not provide bcode.tool/v1".to_owned(),
+                "presentation tools ignored: the plugin does not provide tool/v1".to_owned(),
             );
         }
         let tools = if provides_tools { &self.tools[..] } else { &[] };

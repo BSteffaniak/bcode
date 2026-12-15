@@ -402,7 +402,7 @@ pub struct PluginManifest {
 }
 
 fn default_tool_service_interface_id() -> String {
-    bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned()
+    bcode_tool::contract::INTERFACE_ID.as_str().to_owned()
 }
 
 /// One native tool of a harness plugin, described for Bcode's tool policy.
@@ -550,7 +550,7 @@ impl PluginManifest {
     pub fn presentation_declaration(&self) -> PluginPresentationDeclaration {
         // Native harnesses produce tool units too: the native agent's own tools.
         let provides_tools = self.services.iter().any(|service| {
-            service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID
+            service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
                 || service.interface_id.starts_with("bcode.harness/")
         });
         self.presentation.effective(&self.id, provides_tools)
@@ -646,7 +646,7 @@ fn validate_tool_presentation_declarations<'a>(
         let has_tool_service = manifest
             .services
             .iter()
-            .any(|service| service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID);
+            .any(|service| service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str());
         // `[presentation]` is display-only: problems are reported, never load failures.
         for diagnostic in manifest.presentation_declaration().diagnostics {
             tracing::warn!(
@@ -664,9 +664,7 @@ fn validate_tool_presentation_declarations<'a>(
                 reason: reason.to_owned(),
             };
             if !has_tool_service {
-                return Err(invalid(
-                    "the declaring plugin does not provide bcode.tool/v1",
-                ));
+                return Err(invalid("the declaring plugin does not provide tool/v1"));
             }
             if tool_name.is_empty() {
                 return Err(invalid("tool_name must not be empty"));
@@ -1759,6 +1757,24 @@ impl LoadedPlugin {
         decode_service_response(response)
     }
 
+    /// Call one operation of a BPDL-generated contract on this plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when invocation fails, the plugin returns a service error, or the
+    /// request or response does not match the endpoint's contract.
+    pub fn invoke_endpoint<E>(
+        &self,
+        request: &E::Request,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        call_endpoint_with::<E, _>(request, |request| {
+            self.invoke_service(request.interface_id, request.operation, request.payload)
+        })
+    }
+
     /// Return true while the dynamic library is retained by this loaded plugin.
     #[must_use]
     pub const fn is_library_retained(&self) -> bool {
@@ -1892,6 +1908,52 @@ pub enum PluginServiceCallError {
     RequestEncode(#[source] serde_json::Error),
     #[error("failed to decode typed service response: {0}")]
     ResponseDecode(#[source] serde_json::Error),
+}
+
+/// The product invocation carrying the generated client's checked request frame for one
+/// operation of a BPDL-generated contract.
+///
+/// # Errors
+///
+/// Returns an `invalid_request` service error when the request cannot be encoded.
+pub fn endpoint_service_request<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    request: &E::Request,
+) -> Result<ServiceRequest, PluginServiceCallError> {
+    bcode_plugin_sdk::endpoint_request::<E>(request).map_err(|error| {
+        PluginServiceCallError::Service {
+            code: "invalid_request".to_owned(),
+            message: error.to_string(),
+        }
+    })
+}
+
+/// Decode a product service response as the checked response frame of endpoint `E`.
+///
+/// # Errors
+///
+/// Returns the response's service error, or `invalid_response` when the payload is not
+/// `E`'s response frame.
+pub fn decode_endpoint_service_response<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    response: &ServiceResponse,
+) -> Result<E::Response, PluginServiceCallError> {
+    bcode_plugin_sdk::decode_endpoint_response::<E>(response).map_err(|failure| {
+        PluginServiceCallError::Service {
+            code: failure.code,
+            message: failure.message,
+        }
+    })
+}
+
+fn call_endpoint_with<E, F>(
+    request: &E::Request,
+    invoke: F,
+) -> Result<E::Response, PluginServiceCallError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    F: FnOnce(ServiceRequest) -> Result<ServiceResponse, PluginLoadError>,
+{
+    let response = invoke(endpoint_service_request::<E>(request)?)?;
+    decode_endpoint_service_response::<E>(&response)
 }
 
 /// Decode a plugin service response as JSON.
@@ -2806,16 +2868,16 @@ impl StreamingServiceInvocation {
     pub async fn settle_cancelled_tool(&mut self) -> bcode_tool::ToolInvocationResponse {
         match self.cancel_and_settle(Duration::from_secs(2)).await {
             PluginInvocationSettlement::Settled(response) => {
-                match decode_service_response(response) {
+                match bcode_plugin_sdk::decode_endpoint_response::<
+                    bcode_tool::contract::client::InvokeToolEndpoint,
+                >(&response)
+                {
                     Ok(response) => return response,
-                    Err(PluginServiceCallError::ResponseDecode(failure)) => {
-                        tracing::warn!(target: "bcode_plugin::settlement", category = "tool_response_decode", line = failure.line(), column = failure.column(), "cancelled tool settlement observation");
-                    }
-                    Err(PluginServiceCallError::Service { .. }) => {
-                        tracing::warn!(target: "bcode_plugin::settlement", category = "tool_service_error", "cancelled tool settlement observation");
+                    Err(_) if response.error.is_none() => {
+                        tracing::warn!(target: "bcode_plugin::settlement", category = "tool_response_decode", "cancelled tool settlement observation");
                     }
                     Err(_) => {
-                        tracing::warn!(target: "bcode_plugin::settlement", category = "tool_response_other_error", "cancelled tool settlement observation");
+                        tracing::warn!(target: "bcode_plugin::settlement", category = "tool_service_error", "cancelled tool settlement observation");
                     }
                 }
             }
@@ -4727,6 +4789,34 @@ impl PluginRuntimeHost {
         })
     }
 
+    /// Call one operation of a BPDL-generated contract on a loaded plugin with explicit scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when invocation fails, the plugin returns a service error, or the
+    /// request or response does not match the endpoint's contract.
+    pub async fn invoke_endpoint_scoped<E>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+        scope: PluginInvocationScope,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        let request = endpoint_service_request::<E>(request)?;
+        let response = self
+            .invoke_service_scoped(
+                plugin_id,
+                request.interface_id,
+                request.operation,
+                request.payload,
+                scope,
+            )
+            .await?;
+        decode_endpoint_service_response::<E>(&response)
+    }
+
     /// Invoke a service operation on a loaded plugin by ID with JSON payloads and explicit scope.
     ///
     /// # Errors
@@ -5510,9 +5600,20 @@ fn admission_class(
 }
 
 fn classify_invocation(interface_id: &str, operation: &str) -> PluginInvocationClass {
+    let tool = bcode_tool::contract::INTERFACE_ID;
     match (interface_id, operation) {
-        ("bcode.tool/v1", "invoke_tool") => PluginInvocationClass::ToolExecution,
-        ("bcode.tool/v1", "list_tools") => PluginInvocationClass::Query,
+        (interface, operation)
+            if interface == tool.as_str()
+                && operation == bcode_tool::contract::OP_INVOKE_TOOL.as_str() =>
+        {
+            PluginInvocationClass::ToolExecution
+        }
+        (interface, operation)
+            if interface == tool.as_str()
+                && operation == bcode_tool::contract::OP_LIST_TOOLS.as_str() =>
+        {
+            PluginInvocationClass::Query
+        }
         ("bcode.model-provider/v1", "capabilities" | "models" | "validate_config") => {
             PluginInvocationClass::Query
         }
@@ -5855,11 +5956,7 @@ impl PluginHost {
                 continue;
             }
             let tools = plugin
-                .invoke_service_json::<_, bcode_tool::ToolList>(
-                    bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                    bcode_tool::OP_LIST_TOOLS,
-                    &bcode_tool::ListToolsRequest::default(),
-                )
+                .invoke_endpoint::<bcode_tool::contract::client::ListToolsEndpoint>(&())
                 .map_err(|error| PluginLoadError::ToolCatalogValidation {
                     plugin_id: plugin.manifest().id.clone(),
                     message: error.to_string(),
@@ -5997,6 +6094,28 @@ impl PluginHost {
             .find(|plugin| plugin.manifest.id == plugin_id)
             .ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.to_string()))?;
         plugin.invoke_service_json(interface_id, operation, request)
+    }
+
+    /// Call one operation of a BPDL-generated contract on a loaded plugin.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the plugin is not loaded, invocation fails, the plugin returns a
+    /// service error, or the request or response does not match the endpoint's contract.
+    pub fn invoke_endpoint<E>(
+        &self,
+        plugin_id: &str,
+        request: &E::Request,
+    ) -> Result<E::Response, PluginServiceCallError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+    {
+        let plugin = self
+            .loaded
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+            .ok_or_else(|| PluginLoadError::PluginNotLoaded(plugin_id.to_string()))?;
+        plugin.invoke_endpoint::<E>(request)
     }
 
     /// Invoke a service operation by service interface ID with JSON payloads.
@@ -6505,7 +6624,7 @@ name = "Static"
 version = "0.0.1"
 
 [[services]]
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 
 [[presentation.tools]]
 tool_name = "static.read"
@@ -7247,7 +7366,7 @@ name = "Example Plugin"
 version = "0.1.0"
 
 [[services]]
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 class = "tool_execution"
 
 [runtime]
@@ -7271,11 +7390,11 @@ library = "libexample_plugin.dylib"
     #[test]
     fn classifies_versioned_tool_and_model_operations() {
         assert_eq!(
-            classify_invocation("bcode.tool/v1", "invoke_tool"),
+            classify_invocation("tool/v1", "invoke_tool"),
             PluginInvocationClass::ToolExecution
         );
         assert_eq!(
-            classify_invocation("bcode.tool/v1", "list_tools"),
+            classify_invocation("tool/v1", "list_tools"),
             PluginInvocationClass::Query
         );
         assert_eq!(
@@ -7380,7 +7499,7 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_invalid_tool_presentation_metadata() {
         let mut manifest = test_manifest("bcode.invalid-presentation");
-        manifest.services[0].interface_id = bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned();
+        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
         manifest.tool_presentations = vec![PluginToolPresentationDeclaration {
             tool_name: "filesystem.write".to_owned(),
             request_schema: "bcode.filesystem.request-draft.write".to_owned(),
@@ -7403,7 +7522,7 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_tool_presentation_without_matching_adapter() {
         let mut manifest = test_manifest("bcode.invalid-presentation");
-        manifest.services[0].interface_id = bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned();
+        manifest.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
         manifest.tool_presentations = vec![PluginToolPresentationDeclaration {
             tool_name: "filesystem.write".to_owned(),
             request_schema: "bcode.filesystem.request-draft.write".to_owned(),
@@ -7426,13 +7545,13 @@ library = "libexample_plugin.dylib"
     #[test]
     fn rejects_ambiguous_tool_presentation_ownership() {
         let mut first = test_manifest("bcode.first");
-        first.services[0].interface_id = bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned();
+        first.services[0].interface_id = bcode_tool::contract::INTERFACE_ID.as_str().to_owned();
         first.visual_adapters.push(PluginVisualAdapterDeclaration {
             id: "draft".to_owned(),
             schema: "test.draft".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 0,
             producer_default: true,
@@ -8676,13 +8795,14 @@ library = "libexample_plugin.dylib"
             }),
             preparation_descriptor: serde_json::Value::Null,
         };
-        let payload = serde_json::to_vec(&request).expect("question request encodes");
+        let request = bcode_plugin_sdk::tool_service::invoke_tool_request(request)
+            .expect("question request encodes");
         let mut requests = Vec::new();
         let response = plugin
             .invoke_service_with_bridge(
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                bcode_tool::OP_INVOKE_TOOL,
-                payload,
+                request.interface_id,
+                request.operation,
+                request.payload,
                 |_| {},
                 |request, _| {
                     requests.push(request);
@@ -8701,8 +8821,10 @@ library = "libexample_plugin.dylib"
                 &bcode_plugin_sdk::ServiceCancellation::default(),
             )
             .expect("question service should invoke");
-        let response: bcode_tool::ToolInvocationResponse =
-            decode_service_response(response).expect("question response decodes");
+        let response = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_tool::contract::client::InvokeToolEndpoint,
+        >(&response)
+        .expect("question response decodes");
 
         assert!(!response.is_error);
         assert_eq!(requests.len(), 1);
@@ -8727,15 +8849,16 @@ library = "libexample_plugin.dylib"
             }),
             preparation_descriptor: serde_json::Value::Null,
         };
-        let payload = serde_json::to_vec(&request).expect("question request encodes");
+        let request = bcode_plugin_sdk::tool_service::invoke_tool_request(request)
+            .expect("question request encodes");
         let (bridge_started_tx, bridge_started_rx) = std::sync::mpsc::sync_channel(1);
         let (answer_tx, answer_rx) = std::sync::mpsc::sync_channel(1);
         let question_plugin = Arc::clone(plugin);
         let question = std::thread::spawn(move || {
             question_plugin.invoke_service_with_bridge(
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                bcode_tool::OP_INVOKE_TOOL,
-                payload,
+                request.interface_id,
+                request.operation,
+                request.payload,
                 |_| {},
                 |request, _| {
                     bridge_started_tx
@@ -8767,12 +8890,12 @@ library = "libexample_plugin.dylib"
         let list_plugin = Arc::clone(plugin);
         let (list_tx, list_rx) = std::sync::mpsc::sync_channel(1);
         let list = std::thread::spawn(move || {
-            let payload = serde_json::to_vec(&bcode_tool::ListToolsRequest::default())
-                .expect("list request encodes");
+            let request =
+                bcode_plugin_sdk::tool_service::list_tools_request().expect("list request encodes");
             let response = list_plugin.invoke_service(
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-                bcode_tool::OP_LIST_TOOLS,
-                payload,
+                request.interface_id,
+                request.operation,
+                request.payload,
             );
             let _ = list_tx.send(response);
         });
@@ -8783,16 +8906,20 @@ library = "libexample_plugin.dylib"
             .join()
             .expect("question invocation thread should join")
             .expect("question invocation should complete");
-        let question_response: bcode_tool::ToolInvocationResponse =
-            decode_service_response(question_response).expect("question response decodes");
+        let question_response = decode_endpoint_service_response::<
+            bcode_tool::contract::client::InvokeToolEndpoint,
+        >(&question_response)
+        .expect("question response decodes");
         assert!(!question_response.is_error);
         list.join().expect("list invocation thread should join");
 
         let list_response = list_response
             .expect("list_tools must not wait for an unrelated pending question")
             .expect("list_tools invocation should complete");
-        let tools: bcode_tool::ToolList =
-            decode_service_response(list_response).expect("tool list response decodes");
+        let tools = decode_endpoint_service_response::<
+            bcode_tool::contract::client::ListToolsEndpoint,
+        >(&list_response)
+        .expect("tool list response decodes");
         assert!(tools.tools.iter().any(|tool| tool.name == "question"));
     }
 
@@ -8963,7 +9090,9 @@ library = "libexample_plugin.dylib"
             };
             response_tx
                 .send(Ok(if valid {
-                    ServiceResponse::json(&expected).unwrap()
+                    bcode_plugin_sdk::endpoint_response::<
+                        bcode_tool::contract::client::InvokeToolEndpoint,
+                    >(&expected)
                 } else {
                     ServiceResponse::text("invalid tool response")
                 }))
@@ -9012,7 +9141,9 @@ library = "libexample_plugin.dylib"
             // The active operation finishes only after observing cancellation.
             assert!(events_tx.send(b"late presentation".to_vec()).is_err());
             response_tx
-                .send(Ok(ServiceResponse::json(&final_response).unwrap()))
+                .send(Ok(bcode_plugin_sdk::endpoint_response::<
+                    bcode_tool::contract::client::InvokeToolEndpoint,
+                >(&final_response)))
                 .unwrap();
         });
         let settled =
@@ -9753,7 +9884,7 @@ library = "libexample_plugin.dylib"
             .await
             .unwrap();
         for (interface, operation, expected) in [
-            ("bcode.tool/v1", "list_tools", PluginInvocationClass::Query),
+            ("tool/v1", "list_tools", PluginInvocationClass::Query),
             (
                 "bcode.model-provider/v1",
                 "models",
@@ -11618,7 +11749,7 @@ library = "libexample_plugin.dylib"
             let mut manifest = test_manifest("shell");
             manifest.concurrency = PluginConcurrencyConfig::Concurrent;
             manifest.services = vec![PluginService {
-                interface_id: "bcode.tool/v1".to_string(),
+                interface_id: "tool/v1".to_string(),
                 name: Some("shell".to_string()),
                 description: None,
                 class: Some(PluginInvocationClass::ToolExecution),
@@ -11659,7 +11790,7 @@ library = "libexample_plugin.dylib"
                 slow_runtime
                     .invoke_service_scoped(
                         "shell",
-                        "bcode.tool/v1",
+                        "tool/v1",
                         "slow_shell",
                         Vec::new(),
                         PluginInvocationScope::session("session-a"),
@@ -11672,7 +11803,7 @@ library = "libexample_plugin.dylib"
             let fast = runtime
                 .invoke_service_scoped(
                     "shell",
-                    "bcode.tool/v1",
+                    "tool/v1",
                     "fast_shell",
                     Vec::new(),
                     PluginInvocationScope::session("session-b"),
@@ -11925,7 +12056,7 @@ library = "libexample_plugin.dylib"
                 schema: "test.visual".to_owned(),
                 min_schema_version: Some(1),
                 max_schema_version: Some(1),
-                service_interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+                service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
                 surfaces: vec!["tui".to_owned()],
                 priority: 10,
                 producer_default: true,
@@ -11937,7 +12068,7 @@ library = "libexample_plugin.dylib"
             schema: "test.visual".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 20,
             producer_default: false,
@@ -11966,7 +12097,7 @@ library = "libexample_plugin.dylib"
             schema: "test.visual".to_owned(),
             min_schema_version: Some(1),
             max_schema_version: Some(1),
-            service_interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+            service_interface_id: bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
             surfaces: vec!["tui".to_owned()],
             priority: 10,
             producer_default,

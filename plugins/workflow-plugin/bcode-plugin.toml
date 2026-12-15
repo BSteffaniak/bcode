@@ -12,7 +12,7 @@ name         = "Workflows"
 [[services]]
 class        = "tool_execution"
 description  = "Agent tools: start runs, spawn child tasks, edit plans, read run state, signal"
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 name         = "Workflow Tools"
 
 [[services]]

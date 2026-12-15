@@ -14,9 +14,7 @@ use bcode_command::{
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
-use bcode_tool::{
-    ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
-};
+use bcode_tool::{ToolDefinition, ToolDiscoveryPolicy, ToolInvocationResponse, ToolList};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -137,76 +135,80 @@ impl RustPlugin for RecapPlugin {
                     effects: Vec::new(),
                 })
             }
-            (bcode_tool::TOOL_SERVICE_INTERFACE_ID, bcode_tool::OP_LIST_TOOLS) => response(
-                &ToolList::with_runtime_stable_discovery(definitions(), |definition| {
-                    ToolDiscoveryPolicy {
-                        version: 1,
-                        read_only: definition.name == "recap.inspect",
-                        capabilities: Vec::new(),
-                    }
-                }),
-            ),
-            (bcode_tool::TOOL_SERVICE_INTERFACE_ID, bcode_tool::OP_PREPARE_TOOL) => {
-                prepare_tool_service_response(
-                    &context.request,
-                    definitions(),
-                    |request, definition| {
-                        let root = operations::preparation_root(request)?;
-                        let args: BTreeMap<String, String> =
-                            serde_json::from_value(request.invocation.arguments.clone())
-                                .map_err(|_| "invalid recap arguments")?;
-                        operations::validate(&definition.name, &args, &root)?;
-                        let mut facts =
-                            operations::policy_operations(&definition.name, &args, &root)?;
-                        let operation = if facts.len() == 1 {
-                            facts.remove(0)
-                        } else {
-                            ToolPolicyOperation::Compound { operations: facts }
-                        };
-                        Ok(ToolPolicyPreparation::new(
-                            definition.name != "recap.inspect",
-                            operation,
-                        )
-                        .with_descriptor(json!({"root":root})))
-                    },
-                )
-            }
-            (bcode_tool::TOOL_SERVICE_INTERFACE_ID, bcode_tool::OP_INVOKE_TOOL) => {
-                let Ok(request) = context.request.payload_json::<ToolInvocationRequest>() else {
-                    return ServiceResponse::error("invalid_request", "invalid recap tool");
-                };
-                let Some(root) = request
-                    .preparation_descriptor
-                    .get("root")
-                    .and_then(serde_json::Value::as_str)
-                else {
-                    return ServiceResponse::error(
-                        "preparation_required",
-                        "recap tool requires authorized preparation",
-                    );
-                };
-                let Ok(args) = serde_json::from_value(request.arguments) else {
-                    return ServiceResponse::error("invalid_request", "invalid recap arguments");
-                };
-                let result = operations::run(
-                    &context,
-                    &request.name,
-                    &request.tool_call_id,
-                    &args,
-                    std::path::Path::new(root),
-                );
-                response(&ToolInvocationResponse {
-                    is_error: result.is_err(),
-                    output: result.unwrap_or_else(|error| error),
-                    content: Vec::new(),
-                    full_output: None,
-                    result: None,
-                })
+            _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {
+                serve_tools(&context)
             }
             _ => ServiceResponse::error("unsupported_operation", "unsupported recap operation"),
         }
     }
 }
+fn serve_tools(context: &NativeServiceContext) -> ServiceResponse {
+    bcode_plugin_sdk::tool_service::serve(
+        &context.request,
+        || {
+            Ok(ToolList::with_runtime_stable_discovery(
+                definitions(),
+                |definition| ToolDiscoveryPolicy {
+                    schema_version: 1,
+                    read_only: definition.name == "recap.inspect",
+                    capabilities: Vec::new(),
+                },
+            ))
+        },
+        |preparation| {
+            bcode_plugin_sdk::prepare_tool(&preparation, definitions(), |request, definition| {
+                let root = operations::preparation_root(request)?;
+                let args: BTreeMap<String, String> =
+                    serde_json::from_value(request.invocation.arguments.clone())
+                        .map_err(|_| "invalid recap arguments")?;
+                operations::validate(&definition.name, &args, &root)?;
+                let mut facts = operations::policy_operations(&definition.name, &args, &root)?;
+                let operation = if facts.len() == 1 {
+                    facts.remove(0)
+                } else {
+                    ToolPolicyOperation::Compound { operations: facts }
+                };
+                Ok(
+                    ToolPolicyPreparation::new(definition.name != "recap.inspect", operation)
+                        .with_descriptor(json!({"root":root})),
+                )
+            })
+        },
+        |request| {
+            let Some(root) = request
+                .preparation_descriptor
+                .get("root")
+                .and_then(serde_json::Value::as_str)
+            else {
+                return Err(ServiceResponse::error(
+                    "preparation_required",
+                    "recap tool requires authorized preparation",
+                ));
+            };
+            let Ok(args) = serde_json::from_value(request.arguments.clone()) else {
+                return Err(ServiceResponse::error(
+                    "invalid_request",
+                    "invalid recap arguments",
+                ));
+            };
+            let result = operations::run(
+                context,
+                &request.name,
+                &request.tool_call_id,
+                &args,
+                std::path::Path::new(root),
+            );
+            Ok(ToolInvocationResponse {
+                is_error: result.is_err(),
+                output: result.unwrap_or_else(|error| error),
+                content: Vec::new(),
+                full_output: None,
+                result: None,
+            })
+        },
+    )
+}
+
 bcode_plugin_sdk::define_plugin!(
     RecapPlugin,
     metadata = bcode_plugin_sdk::definition::PluginMetadata {

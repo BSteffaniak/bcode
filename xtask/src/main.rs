@@ -2983,8 +2983,8 @@ fn smoke_test_packaged_ocr(
         "plugin",
         "invoke",
         "bcode.ocr",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_PREPARE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &serde_json::to_string(&prepare)
             .map_err(|error| format_error(format!("failed to encode OCR preparation: {error}")))?,
     ]);
@@ -3009,8 +3009,8 @@ fn smoke_test_packaged_ocr(
         "plugin",
         "invoke",
         "bcode.ocr",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_INVOKE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &serde_json::to_string(&invocation)
             .map_err(|error| format_error(format!("failed to encode OCR invocation: {error}")))?,
     ]);
@@ -3138,8 +3138,8 @@ fn smoke_test_windows_shell_tool(binary: &Path, extraction: &Path) -> Result<()>
         "plugin",
         "invoke",
         "bcode.shell",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_PREPARE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &serde_json::to_string(&preparation).map_err(|error| {
             format_error(format!("failed to encode Shell preparation: {error}"))
         })?,
@@ -3158,8 +3158,8 @@ fn smoke_test_windows_shell_tool(binary: &Path, extraction: &Path) -> Result<()>
         "plugin",
         "invoke",
         "bcode.shell",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_INVOKE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &serde_json::to_string(&invocation)
             .map_err(|error| format_error(format!("failed to encode Shell invocation: {error}")))?,
     ]);
@@ -3194,8 +3194,8 @@ fn smoke_test_windows_shell_timeout(
         "plugin",
         "invoke",
         "bcode.shell",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_PREPARE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &serde_json::to_string(&timeout_preparation).map_err(|error| {
             format_error(format!(
                 "failed to encode Shell timeout preparation: {error}"
@@ -3217,8 +3217,8 @@ fn smoke_test_windows_shell_timeout(
         "plugin",
         "invoke",
         "bcode.shell",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_INVOKE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_INVOKE_TOOL.as_str(),
         &serde_json::to_string(&timeout_invocation).map_err(|error| {
             format_error(format!(
                 "failed to encode Shell timeout invocation: {error}"
@@ -3433,8 +3433,8 @@ fn smoke_test_windows_path_security(binary: &Path, extraction: &Path) -> Result<
         "plugin",
         "invoke",
         "bcode.ocr",
-        bcode_tool::TOOL_SERVICE_INTERFACE_ID,
-        bcode_tool::OP_PREPARE_TOOL,
+        bcode_tool::contract::INTERFACE_ID.as_str(),
+        bcode_tool::contract::OP_PREPARE_TOOL.as_str(),
         &serde_json::to_string(&preparation).map_err(|error| {
             format_error(format!(
                 "failed to encode path-security preparation: {error}"

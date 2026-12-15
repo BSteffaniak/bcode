@@ -225,10 +225,10 @@ use bcode_skill_models::{
     SkillToolPolicyRequest, SkillToolPolicyTarget,
 };
 use bcode_tool::{
-    OP_INVOKE_TOOL, OP_PREPARE_TOOL, PreparedToolInvocation, TOOL_SERVICE_INTERFACE_ID,
-    ToolArtifactWriteRequest, ToolArtifactWriteResolution, ToolDefinition as ServiceToolDefinition,
-    ToolExchangeRequest, ToolExchangeResolution, ToolInvocationDescriptor, ToolInvocationInput,
-    ToolInvocationInputResolution, ToolInvocationRequest, ToolInvocationResponse,
+    PreparedToolInvocation, ToolArtifactWriteRequest, ToolArtifactWriteResolution,
+    ToolDefinition as ServiceToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
+    ToolInvocationDescriptor, ToolInvocationInput, ToolInvocationInputResolution,
+    ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult as ServiceToolInvocationResult, ToolInvocationServiceRequest,
     ToolInvocationServiceResolution, ToolPreparationRequest, ToolPreparationResponse,
     ToolResultContent,
@@ -28593,24 +28593,20 @@ impl ToolInvoker for ServerToolInvoker<'_> {
                 invocation: request.invocation.clone(),
                 host_context: scope.host_context().to_vec(),
             };
-            let preparation = self
-                .state
-                .plugins
-                .invoke_service_json_scoped::<_, ToolPreparationResponse>(
-                    plugin_id,
-                    TOOL_SERVICE_INTERFACE_ID,
-                    OP_PREPARE_TOOL,
-                    &request,
-                    self.plugin_scope(&request.invocation.invocation_id).await,
-                )
-                .await
-                .map_err(|error| {
-                    self.report_preparation_failure(tool, plugin_id, &request, &error);
-                    RuntimeError::ToolPreparation {
-                        tool_name: request.invocation.tool_name.clone(),
-                        message: error.to_string(),
-                    }
-                })?;
+            let preparation = prepare_plugin_tool(
+                self.state,
+                plugin_id,
+                &request,
+                self.plugin_scope(&request.invocation.invocation_id).await,
+            )
+            .await
+            .map_err(|error| {
+                self.report_preparation_failure(tool, plugin_id, &request, &error);
+                RuntimeError::ToolPreparation {
+                    tool_name: request.invocation.tool_name.clone(),
+                    message: error.to_string(),
+                }
+            })?;
             tool_policy_authorization_metadata(
                 &preparation.authorization,
                 &request.invocation.tool_name,
@@ -30035,26 +30031,19 @@ async fn prepare_registered_server_tool_with_provenance(
     let ToolSource::Plugin { plugin_id } = &tool.source else {
         return Err("server cannot prepare a non-plugin tool".to_owned());
     };
-    let preparation = state
-        .plugins
-        .invoke_service_json_scoped::<_, ToolPreparationResponse>(
-            plugin_id,
-            TOOL_SERVICE_INTERFACE_ID,
-            OP_PREPARE_TOOL,
-            &request,
-            if let Some(provenance) = provenance {
-                provenance.with_work_id(format!("tool_{}", request.invocation.invocation_id))
-            } else {
-                active_plugin_scope_for_tool_call(
-                    state,
-                    session_id,
-                    &request.invocation.invocation_id,
-                )
+    let preparation = prepare_plugin_tool(
+        state,
+        plugin_id,
+        &request,
+        if let Some(provenance) = provenance {
+            provenance.with_work_id(format!("tool_{}", request.invocation.invocation_id))
+        } else {
+            active_plugin_scope_for_tool_call(state, session_id, &request.invocation.invocation_id)
                 .await
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     tool_policy_authorization_metadata(&preparation.authorization, &request.invocation.tool_name)?;
     Ok(preparation)
 }
@@ -32082,7 +32071,9 @@ async fn settle_cancelled_plugin_tool(
 ) -> ToolInvocationResponse {
     let settlement = invocation.cancel_and_settle(Duration::from_secs(2)).await;
     if let bcode_plugin::PluginInvocationSettlement::Settled(response) = settlement
-        && let Ok(response) = bcode_plugin::decode_service_response(response)
+        && let Ok(response) = bcode_plugin::decode_endpoint_service_response::<
+            bcode_tool::contract::client::InvokeToolEndpoint,
+        >(&response)
     {
         return response;
     }
@@ -32180,7 +32171,10 @@ async fn invoke_plugin_tool_transport(
         arguments: call.arguments.clone(),
         preparation_descriptor,
     };
-    let payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+    let request = bcode_plugin::endpoint_service_request::<
+        bcode_tool::contract::client::InvokeToolEndpoint,
+    >(&bcode_tool::contract::client::InvokeToolRequest { request })
+    .map_err(|error| error.to_string())?;
     let scope = if let Some(provenance) = invocation_provenance {
         provenance.clone().with_work_id(format!("tool_{}", call.id))
     } else {
@@ -32193,9 +32187,9 @@ async fn invoke_plugin_tool_transport(
         .plugins
         .invoke_service_with_events_and_bridge_scoped(
             plugin_id,
-            TOOL_SERVICE_INTERFACE_ID,
-            OP_INVOKE_TOOL,
-            payload,
+            request.interface_id,
+            request.operation,
+            request.payload,
             scope,
             Some(bridge),
         )
@@ -32412,9 +32406,30 @@ async fn invoke_plugin_tool_transport(
     if let Some(scope) = invocation_scope {
         let _ = scope.unregister_cancellation();
     }
-    let response: ToolInvocationResponse = bcode_plugin::decode_service_response(response)
-        .map_err(|error| ToolTransportFailure::service(&error))?;
+    let response = bcode_plugin::decode_endpoint_service_response::<
+        bcode_tool::contract::client::InvokeToolEndpoint,
+    >(&response)
+    .map_err(|error| ToolTransportFailure::service(&error))?;
     Ok(response)
+}
+
+/// Prepare one plugin tool call through the generated tool contract.
+async fn prepare_plugin_tool(
+    state: &ServerState,
+    plugin_id: &str,
+    request: &ToolPreparationRequest,
+    scope: bcode_plugin::PluginInvocationScope,
+) -> Result<ToolPreparationResponse, bcode_plugin::PluginServiceCallError> {
+    state
+        .plugins
+        .invoke_endpoint_scoped::<bcode_tool::contract::client::PrepareToolEndpoint>(
+            plugin_id,
+            &bcode_tool::contract::client::PrepareToolRequest {
+                request: request.clone(),
+            },
+            scope,
+        )
+        .await
 }
 
 /// Failed plugin tool transport, with a stable class for host failure observers.
@@ -45694,7 +45709,7 @@ library = "test"
             content: Vec::new(),
             full_output: None,
             result: Some(ServiceToolInvocationResult::Artifact {
-                artifact: Box::new(bcode_tool::ToolArtifact {
+                artifact: bcode_tool::ToolArtifact {
                     artifact_id: "call-test-shell-run".to_string(),
                     producer_plugin_id: "test.shell".to_string(),
                     schema: "test.shell-artifact".to_string(),
@@ -45703,7 +45718,7 @@ library = "test"
                     title: Some("Shell run".to_string()),
                     metadata: serde_json::json!({"mode":"terminal","output_tail":"terminal"}),
                     refs: Vec::new(),
-                }),
+                },
             }),
         };
 
@@ -54063,13 +54078,13 @@ library = "test"
         let services = plugin_operations::list_services(&state);
         assert!(services.iter().any(|service| {
             service.plugin_id == "bcode.shell"
-                && service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID
+                && service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str()
         }));
 
         let response = Box::pin(plugin_operations::invoke_service(
             &state,
             "bcode.shell",
-            bcode_tool::TOOL_SERVICE_INTERFACE_ID,
+            bcode_tool::contract::INTERFACE_ID.as_str(),
             "unsupported-operation".to_owned(),
             Vec::new(),
         ))
@@ -54115,7 +54130,7 @@ version = "0.0.1"
 
 [[services]]
 name = "Tool inventory"
-interface_id = "bcode.tool/v1"
+interface_id = "tool/v1"
 
 [[services]]
 name = "Shell Workflow Step"
@@ -54147,7 +54162,7 @@ library = "libbcode_shell_plugin.dylib"
         let direct = Box::pin(plugin_operations::invoke_service(
             state.as_ref(),
             "bcode.shell",
-            bcode_tool::TOOL_SERVICE_INTERFACE_ID,
+            bcode_tool::contract::INTERFACE_ID.as_str(),
             "unsupported-operation".to_owned(),
             Vec::new(),
         ))
@@ -54190,7 +54205,7 @@ library = "libbcode_shell_plugin.dylib"
         let ipc = client
             .invoke_plugin_service(
                 "bcode.shell".to_owned(),
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
+                bcode_tool::contract::INTERFACE_ID.as_str().to_owned(),
                 "unsupported-operation".to_owned(),
                 Vec::new(),
             )
@@ -54236,7 +54251,8 @@ library = "libbcode_shell_plugin.dylib"
         client: &bcode_client::BcodeClient,
         explicit: &plugin_operations::PluginServiceOperationResult,
     ) {
-        let interface = bcode_tool::TOOL_SERVICE_INTERFACE_ID;
+        let interface = bcode_tool::contract::INTERFACE_ID;
+        let interface = interface.as_str();
         let direct = plugin_operations::call_service(
             state,
             interface,
@@ -54270,9 +54286,10 @@ library = "libbcode_shell_plugin.dylib"
         state: &ServerState,
         client: &bcode_client::BcodeClient,
     ) {
-        let interface = bcode_tool::TOOL_SERVICE_INTERFACE_ID;
-        let operation = bcode_tool::OP_LIST_TOOLS;
-        let payload = b"{}".to_vec();
+        let frame = bcode_plugin_sdk::tool_service::list_tools_request().expect("list request");
+        let interface = frame.interface_id.as_str();
+        let operation = frame.operation.as_str();
+        let payload = frame.payload.clone();
         let direct = plugin_operations::call_service(
             state,
             interface,
@@ -54282,8 +54299,10 @@ library = "libbcode_shell_plugin.dylib"
         .await
         .expect("direct tool inventory");
         assert!(direct.error.is_none());
-        let tools: bcode_tool::ToolList =
-            serde_json::from_slice(&direct.payload).expect("typed tool inventory");
+        let tools = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_tool::contract::client::ListToolsEndpoint,
+        >(&direct.clone().into())
+        .expect("typed tool inventory");
         assert_eq!(tools.tools.len(), 1);
         let explicit = Box::pin(plugin_operations::invoke_service(
             state,

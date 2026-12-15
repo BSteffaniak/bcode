@@ -257,7 +257,7 @@ pub(super) fn durable_question_response(
         content: Vec::new(),
         full_output: Some(full_output),
         result: Some(bcode_tool::ToolInvocationResult::Artifact {
-            artifact: Box::new(bcode_tool::ToolArtifact {
+            artifact: bcode_tool::ToolArtifact {
                 artifact_id: format!("question-outcome-{invocation_id}"),
                 producer_plugin_id: "bcode.question".into(),
                 schema: "bcode.question.outcome".into(),
@@ -266,7 +266,7 @@ pub(super) fn durable_question_response(
                 title: Some("Question outcome".into()),
                 metadata,
                 refs: Vec::new(),
-            }),
+            },
         }),
     })
 }

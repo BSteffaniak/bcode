@@ -1,0 +1,189 @@
+/// Model-callable tools. A tool owner lists its tools, prepares one
+/// invocation without side effects (returning the authorization facts the
+/// host must evaluate first) and then invokes it.
+plugin bcode.tool version 1;
+
+capability TOOL = bcode.tool.provider;
+
+/// The tool owner's tools: discovery, side-effect-free preparation and
+/// invocation. The operations share one interface, and so one scheduling
+/// class in the owner's manifest, so every operation is a `command`; a
+/// failure to run one is the call's error, a tool's own error result is
+/// `is_error`.
+@capability(TOOL)
+@interface-version(1)
+interface tool {
+    /// One model-callable tool.
+    @strict
+    record tool-definition {
+        name: string,
+        description: string,
+        input_schema: json,
+    }
+
+    /// Argument-independent discovery facts, never a substitute for authorization.
+    @strict
+    record tool-discovery-policy {
+        /// Compatibility boundary for argument-independent discovery.
+        schema_version: u32,
+        /// True only when every invocation is read-only.
+        read_only: bool,
+        /// Declared capabilities, including `ask_user` for user-question tools.
+        capabilities: list<string>,
+    }
+
+    /// The owner's catalog freshness promise.
+    @strict
+    record tool-list-cache-policy {
+        /// Only version 1 is understood by current hosts.
+        schema_version: u32,
+        /// Definitions and discovery facts are immutable for the loaded runtime.
+        runtime_stable: bool,
+    }
+
+    /// The tools a plugin provides.
+    @strict
+    record tool-list {
+        tools: list<tool-definition>,
+        /// Missing entries are unknown, not permissive.
+        @default discovery: map<string, tool-discovery-policy>,
+        /// Missing or unknown policies require fresh discovery.
+        cache_policy: tool-list-cache-policy?,
+    }
+
+    /// Transport-free identity and arguments of one requested invocation.
+    @strict
+    record tool-invocation-descriptor {
+        invocation_id: string,
+        tool_name: string,
+        arguments: json,
+    }
+
+    /// Opaque host context available during preparation.
+    @strict
+    record tool-host-context-entry {
+        schema: string,
+        schema_version: u32,
+        payload: json,
+    }
+
+    /// Prepare one invocation without performing its side effects.
+    @strict
+    record tool-preparation-request {
+        invocation: tool-invocation-descriptor,
+        @default host_context: list<tool-host-context-entry>,
+    }
+
+    /// A fact the host authorization coordinator evaluates before invocation.
+    @strict
+    record tool-authorization-fact {
+        namespace: string,
+        schema_version: u32,
+        action: string,
+        resource: string?,
+        @default metadata: json,
+    }
+
+    /// Preparation data returned by the tool owner.
+    @strict
+    record tool-preparation-response {
+        @default authorization: list<tool-authorization-fact>,
+        /// Opaque descriptor passed back on invocation.
+        @default descriptor: json,
+    }
+
+    /// One invocation.
+    @strict
+    record tool-invocation-request {
+        tool_call_id: string,
+        name: string,
+        arguments: json,
+        /// The opaque descriptor preparation returned.
+        @default preparation_descriptor: json,
+    }
+
+    /// Image metadata for diagnostics and transcript display.
+    @strict
+    record image-metadata {
+        @default width: u32?,
+        @default height: u32?,
+        @default byte_len: u64?,
+        @default source_path: string?,
+    }
+
+    /// An image the tool returns inline.
+    @strict
+    record image-content {
+        mime_type: string,
+        data_base64: string,
+        @default metadata: image-metadata,
+    }
+
+    /// An image the tool returns by reference.
+    @strict
+    record image-ref-content {
+        path: string,
+        mime_type: string,
+        artifact_id: string?,
+        reference_key: string?,
+        @default metadata: image-metadata,
+    }
+
+    /// Model-visible result content.
+    @strict
+    @tag("type")
+    variant tool-result-content {
+        text { text: string },
+        image { image: image-content },
+        image_ref { image: image-ref-content },
+    }
+
+    /// A reference to plugin-owned artifact bytes or sidecar data.
+    @strict
+    record tool-artifact-ref {
+        key: string,
+        content_type: string?,
+        storage_uri: string?,
+        byte_len: u64?,
+        metadata: json?,
+    }
+
+    /// An opaque artifact a tool produces, rendered by visual adapters.
+    @strict
+    record tool-artifact {
+        artifact_id: string,
+        producer_plugin_id: string,
+        schema: string,
+        schema_version: u32,
+        tool_call_id: string?,
+        title: string?,
+        @default metadata: json,
+        @default refs: list<tool-artifact-ref>,
+    }
+
+    /// A semantic result UI layers render without parsing text.
+    @strict
+    @tag("type")
+    variant tool-invocation-result {
+        text { text: string },
+        json { value: string },
+        artifact { artifact: tool-artifact },
+    }
+
+    /// The outcome of one invocation.
+    @strict
+    record tool-invocation-response {
+        output: string,
+        is_error: bool,
+        @default content: list<tool-result-content>,
+        full_output: string?,
+        result: tool-invocation-result?,
+    }
+
+    /// The plugin's tools and discovery facts.
+    command list_tools() -> tool-list;
+    /// Prepare one invocation without side effects.
+    command prepare_tool(request: tool-preparation-request) -> tool-preparation-response;
+    /// Invoke one prepared tool.
+    command invoke_tool(request: tool-invocation-request) -> tool-invocation-response;
+}

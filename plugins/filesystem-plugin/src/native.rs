@@ -1,8 +1,7 @@
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ImageMetadata, ImageRefContent, ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS,
-    TOOL_SERVICE_INTERFACE_ID, ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent,
+    ImageMetadata, ImageRefContent, ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent,
     ToolInvocationLifecycleStage, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList, ToolResultContent,
 };
@@ -48,7 +47,7 @@ impl RustPlugin for FilesystemPlugin {
             "filesystem-paths/v1" if context.request.operation == "search-paths" => {
                 path_search::invoke_generated(context)
             }
-            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported filesystem plugin service interface",
@@ -516,33 +515,27 @@ fn apply_filesystem_preparation(
 }
 
 fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(request),
-        bcode_tool::OP_PREPARE_TOOL => {
-            prepare_tool_service_response(request, tool_definitions(), filesystem_policy_operation)
-        }
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                tool_definitions(),
+                filesystem_policy_operation,
+            )
+        },
+        |invocation| Ok(invoke_tool(context, &invocation)),
+    )
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
-        tool_definitions(),
-        |tool| {
-            bcode_tool::ToolDiscoveryPolicy::new(!matches!(
-                tool.name.as_str(),
-                "filesystem.write" | "filesystem.edit" | "filesystem.multi_edit"
-            ))
-        },
-    ))
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(tool_definitions(), |tool| {
+        bcode_tool::ToolDiscoveryPolicy::new(!matches!(
+            tool.name.as_str(),
+            "filesystem.write" | "filesystem.edit" | "filesystem.multi_edit"
+        ))
+    })
 }
 
 fn tool_definitions() -> Vec<ToolDefinition> {
@@ -836,19 +829,18 @@ fn publish_filesystem_result_presentation(
     }
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let request = match context.request.payload_json::<ToolInvocationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    request: &ToolInvocationRequest,
+) -> ToolInvocationResponse {
     if context.cancellation.is_cancelled() {
-        return json_response(&ToolInvocationResponse {
+        return ToolInvocationResponse {
             output: "filesystem tool cancelled".to_string(),
             is_error: true,
             content: Vec::new(),
             full_output: None,
             result: None,
-        });
+        };
     }
     let _mutation_guard = if matches!(
         request.name.as_str(),
@@ -856,31 +848,31 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
     ) {
         match coordination::acquire(&|| context.cancellation.is_cancelled()) {
             Ok(guard) => Some(guard),
-            Err(error) => return json_response(&tool_io_error(&error)),
+            Err(error) => return tool_io_error(&error),
         }
     } else {
         None
     };
     if request.name == "filesystem.multi_edit" {
-        return invoke_batch(context, &request);
+        return invoke_batch(context, request);
     }
     let descriptor = match serde_json::from_value::<FilesystemPreparationDescriptor>(
         request.preparation_descriptor.clone(),
     ) {
         Ok(descriptor) => descriptor,
         Err(error) => {
-            return json_response(&tool_error(format!(
+            return tool_error(format!(
                 "invalid Filesystem preparation descriptor: {error}"
-            )));
+            ));
         }
     };
     let request_payload = filesystem_request_payload(&request.name, &request.arguments);
     let mut presentation =
         context.primary_presentation(&request.tool_call_id, FILESYSTEM_REQUEST_SCHEMA, 1);
     let _ = presentation.replace(&request_payload);
-    let mut arguments = request.arguments;
+    let mut arguments = request.arguments.clone();
     if let Err(error) = apply_filesystem_preparation(&mut arguments, &descriptor) {
-        return json_response(&tool_error(error));
+        return tool_error(error);
     }
     let cwd = descriptor.workspace_root.as_deref();
     let response = match request.name.as_str() {
@@ -931,13 +923,13 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
         },
     };
     publish_filesystem_result_presentation(&mut presentation, &response);
-    json_response(&response)
+    response
 }
 
 fn invoke_batch(
     context: &NativeServiceContext,
     request: &ToolInvocationRequest,
-) -> ServiceResponse {
+) -> ToolInvocationResponse {
     let mut presentation =
         context.primary_presentation(&request.tool_call_id, FILESYSTEM_REQUEST_SCHEMA, 1);
     let _ = presentation.replace(&filesystem_request_payload(
@@ -965,7 +957,7 @@ fn invoke_batch(
     });
     let response = batch_tool_response(checked, &request.tool_call_id);
     publish_filesystem_result_presentation(&mut presentation, &response);
-    json_response(&response)
+    response
 }
 
 fn retain_batch_change(
@@ -1109,7 +1101,7 @@ fn batch_outcome_artifact(tool_call_id: &str, outcome: serde_json::Value) -> Too
         })
     }).collect();
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-filesystem-batch"),
             producer_plugin_id: "bcode.filesystem".to_owned(),
             schema: "bcode.filesystem.batch".to_owned(),
@@ -1118,7 +1110,7 @@ fn batch_outcome_artifact(tool_call_id: &str, outcome: serde_json::Value) -> Too
             title: Some("Batch file changes".to_owned()),
             metadata: outcome,
             refs,
-        }),
+        },
     }
 }
 
@@ -1505,7 +1497,7 @@ fn image_tool_response(
         });
     let has_image_artifact = image_reference.is_some();
     let image_artifact = ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-filesystem-image"),
             producer_plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
             schema: "bcode.filesystem.image".to_owned(),
@@ -1520,7 +1512,7 @@ fn image_tool_response(
                 "byte_len": byte_len,
             }),
             refs: image_reference.into_iter().collect(),
-        }),
+        },
     };
     ToolInvocationResponse {
         output,
@@ -1592,7 +1584,7 @@ fn file_change_artifact(
     start_line: Option<u32>,
 ) -> ToolInvocationResult {
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-filesystem-change"),
             producer_plugin_id: "bcode.filesystem".to_string(),
             schema: "bcode.filesystem.change".to_string(),
@@ -1609,7 +1601,7 @@ fn file_change_artifact(
                 "new_start_line": start_line,
             }),
             refs: Vec::new(),
-        }),
+        },
     }
 }
 
@@ -2857,8 +2849,7 @@ fn edit_file_inner(
     max_file_bytes: usize,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(usize, u32), String> {
-    let contents =
-        batch_request::read_bounded_utf8_file(&request.path, max_file_bytes, cancelled)?;
+    let contents = batch_request::read_bounded_utf8_file(&request.path, max_file_bytes, cancelled)?;
     let matches = contents.matches(&request.old_text).count();
     if matches != 1 {
         return Err(format!(
@@ -3013,7 +3004,7 @@ fn filesystem_artifact_result(
     payload: serde_json::Value,
 ) -> ToolInvocationResult {
     ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-filesystem-{artifact_suffix}"),
             producer_plugin_id: FILESYSTEM_PLUGIN_ID.to_string(),
             schema: schema.to_string(),
@@ -3022,7 +3013,7 @@ fn filesystem_artifact_result(
             title: Some(title.to_string()),
             metadata: payload,
             refs: Vec::new(),
-        }),
+        },
     }
 }
 
@@ -3169,17 +3160,7 @@ mod tests {
         let updates = Mutex::new(Vec::<Vec<u8>>::new());
         let mut context = NativeServiceContext {
             plugin_id: FILESYSTEM_PLUGIN_ID.to_owned(),
-            request: ServiceRequest {
-                interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
-                operation: bcode_tool::OP_INVOKE_TOOL.to_owned(),
-                payload: serde_json::to_vec(&ToolInvocationRequest {
-                    tool_call_id: tool_call_id.to_owned(),
-                    name: name.to_owned(),
-                    arguments,
-                    preparation_descriptor: serde_json::Value::Null,
-                })
-                .expect("tool request"),
-            },
+            request: bcode_plugin_sdk::tool_service::list_tools_request().expect("tool request"),
             config: bcode_plugin_sdk::PluginConfigContext {
                 config,
                 ..bcode_plugin_sdk::PluginConfigContext::default()
@@ -3192,31 +3173,33 @@ mod tests {
             bridge: bcode_plugin_sdk::ServiceBridge::default(),
             transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
         };
-        let invocation: ToolInvocationRequest =
-            serde_json::from_slice(&context.request.payload).unwrap();
-        context.request.operation = bcode_tool::OP_PREPARE_TOOL.to_owned();
-        context.request.payload = serde_json::to_vec(&bcode_tool::ToolPreparationRequest {
-            invocation: bcode_tool::ToolInvocationDescriptor {
-                invocation_id: tool_call_id.to_owned(),
-                tool_name: name.to_owned(),
-                arguments: invocation.arguments.clone(),
+        context.request = bcode_plugin_sdk::tool_service::prepare_tool_request(
+            bcode_tool::ToolPreparationRequest {
+                invocation: bcode_tool::ToolInvocationDescriptor {
+                    invocation_id: tool_call_id.to_owned(),
+                    tool_name: name.to_owned(),
+                    arguments: arguments.clone(),
+                },
+                host_context: workspace_context(workspace_root),
             },
-            host_context: workspace_context(workspace_root),
-        })
+        )
         .unwrap();
-        let prepared = invoke_tool_service(&context);
-        assert!(prepared.error.is_none(), "{:?}", prepared.error);
-        let prepared: bcode_tool::ToolPreparationResponse =
-            serde_json::from_slice(&prepared.payload).unwrap();
-        context.request.operation = bcode_tool::OP_INVOKE_TOOL.to_owned();
-        context.request.payload = serde_json::to_vec(&ToolInvocationRequest {
-            preparation_descriptor: prepared.descriptor,
-            ..invocation
-        })
-        .unwrap();
-        let response = invoke_tool_service(&context);
-        let response = serde_json::from_slice::<ToolInvocationResponse>(&response.payload)
-            .expect("tool response");
+        let prepared = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_tool::contract::client::PrepareToolEndpoint,
+        >(&invoke_tool_service(&context))
+        .expect("tool preparation");
+        context.request =
+            bcode_plugin_sdk::tool_service::invoke_tool_request(ToolInvocationRequest {
+                tool_call_id: tool_call_id.to_owned(),
+                name: name.to_owned(),
+                arguments,
+                preparation_descriptor: prepared.descriptor,
+            })
+            .unwrap();
+        let response = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_tool::contract::client::InvokeToolEndpoint,
+        >(&invoke_tool_service(&context))
+        .expect("tool response");
         let updates = updates
             .lock()
             .expect("updates")
@@ -3315,7 +3298,8 @@ mod tests {
         let path = root.join("large.txt");
         let original = format!("head\n{}tail\n", "x".repeat(2048));
         std::fs::write(&path, &original).unwrap();
-        let arguments = json!({"files":[{"path":path,"edits":[{"old_text":"head","new_text":"HEAD"}]}]});
+        let arguments =
+            json!({"files":[{"path":path,"edits":[{"old_text":"head","new_text":"HEAD"}]}]});
         let (refused, _) = invoke_configured_tool(
             "batch-limited",
             "filesystem.multi_edit",
@@ -3338,7 +3322,11 @@ mod tests {
             serde_json::Value::Null,
         );
         assert!(!applied.is_error, "{}", applied.output);
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("HEAD\n"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("HEAD\n")
+        );
     }
 
     #[test]
@@ -3401,7 +3389,11 @@ mod tests {
             json!({"multi_edit": {"max_file_bytes": exact_limit}}),
         );
         assert!(!applied_custom.is_error, "{}", applied_custom.output);
-        assert!(std::fs::read_to_string(&path).unwrap().starts_with("HEAD\n"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("HEAD\n")
+        );
 
         // Default limit (16 MiB) succeeds on a normal file.
         let (applied_default, _) = invoke_configured_tool(
@@ -3531,12 +3523,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn listed_multi_edit_prepares_and_invokes_with_batch_presentation() {
-        let response = list_tools(&ServiceRequest {
-            interface_id: bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
-            operation: bcode_tool::OP_LIST_TOOLS.to_owned(),
-            payload: b"{}".to_vec(),
-        });
-        let list: ToolList = serde_json::from_slice(&response.payload).unwrap();
+        let list = list_tools();
         assert!(
             list.tools
                 .iter()

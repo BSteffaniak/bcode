@@ -2,10 +2,9 @@
 use super::{QUESTION_INLINE_SURFACE, QUESTION_INTERACTION_KIND};
 use bcode_plugin_sdk::{
     ConcurrentRustPlugin, NativeServiceContext, RustPlugin, ServiceBridgeRequest,
-    ServiceBridgeResponse, ServiceRequest, ServiceResponse, prepare_tool_service_response,
+    ServiceBridgeResponse, ServiceResponse, prepare_tool, tool_service,
 };
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID,
     ToolCompatibilityAlias, ToolDefinition, ToolExchangeRequest, ToolExchangeResolution,
     ToolExchangeResponsePolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
@@ -43,7 +42,7 @@ impl RustPlugin for QuestionPlugin {
 
 fn invoke_question_service(context: &NativeServiceContext) -> ServiceResponse {
     match context.request.interface_id.as_str() {
-        TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(context),
+        _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
         "bcode.interaction-controller/v1" => question_controller::invoke(context),
         "bcode.interaction-durable/v1" => question_controller::invoke_durable(context),
         _ => ServiceResponse::error(
@@ -54,19 +53,18 @@ fn invoke_question_service(context: &NativeServiceContext) -> ServiceResponse {
 }
 
 fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    match context.request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(&context.request),
-        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-            &context.request,
-            [question_tool_definition()],
-            |_request, _definition| Ok(question_policy_preparation()),
-        ),
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported question tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                [question_tool_definition()],
+                |_request, _definition| Ok(question_policy_preparation()),
+            )
+        },
+        |invocation| Ok(invoke_tool(context, invocation)),
+    )
 }
 
 fn question_policy_preparation() -> bcode_plugin_sdk::ToolPolicyPreparation {
@@ -80,17 +78,13 @@ fn question_policy_preparation() -> bcode_plugin_sdk::ToolPolicyPreparation {
     )
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    match request.payload_json::<ListToolsRequest>() {
-        Ok(ListToolsRequest {}) => json_response(&ToolList::with_runtime_stable_discovery(
-            vec![question_tool_definition()],
-            |_| bcode_tool::ToolDiscoveryPolicy {
-                capabilities: question_policy_preparation().identity.capabilities,
-                ..bcode_tool::ToolDiscoveryPolicy::new(true)
-            },
-        )),
-        Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-    }
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(vec![question_tool_definition()], |_| {
+        bcode_tool::ToolDiscoveryPolicy {
+            capabilities: question_policy_preparation().identity.capabilities,
+            ..bcode_tool::ToolDiscoveryPolicy::new(true)
+        }
+    })
 }
 
 fn question_tool_definition() -> ToolDefinition {
@@ -150,20 +144,16 @@ fn canonical_input_schema() -> Value {
     })
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let invocation = match context.request.payload_json::<ToolInvocationRequest>() {
-        Ok(invocation) => invocation,
-        Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    invocation: ToolInvocationRequest,
+) -> ToolInvocationResponse {
     if invocation.name != TOOL_NAME && invocation.name != "ask" {
-        return json_response(&tool_error(format!(
-            "unsupported question tool: {}",
-            invocation.name
-        )));
+        return tool_error(format!("unsupported question tool: {}", invocation.name));
     }
     let request = match parse_question_request(invocation.arguments) {
         Ok(request) => request,
-        Err(error) => return json_response(&tool_error(error)),
+        Err(error) => return tool_error(error),
     };
     let exchange = ServiceBridgeRequest::Exchange(ToolExchangeRequest {
         invocation_id: invocation.tool_call_id.clone(),
@@ -181,19 +171,17 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
     let response = match context.bridge.request(&exchange) {
         Ok(ServiceBridgeResponse::Exchange(response)) => response,
         Ok(_) => {
-            return json_response(&tool_error(
-                "question exchange returned unexpected bridge response".to_string(),
-            ));
+            return tool_error("question exchange returned unexpected bridge response".to_string());
         }
         Err(error) => {
-            return json_response(&tool_error(format!("question exchange failed: {error}")));
+            return tool_error(format!("question exchange failed: {error}"));
         }
     };
     let outcome = match question_outcome_from_exchange(&request, response) {
         Ok(outcome) => outcome,
-        Err(error) => return json_response(&tool_error(error)),
+        Err(error) => return tool_error(error),
     };
-    json_response(&question_response(&invocation.tool_call_id, &outcome))
+    question_response(&invocation.tool_call_id, &outcome)
 }
 
 fn question_outcome_from_exchange(

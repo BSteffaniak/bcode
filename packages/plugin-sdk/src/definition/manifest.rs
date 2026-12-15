@@ -5,11 +5,14 @@
 
 use super::{PRODUCT_EVENT_KIND, PluginMetadata};
 
-pub(super) fn shared_metadata(mut metadata: PluginMetadata) -> (PluginMetadata, Option<String>) {
+pub(super) fn shared_metadata(
+    mut metadata: PluginMetadata,
+    contracts: &[super::ProductServiceContract],
+) -> (PluginMetadata, Option<String>) {
     let Some(manifest) = metadata.manifest_toml.as_deref() else {
         return (metadata, None);
     };
-    match project(manifest) {
+    match project(manifest, contracts) {
         Ok(manifest) => {
             metadata.manifest_toml = Some(manifest);
             (metadata, None)
@@ -21,18 +24,29 @@ pub(super) fn shared_metadata(mut metadata: PluginMetadata) -> (PluginMetadata, 
     }
 }
 
-fn project(manifest: &str) -> Result<String, ()> {
+fn project(manifest: &str, contracts: &[super::ProductServiceContract]) -> Result<String, ()> {
     let mut value: toml::Value = toml::from_str(manifest).map_err(|_| ())?;
     let table = value.as_table_mut().ok_or(())?;
+    let mut modeled = Vec::new();
     if let Some(services) = table.get_mut("services") {
         for service in services.as_array_mut().ok_or(())? {
             let service = service.as_table_mut().ok_or(())?;
-            if service
-                .get("interface_id")
-                .and_then(toml::Value::as_str)
-                .is_none()
-            {
+            let Some(interface_id) = service.get("interface_id").and_then(toml::Value::as_str)
+            else {
                 return Err(());
+            };
+            // The generated contract identity is the evidence a host needs to route
+            // checked frames to this plugin, bundled or as a dynamic library.
+            if let Some(contract) = contracts
+                .iter()
+                .find(|contract| contract.interface_id.as_str() == interface_id)
+            {
+                modeled.push(bmux_plugin_sdk::definition::DeclaredServiceContract {
+                    capability: "bcode.product".to_owned(),
+                    kind: bmux_plugin_sdk::ServiceKind::Command,
+                    interface_id: interface_id.to_owned(),
+                    contract: contract.contract.to_vec(),
+                });
             }
             // Existing product class controls Bcode scheduling/authorization.
             // Generic invocation remains a command unless a shared kind is declared.
@@ -54,6 +68,12 @@ fn project(manifest: &str) -> Result<String, ()> {
                 }
             }
         }
+    }
+    if !modeled.is_empty() {
+        table.insert(
+            "modeled_service_contracts".to_owned(),
+            toml::Value::try_from(&modeled).map_err(|_| ())?,
+        );
     }
     if let Some(subscriptions) = table.get_mut("event_subscriptions") {
         for subscription in subscriptions.as_array_mut().ok_or(())? {
@@ -94,6 +114,7 @@ timeout_ms = 300
 type = "native"
 library = "example.dylib"
 "#,
+            &[],
         )
         .unwrap();
         let declarations: bmux_plugin_sdk::definition::PluginDeclarations =
@@ -120,7 +141,30 @@ library = "example.dylib"
 
     #[test]
     fn malformed_product_declarations_are_not_replaced_with_empty_metadata() {
-        assert!(project("services = [1]").is_err());
-        assert!(project("[[services]]\nname = 'missing interface'").is_err());
+        assert!(project("services = [1]", &[]).is_err());
+        assert!(project("[[services]]\nname = 'missing interface'", &[]).is_err());
+    }
+
+    #[test]
+    fn served_generated_contracts_are_declared_as_routing_evidence() {
+        static CONTRACT: [u8; 32] = [7; 32];
+        let projected = project(
+            "id = 'bcode.example'\nname = 'Example'\nversion = '1.0.0'\n\
+             [[services]]\ninterface_id = 'example/v1'\nname = 'Generated'\n\
+             [[services]]\ninterface_id = 'bcode.other/v1'\nname = 'Hand-written'\n\
+             [runtime]\ntype = 'native'\nlibrary = 'example.dylib'\n",
+            &[super::super::ProductServiceContract::new(
+                bmux_plugin_sdk::InterfaceId::from_static("example/v1"),
+                &CONTRACT,
+            )],
+        )
+        .unwrap();
+        let declarations: bmux_plugin_sdk::definition::PluginDeclarations =
+            toml::from_str(&projected).unwrap();
+        assert_eq!(declarations.modeled_service_contracts.len(), 1);
+        let modeled = &declarations.modeled_service_contracts[0];
+        assert_eq!(modeled.interface_id, "example/v1");
+        assert_eq!(modeled.capability, "bcode.product");
+        assert_eq!(modeled.contract, CONTRACT);
     }
 }

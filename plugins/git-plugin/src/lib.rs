@@ -12,8 +12,8 @@ mod triggers;
 use bcode_forge_models::RepositoryRef;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
+    ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
+    ToolInvocationResult, ToolList,
 };
 use bcode_workflow_models::contract::TRIGGER_INTERFACE_ID;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ pub struct GitPlugin {
 impl GitPlugin {
     fn respond(&self, context: &NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(context),
+            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(context),
             TRIGGER_INTERFACE_ID => triggers::invoke(&self.watchers, context),
             bcode_plugin_sdk::prompt_contribution::INTERFACE_ID => hook_disclosure::invoke(context),
             _ => ServiceResponse::error(
@@ -85,43 +85,36 @@ fn git_policy_preparation(
 }
 
 fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(request),
-        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-            request,
-            [clone_tool_definition(), github_clone_alias_definition()],
-            git_policy_preparation,
-        ),
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported Git tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                [clone_tool_definition(), github_clone_alias_definition()],
+                git_policy_preparation,
+            )
+        },
+        |invocation| Ok(invoke_tool(context, &invocation)),
+    )
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(
         vec![clone_tool_definition(), github_clone_alias_definition()],
         |_tool| bcode_tool::ToolDiscoveryPolicy::new(false),
-    ))
+    )
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    let invocation = match request.payload_json::<ToolInvocationRequest>() {
-        Ok(invocation) => invocation,
-        Err(error) => return invalid_request(&error),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    invocation: &ToolInvocationRequest,
+) -> ToolInvocationResponse {
     if context.cancellation.is_cancelled() {
-        return json_response(&tool_error("git tool cancelled".to_string()));
+        return tool_error("git tool cancelled".to_string());
     }
-    let response = match invocation.name.as_str() {
-        "git.clone" | "github.clone" => invoke_clone(context, &invocation),
+    match invocation.name.as_str() {
+        "git.clone" | "github.clone" => invoke_clone(context, invocation),
         _ => ToolInvocationResponse {
             output: format!("unsupported Git tool: {}", invocation.name),
             is_error: true,
@@ -129,8 +122,7 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
             full_output: None,
             result: None,
         },
-    };
-    json_response(&response)
+    }
 }
 
 fn invoke_clone(
@@ -572,17 +564,6 @@ fn github_clone_alias_definition() -> ToolDefinition {
     definition
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn json_tool_response_with_artifact<T: Serialize>(
     value: &T,
     tool_call_id: &str,
@@ -600,7 +581,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
             content: Vec::new(),
             full_output: None,
             result: Some(ToolInvocationResult::Artifact {
-                artifact: Box::new(ToolArtifact {
+                artifact: ToolArtifact {
                     artifact_id: format!("{tool_call_id}-git-{artifact_suffix}"),
                     producer_plugin_id: GIT_PLUGIN_ID.to_string(),
                     schema: schema.to_string(),
@@ -609,7 +590,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
                     title: Some(title.to_string()),
                     metadata: payload,
                     refs: Vec::new(),
-                }),
+                },
             }),
         },
         Err(error) => tool_error(error.to_string()),

@@ -114,7 +114,7 @@ fn success(value: &Value) -> ToolInvocationResponse {
 fn run_success(tool_call_id: &str, value: &Value, card: Value) -> ToolInvocationResponse {
     let mut response = success(value);
     response.result = Some(ToolInvocationResult::Artifact {
-        artifact: Box::new(ToolArtifact {
+        artifact: ToolArtifact {
             artifact_id: format!("{tool_call_id}-workflow-run"),
             producer_plugin_id: WORKFLOW_PLUGIN_ID.to_owned(),
             schema: RUN_ARTIFACT_SCHEMA.to_owned(),
@@ -123,7 +123,7 @@ fn run_success(tool_call_id: &str, value: &Value, card: Value) -> ToolInvocation
             title: Some("Workflow run".to_owned()),
             metadata: card,
             refs: Vec::new(),
-        }),
+        },
     });
     response
 }

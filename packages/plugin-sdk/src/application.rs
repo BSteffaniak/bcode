@@ -118,6 +118,18 @@ pub trait PluginApplication: Sync {
     ) -> impl Future<Output = Result<(), PluginApplicationFailure>> + Send;
 }
 
+impl From<PluginServiceResponse> for crate::ServiceResponse {
+    fn from(response: PluginServiceResponse) -> Self {
+        Self {
+            payload: response.payload,
+            error: response.error.map(|error| crate::ServiceError {
+                code: error.code,
+                message: error.message,
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

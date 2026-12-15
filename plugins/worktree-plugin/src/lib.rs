@@ -18,8 +18,8 @@ use bcode_command::{
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
+    ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
+    ToolInvocationResult, ToolList,
 };
 use bcode_worktree_models::{
     WorktreeCreateRequest, WorktreeInfo, WorktreeListRequest, WorktreeRemoveRequest,
@@ -54,7 +54,7 @@ impl RustPlugin for WorktreePlugin {
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
             COMMAND_INTERFACE_ID => invoke_command_service(&context.request),
             _ => ServiceResponse::error(
                 "unsupported_interface",
@@ -239,20 +239,18 @@ fn worktree_policy_operation(
 }
 
 fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    match request.operation.as_str() {
-        OP_LIST_TOOLS => list_tools(request),
-        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-            request,
-            [list_definition(), create_definition(), remove_definition()],
-            worktree_policy_operation,
-        ),
-        OP_INVOKE_TOOL => invoke_tool(context),
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported worktree tool service operation",
-        ),
-    }
+    tool_service::serve(
+        &context.request,
+        || Ok(list_tools()),
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                [list_definition(), create_definition(), remove_definition()],
+                worktree_policy_operation,
+            )
+        },
+        |invocation| Ok(invoke_tool(context, &invocation)),
+    )
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
@@ -330,34 +328,27 @@ fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
     })
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(
         vec![list_definition(), create_definition(), remove_definition()],
         |tool| bcode_tool::ToolDiscoveryPolicy::new(tool.name == "worktree.list"),
-    ))
+    )
 }
 
-fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
-    let request = &context.request;
-    let invocation = match request.payload_json::<ToolInvocationRequest>() {
-        Ok(invocation) => invocation,
-        Err(error) => return invalid_request(&error),
-    };
+fn invoke_tool(
+    context: &NativeServiceContext,
+    invocation: &ToolInvocationRequest,
+) -> ToolInvocationResponse {
     let descriptor = match serde_json::from_value::<WorktreePreparationDescriptor>(
         invocation.preparation_descriptor.clone(),
     ) {
         Ok(descriptor) => descriptor,
         Err(error) => {
-            return json_response(&tool_error(format!(
-                "invalid Worktree preparation descriptor: {error}"
-            )));
+            return tool_error(format!("invalid Worktree preparation descriptor: {error}"));
         }
     };
     if context.cancellation.is_cancelled() {
-        return json_response(&tool_error("worktree tool cancelled".to_string()));
+        return tool_error("worktree tool cancelled".to_string());
     }
     let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
         context.events.clone(),
@@ -373,10 +364,10 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
         &invocation.name,
         &without_blank_arguments(invocation.arguments.clone()),
     ));
-    let response = match invocation.name.as_str() {
-        "worktree.list" => invoke_list(&invocation, &descriptor),
-        "worktree.create" => invoke_create(&invocation, &descriptor),
-        "worktree.remove" => invoke_remove(&invocation, &descriptor),
+    match invocation.name.as_str() {
+        "worktree.list" => invoke_list(invocation, &descriptor),
+        "worktree.create" => invoke_create(invocation, &descriptor),
+        "worktree.remove" => invoke_remove(invocation, &descriptor),
         _ => ToolInvocationResponse {
             output: format!("unsupported worktree tool: {}", invocation.name),
             is_error: true,
@@ -384,8 +375,7 @@ fn invoke_tool(context: &NativeServiceContext) -> ServiceResponse {
             full_output: None,
             result: None,
         },
-    };
-    json_response(&response)
+    }
 }
 
 fn invoke_list(
@@ -542,10 +532,6 @@ fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
     }
 }
 
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn json_tool_response_with_artifact<T: Serialize>(
     value: &T,
     tool_call_id: &str,
@@ -563,7 +549,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
             content: Vec::new(),
             full_output: None,
             result: Some(ToolInvocationResult::Artifact {
-                artifact: Box::new(ToolArtifact {
+                artifact: ToolArtifact {
                     artifact_id: format!("{tool_call_id}-worktree-{artifact_suffix}"),
                     producer_plugin_id: WORKTREE_PLUGIN_ID.to_string(),
                     schema: schema.to_string(),
@@ -572,7 +558,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
                     title: Some(title.to_string()),
                     metadata: payload,
                     refs: Vec::new(),
-                }),
+                },
             }),
         },
         Err(error) => tool_error(error.to_string()),

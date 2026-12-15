@@ -8,7 +8,7 @@ use bcode_feedback_models::{
     SetFeedbackStatusRequest, Severity, Triage, TriageFeedbackRequest, TriageState,
 };
 use bcode_plugin_sdk::prelude::*;
-use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation, prepare_tool_service_response};
+use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
 use bcode_tool::{
     ToolDefinition, ToolDiscoveryPolicy, ToolInvocationRequest, ToolInvocationResponse, ToolList,
 };
@@ -43,59 +43,54 @@ pub fn agent_resolution_disabled(context: &NativeServiceContext) -> bool {
 }
 
 pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> ServiceResponse {
-    match context.request.operation.as_str() {
-        bcode_tool::OP_LIST_TOOLS => ServiceResponse::json(
-            &ToolList::with_runtime_stable_discovery(definitions_for(context), |definition| {
-                ToolDiscoveryPolicy {
-                    version: 1,
+    tool_service::serve(
+        &context.request,
+        || {
+            Ok(ToolList::with_runtime_stable_discovery(
+                definitions_for(context),
+                |definition| ToolDiscoveryPolicy {
+                    schema_version: 1,
                     read_only: READ_ONLY.contains(&definition.name.as_str()),
                     capabilities: Vec::new(),
-                }
-            }),
-        )
-        .unwrap_or_else(|_| ServiceResponse::error("encode_failed", "tool list encoding failed")),
-        bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-            &context.request,
-            definitions_for(context),
-            |request, definition| {
-                if READ_ONLY.contains(&definition.name.as_str()) {
-                    return Ok(ToolPolicyPreparation::new(
-                        false,
-                        ToolPolicyOperation::ReadOnly,
-                    ));
-                }
-                let preparation = ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating);
-                if definition.name == reporting::REPORT {
-                    let descriptor = serde_json::to_value(reporting::reporter_descriptor(request))
-                        .map_err(|error| error.to_string())?;
-                    return Ok(preparation.with_descriptor(descriptor));
-                }
-                Ok(preparation)
-            },
-        ),
-        bcode_tool::OP_INVOKE_TOOL => {
-            let Ok(request) = context.request.payload_json::<ToolInvocationRequest>() else {
-                return ServiceResponse::error("invalid_request", "invalid feedback tool call");
-            };
+                },
+            ))
+        },
+        |preparation| {
+            prepare_tool(
+                &preparation,
+                definitions_for(context),
+                |request, definition| {
+                    if READ_ONLY.contains(&definition.name.as_str()) {
+                        return Ok(ToolPolicyPreparation::new(
+                            false,
+                            ToolPolicyOperation::ReadOnly,
+                        ));
+                    }
+                    let preparation =
+                        ToolPolicyPreparation::new(true, ToolPolicyOperation::Mutating);
+                    if definition.name == reporting::REPORT {
+                        let descriptor =
+                            serde_json::to_value(reporting::reporter_descriptor(request))
+                                .map_err(|error| error.to_string())?;
+                        return Ok(preparation.with_descriptor(descriptor));
+                    }
+                    Ok(preparation)
+                },
+            )
+        },
+        |request| {
             let agent_resolution_disabled = agent_resolution_disabled(context);
             let result = run_reporting(plugin, &request, context)
                 .unwrap_or_else(|| run(plugin, &request, agent_resolution_disabled));
-            ServiceResponse::json(&ToolInvocationResponse {
+            Ok(ToolInvocationResponse {
                 is_error: result.is_err(),
                 output: result.unwrap_or_else(|error| error),
                 content: Vec::new(),
                 full_output: None,
                 result: None,
             })
-            .unwrap_or_else(|_| {
-                ServiceResponse::error("encode_failed", "tool result encoding failed")
-            })
-        }
-        _ => ServiceResponse::error(
-            "unsupported_operation",
-            "unsupported feedback tool operation",
-        ),
-    }
+        },
+    )
 }
 
 /// Run a reporting or settling tool; `None` for the other feedback tools.

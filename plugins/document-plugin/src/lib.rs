@@ -11,8 +11,7 @@ use bcode_model_provider_runtime::ProviderRuntime;
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
 use bcode_tool::{
-    ListToolsRequest, OP_INVOKE_TOOL, OP_LIST_TOOLS, TOOL_SERVICE_INTERFACE_ID, ToolArtifact,
-    ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
+    ToolArtifact, ToolDefinition, ToolInvocationLifecycleEvent, ToolInvocationLifecycleStage,
     ToolInvocationRequest, ToolInvocationResponse, ToolInvocationResult, ToolList,
 };
 use reqwest::Client;
@@ -60,7 +59,9 @@ impl RustPlugin for DocumentPlugin {
     }
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
-            TOOL_SERVICE_INTERFACE_ID => self.invoke_tool_service(&context),
+            _ if tool_service::is_tool_request(&context.request) => {
+                self.invoke_tool_service(&context)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported document plugin service interface",
@@ -246,30 +247,27 @@ fn apply_document_preparation(
 
 impl DocumentPlugin {
     fn invoke_tool_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = &context.request;
-        match request.operation.as_str() {
-            OP_LIST_TOOLS => list_tools(request),
-            bcode_tool::OP_PREPARE_TOOL => prepare_tool_service_response(
-                request,
-                [extract_tool_definition(), status_tool_definition()],
-                document_policy_operation,
-            ),
-            OP_INVOKE_TOOL => self.invoke_tool(context),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported document tool service operation",
-            ),
-        }
+        tool_service::serve(
+            &context.request,
+            || Ok(list_tools()),
+            |preparation| {
+                prepare_tool(
+                    &preparation,
+                    [extract_tool_definition(), status_tool_definition()],
+                    document_policy_operation,
+                )
+            },
+            |invocation| Ok(self.invoke_tool(context, &invocation)),
+        )
     }
 
-    fn invoke_tool(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = &context.request;
-        let invocation = match request.payload_json::<ToolInvocationRequest>() {
-            Ok(invocation) => invocation,
-            Err(error) => return invalid_request(&error),
-        };
+    fn invoke_tool(
+        &self,
+        context: &NativeServiceContext,
+        invocation: &ToolInvocationRequest,
+    ) -> ToolInvocationResponse {
         if context.cancellation.is_cancelled() {
-            return json_response(&tool_error("document tool cancelled".to_string()));
+            return tool_error("document tool cancelled".to_string());
         }
         let mut presentation = PrimaryPresentationPublisher::with_limits_and_cancellation(
             context.events.clone(),
@@ -285,8 +283,8 @@ impl DocumentPlugin {
             &invocation.name,
             &invocation.arguments,
         ));
-        let response = match invocation.name.as_str() {
-            "document.extract" => self.invoke_extract(&invocation, context.events.clone()),
+        match invocation.name.as_str() {
+            "document.extract" => self.invoke_extract(invocation, context.events.clone()),
             "document.status" => invoke_status(&invocation.tool_call_id),
             _ => ToolInvocationResponse {
                 output: format!("unsupported document tool: {}", invocation.name),
@@ -295,8 +293,7 @@ impl DocumentPlugin {
                 full_output: None,
                 result: None,
             },
-        };
-        json_response(&response)
+        }
     }
 
     fn invoke_extract(
@@ -738,14 +735,11 @@ fn document_scratch_directory() -> Result<tempfile::TempDir, DocumentError> {
         .map_err(DocumentError::Io)
 }
 
-fn list_tools(request: &ServiceRequest) -> ServiceResponse {
-    if let Err(error) = request.payload_json::<ListToolsRequest>() {
-        return invalid_request(&error);
-    }
-    json_response(&ToolList::with_runtime_stable_discovery(
+fn list_tools() -> ToolList {
+    ToolList::with_runtime_stable_discovery(
         vec![extract_tool_definition(), status_tool_definition()],
         |_tool| bcode_tool::ToolDiscoveryPolicy::new(true),
-    ))
+    )
 }
 
 fn extract_tool_definition() -> ToolDefinition {
@@ -816,17 +810,6 @@ fn status_response() -> DocumentStatusResponse {
     }
 }
 
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
-}
-
 fn json_tool_response_with_artifact<T: Serialize>(
     value: &T,
     tool_call_id: &str,
@@ -844,7 +827,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
             content: Vec::new(),
             full_output: None,
             result: Some(ToolInvocationResult::Artifact {
-                artifact: Box::new(ToolArtifact {
+                artifact: ToolArtifact {
                     artifact_id: format!("{tool_call_id}-document-{artifact_suffix}"),
                     producer_plugin_id: DOCUMENT_PLUGIN_ID.to_string(),
                     schema: schema.to_string(),
@@ -853,7 +836,7 @@ fn json_tool_response_with_artifact<T: Serialize>(
                     title: Some(title.to_string()),
                     metadata: payload,
                     refs: Vec::new(),
-                }),
+                },
             }),
         },
         Err(error) => tool_error(error.to_string()),

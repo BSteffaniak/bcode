@@ -479,28 +479,30 @@ async fn discover_bcode_tools(
 ) -> Vec<bcode_tool::ToolDefinition> {
     let mut provider_ids = std::collections::BTreeSet::new();
     for service in services {
-        if service.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+        if service.interface_id == bcode_tool::contract::INTERFACE_ID.as_str() {
             provider_ids.insert(service.plugin_id.clone());
         }
     }
-    let payload = serde_json::to_vec(&bcode_tool::ListToolsRequest::default()).unwrap_or_default();
+    let Ok(frame) = bcode_plugin_sdk::tool_service::list_tools_request() else {
+        return Vec::new();
+    };
     let mut tools = Vec::new();
     for plugin_id in provider_ids {
         let Ok(response) = host_client
             .invoke_plugin_service(
                 plugin_id,
-                bcode_tool::TOOL_SERVICE_INTERFACE_ID.to_owned(),
-                bcode_tool::OP_LIST_TOOLS.to_owned(),
-                payload.clone(),
+                frame.interface_id.clone(),
+                frame.operation.clone(),
+                frame.payload.clone(),
             )
             .await
         else {
             continue;
         };
-        if response.error.is_some() {
-            continue;
-        }
-        if let Ok(list) = serde_json::from_slice::<bcode_tool::ToolList>(&response.payload) {
+        if let Ok(list) = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_tool::contract::client::ListToolsEndpoint,
+        >(&response.into())
+        {
             tools.extend(list.tools);
         }
     }

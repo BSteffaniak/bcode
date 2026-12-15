@@ -95,7 +95,7 @@ impl ConcurrentRustPlugin for CodeReviewPlugin {
         if context.request.interface_id == COMMAND_INTERFACE_ID {
             return invoke_command_service(&context.request);
         }
-        if context.request.interface_id == bcode_tool::TOOL_SERVICE_INTERFACE_ID {
+        if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
             return tools::invoke_service(&self.data, &context);
         }
         if context.request.interface_id == bcode_code_review_models::REVIEW_DISCOVERY_INTERFACE_ID {
