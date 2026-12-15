@@ -10,6 +10,7 @@ capability SESSION_IMPORT = bcode.session_import.provider;
 @interface-version(1)
 interface session-import {
     /// A source of external sessions.
+    @strict
     record import-source-info {
         source_id: string,
         display_name: string,
@@ -17,17 +18,19 @@ interface session-import {
     }
 
     /// The sources a provider exposes.
+    @strict
     record list-import-sources-response {
         sources: list<import-source-info>,
     }
 
     /// Discovery request. A missing `source_id` asks every registered
     /// provider; an explicit one routes to its unique advertised owner.
+    @strict
     record discover-importable-sessions-request {
         source_id: string?,
         working_directory: string?,
         /// Include diagnostic source/status rows in the summaries.
-        include_diagnostics: bool,
+        @default include_diagnostics: bool,
     }
 
     /// Discovery/load status of a summary.
@@ -41,6 +44,7 @@ interface session-import {
     }
 
     /// A warning produced while discovering or importing a session.
+    @strict
     record import-warning {
         code: string,
         message: string,
@@ -48,6 +52,7 @@ interface session-import {
     }
 
     /// Lightweight external session summary for picker and catalog views.
+    @strict
     record importable-session-summary {
         source_id: string,
         source_display_name: string,
@@ -58,16 +63,18 @@ interface session-import {
         created_at_ms: u64?,
         updated_at_ms: u64?,
         message_count: u64?,
-        status: importable-session-status,
-        warnings: list<import-warning>,
+        @default status: importable-session-status,
+        @default warnings: list<import-warning>,
     }
 
     /// Discovered sessions.
+    @strict
     record discover-importable-sessions-response {
         sessions: list<importable-session-summary>,
     }
 
     /// Load one selected external session.
+    @strict
     record load-importable-session-request {
         source_id: string,
         external_session_id: string,
@@ -75,11 +82,12 @@ interface session-import {
     }
 
     /// Provider-neutral event kinds understood by the importer.
+    @strict
     variant importable-session-event-kind {
         user_message { text: string },
         assistant_message { text: string },
         tool_call_requested { tool_call_id: string, tool_name: string, arguments_json: string },
-        tool_call_finished { tool_call_id: string, result: string, is_error: bool },
+        tool_call_finished { tool_call_id: string, result: string, @default is_error: bool },
         assistant_reasoning_message { text: string },
         model_usage {
             input_tokens: u32?,
@@ -96,6 +104,7 @@ interface session-import {
     }
 
     /// One importable event with source timestamp metadata.
+    @strict
     record importable-session-event {
         external_event_id: string?,
         timestamp_ms: u64?,
@@ -103,13 +112,15 @@ interface session-import {
     }
 
     /// A fully loaded external session.
+    @strict
     record importable-session {
         summary: importable-session-summary,
         events: list<importable-session-event>,
-        warnings: list<import-warning>,
+        @default warnings: list<import-warning>,
     }
 
     /// A provider's secret-safe failure.
+    @strict
     record import-failure {
         code: string,
         message: string,
