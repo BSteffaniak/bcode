@@ -24,6 +24,8 @@ const RETAINED_HISTORY_ROWS: usize = 0;
 pub struct TerminalCleanSummary {
     /// Number of bytes written to the normalized transcript.
     pub bytes_written: u64,
+    /// Bounded head of the normalized transcript, cut at a character boundary.
+    pub head: String,
     /// Bounded tail of the normalized transcript.
     pub tail: String,
     /// Whether the bounded tail omitted earlier normalized transcript bytes.
@@ -34,6 +36,7 @@ pub struct TerminalCleanSummary {
 pub struct TerminalCleanWriter<W> {
     writer: W,
     stream: TerminalGridStream,
+    head: ByteHead,
     tail: ByteTail,
     bytes_written: u64,
     /// The previous byte was a carriage return.
@@ -41,7 +44,8 @@ pub struct TerminalCleanWriter<W> {
 }
 
 impl<W: Write> TerminalCleanWriter<W> {
-    /// Create a streaming terminal normalizer.
+    /// Create a streaming terminal normalizer retaining at most `max_tail_bytes` of both
+    /// the head and the tail of the normalized transcript.
     pub fn new(writer: W, columns: u16, rows: u16, max_tail_bytes: usize) -> Self {
         let mut stream = TerminalGridStream::new(
             columns.max(1),
@@ -55,6 +59,7 @@ impl<W: Write> TerminalCleanWriter<W> {
         Self {
             writer,
             stream,
+            head: ByteHead::new(max_tail_bytes),
             tail: ByteTail::new(max_tail_bytes),
             bytes_written: 0,
             after_return: false,
@@ -80,13 +85,16 @@ impl<W: Write> TerminalCleanWriter<W> {
     /// Capture a bounded semantic preview without consuming or flushing live state.
     /// Terminal parsing remains producer-native; consumers receive plain text only.
     pub fn snapshot(&self) -> TerminalCleanSummary {
+        let mut head = self.head.clone();
         let mut tail = self.tail.clone();
         let remaining = self.remaining_text();
+        head.push(remaining.as_bytes());
         tail.push(remaining.as_bytes());
         TerminalCleanSummary {
             bytes_written: self
                 .bytes_written
                 .saturating_add(u64::try_from(remaining.len()).unwrap_or(u64::MAX)),
+            head: head.text(),
             tail: tail.text(),
             tail_truncated: tail.truncated,
         }
@@ -99,6 +107,7 @@ impl<W: Write> TerminalCleanWriter<W> {
         self.writer.flush()?;
         Ok(TerminalCleanSummary {
             bytes_written: self.bytes_written,
+            head: self.head.text(),
             tail: self.tail.text(),
             tail_truncated: self.tail.truncated,
         })
@@ -118,11 +127,42 @@ impl<W: Write> TerminalCleanWriter<W> {
             return Ok(());
         }
         self.writer.write_all(bytes)?;
+        self.head.push(bytes);
         self.tail.push(bytes);
         self.bytes_written = self
             .bytes_written
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ByteHead {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl ByteHead {
+    const fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let room = self.max_bytes.saturating_sub(self.bytes.len());
+        self.bytes
+            .extend_from_slice(&bytes[..room.min(bytes.len())]);
+    }
+
+    /// The retained head without a trailing partial character.
+    fn text(&self) -> String {
+        let valid = match std::str::from_utf8(&self.bytes) {
+            Ok(text) => text.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        String::from_utf8_lossy(&self.bytes[..valid]).into_owned()
     }
 }
 
@@ -402,6 +442,20 @@ mod tests {
             assert_eq!(String::from_utf8(log).unwrap(), expected, "{chunk}");
             assert_eq!(summary.bytes_written, expected.len() as u64);
             assert!(summary.tail_truncated && expected.ends_with(&summary.tail));
+            assert!(summary.head.len() <= 64 && summary.head.len() > 32);
+            assert!(expected.starts_with(&summary.head), "{chunk}");
         }
+    }
+
+    #[test]
+    fn retained_head_never_ends_inside_a_character() {
+        let mut log = Vec::new();
+        let mut cleaner = TerminalCleanWriter::new(&mut log, 40, 5, 7);
+        cleaner
+            .write_chunk("ab日本語\r\n".as_bytes())
+            .expect("chunk cleans");
+        let summary = cleaner.finish().expect("cleaner finishes");
+
+        assert_eq!(summary.head, "ab日");
     }
 }

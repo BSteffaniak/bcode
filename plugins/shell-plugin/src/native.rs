@@ -539,7 +539,8 @@ struct TerminalCommandOutput {
     output_bytes: u64,
     /// Bytes of that output present in `output`.
     retained_output_bytes: u64,
-    /// `output` is not the complete normalized output (it holds only the tail).
+    /// `output` is not the complete normalized output: it holds the beginning and the end,
+    /// joined by a marker naming the omitted byte range (or only the end at tiny budgets).
     output_truncated: bool,
     /// Readable file holding the complete normalized output, when one was saved.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -561,6 +562,8 @@ struct TerminalOutputEncoding<'a> {
     cwd: Option<&'a Path>,
     status: &'a TerminalShellStatus,
     output: &'a LimitedOutput,
+    /// Leading bytes of the normalized output, when `output` holds only its tail.
+    output_head: Option<&'a str>,
     columns: u16,
     rows: u16,
     environment_notice: Option<&'a str>,
@@ -582,6 +585,8 @@ struct TerminalStreamOutput {
     raw: LimitedOutput,
     replay: LimitedOutput,
     clean: LimitedOutput,
+    /// Leading bytes of the normalized output, bounded like the tail in `clean`.
+    clean_head: String,
     raw_artifact_path: Option<PathBuf>,
     replay_artifact_path: Option<PathBuf>,
     clean_artifact_path: Option<PathBuf>,
@@ -1156,20 +1161,31 @@ fn wait_for_terminal_shell_status(
 }
 
 impl TerminalOutputEncoding<'_> {
-    fn result(
-        &self,
-        command: (String, Option<usize>),
-        output: &LimitedOutput) -> TerminalCommandOutput {
-        let output_truncated = output.truncated || output.retained_bytes < output.original_bytes;
+    fn result(&self, command: (String, Option<usize>), output: &ModelOutputView) -> TerminalCommandOutput {
+        let omitted = output.omitted();
+        let output_truncated = !omitted.is_empty();
         let full_output_path = self.full_output_path.map(|path| path.display().to_string());
         let output_notice = output_truncated.then(|| {
-            let shown = format!(
-                "output shows only the last {} of {} bytes",
-                output.retained_bytes, output.original_bytes
-            );
+            let shown = if output.head_bytes == 0 {
+                format!(
+                    "output shows only the last {} of {} bytes",
+                    output.tail_bytes, output.original_bytes
+                )
+            } else {
+                format!(
+                    "output shows the first {} and last {} of {} bytes; bytes {}-{} omitted at the marker",
+                    output.head_bytes,
+                    output.tail_bytes,
+                    output.original_bytes,
+                    omitted.start,
+                    omitted.end
+                )
+            };
             if full_output_path.is_some() {
                 format!(
-                    "{shown}; read the omitted output from full_output_path with artifact.read (offset_bytes/max_bytes) or search it with artifact.grep instead of rerunning the command"
+                    "{shown}; read them with artifact.read on full_output_path (offset_bytes={}, max_bytes={}) or artifact.grep; do not rerun the command",
+                    omitted.start,
+                    omitted.len()
                 )
             } else {
                 format!("{shown}; no complete copy was saved")
@@ -1185,7 +1201,8 @@ impl TerminalOutputEncoding<'_> {
             cwd: self.cwd.map(|cwd| cwd.display().to_string()),
             environment_notice: self.environment_notice.map(str::to_owned),
             output_bytes: u64::try_from(output.original_bytes).unwrap_or(u64::MAX),
-            retained_output_bytes: u64::try_from(output.retained_bytes).unwrap_or(u64::MAX),
+            retained_output_bytes: u64::try_from(output.head_bytes + output.tail_bytes)
+                .unwrap_or(u64::MAX),
             output_truncated,
             full_output_path,
             output_notice,
@@ -1194,48 +1211,203 @@ impl TerminalOutputEncoding<'_> {
             output: output.text.clone(),
         }
     }
+
+    /// Retained normalized output: its leading bytes and its trailing bytes, which are
+    /// contiguous when the whole output was retained.
+    fn retained_source(&self) -> RetainedOutput<'_> {
+        let total = self.output.original_bytes.max(self.output.text.len());
+        let tail = self.output.text.as_str();
+        let tail_offset = total - tail.len();
+        if tail_offset == 0 {
+            return RetainedOutput {
+                head: tail,
+                tail,
+                tail_offset: 0,
+                total,
+            };
+        }
+        let head = self.output_head.unwrap_or_default();
+        let head = &head[..head.floor_char_boundary(head.len().min(tail_offset))];
+        RetainedOutput {
+            head,
+            tail,
+            tail_offset,
+            total,
+        }
+    }
+}
+
+/// Leading and trailing retained bytes of one normalized shell output.
+struct RetainedOutput<'a> {
+    /// Bytes `0..head.len()` of the output; the whole output when it is complete.
+    head: &'a str,
+    /// Bytes `tail_offset..total` of the output; the whole output when it is complete.
+    tail: &'a str,
+    tail_offset: usize,
+    total: usize,
+}
+
+/// Model-visible selection of shell output: a head and a tail of the normalized output,
+/// joined by an omission marker naming the omitted byte range when they are not contiguous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModelOutputView {
+    text: String,
+    original_bytes: usize,
+    head_bytes: usize,
+    tail_bytes: usize,
+}
+
+impl ModelOutputView {
+    /// Byte range of the normalized output absent from `text`.
+    const fn omitted(&self) -> std::ops::Range<usize> {
+        let end = self.original_bytes.saturating_sub(self.tail_bytes);
+        if self.head_bytes >= end {
+            end..end
+        } else {
+            self.head_bytes..end
+        }
+    }
+}
+
+impl RetainedOutput<'_> {
+    /// The whole output is retained (`head` and `tail` both hold it).
+    const fn is_complete(&self) -> bool {
+        self.tail_offset == 0
+    }
+
+    const fn available(&self) -> usize {
+        if self.is_complete() {
+            self.tail.len()
+        } else {
+            self.head.len() + self.tail.len()
+        }
+    }
+
+    /// Select at most `visible_bytes` of output, split between head and tail, with an
+    /// omission marker between them when bytes are left out.
+    fn select(&self, visible_bytes: usize, full_output_path: Option<&Path>) -> ModelOutputView {
+        if self.is_complete() && visible_bytes >= self.total {
+            return ModelOutputView {
+                text: self.tail.to_owned(),
+                original_bytes: self.total,
+                head_bytes: self.total,
+                tail_bytes: 0,
+            };
+        }
+        let tail_available = self.tail.len();
+        let head_available = self.head.len();
+        let mut head_want = visible_bytes / 2;
+        let mut tail_want = visible_bytes - head_want;
+        if head_want > head_available {
+            tail_want = tail_want.saturating_add(head_want - head_available);
+            head_want = head_available;
+        }
+        if tail_want > tail_available {
+            head_want = head_want
+                .saturating_add(tail_want - tail_available)
+                .min(head_available);
+            tail_want = tail_available;
+        }
+        let mut head_end = self.head.floor_char_boundary(head_want);
+        let mut tail_start = utf8_boundary_at_or_after(self.tail, tail_available - tail_want);
+        if head_end < self.tail_offset + tail_start {
+            // Prefer whole lines at each cut when a line boundary is near it.
+            if let Some(newline) = self.head[..head_end].rfind('\n')
+                && newline + 1 >= head_end - head_end / 4
+            {
+                head_end = newline + 1;
+            }
+            let kept_tail = tail_available - tail_start;
+            if let Some(newline) = self.tail[tail_start..].find('\n')
+                && newline < kept_tail / 4
+                && newline + 1 < kept_tail
+            {
+                tail_start += newline + 1;
+            }
+        }
+        let head = &self.head[..head_end];
+        let tail = &self.tail[tail_start..];
+        let omitted_start = head_end;
+        let omitted_end = self.tail_offset + tail_start;
+        let text = if omitted_start >= omitted_end {
+            format!("{head}{tail}")
+        } else {
+            let separator = if head.is_empty() || head.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let recovery = if full_output_path.is_some() {
+                "see output_notice"
+            } else {
+                "not saved"
+            };
+            format!(
+                "{head}{separator}[... omitted output bytes {omitted_start}-{omitted_end} of {}; {recovery} ...]\n{tail}",
+                self.total
+            )
+        };
+        ModelOutputView {
+            text,
+            original_bytes: self.total,
+            head_bytes: head_end,
+            tail_bytes: tail.len(),
+        }
+    }
 }
 
 /// Encode the model-visible result within the host's per-result context budget, so that
 /// its truncation indicators describe exactly the text the model receives, and the full
-/// result kept for traces.
+/// retained result kept for traces. The model sees the beginning and the end of long output.
 fn encode_terminal_output(
     input: &TerminalOutputEncoding<'_>,
-) -> Result<(String, String, LimitedOutput), String> {
+) -> Result<(String, String, ModelOutputView), String> {
     let encode = |value: &TerminalCommandOutput| {
         serde_json::to_string(value).map_err(|error| error.to_string())
     };
     let command_preview = command_echo_preview(input.command);
-    let inline = limit_terminal_inline_output(input.output);
-    let mut start = 0;
-    let mut visible = inline.clone();
-    let mut encoded = encode(&input.result(command_preview.clone(), &visible))?;
-    // Each pass drops at least the measured excess; indicator text changes length by a
-    // bounded amount, so a few passes converge. The final fallback shows no output.
-    for _ in 0..8 {
-        let chars = encoded.chars().count();
-        if chars <= input.model_context_chars || start == inline.text.len() {
-            break;
+    let source = input.retained_source();
+    let encode_visible = |visible_bytes: usize| -> Result<(String, ModelOutputView), String> {
+        let view = source.select(visible_bytes, input.full_output_path);
+        let encoded = encode(&input.result(command_preview.clone(), &view))?;
+        Ok((encoded, view))
+    };
+    let fits = |encoded: &str| encoded.chars().count() <= input.model_context_chars;
+    let max_visible = source.available().min(MAX_INLINE_TERMINAL_OUTPUT_BYTES);
+    let (mut encoded, mut visible) = encode_visible(max_visible)?;
+    if !fits(&encoded) {
+        // Largest visible byte count whose encoding fits; markers and escapes make the
+        // encoded length differ from the byte count, so measure rather than estimate.
+        let (mut low, mut high) = (0, max_visible);
+        let mut best = None;
+        while low < high {
+            let middle = low + (high - low).div_ceil(2);
+            let candidate = encode_visible(middle)?;
+            if fits(&candidate.0) {
+                low = middle;
+                best = Some(candidate);
+            } else {
+                high = middle - 1;
+            }
         }
-        start = json_escaped_tail_start(&inline.text, start, chars - input.model_context_chars);
-        visible = LimitedOutput {
-            text: inline.text[start..].to_owned(),
-            original_bytes: inline.original_bytes,
-            retained_bytes: inline.retained_bytes.saturating_sub(start),
-            truncated: true,
-        };
-        encoded = encode(&input.result(command_preview.clone(), &visible))?;
+        match best.map_or_else(|| encode_visible(0).map(Some), |best| Ok(Some(best)))? {
+            Some((candidate, view)) if fits(&candidate) => {
+                encoded = candidate;
+                visible = view;
+            }
+            _ => {
+                visible = ModelOutputView {
+                    text: String::new(),
+                    original_bytes: source.total,
+                    head_bytes: 0,
+                    tail_bytes: 0,
+                };
+                encoded = encode(&input.result(command_preview, &visible))?;
+            }
+        }
     }
-    if encoded.chars().count() > input.model_context_chars && start < inline.text.len() {
-        visible = LimitedOutput {
-            text: String::new(),
-            original_bytes: inline.original_bytes,
-            retained_bytes: 0,
-            truncated: true,
-        };
-        encoded = encode(&input.result(command_preview, &visible))?;
-    }
-    let full_encoded = encode(&input.result((input.command.to_owned(), None), input.output))?;
+    let full_view = source.select(max_visible, input.full_output_path);
+    let full_encoded = encode(&input.result((input.command.to_owned(), None), &full_view))?;
     Ok((encoded, full_encoded, visible))
 }
 
@@ -1248,23 +1420,6 @@ fn command_echo_preview(command: &str) -> (String, Option<usize>) {
         ),
         None => (command.to_owned(), None),
     }
-}
-
-/// Byte index at or after `start` that removes at least `excess` JSON-encoded characters
-/// from the front of `text[start..]`.
-fn json_escaped_tail_start(text: &str, start: usize, excess: usize) -> usize {
-    let mut removed = 0;
-    for (offset, character) in text[start..].char_indices() {
-        if removed >= excess {
-            return start + offset;
-        }
-        removed += match character {
-            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
-            character if u32::from(character) < 0x20 => 6,
-            _ => 1,
-        };
-    }
-    text.len()
 }
 
 /// Inherited environment variables a shell command must not see: the daemon's own, and
@@ -1302,10 +1457,14 @@ fn run_terminal_shell_command_inner(
     let (shell_config, model_context_chars) = explicit_config.map_or_else(
         || shell_config_with_environment(cwd.as_deref(), environment),
         |config| {
-            Ok((
-                config.clone(),
-                bcode_config::ToolOutputConfig::default().context_chars,
-            ))
+            // A host-delivered shell configuration replaces only the shell section; the
+            // model context budget remains the user's configured one.
+            let model_context_chars = shell_config_with_environment(cwd.as_deref(), environment)
+                .map_or_else(
+                    |_| bcode_config::ToolOutputConfig::default().context_chars,
+                    |(_, model_context_chars)| model_context_chars,
+                );
+            Ok((config.clone(), model_context_chars))
         },
     )?;
     let (format_commands, presentation_policy) =
@@ -1552,6 +1711,7 @@ fn terminal_shell_response(
             cwd: input.cwd,
             status: &input.status,
             output: &input.stream_output.clean,
+            output_head: Some(&input.stream_output.clean_head),
             columns: input.columns,
             rows: input.rows,
             environment_notice: input.environment_notice,
@@ -2076,6 +2236,7 @@ where
     let clean_summary = cleaner.finish().map_err(|error| error.to_string())?;
     let clean_bytes = clean_summary.tail.into_bytes();
     Ok(TerminalStreamOutput {
+        clean_head: clean_summary.head,
         raw: raw.limited_output(DEFAULT_MAX_OUTPUT_BYTES),
         replay: replay.limited_output(DEFAULT_MAX_OUTPUT_BYTES),
         clean: limit_output_bytes_with_original(
@@ -3926,7 +4087,7 @@ mod tests {
             bcode_plugin_sdk::TransientProgressLimits::default(),
             "test-long-output",
             &ShellRunArguments {
-                command: "i=0; while [ $i -lt 600 ]; do echo \"row $i\"; i=$((i+1)); done"
+                command: "i=0; while [ $i -lt 3000 ]; do echo \"row $i\"; i=$((i+1)); done"
                     .to_owned(),
                 cwd: None,
                 timeout_ms: Some(10_000),
@@ -3950,12 +4111,17 @@ mod tests {
         let output: serde_json::Value = serde_json::from_str(&response.output).unwrap();
         assert_eq!(output["output_truncated"], true);
         let shown = output["output"].as_str().unwrap();
-        assert!(shown.ends_with("row 599\n"), "{shown:?}");
+        assert!(shown.starts_with("row 0\nrow 1\n"), "{shown:?}");
+        assert!(shown.ends_with("row 2999\n"), "{shown:?}");
         let full = std::fs::read_to_string(output["full_output_path"].as_str().unwrap())
             .expect("full output is readable");
-        assert!(full.starts_with("row 0\n") && full.ends_with(shown));
         assert_eq!(output["output_bytes"], full.len());
-        assert_eq!(output["retained_output_bytes"], shown.len());
+        // The shown head and tail are verbatim slices of the saved copy around the marker.
+        let marker = shown.find("[... omitted output bytes ").expect("omission marker");
+        let head = &shown[..marker];
+        let tail = &shown[shown[marker..].find("...]\n").unwrap() + marker + 5..];
+        assert!(full.starts_with(head) && full.ends_with(tail));
+        assert_eq!(output["retained_output_bytes"], head.len() + tail.len());
     }
 
     #[cfg(unix)]
@@ -4468,6 +4634,7 @@ mod tests {
             cwd: None,
             status: &TEST_SUCCESS,
             output,
+            output_head: None,
             columns: 80,
             rows: 24,
             environment_notice: None,
@@ -4495,7 +4662,7 @@ mod tests {
         });
         let output = complete_output(text.clone());
         let artifact = Path::new("/artifacts/tool-output-call-clean.txt");
-        for budget in [600, 1_500, 4_000] {
+        for budget in [1_000, 1_500, 4_000] {
             let (encoded, full, visible) = encode_terminal_output(&TerminalOutputEncoding {
                 full_output_path: Some(artifact),
                 ..test_encoding("cat big.log", &output, budget)
@@ -4505,9 +4672,12 @@ mod tests {
             let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
             let shown = value["output"].as_str().unwrap();
             assert_eq!(shown, visible.text);
-            assert!(!shown.is_empty() && text.ends_with(shown), "the tail is shown verbatim");
+            assert_head_and_tail_shown(&text, shown, &visible);
             assert_eq!(value["output_truncated"], true);
-            assert_eq!(value["retained_output_bytes"], shown.len());
+            assert_eq!(
+                value["retained_output_bytes"],
+                visible.head_bytes + visible.tail_bytes
+            );
             assert_eq!(value["output_bytes"], text.len());
             assert_eq!(value["full_output_path"], artifact.display().to_string());
             assert!(value["output_notice"].as_str().unwrap().contains("full_output_path"));
@@ -4516,6 +4686,138 @@ mod tests {
             assert_eq!(full["output"], text);
             assert_eq!(full["output_truncated"], false);
         }
+    }
+
+    /// `shown` is the verbatim beginning and end of `full`, with a marker naming exactly the
+    /// omitted byte range between them.
+    fn assert_head_and_tail_shown(full: &str, shown: &str, visible: &ModelOutputView) {
+        let omitted = visible.omitted();
+        assert!(!omitted.is_empty());
+        assert!(visible.head_bytes > 0, "the beginning is shown");
+        assert!(visible.tail_bytes > 0, "the end is shown");
+        assert!(shown.starts_with(&full[..omitted.start]));
+        assert!(shown.ends_with(&full[omitted.end..]));
+        assert!(shown.contains(&format!(
+            "omitted output bytes {}-{} of {}",
+            omitted.start,
+            omitted.end,
+            full.len()
+        )));
+    }
+
+    #[test]
+    fn long_output_keeps_requested_leading_lines_and_final_lines() {
+        let text = (1..=200).fold(String::new(), |mut text, line| {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "line {line:03}: build step output");
+            text
+        });
+        let output = complete_output(text.clone());
+        let artifact = Path::new("/artifacts/clean.txt");
+        let (encoded, _, visible) = encode_terminal_output(&TerminalOutputEncoding {
+            full_output_path: Some(artifact),
+            ..test_encoding("make 2>&1", &output, 3_000)
+        })
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let shown = value["output"].as_str().unwrap();
+        assert!(shown.starts_with("line 001: build step output\nline 002:"));
+        assert!(shown.ends_with("line 200: build step output\n"));
+        assert_head_and_tail_shown(&text, shown, &visible);
+        let omitted = visible.omitted();
+        // The notice gives the exact artifact.read arguments for the gap.
+        assert!(value["output_notice"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("offset_bytes={}, max_bytes={}", omitted.start, omitted.len())));
+    }
+
+    #[test]
+    fn output_longer_than_the_retained_tail_shows_the_captured_head() {
+        let full = (1..=3_000).fold(String::new(), |mut text, line| {
+            use std::fmt::Write as _;
+            let _ = writeln!(text, "row {line:04}");
+            text
+        });
+        let tail_start = full.len() - MAX_INLINE_TERMINAL_OUTPUT_BYTES;
+        let output = LimitedOutput {
+            text: full[tail_start..].to_owned(),
+            original_bytes: full.len(),
+            retained_bytes: MAX_INLINE_TERMINAL_OUTPUT_BYTES,
+            truncated: true,
+        };
+        let head = &full[..MAX_INLINE_TERMINAL_OUTPUT_BYTES];
+        let (encoded, full_encoded, visible) = encode_terminal_output(&TerminalOutputEncoding {
+            output_head: Some(head),
+            full_output_path: Some(Path::new("/artifacts/clean.txt")),
+            ..test_encoding("seq", &output, 16_000)
+        })
+        .unwrap();
+        assert!(encoded.chars().count() <= 16_000);
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        let shown = value["output"].as_str().unwrap();
+        assert!(shown.starts_with("row 0001\nrow 0002\n"));
+        assert!(shown.ends_with("row 3000\n"));
+        assert_head_and_tail_shown(&full, shown, &visible);
+        // Traces keep every retained byte: the captured head and tail.
+        let traced: serde_json::Value = serde_json::from_str(&full_encoded).unwrap();
+        let traced = traced["output"].as_str().unwrap();
+        assert!(traced.starts_with(head));
+        assert!(traced.ends_with(&output.text));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_delivered_shell_config_keeps_the_configured_model_budget() {
+        let environment = isolated_config_environment("explicit-budget");
+        let user_config = PathBuf::from(
+            bcode_config::ConfigEnvironment::var(&environment, "XDG_CONFIG_HOME").unwrap(),
+        )
+        .join("bcode");
+        std::fs::create_dir_all(&user_config).unwrap();
+        std::fs::write(
+            user_config.join(bcode_config::DEFAULT_CONFIG_FILE_NAME),
+            "[model.tool_output]\ncontext_chars = 1500\n",
+        )
+        .unwrap();
+        let explicit = ShellToolConfig {
+            env: bcode_config::ShellToolEnvConfig {
+                mode: bcode_config::ShellToolEnvMode::Inherit,
+                ..bcode_config::ShellToolEnvConfig::default()
+            },
+            ..ShellToolConfig::default()
+        };
+        let response = run_terminal_shell_command_inner(
+            ServiceEventEmitter::default(),
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            bcode_plugin_sdk::TransientProgressLimits::default(),
+            "test-explicit-budget",
+            &ShellRunArguments {
+                command: "seq 1 3000".to_string(),
+                cwd: None,
+                timeout_ms: Some(10_000),
+                columns: Some(80),
+                rows: Some(24),
+                format_commands: None,
+            },
+            json!({}),
+            TerminalRunPaths {
+                bcode_runtime: None,
+                session_cwd: None,
+                artifact_dir: None,
+                input_bridge: None,
+                primary_presentation: None,
+            },
+            &environment,
+            Some(&explicit),
+        )
+        .unwrap();
+        assert!(!response.is_error, "{}", response.output);
+        assert!(response.output.chars().count() <= 1_500, "{}", response.output);
+        let value: serde_json::Value = serde_json::from_str(&response.output).unwrap();
+        let shown = value["output"].as_str().unwrap();
+        assert!(shown.starts_with("1\n2\n3\n"), "{shown}");
+        assert!(shown.ends_with("2999\n3000\n"), "{shown}");
     }
 
     #[test]
@@ -4578,8 +4880,8 @@ mod tests {
 
         assert_eq!(inline_output.text, "hello");
         assert_eq!(inline_output.original_bytes, 5);
-        assert_eq!(inline_output.retained_bytes, 5);
-        assert!(!inline_output.truncated);
+        assert_eq!(inline_output.head_bytes + inline_output.tail_bytes, 5);
+        assert!(inline_output.omitted().is_empty());
         assert!(full_encoded.contains("hello"));
     }
 
@@ -5707,6 +6009,7 @@ mod tests {
                 },
                 started: Instant::now(),
                 stream_output: &TerminalStreamOutput {
+                    clean_head: String::new(),
                     raw,
                     replay,
                     clean,
@@ -5791,6 +6094,7 @@ mod tests {
                 },
                 started: Instant::now(),
                 stream_output: &TerminalStreamOutput {
+                    clean_head: String::new(),
                     raw,
                     replay,
                     clean,
