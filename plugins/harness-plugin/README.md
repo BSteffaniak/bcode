@@ -21,6 +21,22 @@ external children. Native delegation is enabled by default and configured under
 `[plugins.config."bcode.harness".native]` (`enabled`, `max_depth`, `max_active_children`). See
 [`docs/native-delegation.md`](../../docs/native-delegation.md).
 
+For native children:
+
+* `worktree_name` asks the host to create a new Git worktree (repository `[worktree]`
+  configuration, base `HEAD`) and run the child there; the delegate result reports its path and
+  branch. Worktrees are never removed automatically (`worktree.remove` after integration).
+* Pending entries carry bounded previews of what is asked (tool, argument preview with
+  secret-named fields withheld, policy reason, resources, question text). Only the user answers.
+* Refusals carry the host code as `reason` and, from the native delegation interface only, the
+  host-authored one-line `detail`.
+* `failed_transient` marks a turn that failed because its provider, account or credentials were
+  unavailable; the hint is to `harness.continue` the same child.
+* `harness.wait` fits every child into a 12 KiB output, shortening latest results
+  (`latest_result_truncated`) before identities, statuses, failures or prompts.
+* `harness.context` reports `can_delegate`, `remaining_depth`, `active_children` and
+  `active_children_headroom`.
+
 ## Model-facing delegation shapes
 
 When native delegation is enabled or the plugin configuration has at least one enabled instance,

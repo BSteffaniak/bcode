@@ -18,7 +18,7 @@ default; external coding agents remain available as configured targets of the sa
 | `harness.result` | Summarize one child: status, latest assistant text, pending prompts. |
 | `harness.continue` | Submit the next turn to a child. |
 | `harness.interrupt` | Interrupt a child's active turn and clear its queue. |
-| `harness.context` | This session's ID, parent, depth, workspace, model, agent profiles, children and limits. |
+| `harness.context` | This session's ID, parent, depth, workspace, model, agent profiles, children, limits, and whether and how much it can still delegate. |
 
 `harness.delegate` targets a Bcode child when `instance_id` is `"bcode"`, or when it is omitted
 and no default external instance is configured. Bcode-child-only options:
@@ -26,6 +26,8 @@ and no default external instance is configured. Bcode-child-only options:
 * `title`, `agent` (an agent profile), `model` (resolved through the model catalog), `cwd` (an
   absolute working directory) and `worktree` (`cwd` is an existing registered worktree of the
   parent's repository).
+* `worktree_name`: create a new Git worktree for the child and run it there (see
+  [worktree-backed children](#worktree-backed-children)). Exclusive with `cwd` and `worktree`.
 * `permissions`: `inherit` (default), `agent_profile` or `always_ask`. See below.
 * `cancel_with_turn` (default `false`): whether interrupting the delegating turn interrupts the
   child.
@@ -40,6 +42,30 @@ provider keeps the parent's credential context.
 fall back to the external managed-session path for external children. `harness.wait` and
 `harness.context` apply to Bcode children only. The build agent receives all of these tools;
 the plan agent keeps `harness.result`, `harness.wait` and `harness.context` only.
+
+## Worktree-backed children
+
+With `worktree_name`, the host creates a worktree of the parent's repository with
+`bcode_worktree::create_worktree` before creating the child, and binds the child's working
+directory to it. Creation uses the repository's `[worktree]` configuration (root, branch prefix,
+setup; see [worktrees](worktrees.md)), the first free `name-N` when the derived directory or
+branch is taken, and is serialized with the daemon's other worktree creations. The base is the
+parent checkout's `HEAD` unless `worktree.base_ref` names an explicit base; uncommitted changes
+are not copied. The delegate result reports `worktree.path`, `branch`, `base_commit` and
+`created`, with cleanup guidance.
+
+Use it when several children write concurrently, when they touch the same hot files, or for
+maximum parallel throughput; integrate each child's branch afterwards (merge or cherry-pick).
+
+* Credentials are resolved before anything is created on disk, and creation runs under the
+  `harness.delegate` permission like any other mutation of this tool.
+* An identical retry of a delegation whose child exists reuses that child and its directory; it
+  never creates a second worktree. A retry after the worktree was created but the child was not
+  creates the next free name.
+* Delegation never removes worktrees or branches. When the child cannot be started after its
+  worktree was created, the failure detail names the kept worktree. Remove a worktree with
+  `worktree.remove` (or `bcode worktree remove`) once its work is integrated; removal refuses
+  uncommitted or unretained work unless forced, and keeps the branch.
 
 ## Authority
 
@@ -78,6 +104,18 @@ parent agent decision authority over its child's prompts: `harness.respond` refu
 children. The daemon authorizes the route from the child's retained delegation intent; see
 [Interaction routing](permissions.md#interaction-routing) for every association it accepts.
 
+So a coordinator can tell the user what is waiting, each pending entry in a summary carries a
+bounded, single-line preview of what is asked (512 bytes per field):
+
+* Permissions: `tool_name`, `arguments_preview` (a descriptive argument such as
+  `command: …`, `path: …` or `url: …`, otherwise the compact arguments, with the values of
+  secret-named fields such as `token`, `password`, `authorization` or `api_key` withheld),
+  `policy_reason` and up to four `resources`.
+* Questions: `prompt`, the question text found in the exchange payload, or nothing when the
+  producer's payload has no recognizable question text.
+
+Previews are untrusted child output, as the user sees it in the parent's view.
+
 ## Cancellation
 
 Parent lifecycle actions do not cancel children, with one opt-in exception: when the delegating
@@ -103,12 +141,50 @@ max_active_children = 32  # default 32
 Exceeding a limit returns a typed failure (`native_delegation_depth_exceeded`,
 `native_delegation_active_children_exhausted`) the model can act on.
 
+`harness.context` reports `can_delegate` (the calling turn's agent is offered `harness.delegate`
+under the turn's tool policy and the depth limit allows another level), `remaining_depth`
+(`max_depth - depth`; absent when unlimited), `active_children` and
+`active_children_headroom` (how many more children may start now).
+
+## Failures
+
+Refused operations return a fixed `code` plus a host-authored `detail`: one line of at most 512
+bytes built from fixed text, typed codes and caller-supplied identities, such as the inner
+spawn stage and code of `native_delegation_spawn_failed`, why the parent's account cannot be
+passed to a child for `native_delegation_account_unavailable`, or why a worktree could not be
+created for `native_delegation_worktree_failed`. Details never contain provider, child or
+external-agent output, and the plugin forwards them only from the native delegation interface;
+managed external-session failures stay code-only.
+
+A child's latest failed turn is reported in `failure`: the turn's recorded, normalized failure
+message, or a description of its outcome when none was recorded.
+
+### Transient failures
+
+A turn whose model provider, account or credentials were unavailable (`ProviderUnavailable`,
+for example "account credentials are unavailable") is reported with status `failed_transient`.
+That outcome is recorded only while a turn prepares its model request, before any model output
+or tool call. Recovery is `harness.continue` on the same child once the account is available: the
+child keeps its transcript, so it resumes rather than restarts. Delegation does not resubmit such
+turns automatically, because retry interpretation belongs to providers and the provider
+runtime, an automatic resubmission would add an unobserved user turn to the child, and a
+credential problem rarely clears within a short backoff. Spawning itself still retries
+reconcilable creation and admission failures with the identical request.
+
 ## Results
 
 Summaries are bounded and non-mutating. They read observed activity, the child's first canonical
 event and at most four 64-event pages of its history tail. They never replay a child's history.
 `latest_result` is the latest assistant text of the child's latest turn (8 KiB at most) and is
 untrusted child output. `settled` means idle, not accepted.
+
+`harness.wait` renders all requested children within one output budget (12 KiB), well inside the
+host's projection of a tool result into model context, so no child is cut from the middle. Every
+child keeps its `session_id`, `title`, `status`, `failure` and pending prompts (compacted when
+several children are listed: shorter titles and failures, at most three pending entries with
+shorter previews and a `pending_omitted` count). Latest results share the remaining budget,
+shorter ones first; a shortened result keeps its beginning and end and sets
+`latest_result_truncated`, and `harness.result` returns the longer text.
 
 ## Shell commands
 

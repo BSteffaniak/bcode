@@ -15,10 +15,11 @@ use bcode_session_models::delegation::{
     MAX_DELEGATION_WAIT_MS, NATIVE_DELEGATION_CONTEXT_OPERATION,
     NATIVE_DELEGATION_CONTINUE_OPERATION, NATIVE_DELEGATION_DELEGATE_OPERATION,
     NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_RESULT_OPERATION,
-    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeContextRequest,
-    NativeContextResponse, NativeContinueRequest, NativeControlResponse, NativeDelegateRequest,
-    NativeDelegationLimits, NativeInterruptRequest, NativeResultRequest, NativeSummariesResponse,
-    NativeWaitRequest, NativeWaitUntil, SessionDelegationPermissions,
+    NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeChildStatus,
+    NativeChildSummary, NativeContextRequest, NativeContextResponse, NativeContinueRequest,
+    NativeControlResponse, NativeDelegateRequest, NativeDelegationLimits, NativeInterruptRequest,
+    NativePendingInteraction, NativeResultRequest, NativeSummariesResponse, NativeWaitRequest,
+    NativeWaitUntil, NativeWorktreeCreation, SessionDelegationPermissions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,6 +36,21 @@ pub const CONTEXT_TOOL: &str = "harness.context";
 const DEFAULT_WAIT_SECONDS: u64 = 300;
 /// Host failure code for a session that is not a native delegated child of the caller.
 const NOT_DELEGATED: &str = "native_delegation_not_delegated_child";
+/// Serialized `harness.wait` output budget, in bytes, kept well inside the host's default
+/// model-context projection of one tool result so no child is cut from the middle.
+const WAIT_OUTPUT_BUDGET_BYTES: usize = 12 * 1024;
+/// Longest title shown per child in a multi-child wait, in bytes.
+const WAIT_TITLE_BYTES: usize = 96;
+/// Longest failure reason shown per child in a multi-child wait, in bytes.
+const WAIT_FAILURE_BYTES: usize = 320;
+/// Most pending interactions shown per child in a multi-child wait.
+const WAIT_PENDING: usize = 3;
+/// Longest pending-interaction preview field shown in a multi-child wait, in bytes.
+const WAIT_PENDING_PREVIEW_BYTES: usize = 160;
+/// Smallest useful shortened result preview, in bytes.
+const MIN_RESULT_PREVIEW_BYTES: usize = 48;
+/// Guidance returned with a transiently failed child.
+const TRANSIENT_HINT: &str = "The child's latest turn failed before doing any work because its provider, account or credentials were unavailable; this is often transient. Recover with harness.continue on the same session_id (for example \"Continue the task.\") once the account is available: the child keeps its transcript. If it fails the same way again, tell the user the credentials need attention instead of delegating more work.";
 
 /// Native delegation settings: `plugins.config."bcode.harness".native`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +132,9 @@ pub struct NativeDelegateOptions {
     /// Whether `cwd` is a registered worktree of the parent's repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// Create a new worktree with this task name for the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_name: Option<String>,
     /// Authorization policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<SessionDelegationPermissions>,
@@ -133,6 +152,7 @@ impl NativeDelegateOptions {
             && self.model.is_none()
             && self.cwd.is_none()
             && self.worktree.is_none()
+            && self.worktree_name.is_none()
             && self.permissions.is_none()
             && self.cancel_with_turn.is_none()
     }
@@ -196,10 +216,15 @@ impl WaitInput {
 #[serde(deny_unknown_fields)]
 pub struct ContextInput {}
 
-/// Host failure codes are fixed strings; never present native or child text as a reason.
+/// Host failure codes are fixed strings and the reason; a host-authored detail, already bounded
+/// to one line, says why. Child or external-agent text is never presented as a reason.
 fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) -> Outcome {
+    let detail = match failure {
+        CallFailure::HostDetail { detail, .. } => Some(detail.as_str()),
+        _ => None,
+    };
     let (reason, hint) = match failure {
-        CallFailure::Host(code) => (
+        CallFailure::Host(code) | CallFailure::HostDetail { code, .. } => (
             code.clone(),
             match code.as_str() {
                 "native_delegation_depth_exceeded" => {
@@ -216,7 +241,16 @@ fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
                     "This exact delegation was already used with different settings; change the prompt or options."
                 }
                 "native_delegation_spawn_failed" => {
-                    "The child could not be started, even after automatic identical retries; the daemon log records the cause. Delegating again starts a new child."
+                    "The child could not be started, even after automatic identical retries; detail says why. Delegating again starts a new child."
+                }
+                "native_delegation_account_unavailable" => {
+                    "Children use this session's provider account, which cannot be passed to a child right now; detail says why. Tell the user what detail says; until the account is available, do the work in this session."
+                }
+                "native_delegation_worktree_failed" => {
+                    "No worktree was created for the child, so no child was started; detail says why. Retry without worktree_name to run the child in this workspace, or fix the repository state."
+                }
+                "native_delegation_admission_rejected" | "native_delegation_admission_failed" => {
+                    "The turn was not admitted; detail says why. Check the child with harness.result before retrying."
                 }
                 _ => "The request was not accepted.",
             }
@@ -228,13 +262,17 @@ fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
         ),
         CallFailure::Harness(_) => ("failed".to_owned(), "The request was not accepted.".to_owned()),
     };
-    Outcome::error(json!({
+    let mut output = json!({
         "session_id": session_id,
         "status": "failed",
         "stage": stage,
         "reason": reason,
         "hint": hint,
-    }))
+    });
+    if let Some(detail) = detail {
+        output["detail"] = Value::String(detail.to_owned());
+    }
+    Outcome::error(output)
 }
 
 fn call<T: serde::de::DeserializeOwned>(
@@ -277,6 +315,10 @@ pub fn delegate(
         model: options.model.clone(),
         working_directory: options.cwd.as_ref().map(Into::into),
         worktree: options.worktree.unwrap_or(false),
+        create_worktree: options
+            .worktree_name
+            .clone()
+            .map(|name| NativeWorktreeCreation { name }),
         permissions: options.permissions.unwrap_or_default(),
         cancel_with_turn: options.cancel_with_turn.unwrap_or(false),
         limits: settings.limits,
@@ -288,13 +330,25 @@ pub fn delegate(
     }
     let child = child_id.to_string();
     match call::<NativeAdmissionResponse>(app, NATIVE_DELEGATION_DELEGATE_OPERATION, &request) {
-        Ok(response) => Outcome::ok(json!({
-            "session_id": child,
-            "target": NATIVE_TARGET,
-            "status": if response.reused { "already_submitted" } else { "submitted" },
-            "child": response.child,
-            "next": "The child runs in the background. Use harness.wait to block until it settles or needs attention, harness.result to check it, and harness.continue to send a follow-up. Its permission prompts and questions appear to the user in this session.",
-        })),
+        Ok(response) => {
+            let mut output = json!({
+                "session_id": child,
+                "target": NATIVE_TARGET,
+                "status": if response.reused { "already_submitted" } else { "submitted" },
+                "child": response.child,
+                "next": "The child runs in the background. Use harness.wait to block until it settles or needs attention, harness.result to check it, and harness.continue to send a follow-up. Its permission prompts and questions appear to the user in this session.",
+            });
+            if let Some(worktree) = response.worktree {
+                output["worktree"] = json!({
+                    "path": worktree.path,
+                    "branch": worktree.branch,
+                    "base_commit": worktree.base_commit,
+                    "created": worktree.created,
+                    "cleanup": "The worktree and its branch are kept after the child settles. Review and integrate the branch (merge or cherry-pick), then remove the worktree with worktree.remove (it refuses uncommitted or unretained work); the branch remains until deleted.",
+                });
+            }
+            Outcome::ok(output)
+        }
         Err(failure) => native_failure(Some(&child), "delegate", &failure),
     }
 }
@@ -355,11 +409,16 @@ pub fn result(app: &dyn ManagedApplication, session_id: &str) -> Option<Outcome>
     };
     match call::<NativeSummariesResponse>(app, NATIVE_DELEGATION_RESULT_OPERATION, &request) {
         Ok(mut response) => response.children.pop().map(|summary| {
+            let note = if summary.status == NativeChildStatus::FailedTransient {
+                TRANSIENT_HINT
+            } else {
+                "settled means the child is idle, not that its work is accepted; review latest_result."
+            };
             Outcome::ok(json!({
                 "session_id": session_id,
                 "target": NATIVE_TARGET,
                 "child": summary,
-                "note": "settled means the child is idle, not that its work is accepted; review latest_result.",
+                "note": note,
             }))
         }),
         Err(failure) if is_not_delegated(&failure) => None,
@@ -414,17 +473,138 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
         }
     };
     match call::<NativeSummariesResponse>(app, NATIVE_DELEGATION_WAIT_OPERATION, &request) {
-        Ok(response) => Outcome::ok(json!({
-            "timed_out": response.timed_out,
-            "children": response.children,
-            "next": if response.timed_out {
-                "No child reached the condition before the deadline; wait again or check harness.result."
-            } else {
-                "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session."
-            },
-        })),
+        Ok(response) => {
+            let transient = response
+                .children
+                .iter()
+                .any(|child| child.status == NativeChildStatus::FailedTransient);
+            let mut output = json!({
+                "timed_out": response.timed_out,
+                "children": [],
+                "next": if response.timed_out {
+                    "No child reached the condition before the deadline; wait again or check harness.result."
+                } else {
+                    "Review each child's status and latest_result; a failed child reports why in failure. needs_attention means the user must answer a prompt in this session (pending says what is asked). A shortened latest_result (latest_result_truncated) is available in full from harness.result."
+                },
+            });
+            if transient {
+                output["transient_failures"] = Value::String(TRANSIENT_HINT.to_owned());
+            }
+            let fixed = output.to_string().len();
+            output["children"] = Value::Array(fit_children(
+                response.children,
+                WAIT_OUTPUT_BUDGET_BYTES.saturating_sub(fixed),
+            ));
+            Outcome::ok(output)
+        }
         Err(failure) => native_failure(None, "wait", &failure),
     }
+}
+
+/// `text` shortened to at most `max_bytes`, keeping its beginning and its (usually
+/// concluding) end on character boundaries.
+fn shorten(text: &str, max_bytes: usize) -> String {
+    const GAP: &str = " … ";
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let budget = max_bytes.saturating_sub(GAP.len());
+    let mut head = budget / 3;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (budget - head);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{GAP}{}", &text[..head], &text[tail..])
+}
+
+/// Shorten one pending interaction's previews to `cap` bytes each for a multi-child listing.
+fn compact_pending(mut pending: NativePendingInteraction, cap: usize) -> NativePendingInteraction {
+    let fit = |text: Option<String>| text.map(|text| shorten(&text, cap));
+    pending.prompt = fit(pending.prompt);
+    pending.arguments_preview = fit(pending.arguments_preview);
+    pending.policy_reason = fit(pending.policy_reason);
+    pending.resources.truncate(1);
+    pending.resources = pending
+        .resources
+        .into_iter()
+        .map(|resource| shorten(&resource, cap))
+        .collect();
+    pending
+}
+
+/// Present every child within `budget` serialized bytes.
+///
+/// Identity, title, status, failure and pending prompts always survive (compacted when several
+/// children share the output); latest results share what remains, shorter results first, and
+/// a shortened result sets `latest_result_truncated`.
+fn fit_children(children: Vec<NativeChildSummary>, budget: usize) -> Vec<Value> {
+    let several = children.len() > 1;
+    // Compaction caps shrink with the number of children so their fixed fields fit together.
+    let allowance = budget / children.len().max(1);
+    let title_cap = WAIT_TITLE_BYTES.min(allowance / 6).max(24);
+    let failure_cap = WAIT_FAILURE_BYTES.min(allowance / 3).max(48);
+    let pending_cap = WAIT_PENDING_PREVIEW_BYTES.min(allowance / 8).max(32);
+    let mut results = Vec::with_capacity(children.len());
+    let mut entries = children
+        .into_iter()
+        .map(|mut child| {
+            results.push(child.latest_result.take());
+            if several {
+                child.title = child.title.map(|title| shorten(&title, title_cap));
+                child.failure = child.failure.map(|failure| shorten(&failure, failure_cap));
+                let pending = child.pending.len();
+                child.pending = child
+                    .pending
+                    .into_iter()
+                    .take(WAIT_PENDING)
+                    .map(|pending| compact_pending(pending, pending_cap))
+                    .collect();
+                let mut entry = serde_json::to_value(&child).unwrap_or(Value::Null);
+                if pending > WAIT_PENDING {
+                    entry["pending_omitted"] = json!(pending - WAIT_PENDING);
+                }
+                entry
+            } else {
+                serde_json::to_value(&child).unwrap_or(Value::Null)
+            }
+        })
+        .collect::<Vec<_>>();
+    // Each result costs its JSON-escaped text plus its field; escaping can only grow text.
+    let fixed = Value::Array(entries.clone()).to_string().len();
+    let field = r#","latest_result":"""#.len();
+    let mut remaining = budget.saturating_sub(fixed);
+    let mut order = (0..results.len()).collect::<Vec<_>>();
+    order.sort_by_key(|index| results[*index].as_ref().map_or(0, String::len));
+    let mut left = order
+        .iter()
+        .filter(|index| results[**index].is_some())
+        .count();
+    for index in order {
+        let Some(text) = results[index].take() else {
+            continue;
+        };
+        let share = (remaining / left.max(1)).saturating_sub(field);
+        left = left.saturating_sub(1);
+        let escaped = |text: &str| Value::String(text.to_owned()).to_string().len() - 2;
+        let mut preview = shorten(&text, share);
+        // Shrink until the escaped preview fits its share.
+        while escaped(&preview) > share && preview.len() > MIN_RESULT_PREVIEW_BYTES {
+            preview = shorten(&text, preview.len() * 3 / 4);
+        }
+        if preview.len() < MIN_RESULT_PREVIEW_BYTES.min(text.len()) || escaped(&preview) > share {
+            entries[index]["latest_result_truncated"] = Value::Bool(true);
+            continue;
+        }
+        remaining = remaining.saturating_sub(escaped(&preview) + field);
+        if preview.len() < text.len() {
+            entries[index]["latest_result_truncated"] = Value::Bool(true);
+        }
+        entries[index]["latest_result"] = Value::String(preview);
+    }
+    entries
 }
 
 /// Describe the calling session's delegation context.
@@ -432,6 +612,7 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
 pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcome {
     let request = NativeContextRequest {
         limits: settings.limits,
+        delegate_tool: Some(crate::delegation::DELEGATE_TOOL.to_owned()),
     };
     match call::<NativeContextResponse>(app, NATIVE_DELEGATION_CONTEXT_OPERATION, &request) {
         Ok(response) => Outcome::ok(
@@ -450,6 +631,7 @@ pub fn delegate_option_properties() -> Value {
         "model": {"type":"string", "description":"Bcode child only: model reference; this session's model when omitted."},
         "cwd": {"type":"string", "description":"Bcode child only: absolute working directory; this session's workspace when omitted."},
         "worktree": {"type":"boolean", "description":"Bcode child only: cwd is an existing registered worktree of this repository."},
+        "worktree_name": {"type":"string", "description":"Bcode child only: create a new Git worktree and branch named from this task name (from this checkout's HEAD, using the repository's worktree configuration) and run the child there. Use for concurrent writers or shared hot files. Not with cwd/worktree. The result reports path and branch; the worktree is never removed automatically."},
         "permissions": {"type":"string", "enum":["inherit","agent_profile","always_ask"], "description":"Bcode child only: inherit (default; never more than this session), agent_profile (the child agent's policy), always_ask (the user approves every permission-gated action)."},
         "cancel_with_turn": {"type":"boolean", "description":"Bcode child only: interrupting this turn also interrupts the child (default false)."},
     })
@@ -557,6 +739,253 @@ mod tests {
         let outcome = respond(&recorder, &child.to_string()).unwrap();
         assert!(outcome.is_error);
         assert_eq!(outcome.output["reason"], "user_answers_native_children");
+    }
+
+    fn long_summary(index: usize) -> NativeChildSummary {
+        NativeChildSummary {
+            session_id: SessionId::new(),
+            title: Some(format!("lane {index} {}", "t".repeat(300))),
+            status: NativeChildStatus::Settled,
+            latest_result: Some(format!(
+                "START-{index} {} END-{index}",
+                "result \"text\"\n".repeat(1000)
+            )),
+            latest_result_truncated: false,
+            failure: Some("f".repeat(1024)),
+            pending: Vec::new(),
+            issue: None,
+        }
+    }
+
+    #[test]
+    fn multi_child_waits_keep_every_child_within_the_budget() {
+        let children = (0..bcode_session_models::delegation::MAX_DELEGATION_BATCH)
+            .map(long_summary)
+            .collect::<Vec<_>>();
+        let ids = children
+            .iter()
+            .map(|child| child.session_id.to_string())
+            .collect::<Vec<_>>();
+        let response = json!({"children": children, "timed_out": false});
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| Ok(response.clone())),
+        };
+        let outcome = wait(
+            &recorder,
+            &WaitInput {
+                session_ids: ids.clone(),
+                until: NativeWaitUntil::All,
+                timeout_seconds: Some(1),
+            },
+        );
+        assert!(!outcome.is_error);
+        let rendered = outcome.output.to_string();
+        assert!(
+            rendered.len() <= WAIT_OUTPUT_BUDGET_BYTES,
+            "{} bytes",
+            rendered.len()
+        );
+        let listed = outcome.output["children"].as_array().unwrap();
+        assert_eq!(listed.len(), ids.len());
+        for (child, id) in listed.iter().zip(&ids) {
+            assert_eq!(child["session_id"], id.as_str());
+            assert_eq!(child["status"], "settled");
+            assert!(child["title"].as_str().unwrap().starts_with("lane "));
+            assert!(child["failure"].as_str().is_some());
+            assert_eq!(child["latest_result_truncated"], true);
+        }
+    }
+
+    #[test]
+    fn single_child_waits_keep_the_whole_bounded_result() {
+        let mut child = long_summary(0);
+        child.latest_result = Some("short final answer".into());
+        child.pending = vec![NativePendingInteraction {
+            request_id: "p1".into(),
+            kind: bcode_session_models::delegation::NativePendingKind::Permission,
+            tool_name: Some("shell.run".into()),
+            prompt: None,
+            arguments_preview: Some("command: cargo test".into()),
+            policy_reason: Some("shell commands ask".into()),
+            resources: Vec::new(),
+        }];
+        let id = child.session_id.to_string();
+        let response = json!({"children": [child], "timed_out": false});
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| Ok(response.clone())),
+        };
+        let outcome = wait(
+            &recorder,
+            &WaitInput {
+                session_ids: vec![id],
+                until: NativeWaitUntil::Any,
+                timeout_seconds: None,
+            },
+        );
+        let child = &outcome.output["children"][0];
+        assert_eq!(child["latest_result"], "short final answer");
+        assert_eq!(child["latest_result_truncated"], false);
+        assert_eq!(
+            child["pending"][0]["arguments_preview"],
+            "command: cargo test"
+        );
+    }
+
+    #[test]
+    fn shortened_text_keeps_both_ends_on_character_boundaries() {
+        let text = format!("BEGIN {} END", "é".repeat(500));
+        let short = shorten(&text, 100);
+        assert!(short.len() <= 100);
+        assert!(short.starts_with("BEGIN"));
+        assert!(short.ends_with("END"));
+        assert_eq!(shorten("tiny", 100), "tiny");
+    }
+
+    #[test]
+    fn transient_failures_point_to_continuing_the_same_child() {
+        let child = SessionId::new();
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| {
+                Ok(json!({"children": [{
+                    "session_id": child,
+                    "status": "failed_transient",
+                    "failure": "account credentials are unavailable",
+                }]}))
+            }),
+        };
+        let outcome = result(&recorder, &child.to_string()).unwrap();
+        assert!(!outcome.is_error);
+        assert!(
+            outcome.output["note"]
+                .as_str()
+                .unwrap()
+                .contains("harness.continue on the same session_id")
+        );
+        let waited = wait(
+            &recorder,
+            &WaitInput {
+                session_ids: vec![child.to_string()],
+                until: NativeWaitUntil::Any,
+                timeout_seconds: None,
+            },
+        );
+        assert!(waited.output["transient_failures"].is_string());
+        assert_eq!(
+            waited.output["children"][0]["failure"],
+            "account credentials are unavailable"
+        );
+    }
+
+    #[test]
+    fn host_details_are_forwarded_with_failure_codes() {
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(|_| {
+                Err(CallFailure::HostDetail {
+                    code: "native_delegation_spawn_failed".into(),
+                    detail: "working directory is unavailable (stage Preparation, code working_directory_unavailable)".into(),
+                })
+            }),
+        };
+        let outcome = delegate(
+            &recorder,
+            &scope(),
+            "call-1",
+            "task",
+            &NativeDelegateOptions::default(),
+            NativeSettings::default(),
+        );
+        assert!(outcome.is_error);
+        assert_eq!(outcome.output["reason"], "native_delegation_spawn_failed");
+        assert!(
+            outcome.output["detail"]
+                .as_str()
+                .unwrap()
+                .contains("working_directory_unavailable")
+        );
+        // Code-only refusals carry no detail.
+        let plain = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(|_| Err(CallFailure::Host("native_delegation_conflict".into()))),
+        };
+        let outcome = delegate(
+            &plain,
+            &scope(),
+            "call-1",
+            "task",
+            &NativeDelegateOptions::default(),
+            NativeSettings::default(),
+        );
+        assert!(outcome.output.get("detail").is_none());
+    }
+
+    #[test]
+    fn worktree_names_request_a_created_worktree_and_report_cleanup() {
+        let child = SessionId::new();
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| {
+                Ok(json!({
+                    "child": {"session_id": child, "status": "running"},
+                    "reused": false,
+                    "worktree": {"path": "/repo/.bcode/worktrees/lane-a", "branch": "bcode/lane-a", "created": true},
+                }))
+            }),
+        };
+        let options = NativeDelegateOptions {
+            worktree_name: Some("lane-a".into()),
+            ..NativeDelegateOptions::default()
+        };
+        let outcome = delegate(
+            &recorder,
+            &scope(),
+            "call-1",
+            "task",
+            &options,
+            NativeSettings::default(),
+        );
+        assert!(!outcome.is_error, "{}", outcome.output);
+        assert_eq!(outcome.output["worktree"]["branch"], "bcode/lane-a");
+        assert!(
+            outcome.output["worktree"]["cleanup"]
+                .as_str()
+                .unwrap()
+                .contains("worktree.remove")
+        );
+        let calls = recorder.calls.borrow();
+        assert_eq!(calls[0].1["create_worktree"]["name"], "lane-a");
+        assert_eq!(calls[0].1["worktree"], false);
+        drop(calls);
+        let invalid = NativeDelegateOptions {
+            worktree_name: Some("lane-a".into()),
+            cwd: Some("/elsewhere".into()),
+            ..NativeDelegateOptions::default()
+        };
+        let refused = delegate(
+            &recorder,
+            &scope(),
+            "call-2",
+            "task",
+            &invalid,
+            NativeSettings::default(),
+        );
+        assert_eq!(refused.output["reason"], "invalid_request");
+    }
+
+    #[test]
+    fn context_asks_whether_this_agent_can_delegate() {
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(|_| Err(CallFailure::Unknown)),
+        };
+        let _ = context(&recorder, NativeSettings::default());
+        assert_eq!(
+            recorder.calls.borrow()[0].1["delegate_tool"],
+            crate::delegation::DELEGATE_TOOL
+        );
     }
 
     #[test]

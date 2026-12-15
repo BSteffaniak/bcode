@@ -24,16 +24,19 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use bcode_session_models::delegation::{
-    MAX_DELEGATION_FAILURE_BYTES, MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES,
+    MAX_DELEGATION_DETAIL_BYTES, MAX_DELEGATION_FAILURE_BYTES,
+    MAX_DELEGATION_INTERACTION_PREVIEW_BYTES, MAX_DELEGATION_INTERACTION_RESOURCES,
+    MAX_DELEGATION_PENDING, MAX_DELEGATION_RESULT_PREVIEW_BYTES,
     NATIVE_DELEGATION_CONTEXT_OPERATION, NATIVE_DELEGATION_CONTINUE_OPERATION,
     NATIVE_DELEGATION_DELEGATE_OPERATION, NATIVE_DELEGATION_INTERFACE_ID,
     NATIVE_DELEGATION_INTERRUPT_OPERATION, NATIVE_DELEGATION_RESULT_OPERATION,
     NATIVE_DELEGATION_WAIT_OPERATION, NativeAdmissionResponse, NativeChildStatus,
     NativeChildSummary, NativeContextRequest, NativeContextResponse, NativeContinueRequest,
     NativeControlResponse, NativeDelegateRequest, NativeDelegationAgent, NativeDelegationLimits,
-    NativeInterruptRequest, NativePendingInteraction, NativePendingKind, NativeResultRequest,
-    NativeSummariesResponse, NativeWaitRequest, NativeWaitUntil, SESSION_DELEGATION_INTENT_VERSION,
-    SessionDelegationIntent, SessionDelegationPermissions,
+    NativeDelegationWorktree, NativeInterruptRequest, NativePendingInteraction, NativePendingKind,
+    NativeResultRequest, NativeSummariesResponse, NativeWaitRequest, NativeWaitUntil,
+    SESSION_DELEGATION_INTENT_VERSION, SessionDelegationIntent, SessionDelegationPermissions,
+    bounded_single_line,
 };
 use bcode_session_models::{
     ClientId, ExecutionInteractionRoute, ModelTurnOutcome, SessionActivityQuery,
@@ -237,10 +240,16 @@ impl Failure {
         }
     }
 
+    /// The plugin-facing resolution.
+    ///
+    /// Messages are host-authored diagnostics (fixed text, typed codes, limits and identities
+    /// the caller supplied), never provider, child or external-agent output. They are still
+    /// bounded to one line of [`MAX_DELEGATION_DETAIL_BYTES`] here so a plugin may forward them
+    /// as a typed detail.
     fn resolution(self) -> ToolInvocationServiceResolution {
         ToolInvocationServiceResolution::Failed {
             code: self.code.into(),
-            message: self.message,
+            message: bounded_single_line(&self.message, MAX_DELEGATION_DETAIL_BYTES),
         }
     }
 }
@@ -440,6 +449,24 @@ async fn delegating_turn(
                 });
             (turn.turn_id.clone(), mode)
         })
+}
+
+/// Execution options of the calling invocation's turn, when it is the session's current turn.
+async fn delegating_execution(
+    state: &ServerState,
+    caller: Caller<'_>,
+) -> Option<TurnExecutionOptions> {
+    let handle = state
+        .session_runtimes
+        .lock()
+        .await
+        .get(&caller.session_id)
+        .cloned()?;
+    let current = handle.current_turn.lock().await;
+    current
+        .as_ref()
+        .filter(|turn| std::ptr::eq(Arc::as_ptr(&turn.cancel_state), caller.cancel_state))
+        .and_then(|turn| turn.execution.clone())
 }
 
 /// Whether the parent's delegating turn may currently pass bypass to a child.
@@ -737,10 +764,10 @@ async fn child_runtime(
     let Some(account) = selection.provider_context.account_reference.as_ref() else {
         return Ok(crate::delegation_runtime_context(state, parent).await);
     };
-    let unavailable = || {
+    let unavailable = |reason: &str| {
         Failure::new(
             "native_delegation_account_unavailable",
-            "delegation requires the parent account and caller configuration",
+            format!("the parent session pins a provider account, but {reason}"),
         )
     };
     let attached = crate::attached_client_runtime_context(state, parent, selection).await;
@@ -756,10 +783,18 @@ async fn child_runtime(
     // as well as its contents.
     let caller = crate::provider_accounts::authorized_account_caller(state, parent)
         .await
-        .ok_or_else(unavailable)?;
-    let launch = caller.launch.ok_or_else(unavailable)?;
-    let effective_config =
-        bcode_config::encode_effective_config(&caller.config).map_err(|_| unavailable())?;
+        .ok_or_else(|| {
+            unavailable(
+                "no caller configuration has verified that account for the parent's current model selection; run a turn in the parent from a client whose configuration authorizes the account, then delegate again",
+            )
+        })?;
+    let launch = caller.launch.ok_or_else(|| {
+        unavailable(
+            "the configuration that verified the account carries no launch provenance, so a child could not pin the account",
+        )
+    })?;
+    let effective_config = bcode_config::encode_effective_config(&caller.config)
+        .map_err(|_| unavailable("the verified configuration could not be passed to the child"))?;
     Ok(Some(crate::ClientRuntimeContext {
         config_launch: Some(Box::new(launch)),
         working_directory: attached.and_then(|context| context.working_directory),
@@ -821,10 +856,155 @@ async fn spawn_reconciling(
     }
 }
 
+/// Failure code for a worktree that could not be created for a delegated child.
+const WORKTREE_FAILED: &str = "native_delegation_worktree_failed";
+
+/// Base for a delegated child's new worktree: the parent's current `HEAD` unless the repository
+/// configures an explicit base, so a child starts from the work its parent is building on.
+const fn child_worktree_base(
+    configured: bcode_config::WorktreeBaseRefConfig,
+) -> Option<bcode_worktree_models::WorktreeBaseRef> {
+    match configured {
+        bcode_config::WorktreeBaseRefConfig::Auto => {
+            Some(bcode_worktree_models::WorktreeBaseRef::Head)
+        }
+        bcode_config::WorktreeBaseRefConfig::DefaultBranch
+        | bcode_config::WorktreeBaseRefConfig::Head => None,
+    }
+}
+
+/// A fixed, secret-safe explanation of a worktree creation error; the daemon log keeps the cause.
+fn worktree_failure(error: &bcode_worktree::WorktreeError) -> Failure {
+    use bcode_worktree::WorktreeError as E;
+    let detail = match error {
+        E::InvalidRequest(message) => format!("invalid worktree request: {message}"),
+        E::Git(_) => "git could not create the worktree; the parent's workspace must be inside a Git repository whose worktree root is writable".to_owned(),
+        E::Setup(_) => "the worktree's configured setup failed; a partially set up worktree may remain under the configured worktree root (see worktree.list)".to_owned(),
+        E::RemoveRefused(_) | E::Io(_) => "the worktree could not be created".to_owned(),
+    };
+    Failure::new(WORKTREE_FAILED, detail)
+}
+
+/// Create a fresh worktree of the parent's repository for a new delegated child.
+///
+/// Uses the repository's `[worktree]` configuration (root, branch prefix, setup) like
+/// `worktree.create`, serialized with other daemon worktree creations. The worktree is never
+/// removed by delegation.
+async fn create_child_worktree(
+    state: &ServerState,
+    parent: &SessionSummary,
+    name: &str,
+) -> Result<NativeDelegationWorktree, Failure> {
+    let cwd = parent.working_directory.clone();
+    let config =
+        bcode_config::load_config_from_paths(&bcode_config::default_config_paths_from(&cwd))
+            .map_err(|_| {
+                Failure::new(
+                    WORKTREE_FAILED,
+                    "the repository's worktree configuration could not be loaded",
+                )
+            })?;
+    let request = bcode_worktree_models::WorktreeCreateRequest {
+        name: name.to_owned(),
+        cwd: Some(cwd.clone()),
+        path: None,
+        branch: None,
+        new_branch: None,
+        base_ref: child_worktree_base(config.worktree.base_ref),
+        detach: false,
+        force: false,
+        attach_session_id: None,
+        new_session: false,
+        no_setup: false,
+        unique_name: true,
+    };
+    let _permit = Arc::clone(&state.worktree_creation_gate)
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::new(WORKTREE_FAILED, "worktree creation is unavailable"))?;
+    let created = tokio::task::spawn_blocking(move || {
+        bcode_worktree::create_worktree(&config, &request, &cwd)
+    })
+    .await;
+    match created {
+        Ok(Ok(response)) => Ok(NativeDelegationWorktree {
+            path: response
+                .path
+                .canonicalize()
+                .unwrap_or_else(|_| response.path.clone()),
+            branch: response.branch,
+            base_commit: response.provenance.map(|provenance| provenance.base_commit),
+            created: true,
+        }),
+        Ok(Err(error)) => {
+            tracing::warn!(parent = %parent.id, %error, "delegated child worktree was not created");
+            Err(worktree_failure(&error))
+        }
+        Err(_) => Err(Failure::new(
+            WORKTREE_FAILED,
+            "the worktree creation task failed",
+        )),
+    }
+}
+
+/// The worktree a delegation asks for: created for a new child, or the existing child's
+/// directory for an identical retry. Points `input` at it.
+async fn prepare_child_worktree(
+    state: &ServerState,
+    parent: &SessionSummary,
+    input: &mut NativeDelegateRequest,
+    existing: bool,
+) -> Result<Option<NativeDelegationWorktree>, Failure> {
+    let Some(creation) = input.create_worktree.take() else {
+        return Ok(None);
+    };
+    let worktree = if existing {
+        let child = state
+            .sessions
+            .session_summary_non_owning(input.child_id)
+            .await
+            .map_err(|error| session_failure(&error))?;
+        NativeDelegationWorktree {
+            path: child.working_directory,
+            branch: None,
+            base_commit: None,
+            created: false,
+        }
+    } else {
+        create_child_worktree(state, parent, &creation.name).await?
+    };
+    input.working_directory = Some(worktree.path.clone());
+    input.worktree = true;
+    Ok(Some(worktree))
+}
+
+/// A spawn failure with its inner stage and code, naming a worktree created for the child.
+fn spawn_failure(
+    failure: &bcode_session_models::SessionSpawnFailure,
+    worktree: Option<&NativeDelegationWorktree>,
+) -> Failure {
+    let kept = worktree
+        .filter(|worktree| worktree.created)
+        .map(|worktree| {
+            format!(
+                "; the worktree created for it at {} was kept",
+                worktree.path.display()
+            )
+        })
+        .unwrap_or_default();
+    Failure::new(
+        "native_delegation_spawn_failed",
+        format!(
+            "{} (stage {:?}, code {}){kept}",
+            failure.message, failure.stage, failure.code
+        ),
+    )
+}
+
 async fn delegate(
     state: &Arc<ServerState>,
     caller: Caller<'_>,
-    input: NativeDelegateRequest,
+    mut input: NativeDelegateRequest,
 ) -> Result<NativeAdmissionResponse, Failure> {
     input
         .validate()
@@ -881,16 +1061,15 @@ async fn delegate(
         None => None,
     };
     let explicit_model = input.model.is_some();
-    let mut request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
     let selection = crate::session_model_selection(state, caller.session_id).await;
-    request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
+    // Resolve the child's credentials before creating anything on disk.
     let runtime = child_runtime(state, caller.session_id, &selection).await?;
+    let worktree = prepare_child_worktree(state, &parent, &mut input, existing.is_some()).await?;
+    let mut request = spawn_request(caller, input, &parent, intent.clone(), mode, agent);
+    request.admission.execution.reasoning = child_reasoning(&selection, explicit_model);
     let spawned = Box::pin(spawn_reconciling(state, caller, runtime, request)).await;
     if let Some(failure) = spawned.failure {
-        return Err(Failure {
-            code: "native_delegation_spawn_failed",
-            message: format!("{} ({})", failure.message, failure.code),
-        });
+        return Err(spawn_failure(&failure, worktree.as_ref()));
     }
     let session = spawned.session.ok_or_else(|| {
         Failure::new(
@@ -916,6 +1095,7 @@ async fn delegate(
     Ok(NativeAdmissionResponse {
         child: summarize(state, &session).await,
         reused,
+        worktree,
     })
 }
 
@@ -991,6 +1171,7 @@ async fn continue_child(
     Ok(NativeAdmissionResponse {
         child: summarize(state, &summary).await,
         reused: matches!(admission, TurnAdmission::Existing(_)),
+        worktree: None,
     })
 }
 
@@ -1155,6 +1336,24 @@ async fn context(
     for child in &page.children {
         children.push(summarize(state, child).await);
     }
+    let remaining_depth = input
+        .limits
+        .max_depth
+        .map(|max_depth| max_depth.saturating_sub(depth));
+    let active_children = active_children(
+        state,
+        caller.session_id,
+        caller.session_id,
+        input.limits.max_active_children,
+    )
+    .await?;
+    let can_delegate = match input.delegate_tool.as_deref() {
+        Some(tool) => Some(
+            remaining_depth != Some(0)
+                && agent_offers_tool(state, caller, &current_agent, tool).await,
+        ),
+        None => None,
+    };
     Ok(NativeContextResponse {
         session_id: summary.id,
         parent_id: summary.parent_id,
@@ -1165,7 +1364,47 @@ async fn context(
         children,
         children_truncated: page.next_after.is_some(),
         limits: input.limits,
+        can_delegate,
+        remaining_depth,
+        active_children,
+        active_children_headroom: input
+            .limits
+            .max_active_children
+            .saturating_sub(active_children),
     })
+}
+
+/// Whether the calling turn's agent is offered `tool`, under the turn's own tool policy.
+async fn agent_offers_tool(
+    state: &ServerState,
+    caller: Caller<'_>,
+    session_agent: &str,
+    tool: &str,
+) -> bool {
+    let execution = delegating_execution(state, caller).await;
+    let agent = execution
+        .as_ref()
+        .and_then(|execution| execution.agent_profile.clone())
+        .unwrap_or_else(|| session_agent.to_owned());
+    let definition = crate::ServiceToolDefinition {
+        name: tool.to_owned(),
+        description: String::new(),
+        input_schema: serde_json::json!({"type": "object"}),
+    };
+    let enabled = Box::pin(crate::agent_context_with_tools(
+        state,
+        caller.session_id,
+        &agent,
+        vec![definition],
+    ))
+    .await
+    .and_then(|context| context.enabled_tools)
+    .unwrap_or_else(|| vec![tool.to_owned()]);
+    let offered = match &execution {
+        Some(execution) => crate::offered_tool_names(execution, enabled),
+        None => enabled,
+    };
+    offered.iter().any(|offered| offered == tool)
 }
 
 fn bounded(text: &str, max_bytes: usize) -> (String, bool) {
@@ -1296,8 +1535,202 @@ const fn recorded_status(latest: &LatestTurn) -> Option<NativeChildStatus> {
     match latest.outcome {
         Some(ModelTurnOutcome::Completed) => Some(NativeChildStatus::Settled),
         Some(ModelTurnOutcome::Cancelled) => Some(NativeChildStatus::Interrupted),
+        Some(ModelTurnOutcome::ProviderUnavailable) => Some(NativeChildStatus::FailedTransient),
         Some(_) => Some(NativeChildStatus::Failed),
         None => None,
+    }
+}
+
+/// Refine a failed status with the latest recorded outcome.
+///
+/// `ProviderUnavailable` is recorded only while a turn prepares its model request (execution
+/// context, account, credentials or provider resolution), before any model output or tool
+/// call, so the failure may be transient and continuing the same child is safe.
+const fn refine_failure(status: NativeChildStatus, latest: &LatestTurn) -> NativeChildStatus {
+    match (status, latest.outcome, latest.pending_work) {
+        (NativeChildStatus::Failed, Some(ModelTurnOutcome::ProviderUnavailable), false) => {
+            NativeChildStatus::FailedTransient
+        }
+        _ => status,
+    }
+}
+
+/// A secret-safe explanation of why the latest turn failed.
+///
+/// Recorded turn messages are normalized public diagnostics; without one, the outcome label is
+/// reported so a failed child always carries a reason.
+fn failure_reason(status: NativeChildStatus, latest: &LatestTurn) -> Option<String> {
+    if latest.pending_work {
+        return None;
+    }
+    if let Some(message) = latest.failure.as_deref() {
+        return Some(bounded_single_line(message, MAX_DELEGATION_FAILURE_BYTES));
+    }
+    if !matches!(
+        status,
+        NativeChildStatus::Failed | NativeChildStatus::FailedTransient
+    ) {
+        return None;
+    }
+    Some(match latest.outcome {
+        Some(ModelTurnOutcome::Error) => "the latest turn ended with an error".to_owned(),
+        Some(ModelTurnOutcome::IdleTimeout) => {
+            "the latest turn timed out waiting for model output".to_owned()
+        }
+        Some(ModelTurnOutcome::ToolRoundLimitReached) => {
+            "the latest turn reached its tool round limit".to_owned()
+        }
+        Some(ModelTurnOutcome::ProviderUnavailable) => {
+            "the model provider, account or credentials were unavailable".to_owned()
+        }
+        Some(ModelTurnOutcome::Completed | ModelTurnOutcome::Cancelled) | None => {
+            "the child reports a failed turn, but no outcome was found in its recent history"
+                .to_owned()
+        }
+    })
+}
+
+/// Largest permission arguments parsed for a preview, in bytes.
+const MAX_PREVIEW_SOURCE_BYTES: usize = 256 * 1024;
+/// Most JSON nodes visited while extracting a question preview.
+const MAX_PREVIEW_NODES: usize = 256;
+/// Argument fields that, when present as text, best say what a permission request does.
+const PREVIEW_FIELDS: [&str; 7] = [
+    "command",
+    "cmd",
+    "path",
+    "file_path",
+    "url",
+    "query",
+    "pattern",
+];
+/// Question payload fields whose text is the question being asked.
+const QUESTION_FIELDS: [&str; 4] = ["question", "prompt", "message", "header"];
+/// Field-name fragments whose values are withheld from argument previews.
+const SECRET_FIELD_MARKERS: [&str; 10] = [
+    "secret",
+    "password",
+    "passwd",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "credential",
+    "cookie",
+    "private_key",
+];
+
+fn secret_named(field: &str) -> bool {
+    let field = field.to_ascii_lowercase().replace('-', "_");
+    SECRET_FIELD_MARKERS
+        .iter()
+        .any(|marker| field.contains(marker))
+}
+
+/// `value` with every secret-named object field's value replaced.
+fn withhold_secrets(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (field, value) in map.iter_mut() {
+                if secret_named(field) {
+                    *value = serde_json::Value::String("[withheld]".to_owned());
+                } else {
+                    withhold_secrets(value);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(withhold_secrets),
+        _ => {}
+    }
+}
+
+/// A bounded, single-line preview of what a permission request's arguments do.
+///
+/// Prefers a descriptive text field (`command: …`), otherwise the compact arguments, with
+/// secret-named fields withheld. Arguments are untrusted child output, as the user sees them.
+fn arguments_preview(arguments_json: &str) -> Option<String> {
+    if arguments_json.len() > MAX_PREVIEW_SOURCE_BYTES {
+        return Some("[arguments too large to preview]".to_owned());
+    }
+    let mut value = serde_json::from_str::<serde_json::Value>(arguments_json).ok()?;
+    withhold_secrets(&mut value);
+    let text = match &value {
+        serde_json::Value::Object(map) if map.is_empty() => return None,
+        serde_json::Value::Object(map) => PREVIEW_FIELDS
+            .iter()
+            .find_map(|field| {
+                map.get(*field)
+                    .and_then(serde_json::Value::as_str)
+                    .map(|text| format!("{field}: {text}"))
+            })
+            .unwrap_or_else(|| value.to_string()),
+        serde_json::Value::Null => return None,
+        other => other.to_string(),
+    };
+    Some(bounded_single_line(
+        &text,
+        MAX_DELEGATION_INTERACTION_PREVIEW_BYTES,
+    ))
+}
+
+/// A bounded preview of the question text in an opaque question exchange payload.
+///
+/// Collects text fields named like a question in a bounded walk; producers own the payload
+/// schema, so an unrecognized payload yields no preview rather than raw content.
+fn question_preview(payload: &serde_json::Value) -> Option<String> {
+    let mut texts = Vec::new();
+    let mut stack = vec![payload];
+    let mut visited = 0_usize;
+    while let Some(value) = stack.pop() {
+        visited += 1;
+        if visited > MAX_PREVIEW_NODES {
+            break;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                for field in QUESTION_FIELDS {
+                    if let Some(text) = map.get(field).and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        texts.push(text.to_owned());
+                    }
+                }
+                stack.extend(
+                    map.iter()
+                        .filter(|(field, _)| !secret_named(field))
+                        .map(|(_, value)| value)
+                        .rev(),
+                );
+            }
+            serde_json::Value::Array(items) => stack.extend(items.iter().rev()),
+            _ => {}
+        }
+    }
+    (!texts.is_empty())
+        .then(|| bounded_single_line(&texts.join(" | "), MAX_DELEGATION_INTERACTION_PREVIEW_BYTES))
+}
+
+/// A bounded, previewable pending permission; the coordinator can describe it, never answer.
+fn permission_interaction(
+    permission: bcode_session_models::PermissionSummary,
+) -> NativePendingInteraction {
+    NativePendingInteraction {
+        arguments_preview: arguments_preview(&permission.arguments_json),
+        policy_reason: permission
+            .policy_reason
+            .as_deref()
+            .map(|reason| bounded_single_line(reason, MAX_DELEGATION_INTERACTION_PREVIEW_BYTES))
+            .filter(|reason| !reason.is_empty()),
+        resources: permission
+            .resources
+            .iter()
+            .take(MAX_DELEGATION_INTERACTION_RESOURCES)
+            .map(|resource| bounded_single_line(resource, MAX_DELEGATION_INTERACTION_PREVIEW_BYTES))
+            .collect(),
+        request_id: permission.permission_id,
+        kind: NativePendingKind::Permission,
+        tool_name: Some(bounded_single_line(&permission.tool_name, 128)),
+        prompt: None,
     }
 }
 
@@ -1309,13 +1742,8 @@ async fn pending_interactions(
         .await
         .into_iter()
         .filter(|permission| permission.session_id == session_id)
-        .map(|permission| NativePendingInteraction {
-            request_id: permission.permission_id,
-            kind: NativePendingKind::Permission,
-            tool_name: Some(bounded(&permission.tool_name, 128).0),
-            prompt: None,
-        })
         .take(MAX_DELEGATION_PENDING)
+        .map(permission_interaction)
         .collect::<Vec<_>>();
     let remaining = MAX_DELEGATION_PENDING.saturating_sub(pending.len());
     pending.extend(
@@ -1325,10 +1753,13 @@ async fn pending_interactions(
             .filter(|exchange| exchange.session_id == session_id)
             .take(remaining)
             .map(|exchange| NativePendingInteraction {
+                prompt: question_preview(&exchange.request.payload),
                 request_id: exchange.request.exchange_id,
                 kind: NativePendingKind::Question,
-                tool_name: Some(bounded(&exchange.request.producer_id, 128).0),
-                prompt: None,
+                tool_name: Some(bounded_single_line(&exchange.request.producer_id, 128)),
+                arguments_preview: None,
+                policy_reason: None,
+                resources: Vec::new(),
             }),
     );
     pending
@@ -1367,11 +1798,8 @@ async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSu
     {
         status = recorded;
     }
-    let failure = latest
-        .failure
-        .as_deref()
-        .filter(|_| !latest.pending_work)
-        .map(|message| bounded(message, MAX_DELEGATION_FAILURE_BYTES).0);
+    status = refine_failure(status, &latest);
+    let failure = failure_reason(status, &latest);
     let (latest_result, latest_result_truncated) = latest.text.map_or((None, false), |text| {
         let (text, truncated) = bounded(&text, MAX_DELEGATION_RESULT_PREVIEW_BYTES);
         (Some(text), truncated)
@@ -1601,6 +2029,142 @@ mod tests {
             },
         );
         assert!(completed.failure.is_none());
+    }
+
+    fn permission(arguments_json: &str) -> bcode_session_models::PermissionSummary {
+        bcode_session_models::PermissionSummary {
+            permission_id: "perm-1".into(),
+            interaction_route: None,
+            session_id: SessionId::new(),
+            tool_call_id: "call".into(),
+            tool_name: "shell.run".into(),
+            arguments_json: arguments_json.into(),
+            batch: None,
+            agent_id: "build".into(),
+            policy_source: None,
+            policy_reason: Some("shell commands\nask by default".into()),
+            can_remember_policy: false,
+            resources: (0..10)
+                .map(|index| format!("https://example.com/{index}"))
+                .collect(),
+            remember_options: Vec::new(),
+            owner: None,
+        }
+    }
+
+    #[test]
+    fn pending_permissions_preview_what_they_ask_without_secrets() {
+        let pending = permission_interaction(permission(
+            r#"{"command":"cargo test -p bcode_server","timeout_ms":1000}"#,
+        ));
+        assert_eq!(pending.kind, NativePendingKind::Permission);
+        assert_eq!(pending.tool_name.as_deref(), Some("shell.run"));
+        assert_eq!(
+            pending.arguments_preview.as_deref(),
+            Some("command: cargo test -p bcode_server")
+        );
+        assert_eq!(
+            pending.policy_reason.as_deref(),
+            Some("shell commands ask by default")
+        );
+        assert_eq!(
+            pending.resources.len(),
+            MAX_DELEGATION_INTERACTION_RESOURCES
+        );
+
+        let secret = permission_interaction(permission(
+            r#"{"url_list":["a"],"headers":{"Authorization":"Bearer sk-live-123"},"api_key":"sk-456"}"#,
+        ));
+        let preview = secret.arguments_preview.unwrap();
+        assert!(
+            !preview.contains("sk-live-123") && !preview.contains("sk-456"),
+            "{preview}"
+        );
+        assert!(preview.contains("[withheld]"), "{preview}");
+
+        let large = format!(r#"{{"content":"{}"}}"#, "x".repeat(10_000));
+        let bounded_preview = permission_interaction(permission(&large))
+            .arguments_preview
+            .unwrap();
+        assert!(bounded_preview.len() <= MAX_DELEGATION_INTERACTION_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn pending_questions_preview_their_text() {
+        let payload = serde_json::json!({
+            "questions": [
+                {"header": "Scope", "question": "Which crate\nshould I change?", "options": [{"label": "a"}]},
+                {"question": "Proceed?"},
+            ],
+            "token": {"question": "hidden"},
+        });
+        let preview = question_preview(&payload).unwrap();
+        assert!(
+            preview.contains("Which crate should I change?"),
+            "{preview}"
+        );
+        assert!(preview.contains("Proceed?"), "{preview}");
+        assert!(!preview.contains("hidden"), "{preview}");
+        assert_eq!(question_preview(&serde_json::json!({"opaque": 1})), None);
+    }
+
+    #[test]
+    fn provider_unavailable_turns_fail_transiently_with_a_reason() {
+        let unavailable = fold(vec![SessionEventKind::ModelTurnFinished {
+            turn_id: "t".into(),
+            outcome: ModelTurnOutcome::ProviderUnavailable,
+            message: Some("account credentials are unavailable".into()),
+        }]);
+        assert_eq!(
+            recorded_status(&unavailable),
+            Some(NativeChildStatus::FailedTransient)
+        );
+        assert_eq!(
+            refine_failure(NativeChildStatus::Failed, &unavailable),
+            NativeChildStatus::FailedTransient
+        );
+        assert_eq!(
+            failure_reason(NativeChildStatus::FailedTransient, &unavailable).as_deref(),
+            Some("account credentials are unavailable")
+        );
+        // Other failures stay failed, and a failure without a message still has a reason.
+        let errored = fold(vec![SessionEventKind::ModelTurnFinished {
+            turn_id: "t".into(),
+            outcome: ModelTurnOutcome::Error,
+            message: None,
+        }]);
+        assert_eq!(
+            refine_failure(NativeChildStatus::Failed, &errored),
+            NativeChildStatus::Failed
+        );
+        assert!(failure_reason(NativeChildStatus::Failed, &errored).is_some());
+        assert!(failure_reason(NativeChildStatus::Failed, &LatestTurn::default()).is_some());
+        assert_eq!(
+            failure_reason(NativeChildStatus::Settled, &LatestTurn::default()),
+            None
+        );
+    }
+
+    #[test]
+    fn child_worktrees_start_from_head_unless_configured() {
+        assert_eq!(
+            child_worktree_base(bcode_config::WorktreeBaseRefConfig::Auto),
+            Some(bcode_worktree_models::WorktreeBaseRef::Head)
+        );
+        assert_eq!(
+            child_worktree_base(bcode_config::WorktreeBaseRefConfig::DefaultBranch),
+            None
+        );
+    }
+
+    #[test]
+    fn failure_details_are_bounded_single_lines() {
+        let resolution = Failure::new("code", format!("line\n{}", "x".repeat(4096))).resolution();
+        let ToolInvocationServiceResolution::Failed { message, .. } = resolution else {
+            panic!("expected a failure");
+        };
+        assert!(message.len() <= MAX_DELEGATION_DETAIL_BYTES);
+        assert!(!message.contains('\n'));
     }
 
     #[test]

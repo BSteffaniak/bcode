@@ -100,6 +100,7 @@ fn delegate_request(child_id: SessionId) -> NativeDelegateRequest {
         model: None,
         working_directory: None,
         worktree: false,
+        create_worktree: None,
         permissions: SessionDelegationPermissions::AlwaysAsk,
         cancel_with_turn: true,
         limits: NativeDelegationLimits::default(),
@@ -1034,5 +1035,234 @@ async fn retrying_existing_child_reconciles_without_double_counting() {
     }
     assert_eq!(responses.len(), 2);
     assert!(fixture.state.delegation_reservations.is_empty());
+    drop(fixture);
+}
+
+impl Fixture {
+    async fn failure(
+        &self,
+        session_id: SessionId,
+        operation: &str,
+        payload: serde_json::Value,
+    ) -> (String, String) {
+        match self.call(session_id, operation, payload).await {
+            ToolInvocationServiceResolution::Failed { code, message } => (code, message),
+            other => panic!("{operation} unexpectedly succeeded: {other:?}"),
+        }
+    }
+}
+
+fn git(directory: &std::path::Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args([
+            "-c",
+            "user.name=bcode",
+            "-c",
+            "user.email=bcode@example.com",
+        ])
+        .args(args)
+        .current_dir(directory)
+        .status()
+        .expect("git runs");
+    assert!(status.success(), "git {args:?}");
+}
+
+fn repository() -> tempfile::TempDir {
+    let repository = tempfile::tempdir().expect("repository");
+    git(repository.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(repository.path().join("README.md"), "repo\n").unwrap();
+    git(repository.path(), &["add", "README.md"]);
+    git(repository.path(), &["commit", "-q", "-m", "initial"]);
+    repository
+}
+
+#[tokio::test]
+async fn delegations_can_run_children_in_a_new_worktree() {
+    let fixture = Fixture::new().await;
+    let repository = repository();
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(
+            Some("repo parent".into()),
+            repository.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap();
+    let child_id = SessionId::new();
+    let mut request = delegate_request(child_id);
+    request.create_worktree = Some(bcode_session_models::delegation::NativeWorktreeCreation {
+        name: "lane a".into(),
+    });
+    let payload = serde_json::to_value(&request).unwrap();
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            payload.clone(),
+        )
+        .await;
+    let worktree = admitted.worktree.expect("created worktree");
+    assert!(worktree.created);
+    assert!(worktree.path.is_dir());
+    assert_eq!(worktree.branch.as_deref(), Some("bcode/lane-a"));
+    assert!(worktree.base_commit.is_some());
+    let child = fixture
+        .state
+        .sessions
+        .session_summary_non_owning(child_id)
+        .await
+        .unwrap();
+    assert_eq!(child.working_directory, worktree.path);
+
+    // An identical retry reuses the child and its worktree instead of creating another.
+    let retried: NativeAdmissionResponse = fixture
+        .ok(parent.id, NATIVE_DELEGATION_DELEGATE_OPERATION, payload)
+        .await;
+    assert!(retried.reused);
+    let reused = retried.worktree.expect("reported worktree");
+    assert!(!reused.created);
+    assert_eq!(reused.path, worktree.path);
+
+    // Another child asking for the same name gets the next free worktree.
+    let mut second = delegate_request(SessionId::new());
+    second.create_worktree = request.create_worktree.clone();
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(second).unwrap(),
+        )
+        .await;
+    let other = admitted.worktree.expect("second worktree");
+    assert_ne!(other.path, worktree.path);
+    assert_eq!(other.branch.as_deref(), Some("bcode/lane-a-2"));
+    // Delegation never removes worktrees.
+    assert!(worktree.path.is_dir() && other.path.is_dir());
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn refused_delegations_explain_why() {
+    let fixture = Fixture::new().await;
+    let outside = tempfile::tempdir().expect("non-repository");
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(Some("plain".into()), outside.path().canonicalize().unwrap())
+        .await
+        .unwrap();
+    let child_id = SessionId::new();
+    let mut request = delegate_request(child_id);
+    request.create_worktree = Some(bcode_session_models::delegation::NativeWorktreeCreation {
+        name: "lane".into(),
+    });
+    let (code, message) = fixture
+        .failure(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(&request).unwrap(),
+        )
+        .await;
+    assert_eq!(code, "native_delegation_worktree_failed");
+    assert!(message.contains("Git repository"), "{message}");
+    assert!(
+        fixture
+            .state
+            .sessions
+            .session_summary_non_owning(child_id)
+            .await
+            .is_err()
+    );
+
+    fixture.state.session_model_selections.lock().await.insert(
+        fixture.parent.id,
+        SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: Some("fake-echo".into()),
+            provider_context: bcode_model::ProviderRequestContext {
+                account_reference: Some("work".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (code, message) = fixture
+        .failure(
+            fixture.parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(delegate_request(SessionId::new())).unwrap(),
+        )
+        .await;
+    assert_eq!(code, "native_delegation_account_unavailable");
+    assert!(message.contains("no caller configuration"), "{message}");
+    assert!(!message.contains('\n'));
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn context_reports_whether_and_how_much_this_session_can_delegate() {
+    let fixture = Fixture::new().await;
+    let context: NativeContextResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            serde_json::json!({
+                "limits": {"max_depth": 2, "max_active_children": 4},
+                "delegate_tool": "harness.delegate",
+            }),
+        )
+        .await;
+    assert_eq!(context.remaining_depth, Some(2));
+    assert_eq!(context.active_children, 0);
+    assert_eq!(context.active_children_headroom, 4);
+    assert_eq!(context.can_delegate, Some(true));
+
+    let nested = crate::session_operations::create_child(
+        &fixture.state,
+        SessionChildCreateRequest {
+            child_id: SessionId::new(),
+            parent_id: fixture.parent.id,
+            name: None,
+            working_directory: std::env::current_dir().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let deepest = crate::session_operations::create_child(
+        &fixture.state,
+        SessionChildCreateRequest {
+            child_id: SessionId::new(),
+            parent_id: nested.id,
+            name: None,
+            working_directory: std::env::current_dir().unwrap(),
+        },
+    )
+    .await
+    .unwrap();
+    let context: NativeContextResponse = fixture
+        .ok(
+            deepest.id,
+            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            serde_json::json!({
+                "limits": {"max_depth": 2, "max_active_children": 4},
+                "delegate_tool": "harness.delegate",
+            }),
+        )
+        .await;
+    assert_eq!(context.depth, 2);
+    assert_eq!(context.remaining_depth, Some(0));
+    assert_eq!(context.can_delegate, Some(false));
+
+    // Without a named tool, delegation ability is not asserted.
+    let context: NativeContextResponse = fixture
+        .ok(
+            fixture.parent.id,
+            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            serde_json::json!({}),
+        )
+        .await;
+    assert_eq!(context.can_delegate, None);
+    assert_eq!(context.remaining_depth, None);
     drop(fixture);
 }
