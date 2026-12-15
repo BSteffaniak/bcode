@@ -1191,6 +1191,10 @@ through the host's optional judgement service as progress monitoring, so the
 
 `loop.judge` is an ordinary plugin step, so any definition can use it after its own evaluator.
 
+Outside workflows, the loop plugin's [continuation gate](continuation-gate.md) applies the same
+judging rules to coordinator sessions: when a coordinator ends a turn while requested work remains
+actionable, it starts a bounded, attributed continuation turn.
+
 ## Extending workflows with plugins
 
 Plugins add step kinds, trigger kinds, script runtimes and templates through four versioned

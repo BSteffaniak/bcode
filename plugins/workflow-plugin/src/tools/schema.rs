@@ -63,7 +63,7 @@ fn spawn_task_schema() -> Value {
     agent.insert("kind".into(), json!({"const": "agent"}));
     agent.insert(
         "input".into(),
-        json!({"description": "Input passed to the sub-agent."}),
+        any_value_schema("Input passed to the sub-agent."),
     );
     agent.insert("timeout_ms".into(), timeout_schema());
     let mut map_agent = agent_properties();
@@ -82,8 +82,8 @@ fn spawn_task_schema() -> Value {
                     "key": key_schema(),
                     "kind": {"const": "call"},
                     "workflow": {"type": "string", "description": "Catalog workflow name."},
-                    "input": {"description": "Run input."},
-                    "params": {"description": "Run parameters."},
+                    "input": any_value_schema("Run input."),
+                    "params": any_value_schema("Run parameters."),
                     "timeout_ms": timeout_schema(),
                 },
                 "required": ["key", "kind", "workflow"],
@@ -107,6 +107,27 @@ fn spawn_task_schema() -> Value {
                 "additionalProperties": false,
             },
         ]
+    })
+}
+
+/// A schema accepting any JSON value in which every subschema declares its type.
+///
+/// Providers whose strict dialects require typed subschemas reject untyped ("any value")
+/// properties. This union names each JSON type explicitly, so it accepts exactly what an
+/// unconstrained schema accepts, while its open object branch keeps strict dialects from
+/// closing it into a narrower wire schema: they send the tool non-strict instead.
+fn any_value_schema(description: &str) -> Value {
+    let element = json!({"type": ["object", "array", "string", "number", "boolean", "null"]});
+    json!({
+        "description": description,
+        "anyOf": [
+            {"type": "object", "additionalProperties": element},
+            {"type": "array", "items": element},
+            {"type": "string"},
+            {"type": "number"},
+            {"type": "boolean"},
+            {"type": "null"},
+        ],
     })
 }
 
@@ -138,8 +159,8 @@ pub fn input_schema(tool: &str) -> Value {
             "properties": {
                 "workflow": {"type": "string", "description": "Catalog workflow name (`<package>/<export>` for a package export)."},
                 "definition": {"type": "object", "description": "Inline workflow definition, instead of `workflow`."},
-                "input": {"description": "Run input."},
-                "params": {"description": "Definition parameters."},
+                "input": any_value_schema("Run input."),
+                "params": any_value_schema("Definition parameters."),
                 "wait": {"type": "boolean", "description": "Wait for the run to end (default false)."},
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "Longest wait, in milliseconds."},
                 "idempotency_key": {"type": "string", "description": "Starting again with the same key returns the same run."},
@@ -197,11 +218,126 @@ pub fn input_schema(tool: &str) -> Value {
                 "step": {"type": "string", "description": "The waiting step's key."},
                 "task": {"type": "string", "description": "The waiting task (t<N>), instead of `step`."},
                 "signal": {"type": "string", "minLength": 1, "description": "The signal name, or name/key."},
-                "value": {"description": "The signal value."},
+                "value": any_value_schema("The signal value."),
             },
             "required": ["signal"],
             "additionalProperties": false,
         }),
         _ => json!({"type": "object"}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{CONTEXT, EDIT_PLAN, RUN, SIGNAL, SPAWN, any_value_schema, input_schema};
+
+    /// Every subschema reachable through properties, items, unions and map values
+    /// constrains its type, as strict provider dialects require.
+    fn assert_typed(schema: &Value, path: &str) {
+        let Some(object) = schema.as_object() else {
+            panic!("{path}: subschema is not an object");
+        };
+        assert!(
+            ["type", "enum", "const", "anyOf", "oneOf", "$ref"]
+                .iter()
+                .any(|keyword| object.contains_key(*keyword)),
+            "{path}: subschema declares no type"
+        );
+        if let Some(properties) = object.get("properties").and_then(Value::as_object) {
+            for (name, property) in properties {
+                assert_typed(property, &format!("{path}/properties/{name}"));
+            }
+        }
+        for keyword in ["items", "additionalProperties"] {
+            if let Some(nested) = object.get(keyword).filter(|value| value.is_object()) {
+                assert_typed(nested, &format!("{path}/{keyword}"));
+            }
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            for (index, branch) in object
+                .get(keyword)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .enumerate()
+            {
+                assert_typed(branch, &format!("{path}/{keyword}/{index}"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_tool_input_subschema_declares_a_type() {
+        for tool in [RUN, SPAWN, EDIT_PLAN, CONTEXT, SIGNAL] {
+            assert_typed(&input_schema(tool), tool);
+        }
+    }
+
+    fn type_names(schema: &Value) -> Vec<&str> {
+        match schema.get("type") {
+            Some(Value::String(name)) => vec![name.as_str()],
+            Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn json_type(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    /// Whether `schema` (a type, a type list or an `anyOf` of those) admits `value`, including
+    /// the elements of arrays and the values of objects.
+    fn admits(schema: &Value, value: &Value) -> bool {
+        if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
+            return branches.iter().any(|branch| admits(branch, value));
+        }
+        if !type_names(schema).contains(&json_type(value)) {
+            return false;
+        }
+        match value {
+            Value::Array(items) => schema
+                .get("items")
+                .is_none_or(|items_schema| items.iter().all(|item| admits(items_schema, item))),
+            Value::Object(fields) => schema
+                .get("additionalProperties")
+                .filter(|nested| nested.is_object())
+                .is_none_or(|nested| fields.values().all(|field| admits(nested, field))),
+            _ => true,
+        }
+    }
+
+    #[test]
+    fn any_value_schema_admits_every_json_value_an_untyped_schema_did() {
+        let schema = any_value_schema("Run input.");
+        for value in [
+            json!(null),
+            json!(true),
+            json!(3),
+            json!(2.5),
+            json!("text"),
+            json!([1, "two", null, {"three": [3]}]),
+            json!({"nested": {"list": [1, 2], "flag": false}, "none": null}),
+            json!([]),
+            json!({}),
+        ] {
+            assert!(admits(&schema, &value), "{value} must stay accepted");
+        }
+        let run = input_schema(RUN);
+        for property in ["input", "params"] {
+            assert_eq!(run["properties"][property]["anyOf"], schema["anyOf"]);
+        }
+        assert_eq!(
+            input_schema(SIGNAL)["properties"]["value"]["anyOf"],
+            schema["anyOf"]
+        );
     }
 }
