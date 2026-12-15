@@ -243,3 +243,75 @@ fn manual_pool_and_account_only_never_mint_receipts() {
     account.model.auth_pool = None;
     assert!(mint(&account).is_none());
 }
+
+#[test]
+fn member_without_credentials_fails_over_and_is_retried_next_request() {
+    let mut config = config(true);
+    config.model.auth_profile = None;
+    let pool = config.auth.pools.get_mut("chosen").unwrap();
+    pool.profiles = vec!["signed-out".into(), "primary".into()];
+    let mut signed_out = config.auth.profiles["primary"].clone();
+    signed_out.settings.clear();
+    config.auth.profiles.insert("signed-out".into(), signed_out);
+    let receipt = mint(&config).expect("marked pool authorizes native membership");
+    let runtime = bcode_config::RuntimeAuthSubscriptions::default();
+    let mut cache = State::default();
+    let context = bcode_model::ProviderRequestContext::default();
+    let without = |name: &str, _: &AuthProfileConfig| {
+        if name == "signed-out" {
+            bcode_provider_auth::ResolvedProviderAuth {
+                auth: bcode_model::ProviderAuthContext::default(),
+                env: BTreeMap::new(),
+            }
+        } else {
+            material(name)
+        }
+    };
+    let first = refresh_snapshot(&config, &runtime, &receipt, &mut cache, &context, without)
+        .expect("a later member with credentials serves the request");
+    assert_eq!(names(&first), ["primary"]);
+    assert_eq!(first.auth_profile.as_deref(), Some("primary"));
+
+    let mut reads = Vec::new();
+    let next = refresh_snapshot(
+        &config,
+        &runtime,
+        &receipt,
+        &mut cache,
+        &context,
+        |name, _| {
+            reads.push(name.to_owned());
+            material(name)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        reads,
+        ["signed-out"],
+        "only the skipped member is read again"
+    );
+    assert_eq!(names(&next), ["signed-out", "primary"]);
+}
+
+#[test]
+fn pool_with_no_usable_member_names_the_missing_profiles() {
+    let mut config = config(true);
+    config.model.auth_profile = None;
+    let receipt = mint(&config).expect("marked pool authorizes native membership");
+    let error = refresh_snapshot(
+        &config,
+        &bcode_config::RuntimeAuthSubscriptions::default(),
+        &receipt,
+        &mut State::default(),
+        &bcode_model::ProviderRequestContext::default(),
+        |_, _| bcode_provider_auth::ResolvedProviderAuth {
+            auth: bcode_model::ProviderAuthContext::default(),
+            env: BTreeMap::new(),
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("auth pool `chosen`"), "{error}");
+    assert!(error.contains("`primary`"), "{error}");
+    assert!(error.contains("bcode auth pool status chosen"), "{error}");
+}

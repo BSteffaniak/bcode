@@ -54,8 +54,10 @@ pub enum ModelRequestTargetError {
     #[error("model provider has no usable models")]
     NoUsableModel,
     /// Managed membership or credential ownership could not be verified.
-    #[error("managed default authentication unavailable")]
-    ManagedAuthentication,
+    ///
+    /// The reason is secret-safe: it names pools and profiles, never credential material.
+    #[error("managed default authentication unavailable: {0}")]
+    ManagedAuthentication(String),
     /// An account-bound selection has no verified caller configuration to route with.
     #[error(
         "the selected account has not been authorized by a turn in this session; send a message to authorize it"

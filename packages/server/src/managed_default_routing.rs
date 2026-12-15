@@ -31,8 +31,22 @@ pub async fn invalidate_account(state: &ServerState, profile: &str) {
     cache.active = true;
 }
 
-const fn unavailable() -> ModelRequestTargetError {
-    ModelRequestTargetError::ManagedAuthentication
+fn unavailable(reason: impl Into<String>) -> ModelRequestTargetError {
+    ModelRequestTargetError::ManagedAuthentication(reason.into())
+}
+
+/// No member has usable credentials: name each one and how to repair the pool.
+fn no_usable_member(pool: &str, skipped: &[String]) -> ModelRequestTargetError {
+    let members = skipped
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    unavailable(format!(
+        "no profile in auth pool `{pool}` has a usable credential (missing: {members}). Sign \
+         one in again, or add a working profile to the pool; check with `bcode auth pool \
+         status {pool}`"
+    ))
 }
 
 /// Snapshot membership once, retaining credential bytes for accounts already materialized.
@@ -63,7 +77,8 @@ pub async fn refresh(
         return Ok(context.clone());
     };
     drop(cache);
-    let runtime = bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| unavailable())?;
+    let runtime = bcode_config::try_load_runtime_auth_subscriptions()
+        .map_err(|_| unavailable("the runtime auth-pool state could not be read"))?;
     let mut cache = state.managed_default_routing.lock().await;
     let refreshed = refresh_snapshot(
         config,
@@ -88,20 +103,28 @@ fn refresh_snapshot(
         &bcode_config::AuthProfileConfig,
     ) -> bcode_provider_auth::ResolvedProviderAuth,
 ) -> Result<bcode_model::ProviderRequestContext, ModelRequestTargetError> {
-    let membership =
-        refresh_managed_default(config, runtime, receipt).map_err(|_| unavailable())?;
+    let membership = refresh_managed_default(config, runtime, receipt).map_err(|_| {
+        unavailable(
+            "the managed auth-pool membership could not be read; check `bcode auth pool list`",
+        )
+    })?;
     let Some(membership) = membership else {
         // Never revive a removed managed pool's old credentials or fall back to ambient auth.
         cache.live.clear();
         return if cache.active {
-            Err(unavailable())
+            Err(unavailable(
+                "the managed auth pool was removed after this daemon started using it; restart the daemon",
+            ))
         } else {
             Ok(context.clone())
         };
     };
     if membership.profiles.is_empty() {
         cache.live.clear();
-        return Err(unavailable());
+        return Err(unavailable(format!(
+            "auth pool `{}` has no member profiles; check `bcode auth pool status {}`",
+            membership.pool, membership.pool
+        )));
     }
     let initial = seed_candidates(
         config,
@@ -118,7 +141,10 @@ fn refresh_snapshot(
     {
         // Reusing a removed name may denote a different account generation. Profile-keyed
         // continuation cannot prove compatibility; require a fresh daemon snapshot instead.
-        return Err(unavailable());
+        return Err(unavailable(format!(
+            "a profile of auth pool `{}` was removed and re-added since this daemon loaded it; restart the daemon",
+            membership.pool
+        )));
     }
     if cache.candidates.len()
         + membership
@@ -128,11 +154,18 @@ fn refresh_snapshot(
             .count()
         > 256
     {
-        return Err(unavailable());
+        return Err(unavailable(format!(
+            "auth pool `{}` has more than 256 profiles",
+            membership.pool
+        )));
     }
-    let candidates = snapshot_candidates(&membership.profiles, &initial, |name| {
-        let resolved =
-            resolve_managed_member(config, runtime, receipt, name).map_err(|_| unavailable())?;
+    let (candidates, skipped) = snapshot_candidates(&membership.profiles, &initial, |name| {
+        let resolved = resolve_managed_member(config, runtime, receipt, name).map_err(|_| {
+            unavailable(format!(
+                "profile `{name}` of auth pool `{}` could not be resolved; check `bcode auth pool status {}`",
+                membership.pool, membership.pool
+            ))
+        })?;
         let material = materialize(name, &resolved.profile);
         if material
             .auth
@@ -145,13 +178,15 @@ fn refresh_snapshot(
                 .iter()
                 .any(|diagnostic| diagnostic.severity != "info")
         {
-            return Err(unavailable());
+            // Pool order is failover order: a member without usable credentials is skipped,
+            // and is tried again on the next request so signing it back in takes effect.
+            return Ok(None);
         }
-        Ok(bcode_model::ProviderAuthCandidate {
+        Ok(Some(bcode_model::ProviderAuthCandidate {
             profile: Some(name.to_owned()),
             auth: material.auth,
             env: material.env,
-        })
+        }))
     })?;
     let mut fresh = context.clone();
     fresh.auth_pool_routing =
@@ -162,7 +197,9 @@ fn refresh_snapshot(
         .iter()
         .filter_map(|name| candidates.get(name).cloned())
         .collect();
-    let selected = fresh.auth_candidates.first().ok_or_else(unavailable)?;
+    let selected = fresh.auth_candidates.first().ok_or_else(|| {
+        no_usable_member(fresh.auth_pool.as_deref().unwrap_or_default(), &skipped)
+    })?;
     fresh.auth_profile.clone_from(&selected.profile);
     fresh.auth = Some(selected.auth.clone());
     fresh.env.clone_from(&selected.env);
@@ -202,11 +239,17 @@ fn seed_candidates(
         if !names.contains(name) {
             continue;
         }
-        resolve_managed_member(config, runtime, receipt, name).map_err(|_| unavailable())?;
+        resolve_managed_member(config, runtime, receipt, name).map_err(|_| {
+            unavailable(format!(
+                "profile `{name}` is not a member of the managed auth pool"
+            ))
+        })?;
         if let Some(previous) = initial.get(name)
             && previous != &candidate
         {
-            return Err(unavailable());
+            return Err(unavailable(format!(
+                "profile `{name}` was supplied with conflicting credentials"
+            )));
         }
         initial.insert(name.clone(), candidate);
     }
@@ -234,9 +277,13 @@ pub async fn status_profile(
     let Some(receipt) = discover_receipt(state, config, &original, provider).await? else {
         return Ok(selection.provider_context.auth_profile.clone());
     };
-    let runtime = bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| unavailable())?;
-    let membership =
-        refresh_managed_default(config, &runtime, &receipt).map_err(|_| unavailable())?;
+    let runtime = bcode_config::try_load_runtime_auth_subscriptions()
+        .map_err(|_| unavailable("the runtime auth-pool state could not be read"))?;
+    let membership = refresh_managed_default(config, &runtime, &receipt).map_err(|_| {
+        unavailable(
+            "the managed auth-pool membership could not be read; check `bcode auth pool list`",
+        )
+    })?;
     Ok(membership.and_then(|membership| membership.profiles.into_iter().next()))
 }
 
@@ -250,7 +297,7 @@ async fn discover_receipt(
     // explicit choice of credential, possibly for a different auth provider owned by the same
     // plugin. Managed pools must never replace it.
     if bcode_provider_auth::startup::selected_environment_for_selection(config, original)
-        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable("the remembered startup model selection could not be read; rerun `bcode` to choose a model"))?
         .is_some()
     {
         return Ok(None);
@@ -271,7 +318,8 @@ async fn discover_receipt(
         .as_ref()
         .is_some_and(|pool| !config.auth.pools.contains_key(pool))
     {
-        bcode_config::try_load_runtime_auth_subscriptions().map_err(|_| unavailable())?
+        bcode_config::try_load_runtime_auth_subscriptions()
+            .map_err(|_| unavailable("the runtime auth-pool state could not be read"))?
     } else {
         bcode_config::RuntimeAuthSubscriptions::default()
     };
@@ -302,7 +350,12 @@ async fn discover_receipt(
             {
                 continue;
             }
-            Err(_) => return Err(unavailable()),
+            Err(_) => {
+                return Err(unavailable(format!(
+                    "the `{}` plugin could not report auth-pool compatibility",
+                    registered.plugin_id
+                )));
+            }
         };
         let minted = mint_managed_default_with_runtime(
             config,
@@ -317,11 +370,13 @@ async fn discover_receipt(
             &registered.plugin_id,
             &compatibility,
         )
-        .map_err(|_| unavailable())?;
+        .map_err(|_| unavailable(format!("the selected model's auth pool conflicts with the managed pool for `{}`; check `bcode auth pool list`", registered.contribution.provider_id)))?;
         if let Some(minted) = minted
             && receipt.replace(minted).is_some()
         {
-            return Err(unavailable());
+            return Err(unavailable(format!(
+                "more than one managed auth pool matches plugin `{provider}`; check `bcode auth pool list`"
+            )));
         }
     }
     Ok(receipt)
@@ -341,24 +396,45 @@ const fn native_intent(
 fn snapshot_candidates(
     names: &[String],
     previous: &BTreeMap<String, bcode_model::ProviderAuthCandidate>,
-    mut resolve: impl FnMut(&str) -> Result<bcode_model::ProviderAuthCandidate, ModelRequestTargetError>,
-) -> Result<BTreeMap<String, bcode_model::ProviderAuthCandidate>, ModelRequestTargetError> {
+    mut resolve: impl FnMut(
+        &str,
+    ) -> Result<
+        Option<bcode_model::ProviderAuthCandidate>,
+        ModelRequestTargetError,
+    >,
+) -> Result<CandidateSnapshot, ModelRequestTargetError> {
     let mut snapshot = BTreeMap::new();
+    let mut skipped = Vec::new();
     for name in names {
-        if snapshot.contains_key(name) {
-            return Err(unavailable());
+        if skipped.contains(name) || snapshot.contains_key(name) {
+            return Err(unavailable(format!(
+                "auth pool profile `{name}` is listed twice"
+            )));
         }
-        let candidate = match previous.get(name) {
-            Some(candidate) => candidate.clone(),
-            None => resolve(name)?,
+        let candidate = if let Some(candidate) = previous.get(name) {
+            candidate.clone()
+        } else {
+            let Some(candidate) = resolve(name)? else {
+                skipped.push(name.clone());
+                continue;
+            };
+            candidate
         };
         if candidate.profile.as_deref() != Some(name.as_str()) {
-            return Err(unavailable());
+            return Err(unavailable(format!(
+                "auth pool profile `{name}` resolved to a different profile"
+            )));
         }
         snapshot.insert(name.clone(), candidate);
     }
-    Ok(snapshot)
+    Ok((snapshot, skipped))
 }
+
+/// Loaded members by name, and the members skipped for lacking usable credentials, in order.
+type CandidateSnapshot = (
+    BTreeMap<String, bcode_model::ProviderAuthCandidate>,
+    Vec<String>,
+);
 
 #[cfg(test)]
 mod integration_tests;
@@ -395,9 +471,10 @@ mod tests {
         let mut reads = Vec::new();
         let refreshed = snapshot_candidates(&["b".into(), "a".into()], &old, |name| {
             reads.push(name.to_owned());
-            Ok(candidate(name, "new"))
+            Ok(Some(candidate(name, "new")))
         })
-        .unwrap();
+        .unwrap()
+        .0;
         assert_eq!(reads, ["b"]);
         assert_eq!(refreshed["a"], old["a"]);
         assert_eq!(refreshed["b"], candidate("b", "new"));
@@ -409,7 +486,8 @@ mod tests {
             ("a".to_owned(), candidate("a", "a")),
             ("b".to_owned(), candidate("b", "b")),
         ]);
-        let refreshed = snapshot_candidates(&["b".into()], &old, |_| panic!("no reads")).unwrap();
+        let (refreshed, _) =
+            snapshot_candidates(&["b".into()], &old, |_| panic!("no reads")).unwrap();
         assert_eq!(refreshed.len(), 1);
         assert!(!refreshed.contains_key("a"));
     }
@@ -418,13 +496,39 @@ mod tests {
     fn failed_addition_never_publishes_partial_membership() {
         let old = BTreeMap::from([("a".to_owned(), candidate("a", "original"))]);
         assert!(
-            snapshot_candidates(&["a".into(), "b".into()], &old, |_| Err(unavailable())).is_err()
+            snapshot_candidates(&["a".into(), "b".into()], &old, |_| Err(unavailable(
+                "test"
+            )))
+            .is_err()
         );
         assert_eq!(old["a"], candidate("a", "original"));
         assert!(
             snapshot_candidates(&["a".into(), "a".into()], &old, |_| panic!("no reads")).is_err()
         );
-        assert!(snapshot_candidates(&["b".into()], &old, |_| Ok(candidate("other", "x"))).is_err());
+        assert!(
+            snapshot_candidates(&["b".into()], &old, |_| Ok(Some(candidate("other", "x"))))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn members_without_credentials_are_skipped_in_failover_order() {
+        let (snapshot, skipped) = snapshot_candidates(
+            &["missing".into(), "working".into()],
+            &BTreeMap::new(),
+            |name| Ok((name == "working").then(|| candidate(name, "token"))),
+        )
+        .unwrap();
+        assert_eq!(skipped, ["missing"]);
+        assert_eq!(snapshot.keys().collect::<Vec<_>>(), ["working"]);
+        assert!(
+            snapshot_candidates(
+                &["missing".into(), "missing".into()],
+                &BTreeMap::new(),
+                |_| { Ok(None) }
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]
