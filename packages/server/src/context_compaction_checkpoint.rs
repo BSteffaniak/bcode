@@ -966,6 +966,19 @@ impl LocalCheckpoint {
             || (self.next_chunk < self.manifest.len() && self.verify_restart_allowance().is_err())
     }
 
+    /// Blocked only because the latest provider dispatch failed with a settled, normalized
+    /// pre-output provider failure (credentials, outage, overload). Unresolved requests,
+    /// cancellation, transport loss, retired formats and consistency failures are excluded and
+    /// still require explicit recovery.
+    pub(super) fn blocked_by_settled_provider_failure(&self) -> bool {
+        self.admission_blocked()
+            && !self.needs_upgrade()
+            && self
+                .request_state
+                .as_ref()
+                .is_some_and(super::retry::RequestState::blocked_by_settled_provider_failure)
+    }
+
     pub(super) async fn reserve_provider_retry(
         &mut self,
         state: &ServerState,
@@ -1427,42 +1440,34 @@ pub(super) async fn prepare_recovery(
     if !page.compatibility_issues.is_empty() {
         return Ok(result);
     }
-    let Some(tail_sequence) = page.events.last().map(|event| event.sequence) else {
+    let Some(tail) = page.events.last() else {
         return Ok(result);
     };
-    let events = recovery_events(
-        state,
-        request.session_id,
-        request
-            .expected_checkpoint_sequence
-            .saturating_sub(511)
-            .max(1),
-        tail_sequence,
-    )
-    .await?;
-    if events.last().map(|event| event.sequence) != Some(tail_sequence) {
+    let terminal_sequence = request.expected_terminal_sequence;
+    if terminal_sequence <= request.expected_checkpoint_sequence
+        || tail.sequence < terminal_sequence
+    {
         return Ok(result);
     }
-    let Some(last) = events
-        .iter()
-        .find(|event| event.sequence == request.expected_terminal_sequence)
+    let Ok(mut terminal_events) = recovery_events(
+        state,
+        request.session_id,
+        request.expected_terminal_sequence,
+        request.expected_terminal_sequence,
+    )
+    .await
     else {
         return Ok(result);
     };
+    let Some(last) = terminal_events.pop() else {
+        return Ok(result);
+    };
     let terminal =
-        bcode_session::compaction_event_identity(last).map_err(|_| invalid_checkpoint())?;
+        bcode_session::compaction_event_identity(&last).map_err(|_| invalid_checkpoint())?;
     result.terminal = Some(SessionCompactionRestartMarker {
         sequence: terminal.sequence,
         sha256: terminal.sha256.clone(),
     });
-    let Some(start) = events.iter().position(|event| {
-        event.sequence < request.expected_checkpoint_sequence
-            && matches!(&event.kind,
-            SessionEventKind::TraceEvent { trace }
-                if trace.phase == SessionTracePhase::ContextCompactionStarted)
-    }) else {
-        return Ok(result);
-    };
     let history = state
         .sessions
         .activated_conversation_snapshot(request.session_id)
@@ -1481,6 +1486,7 @@ pub(super) async fn prepare_recovery(
         .map(bcode_session::compaction_event_identity)
         .transpose()
         .map_err(|_| invalid_checkpoint())?;
+    let tail = bcode_session::compaction_event_identity(tail).map_err(|_| invalid_checkpoint())?;
     let candidate = SessionCompactionRestartRequest {
         version: request.version,
         session_id: request.session_id,
@@ -1489,15 +1495,10 @@ pub(super) async fn prepare_recovery(
         expected_checkpoint_sequence: request.expected_checkpoint_sequence,
         expected_terminal_sequence: request.expected_terminal_sequence,
         expected_terminal_sha256: terminal.sha256,
-        expected_tail_marker: events
-            .last()
-            .map(bcode_session::compaction_event_identity)
-            .transpose()
-            .map_err(|_| invalid_checkpoint())?
-            .map(|identity| SessionCompactionRestartMarker {
-                sequence: identity.sequence,
-                sha256: identity.sha256,
-            }),
+        expected_tail_marker: Some(SessionCompactionRestartMarker {
+            sequence: tail.sequence,
+            sha256: tail.sha256,
+        }),
         expected_prior_marker: marker.map(|identity| SessionCompactionRestartMarker {
             sequence: identity.sequence,
             sha256: identity.sha256,
@@ -1508,13 +1509,14 @@ pub(super) async fn prepare_recovery(
         result.blocker = Some(Blocker::CheckpointChanged);
         return Ok(result);
     }
-    let evidence = &events[start..];
-    if select_restart_failure_proof(&candidate, evidence).is_err() {
-        result.blocker = Some(restart_failure_blocker(&candidate, evidence));
-        return Ok(result);
+    match restart_failure_evidence(state, &candidate).await {
+        Ok(Ok(_)) => {
+            result.blocker = None;
+            result.restart = Some(candidate);
+        }
+        Ok(Err(blocker)) => result.blocker = Some(blocker),
+        Err(_) => {}
     }
-    result.blocker = None;
-    result.restart = Some(candidate);
     Ok(result)
 }
 
@@ -1526,35 +1528,299 @@ pub(super) struct RestartFailureProof {
 }
 
 /// Explicit maintenance evidence read, paginated with aggregate event/byte bounds.
-/// `start_sequence` selects the operation's Started trace; `finished_sequence` selects its
-/// complete rejection. This never upgrades or rewrites the retained checkpoint.
+/// This never upgrades or rewrites the retained checkpoint.
 pub(super) async fn read_restart_failure_proof(
     state: &ServerState,
     request: &bcode_session_models::SessionCompactionRestartRequest,
-    start_sequence: u64,
-    finished_sequence: u64,
 ) -> Result<RestartFailureProof, CompactionError> {
+    restart_failure_evidence(state, request)
+        .await?
+        .map_err(|_| invalid_checkpoint())
+}
+
+/// Spans up to this many events are read as one contiguous window (the original contract).
+const CONTIGUOUS_RESTART_EVENTS: u64 = 2_048;
+/// Maximum events scanned forward from a checkpoint for that operation's own terminal.
+const OPERATION_TERMINAL_SCAN_EVENTS: u64 = 4_096;
+
+/// Collect bounded canonical failure evidence for one exact restart selection.
+///
+/// Short spans keep the original contiguous contract. A fully settled (version-1) selection
+/// whose checkpoint is older than that window is proven from two bounded segments instead of a
+/// replay of everything since: the operation's own window, from a Started trace before its
+/// checkpoint through its first complete rejection, and the selected re-attempt rejection of
+/// the same operation. Intervening ordinary conversation is not read and confers no settlement;
+/// the checkpoint generation, prior marker, source and tail remain fenced atomically by the
+/// session transaction. Version-2 abandonment keeps the strict contiguous contract.
+pub(super) async fn restart_failure_evidence(
+    state: &ServerState,
+    request: &bcode_session_models::SessionCompactionRestartRequest,
+) -> Result<
+    Result<RestartFailureProof, bcode_session_models::SessionCompactionRecoveryBlocker>,
+    CompactionError,
+> {
+    use bcode_session_models::SessionCompactionRecoveryBlocker as Blocker;
     request.validate().map_err(|_| invalid_checkpoint())?;
-    let length = finished_sequence
-        .checked_sub(start_sequence)
-        .and_then(|value| value.checked_add(1))
+    let session_id = request.session_id;
+    let checkpoint = request.expected_checkpoint_sequence;
+    let terminal = request.expected_terminal_sequence;
+    let start = checkpoint.saturating_sub(511).max(1);
+    let tail = request
+        .expected_tail_marker
+        .as_ref()
+        .map_or(terminal, |tail| tail.sequence);
+    if terminal <= checkpoint || tail < terminal {
+        return Err(invalid_checkpoint());
+    }
+    let span = tail - start;
+    let mut blocker = Blocker::EvidenceUnavailable;
+    if span < (RECOVERY_MAX_EVENTS as u64)
+        && (span < CONTIGUOUS_RESTART_EVENTS || request.version != 1)
+        && let Ok(events) = recovery_events(state, session_id, start, tail).await
+    {
+        match select_restart_failure_proof(request, &events) {
+            Ok(proof) => return Ok(Ok(proof)),
+            Err(_) => blocker = restart_failure_blocker(request, &events),
+        }
+    }
+    if request.version != 1 {
+        return Ok(Err(blocker));
+    }
+    let Some(operation_terminal) =
+        find_operation_terminal(state, session_id, checkpoint, terminal).await
+    else {
+        return Ok(Err(blocker));
+    };
+    let Ok(operation) = recovery_events(state, session_id, start, operation_terminal).await else {
+        return Ok(Err(blocker));
+    };
+    let reattempt = if operation_terminal == terminal {
+        Vec::new()
+    } else {
+        let from = terminal
+            .saturating_sub(511)
+            .max(operation_terminal.saturating_add(1));
+        let Ok(events) = recovery_events(state, session_id, from, terminal).await else {
+            return Ok(Err(blocker));
+        };
+        events
+    };
+    let tail_event = if tail == terminal {
+        None
+    } else {
+        let Ok(mut events) = recovery_events(state, session_id, tail, tail).await else {
+            return Ok(Err(blocker));
+        };
+        events.pop()
+    };
+    let proof = select_segmented_restart_failure_proof(
+        request,
+        &operation,
+        &reattempt,
+        tail_event.as_ref(),
+    );
+    Ok(proof.map_err(|_| {
+        operation_request(request, &operation)
+            .map_or(Blocker::UnsupportedFailure, |operation_request| {
+                restart_failure_blocker(&operation_request, &operation)
+            })
+    }))
+}
+
+fn failed_compaction_finished(event: &bcode_session_models::SessionEvent) -> Option<&str> {
+    let SessionEventKind::TraceEvent { trace } = &event.kind else {
+        return None;
+    };
+    if trace.phase != SessionTracePhase::ContextCompactionFinished {
+        return None;
+    }
+    match &trace.payload {
+        SessionTracePayload::ContextCompaction {
+            reason,
+            compacted: false,
+            message: Some(message),
+            ..
+        } if reason == "compaction_finished"
+            && message.starts_with("context compaction failed:") =>
+        {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// Bounded forward scan from a checkpoint for the first complete rejection that closes the
+/// activation which saved it. Read failures are reported as unavailable evidence.
+pub(super) async fn find_operation_terminal(
+    state: &ServerState,
+    session_id: SessionId,
+    checkpoint_sequence: u64,
+    limit_sequence: u64,
+) -> Option<u64> {
+    let last =
+        limit_sequence.min(checkpoint_sequence.saturating_add(OPERATION_TERMINAL_SCAN_EVENTS));
+    let mut cursor = checkpoint_sequence.checked_add(1)?;
+    while cursor <= last {
+        let page_end = last.min(cursor.saturating_add(127));
+        let page = recovery_events(state, session_id, cursor, page_end)
+            .await
+            .ok()?;
+        if let Some(event) = page
+            .iter()
+            .find(|event| failed_compaction_finished(event).is_some())
+        {
+            return Some(event.sequence);
+        }
+        cursor = page_end.checked_add(1)?;
+    }
+    None
+}
+
+/// The same selection, retargeted at the operation's own terminal with that terminal as tail.
+fn operation_request(
+    request: &bcode_session_models::SessionCompactionRestartRequest,
+    operation: &[bcode_session_models::SessionEvent],
+) -> Option<bcode_session_models::SessionCompactionRestartRequest> {
+    let identity = bcode_session::compaction_event_identity(operation.last()?).ok()?;
+    let mut operation_request = request.clone();
+    operation_request.expected_terminal_sequence = identity.sequence;
+    operation_request.expected_terminal_sha256 = identity.sha256;
+    operation_request.expected_tail_marker = None;
+    Some(operation_request)
+}
+
+/// Validate a version-1 proof from the operation window and an optional later re-attempt.
+fn select_segmented_restart_failure_proof(
+    request: &bcode_session_models::SessionCompactionRestartRequest,
+    operation: &[bcode_session_models::SessionEvent],
+    reattempt: &[bcode_session_models::SessionEvent],
+    tail: Option<&bcode_session_models::SessionEvent>,
+) -> Result<RestartFailureProof, CompactionError> {
+    if request.version != 1 {
+        return Err(invalid_checkpoint());
+    }
+    let operation_request = operation_request(request, operation).ok_or_else(invalid_checkpoint)?;
+    // Every reservation must be settled inside the operation's own window.
+    let mut proof = select_restart_failure_proof(&operation_request, operation)?;
+    let operation_message = operation
+        .last()
+        .and_then(failed_compaction_finished)
         .ok_or_else(invalid_checkpoint)?;
-    if length > RECOVERY_MAX_EVENTS as u64
-        || start_sequence >= request.expected_checkpoint_sequence
-        || finished_sequence != request.expected_terminal_sequence
-        || finished_sequence <= request.expected_checkpoint_sequence
+    if reattempt.is_empty() {
+        if operation_request.expected_terminal_sequence != request.expected_terminal_sequence
+            || operation_request.expected_terminal_sha256 != request.expected_terminal_sha256
+        {
+            return Err(invalid_checkpoint());
+        }
+    } else {
+        validate_reattempt(request, reattempt, operation_message, &mut proof)?;
+    }
+    let terminal_sequence = request.expected_terminal_sequence;
+    match (tail, request.expected_tail_marker.as_ref()) {
+        (None, None) => {}
+        (None, Some(marker)) => {
+            if marker.sequence != terminal_sequence
+                || marker.sha256 != request.expected_terminal_sha256
+            {
+                return Err(invalid_checkpoint());
+            }
+        }
+        (Some(event), Some(marker)) => {
+            let identity = bcode_session::compaction_event_identity(event)
+                .map_err(|_| invalid_checkpoint())?;
+            if event.session_id != request.session_id
+                || identity.sequence <= terminal_sequence
+                || identity.sequence != marker.sequence
+                || identity.sha256 != marker.sha256
+            {
+                return Err(invalid_checkpoint());
+            }
+        }
+        (Some(_), None) => return Err(invalid_checkpoint()),
+    }
+    Ok(proof)
+}
+
+/// A later activation that re-admitted the same blocked operation and rejected it again
+/// without reserving, settling or publishing anything for it.
+fn validate_reattempt(
+    request: &bcode_session_models::SessionCompactionRestartRequest,
+    reattempt: &[bcode_session_models::SessionEvent],
+    operation_message: &str,
+    proof: &mut RestartFailureProof,
+) -> Result<(), CompactionError> {
+    let last = reattempt.last().ok_or_else(invalid_checkpoint)?;
+    let identity =
+        bcode_session::compaction_event_identity(last).map_err(|_| invalid_checkpoint())?;
+    if identity.sequence != request.expected_terminal_sequence
+        || identity.sha256 != request.expected_terminal_sha256
+        || reattempt
+            .iter()
+            .any(|event| event.session_id != request.session_id)
+        || reattempt
+            .windows(2)
+            .any(|pair| pair[0].sequence.checked_add(1) != Some(pair[1].sequence))
     {
         return Err(invalid_checkpoint());
     }
-    let tail_sequence = request
-        .expected_tail_marker
-        .as_ref()
-        .map_or(finished_sequence, |tail| tail.sequence);
-    if tail_sequence.saturating_sub(start_sequence) >= RECOVERY_MAX_EVENTS as u64 {
+    let started = reattempt
+        .iter()
+        .rposition(|event| matches!(&event.kind,
+            SessionEventKind::TraceEvent { trace } if trace.phase == SessionTracePhase::ContextCompactionStarted))
+        .ok_or_else(invalid_checkpoint)?;
+    let window = &reattempt[started..];
+    let (
+        SessionEventKind::TraceEvent { trace: opened },
+        SessionEventKind::TraceEvent { trace: closed },
+    ) = (&window[0].kind, &last.kind)
+    else {
+        return Err(invalid_checkpoint());
+    };
+    let message = failed_compaction_finished(last).ok_or_else(invalid_checkpoint)?;
+    let blocked = format!(
+        "context compaction failed: {}",
+        CompactionError::OperationBlocked
+    );
+    if window.len() < 2
+        || opened.turn_id != closed.turn_id
+        || (message != blocked && message != operation_message)
+    {
         return Err(invalid_checkpoint());
     }
-    let events = recovery_events(state, request.session_id, start_sequence, tail_sequence).await?;
-    select_restart_failure_proof(request, &events)
+    let compaction_usage = format!("{}-compact-", request.session_id);
+    for event in &window[1..window.len() - 1] {
+        let operation_record =
+            bcode_session_models::CompactionSynthesisCheckpoint::from_event(event)
+                .map_err(|_| invalid_checkpoint())?
+                .is_some_and(|checkpoint| {
+                    checkpoint.operation_key == request.expected_operation_key
+                        || checkpoint.operation_key
+                            == restart_pointer_key(&request.expected_operation_key)
+                });
+        let nested = matches!(&event.kind, SessionEventKind::TraceEvent { trace }
+            if matches!(trace.phase, SessionTracePhase::ContextCompactionStarted
+                | SessionTracePhase::ContextCompactionFinished));
+        if operation_record
+            || nested
+            || matches!(
+                &event.kind,
+                SessionEventKind::ContextCompacted { .. }
+                    | SessionEventKind::ProviderContextCompacted { .. }
+            )
+            || matches!(&event.kind, SessionEventKind::ModelUsage { turn_id, .. }
+                if turn_id.starts_with(&compaction_usage))
+        {
+            return Err(invalid_checkpoint());
+        }
+    }
+    proof.events.extend(
+        window
+            .iter()
+            .map(bcode_session::compaction_event_identity)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid_checkpoint())?,
+    );
+    Ok(())
 }
 
 /// Select a complete proof within an already bounded canonical window, never scan backwards
@@ -2143,10 +2409,17 @@ pub(super) async fn prepare_restart_domain(
     failure: &RestartFailureProof,
     replacement: &LocalCheckpoint,
     source: (&CompactionPlan, &CompactionTranscript, &[String]),
+    fresh_selection: bool,
 ) -> Result<bcode_session::CompactionCheckpointRestart, CompactionError> {
     let (plan, transcript, chunks) = source;
-    let mut prepared =
-        prepare_restart(request, old, failure, replacement, plan, transcript, chunks)?;
+    let mut prepared = prepare_restart(
+        request,
+        old,
+        failure,
+        replacement,
+        (plan, transcript, chunks),
+        fresh_selection,
+    )?;
     if let Some(event) = state
         .sessions
         .session_compaction_checkpoint(
@@ -2195,26 +2468,31 @@ pub(super) async fn prepare_restart_domain(
 /// still requires the atomic domain comparison described by `PreparedRestart`.
 // Expansion is fresh synthesis, never a claim that partial carry covers new source.
 // Prove the old selection is an unchanged prefix before admitting the larger one.
+// `fresh_selection` admits the same proof for automatic provider-failure recovery, whose
+// replacement starts without any accepted carry.
 fn validates_legacy_expansion(
     old: &LocalCheckpoint,
     replacement: &LocalCheckpoint,
     plan: &CompactionPlan,
+    fresh_selection: bool,
 ) -> Result<bool, CompactionError> {
-    Ok(old.needs_upgrade()
-        && replacement.upgrade.is_none()
-        && replacement.boundary > old.boundary
-        && plan
-            .compactable_prefix
-            .iter()
-            .any(|event| event.sequence == old.boundary)
-        && source_digest(
-            &plan
+    Ok(
+        (old.needs_upgrade() || (fresh_selection && replacement.next_chunk == 0))
+            && replacement.upgrade.is_none()
+            && replacement.boundary > old.boundary
+            && plan
                 .compactable_prefix
                 .iter()
-                .filter(|event| event.sequence <= old.boundary)
-                .cloned()
-                .collect::<Vec<_>>(),
-        )? == old.source_digest)
+                .any(|event| event.sequence == old.boundary)
+            && source_digest(
+                &plan
+                    .compactable_prefix
+                    .iter()
+                    .filter(|event| event.sequence <= old.boundary)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )? == old.source_digest,
+    )
 }
 
 // Keep source identity, allowance, and replacement validation in one pre-publication proof.
@@ -2224,12 +2502,13 @@ pub(super) fn prepare_restart(
     old: &LocalCheckpoint,
     failure: &RestartFailureProof,
     replacement: &LocalCheckpoint,
-    plan: &CompactionPlan,
-    transcript: &CompactionTranscript,
-    chunks: &[String],
+    source: (&CompactionPlan, &CompactionTranscript, &[String]),
+    fresh_selection: bool,
 ) -> Result<PreparedRestart, CompactionError> {
+    let (plan, transcript, chunks) = source;
     request.validate().map_err(|_| invalid_checkpoint())?;
-    let expanded_legacy_source = validates_legacy_expansion(old, replacement, plan)?;
+    let expanded_legacy_source =
+        validates_legacy_expansion(old, replacement, plan, fresh_selection)?;
     let retained_prefix = request.version == 2
         && old.request_state.is_some()
         && replacement.next_chunk == old.next_chunk
@@ -2362,6 +2641,17 @@ pub(super) async fn load_resolved(
     session_id: SessionId,
     key: &str,
 ) -> Result<(String, Option<LocalCheckpoint>), CompactionError> {
+    load_resolved_with_depth(state, session_id, key)
+        .await
+        .map(|(key, checkpoint, _)| (key, checkpoint))
+}
+
+/// Like [`load_resolved`], also returning how many supersession pointers were followed.
+pub(super) async fn load_resolved_with_depth(
+    state: &ServerState,
+    session_id: SessionId,
+    key: &str,
+) -> Result<(String, Option<LocalCheckpoint>, usize), CompactionError> {
     let mut key = key.to_owned();
     let mut visited = BTreeSet::new();
     for _ in 0..=8 {
@@ -2385,7 +2675,7 @@ pub(super) async fn load_resolved(
         };
         let Some(event) = event else {
             if visited.len() == 1 {
-                return Ok((key, None));
+                return Ok((key, None, 0));
             }
             return Err(invalid_checkpoint());
         };
@@ -2404,7 +2694,7 @@ pub(super) async fn load_resolved(
         let Some(payload) = envelope.host_payload.as_deref() else {
             // A verified supersession chain may end at an explicitly retired replacement.
             // Absence is not retirement; missing linked records still fail above.
-            return Ok((key, None));
+            return Ok((key, None, visited.len() - 1));
         };
         if payload.len() > MAX_PAYLOAD {
             return Err(invalid_checkpoint());
@@ -2441,7 +2731,7 @@ pub(super) async fn load_resolved(
         }
         let mut checkpoint = LocalCheckpoint::decode(payload)?;
         checkpoint.checkpoint_sequence = event.sequence;
-        return Ok((key, Some(checkpoint)));
+        return Ok((key, Some(checkpoint), visited.len() - 1));
     }
     Err(invalid_checkpoint())
 }
@@ -2638,17 +2928,20 @@ mod tests {
             capacity_policy(),
         )
         .unwrap();
-        assert!(validates_legacy_expansion(&old, &replacement, &expanded).unwrap());
+        assert!(validates_legacy_expansion(&old, &replacement, &expanded, false).unwrap());
         let altered = vec![
             user(history[0].session_id, 1, "Altered instructions"),
             history[1].clone(),
         ];
         let altered = frozen_plan(&altered, 2000, 2).unwrap();
-        assert!(!validates_legacy_expansion(&old, &replacement, &altered).unwrap());
+        assert!(!validates_legacy_expansion(&old, &replacement, &altered, false).unwrap());
         old = LocalCheckpoint::create_with_policy(&plan, &transcript, &chunks, capacity_policy())
             .unwrap();
         old.packing_policy = "adaptive-complete-request-v1:policy-digest".into();
-        assert!(!validates_legacy_expansion(&old, &replacement, &expanded).unwrap());
+        assert!(!validates_legacy_expansion(&old, &replacement, &expanded, false).unwrap());
+        // Automatic provider-failure recovery may select fresh complete source, never carry.
+        assert!(validates_legacy_expansion(&old, &replacement, &expanded, true).unwrap());
+        assert!(!validates_legacy_expansion(&old, &replacement, &altered, true).unwrap());
     }
 
     #[test]
@@ -3266,9 +3559,8 @@ mod tests {
             &old,
             &failure,
             &replacement,
-            &plan,
-            &transcript,
-            &chunks,
+            (&plan, &transcript, &chunks),
+            false,
         )
         .unwrap();
         assert_eq!(old.encode().unwrap(), old_payload);
@@ -3302,9 +3594,8 @@ mod tests {
                 &old,
                 &failure,
                 &replacement,
-                &plan,
-                &transcript,
-                &chunks
+                (&plan, &transcript, &chunks),
+                false,
             )
             .is_err()
         );
@@ -3407,9 +3698,8 @@ mod tests {
             &old,
             &proof,
             &replacement,
-            &plan,
-            &transcript,
-            &chunks,
+            (&plan, &transcript, &chunks),
+            false,
         )
         .unwrap();
         let restarted = LocalCheckpoint::decode(&prepared.replacement_payload).unwrap();
@@ -4485,6 +4775,444 @@ mod tests {
             manual || (settled && !replacement)
         );
         drop(state);
+    }
+
+    struct ProviderBlockedFixture {
+        _root: tempfile::TempDir,
+        state: ServerState,
+        id: SessionId,
+        selection: SessionModelSelection,
+        key: String,
+        old: LocalCheckpoint,
+        old_payload: String,
+        terminal: u64,
+    }
+
+    const PROVIDER_PLANNING: CompactionPlanningPolicy = CompactionPlanningPolicy::Proactive {
+        keep_recent_tokens: 1,
+    };
+
+    /// A modern operation blocked by one dispatched request whose outcome is either a settled
+    /// credential failure or unresolved, followed by more ordinary conversation than the
+    /// recent-history window holds.
+    #[allow(clippy::too_many_lines)]
+    async fn provider_blocked_fixture(settled: bool) -> ProviderBlockedFixture {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = bcode_session::SessionManager::default();
+        let session = sessions
+            .create_session(None, root.path().to_owned())
+            .await
+            .unwrap();
+        let id = session.id;
+        drop(session);
+        for text in ["inspect only", "additional historical work", "continue"] {
+            sessions
+                .append_event(
+                    id,
+                    SessionEventKind::UserMessage {
+                        client_id: ClientId::new(),
+                        text: text.into(),
+                        admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            sessions
+                .append_event(
+                    id,
+                    SessionEventKind::AssistantMessage {
+                        text: "resolved historical detail; ".repeat(160),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let mut state = crate::tests::test_server_state_with_fake_provider(sessions);
+        state.startup_config.skills.enabled = false;
+        state.startup_config.invariants.enabled = false;
+        state.startup_config.system_prompt.mode = bcode_config::SystemPromptMode::Replace;
+        state.startup_config.system_prompt.text = Some("Test compaction.".into());
+        state.startup_config.model.compaction.keep_recent_tokens = 1;
+        state.startup_config.model.compaction.backend = bcode_config::CompactionBackend::Local;
+        state.selected_provider_plugin_id = Some("bcode.fake-provider".into());
+        state.selected_model_id = Some("fake-echo".into());
+        let selection = SessionModelSelection {
+            provider_plugin_id: Some("bcode.fake-provider".into()),
+            model_id: Some("fake-echo".into()),
+            ..SessionModelSelection::default()
+        };
+        let history = state
+            .sessions
+            .activated_conversation_snapshot(id)
+            .await
+            .unwrap()
+            .events;
+        let chars = state.startup_config.model.tool_output.context_chars;
+        let key = format!(
+            "{}:Local",
+            operation_key(&history, &selection, chars, PROVIDER_PLANNING).unwrap()
+        );
+        append_context_compaction_trace(
+            &state,
+            id,
+            CompactionTraceKind::Started,
+            "compaction_started",
+            0,
+            false,
+            None,
+        )
+        .await;
+        let plan = frozen_plan(&history, chars, history[1].sequence).unwrap();
+        let transcript = compaction_transcript_from_plan(&plan);
+        let cancel = TurnCancelState::default();
+        let budget = resolve_summary_budget(
+            &state,
+            id,
+            &selection,
+            &history,
+            plan.compacted_through_sequence,
+            1,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let (chunks, packing) = synthesis_chunks(
+            &state,
+            id,
+            &selection,
+            &transcript,
+            &cancel,
+            Some(&budget),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut old = LocalCheckpoint::create_with_policy(
+            &plan,
+            &transcript,
+            &chunks,
+            synthesis_limits(&budget),
+        )
+        .unwrap();
+        old.packing_policy = budget_packing_identity(&packing, &budget).unwrap();
+        old.bind_capacity_policy(&budget).unwrap();
+        old.reserve_slot(0).unwrap();
+        let lifecycle = old.request_state.as_mut().unwrap();
+        if settled {
+            lifecycle.record_settled_provider_failure("auth-request");
+        } else {
+            lifecycle.record_unresolved_request("auth-request");
+        }
+        old.save(&state, id, &key).await.unwrap();
+        state
+            .sessions
+            .append_event(
+                id,
+                SessionEventKind::ModelUsage {
+                    turn_id: format!("{id}-compact-{}-auth-request", old.boundary),
+                    usage: bcode_session_models::SessionTokenUsage {
+                        request_id: Some("auth-request".into()),
+                        terminal: false,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let failure = if settled {
+            "compaction provider failure: session_auth_pool_exhausted: required account credentials are unavailable"
+        } else {
+            "compaction operation blocked; explicit recovery required; boundary unchanged"
+        };
+        append_context_compaction_trace(
+            &state,
+            id,
+            CompactionTraceKind::Finished,
+            "compaction_finished",
+            0,
+            false,
+            Some(format!("context compaction failed: {failure}")),
+        )
+        .await;
+        let terminal = state
+            .sessions
+            .session_history_page(
+                id,
+                bcode_session_models::SessionHistoryQuery {
+                    cursor: None,
+                    limit: 1,
+                    direction: bcode_session_models::SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .unwrap()
+            .events[0]
+            .sequence;
+        // Hours of ordinary work continue after the failure, pushing it out of recent history.
+        for index in 0..300 {
+            state
+                .sessions
+                .append_event(
+                    id,
+                    SessionEventKind::UserMessage {
+                        client_id: ClientId::new(),
+                        text: format!("later request {index}"),
+                        admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                    },
+                )
+                .await
+                .unwrap();
+            state
+                .sessions
+                .append_event(
+                    id,
+                    SessionEventKind::AssistantMessage {
+                        text: format!("later answer {index}"),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let old_payload = old.encode().unwrap();
+        ProviderBlockedFixture {
+            _root: root,
+            state,
+            id,
+            selection,
+            key,
+            old,
+            old_payload,
+            terminal,
+        }
+    }
+
+    async fn record_successful_turn(state: &ServerState, id: SessionId) {
+        state
+            .sessions
+            .append_event(
+                id,
+                SessionEventKind::ModelUsage {
+                    turn_id: "ordinary-turn".into(),
+                    usage: bcode_session_models::SessionTokenUsage {
+                        request_id: Some("ordinary-request".into()),
+                        terminal: true,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn archived_payload(state: &ServerState, id: SessionId, sequence: u64) -> Option<String> {
+        let archived = state
+            .sessions
+            .session_events_range(id, sequence, sequence, 1)
+            .await
+            .unwrap();
+        bcode_session_models::CompactionSynthesisCheckpoint::from_event(&archived[0])
+            .unwrap()
+            .unwrap()
+            .host_payload
+    }
+
+    #[tokio::test]
+    async fn credential_blocked_operation_recovers_automatically_after_later_success() {
+        use super::super::auto_recovery::{
+            ProviderRecovery, provider_recovery, recover_provider_failure,
+        };
+        let _guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
+        let fixture = Box::pin(provider_blocked_fixture(true)).await;
+        let (state, id) = (&fixture.state, fixture.id);
+        let (key, blocked, depth) = load_resolved_with_depth(state, id, &fixture.key)
+            .await
+            .unwrap();
+        let blocked = blocked.unwrap();
+        assert_eq!((key.as_str(), depth), (fixture.key.as_str(), 0));
+        assert!(blocked.admission_blocked());
+        assert!(blocked.blocked_by_settled_provider_failure());
+        // Credentials may still be unavailable: wait for a later successful provider request.
+        assert_eq!(
+            provider_recovery(state, id, &blocked, depth).await,
+            ProviderRecovery::Awaiting
+        );
+        record_successful_turn(state, id).await;
+        assert_eq!(
+            provider_recovery(state, id, &blocked, depth).await,
+            ProviderRecovery::Due
+        );
+        let completion = Box::pin(recover_provider_failure(
+            state,
+            id,
+            &fixture.selection,
+            None,
+            &TurnCancelState::default(),
+            blocked.checkpoint_sequence,
+            None,
+            PROVIDER_PLANNING,
+        ))
+        .await
+        .unwrap();
+        // A fresh complete selection replaces the stale frozen prefix; nothing is extended.
+        assert!(completion.compacted_through_sequence > fixture.old.boundary);
+        let history = state.sessions.session_history(id).await.unwrap();
+        assert!(history.iter().any(|event| matches!(&event.kind,
+            SessionEventKind::ContextCompacted { compacted_through_sequence, .. }
+                if *compacted_through_sequence == completion.compacted_through_sequence)));
+        // Supersession is durable and auditable; the original checkpoint bytes are retained.
+        assert!(
+            state
+                .sessions
+                .session_compaction_checkpoint(id, &restart_pointer_key(&fixture.key))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            archived_payload(state, id, blocked.checkpoint_sequence).await,
+            Some(fixture.old_payload.clone())
+        );
+        // The same blocked generation is never automatically attempted twice in a process.
+        assert_eq!(
+            provider_recovery(state, id, &blocked, depth).await,
+            ProviderRecovery::Unavailable
+        );
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn non_credential_block_still_requires_explicit_recovery() {
+        use super::super::auto_recovery::{ProviderRecovery, provider_recovery};
+        let fixture = Box::pin(provider_blocked_fixture(false)).await;
+        let (state, id) = (&fixture.state, fixture.id);
+        record_successful_turn(state, id).await;
+        let (_, blocked, depth) = load_resolved_with_depth(state, id, &fixture.key)
+            .await
+            .unwrap();
+        let blocked = blocked.unwrap();
+        assert!(blocked.admission_blocked());
+        assert!(!blocked.blocked_by_settled_provider_failure());
+        assert_eq!(
+            provider_recovery(state, id, &blocked, depth).await,
+            ProviderRecovery::Unavailable
+        );
+        // Explicit preparation does not treat the unresolved request as settled either.
+        let preparation = prepare_compaction_recovery(
+            state,
+            &fixture.selection,
+            &bcode_session_models::SessionCompactionRecoveryDiscoveryRequest {
+                version: 1,
+                session_id: id,
+                operation_id: uuid::Uuid::new_v4(),
+                budget: bcode_session_models::SessionCompactionRestartBudget {
+                    max_provider_requests: 64,
+                    timeout_ms: 300_000,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(preparation.restart.is_none());
+        assert!(preparation.blocker.is_some());
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn automatic_provider_recovery_respects_chain_cap() {
+        use super::super::auto_recovery::{
+            MAX_AUTOMATIC_PROVIDER_RECOVERIES, ProviderRecovery, provider_recovery,
+        };
+        let fixture = Box::pin(provider_blocked_fixture(true)).await;
+        let (state, id) = (&fixture.state, fixture.id);
+        record_successful_turn(state, id).await;
+        let (_, blocked, _) = load_resolved_with_depth(state, id, &fixture.key)
+            .await
+            .unwrap();
+        let blocked = blocked.unwrap();
+        for depth in 0..MAX_AUTOMATIC_PROVIDER_RECOVERIES {
+            assert_eq!(
+                provider_recovery(state, id, &blocked, depth).await,
+                ProviderRecovery::Due
+            );
+        }
+        for depth in MAX_AUTOMATIC_PROVIDER_RECOVERIES..=8 {
+            assert_eq!(
+                provider_recovery(state, id, &blocked, depth).await,
+                ProviderRecovery::Unavailable
+            );
+        }
+        drop(fixture);
+    }
+
+    #[tokio::test]
+    async fn explicit_restart_preparation_finds_failure_outside_recent_window() {
+        let _guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
+        let fixture = Box::pin(provider_blocked_fixture(true)).await;
+        let (state, id) = (&fixture.state, fixture.id);
+        let tail = state
+            .sessions
+            .session_history_page(
+                id,
+                bcode_session_models::SessionHistoryQuery {
+                    cursor: None,
+                    limit: 1,
+                    direction: bcode_session_models::SessionHistoryDirection::Backward,
+                },
+            )
+            .await
+            .unwrap()
+            .events[0]
+            .sequence;
+        assert!(tail - fixture.terminal > 512);
+        let preparation = prepare_compaction_recovery(
+            state,
+            &fixture.selection,
+            &bcode_session_models::SessionCompactionRecoveryDiscoveryRequest {
+                version: 1,
+                session_id: id,
+                operation_id: uuid::Uuid::new_v4(),
+                budget: bcode_session_models::SessionCompactionRestartBudget {
+                    max_provider_requests: 64,
+                    timeout_ms: 300_000,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preparation.blocker, None);
+        let request = preparation.restart.unwrap();
+        assert_eq!(request.expected_terminal_sequence, fixture.terminal);
+        assert_eq!(
+            request
+                .expected_tail_marker
+                .as_ref()
+                .map(|tail| tail.sequence),
+            Some(tail)
+        );
+        // Preparation is read-only; admission then supersedes and compacts the frozen prefix.
+        assert_eq!(
+            archived_payload(state, id, fixture.old.checkpoint_sequence).await,
+            Some(fixture.old_payload.clone())
+        );
+        let completion = Box::pin(restart_session_context(
+            state,
+            &request,
+            &fixture.selection,
+            None,
+            &TurnCancelState::default(),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(completion.compacted_through_sequence, fixture.old.boundary);
+        assert!(
+            state
+                .sessions
+                .session_compaction_checkpoint(id, &restart_pointer_key(&fixture.key))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        drop(fixture);
     }
 
     #[tokio::test]

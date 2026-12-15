@@ -79,6 +79,33 @@ impl RequestState {
         &self.settled_failures
     }
 
+    /// The latest dispatch ended in an observed, normalized pre-output provider failure
+    /// (for example unavailable credentials or an outage) whose identity is settled. The
+    /// operation is blocked by provider availability rather than by an unresolved request,
+    /// cancellation, transport loss or a checkpoint consistency problem.
+    pub(super) fn blocked_by_settled_provider_failure(&self) -> bool {
+        matches!(self.outcome, Outcome::ProviderFailed | Outcome::Blocked)
+            && self
+                .request_id
+                .as_ref()
+                .is_some_and(|id| self.settled_failures.contains(id))
+    }
+
+    /// Test fixture: record one settled pre-output provider failure for `request_id`.
+    #[cfg(test)]
+    pub(super) fn record_settled_provider_failure(&mut self, request_id: &str) {
+        self.request_id = Some(request_id.to_owned());
+        self.settled_failures.insert(request_id.to_owned());
+        self.outcome = Outcome::ProviderFailed;
+    }
+
+    /// Test fixture: leave `request_id` dispatched without an observed outcome.
+    #[cfg(test)]
+    pub(super) fn record_unresolved_request(&mut self, request_id: &str) {
+        self.request_id = Some(request_id.to_owned());
+        self.outcome = Outcome::Pending;
+    }
+
     pub(super) fn reserve_pending(&mut self) {
         // A reserved but not dispatched request is deliberately unresolved after process loss.
         self.request_id = Some("reserved".into());
@@ -406,5 +433,24 @@ mod tests {
         assert!(restored.blocked());
         assert_eq!(restored.extra_requests, 1);
         assert!(restored.failures().is_empty());
+    }
+
+    #[test]
+    fn only_settled_provider_failures_classify_as_provider_availability_blocks() {
+        let mut state = RequestState::new();
+        assert!(!state.blocked_by_settled_provider_failure());
+        state.record_unresolved_request("unresolved");
+        assert!(state.blocked());
+        assert!(!state.blocked_by_settled_provider_failure());
+        state.record_settled_provider_failure("failed");
+        assert!(state.blocked());
+        assert!(state.blocked_by_settled_provider_failure());
+        // Exhausting the bounded retry allowance after that failure stays provider-classified.
+        state.deadline_ms = 1;
+        assert!(state.reserve_extra().is_err());
+        assert!(state.blocked_by_settled_provider_failure());
+        // A later unresolved dispatch is not settled by an earlier failure identity.
+        state.record_unresolved_request("later");
+        assert!(!state.blocked_by_settled_provider_failure());
     }
 }

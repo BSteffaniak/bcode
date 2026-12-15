@@ -386,9 +386,10 @@ fn compaction_failure_for_daemon(
                 "model error {}: {}",
                 error.code, error.message
             )),
-            CompactionError::OperationBlocked => failure(
+            CompactionError::OperationBlocked
+            | CompactionError::OperationBlockedAwaitingRecovery => failure(
                 "compaction_recovery_required",
-                "retained compaction requests are blocked; prepare explicit bounded recovery; accepted work is retained and the context boundary is unchanged",
+                "retained compaction requests are blocked; accepted work is retained and the context boundary is unchanged; recover with `bcode session compact <session-id> --prepare-restart --restart-operation-id <new-uuid> --restart-max-provider-requests 64 --restart-timeout-ms 300000`, save its `restart` object to an absolute path, then run `bcode session compact <session-id> --restart-request <path> --json`",
             ),
             CompactionError::Provider(message) => compaction_provider_failure(&message),
             CompactionError::PlanUnavailable(_) | CompactionError::InsufficientProgress { .. } => {
