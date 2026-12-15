@@ -2013,11 +2013,28 @@ mod tests {
                 turn_id: "t1".into()
             },
         ));
-        assert_eq!(recorded_status(&latest), Some(NativeChildStatus::Failed));
+        // An unavailable account is recorded while the turn prepares its request: transient.
+        assert_eq!(
+            recorded_status(&latest),
+            Some(NativeChildStatus::FailedTransient)
+        );
         assert_eq!(
             latest.failure.as_deref(),
             Some("session account selection changed or unavailable")
         );
+        // Other failed outcomes stay plainly failed and keep their message.
+        let mut errored = LatestTurn::default();
+        errored.observe(
+            &mut None,
+            &mut Vec::new(),
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "t3".into(),
+                outcome: ModelTurnOutcome::Error,
+                message: Some("model request failed".into()),
+            },
+        );
+        assert_eq!(recorded_status(&errored), Some(NativeChildStatus::Failed));
+        assert_eq!(errored.failure.as_deref(), Some("model request failed"));
         let mut completed = LatestTurn::default();
         completed.observe(
             &mut None,
