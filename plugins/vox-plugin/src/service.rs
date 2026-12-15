@@ -4,7 +4,7 @@
 //! actions and `vox-status/v1` reads redacted status. Requests and responses are
 //! the generated clients' checked frames.
 
-use bcode_command::{InvokeCommandRequest, InvokeCommandResponse};
+use bcode_command::InvokeCommandResponse;
 use bcode_plugin_sdk::{
     ServiceRequest, ServiceResponse, decode_endpoint_request, endpoint_response,
 };
@@ -134,7 +134,7 @@ pub fn dispatch(
     if request.payload.len() > MAX_REQUEST_BYTES {
         return ServiceResponse::error("request_too_large", "Vox request exceeds input limit");
     }
-    if request.interface_id == bcode_command::COMMAND_INTERFACE_ID {
+    if bcode_plugin_sdk::command_service::is_command_request(request) {
         return command(request, control);
     }
     if request.interface_id == vox_actions::INTERFACE_ID.as_str() {
@@ -167,13 +167,13 @@ pub fn dispatch(
 }
 
 fn command(request: &ServiceRequest, control: Option<&mut dyn LocalControl>) -> ServiceResponse {
-    if request.operation != bcode_command::OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "Unsupported Vox command operation",
         );
     }
-    let Ok(value) = request.payload_json::<InvokeCommandRequest>() else {
+    let Ok(value) = bcode_plugin_sdk::command_service::decode_invoke(request) else {
         return ServiceResponse::error("invalid_request", "Invalid Vox command request");
     };
     if !value.args.is_empty() {
@@ -205,7 +205,7 @@ fn command(request: &ServiceRequest, control: Option<&mut dyn LocalControl>) -> 
             },
         }
     };
-    ServiceResponse::json(&InvokeCommandResponse {
+    bcode_plugin_sdk::command_service::respond(&InvokeCommandResponse {
         success: true,
         message: Some(message),
         updated_model: None,
@@ -213,5 +213,4 @@ fn command(request: &ServiceRequest, control: Option<&mut dyn LocalControl>) -> 
         updated_thinking: None,
         effects: Vec::new(),
     })
-    .unwrap_or_else(|_| ServiceResponse::error("encode_failed", "Vox response unavailable"))
 }

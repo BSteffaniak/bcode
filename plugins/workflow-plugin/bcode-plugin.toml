@@ -18,7 +18,7 @@ name         = "Workflow Tools"
 [[services]]
 class                 = "control"
 description           = "The /workflows command"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Workflow Commands"
 

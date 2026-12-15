@@ -7,9 +7,8 @@
 use std::collections::BTreeSet;
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
-    SlashCommandContribution,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
 };
 use bcode_plugin_sdk::prelude::*;
 
@@ -28,20 +27,10 @@ impl RustPlugin for XrayPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != COMMAND_INTERFACE_ID {
+        if !command_service::is_command_request(&context.request) {
             return ServiceResponse::error("unsupported_interface", "unsupported X-ray interface");
         }
-        if context.request.operation != OP_INVOKE_COMMAND {
-            return ServiceResponse::error("unsupported_operation", "unsupported X-ray operation");
-        }
-        let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&context.request.payload)
-        else {
-            return ServiceResponse::error("invalid_request", "invalid X-ray command request");
-        };
-        let response = invoke(&request);
-        ServiceResponse::json(&response).unwrap_or_else(|_| {
-            ServiceResponse::error("serialization_error", "X-ray response unavailable")
-        })
+        command_service::serve(&context.request, |request| Ok(invoke(&request)))
     }
 }
 
@@ -195,9 +184,9 @@ mod tests {
         let response = plugin.invoke_service(NativeServiceContext {
             plugin_id: PLUGIN_ID.to_owned(),
             request: ServiceRequest {
-                interface_id: COMMAND_INTERFACE_ID.to_owned(),
-                operation: OP_INVOKE_COMMAND.to_owned(),
-                payload: serde_json::to_vec(&request).unwrap(),
+                interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                operation: bcode_command::contract::OP_INVOKE.as_str().to_owned(),
+                payload: command_service::invoke_payload(request.clone()).unwrap(),
             },
             config: bcode_plugin_sdk::PluginConfigContext::default(),
             events: ServiceEventEmitter::default(),
@@ -210,7 +199,8 @@ mod tests {
             transient_progress_limits: TransientProgressLimits::default(),
         });
         assert!(response.error.is_none());
-        let decoded: InvokeCommandResponse = serde_json::from_slice(&response.payload).unwrap();
+        let decoded: InvokeCommandResponse =
+            command_service::decode_response(&response.payload).unwrap();
         assert_eq!(decoded, invoke(&request));
     }
 

@@ -6,7 +6,7 @@ version    = "0.0.1"
 [[services]]
 class                 = "service"
 description           = "Usage dashboard command contributions"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Usage Commands"
 

@@ -7,7 +7,7 @@ categories = ["metrics", "observability"]
 [[services]]
 class                 = "service"
 description           = "Metrics dashboard command contributions"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Metrics Commands"
 

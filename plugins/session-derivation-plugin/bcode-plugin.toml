@@ -7,7 +7,7 @@ categories = ["session", "commands"]
 [[services]]
 class                 = "control"
 description           = "Plugin-owned session fork and clone commands"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Session Derivation Commands"
 

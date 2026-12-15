@@ -362,10 +362,10 @@ async fn invoke_plugin_command(
             command: bcode_command::InvokeCommandRequest {
                 command_id,
                 args,
-                context: Some(bcode_command::CommandInvocationContext {
+                context: Some(bcode_command::CommandInvocationContext::new(
                     session_id,
-                    working_directory,
-                }),
+                    &working_directory,
+                )),
             },
         })
         .await;
@@ -5125,8 +5125,8 @@ mod projection_paging_tests {
             assert_eq!(request.command.command_id, "command");
             assert_eq!(request.command.args, args);
             let context = request.command.context.as_ref().unwrap();
-            assert_eq!(context.session_id, Some(session_id));
-            assert_eq!(context.working_directory, root);
+            assert_eq!(context.session(), Some(session_id));
+            assert_eq!(context.working_directory(), root);
         }
     }
 

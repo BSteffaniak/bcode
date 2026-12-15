@@ -6,7 +6,7 @@ version     = "0.0.1-alpha.0"
 [[services]]
 class                 = "control"
 description           = "Launch one-way observation for the exact current session"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "X-ray Commands"
 

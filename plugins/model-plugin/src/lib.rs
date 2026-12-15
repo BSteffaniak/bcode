@@ -5,8 +5,8 @@
 //! model and runtime command palette plugin for Bcode.
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse,
 };
 use bcode_plugin_sdk::prelude::*;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
@@ -20,7 +20,6 @@ use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use bmux_tui_components::pane::{Pane, PaneComponent, PaneState, PaneStyles};
 use bmux_tui_components::text_view::{TextViewComponent, TextViewPolicy, TextViewStyles};
-use serde::Serialize;
 
 /// model command plugin.
 #[derive(Default)]
@@ -41,7 +40,7 @@ impl RustPlugin for ModelPlugin {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != COMMAND_INTERFACE_ID {
+        if !command_service::is_command_request(&context.request) {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported model plugin service interface",
@@ -52,13 +51,13 @@ impl RustPlugin for ModelPlugin {
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "unsupported model command operation",
         );
     }
-    let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&request.payload) else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error(
             "invalid_request",
             "invalid model command invocation request",
@@ -73,7 +72,7 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -134,13 +133,6 @@ fn model_command(id: &str, title: &str, description: &str, category: &str) -> Co
             plugin_id: "bcode.model".to_string(),
             command_id: id.to_string(),
         },
-    }
-}
-
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
     }
 }
 

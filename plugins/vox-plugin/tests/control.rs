@@ -171,20 +171,23 @@ fn command_discovery_and_local_dispatch_agree() {
     let commands = bcode_vox_plugin::commands();
     assert_eq!(commands.len(), 5);
     for command in commands {
-        let payload = serde_json::to_vec(&bcode_command::InvokeCommandRequest {
-            command_id: command.id,
-            args: BTreeMap::new(),
-            context: None,
-        })
+        let payload = bcode_plugin_sdk::command_service::invoke_payload(
+            bcode_command::InvokeCommandRequest {
+                command_id: command.id,
+                args: BTreeMap::new(),
+                context: None,
+            },
+        )
         .unwrap();
         let request = ServiceRequest {
-            interface_id: bcode_command::COMMAND_INTERFACE_ID.into(),
-            operation: bcode_command::OP_INVOKE_COMMAND.into(),
+            interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
+            operation: bcode_command::contract::OP_INVOKE.as_str().into(),
             payload,
         };
         let response = frontend.invoke(&request);
         assert!(response.error.is_none());
-        let value: bcode_command::InvokeCommandResponse = response.payload_json().unwrap();
+        let value: bcode_command::InvokeCommandResponse =
+            bcode_plugin_sdk::command_service::decode_response(&response.payload).unwrap();
         assert!(value.success);
         assert!(value.effects.is_empty());
         assert!(!value.message.unwrap().contains("private"));
@@ -196,17 +199,28 @@ fn command_discovery_and_local_dispatch_agree() {
 
 #[test]
 fn daemon_commands_fail_closed_and_reject_arguments() {
+    let payload = |args: &[(&str, &str)]| {
+        bcode_plugin_sdk::command_service::invoke_payload(bcode_command::InvokeCommandRequest {
+            command_id: "vox.start".into(),
+            args: args
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+            context: None,
+        })
+        .unwrap()
+    };
     let request = ServiceRequest {
-        interface_id: bcode_command::COMMAND_INTERFACE_ID.into(),
-        operation: bcode_command::OP_INVOKE_COMMAND.into(),
-        payload: br#"{"command_id":"vox.start","args":{},"context":null}"#.to_vec(),
+        interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
+        operation: bcode_command::contract::OP_INVOKE.as_str().into(),
+        payload: payload(&[]),
     };
     assert_eq!(
         code(&service::dispatch(&request, None)).as_deref(),
         Some("local_frontend_required")
     );
     let mut request = request;
-    request.payload = br#"{"command_id":"vox.start","args":{"arguments":"clipboard"}}"#.to_vec();
+    request.payload = payload(&[("arguments", "clipboard")]);
     assert_eq!(
         code(&service::dispatch(&request, None)).as_deref(),
         Some("invalid_arguments")

@@ -4,7 +4,7 @@ version = "0.1.0"
 
 [[services]]
 description           = "User-only local dictation actions; no model-callable tools"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Vox User Commands"
 

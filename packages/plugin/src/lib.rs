@@ -817,17 +817,16 @@ fn validate_command_invocation_declaration(
     let mut services = manifest
         .services
         .iter()
-        .filter(|service| service.interface_id == bcode_command::COMMAND_INTERFACE_ID);
-    if services
-        .next()
-        .is_some_and(|service| service.permits_invocation(bcode_command::OP_INVOKE_COMMAND))
-        && services.next().is_none()
+        .filter(|service| service.interface_id == bcode_command::contract::INTERFACE_ID.as_str());
+    if services.next().is_some_and(|service| {
+        service.permits_invocation(bcode_command::contract::OP_INVOKE.as_str())
+    }) && services.next().is_none()
     {
         return Ok(());
     }
     Err(PluginLoadError::CommandInvocationDeclaration {
         plugin_id: manifest.id.clone(),
-        interface_id: bcode_command::COMMAND_INTERFACE_ID,
+        interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
     })
 }
 
@@ -1823,7 +1822,7 @@ pub enum PluginLoadError {
         /// Plugin contributing the executable commands.
         plugin_id: String,
         /// Required command service interface.
-        interface_id: &'static str,
+        interface_id: String,
     },
     #[error("plugin '{plugin_id}' authentication registration failed: {source}")]
     AuthRegistration {
@@ -6890,7 +6889,7 @@ library = "libcommands.dylib"
         assert!(host.command_registry.get("example.run").is_none());
         let service: PluginService = toml::from_str(
             r#"
-interface_id = "bcode.command/v1"
+interface_id = "commands/v1"
 invocation_operations = ["invoke"]
 "#,
         )

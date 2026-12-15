@@ -4194,6 +4194,7 @@ pub fn apply_effect_result_with_frontend(
                 for effect in effects {
                     match effect {
                         bcode_command::CommandEffect::OpenXray { session_id } => {
+                            let session_id = bcode_command::session_id(session_id);
                             if chat.attached_session_id() == Some(session_id) {
                                 let request = loop_state.xray_inspectors.request(session_id);
                                 chat.queue_latest_effect(TuiEffect::OpenXray { request });
@@ -4239,6 +4240,7 @@ pub fn apply_effect_result_with_frontend(
                             .app
                             .set_status(format!("surface toggle requested: {surface_id}")),
                         bcode_command::CommandEffect::OpenSession { session_id, focus } => {
+                            let session_id = bcode_command::session_id(session_id);
                             if let Some(parent) = frontend.as_deref_mut() {
                                 if super::session_flow::managed_navigation_intercepted(
                                     chat,
@@ -8121,10 +8123,10 @@ mod scheduler_tests {
                 bcode_command::CommandEffect::ToggleSurface {
                     surface_id: "surface".to_owned(),
                 },
-                bcode_command::CommandEffect::OpenSession {
-                    session_id: bcode_session_models::SessionId::new(),
-                    focus: bcode_command::SessionOpenFocus::Composer,
-                },
+                bcode_command::CommandEffect::open_session(
+                    bcode_session_models::SessionId::new(),
+                    bcode_command::SessionOpenFocus::Composer,
+                ),
                 bcode_command::CommandEffect::OpenPluginSurface {
                     surface_kind: "kind".to_owned(),
                     instance_id: "instance".to_owned(),

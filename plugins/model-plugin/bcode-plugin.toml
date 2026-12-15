@@ -5,7 +5,7 @@ version = "0.0.1"
 [[services]]
 class                 = "control"
 description           = "Plugin-owned model selection commands"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Model Commands"
 

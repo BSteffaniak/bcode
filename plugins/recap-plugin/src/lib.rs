@@ -10,7 +10,7 @@ mod process_admission;
 use bcode_command::{
     CommandAction, CommandArgumentContribution, CommandArgumentKind, CommandContribution,
     CommandExecution, CommandOwner, CommandSessionRequirement, CommandSurface,
-    InvokeCommandRequest, InvokeCommandResponse, SlashCommandContribution,
+    InvokeCommandResponse, SlashCommandContribution,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{ToolPolicyOperation, ToolPolicyPreparation};
@@ -86,12 +86,6 @@ fn definitions() -> Vec<ToolDefinition> {
         ToolDefinition { name: format!("recap.{operation}"), description: format!("{operation} a grounded visual recap using direct Rust library execution. Create/refine require explicitly admitted model-host inference. Local files stay within the canonical workspace; recap data lives in .recap."), input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}) }
     }).collect()
 }
-fn response(value: &impl serde::Serialize) -> ServiceResponse {
-    serde_json::to_vec(value).map_or_else(
-        |_| ServiceResponse::error("encode_failed", "recap result encoding failed"),
-        ServiceResponse::ok,
-    )
-}
 /// Bundled or dynamically loaded recap integration.
 #[derive(Default)]
 pub struct RecapPlugin;
@@ -109,8 +103,8 @@ impl RustPlugin for RecapPlugin {
             context.request.interface_id.as_str(),
             context.request.operation.as_str(),
         ) {
-            (bcode_command::COMMAND_INTERFACE_ID, bcode_command::OP_INVOKE_COMMAND) => {
-                let Ok(request) = context.request.payload_json::<InvokeCommandRequest>() else {
+            _ if command_service::is_command_request(&context.request) => {
+                let Ok(request) = command_service::decode_invoke(&context.request) else {
                     return ServiceResponse::error("invalid_request", "invalid recap command");
                 };
                 let Some(command_context) = request.context else {
@@ -124,9 +118,9 @@ impl RustPlugin for RecapPlugin {
                     &request.command_id,
                     &request.command_id,
                     &request.args,
-                    &command_context.working_directory,
+                    &command_context.working_directory(),
                 );
-                response(&InvokeCommandResponse {
+                command_service::respond(&InvokeCommandResponse {
                     success: result.is_ok(),
                     message: Some(result.unwrap_or_else(|error| error)),
                     updated_model: None,

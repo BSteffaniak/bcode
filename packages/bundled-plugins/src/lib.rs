@@ -784,13 +784,15 @@ mod tests {
         let response = host
             .invoke_service(
                 "bcode.vox",
-                bcode_command::COMMAND_INTERFACE_ID,
-                bcode_command::OP_INVOKE_COMMAND,
-                serde_json::to_vec(&bcode_command::InvokeCommandRequest {
-                    command_id: "vox.start".into(),
-                    args: std::collections::BTreeMap::new(),
-                    context: None,
-                })
+                bcode_command::contract::INTERFACE_ID.as_str(),
+                bcode_command::contract::OP_INVOKE.as_str(),
+                bcode_plugin_sdk::command_service::invoke_payload(
+                    bcode_command::InvokeCommandRequest {
+                        command_id: "vox.start".into(),
+                        args: std::collections::BTreeMap::new(),
+                        context: None,
+                    },
+                )
                 .unwrap(),
             )
             .unwrap();

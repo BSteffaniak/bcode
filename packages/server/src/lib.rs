@@ -35610,12 +35610,17 @@ fn command_invocation_session(
     operation: &str,
     payload: &[u8],
 ) -> Option<SessionId> {
-    (interface_id == bcode_command::COMMAND_INTERFACE_ID
-        && operation == bcode_command::OP_INVOKE_COMMAND)
-        .then(|| serde_json::from_slice::<bcode_command::InvokeCommandRequest>(payload).ok())
+    bcode_command::is_command_invocation(interface_id, operation)
+        .then(|| {
+            bcode_plugin_sdk::decode_endpoint_request_payload::<
+                bcode_command::contract::client::InvokeEndpoint,
+            >(payload)
+            .ok()
+        })
         .flatten()
+        .map(|request| request.request)
         .and_then(|request| request.context)
-        .and_then(|context| context.session_id)
+        .and_then(|context| context.session())
 }
 
 /// Resolve a nested command application call with producer identity retained by the host.

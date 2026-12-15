@@ -12122,7 +12122,7 @@ mod command_control {
                 .command
                 .context
                 .as_ref()
-                .and_then(|context| context.session_id)
+                .and_then(bcode_command::CommandInvocationContext::session)
             {
                 connection.attach_session_recent(session, 1).await?;
             }

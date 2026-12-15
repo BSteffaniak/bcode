@@ -12,8 +12,8 @@ mod worktree_tui;
 pub use worktree_tui::worktree_tui_registry;
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse,
 };
 use bcode_plugin_sdk::path::display;
 use bcode_plugin_sdk::prelude::*;
@@ -53,7 +53,9 @@ impl RustPlugin for WorktreePlugin {
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
         match context.request.interface_id.as_str() {
             _ if tool_service::is_tool_request(&context.request) => invoke_tool_service(&context),
-            COMMAND_INTERFACE_ID => invoke_command_service(&context.request),
+            _ if command_service::is_command_request(&context.request) => {
+                invoke_command_service(&context.request)
+            }
             _ => ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported worktree plugin service interface",
@@ -252,13 +254,13 @@ fn invoke_tool_service(context: &NativeServiceContext) -> ServiceResponse {
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "unsupported worktree command operation",
         );
     }
-    let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&request.payload) else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error(
             "invalid_request",
             "invalid worktree command invocation request",
@@ -277,7 +279,7 @@ fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
     let Some(cwd) = request
         .context
         .as_ref()
-        .map(|context| context.working_directory.clone())
+        .map(bcode_command::CommandInvocationContext::working_directory)
     else {
         return ServiceResponse::error(
             "worktree_cwd_required",
@@ -295,7 +297,7 @@ fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
                 let branch = worktree.branch.unwrap_or_else(|| "<detached>".to_owned());
                 format!("* {marker} {branch} — {}", display(&worktree.path, &cwd))
             }));
-            json_response(&InvokeCommandResponse {
+            command_service::respond(&InvokeCommandResponse {
                 success: true,
                 message: Some("shown worktrees".to_string()),
                 updated_model: None,
@@ -312,7 +314,7 @@ fn list_worktrees_command(request: &InvokeCommandRequest) -> ServiceResponse {
 }
 
 fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -520,13 +522,6 @@ fn remove_definition() -> ToolDefinition {
                 "force": { "type": "boolean" }
             }
         }),
-    }
-}
-
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
     }
 }
 

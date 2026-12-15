@@ -491,7 +491,7 @@ mod tests {
         let context = NativeServiceContext {
             plugin_id: crate::PLUGIN_ID.into(),
             request: ServiceRequest {
-                interface_id: bcode_command::COMMAND_INTERFACE_ID.into(),
+                interface_id: bcode_command::contract::INTERFACE_ID.as_str().into(),
                 operation: "invoke".into(),
                 payload: Vec::new(),
             },

@@ -16,8 +16,8 @@ pub fn cli_registration() -> bcode_plugin_sdk::StaticCliRegistration {
 }
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandRequest, InvokeCommandResponse,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_skill::{SkillRegistry, SkillRegistryOptions, SkillSourceRoot};
@@ -58,7 +58,7 @@ impl RustPlugin for SkillsPlugin {
         if context.request.interface_id == selection::INTERFACE_ID {
             return selection_service(&context.request);
         }
-        if context.request.interface_id != COMMAND_INTERFACE_ID {
+        if !command_service::is_command_request(&context.request) {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported skills plugin service interface",
@@ -69,13 +69,13 @@ impl RustPlugin for SkillsPlugin {
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "unsupported skills command operation",
         );
     }
-    let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&request.payload) else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error(
             "invalid_request",
             "invalid skills command invocation request",
@@ -88,7 +88,7 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn command_route_response(request: &InvokeCommandRequest) -> ServiceResponse {
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,

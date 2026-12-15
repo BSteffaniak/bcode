@@ -29,7 +29,7 @@ Public Rust APIs:
   diagnostics are normalized rather than reflecting backend strings.
 * `frontend::LocalFrontend<C: LocalControl>::new(control)` binds an explicitly
   local resource without capture. `invoke(&mut self, &ServiceRequest)` dispatches
-  either the control interface or existing `bcode.command/v1:invoke` payloads.
+  either the control interface or existing `commands/v1:invoke` payloads.
   `shutdown()` sends Cancel, once, and reports failure. The adapter is !Send/!Sync;
   create and consume it on a dedicated **client-local** worker, not the daemon or
   the UI event loop. Drop alone does not claim successful cancellation.

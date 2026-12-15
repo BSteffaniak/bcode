@@ -303,40 +303,19 @@ async fn bind(
 fn decode_command_payload(
     payload: &[u8],
 ) -> Result<bcode_command::InvokeCommandRequest, PublicPluginError> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Context {
-        #[serde(default)]
-        session_id: Option<SessionId>,
-        working_directory: PathBuf,
-    }
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Input {
-        command_id: String,
-        #[serde(default)]
-        args: BTreeMap<String, String>,
-        #[serde(default)]
-        context: Option<Context>,
-    }
-    let input: Input = serde_json::from_slice(payload).map_err(|_| rejected())?;
-    if input.command_id.is_empty()
-        || input.command_id.len() > 256
-        || input.command_id.chars().any(char::is_control)
-        || input.args.len() > 1024
+    let command = bcode_plugin_sdk::decode_endpoint_request_payload::<
+        bcode_command::contract::client::InvokeEndpoint,
+    >(payload)
+    .map_err(|_| rejected())?
+    .request;
+    if command.command_id.is_empty()
+        || command.command_id.len() > 256
+        || command.command_id.chars().any(char::is_control)
+        || command.args.len() > 1024
     {
         return Err(rejected());
     }
-    Ok(bcode_command::InvokeCommandRequest {
-        command_id: input.command_id,
-        args: input.args,
-        context: input
-            .context
-            .map(|context| bcode_command::CommandInvocationContext {
-                session_id: context.session_id,
-                working_directory: context.working_directory,
-            }),
-    })
+    Ok(command)
 }
 
 fn canonical_command_payload(
@@ -346,16 +325,19 @@ fn canonical_command_payload(
     if command
         .context
         .as_ref()
-        .and_then(|context| context.session_id)
+        .and_then(bcode_command::CommandInvocationContext::session)
         != bound.session
     {
         return Err(rejected());
     }
-    command.context = Some(bcode_command::CommandInvocationContext {
-        session_id: bound.session,
-        working_directory: bound.root.clone(),
-    });
-    let payload = serde_json::to_vec(&command).map_err(|_| rejected())?;
+    command.context = Some(bcode_command::CommandInvocationContext::new(
+        bound.session,
+        &bound.root,
+    ));
+    let payload = bcode_plugin_sdk::endpoint_request_payload::<
+        bcode_command::contract::client::InvokeEndpoint,
+    >(&bcode_command::contract::client::InvokeRequest { request: command })
+    .map_err(|_| rejected())?;
     if payload.len() > 256 * 1024 {
         return Err(rejected());
     }
@@ -370,9 +352,7 @@ fn admitted_command(
     payload: &[u8],
 ) -> Result<Option<bcode_command::InvokeCommandRequest>, PublicPluginError> {
     let registry = state.plugins.registry();
-    if interface == bcode_command::COMMAND_INTERFACE_ID
-        && operation == bcode_command::OP_INVOKE_COMMAND
-    {
+    if bcode_command::is_command_invocation(interface, operation) {
         let command = decode_command_payload(payload)?;
         let service_declared = declared_route(state, plugin, interface, operation);
         let legacy_declared = state
@@ -562,11 +542,15 @@ fn route<'a>(
             return Err(rejected());
         }
         let command_id = (depth == 0
-            && interface == bcode_command::COMMAND_INTERFACE_ID
-            && operation == bcode_command::OP_INVOKE_COMMAND)
-            .then(|| serde_json::from_slice::<bcode_command::InvokeCommandRequest>(&payload).ok())
-            .flatten()
-            .map(|request| request.command_id);
+            && bcode_command::is_command_invocation(&interface, &operation))
+        .then(|| {
+            bcode_plugin_sdk::decode_endpoint_request_payload::<
+                bcode_command::contract::client::InvokeEndpoint,
+            >(&payload)
+            .ok()
+        })
+        .flatten()
+        .map(|request| request.request.command_id);
         let _model_owner_guard = super::plugin_operations::ModelOwnerGuard {
             host: std::sync::Arc::clone(&state.model_host),
             owner: command_id
@@ -1002,19 +986,26 @@ mod tests {
 
     #[test]
     fn command_payload_is_typed_and_rejects_unknown_or_invalid_input() {
-        for payload in [
-            br#"{"command_id":"ok","unexpected":true}"#.as_slice(),
-            br#"{"command_id":""}"#.as_slice(),
-            br#"{"command_id":"bad\nroute"}"#.as_slice(),
-            br#"{"command_id":"ok","args":{"n":42}}"#.as_slice(),
-            br#"{"command_id":"ok","context":{"working_directory":"/","authority":true}}"#
-                .as_slice(),
-            br#"{"operation":"arbitrary","payload":[]}"#.as_slice(),
+        for request in [
+            serde_json::json!({"command_id":"ok","unexpected":true}),
+            serde_json::json!({"command_id":""}),
+            serde_json::json!({"command_id":"bad\nroute"}),
+            serde_json::json!({"command_id":"ok","args":{"n":42}}),
+            serde_json::json!({"command_id":"ok","context":{"working_directory":"/","authority":true}}),
+            serde_json::json!({"operation":"arbitrary","payload":[]}),
         ] {
-            assert!(decode_command_payload(payload).is_err());
+            assert!(decode_command_payload(&command_frame(&request)).is_err());
         }
+        assert!(decode_command_payload(br#"{"command_id":"declared"}"#).is_err());
         let command = decode_command_payload(
-            r#"{"command_id":"declared","args":{"literal":"λ"}}"#.as_bytes(),
+            &bcode_plugin_sdk::command_service::invoke_payload(
+                bcode_command::InvokeCommandRequest {
+                    command_id: "declared".to_owned(),
+                    args: BTreeMap::from([("literal".to_owned(), "λ".to_owned())]),
+                    context: None,
+                },
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(command.command_id, "declared");
@@ -1028,17 +1019,20 @@ mod tests {
         let request = bcode_command::InvokeCommandRequest {
             command_id: "declared".to_owned(),
             args: BTreeMap::new(),
-            context: Some(bcode_command::CommandInvocationContext {
-                session_id: bound.session,
-                working_directory: PathBuf::from("/untrusted/private"),
-            }),
+            context: Some(bcode_command::CommandInvocationContext::new(
+                bound.session,
+                Path::new("/untrusted/private"),
+            )),
         };
-        let canonical: bcode_command::InvokeCommandRequest =
-            serde_json::from_slice(&canonical_command_payload(request.clone(), &bound).unwrap())
+        let canonical =
+            decode_command_payload(&canonical_command_payload(request.clone(), &bound).unwrap())
                 .unwrap();
-        assert_eq!(canonical.context.unwrap().working_directory, bound.root);
+        assert_eq!(canonical.context.unwrap().working_directory(), bound.root);
         let mut foreign = request;
-        foreign.context.as_mut().unwrap().session_id = Some(SessionId::new());
+        foreign.context = Some(bcode_command::CommandInvocationContext::new(
+            Some(SessionId::new()),
+            &bound.root,
+        ));
         assert!(canonical_command_payload(foreign, &bound).is_err());
         let mut denied_bound = bound;
         denied_bound
@@ -1050,16 +1044,16 @@ mod tests {
             .insert(
                 route_policy_key(
                     "owner",
-                    bcode_command::COMMAND_INTERFACE_ID,
-                    bcode_command::OP_INVOKE_COMMAND,
+                    bcode_command::contract::INTERFACE_ID.as_str(),
+                    bcode_command::contract::OP_INVOKE.as_str(),
                 ),
                 false,
             );
         assert!(!route_policy_allows(
             &denied_bound,
             "owner",
-            bcode_command::COMMAND_INTERFACE_ID,
-            bcode_command::OP_INVOKE_COMMAND
+            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::OP_INVOKE.as_str()
         ));
     }
 
@@ -1139,7 +1133,7 @@ id = "test.command-context"
 name = "Typed command fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.command/v1"
+interface_id = "commands/v1"
 invocation_operations = ["invoke"]
 [[command_contributions]]
 id = "literal"
@@ -1158,25 +1152,15 @@ library = "libtest_command_context.dylib"
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            let request: bcode_command::InvokeCommandRequest =
-                serde_json::from_slice(&context.request.payload).unwrap();
-            let response = bcode_command::InvokeCommandResponse {
-                success: true,
-                message: None,
-                updated_model: None,
-                updated_provider: None,
-                updated_thinking: None,
-                effects: vec![bcode_command::CommandEffect::AppendText {
-                    text: request
-                        .context
-                        .unwrap()
-                        .working_directory
-                        .display()
-                        .to_string(),
-                    format: bcode_command::CommandTextFormat::PlainText,
-                }],
-            };
-            bcode_plugin_sdk::ServiceResponse::ok(serde_json::to_vec(&response).unwrap())
+            bcode_plugin_sdk::command_service::serve(&context.request, |request| {
+                Ok(bcode_command::InvokeCommandResponse {
+                    effects: vec![bcode_command::CommandEffect::AppendText {
+                        text: request.context.unwrap().working_directory,
+                        format: bcode_command::CommandTextFormat::PlainText,
+                    }],
+                    ..bcode_command::InvokeCommandResponse::new(true, None)
+                })
+            })
         }
     }
 
@@ -1216,14 +1200,25 @@ library = "libtest_command_context.dylib"
     }
 
     fn command_payload(id: &str) -> Vec<u8> {
-        serde_json::to_vec(&bcode_command::InvokeCommandRequest {
+        bcode_plugin_sdk::command_service::invoke_payload(bcode_command::InvokeCommandRequest {
             command_id: id.to_owned(),
             args: BTreeMap::new(),
-            context: Some(bcode_command::CommandInvocationContext {
-                session_id: None,
-                working_directory: PathBuf::from("/untrusted"),
-            }),
+            context: Some(bcode_command::CommandInvocationContext::new(
+                None,
+                Path::new("/untrusted"),
+            )),
         })
+        .unwrap()
+    }
+
+    /// A command invocation frame carrying `request`, which may be any value.
+    fn command_frame(request: &impl serde::Serialize) -> Vec<u8> {
+        bmux_plugin_sdk::service_contract::encode(
+            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::SERVICE_CONTRACT,
+            &bmux_plugin_sdk::encode_service_message(&serde_json::json!({ "request": request }))
+                .unwrap(),
+        )
         .unwrap()
     }
 
@@ -1245,14 +1240,16 @@ library = "libtest_command_context.dylib"
             client,
             command_context(root, "command-1"),
             "test.command-context".into(),
-            bcode_command::COMMAND_INTERFACE_ID.into(),
-            bcode_command::OP_INVOKE_COMMAND.into(),
+            bcode_command::contract::INTERFACE_ID.as_str().into(),
+            bcode_command::contract::OP_INVOKE.as_str().into(),
             command_payload("literal"),
         )
         .await
         .unwrap();
-        let response: bcode_command::InvokeCommandResponse =
-            serde_json::from_slice(&result.payload).unwrap();
+        let response = bcode_plugin_sdk::decode_endpoint_response_payload::<
+            bcode_command::contract::client::InvokeEndpoint,
+        >(&result.payload)
+        .unwrap();
         assert!(response.success);
         assert_eq!(
             response.effects,
@@ -1273,8 +1270,8 @@ library = "libtest_command_context.dylib"
         let error = admitted_command(
             &state,
             "not.loaded",
-            bcode_command::COMMAND_INTERFACE_ID,
-            bcode_command::OP_INVOKE_COMMAND,
+            bcode_command::contract::INTERFACE_ID.as_str(),
+            bcode_command::contract::OP_INVOKE.as_str(),
             &command_payload("literal"),
         )
         .unwrap_err();
@@ -1337,13 +1334,13 @@ library = "libtest_command_context.dylib"
         assert!(declared_route(
             &state,
             "test.command-context",
-            bcode_command::COMMAND_INTERFACE_ID,
+            bcode_command::contract::INTERFACE_ID.as_str(),
             "invoke"
         ));
         assert!(!declared_route(
             &state,
             "test.command-context",
-            bcode_command::COMMAND_INTERFACE_ID,
+            bcode_command::contract::INTERFACE_ID.as_str(),
             "list"
         ));
         let root = temp.path().canonicalize().unwrap();
@@ -1364,8 +1361,8 @@ library = "libtest_command_context.dylib"
                 client,
                 command_context(&root, "command-1"),
                 "test.command-context".into(),
-                bcode_command::COMMAND_INTERFACE_ID.into(),
-                bcode_command::OP_INVOKE_COMMAND.into(),
+                bcode_command::contract::INTERFACE_ID.as_str().into(),
+                bcode_command::contract::OP_INVOKE.as_str().into(),
                 command_payload("literal")
             )
             .await
@@ -1375,13 +1372,13 @@ library = "libtest_command_context.dylib"
         for (id, interface, operation, command) in [
             (
                 "undeclared",
-                bcode_command::COMMAND_INTERFACE_ID,
+                bcode_command::contract::INTERFACE_ID.as_str(),
                 "invoke",
                 "not-declared",
             ),
             (
                 "wrong-operation",
-                bcode_command::COMMAND_INTERFACE_ID,
+                bcode_command::contract::INTERFACE_ID.as_str(),
                 "arbitrary",
                 "literal",
             ),
@@ -1415,8 +1412,8 @@ library = "libtest_command_context.dylib"
                 client,
                 command_context(&root, "cancelled-command"),
                 "test.command-context".into(),
-                bcode_command::COMMAND_INTERFACE_ID.into(),
-                bcode_command::OP_INVOKE_COMMAND.into(),
+                bcode_command::contract::INTERFACE_ID.as_str().into(),
+                bcode_command::contract::OP_INVOKE.as_str().into(),
                 command_payload("literal")
             )
             .await,
@@ -1567,10 +1564,10 @@ library = "libtest_command_context.dylib"
                 command: bcode_command::InvokeCommandRequest {
                     command_id: "session-derivation.copy-session-id".into(),
                     args: BTreeMap::new(),
-                    context: Some(bcode_command::CommandInvocationContext {
-                        session_id: Some(session.id),
-                        working_directory: temp.path().to_path_buf(),
-                    }),
+                    context: Some(bcode_command::CommandInvocationContext::new(
+                        Some(session.id),
+                        temp.path(),
+                    )),
                 },
             })
             .await;
@@ -1641,10 +1638,10 @@ library = "libtest_command_context.dylib"
                             .clone()
                             .map(|args| BTreeMap::from([("arguments".into(), args)]))
                             .unwrap_or_default(),
-                        context: Some(bcode_command::CommandInvocationContext {
-                            session_id: Some(session_id),
-                            working_directory: root.to_path_buf(),
-                        }),
+                        context: Some(bcode_command::CommandInvocationContext::new(
+                            Some(session_id),
+                            root,
+                        )),
                     },
                 })
                 .await;
@@ -1664,7 +1661,7 @@ library = "libtest_command_context.dylib"
                 .iter()
                 .find_map(|effect| match effect {
                     bcode_command::CommandEffect::OpenSession { session_id, .. } => {
-                        Some(*session_id)
+                        Some(bcode_command::session_id(*session_id))
                     }
                     _ => None,
                 })

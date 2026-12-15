@@ -3420,7 +3420,7 @@ fn plugin_service_errors_return_failure_with_response_envelope() {
                 args.push("call");
             }
             args.extend([
-                "bcode.command/v1",
+                "commands/v1",
                 "unsupported-test-operation",
                 "--root",
                 "test-plugins",
@@ -3460,7 +3460,7 @@ fn plugin_service_success_preserves_payload_and_zero_exit() {
                 args.push("call");
             }
             args.extend([
-                "bcode.command/v1",
+                "commands/v1",
                 "invoke",
                 "--root",
                 "test-plugins",

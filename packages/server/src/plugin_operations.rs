@@ -300,10 +300,15 @@ fn command_callback_owner(
     operation: &str,
     payload: &[u8],
 ) -> Option<(String, String, String)> {
-    (interface_id == bcode_command::COMMAND_INTERFACE_ID
-        && operation == bcode_command::OP_INVOKE_COMMAND)
-        .then(|| serde_json::from_slice::<bcode_command::InvokeCommandRequest>(payload).ok())
+    bcode_command::is_command_invocation(interface_id, operation)
+        .then(|| {
+            bcode_plugin_sdk::decode_endpoint_request_payload::<
+                bcode_command::contract::client::InvokeEndpoint,
+            >(payload)
+            .ok()
+        })
         .flatten()
+        .map(|request| request.request)
         .map(|request| {
             (
                 plugin_id.to_owned(),

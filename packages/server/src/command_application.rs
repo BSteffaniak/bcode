@@ -5,9 +5,8 @@ use bcode_command::application::{
     CommandApplication, CommandApplicationFailure, CommandCancellationAcknowledgment,
     CommandInvocationOutcome, CommandInvocationRequest, CommandInvocationResult,
 };
-use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandList, InvokeCommandResponse, OP_INVOKE_COMMAND, OP_LIST_COMMANDS,
-};
+use bcode_command::contract::client::{InvokeEndpoint, InvokeRequest, ListEndpoint};
+use bcode_command::{CommandList, InvokeCommandResponse};
 use bcode_plugin_sdk::application::{
     PluginApplication as _, PluginApplicationFailure, PluginServiceContext, PluginServiceResponse,
 };
@@ -51,7 +50,7 @@ impl<'a> CommandApplicationHandle<'a> {
             .command
             .context
             .as_ref()
-            .and_then(|context| context.session_id);
+            .and_then(bcode_command::CommandInvocationContext::session);
         // Never trust the command payload's claim that its directory is canonical.
         // The contextual plugin owner subsequently verifies attachment/ownership, hint
         // agreement, agent, policy, lifetime and invocation identity before dispatch.
@@ -85,16 +84,19 @@ impl<'a> CommandApplicationHandle<'a> {
             )
         })?;
         let canonical_launch_root = session_id.is_none().then(|| directory.clone());
-        request.command.context = Some(bcode_command::CommandInvocationContext {
-            session_id,
-            working_directory: directory,
-        });
-        let payload = serde_json::to_vec(&request.command).map_err(|_| {
-            invalid(
-                "invalid_command_request",
-                "command request could not be encoded",
-            )
-        })?;
+        request.command.context = Some(bcode_command::CommandInvocationContext::new(
+            session_id, &directory,
+        ));
+        let payload =
+            bcode_plugin_sdk::endpoint_request_payload::<InvokeEndpoint>(&InvokeRequest {
+                request: request.command,
+            })
+            .map_err(|_| {
+                invalid(
+                    "invalid_command_request",
+                    "command request could not be encoded",
+                )
+            })?;
         if payload.len() > 256 * 1024 {
             return Err(invalid(
                 "command_request_too_large",
@@ -113,13 +115,13 @@ impl<'a> CommandApplicationHandle<'a> {
                     deadline_ms: request.deadline_ms,
                 },
                 request.plugin_id,
-                COMMAND_INTERFACE_ID.to_owned(),
-                OP_INVOKE_COMMAND.to_owned(),
+                bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_command::contract::OP_INVOKE.as_str().to_owned(),
                 payload,
             )
             .await
             .map_err(plugin_failure)?;
-        decode(response)
+        decode::<InvokeEndpoint>(response)
     }
 }
 
@@ -137,9 +139,9 @@ fn plugin_failure(error: PluginApplicationFailure) -> CommandApplicationFailure 
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(
+fn decode<E: bmux_plugin_sdk::TypedServiceEndpoint>(
     response: PluginServiceResponse,
-) -> Result<T, CommandApplicationFailure> {
+) -> Result<E::Response, CommandApplicationFailure> {
     if let Some(error) = response.error {
         return Err(CommandApplicationFailure {
             code: error.code,
@@ -152,7 +154,7 @@ fn decode<T: serde::de::DeserializeOwned>(
             "command response exceeds the bounded output allowance",
         ));
     }
-    serde_json::from_slice(&response.payload).map_err(|_| {
+    bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload).map_err(|_| {
         invalid(
             "invalid_command_response",
             "command owner returned an invalid typed response",
@@ -168,13 +170,18 @@ impl CommandApplication for CommandApplicationHandle<'_> {
         let response = ServicesApplicationHandle::new(self.state, self.client_id)
             .invoke_plugin_service(
                 plugin_id,
-                COMMAND_INTERFACE_ID.to_owned(),
-                OP_LIST_COMMANDS.to_owned(),
-                Vec::new(),
+                bcode_command::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_command::contract::OP_LIST.as_str().to_owned(),
+                bcode_plugin_sdk::endpoint_request_payload::<ListEndpoint>(&()).map_err(|_| {
+                    invalid(
+                        "invalid_command_request",
+                        "command request could not be encoded",
+                    )
+                })?,
             )
             .await
             .map_err(plugin_failure)?;
-        decode(response)
+        decode::<ListEndpoint>(response)
     }
 
     async fn invoke_command(&self, request: CommandInvocationRequest) -> CommandInvocationResult {
@@ -221,7 +228,7 @@ id = "test.blocked-command"
 name = "Blocked command cancellation fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.command/v1"
+interface_id = "commands/v1"
 invocation_operations = ["invoke"]
 [[command_contributions]]
 id = "block"
@@ -465,8 +472,10 @@ library = "libtest_blocked_command.dylib"
                 format: bcode_command::CommandTextFormat::Markdown,
             }],
         };
-        let decoded: InvokeCommandResponse = decode(PluginServiceResponse {
-            payload: serde_json::to_vec(&response).unwrap(),
+        let decoded = decode::<InvokeEndpoint>(PluginServiceResponse {
+            payload: bmux_plugin_sdk::service_contract::encode_response(
+                &bmux_plugin_sdk::encode_service_message(&response).unwrap(),
+            ),
             error: None,
         })
         .unwrap();
@@ -478,7 +487,7 @@ library = "libtest_blocked_command.dylib"
 
     #[test]
     fn service_error_wins_over_payload_and_invalid_response_is_secret_safe() {
-        let error = decode::<CommandList>(PluginServiceResponse {
+        let error = decode::<ListEndpoint>(PluginServiceResponse {
             payload: b"invalid-private-payload".to_vec(),
             error: Some(bcode_plugin_sdk::application::PluginServiceError {
                 code: "owner_failure".to_owned(),
@@ -488,7 +497,7 @@ library = "libtest_blocked_command.dylib"
         .unwrap_err();
         assert_eq!(error.code, "owner_failure");
         assert_eq!(error.message, "owner public diagnostic");
-        let invalid = decode::<CommandList>(PluginServiceResponse {
+        let invalid = decode::<ListEndpoint>(PluginServiceResponse {
             payload: b"invalid-private-payload".to_vec(),
             error: None,
         })

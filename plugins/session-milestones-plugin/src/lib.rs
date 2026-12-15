@@ -7,9 +7,9 @@
 pub mod policy;
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandExecution,
-    CommandOwner, CommandSessionRequirement, CommandSurface, CommandTextFormat,
-    InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND, SlashCommandContribution,
+    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandOwner,
+    CommandSessionRequirement, CommandSurface, CommandTextFormat, InvokeCommandResponse,
+    SlashCommandContribution,
 };
 use bcode_plugin_sdk::milestones::{MilestonesHostRequest, MilestonesHostResponse};
 use bcode_plugin_sdk::prelude::*;
@@ -39,8 +39,8 @@ impl RustPlugin for SessionMilestonesPlugin {
         if context.request.interface_id == policy::INTERFACE_ID {
             return invoke_policy(&context);
         }
-        if context.request.interface_id != COMMAND_INTERFACE_ID
-            || context.request.operation != OP_INVOKE_COMMAND
+        if !command_service::is_command_request(&context.request)
+            || context.request.operation != bcode_command::contract::OP_INVOKE.as_str()
         {
             return ServiceResponse::error(
                 "unsupported_operation",
@@ -159,13 +159,13 @@ fn command_request(
 }
 
 fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
-    let Ok(request) = context.request.payload_json::<InvokeCommandRequest>() else {
+    let Ok(request) = command_service::decode_invoke(&context.request) else {
         return ServiceResponse::error("invalid_request", "invalid milestone command");
     };
     if request.command_id != COMMAND_ID {
         return ServiceResponse::error("unknown_command", "unknown milestone command");
     }
-    let Some(session_id) = request.context.and_then(|context| context.session_id) else {
+    let Some(session_id) = request.context.and_then(|context| context.session()) else {
         return ServiceResponse::error("session_required", "milestones require an active session");
     };
     let args = request
@@ -207,7 +207,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
         }
         _ => return ServiceResponse::error("unavailable", "milestone host service unavailable"),
     };
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: response.success,
         message: None,
         updated_model: None,

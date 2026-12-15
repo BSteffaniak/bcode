@@ -146,6 +146,7 @@ pub async fn consume_effects(
                 }
             }
             bcode_command::CommandEffect::OpenSession { session_id, focus } => {
+                let session_id = &bcode_command::session_id(*session_id);
                 client.session_summary(*session_id).await.map_or_else(
                     |_| {
                         failed = true;
@@ -284,10 +285,10 @@ mod tests {
             bcode_client::BcodeClient::new(bcode_ipc::IpcEndpoint::unix_socket("unused.sock"));
         let response = response(
             false,
-            vec![CommandEffect::OpenSession {
-                session_id: SessionId::new(),
-                focus: SessionOpenFocus::Composer,
-            }],
+            vec![CommandEffect::open_session(
+                SessionId::new(),
+                SessionOpenFocus::Composer,
+            )],
         );
         let (result, failed) = consume_invocation(
             &client,
@@ -352,10 +353,10 @@ mod tests {
         ));
         let failed_response = response(
             false,
-            vec![CommandEffect::OpenSession {
-                session_id: SessionId::new(),
-                focus: SessionOpenFocus::Composer,
-            }],
+            vec![CommandEffect::open_session(
+                SessionId::new(),
+                SessionOpenFocus::Composer,
+            )],
         );
         let (outcomes, failed) = consume_effects(&client, "producer", &failed_response).await;
         assert!(failed);

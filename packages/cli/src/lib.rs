@@ -12034,8 +12034,8 @@ async fn execute_plugin_command(
     }
     validate_plugin_service_route(
         Some(plugin_id),
-        bcode_command::COMMAND_INTERFACE_ID,
-        bcode_command::OP_INVOKE_COMMAND,
+        bcode_command::contract::INTERFACE_ID.as_str(),
+        bcode_command::contract::OP_INVOKE.as_str(),
     )?;
     let client = BcodeClient::default_endpoint();
     // The owning application resolves canonical session/workspace facts. CLI context
@@ -12049,7 +12049,7 @@ async fn execute_plugin_command(
                 context
                     .session_id
                     .is_none()
-                    .then(|| context.working_directory.clone())
+                    .then(|| context.working_directory())
             }),
             deadline_ms,
             command: request,

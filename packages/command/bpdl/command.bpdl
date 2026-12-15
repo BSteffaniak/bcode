@@ -1,98 +1,107 @@
-// BPDL reference contract for Bcode command registry services.
-//
-// This is the first small Bcode service modeled in BPDL so future command
-// registry clients/providers can use generated request/response bindings
-// instead of handwritten envelopes.
+/// User-invoked commands a plugin contributes to the palette and slash
+/// surfaces: the owner lists them and runs one with host-supplied context.
+plugin bcode.command version 1;
 
-plugin bcode.cmd version 1;
+capability COMMAND = bcode.command.provider;
 
-capability COMMAND_REGISTRY = bcode.cmd.registry;
-
-@capability(COMMAND_REGISTRY)
-interface command-registry-query {
-    enum command-surface {
-        palette,
-        slash,
-        keybinding,
-    }
-
-    enum command-owner-kind {
-        host,
-        plugin_owner,
-    }
-
-    record command-owner {
-        kind: command-owner-kind,
-        plugin_id: string?,
-    }
-
-    enum command-action-kind {
-        host,
-        plugin_action,
-        service,
-    }
-
-    record command-action {
-        kind: command-action-kind,
-        route: string?,
-        plugin_id: string?,
-        command_name: string?,
-        interface_id: string?,
-        operation: string?,
-        payload: bytes?,
-    }
-
-    record command-contribution {
+/// A plugin's commands. The operations share one interface, and so one
+/// scheduling class in the owner's manifest; a failure to run a command is
+/// the call's error, a command's own failure `success = false`.
+@capability(COMMAND)
+@interface-version(1)
+interface commands {
+    /// Command metadata for palette and slash discovery.
+    @strict
+    record command-info {
         id: string,
-        title: string,
-        description: string?,
-        category: string?,
-        surfaces: list<command-surface>,
-        slash_name: string?,
-        slash_aliases: list<string>,
-        argument_names: list<string>,
-        session_requirement: string,
-        owner: command-owner,
-        action: command-action,
+        name: string,
+        @default description: string?,
+        @default requires_args: bool,
+        @default category: string?,
     }
 
-    record list-commands-input {
-        surface: command-surface?,
+    /// The commands a plugin lists.
+    @strict
+    record command-list {
+        commands: list<command-info>,
     }
 
-    record list-commands-output {
-        commands: list<command-contribution>,
+    /// Canonical application context the host supplies, never user arguments.
+    @strict
+    record command-invocation-context {
+        /// Active canonical session, when invoked from one.
+        @default session_id: uuid?,
+        /// Canonical session or launch working directory selected by the host.
+        working_directory: string,
     }
 
-    query list-commands(request: list-commands-input) -> list-commands-output;
-}
-
-@capability(COMMAND_REGISTRY)
-interface command-registry-command {
-    record command-contribution {
-        id: string,
-        title: string,
-        description: string?,
-        category: string?,
-        slash_name: string?,
-        slash_aliases: list<string>,
-        argument_names: list<string>,
-        session_requirement: string,
-    }
-
-    record register-command-input {
-        contribution: command-contribution,
-    }
-
-    record invoke-command-input {
+    /// Run one command.
+    @strict
+    record invoke-command-request {
         command_id: string,
-        args_json: string?,
+        @default args: map<string, string>,
+        /// Trusted application context supplied independently of user arguments.
+        @default context: command-invocation-context?,
     }
 
-    record invoke-command-output {
-        output_json: string?,
+    /// Renderer-neutral format of command-contributed transcript text.
+    enum command-text-format {
+        /// Preserve text literally.
+        @default plain_text,
+        /// Render Markdown-compatible text.
+        markdown,
+        /// Pretty-print valid JSON and preserve invalid JSON literally.
+        json,
     }
 
-    command register(request: register-command-input) -> unit;
-    command invoke(request: invoke-command-input) -> invoke-command-output;
+    /// Frontend-neutral focus applied after opening a session.
+    enum session-open-focus {
+        /// The frontend's ordinary session focus.
+        @default default,
+        /// The session composer, when supported.
+        composer,
+    }
+
+    /// A model reasoning effort a command selected.
+    enum reasoning-effort {
+        low,
+        medium,
+        high,
+    }
+
+    /// A generic effect a plugin-owned command requests of the frontend.
+    @strict
+    @tag("type")
+    variant command-effect {
+        /// Open a shallow local X-ray observation of the exact canonical session.
+        open_xray { session_id: uuid },
+        /// Copy literal text to the clipboard.
+        copy_text { text: string },
+        /// Show a status message.
+        status { message: string },
+        /// Append text to the current transcript.
+        append_text { text: string, @default format: command-text-format },
+        /// Toggle a generic host surface by stable surface id.
+        toggle_surface { surface_id: string },
+        /// Open a plugin-contributed surface.
+        open_plugin_surface { surface_kind: string, instance_id: string, @default options: json },
+        /// Open one canonical session through the host application boundary.
+        open_session { session_id: uuid, @default focus: session-open-focus },
+    }
+
+    /// The outcome of one command.
+    @strict
+    record invoke-command-response {
+        success: bool,
+        @default message: string?,
+        @default updated_model: string?,
+        @default updated_provider: string?,
+        @default updated_thinking: reasoning-effort?,
+        @default effects: list<command-effect>,
+    }
+
+    /// The plugin's commands.
+    command list() -> command-list;
+    /// Run one command.
+    command invoke(request: invoke-command-request) -> invoke-command-response;
 }

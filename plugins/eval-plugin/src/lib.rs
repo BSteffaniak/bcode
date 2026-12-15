@@ -18,8 +18,8 @@ mod keybindings;
 pub mod tui;
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandResponse,
 };
 use bcode_eval::{
     LoadSdkEvalRunRequest, LoadSdkEvalRunResponse, OP_LOAD_SDK_EVAL_RUN,
@@ -56,7 +56,7 @@ impl RustPlugin for EvalPlugin {
         if context.request.interface_id == SDK_EVAL_ARTIFACT_INTERFACE_ID {
             return invoke_sdk_eval_artifact_service(&context.request);
         }
-        if context.request.interface_id != COMMAND_INTERFACE_ID {
+        if !command_service::is_command_request(&context.request) {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported eval plugin service interface",
@@ -125,20 +125,20 @@ fn invoke_sdk_eval_artifact_service(request: &ServiceRequest) -> ServiceResponse
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "unsupported eval command operation",
         );
     }
-    let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&request.payload) else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error(
             "invalid_request",
             "invalid eval command invocation request",
         );
     };
     match request.command_id.as_str() {
-        COMMAND_OPEN_PICKER => json_response(&InvokeCommandResponse {
+        COMMAND_OPEN_PICKER => command_service::respond(&InvokeCommandResponse {
             success: true,
             message: Some("Opening eval run picker".to_string()),
             updated_model: None,
@@ -152,7 +152,7 @@ fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
 }
 
 fn open_latest_response() -> ServiceResponse {
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: Some("Opening latest eval run".to_string()),
         updated_model: None,
@@ -315,18 +315,20 @@ mod tests {
         let request = service_request(command_id);
         let response = invoke_command_service(&request);
         assert_eq!(response.error, None);
-        serde_json::from_slice::<InvokeCommandResponse>(&response.payload).expect("response json")
+        command_service::decode_response(&response.payload).expect("response frame")
     }
 
     fn service_request(command_id: &str) -> ServiceRequest {
         ServiceRequest {
-            interface_id: COMMAND_INTERFACE_ID.to_string(),
-            operation: OP_INVOKE_COMMAND.to_string(),
-            payload: serde_json::to_vec(&InvokeCommandRequest {
-                command_id: command_id.to_string(),
-                args: std::collections::BTreeMap::new(),
-                context: None,
-            })
+            interface_id: bcode_command::contract::INTERFACE_ID.as_str().to_string(),
+            operation: bcode_command::contract::OP_INVOKE.as_str().to_string(),
+            payload: bcode_plugin_sdk::command_service::invoke_payload(
+                bcode_command::InvokeCommandRequest {
+                    command_id: command_id.to_string(),
+                    args: std::collections::BTreeMap::new(),
+                    context: None,
+                },
+            )
             .expect("request json"),
         }
     }

@@ -73,13 +73,8 @@ impl ConcurrentRustPlugin for LoopPlugin {
             }
             STEP_INTERFACE_ID => judge::invoke(&context),
             TEMPLATE_INTERFACE_ID => templates::invoke(&context),
-            bcode_command::COMMAND_INTERFACE_ID
-                if request.operation == bcode_command::OP_INVOKE_COMMAND =>
-            {
-                match request.payload_json::<bcode_command::InvokeCommandRequest>() {
-                    Ok(command) => json_response(&commands::respond(&command)),
-                    Err(error) => ServiceResponse::error("invalid_request", error.to_string()),
-                }
+            _ if command_service::is_command_request(request) => {
+                command_service::serve(request, |command| Ok(commands::respond(&command)))
             }
             _ => ServiceResponse::error("unsupported_operation", "unsupported loop operation"),
         }

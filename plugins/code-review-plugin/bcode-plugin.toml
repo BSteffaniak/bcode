@@ -12,7 +12,7 @@ categories = ["review"]
 [[services]]
 class                 = "control"
 description           = "Plugin-owned code review commands"
-interface_id          = "bcode.command/v1"
+interface_id          = "commands/v1"
 invocation_operations = ["invoke"]
 name                  = "Code Review Commands"
 

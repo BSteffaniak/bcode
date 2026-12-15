@@ -2,13 +2,10 @@
 #![warn(clippy::all, clippy::pedantic, clippy::nursery, clippy::cargo)]
 #![allow(clippy::multiple_crate_versions)]
 
-//! Command contract types and `bcode.command/v1` service interface for Bcode.
+//! Command contract types and the `commands/v1` service interface for Bcode.
 //!
 //! Plugins declare this interface in their manifest to contribute commands
 //! discoverable via the control panel and slash commands.
-
-#[cfg(test)]
-mod bpdl_contract_tests;
 
 pub mod application;
 pub mod cli;
@@ -19,157 +16,119 @@ use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Plugin service interface for command providers / core command registry.
-pub const COMMAND_INTERFACE_ID: &str = "bcode.command/v1";
-
-/// Operation to list available commands (returns `CommandList`).
-pub const OP_LIST_COMMANDS: &str = "list";
-
-/// Operation to invoke a command (request `InvokeCommandRequest`, response `InvokeCommandResponse`).
-pub const OP_INVOKE_COMMAND: &str = "invoke";
-
-/// Command metadata for palette / slash discovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandInfo {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub requires_args: bool,
-    #[serde(default)]
-    pub category: Option<String>,
+/// The command contract generated from `bpdl/command.bpdl`.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/command.rs"));
 }
 
-/// Response to `OP_LIST_COMMANDS`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandList {
-    pub commands: Vec<CommandInfo>,
+/// Interface identity, operations and endpoints of the generated contract.
+pub use bpdl::commands as contract;
+pub use bpdl::commands::{
+    CommandEffect, CommandInfo, CommandInvocationContext, CommandList, CommandTextFormat,
+    InvokeCommandRequest, InvokeCommandResponse, SessionOpenFocus,
+};
+
+impl CommandInvocationContext {
+    /// Context for an invocation from `session_id` (if any) in `working_directory`.
+    #[must_use]
+    pub fn new(session_id: Option<SessionId>, working_directory: &std::path::Path) -> Self {
+        Self {
+            session_id: session_id.map(|id| id.0.into()),
+            working_directory: working_directory.to_string_lossy().into_owned(),
+        }
+    }
+
+    /// The active canonical session, when invoked from one.
+    #[must_use]
+    pub fn session(&self) -> Option<SessionId> {
+        self.session_id.map(session_id)
+    }
+
+    /// The working directory the host selected.
+    #[must_use]
+    pub fn working_directory(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(&self.working_directory)
+    }
 }
 
-/// Canonical application context supplied by the host for command invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CommandInvocationContext {
-    /// Active canonical session, when the command was invoked from one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<SessionId>,
-    /// Canonical session or launch working directory selected by the host.
-    pub working_directory: std::path::PathBuf,
+impl InvokeCommandResponse {
+    /// A response with only `success` and `message` set.
+    #[must_use]
+    pub const fn new(success: bool, message: Option<String>) -> Self {
+        Self {
+            success,
+            message,
+            updated_model: None,
+            updated_provider: None,
+            updated_thinking: None,
+            effects: Vec::new(),
+        }
+    }
+
+    /// The reasoning effort the command selected, if any.
+    #[must_use]
+    pub fn thinking(&self) -> Option<ReasoningEffort> {
+        self.updated_thinking.map(Into::into)
+    }
 }
 
-/// Request payload for `OP_INVOKE_COMMAND`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvokeCommandRequest {
-    pub command_id: String,
-    #[serde(default)]
-    pub args: BTreeMap<String, String>,
-    /// Trusted application context supplied independently from user arguments.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<CommandInvocationContext>,
+impl CommandEffect {
+    /// Open an X-ray observation of `session`.
+    #[must_use]
+    pub fn open_xray(session: SessionId) -> Self {
+        Self::OpenXray {
+            session_id: session.0.into(),
+        }
+    }
+
+    /// Open `session` with `focus`.
+    #[must_use]
+    pub fn open_session(session: SessionId, focus: SessionOpenFocus) -> Self {
+        Self::OpenSession {
+            session_id: session.0.into(),
+            focus,
+        }
+    }
 }
 
-/// Response from command invocation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InvokeCommandResponse {
-    pub success: bool,
-    #[serde(default)]
-    pub message: Option<String>,
-    #[serde(default)]
-    pub updated_model: Option<String>,
-    #[serde(default)]
-    pub updated_provider: Option<String>,
-    #[serde(default)]
-    pub updated_thinking: Option<ReasoningEffort>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub effects: Vec<CommandEffect>,
+/// Whether `interface_id`/`operation` names a command invocation.
+#[must_use]
+pub fn is_command_invocation(interface_id: &str, operation: &str) -> bool {
+    interface_id == contract::INTERFACE_ID.as_str() && operation == contract::OP_INVOKE.as_str()
 }
 
-/// Renderer-neutral format for command-contributed transcript text.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CommandTextFormat {
-    /// Preserve text literally.
-    #[default]
-    PlainText,
-    /// Render Markdown-compatible text.
-    Markdown,
-    /// Pretty-print valid JSON and preserve invalid JSON literally.
-    Json,
+/// The canonical session a contract session id names.
+#[must_use]
+pub fn session_id(id: switchy_uuid::Uuid) -> SessionId {
+    SessionId(id.into())
 }
 
-/// Generic effect requested by a plugin-owned command.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum CommandEffect {
-    /// Open a shallow local X-ray observation for the exact canonical session.
-    /// The frontend retains its existing application target; this is not session control.
-    OpenXray {
-        /// Canonical session identity supplied by typed invocation context.
-        session_id: SessionId,
-    },
-    /// Copy literal text to the frontend's clipboard. Report write failures to the user.
-    CopyText {
-        /// Complete text to copy without presentation formatting.
-        text: String,
-    },
-    /// Show a user-facing status message.
-    Status {
-        /// Message to show.
-        message: String,
-    },
-    /// Append text to the current transcript.
-    ///
-    /// `format` is renderer-neutral and explicit. Omit it for backward-compatible plain text;
-    /// use `markdown` or `json` only when the command owns those semantics.
-    AppendText {
-        /// Text to append.
-        text: String,
-        /// Explicit renderer-neutral text format. Omitted legacy values remain plain text.
-        #[serde(default, skip_serializing_if = "is_plain_text_format")]
-        format: CommandTextFormat,
-    },
-    /// Toggle a generic host surface by stable surface id.
-    ToggleSurface {
-        /// Surface id to toggle.
-        surface_id: String,
-    },
-    /// Open a plugin-contributed TUI surface.
-    ///
-    /// The kind resolves against the invoking plugin first; a kind it does not declare opens
-    /// the surface of the one loaded frontend plugin that does.
-    OpenPluginSurface {
-        /// Surface kind declared by the invoking plugin or by exactly one other plugin.
-        surface_kind: String,
-        /// Surface instance id.
-        instance_id: String,
-        /// Plugin-defined JSON options.
-        #[serde(default)]
-        options: serde_json::Value,
-    },
-    /// Open one canonical session through the host application boundary.
-    OpenSession {
-        /// Canonical destination session identity.
-        session_id: SessionId,
-        /// Optional frontend-neutral focus request.
-        #[serde(default)]
-        focus: SessionOpenFocus,
-    },
+impl From<ReasoningEffort> for bpdl::commands::ReasoningEffort {
+    fn from(effort: ReasoningEffort) -> Self {
+        match effort {
+            ReasoningEffort::Low => Self::Low,
+            ReasoningEffort::Medium => Self::Medium,
+            ReasoningEffort::High => Self::High,
+        }
+    }
 }
 
-/// Frontend-neutral focus target applied after opening a session.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SessionOpenFocus {
-    /// Let the frontend choose its ordinary session focus.
-    #[default]
-    Default,
-    /// Focus the session composer when supported.
-    Composer,
-}
-
-#[allow(clippy::trivially_copy_pass_by_ref)]
-fn is_plain_text_format(format: &CommandTextFormat) -> bool {
-    *format == CommandTextFormat::PlainText
+impl From<bpdl::commands::ReasoningEffort> for ReasoningEffort {
+    fn from(effort: bpdl::commands::ReasoningEffort) -> Self {
+        match effort {
+            bpdl::commands::ReasoningEffort::Low => Self::Low,
+            bpdl::commands::ReasoningEffort::Medium => Self::Medium,
+            bpdl::commands::ReasoningEffort::High => Self::High,
+        }
+    }
 }
 
 /// Command owner identity.
@@ -702,12 +661,12 @@ mod tests {
     }
 
     #[test]
-    fn append_text_defaults_legacy_payloads_to_plain_text() {
+    fn append_text_defaults_an_absent_format_to_plain_text() {
         let effect = serde_json::from_value::<CommandEffect>(serde_json::json!({
             "type": "append_text",
             "text": "* literal"
         }))
-        .expect("legacy append text");
+        .expect("append text without a format");
 
         assert_eq!(
             effect,
@@ -715,10 +674,6 @@ mod tests {
                 text: "* literal".to_owned(),
                 format: CommandTextFormat::PlainText,
             }
-        );
-        assert_eq!(
-            serde_json::to_value(effect).expect("serialize legacy-compatible effect"),
-            serde_json::json!({"type": "append_text", "text": "* literal"})
         );
     }
 
@@ -782,10 +737,10 @@ mod tests {
         let request = InvokeCommandRequest {
             command_id: "bcode.example.open".to_owned(),
             args: BTreeMap::from([("target".to_owned(), "user input".to_owned())]),
-            context: Some(CommandInvocationContext {
-                session_id: Some(session_id),
-                working_directory: std::path::PathBuf::from("/workspace"),
-            }),
+            context: Some(CommandInvocationContext::new(
+                Some(session_id),
+                std::path::Path::new("/workspace"),
+            )),
         };
 
         let value = serde_json::to_value(&request).expect("serialize request");
@@ -793,9 +748,31 @@ mod tests {
         assert_eq!(value["context"]["session_id"], session_id.to_string());
         assert!(value["args"].get("session_id").is_none());
         assert!(value["args"].get("cwd").is_none());
+        let decoded =
+            serde_json::from_value::<InvokeCommandRequest>(value).expect("deserialize request");
+        assert_eq!(decoded, request);
         assert_eq!(
-            serde_json::from_value::<InvokeCommandRequest>(value).expect("deserialize request"),
-            request
+            decoded.context.and_then(|context| context.session()),
+            Some(session_id)
+        );
+    }
+
+    #[test]
+    fn strict_command_requests_refuse_undeclared_fields() {
+        assert!(
+            serde_json::from_value::<InvokeCommandRequest>(serde_json::json!({
+                "command_id": "example",
+                "unexpected": true
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CommandEffect>(serde_json::json!({
+                "type": "status",
+                "message": "done",
+                "unexpected": true
+            }))
+            .is_err()
         );
     }
 

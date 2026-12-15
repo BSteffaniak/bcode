@@ -396,7 +396,7 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
         workspace: request
             .context
             .as_ref()
-            .map(|context| context.working_directory.clone()),
+            .map(bcode_command::CommandInvocationContext::working_directory),
         session: request
             .context
             .as_ref()
@@ -583,7 +583,7 @@ mod tests {
 
     #[tokio::test]
     async fn loops_and_goals_name_the_workflow_plugin_when_it_is_disabled() {
-        let disabled = || Daemon::offering(&[("bcode.loop", "bcode.command/v1")]);
+        let disabled = || Daemon::offering(&[("bcode.loop", "commands/v1")]);
         for (template, action) in [
             (
                 templates::LOOP,

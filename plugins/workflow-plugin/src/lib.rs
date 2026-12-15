@@ -241,7 +241,7 @@ impl ConcurrentRustPlugin for WorkflowPlugin {
         if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
             return tools::invoke_service(self.host().as_deref(), &context);
         }
-        if context.request.interface_id == bcode_command::COMMAND_INTERFACE_ID {
+        if command_service::is_command_request(&context.request) {
             return invoke_command(&context.request);
         }
         if context.request.interface_id == bcode_plugin_sdk::composer::COMPOSER_INTERFACE_ID {
@@ -320,10 +320,10 @@ pub fn open_command() -> bcode_command::CommandContribution {
 /// Answer `/workflows`: open the workflow surface, at the catalog entry or run its argument
 /// names.
 fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != bcode_command::OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error("unsupported_operation", "unsupported workflow command");
     }
-    let Ok(request) = request.payload_json::<bcode_command::InvokeCommandRequest>() else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error("invalid_request", "invalid workflow command");
     };
     if request.command_id != OPEN_COMMAND {
@@ -338,7 +338,7 @@ fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
         || serde_json::json!({}),
         |target| serde_json::json!({ TARGET_OPTION: target }),
     );
-    ServiceResponse::json(&bcode_command::InvokeCommandResponse {
+    bcode_plugin_sdk::command_service::respond(&bcode_command::InvokeCommandResponse {
         success: true,
         message: None,
         updated_model: None,
@@ -350,7 +350,6 @@ fn invoke_command(request: &ServiceRequest) -> ServiceResponse {
             options,
         }],
     })
-    .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
 }
 
 /// Answer a glance at an agent step's session, read through this process's daemon clients.

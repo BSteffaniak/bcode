@@ -20,11 +20,10 @@ pub mod tui;
 
 pub use bcode_code_review::{CodeReviewConfig, CodeReviewStateLocation};
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandResponse,
 };
 use bcode_plugin_sdk::prelude::*;
-use service::json_response;
 
 /// Code review plugin service interface.
 pub const CODE_REVIEW_SERVICE_INTERFACE_ID: &str = "bcode.code_review/v1";
@@ -92,7 +91,7 @@ impl ConcurrentRustPlugin for CodeReviewPlugin {
     }
 
     fn invoke_service_concurrent(&self, context: NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id == COMMAND_INTERFACE_ID {
+        if command_service::is_command_request(&context.request) {
             return invoke_command_service(&context.request);
         }
         if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) {
@@ -143,20 +142,20 @@ fn diff_toggle_command() -> CommandContribution {
 }
 
 fn invoke_command_service(request: &ServiceRequest) -> ServiceResponse {
-    if request.operation != OP_INVOKE_COMMAND {
+    if request.operation != bcode_command::contract::OP_INVOKE.as_str() {
         return ServiceResponse::error(
             "unsupported_operation",
             "unsupported code review command operation",
         );
     }
-    let Ok(request) = serde_json::from_slice::<InvokeCommandRequest>(&request.payload) else {
+    let Ok(request) = command_service::decode_invoke(request) else {
         return ServiceResponse::error(
             "invalid_request",
             "invalid code review command invocation request",
         );
     };
     match request.command_id.as_str() {
-        "diff.toggle" => json_response(&InvokeCommandResponse {
+        "diff.toggle" => command_service::respond(&InvokeCommandResponse {
             success: true,
             message: None,
             updated_model: None,

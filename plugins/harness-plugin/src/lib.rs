@@ -18,8 +18,8 @@ pub use protocol::{
 };
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandOwner,
-    CommandSurface, InvokeCommandRequest, InvokeCommandResponse, OP_INVOKE_COMMAND,
+    CommandAction, CommandContribution, CommandEffect, CommandOwner, CommandSurface,
+    InvokeCommandResponse,
 };
 use bcode_plugin_sdk::prelude::*;
 use std::collections::BTreeSet;
@@ -77,7 +77,7 @@ impl ConcurrentRustPlugin for HarnessPlugin {
             _ if bcode_plugin_sdk::tool_service::is_tool_request(&context.request) => {
                 tools::invoke(&context)
             }
-            (COMMAND_INTERFACE_ID, OP_INVOKE_COMMAND) => invoke_command(&context),
+            _ if command_service::is_command_request(&context.request) => invoke_command(&context),
             _ => ServiceResponse::error(
                 "unsupported_operation",
                 "unsupported managed harness operation",
@@ -87,7 +87,7 @@ impl ConcurrentRustPlugin for HarnessPlugin {
 }
 
 fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
-    let Ok(request) = context.request.payload_json::<InvokeCommandRequest>() else {
+    let Ok(request) = command_service::decode_invoke(&context.request) else {
         return ServiceResponse::error("invalid_request", "invalid harness command");
     };
     let Some(operation) = request
@@ -124,7 +124,7 @@ fn invoke_command(context: &NativeServiceContext) -> ServiceResponse {
         .unwrap_or_default()
         .to_owned();
     match tools::bridge(context, invocation_id, None, operation, payload) {
-        Ok(payload) => json_response(&InvokeCommandResponse {
+        Ok(payload) => command_service::respond(&InvokeCommandResponse {
             success: true,
             message: Some(
                 "Managed session operation acknowledged; receipt is not assignment completion"

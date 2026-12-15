@@ -7,9 +7,9 @@
 pub mod categorization;
 
 use bcode_command::{
-    COMMAND_INTERFACE_ID, CommandAction, CommandContribution, CommandEffect, CommandExecution,
-    CommandOwner, CommandSessionRequirement, CommandSurface, InvokeCommandRequest,
-    InvokeCommandResponse, OP_INVOKE_COMMAND, SessionOpenFocus, SlashCommandContribution,
+    CommandAction, CommandContribution, CommandEffect, CommandExecution, CommandOwner,
+    CommandSessionRequirement, CommandSurface, InvokeCommandRequest, InvokeCommandResponse,
+    SessionOpenFocus, SlashCommandContribution,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::{
@@ -62,14 +62,14 @@ impl RustPlugin for SessionDerivationPlugin {
         {
             return categorization::invoke(&context);
         }
-        if context.request.interface_id != COMMAND_INTERFACE_ID
-            || context.request.operation != OP_INVOKE_COMMAND
+        if !command_service::is_command_request(&context.request)
+            || context.request.operation != bcode_command::contract::OP_INVOKE.as_str()
         {
             return ServiceResponse::error("unsupported_operation", "unsupported operation");
         }
-        let request = match context.request.payload_json::<InvokeCommandRequest>() {
+        let request = match command_service::decode_invoke(&context.request) {
             Ok(request) => request,
-            Err(error) => return ServiceResponse::error("invalid_request", error.to_string()),
+            Err(response) => return response,
         };
         invoke_command(&context, request)
     }
@@ -130,11 +130,11 @@ fn invoke_command(
     let Some(command_context) = request.context else {
         return ServiceResponse::error("session_required", "command requires session context");
     };
-    let Some(session_id) = command_context.session_id else {
+    let Some(session_id) = command_context.session() else {
         return ServiceResponse::error("session_required", "command requires an active session");
     };
     if request.command_id == COPY_SESSION_ID_COMMAND_ID {
-        return json_response(&copy_session_id_response(session_id));
+        return command_service::respond(&copy_session_id_response(session_id));
     }
     let snapshot = match call_derivation_service(
         context,
@@ -230,20 +230,20 @@ fn invoke_command(
             "session derivation did not succeed",
         );
     };
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: Some(format!("Created {}", session.display_title())),
         updated_model: None,
         updated_provider: None,
         updated_thinking: None,
-        effects: vec![CommandEffect::OpenSession {
-            session_id: session.id,
-            focus: if operation_kind == "fork" {
+        effects: vec![CommandEffect::open_session(
+            session.id,
+            if operation_kind == "fork" {
                 SessionOpenFocus::Composer
             } else {
                 SessionOpenFocus::Default
             },
-        }],
+        )],
     })
 }
 
@@ -282,7 +282,7 @@ fn prompt_selection_fallback(
         let preview = candidate.preview.replace('\n', " ");
         let _ = writeln!(text, "* `{}` — {}", candidate.sequence, preview);
     }
-    json_response(&InvokeCommandResponse {
+    command_service::respond(&InvokeCommandResponse {
         success: true,
         message: Some("Select a prompt to fork".to_owned()),
         updated_model: None,
@@ -363,11 +363,6 @@ fn parse_arguments(arguments: &str) -> BTreeMap<String, String> {
         .filter_map(|part| part.split_once('='))
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect()
-}
-
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    ServiceResponse::json(value)
-        .unwrap_or_else(|error| ServiceResponse::error("encode_failed", error.to_string()))
 }
 
 #[must_use]
@@ -675,8 +670,8 @@ mod tests {
         let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": PLUGIN_ID,
             "request": {
-                "interface_id": COMMAND_INTERFACE_ID,
-                "operation": OP_INVOKE_COMMAND,
+                "interface_id": bcode_command::contract::INTERFACE_ID.as_str(),
+                "operation": bcode_command::contract::OP_INVOKE.as_str(),
                 "payload": []
             }
         }))
@@ -687,15 +682,14 @@ mod tests {
         let mut request = InvokeCommandRequest {
             command_id: COPY_SESSION_ID_COMMAND_ID.to_owned(),
             args: BTreeMap::from([("session_id".to_owned(), "untrusted".to_owned())]),
-            context: Some(bcode_command::CommandInvocationContext {
-                session_id: Some(session_id),
-                working_directory: std::env::temp_dir(),
-            }),
+            context: Some(bcode_command::CommandInvocationContext::new(
+                Some(session_id),
+                &std::env::temp_dir(),
+            )),
         };
         let response = invoke_command(&context, request.clone());
         assert_eq!(response.error, None);
-        let response: InvokeCommandResponse =
-            serde_json::from_slice(&response.payload).expect("copy response");
+        let response = command_service::decode_response(&response.payload).expect("copy response");
         assert!(response.success);
         assert_eq!(
             response.effects,

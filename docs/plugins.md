@@ -169,12 +169,12 @@ See [Dynamic plugin authentication](dynamic-plugin-authentication.md).
 
 ## Plugin-owned session fork and clone
 
-Executable plugin command contributions require exactly one `bcode.command/v1` service
+Executable plugin command contributions require exactly one `commands/v1` service
 with an explicit invocation declaration:
 
 ```toml
 [[services]]
-interface_id = "bcode.command/v1"
+interface_id = "commands/v1"
 invocation_operations = ["invoke"]
 ```
 
