@@ -27791,9 +27791,8 @@ fn project_tool_result_for_model_context(
     let fixed_chars = |omitted: &std::ops::Range<usize>| {
         marker_for(omitted.len()).chars().count() + footer_for(omitted.clone()).chars().count()
     };
-    let mut reserved = fixed_chars(&(0..char_count));
-    if reserved >= max_context_chars {
-        // Recovery instructions must not displace all source evidence at small limits.
+    let compact = || {
+        // Recovery instructions must not displace the source evidence at small limits.
         let notice = "\n[truncated; recovery instructions exceed context limit]\n";
         let compact_footer = if notice.chars().count() <= max_context_chars / 2 {
             notice
@@ -27803,29 +27802,36 @@ fn project_tool_result_for_model_context(
         let budget = max_context_chars.saturating_sub(compact_footer.chars().count());
         let head_chars = budget / 2;
         let (head, tail) = head_and_tail_chars(result, head_chars, budget - head_chars);
-        return format!("{head}{compact_footer}{tail}");
+        format!("{head}{compact_footer}{tail}")
+    };
+    // At least a quarter of the limit stays source evidence.
+    let max_reserved = max_context_chars - max_context_chars / 4;
+    let mut reserved = fixed_chars(&(0..char_count));
+    if reserved > max_reserved {
+        return compact();
     }
 
     // Recovery text depends on where the cut falls; re-measure until the reservation holds.
-    let mut omitted = 0..char_count;
     for _ in 0..4 {
         let budget = max_context_chars.saturating_sub(reserved);
         let head_chars = budget / 2;
         let tail_chars = budget - head_chars;
-        omitted = head_chars..char_count - tail_chars;
+        let omitted = head_chars..char_count - tail_chars;
         let needed = fixed_chars(&omitted);
         if needed <= reserved {
+            let (head, tail) = head_and_tail_chars(result, head_chars, tail_chars);
+            return format!(
+                "{head}{}{tail}{}",
+                marker_for(omitted.len()),
+                footer_for(omitted)
+            );
+        }
+        reserved = needed.saturating_add(8);
+        if reserved > max_reserved {
             break;
         }
-        reserved = needed.saturating_add(8).min(max_context_chars);
-        omitted = 0..char_count;
     }
-    let (head, tail) = head_and_tail_chars(result, omitted.start, char_count - omitted.end);
-    format!(
-        "{head}{}{tail}{}",
-        marker_for(omitted.len()),
-        footer_for(omitted)
-    )
+    compact()
 }
 
 fn head_and_tail_chars(text: &str, head_chars: usize, tail_chars: usize) -> (&str, &str) {
@@ -27912,12 +27918,12 @@ fn tool_result_recovery(
             _ => {}
         }
         return format!(
-            "No complete copy of this result was retained. To inspect the omitted middle (chars {}-{} of the result), call {} again for a narrower range or a more specific query; {split}.",
+            "No complete copy of this result was retained. To inspect the omitted chars {}-{} of the result, call {} again for a narrower range or a more specific query; {split}.",
             omitted.start, omitted.end, call.name
         );
     }
     format!(
-        "No complete copy of this result was retained. To inspect the omitted middle (chars {}-{} of the result), repeat the originating call for a narrower range or a more specific query; {split}.",
+        "No complete copy of this result was retained. To inspect the omitted chars {}-{} of the result, repeat the originating call for a narrower range or a more specific query; {split}.",
         omitted.start, omitted.end
     )
 }
@@ -27943,7 +27949,7 @@ fn json_string_field_positions<const N: usize>(
     let value_start = raw.find(&key)? + key.len();
     let mut positions = [None; N];
     let mut current = JsonStringPosition::default();
-    let mut chars = raw.char_indices().enumerate().peekable();
+    let mut chars = raw.char_indices().enumerate();
     let record = |positions: &mut [Option<JsonStringPosition>; N],
                   char_index: usize,
                   current: JsonStringPosition| {
@@ -27961,9 +27967,11 @@ fn json_string_field_positions<const N: usize>(
         match character {
             '"' => break,
             '\\' => {
-                let Some((_, (_, escaped))) = chars.next() else {
+                let Some((mut escape_end, (_, escaped))) = chars.next() else {
                     break;
                 };
+                // A cut inside an escape leaves the escaped character unseen.
+                let before = current;
                 match escaped {
                     'n' => {
                         current.newlines += 1;
@@ -27971,17 +27979,22 @@ fn json_string_field_positions<const N: usize>(
                     }
                     'u' => {
                         let hex = (0..4)
-                            .filter_map(|_| chars.next().map(|(_, (_, digit))| digit))
+                            .filter_map(|_| {
+                                chars.next().map(|(index, (_, digit))| {
+                                    escape_end = index;
+                                    digit
+                                })
+                            })
                             .collect::<String>();
                         current.bytes += match u32::from_str_radix(&hex, 16) {
                             Ok(0xd800..=0xdbff) => 4,
-                            Ok(0xdc00..=0xdfff) => 0,
+                            Ok(0xdc00..=0xdfff) | Err(_) => 0,
                             Ok(code) => char::from_u32(code).map_or(3, char::len_utf8),
-                            Err(_) => 0,
                         };
                     }
                     _ => current.bytes += 1,
                 }
+                record(&mut positions, escape_end, before);
             }
             character => current.bytes += character.len_utf8(),
         }
@@ -51856,9 +51869,13 @@ library = "test"
 
     #[test]
     fn truncated_filesystem_read_names_the_exact_omitted_line_range() {
-        let contents = (1..=240)
-            .map(|line| format!("line {line:03}: \"quoted\" body text for the reader\n"))
-            .collect::<String>();
+        let contents = (1..=240).fold(String::new(), |mut contents, line| {
+            let _ = writeln!(
+                contents,
+                "line {line:03}: \"quoted\" body text for the reader"
+            );
+            contents
+        });
         let output = serde_json::json!({ "contents": contents }).to_string();
         for first_line in [1_usize, 40] {
             let call = tool_call(
@@ -51890,9 +51907,10 @@ library = "test"
 
     #[test]
     fn truncated_artifact_read_names_the_exact_omitted_byte_range() {
-        let contents = (0..400)
-            .map(|index| format!("<{index:04}> é\t\n"))
-            .collect::<String>();
+        let contents = (0..400).fold(String::new(), |mut contents, index| {
+            let _ = writeln!(contents, "<{index:04}> é\t");
+            contents
+        });
         let base = 1_000_usize;
         let output = serde_json::json!({
             "path": "/artifacts/out.txt",

@@ -4759,11 +4759,14 @@ mod tests {
         assert!(shown.starts_with("row 0001\nrow 0002\n"));
         assert!(shown.ends_with("row 3000\n"));
         assert_head_and_tail_shown(&full, shown, &visible);
-        // Traces keep every retained byte: the captured head and tail.
+        // Traces keep a bounded head and tail of the captured output, like the model copy but
+        // without the model budget.
         let traced: serde_json::Value = serde_json::from_str(&full_encoded).unwrap();
         let traced = traced["output"].as_str().unwrap();
-        assert!(traced.starts_with(head));
-        assert!(traced.ends_with(&output.text));
+        assert!(traced.starts_with("row 0001\n"));
+        assert!(traced.ends_with("row 3000\n"));
+        assert!(traced.len() > shown.len());
+        assert!(traced.len() <= MAX_INLINE_TERMINAL_OUTPUT_BYTES + 256);
     }
 
     #[cfg(unix)]

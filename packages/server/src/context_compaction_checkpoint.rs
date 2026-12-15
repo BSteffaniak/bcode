@@ -4948,8 +4948,10 @@ mod tests {
             .unwrap()
             .events[0]
             .sequence;
-        // Hours of ordinary work continue after the failure, pushing it out of recent history.
-        for index in 0..300 {
+        // Hours of later work continue after the failure: a little new conversation plus more
+        // non-context activity than the recent-history window holds. (Hundreds of real turns
+        // would exceed the fake model's small window for any compaction, recovered or not.)
+        for index in 0..2 {
             state
                 .sessions
                 .append_event(
@@ -4967,11 +4969,23 @@ mod tests {
                 .append_event(
                     id,
                     SessionEventKind::AssistantMessage {
-                        text: format!("later answer {index}"),
+                        text: format!("later answer {index}; ").repeat(40),
                     },
                 )
                 .await
                 .unwrap();
+        }
+        for _ in 0..600 {
+            append_context_compaction_trace(
+                &state,
+                id,
+                CompactionTraceKind::Skipped,
+                "below_threshold",
+                0,
+                false,
+                Some("later activity below threshold".into()),
+            )
+            .await;
         }
         let old_payload = old.encode().unwrap();
         ProviderBlockedFixture {
