@@ -119,7 +119,26 @@ impl BcodeClient {
         let executable = bcode_daemon_lifecycle::installed_bcode_executable().ok_or_else(|| {
             not_found(std::env::var_os(bcode_daemon_lifecycle::BCODE_BIN_ENV).as_deref())
         })?;
-        Self::for_verified_executable(executable, start).await
+        Self::for_verified_executable(executable, start, true).await
+    }
+
+    /// [`Self::for_installed_bcode`] without a runtime context, for apps that only read or
+    /// change durable state through the daemon and submit no model work.
+    ///
+    /// Configuration is still loaded for client settings, but provider authentication is not
+    /// resolved, so this works whatever the caller's account selection
+    /// ([`BcodeClient::for_daemon_without_runtime_context`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::for_installed_bcode`], except that authentication is never a reason.
+    pub async fn for_installed_bcode_without_runtime_context(
+        start: InstalledDaemonStart,
+    ) -> Result<InstalledBcode, InstalledBcodeError> {
+        let executable = bcode_daemon_lifecycle::installed_bcode_executable().ok_or_else(|| {
+            not_found(std::env::var_os(bcode_daemon_lifecycle::BCODE_BIN_ENV).as_deref())
+        })?;
+        Self::for_verified_executable(executable, start, false).await
     }
 
     /// [`Self::for_installed_bcode`] for the Bcode executable at `executable` (a path the user
@@ -139,15 +158,20 @@ impl BcodeClient {
             None,
         )
         .ok_or_else(|| InstalledBcodeError::NotExecutable(executable.to_path_buf()))?;
-        Self::for_verified_executable(canonical, start).await
+        Self::for_verified_executable(canonical, start, true).await
     }
 
     async fn for_verified_executable(
         executable: PathBuf,
         start: InstalledDaemonStart,
+        runtime_context: bool,
     ) -> Result<InstalledBcode, InstalledBcodeError> {
         let target = verified_target(&executable, start).await?;
         let (config, launch) = crate::load_current_client_config()?;
+        if !runtime_context {
+            let client = Self::for_daemon_without_runtime_context(target, &config)?;
+            return Ok(InstalledBcode { client, executable });
+        }
         let mut client = Self::for_daemon(target, &config, crate::current_working_directory())?;
         // This process loaded the configuration from its own layers, so it can name the
         // sources the daemon re-verifies before admitting session configuration.

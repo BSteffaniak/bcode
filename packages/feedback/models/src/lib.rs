@@ -1300,7 +1300,8 @@ pub struct StartedTriage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IntakeTurnEnding {
-    /// The model or its provider failed; deliver a new generation after a delay.
+    /// The model or its provider failed; deliver a new generation after a growing delay, up
+    /// to [`MAX_FAILED_TRIAGE_TURNS`] turns.
     Failed,
     /// The turn finished without triaging; deliver a new generation, up to
     /// [`MAX_TRIAGE_GENERATIONS`] turns.
@@ -1311,6 +1312,13 @@ pub enum IntakeTurnEnding {
 
 /// Turns that may finish without triaging before delivery is blocked.
 pub const MAX_TRIAGE_GENERATIONS: u32 = 3;
+
+/// Intake turns of one triage round that may end in failure before delivery is blocked.
+///
+/// A failure is usually transient, such as an unavailable provider, so it is retried more
+/// often than a turn that finished without triaging; a failure that persists blocks delivery
+/// with its reason instead of retrying forever.
+pub const MAX_FAILED_TRIAGE_TURNS: u32 = 5;
 
 /// An item's admitted intake turn ended without triaging it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

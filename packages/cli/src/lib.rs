@@ -6662,7 +6662,7 @@ fn dispatch_non_ranking_session_command(
             let confirmation: bcode_session_models::SubmissionResumeConfirmation =
                 serde_json::from_slice(&contents)?;
             print_json(
-                &session_read_client(session_id)
+                &session_model_client(session_id)
                     .await?
                     .resume_submission(session_id, confirmation, operation_id)
                     .await?,
@@ -14893,10 +14893,33 @@ async fn session_owner_client(session_id: SessionId) -> Result<BcodeClient, CliE
     Ok(verified_session_owner(session_id).await?.client)
 }
 
+/// A client for requests about a session that submit no model work.
+///
+/// The session's verified live owner serves them when there is one. Otherwise the default
+/// endpoint does, without resolving the caller's configuration or provider authentication:
+/// reading a session does not depend on which account would run its next turn.
 async fn session_read_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
+    session_client_or(
+        session_id,
+        BcodeClient::default_endpoint_without_runtime_context,
+    )
+    .await
+}
+
+/// A client for requests about a session that may submit model work, such as resuming a held
+/// submission. Without a verified live owner, the default endpoint carries the caller's
+/// resolved runtime context so admitted work runs with the caller's account selection.
+async fn session_model_client(session_id: SessionId) -> Result<BcodeClient, CliError> {
+    session_client_or(session_id, BcodeClient::default_endpoint).await
+}
+
+async fn session_client_or(
+    session_id: SessionId,
+    fallback: impl FnOnce() -> BcodeClient,
+) -> Result<BcodeClient, CliError> {
     match session_owner_client(session_id).await {
         Ok(client) => Ok(client),
-        Err(error) if is_no_verified_session_owner(&error) => Ok(BcodeClient::default_endpoint()),
+        Err(error) if is_no_verified_session_owner(&error) => Ok(fallback()),
         Err(error) => Err(error),
     }
 }
@@ -14912,7 +14935,8 @@ async fn reconcile_children(
             "relationship reconciliation requires --apply --yes".into(),
         ));
     }
-    let result = BcodeClient::default_endpoint()
+    // Relationship verification submits no model work; it needs no provider authentication.
+    let result = BcodeClient::default_endpoint_without_runtime_context()
         .reconcile_session_children(parent_id, apply)
         .await?;
     let mut output = std::io::stdout().lock();
@@ -14935,7 +14959,8 @@ async fn refresh_session_catalog(
     json: bool,
 ) -> Result<(), CliError> {
     let directory = cwd.map_or_else(std::env::current_dir, std::path::absolute)?;
-    let catalog = BcodeClient::default_endpoint()
+    // Catalog discovery submits no model work; it needs no provider authentication.
+    let catalog = BcodeClient::default_endpoint_without_runtime_context()
         .refresh_session_catalog_in_working_directory(
             directory,
             (!sources.is_empty()).then_some(sources),

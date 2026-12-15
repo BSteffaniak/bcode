@@ -233,6 +233,22 @@ impl FeedbackCommand {
     pub const fn admits_turns(&self) -> bool {
         matches!(self, Self::Fix(_) | Self::Investigate(_))
     }
+
+    /// Whether the command may submit model work: start an agent session, deliver an item to
+    /// the intake session, or create that session.
+    ///
+    /// Only these need the caller's provider authentication. Every other command reads or
+    /// changes the store through the daemon and runs no model, so it works from any shell
+    /// whatever the caller's account selection. Reports and items queued for triage by other
+    /// commands are delivered by the daemon's dispatcher, not by the command.
+    #[must_use]
+    pub const fn submits_model_work(&self) -> bool {
+        match self {
+            Self::Submit(args) => !args.no_triage,
+            Self::Fix(_) | Self::Investigate(_) | Self::Triage { .. } | Self::Session => true,
+            _ => false,
+        }
+    }
 }
 
 /// Arguments of `feedback submit`.

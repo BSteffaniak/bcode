@@ -483,9 +483,14 @@ fn invoke_cli(
                     .to_owned(),
             );
         }
+        let client = command_client(
+            &cli.command,
+            bcode_client::BcodeClient::default_endpoint,
+            bcode_client::BcodeClient::default_endpoint_without_runtime_context,
+        );
         let outcome = bcode_feedback_cli::run_with_execution(
             cli,
-            &bcode_client::BcodeClient::default_endpoint(),
+            &client,
             bcode_feedback_cli::Execution {
                 permission_mode: execution.permission_mode,
                 tools: execution.tool_policy,
@@ -498,6 +503,21 @@ fn invoke_cli(
             }),
         })
     })
+}
+
+/// The daemon client for one command: with the caller's resolved runtime context only when
+/// the command may submit model work, so reading and curating feedback never depends on the
+/// caller's provider authentication.
+fn command_client(
+    command: &bcode_feedback_cli::FeedbackCommand,
+    with_runtime_context: impl FnOnce() -> bcode_client::BcodeClient,
+    without_runtime_context: impl FnOnce() -> bcode_client::BcodeClient,
+) -> bcode_client::BcodeClient {
+    if command.submits_model_work() {
+        with_runtime_context()
+    } else {
+        without_runtime_context()
+    }
 }
 
 /// Capabilities registered with the shared plugin definition.

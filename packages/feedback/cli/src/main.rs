@@ -20,11 +20,14 @@ async fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(error) => error.exit(),
     };
-    let installed = match bcode_client::BcodeClient::for_installed_bcode(
-        bcode_client::InstalledDaemonStart::IfNeeded,
-    )
-    .await
-    {
+    // Only commands that may start model work need the caller's provider authentication.
+    let start = bcode_client::InstalledDaemonStart::IfNeeded;
+    let installed = if cli.command.submits_model_work() {
+        bcode_client::BcodeClient::for_installed_bcode(start).await
+    } else {
+        bcode_client::BcodeClient::for_installed_bcode_without_runtime_context(start).await
+    };
+    let installed = match installed {
         Ok(installed) => installed,
         Err(error) => {
             eprintln!("bcode-feedback: {error}");

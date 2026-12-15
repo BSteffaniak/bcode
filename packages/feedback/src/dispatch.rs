@@ -8,10 +8,10 @@
 
 use bcode_feedback_models::{
     Actor, FeedbackChange, FeedbackId, FeedbackItem, IntakeTurnEnding, LeaseDueTriageRequest,
-    LeaseTriageRequest, MAX_TRIAGE_GENERATIONS, RecordForTriageRequest, StartedTriage,
-    StartedTriageQuery, TriageDispatch, TriageDispatchState, TriageFailedRequest, TriageIntent,
-    TriageLease, TriageStartedRequest, TriageState, TriageTurnEndedRequest, bounded_note,
-    validate_batch,
+    LeaseTriageRequest, MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS, RecordForTriageRequest,
+    StartedTriage, StartedTriageQuery, TriageDispatch, TriageDispatchState, TriageFailedRequest,
+    TriageIntent, TriageLease, TriageStartedRequest, TriageState, TriageTurnEndedRequest,
+    bounded_note, validate_batch,
 };
 use switchy_database::query::{FilterableQuery as _, SortDirection};
 use switchy_database::{Database, DatabaseValue, Row, TransactionMode};
@@ -366,9 +366,11 @@ impl FeedbackStore {
 
     /// Record that an item's admitted intake turn ended without triaging it.
     ///
-    /// A failed turn is delivered again as a new generation after a delay. A turn that
-    /// finished without triaging is delivered again until [`MAX_TRIAGE_GENERATIONS`] turns
-    /// did so, then delivery is blocked. A cancelled turn blocks delivery: a person stopped it.
+    /// A failed turn is delivered again as a new generation after a delay that grows with the
+    /// round's turns, until the round reaches [`MAX_FAILED_TRIAGE_TURNS`] turns, then delivery
+    /// is blocked with the last failure as its reason. A turn that finished without triaging
+    /// is delivered again until [`MAX_TRIAGE_GENERATIONS`] turns did so, then delivery is
+    /// blocked. A cancelled turn blocks delivery: a person stopped it.
     /// Nothing changes when the turn is no longer the item's current one or the item was
     /// triaged meanwhile.
     ///
@@ -392,11 +394,13 @@ impl FeedbackStore {
                 {
                     return Ok(None);
                 }
-                let attempts = stored.dispatch.attempts.saturating_add(1);
                 let generation = stored.dispatch.generation;
                 let turns = generation
                     .saturating_sub(stored.round_start)
                     .saturating_add(1);
+                // Admission resets delivery attempts, so the round's turns measure how often
+                // intake turns ended without triage; they set the backoff.
+                let attempts = turns;
                 let retry = |reason: String| Change {
                     state: TriageDispatchState::Queued,
                     generation: generation.saturating_add(1),
@@ -416,6 +420,12 @@ impl FeedbackStore {
                     session: None,
                 };
                 Ok(Some(match request.ending {
+                    IntakeTurnEnding::Failed if turns >= MAX_FAILED_TRIAGE_TURNS => {
+                        block(bounded_note(&format!(
+                            "{turns} intake turns failed (last: {})",
+                            request.detail
+                        )))
+                    }
                     IntakeTurnEnding::Failed => retry(bounded_note(&format!(
                         "intake turn failed: {}",
                         request.detail
