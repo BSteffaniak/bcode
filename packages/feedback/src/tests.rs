@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use bcode_feedback_models::{
     Actor, ClaimIntakeSessionRequest, Facet, FeedbackId, FeedbackQuery, FeedbackStatus,
     IntakeTurnEnding, LeaseDueTriageRequest, LeaseTriageRequest, LinkFeedbackRequest, LinkKind,
-    MAX_TRIAGE_GENERATIONS, RecordFeedbackRequest, RecordForTriageRequest,
+    MAX_FAILED_TRIAGE_TURNS, MAX_TRIAGE_GENERATIONS, RecordFeedbackRequest, RecordForTriageRequest,
     SetFeedbackStatusRequest, StartedTriageQuery, Triage, TriageDispatch, TriageDispatchState,
     TriageFailedRequest, TriageFeedbackRequest, TriageIntent, TriageStartedRequest, TriageState,
     TriageTurnEndedRequest,
@@ -808,6 +808,74 @@ fn a_cancelled_intake_turn_blocks_delivery() {
         .triage_turn_ended(&ended(id, 1, "t1", IntakeTurnEnding::Cancelled), 2_000)
         .unwrap();
     assert_eq!(dispatch(&store, id).state, TriageDispatchState::Blocked);
+}
+
+#[test]
+fn repeatedly_failing_intake_turns_back_off_then_block_with_the_reason() {
+    let (_dir, store) = store();
+    let id = submit(&store, "flicker", requested(), 1_000);
+    let mut now = 1_000;
+    let mut delays = Vec::new();
+    for generation in 1..=MAX_FAILED_TRIAGE_TURNS {
+        let lease = store
+            .lease_due_triage(&due("a", false), now)
+            .unwrap()
+            .remove(0);
+        assert_eq!(lease.generation, generation);
+        let turn = format!("t{generation}");
+        store
+            .triage_started(&started(id, "a", generation, &turn), now)
+            .unwrap();
+        let ended_at = now;
+        let request = store
+            .triage_turn_ended(
+                &TriageTurnEndedRequest {
+                    detail: "ProviderUnavailable".into(),
+                    ..ended(id, generation, &turn, IntakeTurnEnding::Failed)
+                },
+                ended_at,
+            )
+            .unwrap()
+            .triage_dispatch
+            .unwrap();
+        if generation < MAX_FAILED_TRIAGE_TURNS {
+            assert_eq!(request.state, TriageDispatchState::Queued);
+            let next = request.next_attempt_at_ms.unwrap();
+            delays.push(next - ended_at);
+            // Not due again before its delay.
+            assert_eq!(
+                store
+                    .lease_due_triage(&due("a", false), next - 1)
+                    .unwrap()
+                    .len(),
+                0
+            );
+            now = next;
+        } else {
+            assert_eq!(request.state, TriageDispatchState::Blocked, "{request:?}");
+            let reason = request.blocked_reason.unwrap();
+            assert!(reason.contains("intake turns failed"), "{reason}");
+            assert!(reason.contains("ProviderUnavailable"), "{reason}");
+        }
+    }
+    assert!(
+        delays.windows(2).all(|pair| pair[0] < pair[1]),
+        "{delays:?}"
+    );
+    // Blocked delivery is not leased again until a person asks.
+    assert_eq!(
+        store
+            .lease_due_triage(&due("a", true), now + retry_delay_ms(20))
+            .unwrap()
+            .len(),
+        0
+    );
+    let requeued = store
+        .request_triage(id, now)
+        .unwrap()
+        .triage_dispatch
+        .unwrap();
+    assert_eq!(requeued.state, TriageDispatchState::Queued);
 }
 
 #[test]

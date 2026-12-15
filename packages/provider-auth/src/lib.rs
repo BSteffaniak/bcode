@@ -243,6 +243,25 @@ pub fn resolve_provider_request_context(
     )
 }
 
+/// A secret-safe explanation of why [`try_resolve_provider_request_context`] refused a selection.
+///
+/// Resolution reports refusals with fixed guidance naming only configured identifiers: the
+/// pool or profile that is missing, empty, unresolved, or owned by a different provider, or the
+/// automatic pools that conflict. Those reasons are returned as-is. Unreadable runtime metadata
+/// is described by its path and I/O error kind only, so no file contents are repeated.
+#[must_use]
+pub fn selection_failure_reason(error: &bcode_config::ConfigError) -> String {
+    match error {
+        bcode_config::ConfigError::Composition { message } => message.clone(),
+        bcode_config::ConfigError::Io { path, source } => format!(
+            "Runtime authentication metadata at {} could not be read ({}).",
+            path.display(),
+            source.kind()
+        ),
+        other => format!("Configuration is invalid: {other}."),
+    }
+}
+
 /// Resolve request authentication without treating damaged runtime metadata as empty state.
 ///
 /// Registry access is required only for a pool or a profile absent from declarative config.

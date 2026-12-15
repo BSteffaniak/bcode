@@ -345,3 +345,78 @@ fn outside_agents_resolve_and_note_through_the_command_line() {
     let cli = FeedbackCli::try_parse_from(["feedback", "fix", "fb-8", "--no-worktree"]).unwrap();
     assert!(matches!(cli.command, FeedbackCommand::Fix(ref args) if args.no_worktree));
 }
+
+#[test]
+fn only_commands_that_may_start_model_work_need_provider_authentication() {
+    let parse = |args: &[&str]| {
+        FeedbackCli::try_parse_from(std::iter::once("feedback").chain(args.iter().copied()))
+            .unwrap()
+            .command
+    };
+    for model_work in [
+        &["submit", "--app", "bmux", "flickers"][..],
+        &["triage", "fb-3"],
+        &["session"],
+        &["fix", "fb-3", "--repo", "/tmp"],
+        &["investigate", "fb-3", "--repo", "/tmp"],
+    ] {
+        assert!(parse(model_work).submits_model_work(), "{model_work:?}");
+    }
+    for store_only in [
+        &["submit", "--app", "bmux", "--no-triage", "flickers"][..],
+        &["list"],
+        &["show", "fb-3"],
+        &["history", "fb-3"],
+        &["inbox"],
+        &["reports"],
+        &["stats"],
+        &["note", "fb-3", "seen again"],
+        &["verify", "fb-3"],
+        &["dismiss", "fb-3"],
+        &["reopen", "fb-3"],
+        &["set", "fb-3", "--title", "flicker"],
+        &["answer", "fb-3", "--question", "1", "yes"],
+        &["merge", "fb-3", "fb-4", "--reason", "same"],
+        &["unmerge", "fb-4"],
+        &["resolve", "fb-3", "--note", "fixed"],
+        &["detach-occurrence", "fb-3", "1"],
+        &["clear-regression", "fb-3"],
+        &["link", "fb-3", "fb-4"],
+    ] {
+        assert!(!parse(store_only).submits_model_work(), "{store_only:?}");
+    }
+}
+
+#[test]
+fn items_filed_from_reports_say_triage_was_not_requested() {
+    use bcode_feedback_models::{Reporter, ReporterKind};
+    let mut item = bcode_feedback_models::FeedbackItem {
+        id: FeedbackId(7),
+        app: "bcode".into(),
+        text: "page_create was not offered".into(),
+        facets: Vec::new(),
+        created_at_ms: 0,
+        updated_at_ms: 0,
+        triage_state: bcode_feedback_models::TriageState::Pending,
+        triage: None,
+        status: bcode_feedback_models::FeedbackStatus::Open,
+        status_change: None,
+        links: Vec::new(),
+        attachments: Vec::new(),
+        triage_dispatch: None,
+        overrides: bcode_feedback_models::TriageOverrides::default(),
+        answers: Vec::new(),
+        history: Vec::new(),
+        reporter: Some(Reporter::new(ReporterKind::Agent)),
+        fingerprint: None,
+        occurrence_summary: None,
+        merged_into: None,
+        suspected_regression: false,
+        occurrences: Vec::new(),
+    };
+    let status = crate::render::triage_status(&item);
+    assert!(status.starts_with("not requested"), "{status}");
+    assert!(status.contains("agent report"), "{status}");
+    item.reporter = None;
+    assert_eq!(crate::render::triage_status(&item), "not requested");
+}

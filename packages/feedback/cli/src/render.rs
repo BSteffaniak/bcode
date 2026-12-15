@@ -49,7 +49,21 @@ pub fn triage_status(item: &FeedbackItem) -> String {
     }
     item.triage_dispatch
         .as_ref()
-        .map_or_else(|| "not requested".to_owned(), dispatch_status)
+        .map_or_else(|| not_requested(item).to_owned(), dispatch_status)
+}
+
+/// Why an item without a triage request has none. Items filed from agent and detector
+/// reports carry the report's title and summary and are triaged only when a person asks.
+fn not_requested(item: &FeedbackItem) -> &'static str {
+    match item.reporter_kind() {
+        ReporterKind::Person => "not requested",
+        ReporterKind::Agent => {
+            "not requested: filed from an agent report, which is not triaged automatically"
+        }
+        ReporterKind::Detector => {
+            "not requested: filed from a detector report, which is not triaged automatically"
+        }
+    }
 }
 
 fn dispatch_status(dispatch: &TriageDispatch) -> String {
@@ -828,9 +842,10 @@ fn line(item: &FeedbackItem) -> String {
             TriageDispatchState::Queued if dispatch.attempts > 0 => " (triage retrying)",
             TriageDispatchState::Queued => " (triage queued)",
             TriageDispatchState::Started => " (triaging)",
-            TriageDispatchState::Skipped | TriageDispatchState::Completed => " (untriaged)",
+            TriageDispatchState::Skipped => " (triage skipped)",
+            TriageDispatchState::Completed => " (untriaged)",
         },
-        (TriageState::Pending, None) => " (untriaged)",
+        (TriageState::Pending, None) => " (triage not requested)",
     };
     let mut flags = String::new();
     if let Some(summary) = &item.occurrence_summary

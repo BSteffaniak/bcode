@@ -864,3 +864,35 @@ fn bounded_search_pages_reach_every_match_exactly_once() {
     sorted.sort();
     assert_eq!(ordered, sorted);
 }
+
+#[test]
+fn feedback_reads_connect_without_resolving_provider_authentication() {
+    use clap::Parser as _;
+    let command = |args: &[&str]| {
+        bcode_feedback_cli::FeedbackCli::try_parse_from(
+            std::iter::once("feedback").chain(args.iter().copied()),
+        )
+        .unwrap()
+        .command
+    };
+    let without = || bcode_client::BcodeClient::new(bcode_ipc::default_endpoint());
+    for read in [&["list"][..], &["show", "fb-1"], &["note", "fb-1", "again"]] {
+        let _client = crate::command_client(
+            &command(read),
+            || panic!("{read:?} resolved provider authentication"),
+            without,
+        );
+    }
+    for model_work in [&["triage", "fb-1"][..], &["submit", "--app", "a", "text"]] {
+        let resolved = std::cell::Cell::new(false);
+        let _client = crate::command_client(
+            &command(model_work),
+            || {
+                resolved.set(true);
+                without()
+            },
+            || panic!("{model_work:?} skipped provider authentication"),
+        );
+        assert!(resolved.get(), "{model_work:?}");
+    }
+}

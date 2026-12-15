@@ -2090,10 +2090,18 @@ fn configured_runtime_context(
     configured_runtime_context_with_auth(config, working_directory, |config, selection| {
         bcode_provider_auth::try_resolve_provider_request_context(
             bcode_provider_auth::ProviderRequestContextResolution { config, selection },
-        ).map_err(|_| ClientError::Protocol(
-            "Authentication selection could not be verified. Inspect the selected account, pool membership, and authentication metadata before connecting. No substitute account was selected.".to_owned(),
-        ))
+        )
+        .map_err(|error| auth_selection_error(&error))
     })
+}
+
+/// The connection refusal for an unverifiable authentication selection: which check failed,
+/// in secret-safe terms, and where to look.
+fn auth_selection_error(error: &bcode_config::ConfigError) -> ClientError {
+    ClientError::Protocol(format!(
+        "Authentication selection could not be verified: {} Inspect it with `bcode auth pool status <pool>` or `bcode auth status`. No substitute account was selected.",
+        bcode_provider_auth::selection_failure_reason(error).trim_end(),
+    ))
 }
 
 fn configured_runtime_context_with_auth(
@@ -2294,6 +2302,58 @@ mod runtime_context_auth_tests {
             context.auth_candidates,
             [] as [bcode_model::ProviderAuthCandidate; 0]
         );
+    }
+
+    #[test]
+    fn read_only_default_client_carries_no_runtime_context_or_resolution_error() {
+        let client = BcodeClient::default_endpoint_without_runtime_context();
+        assert!(client.runtime_context.is_none());
+        assert!(client.runtime_context_error.is_none());
+        assert!(matches!(
+            client.daemon_availability,
+            DaemonAvailability::AutoStart
+        ));
+        assert_eq!(client.endpoint, default_endpoint());
+    }
+
+    #[test]
+    fn unverifiable_auth_selection_names_the_failed_check_without_substitution() {
+        let mut config = bcode_config::BcodeConfig::default();
+        config.model.provider_plugin_id = Some("synthetic.provider".into());
+        config.model.model_id = Some("synthetic-model".into());
+        config.model.auth_pool = Some("synthetic-empty-pool".into());
+        config.auth.pools.insert(
+            "synthetic-empty-pool".into(),
+            bcode_config::AuthPoolConfig {
+                provider_plugin_id: Some("synthetic.provider".into()),
+                ..Default::default()
+            },
+        );
+        // The model-work path still resolves authentication, and refuses a selection it
+        // cannot verify, saying which check failed.
+        let Err(ClientError::Protocol(message)) =
+            configured_runtime_context(&config, PathBuf::from("/synthetic-workspace"))
+        else {
+            panic!("an empty selected pool must not resolve");
+        };
+        assert!(message.contains("pool is missing, empty"), "{message}");
+        assert!(
+            message.contains("No substitute account was selected"),
+            "{message}"
+        );
+        assert!(message.contains("bcode auth"), "{message}");
+        // Unreadable metadata is described by its path and error kind, never its contents.
+        let ClientError::Protocol(message) = auth_selection_error(&bcode_config::ConfigError::Io {
+            path: PathBuf::from("/synthetic/auth-subscriptions.json"),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "secret-token"),
+        }) else {
+            panic!("protocol error");
+        };
+        assert!(
+            message.contains("/synthetic/auth-subscriptions.json"),
+            "{message}"
+        );
+        assert!(!message.contains("secret-token"), "{message}");
     }
 
     #[tokio::test]
@@ -2897,6 +2957,23 @@ impl BcodeClient {
                 "consumer working directory must be an existing absolute directory".into(),
             ));
         }
+        let mut client = Self::for_daemon_without_runtime_context(target, config)?;
+        client.runtime_context = Some(configured_runtime_context(config, working_directory)?);
+        Ok(client)
+    }
+
+    /// [`Self::for_daemon`] without a runtime context, for requests that submit no model work.
+    ///
+    /// Provider authentication is not resolved, so this works whatever the caller's account
+    /// selection; the daemon has no caller execution context for anything this client submits.
+    ///
+    /// # Errors
+    /// Rejects a different process authentication state/configuration scope and an
+    /// unverifiable daemon executable.
+    pub fn for_daemon_without_runtime_context(
+        target: bcode_daemon_lifecycle::DaemonTarget,
+        config: &bcode_config::BcodeConfig,
+    ) -> Result<Self, ClientError> {
         let caller_scope = bcode_config::runtime_scope_id(
             &bcode_config::default_state_dir(),
             &bcode_config::default_config_dir(),
@@ -2909,21 +2986,49 @@ impl BcodeClient {
             .map_err(|error| ClientError::IncompatibleDaemon {
                 message: error.to_string(),
             })?;
-        let context = configured_runtime_context(config, working_directory)?;
         let mut client = Self::new(target.endpoint().clone());
-        client.runtime_context = Some(context);
         client.request_timeout = Duration::from_secs(config.client.request_timeout_secs);
         client.explicit_daemon_target = Some(target);
         Ok(client)
     }
 
     /// Create a client that connects to the default endpoint.
+    ///
+    /// The client resolves the caller's configuration and provider authentication so that
+    /// model work it submits runs with the caller's account selection. A failed resolution is
+    /// retained and reported by every connection attempt; no substitute account is selected.
+    /// Use [`Self::default_endpoint_without_runtime_context`] for requests that never submit
+    /// model work.
     #[must_use]
     pub fn default_endpoint() -> Self {
         Self::default_endpoint_with_context(current_runtime_context())
     }
 
+    /// Create a client that connects to the default endpoint without a runtime context.
+    ///
+    /// Configuration and provider authentication are not resolved, so this client works from
+    /// any shell regardless of the caller's account selection. It is for requests that read
+    /// or change durable state without submitting model work: the daemon has no caller
+    /// execution context for anything this client submits. Endpoint routing, state-location
+    /// identity, and automatic daemon startup are the same as [`Self::default_endpoint`].
+    #[must_use]
+    pub fn default_endpoint_without_runtime_context() -> Self {
+        Self::default_endpoint_with_runtime_context(None, None)
+    }
+
     fn default_endpoint_with_context(context: Result<ClientRuntimeContext, ClientError>) -> Self {
+        match context {
+            Ok(context) => Self::default_endpoint_with_runtime_context(Some(context), None),
+            Err(error) => {
+                Self::default_endpoint_with_runtime_context(None, Some(error.to_string()))
+            }
+        }
+    }
+
+    fn default_endpoint_with_runtime_context(
+        runtime_context: Option<ClientRuntimeContext>,
+        runtime_context_error: Option<String>,
+    ) -> Self {
         // Capture the same process-selected root used by default endpoint routing once.
         // Failed validation retains no authority rather than substituting another location.
         let lifecycle_state_location = bcode_config::resolve_state_location_set(
@@ -2935,10 +3040,6 @@ impl BcodeClient {
         )
         .ok()
         .map(|locations| locations.primary().clone());
-        let (runtime_context, runtime_context_error) = match context {
-            Ok(context) => (Some(context), None),
-            Err(error) => (None, Some(error.to_string())),
-        };
         Self {
             explicit_daemon_target: None,
             expected_state_location: None,
