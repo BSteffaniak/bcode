@@ -1571,6 +1571,14 @@ impl Drop for ServerState {
     }
 }
 
+/// Sessions whose oldest pending input can run now, and sessions whose oldest pending input is
+/// blocked until someone acts on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PendingInput {
+    executable: usize,
+    blocked: usize,
+}
+
 impl ServerState {
     /// Create a fresh execution session in a registered worktree.
     ///
@@ -2399,6 +2407,41 @@ impl ServerState {
         active_migration_shutdown_blocker(self.session_migrations.active_count().await)
     }
 
+    /// Accepted, not yet terminal input in the sessions this daemon is running, by whether it
+    /// can run.
+    ///
+    /// Pending input is work: a settled turn's follow-up is accepted after the turn's own work
+    /// has finished, and stopping would leave it waiting for the next daemon. Only the oldest
+    /// item of each session's queue is classified, since nothing later runs before it. Input
+    /// the queue reports blocked (its execution context is missing or incompatible, it needs
+    /// workflow authority, or it belongs to an interrupted turn) cannot run without someone
+    /// acting on it; it does not keep the daemon alive, or a context that never comes back
+    /// would keep it running forever. It stays durable, so the next daemon still sees it.
+    async fn pending_input(&self) -> PendingInput {
+        let sessions = self
+            .session_runtimes
+            .lock()
+            .await
+            .keys()
+            .copied()
+            .collect::<Vec<_>>();
+        let mut pending = PendingInput::default();
+        for session_id in sessions {
+            let Ok(status) = submission_recovery::status(self, session_id).await else {
+                continue;
+            };
+            if status.oldest.is_none() {
+                continue;
+            }
+            if status.blocker.is_none() {
+                pending.executable += 1;
+            } else {
+                pending.blocked += 1;
+            }
+        }
+        pending
+    }
+
     /// What work keeps the daemon from stopping for idleness, if any (see
     /// `docs/daemon-dormancy.md`). Connected clients are not work: a client that is only open
     /// keeps nothing running, and it is told when the daemon stops so it can go dormant.
@@ -2428,6 +2471,13 @@ impl ServerState {
         if queued_session_commands > 0 {
             return Some(format!(
                 "daemon has {queued_session_commands} queued session commands; refusing idle-only stop"
+            ));
+        }
+        let pending_input = self.pending_input().await;
+        if pending_input.executable > 0 {
+            return Some(format!(
+                "daemon has {} session(s) with pending input it can run; refusing idle-only stop",
+                pending_input.executable
             ));
         }
         let active_runtime_work = self.runtime_work.active_count().await;
@@ -2769,10 +2819,13 @@ impl ServerState {
                 }
                 last_blocker = None;
                 let now = Instant::now();
-                let since = idle_since.get_or_insert_with(|| {
-                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), "daemon idle; idle shutdown timer started");
-                    now
-                });
+                if idle_since.is_none() {
+                    // Blocked pending input does not keep the daemon alive; name it so a stop
+                    // with input still queued explains itself.
+                    let blocked_pending_input = state.pending_input().await.blocked;
+                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), blocked_pending_input, "daemon idle; idle shutdown timer started");
+                }
+                let since = idle_since.get_or_insert(now);
                 if now.duration_since(*since) >= idle_after {
                     let Ok(reservation) = state.shutdown_admission.prepare(false) else {
                         tracing::info!(target: "bcode_server::idle_shutdown", "daemon idle timeout reached, but a request is still being handled; idle shutdown retried later");
@@ -2784,7 +2837,8 @@ impl ServerState {
                         idle_since = None;
                         continue;
                     }
-                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), "daemon idle timeout reached; shutting down");
+                    let blocked_pending_input = state.pending_input().await.blocked;
+                    tracing::info!(target: "bcode_server::idle_shutdown", idle_after_secs = idle_after.as_secs(), blocked_pending_input, "daemon idle timeout reached; shutting down");
                     reservation.commit();
                     state.idle_shutdown_committed.store(true, Ordering::SeqCst);
                     state.request_shutdown();
@@ -40390,6 +40444,122 @@ abi_version = 5
         )
         .await;
         assert_eq!(state.idle_shutdown_blocker().await, None);
+        drop(state);
+    }
+
+    /// Accept one follow-up in `session_id` and register a session runtime that has not yet
+    /// picked it up, as after a settled turn queued it.
+    async fn queue_follow_up(
+        state: &ServerState,
+        session_id: SessionId,
+        execution_descriptor: Option<bcode_session_models::SubmissionExecutionDescriptor>,
+    ) -> bcode_session_models::SubmissionId {
+        let id = bcode_session_models::SubmissionId(format!("follow-up:{session_id}"));
+        state
+            .sessions
+            .accept_submission(
+                session_id,
+                bcode_session_models::PromptSubmission {
+                    id: id.clone(),
+                    client_id: ClientId::new(),
+                    text: "continue".into(),
+                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                    requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                    target: bcode_session_models::SubmissionTarget::OwnTurn {
+                        turn_id: bcode_session_models::TurnId(format!("{session_id}-follow-up")),
+                    },
+                    execution_descriptor,
+                },
+            )
+            .await
+            .expect("follow-up accepted");
+        let counter = || {
+            Arc::new(activity_changes::ActivityCounter::observed(
+                0,
+                state.activity_changes.clone(),
+            ))
+        };
+        state.session_runtimes.lock().await.insert(
+            session_id,
+            SessionRuntimeHandle {
+                followup_commands: mpsc::channel(1).0,
+                steering_commands: mpsc::channel(1).0,
+                cancel_commands: mpsc::channel(1).0,
+                queued_followups: counter(),
+                queued_steering: counter(),
+                phase: Arc::new(activity_changes::ActivityMutex::observed(
+                    SessionRuntimePhase::Idle,
+                    state.activity_changes.clone(),
+                )),
+                current_turn: Arc::new(Mutex::new(None)),
+            },
+        );
+        id
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_waits_for_pending_input_that_can_run_but_not_for_blocked_input() {
+        let root = tempfile::tempdir().expect("session root");
+        let sessions = SessionManager::persistent(root.path()).expect("sessions");
+        let mut session_ids = Vec::new();
+        for name in ["blocked", "runnable"] {
+            session_ids.push(
+                sessions
+                    .create_session(Some(name.to_owned()), test_working_directory())
+                    .await
+                    .expect("session")
+                    .id,
+            );
+        }
+        let state = Arc::new(test_server_state(sessions));
+
+        // Input with no execution context cannot run until someone restores one: it is reported,
+        // but it does not keep the daemon alive.
+        queue_follow_up(&state, session_ids[0], None).await;
+        assert_eq!(state.idle_shutdown_blocker().await, None);
+        assert_eq!(
+            state.pending_input().await,
+            PendingInput {
+                executable: 0,
+                blocked: 1
+            }
+        );
+
+        // Input the session can run is work.
+        let runnable = queue_follow_up(
+            &state,
+            session_ids[1],
+            Some(bcode_session_models::SubmissionExecutionDescriptor {
+                version: 1,
+                provider: "provider".into(),
+                model: "model".into(),
+                reasoning: None,
+                model_profile: None,
+                auth_profile: None,
+                config_identity: "identity".into(),
+                recovery_recipe: None,
+            }),
+        )
+        .await;
+        assert!(
+            state
+                .idle_shutdown_blocker()
+                .await
+                .is_some_and(|blocker| blocker.contains("1 session(s) with pending input"))
+        );
+
+        // Once its recovery finds the context gone, it is blocked too.
+        state
+            .sessions
+            .observe_submission_context(
+                session_ids[1],
+                runnable,
+                bcode_session_models::SubmissionContextIssue::Unavailable,
+            )
+            .await
+            .expect("context observed");
+        assert_eq!(state.idle_shutdown_blocker().await, None);
+        assert_eq!(state.pending_input().await.blocked, 2);
         drop(state);
     }
 

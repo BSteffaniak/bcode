@@ -36,6 +36,8 @@ Before this design, daemons ran for days after their last use:
 A daemon is idle when it has no work. Work is:
 
 * running or queued model turns and queued session commands;
+* accepted input that a session this daemon is running can execute (the oldest pending item of
+  its queue has no recovery blocker), such as a follow-up a settled turn queued;
 * active runtime work items;
 * pending interactive work (permission prompts and other recovered interaction owners);
 * session migrations in progress;
@@ -43,6 +45,12 @@ A daemon is idle when it has no work. Work is:
   session the daemon still has loaded;
 * running plugin tasks;
 * active X-ray observation.
+
+Pending input whose queue reports a blocker (missing or incompatible execution context, workflow
+authority required, an interrupted turn) is not work: it cannot run until someone acts on it, and
+counting it would keep a daemon alive forever for a context that never returns. It stays durable
+for the next daemon, and the idle watcher's log lines report how many sessions hold it
+(`blocked_pending_input`).
 
 Connected clients are not work. A connection says that a client might want something, not that
 the daemon is doing anything.
