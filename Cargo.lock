@@ -4138,6 +4138,7 @@ dependencies = [
  "bcode_git_plugin",
  "bcode_harness_models",
  "bcode_hello_plugin",
+ "bcode_inbox_plugin_models",
  "bcode_ipc",
  "bcode_markdown_render",
  "bcode_metrics",

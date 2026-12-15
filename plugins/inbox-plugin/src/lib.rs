@@ -36,7 +36,7 @@ use bcode_plugin_sdk::prelude::*;
 use std::collections::BTreeSet;
 
 /// The command `/inbox` (and the palette's "Inbox: Open") runs.
-pub const OPEN_COMMAND: &str = "inbox.open";
+pub const OPEN_COMMAND: &str = bcode_inbox_plugin_models::INBOX_OPEN_COMMAND;
 
 /// Return the plugin-owned CLI grammar and invocation adapter.
 #[must_use]

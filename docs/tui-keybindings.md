@@ -55,6 +55,7 @@ The git client (`bcode git`) registers its actions in `git.*` scopes; see
 [the git client documentation](git-ui.md#keybindings) for the scope order and default keys.
 
 The child monitor toggle (`tui.monitor.toggle`) defaults to `Ctrl+G` in chat.
+The inbox (`tui.inbox.open`) defaults to `Alt+I` in chat; see [the inbox](inbox.md#notifications).
 Global session search (`tui.session.search`) is unbound by default, remains configurable, and
 appears in effective action discovery.
 

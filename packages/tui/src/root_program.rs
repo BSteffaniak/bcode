@@ -350,6 +350,8 @@ enum RootTimer {
     ThemeReload,
     /// V2 transcript engine timers (motion frames, grace expiry).
     TranscriptV2,
+    /// Inbox summary poll for the attention indicator and notifications.
+    InboxPoll,
     SelectionClear(u64),
 }
 
@@ -368,6 +370,7 @@ impl RootTimer {
             Self::TelemetryFlush => "bcode.telemetry_flush",
             Self::ThemeReload => "bcode.theme_reload",
             Self::TranscriptV2 => "bcode.transcript_v2",
+            Self::InboxPoll => "bcode.inbox_poll",
             Self::SelectionClear(_) => unreachable!("selection timer handled above"),
         })
     }
@@ -2158,6 +2161,13 @@ impl BcodeRuntimeModel {
                 let submit_menu_open = self.chat.app.composer_submit.is_open();
                 self.chat.app.composer_submit.dismiss();
                 if !self.loop_state.modal_foreground()
+                    && self.settings.keymap().action("chat", stroke)
+                        == Some(super::attention::OPEN_INBOX_ACTION)
+                {
+                    self.open_inbox();
+                    return super::invalidation::UiInvalidation::Structural;
+                }
+                if !self.loop_state.modal_foreground()
                     && self.settings.keymap().action("chat", stroke) == Some("tui.monitor.toggle")
                 {
                     self.chat.app.toggle_child_panel();
@@ -3004,6 +3014,17 @@ impl BcodeRuntimeModel {
             });
     }
 
+    /// Open the inbox surface through the inbox plugin's own command, as `/inbox` does.
+    fn open_inbox(&mut self) {
+        self.apply_root_command_action(super::chat_loop::CommandDispatchRequest {
+            action: bcode_command::CommandAction::Plugin {
+                plugin_id: bcode_inbox_plugin_models::INBOX_PLUGIN_ID.to_owned(),
+                command_id: bcode_inbox_plugin_models::INBOX_OPEN_COMMAND.to_owned(),
+            },
+            session: bcode_command::CommandSessionRequirement::Optional,
+        });
+    }
+
     #[allow(clippy::too_many_lines)]
     fn apply_root_command_action(&mut self, request: super::chat_loop::CommandDispatchRequest) {
         let managed = self.chat.app.managed_execution_session().is_some();
@@ -3364,6 +3385,10 @@ impl BcodeRuntimeModel {
             ),
             (RootTimer::ThemeReload, Some(self.theme_reload_at)),
             (
+                RootTimer::InboxPoll,
+                self.chat.app.attention().next_poll_at(),
+            ),
+            (
                 RootTimer::TranscriptV2,
                 match (
                     self.transcript_host.next_deadline(),
@@ -3561,6 +3586,14 @@ impl BcodeRuntimeModel {
                 super::chat_loop::start_draft_save(&mut self.chat, &mut self.draft_autosave);
                 super::invalidation::UiInvalidation::None
             }
+            "bcode.inbox_poll" => {
+                let viewer = self.chat.viewing_session_id();
+                if let Some(request) = self.chat.app.attention_mut().begin_poll(now, viewer) {
+                    self.chat
+                        .start_effect(super::effects::TuiEffect::LoadInboxSummary { request });
+                }
+                super::invalidation::UiInvalidation::None
+            }
             "bcode.transcript_v2" => {
                 let now = self.transcript_host.now();
                 self.transcript_host.advance(now);
@@ -3720,6 +3753,12 @@ fn present_root_frame<W: std::io::Write>(
     program: &mut BcodeRuntimeModel,
     terminal: &mut bmux_tui::terminal::Terminal<&mut W>,
 ) -> Result<bmux_tui_runtime::PresentReport, TuiError> {
+    let desktop_output = program.chat.app.take_desktop_output();
+    if !desktop_output.is_empty() {
+        // Desktop notifications are complete control sequences written between frames, so
+        // they never interleave with cell output; a terminal that ignores them shows nothing.
+        let _ = terminal.write_control(&desktop_output);
+    }
     // Async effects temporarily own the plugin, not its visible scene. Do not
     // prepare or commit a replacement frame until it can render again. This also
     // leaves resize damage pending; BMUX will repaint at the new size on return.
@@ -9138,6 +9177,68 @@ mod tests {
         assert_eq!(model.committed_selection.scopes(), []);
         assert_eq!(model.committed_selection.fragments(), []);
         drop(model);
+    }
+
+    #[tokio::test]
+    async fn desktop_notifications_are_written_once_between_frames_and_only_when_enabled() {
+        use bmux_tui::geometry::Rect;
+        use bmux_tui_runtime::Presenter;
+
+        let contains = |bytes: &[u8], expected: &[u8]| {
+            bytes
+                .windows(expected.len())
+                .any(|window| window == expected)
+        };
+        let notification = b"]9;Bcode: Approval needed: shell: cargo test";
+        for desktop in [true, false] {
+            let mut model = root_test_model();
+            model
+                .chat
+                .app
+                .apply_notifications_config(bcode_config::NotificationsConfig {
+                    desktop,
+                    delay_ms: 0,
+                    ..bcode_config::NotificationsConfig::default()
+                });
+            let session = SessionId::new();
+            let mut empty = crate::attention::fixtures::summary_for(session, true);
+            empty.items.clear();
+            empty.counts = bcode_inbox_plugin_models::AttentionCounts::default();
+            let _ = model.chat.app.absorb_inbox_summary(Ok(empty));
+            let _ = model
+                .chat
+                .app
+                .absorb_inbox_summary(Ok(crate::attention::fixtures::summary_for(session, true)));
+            let mut output = FlushFailureOutput {
+                fail: std::rc::Rc::new(std::cell::Cell::new(false)),
+                bytes: Vec::new(),
+            };
+            let mut terminal =
+                bmux_tui::terminal::Terminal::new(&mut output, Rect::new(0, 0, 80, 24));
+            super::bcode_runtime_presenter(&mut terminal)
+                .present(&mut model)
+                .expect("frame");
+            assert_eq!(
+                contains(&terminal.writer().bytes, notification),
+                desktop,
+                "desktop = {desktop}"
+            );
+            terminal.writer_mut().bytes.clear();
+            let _ = model
+                .chat
+                .app
+                .absorb_inbox_summary(Ok(crate::attention::fixtures::summary_for(session, true)));
+            model.presentation_damage = bmux_tui::damage::Damage::Full;
+            super::bcode_runtime_presenter(&mut terminal)
+                .present(&mut model)
+                .expect("second frame");
+            assert!(
+                !contains(&terminal.writer().bytes, notification),
+                "once per item"
+            );
+            drop(terminal);
+            drop(model);
+        }
     }
 
     // Keep stationary modal transitions and their failed-flush authority checks together.

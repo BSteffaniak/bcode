@@ -15,6 +15,7 @@ mod appearance_picker_axes;
 pub(crate) mod appearance_picker_render;
 mod appearance_picker_sample;
 pub(crate) mod artifact_stream;
+pub(crate) mod attention;
 mod auth_browser;
 pub mod auth_inline;
 pub(crate) mod auth_pool_picker;

@@ -45,12 +45,14 @@ pub use harness::{
 pub mod bypass_confirmation;
 pub mod judgement;
 pub mod milestones;
+pub mod notifications;
 pub mod page;
 pub mod permissions;
 /// Verified declarative configuration restart recovery.
 pub mod recovery;
 pub mod shared_pools;
 pub use milestones::MilestonesConfig;
+pub use notifications::NotificationsConfig;
 pub use page::PageConfig;
 pub use permissions::PermissionsConfig;
 /// Versioned remembered startup choices and optional fallback support.
@@ -280,6 +282,9 @@ pub struct BcodeConfig {
     /// Agent-authored HTML pages.
     #[serde(default)]
     pub page: PageConfig,
+    /// How pending permissions, questions and workflow gates are announced.
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
     #[serde(default)]
     pub session_import: SessionImportConfig,
     #[serde(default)]
@@ -313,6 +318,7 @@ impl Default for BcodeConfig {
             composition: CompositionConfig::default(),
             plugins: PluginConfig::default(),
             page: PageConfig::default(),
+            notifications: NotificationsConfig::default(),
             model: ModelConfig::default(),
             execution: ExecutionConfig::default(),
             harness: HarnessConfig::default(),
@@ -412,6 +418,11 @@ impl ConfigDocSchema for BcodeConfig {
             ),
             tui,
             page,
+            schema_section_doc::<NotificationsConfig>(
+                "notifications",
+                "Status-line indicator, transcript notices and desktop notifications for pending \
+                 permissions, questions and workflow gates.",
+            ),
             schema_section_doc::<SessionImportConfig>(
                 "session_import",
                 "External session import plugin settings.",
@@ -8620,6 +8631,11 @@ fn config_to_toml(config: &BcodeConfig) -> String {
         && let Ok(page) = toml::Value::try_from(&config.page)
     {
         write_domain_toml(&mut output, "page", &page);
+    }
+    if config.notifications != NotificationsConfig::default()
+        && let Ok(notifications) = toml::Value::try_from(config.notifications)
+    {
+        write_domain_toml(&mut output, "notifications", &notifications);
     }
     write_domain_toml(&mut output, "web_search", &config.web_search);
     output

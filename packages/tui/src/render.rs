@@ -1125,11 +1125,28 @@ fn statusline_spans(
             false,
         );
     }
+    // Whatever segments the theme shows, the line says when something waits on a person.
+    if let Some(counts) = app.attention().indicator_counts() {
+        let style = if counts.mine > 0 {
+            theme.warning
+        } else {
+            theme.info
+        };
+        line = line.optional_forms(
+            crate::attention::indicator_forms(counts, app.inbox_open_hint().as_deref()),
+            style,
+            ATTENTION_INDICATOR_PRIORITY,
+        );
+    }
     for segment in theme.status.segments.iter() {
         line = push_status_segment(line, segment, app, theme, position);
     }
     line.spans(width)
 }
+
+/// The attention indicator outranks every optional status segment: it gives way (form by form)
+/// only after they are gone.
+const ATTENTION_INDICATOR_PRIORITY: u8 = 120;
 
 /// Append one status line segment to `line`.
 fn push_status_segment(

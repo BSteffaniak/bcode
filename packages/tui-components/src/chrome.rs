@@ -25,6 +25,8 @@ pub struct ChromeSegment {
     style: Style,
     priority: u8,
     overflow: Overflow,
+    /// Shorter forms of the text, longest first, used in turn before the segment is dropped.
+    fallbacks: Vec<String>,
 }
 
 const fn truncation(truncatable: bool) -> Overflow {
@@ -44,6 +46,7 @@ impl ChromeSegment {
             style,
             priority: u8::MAX,
             overflow: truncation(truncatable),
+            fallbacks: Vec::new(),
         }
     }
 
@@ -55,7 +58,24 @@ impl ChromeSegment {
             style,
             priority,
             overflow: truncation(truncatable),
+            fallbacks: Vec::new(),
         }
+    }
+
+    /// Construct an optional segment with shorter forms: when the line is too narrow the next
+    /// form replaces the text (lower priorities first), and the segment is dropped only after
+    /// its last form. Forms are given longest first; empty forms are ignored.
+    #[must_use]
+    pub fn optional_forms(forms: Vec<String>, style: Style, priority: u8) -> Option<Self> {
+        let mut forms = forms.into_iter().filter(|form| !form.is_empty());
+        let text = forms.next()?;
+        Some(Self {
+            text,
+            style,
+            priority,
+            overflow: Overflow::Fixed,
+            fallbacks: forms.collect(),
+        })
     }
 
     /// Construct an optional segment that shortens before it disappears: when the line is too
@@ -68,6 +88,7 @@ impl ChromeSegment {
             style,
             priority,
             overflow: Overflow::KeepStart,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -140,6 +161,15 @@ impl ChromeLine {
         self
     }
 
+    /// Add an optional segment with shorter forms; see [`ChromeSegment::optional_forms`].
+    #[must_use]
+    pub fn optional_forms(mut self, forms: Vec<String>, style: Style, priority: u8) -> Self {
+        if let Some(segment) = ChromeSegment::optional_forms(forms, style, priority) {
+            self.segments.push(segment);
+        }
+        self
+    }
+
     /// Resolve styled spans within the available width.
     ///
     /// Optional segments are dropped, lowest priority first, until the line can fit. A
@@ -162,7 +192,12 @@ impl ChromeLine {
             if self.segments[index].overflow == Overflow::KeepStart && self.min_width() <= width {
                 break;
             }
-            self.segments.remove(index);
+            let segment = &mut self.segments[index];
+            if segment.fallbacks.is_empty() {
+                self.segments.remove(index);
+            } else {
+                segment.text = segment.fallbacks.remove(0);
+            }
         }
         if self.width() > width {
             self.shorten(width);
@@ -367,6 +402,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn segments_with_forms_shorten_form_by_form_before_they_are_dropped() {
+        let line = |width| {
+            text(
+                &ChromeLine::new(" · ", Style::new())
+                    .required("ready".to_owned(), Style::new(), false)
+                    .optional_forms(
+                        vec![
+                            "⚠ 1 approval, 2 questions · /inbox".to_owned(),
+                            "⚠ 3 waiting".to_owned(),
+                            "⚠ 3".to_owned(),
+                        ],
+                        Style::new(),
+                        96,
+                    )
+                    .optional("hint".to_owned(), Style::new(), 10, false)
+                    .spans(width),
+            )
+        };
+        assert_eq!(
+            line(80),
+            "ready · ⚠ 1 approval, 2 questions · /inbox · hint"
+        );
+        assert_eq!(line(45), "ready · ⚠ 1 approval, 2 questions · /inbox");
+        assert_eq!(line(30), "ready · ⚠ 3 waiting");
+        assert_eq!(line(13), "ready · ⚠ 3");
+        assert_eq!(line(10), "ready");
+        for width in 0..60 {
+            assert!(display_width(&line(width)) <= width.max(5), "{width}");
+        }
+        assert!(
+            ChromeSegment::optional_forms(vec![String::new()], Style::new(), 1).is_none(),
+            "no form, no segment"
+        );
     }
 
     #[test]

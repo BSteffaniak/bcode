@@ -100,7 +100,7 @@ pub fn render_picker_with_keymap(
         return;
     };
     app.set_list_area(Some(list_area));
-    let items = app.list_items(theme.muted);
+    let items = app.list_items(theme.muted, theme.warning);
     render_picker_list_with_selection(
         &items,
         app.list_render_state(list_area.height),

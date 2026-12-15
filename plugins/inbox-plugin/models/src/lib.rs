@@ -52,6 +52,14 @@ pub const DEFAULT_SUMMARY_ITEMS: u32 = 3;
 /// Most items a summary lists.
 pub const MAX_SUMMARY_ITEMS: u32 = 16;
 
+/// Most sessions [`AttentionCounts::by_session`] counts; further sessions are left out (their
+/// items still count in the totals).
+pub const MAX_COUNTED_SESSIONS: usize = 64;
+
+/// The command id `/inbox` (and the palette's "Inbox: Open") runs; frontends may dispatch it
+/// to open the inbox surface directly.
+pub const INBOX_OPEN_COMMAND: &str = "inbox.open";
+
 /// Operations of [`INBOX_SERVICE_INTERFACE_ID`].
 pub mod op {
     /// [`super::SummaryRequest`] answered with [`super::InboxSummary`].
@@ -320,7 +328,9 @@ impl AttentionItem {
             summary: self.summary.clone(),
             session_id: self.session_id,
             session_name: self.session_name.clone(),
+            workflow: self.workflow.clone(),
             since_ms: self.since_ms,
+            actions: self.actions.clone(),
         }
     }
 }
@@ -371,6 +381,12 @@ impl InboxSnapshot {
                 counts.mine += 1;
             }
             *counts.by_kind.entry(item.kind).or_default() += 1;
+            if let Some(session_id) = item.session_id
+                && (counts.by_session.len() < MAX_COUNTED_SESSIONS
+                    || counts.by_session.contains_key(&session_id))
+            {
+                *counts.by_session.entry(session_id).or_default() += 1;
+            }
         }
         counts
     }
@@ -405,6 +421,10 @@ pub struct AttentionCounts {
     /// Items by kind; kinds with no items are absent.
     #[serde(default)]
     pub by_kind: BTreeMap<AttentionKind, u32>,
+    /// Items by the session they come from, for at most [`MAX_COUNTED_SESSIONS`] sessions (the
+    /// first in inbox order); items with no source session are not counted here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_session: BTreeMap<SessionId, u32>,
 }
 
 impl AttentionCounts {
@@ -432,9 +452,15 @@ pub struct AttentionItemBrief {
     /// [`AttentionItem::session_name`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// [`AttentionItem::workflow`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowContext>,
     /// [`AttentionItem::since_ms`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_ms: Option<u64>,
+    /// [`AttentionItem::actions`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<AttentionAction>,
 }
 
 /// Request of [`op::SUMMARY`].
@@ -523,6 +549,58 @@ mod tests {
     }
 
     #[test]
+    fn summary_counts_items_by_source_session_and_keeps_context_in_briefs() {
+        let session = |n: u128| format!("{n:032x}").parse::<SessionId>().unwrap();
+        let mut items = vec![
+            item("a", AttentionKind::Permission, AttentionGroup::Mine),
+            item("b", AttentionKind::Question, AttentionGroup::Other),
+            item("c", AttentionKind::Permission, AttentionGroup::Other),
+        ];
+        items[0].session_id = Some(session(1));
+        items[1].session_id = Some(session(1));
+        items[2].workflow = Some(WorkflowContext {
+            run_id: "run".into(),
+            definition: None,
+            task_id: Some(1),
+            step_key: Some("build".into()),
+            run_session_id: None,
+        });
+        let summary = InboxSnapshot {
+            version: INBOX_CONTRACT_VERSION,
+            viewer_session_id: None,
+            items,
+            diagnostics: Vec::new(),
+        }
+        .summary(MAX_SUMMARY_ITEMS);
+        assert_eq!(
+            summary.counts.by_session,
+            BTreeMap::from([(session(1), 2)]),
+            "items without a session are not counted per session"
+        );
+        assert_eq!(summary.items[2].workflow.as_ref().unwrap().run_id, "run");
+        assert_eq!(summary.items[0].actions, [AttentionAction::Approve]);
+
+        let many = InboxSnapshot {
+            version: INBOX_CONTRACT_VERSION,
+            viewer_session_id: None,
+            items: (0..100u128)
+                .map(|n| {
+                    let mut item = item(
+                        &n.to_string(),
+                        AttentionKind::Question,
+                        AttentionGroup::Other,
+                    );
+                    item.session_id = Some(session(n));
+                    item
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        };
+        assert_eq!(many.counts().by_session.len(), MAX_COUNTED_SESSIONS);
+        assert_eq!(many.counts().total, 100);
+    }
+
+    #[test]
     fn summary_limit_is_capped() {
         let snapshot = InboxSnapshot {
             version: INBOX_CONTRACT_VERSION,
@@ -563,6 +641,7 @@ mod tests {
                     "kind": "permission",
                     "group": "mine",
                     "summary": "summary p",
+                    "actions": ["approve"],
                 }],
             })
         );

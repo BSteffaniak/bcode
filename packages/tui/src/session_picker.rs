@@ -79,6 +79,8 @@ pub struct SessionPickerApp {
     migration_confirmation_armed: bool,
     bulk_migration_operation_id: Option<String>,
     search_backfill_operation_id: Option<String>,
+    /// Pending inbox items by the session they come from ("needs you" badges).
+    waiting: std::collections::BTreeMap<SessionId, u32>,
     mode: SessionPickerMode,
 }
 
@@ -111,6 +113,7 @@ impl SessionPickerApp {
             migration_confirmation_armed: false,
             bulk_migration_operation_id: None,
             search_backfill_operation_id: None,
+            waiting: std::collections::BTreeMap::new(),
             child_loaded: Vec::new(),
             child_watch_windows: Vec::new(),
             child_watch_relationships: std::collections::BTreeMap::new(),
@@ -546,7 +549,7 @@ impl SessionPickerApp {
 
     /// Return visible list items.
     #[must_use]
-    pub fn list_items(&self, muted: Style) -> Vec<ListItem> {
+    pub fn list_items(&self, muted: Style, attention: Style) -> Vec<ListItem> {
         if self.mode == SessionPickerMode::TranscriptSearch {
             if self.search_results.is_empty() {
                 return vec![empty_item("No transcript matches", muted)];
@@ -572,6 +575,10 @@ impl SessionPickerApp {
             .iter()
             .map(|index| {
                 let mut item = session_item(&self.sessions[*index], muted);
+                if let Some(count) = self.waiting.get(&self.sessions[*index].id) {
+                    item.spans
+                        .insert(0, Span::styled(waiting_badge(*count), attention));
+                }
                 if let Some(row) = self.tree_rows.iter().find(|row| row.source_index == *index) {
                     // Fixed presentation cap, not a semantic tree-depth limit. BMUX clips the
                     // combined prefix/content line together for narrow viewports.
@@ -595,6 +602,15 @@ impl SessionPickerApp {
                 item
             })
             .collect()
+    }
+
+    /// Replace the pending inbox items by session; returns whether they changed.
+    pub fn set_waiting(&mut self, waiting: std::collections::BTreeMap<SessionId, u32>) -> bool {
+        if self.waiting == waiting {
+            return false;
+        }
+        self.waiting = waiting;
+        true
     }
 
     /// Return selected session id.
@@ -963,6 +979,15 @@ fn split_origin_filter(filter: &str) -> (Option<String>, String) {
     (origin, words.join(" "))
 }
 
+/// The "needs you" badge of a session with `count` pending inbox items.
+fn waiting_badge(count: u32) -> String {
+    if count == 1 {
+        "! needs you  ".to_owned()
+    } else {
+        format!("! {count} need you  ")
+    }
+}
+
 fn session_item(session: &SessionSummary, muted: Style) -> ListItem {
     let name = session.display_title();
     let display_name = session.import.as_ref().map_or_else(
@@ -1125,6 +1150,44 @@ mod tests {
             execution: None,
             location: None,
         }
+    }
+
+    #[test]
+    fn sessions_with_pending_inbox_items_carry_a_needs_you_badge() {
+        use super::{SessionPickerApp, Style};
+        use std::collections::BTreeMap;
+        let waiting = summary("blocked", "/tmp");
+        let other = summary("quiet", "/tmp");
+        let mut picker = SessionPickerApp::new(vec![waiting.clone(), other]);
+        let text = |picker: &SessionPickerApp| {
+            picker
+                .list_items(Style::new(), Style::new())
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(text(&picker).iter().all(|row| !row.contains("need")));
+        assert!(picker.set_waiting(BTreeMap::from([(waiting.id, 1)])));
+        assert!(
+            !picker.set_waiting(BTreeMap::from([(waiting.id, 1)])),
+            "unchanged"
+        );
+        let rows = text(&picker);
+        let blocked = rows.iter().find(|row| row.contains("blocked")).unwrap();
+        assert!(blocked.starts_with("! needs you"), "{blocked}");
+        let quiet = rows.iter().find(|row| row.contains("quiet")).unwrap();
+        assert!(!quiet.contains("need"), "{quiet}");
+        assert!(picker.set_waiting(BTreeMap::from([(waiting.id, 3)])));
+        assert!(
+            text(&picker)
+                .iter()
+                .any(|row| row.starts_with("! 3 need you"))
+        );
     }
 
     fn located_summary(
@@ -1481,7 +1544,7 @@ mod tests {
         app.set_search_results(&response, vec![first.clone(), second]);
 
         assert_eq!(app.mode(), SessionPickerMode::TranscriptSearch);
-        let items = app.list_items(Style::new());
+        let items = app.list_items(Style::new(), Style::new());
         assert_eq!(items.len(), 2);
         let first_text = items[0]
             .spans

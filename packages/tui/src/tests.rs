@@ -4255,3 +4255,60 @@ fn plain_slash_menus_list_rows_without_chrome_and_mouse_agrees_with_paint() {
         assert!(buffer.row_symbols(y).unwrap().contains(item.item.command()));
     }
 }
+
+fn status_row(app: &mut BmuxApp, width: u16) -> String {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, 8));
+    let mut frame = Frame::new(&mut buffer);
+    render::render(app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
+    rendered_text(&buffer)
+}
+
+#[test]
+fn attention_indicator_shows_pending_items_and_degrades_with_width() {
+    let session_id = SessionId::new();
+    let mut app = BmuxApp::new_with_history(Some(session_id), &[], &[]);
+    app.set_daemon_connection(super::app::DaemonConnectionState::Connected);
+    assert!(!status_row(&mut app, 160).contains('⚠'), "nothing pending");
+
+    let mut summary = crate::attention::fixtures::summary_for(SessionId::new(), true);
+    summary.viewer_session_id = Some(session_id);
+    assert!(app.absorb_inbox_summary(Ok(summary)));
+    let wide = status_row(&mut app, 160);
+    assert!(
+        wide.contains("⚠ 1 approval, 2 questions (1 for you) · /inbox"),
+        "{wide}"
+    );
+    // The startup poll summarizes what was already waiting, once.
+    assert_eq!(
+        app.ephemeral_notices()
+            .filter(|notice| notice.text().starts_with("Inbox:"))
+            .count(),
+        1
+    );
+
+    let narrow = status_row(&mut app, 36);
+    assert!(narrow.contains('⚠'), "{narrow}");
+    assert!(!narrow.contains("/inbox"), "{narrow}");
+    for width in [1_u16, 4, 12, 20] {
+        let text = status_row(&mut app, width);
+        for line in text.lines() {
+            assert!(
+                bmux_tui::text_width::display_width(line) <= usize::from(width),
+                "{width}: {line:?}"
+            );
+        }
+    }
+
+    assert!(app.absorb_inbox_summary(Err("unsupported_operation".to_owned())));
+    let hidden = status_row(&mut app, 160);
+    assert!(!hidden.contains('⚠'), "{hidden}");
+    assert!(
+        !hidden.contains("unsupported"),
+        "an unavailable inbox is not reported"
+    );
+    assert!(
+        app.take_desktop_output().is_empty(),
+        "items waiting at startup raise no desktop notification"
+    );
+    drop(app);
+}

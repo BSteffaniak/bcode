@@ -727,6 +727,12 @@ fn register_monitor_actions(
             vec!["ctrl+g"],
         ),
         (
+            "chat",
+            super::attention::OPEN_INBOX_ACTION,
+            "Open the inbox",
+            vec!["alt+i"],
+        ),
+        (
             "monitor",
             "tui.monitor.nextPage",
             "Load next child page",
@@ -1747,6 +1753,34 @@ mod tests {
             configured.action("chat", default_stroke),
             Some("tui.monitor.toggle")
         );
+    }
+
+    #[test]
+    fn inbox_opens_with_alt_i_by_default_and_can_be_rebound() {
+        let alt = |c| {
+            KeyStroke::with_modifiers(
+                KeyCode::Char(c),
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::NONE
+                },
+            )
+        };
+        assert_eq!(
+            default_keymap().action("chat", alt('i')),
+            Some(crate::attention::OPEN_INBOX_ACTION)
+        );
+        let mut config = TuiConfig::default();
+        config.keybindings.chat.insert(
+            "alt+n".to_owned(),
+            crate::attention::OPEN_INBOX_ACTION.to_owned(),
+        );
+        let configured = BmuxKeyMap::from_config(&config);
+        assert_eq!(
+            configured.action("chat", alt('n')),
+            Some(crate::attention::OPEN_INBOX_ACTION)
+        );
+        assert_eq!(configured.action("chat", alt('i')), None);
     }
 
     #[test]

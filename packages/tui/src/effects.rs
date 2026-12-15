@@ -1308,6 +1308,11 @@ pub enum TuiEffect {
     LoadSessionModelStatus { session_id: SessionId },
     /// Refresh plugin-owned status after a plugin lifecycle event.
     LoadPluginStatus { session_id: SessionId },
+    /// Poll the inbox plugin's summary of what waits on a person.
+    LoadInboxSummary {
+        /// The summary request, related to the viewed session.
+        request: bcode_inbox_plugin_models::SummaryRequest,
+    },
     /// Load agent metadata.
     LoadAgentCatalog,
     /// Load the bounded pending-permission snapshot during attach/reconnect.
@@ -1797,6 +1802,10 @@ pub enum TuiEffectResult {
         session_id: SessionId,
         result: Result<bcode_model::SessionModelStatus, ClientError>,
     },
+    /// Inbox summary poll completed; an error means the inbox is unavailable.
+    InboxSummaryLoaded {
+        result: Result<bcode_inbox_plugin_models::InboxSummary, String>,
+    },
     /// Targeted plugin status projection refresh completed.
     PluginStatusLoaded {
         session_id: SessionId,
@@ -2123,6 +2132,11 @@ impl TuiEffectResult {
             Self::SessionModelStatusLoaded { result, .. } => {
                 DaemonObservation::from_client_result(result)
             }
+            // An unavailable inbox says nothing about the daemon connection.
+            Self::InboxSummaryLoaded { result } => match result {
+                Ok(_) => DaemonObservation::Success,
+                Err(_) => DaemonObservation::None,
+            },
             Self::PluginStatusLoaded { error, .. } => {
                 error.as_ref().map_or(DaemonObservation::Success, |error| {
                     DaemonObservation::Failed(error.clone())
@@ -2298,6 +2312,7 @@ enum EffectKey {
     SessionStatus,
     SessionModelStatus,
     PluginStatus,
+    InboxSummary,
     AgentCatalog,
     PermissionList,
     DraftSave,
@@ -2437,6 +2452,9 @@ impl TuiEffect {
                 session_id,
                 plugin_status: Vec::new(),
                 error: Some(client_error.to_string()),
+            },
+            Self::LoadInboxSummary { .. } => TuiEffectResult::InboxSummaryLoaded {
+                result: Err(client_error.to_string()),
             },
             Self::SubmitMessage { request } => TuiEffectResult::SubmitMessage {
                 submission_id: request.submission_id,
@@ -2733,6 +2751,7 @@ impl TuiEffect {
             | Self::ReconcileAuthSecurity { .. }
             | Self::LoadSessionModelStatus { .. }
             | Self::LoadPluginStatus { .. }
+            | Self::LoadInboxSummary { .. }
             | Self::ListPermissions
             | Self::SaveDraft { .. }
             | Self::LoadSlashPalette { .. }
@@ -3105,6 +3124,7 @@ impl TuiEffect {
             Self::LoadSessionStatus { .. } => EffectKey::SessionStatus,
             Self::LoadSessionModelStatus { .. } => EffectKey::SessionModelStatus,
             Self::LoadPluginStatus { .. } => EffectKey::PluginStatus,
+            Self::LoadInboxSummary { .. } => EffectKey::InboxSummary,
             Self::LoadAgentCatalog => EffectKey::AgentCatalog,
             Self::ListPermissions => EffectKey::PermissionList,
             Self::SaveDraft { .. } => EffectKey::DraftSave,
@@ -3188,6 +3208,7 @@ impl TuiEffect {
             Self::LoadSessionChildren { .. }
                 | Self::LoadChildActivity { .. }
                 | Self::LoadPluginStatus { .. }
+                | Self::LoadInboxSummary { .. }
                 | Self::LoadCommandPalette
                 | Self::LoadSessionPicker { .. }
                 | Self::RenameSession { .. }
@@ -3631,6 +3652,9 @@ impl TuiEffect {
                     result: client.session_model_status(session_id).await,
                 }
             }
+            Self::LoadInboxSummary { request } => TuiEffectResult::InboxSummaryLoaded {
+                result: load_inbox_summary(&client, &request).await,
+            },
             Self::LoadPluginStatus { session_id } => {
                 let (plugin_status, error) = load_plugin_session_status(&client, session_id).await;
                 TuiEffectResult::PluginStatusLoaded {
@@ -4749,6 +4773,29 @@ async fn load_draft_status(
         composer_draft: composer_draft.flatten(),
         error: model_error.or(draft_error),
     }
+}
+
+/// The inbox plugin's summary; any failure (the plugin disabled, the daemon unreachable, an
+/// error response) is reported as unavailable.
+async fn load_inbox_summary(
+    client: &BcodeClient,
+    request: &bcode_inbox_plugin_models::SummaryRequest,
+) -> Result<bcode_inbox_plugin_models::InboxSummary, String> {
+    use bcode_inbox_plugin_models::{INBOX_PLUGIN_ID, INBOX_SERVICE_INTERFACE_ID, op};
+    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let response = client
+        .invoke_plugin_service(
+            INBOX_PLUGIN_ID.to_owned(),
+            INBOX_SERVICE_INTERFACE_ID.to_owned(),
+            op::SUMMARY.to_owned(),
+            payload,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(error) = response.error {
+        return Err(error.message);
+    }
+    serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
 }
 
 async fn load_plugin_session_status(

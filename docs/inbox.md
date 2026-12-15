@@ -112,10 +112,68 @@ Default keys (scope `inbox`, configurable under `[tui.keybindings.scopes."inbox"
 | `r`            | refresh now        |
 | `q`/`escape`   | close              |
 
+`alt+i` in the chat (action `tui.inbox.open`, scope `chat`) opens the surface directly; rebind it
+under `[tui.keybindings.scopes."chat"]`, or unbind it with `"alt+i" = ""`.
+
 The surface refreshes every two seconds while open and immediately after each action. The
 selection follows the selected item across refreshes; when that item is resolved, the selection
 stays at the same position. Answers to gates whose schema asks for a string are sent as typed;
 other gates take JSON, and invalid JSON is refused rather than sent as text.
+
+## Notifications
+
+The TUI tells you when something waits on a person even while the inbox is closed. All of it is
+presentation in that terminal: it never changes what is pending or how an item is resolved.
+
+* **Status-line indicator.** While anything is pending daemon-wide, the status line shows, for
+  example, `⚠ 1 approval, 2 questions (1 for you) · alt+i inbox`. "For you" counts the items
+  related to the session the TUI shows (see [Order and scope](#order-and-scope)); with any such
+  item the indicator uses the warning color. Narrow terminals get shorter forms, in order:
+  `⚠ 1 approval, 2 questions (1 for you)`, `⚠ 3 waiting (1 for you)`, `⚠ 3 (1)`, and the
+  indicator disappears only when even that does not fit. It is shown whatever status segments
+  the theme selects, and gives way after every optional segment.
+* **Arrival notices.** When a new item appears, a one-time notice is added to the transcript (it
+  is not saved to the session): the kind and one-line summary, where it comes from (session,
+  workflow run and step), and how to act (`/inbox`, or the item's `bcode inbox approve|deny|
+  answer|open` command). Several items appearing together share one notice. Items from the
+  session the TUI shows are not noticed, since that session's own UI already shows them. When
+  the TUI starts, what is already waiting is summarized in a single notice instead.
+* **Session badges.** The session picker and the child monitor (`ctrl+g`) mark sessions with
+  pending items: `! needs you` (or `! 3 need you`; a narrow monitor shows `!`).
+* **Desktop notifications.** An approval or question that is related to the shown session and
+  still pending after five seconds raises one desktop notification through the terminal (`OSC 9`
+  by default), once per item. Items already waiting when the TUI started are announced by the
+  startup notice instead. Workflow gates do not notify by default: they are deliberate pauses in
+  a run, not a tool blocked mid-call. Inside tmux the sequence is passed through to the outer
+  terminal (tmux needs `allow-passthrough on`). Terminals that do not support the sequence
+  ignore it. Nothing is written when no TUI is drawing to a terminal (command-line use, tests).
+
+The TUI reads the `summary` operation every three seconds, and sooner after a permission is
+requested or resolved in the shown session; a poll never blocks drawing or input. Notices,
+badges and desktop notifications cover the items the summary lists (the first 16 in inbox
+order); the indicator counts everything. When the inbox plugin is disabled or the daemon cannot
+be reached, nothing is shown, no error is reported, and polling slows to every fifteen seconds.
+
+```toml
+[notifications]
+indicator = true            # status-line indicator and session badges
+notices = true              # arrival and startup notices in the transcript
+desktop = true              # desktop notifications through the terminal
+desktop_protocol = "osc9"   # or "osc777" (notify;title;body)
+bell = false                # also ring the terminal bell
+delay_ms = 5000             # how long an item stays pending before it notifies
+desktop_scope = "mine"      # or "all": every pending item, not only related ones
+poll_interval_ms = 3000     # at least 1000
+
+[notifications.kinds]       # which kinds notify (desktop and bell)
+permission = true
+question = true
+workflow_gate = false
+```
+
+With `desktop_scope = "mine"` (the default) only items related to the shown session notify, so
+several open terminals do not all notify for the same item; a TUI showing no session notifies for
+nothing. Turning `indicator`, `notices`, `desktop` and `bell` all off stops the polling.
 
 ## Summary service
 
@@ -132,13 +190,23 @@ Response (`InboxSummary`):
 {
   "version": 1,
   "viewer_session_id": "…",
-  "counts": { "total": 4, "mine": 1, "by_kind": { "permission": 2, "question": 1, "workflow_gate": 1 } },
-  "items": [ { "id": "perm:perm-…", "kind": "permission", "group": "mine", "summary": "shell: cargo test", "session_id": "…" } ],
+  "counts": {
+    "total": 4, "mine": 1,
+    "by_kind": { "permission": 2, "question": 1, "workflow_gate": 1 },
+    "by_session": { "…": 3 }
+  },
+  "items": [ {
+    "id": "perm:perm-…", "kind": "permission", "group": "mine", "summary": "shell: cargo test",
+    "session_id": "…", "workflow": { "run_id": "…", "step_key": "build" },
+    "actions": ["approve", "approve_and_remember", "deny", "open_session"]
+  } ],
   "diagnostics": []
 }
 ```
 
-`items` are the first `limit` items in inbox order (default 3, at most 16). Errors use the codes
+`items` are the first `limit` items in inbox order (default 3, at most 16), each with its session,
+workflow context and actions when known. `by_session` counts items by the session they come from,
+for at most 64 sessions (the first in inbox order). Errors use the codes
 `invalid_request`, `unavailable`, `unsupported_operation` and `failed`. The service runs in the
 daemon and reads pending state through the same application operations a client uses, as a
 client of the daemon serving its state location; it releases its connections after each call so

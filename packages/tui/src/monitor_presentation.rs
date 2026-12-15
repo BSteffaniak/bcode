@@ -233,6 +233,21 @@ pub struct MonitorContext {
     pub current_session: Option<SessionId>,
     /// Bounded known-descendant badges; never complete subtree totals.
     pub descendant_badges: std::collections::BTreeMap<SessionId, MonitorDescendantBadge>,
+    /// Pending inbox items (permissions, questions, workflow gates) by the session they come
+    /// from; such rows carry a "needs you" badge.
+    pub waiting: std::collections::BTreeMap<SessionId, u32>,
+}
+
+/// The "needs you" badge of a row with `count` pending inbox items, in its wide or narrow form.
+#[must_use]
+pub fn waiting_badge(count: u32, narrow: bool) -> String {
+    if narrow {
+        "! ".to_owned()
+    } else if count == 1 {
+        "! needs you · ".to_owned()
+    } else {
+        format!("! {count} need you · ")
+    }
 }
 
 /// Activity in a bounded observed descendant window, including collapsed branches.
@@ -444,26 +459,9 @@ fn prepare_items(
         if Some(index) == presentation.selected {
             selected = Some(items.len());
         }
-        let line = row_line(row, area.width, theme);
-        let mut lines = vec![line];
-        if !row.expanded
-            && let Some(badge) = context.descendant_badges.get(&row.session_id)
-        {
-            lines.push(Line::from_spans(vec![Span::styled(
-                format!(
-                    "  {} active / {} attention · known descendants, partial",
-                    badge.active, badge.attention
-                ),
-                if badge.attention > 0 {
-                    theme.warning
-                } else {
-                    theme.muted
-                },
-            )]));
-        }
         items.push(SelectableListItem::multiline(
             format!("child-monitor:{}", row.session_id),
-            lines,
+            row_lines(row, context, area.width, theme),
         ));
     }
     if budget > 0 && presentation.rows.is_empty() {
@@ -485,6 +483,38 @@ fn prepare_items(
     }
     items.push(chrome(presentation.footer.clone(), theme.muted));
     (items, selected)
+}
+
+/// A row's line, followed by its descendant badge while its branch is collapsed.
+fn row_lines(
+    row: &MonitorRow,
+    context: &MonitorContext,
+    width: u16,
+    theme: MonitorStyles,
+) -> Vec<bmux_tui::text::Line> {
+    use bmux_tui::prelude::{Line, Span};
+    let mut lines = vec![row_line(
+        row,
+        width,
+        theme,
+        context.waiting.get(&row.session_id).copied(),
+    )];
+    if !row.expanded
+        && let Some(badge) = context.descendant_badges.get(&row.session_id)
+    {
+        lines.push(Line::from_spans(vec![Span::styled(
+            format!(
+                "  {} active / {} attention · known descendants, partial",
+                badge.active, badge.attention
+            ),
+            if badge.attention > 0 {
+                theme.warning
+            } else {
+                theme.muted
+            },
+        )]));
+    }
+    lines
 }
 
 fn detail_items(
@@ -617,17 +647,29 @@ fn paint_details(
     );
 }
 
-fn row_line(row: &MonitorRow, width: u16, theme: MonitorStyles) -> bmux_tui::text::Line {
+fn row_line(
+    row: &MonitorRow,
+    width: u16,
+    theme: MonitorStyles,
+    waiting: Option<u32>,
+) -> bmux_tui::text::Line {
     use bmux_tui::prelude::{Line, Span};
     let prefix = row_prefix(row, width);
+    let narrow = width < 48;
+    let badge = waiting.map(|count| waiting_badge(count, narrow));
     let mut spans = vec![
         Span::styled(prefix.clone(), theme.muted),
         Span::styled(if row.expanded { "v " } else { "> " }, theme.focused),
     ];
-    if width < 48 {
+    if let Some(badge) = &badge {
+        spans.push(Span::styled(badge.clone(), theme.warning));
+    }
+    if narrow {
         // Let BMUX bound arbitrary Unicode. Reserve a visible share for both title
         // and primary status; the details retain all concurrent observation facts.
-        let available = usize::from(width).saturating_sub(Line::from(prefix).width() + 2);
+        let badge_width = badge.map_or(0, |badge| Line::from(badge).width());
+        let available =
+            usize::from(width).saturating_sub(Line::from(prefix).width() + 2 + badge_width);
         let title_width = available / 2;
         let title = bmux_tui::text_width::truncate_to_display_width(&row.title, title_width);
         spans.push(Span::styled(title, theme.text));

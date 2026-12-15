@@ -370,6 +370,10 @@ pub struct BmuxApp {
     tui_config: TuiConfig,
     /// `[page]` configuration (agent-authored HTML pages).
     page_config: bcode_config::PageConfig,
+    /// What waits on a person: indicator, notices and desktop notifications.
+    attention: super::attention::AttentionWatch,
+    /// Desktop notification bytes waiting to be written outside frame presentation.
+    desktop_output: Vec<u8>,
     /// Streaming-presentation policy last applied by the host shell (host configuration,
     /// shared by both transcript engines).
     streaming_presentation_policy: bcode_session_view_models::StreamingPresentationPolicy,
@@ -554,6 +558,8 @@ impl BmuxApp {
             key_hints: String::new(),
             tui_config: TuiConfig::default(),
             page_config: bcode_config::PageConfig::default(),
+            attention: super::attention::AttentionWatch::default(),
+            desktop_output: Vec::new(),
             // `SessionView` starts with immediate presentation until configuration applies one.
             streaming_presentation_policy:
                 bcode_session_view_models::StreamingPresentationPolicy::immediate(),
@@ -1491,6 +1497,7 @@ impl BmuxApp {
         MonitorContext {
             current_session: self.session_id,
             descendant_badges: badges,
+            waiting: self.attention.sessions(),
         }
     }
 
@@ -2109,6 +2116,61 @@ impl BmuxApp {
     /// Apply `[page]` configuration.
     pub fn apply_page_config(&mut self, config: bcode_config::PageConfig) {
         self.page_config = config;
+    }
+
+    /// The inbox watch.
+    #[must_use]
+    pub const fn attention(&self) -> &super::attention::AttentionWatch {
+        &self.attention
+    }
+
+    /// The inbox watch, to start polls.
+    pub const fn attention_mut(&mut self) -> &mut super::attention::AttentionWatch {
+        &mut self.attention
+    }
+
+    /// Apply `[notifications]` configuration.
+    pub fn apply_notifications_config(&mut self, config: bcode_config::NotificationsConfig) {
+        let _changed = self.attention.set_config(config, Instant::now());
+    }
+
+    /// The key that opens the inbox, when one is bound.
+    #[must_use]
+    pub fn inbox_open_hint(&self) -> Option<String> {
+        let keys = self
+            .effective_keymap
+            .keys_for_action("chat", super::attention::OPEN_INBOX_ACTION);
+        (!keys.is_empty()).then(|| keys.join(" / "))
+    }
+
+    /// Absorb an inbox summary poll: raise arrival notices and queue due desktop
+    /// notifications. Returns whether anything shown changed.
+    pub fn absorb_inbox_summary(
+        &mut self,
+        result: Result<bcode_inbox_plugin_models::InboxSummary, String>,
+    ) -> bool {
+        let hint = self.inbox_open_hint();
+        let update = self
+            .attention
+            .apply(Instant::now(), self.session_id, hint.as_deref(), result);
+        let noticed = !update.notices.is_empty();
+        for notice in update.notices {
+            self.push_ephemeral_system_plain(notice);
+        }
+        if !update.desktop.is_empty() {
+            let output = super::attention::encode_desktop_output(
+                &update.desktop,
+                self.attention.config(),
+                std::env::var_os("TMUX").is_some(),
+            );
+            self.desktop_output.extend(output);
+        }
+        update.changed || noticed
+    }
+
+    /// Desktop notification bytes to write to the terminal now, once.
+    pub fn take_desktop_output(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.desktop_output)
     }
 
     /// Return the effective diff viewer configuration.

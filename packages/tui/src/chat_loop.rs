@@ -3888,6 +3888,9 @@ pub fn apply_effect_result_with_frontend(
                 }
             }
         }
+        TuiEffectResult::InboxSummaryLoaded { result } => {
+            let _changed = chat.app.absorb_inbox_summary(result);
+        }
         TuiEffectResult::PluginStatusLoaded {
             session_id,
             plugin_status,
@@ -4544,6 +4547,7 @@ pub fn apply_config_result(
             chat.app
                 .apply_configured_structure_rules(config.presentation.rules.clone());
             chat.app.apply_page_config(config.page.clone());
+            chat.app.apply_notifications_config(config.notifications);
             if previous_interactions.placement != config.tui.interactions.placement {
                 loop_state.pinned_interaction_viewport = None;
                 loop_state.interactive_surface_geometry = None;
@@ -6731,6 +6735,7 @@ fn paint_foreground(
     if let Some(picker) = &mut loop_state.session_picker
         && foreground == Some(super::foreground::Foreground::Sessions)
     {
+        let _changed = picker.set_waiting(chat.app.attention().sessions());
         super::session_picker_render::render_picker_with_keymap(picker, frame, &theme, &effective);
     }
     paint_plugin_foreground(chat, loop_state, foreground, frame);
@@ -7198,6 +7203,13 @@ fn absorb_bcode_event(
             } else {
                 if matches!(event.kind, SessionEventKind::PermissionRequested { .. }) {
                     chat.replace_effect(TuiEffect::ListPermissions);
+                }
+                if matches!(
+                    event.kind,
+                    SessionEventKind::PermissionRequested { .. }
+                        | SessionEventKind::PermissionResolved { .. }
+                ) {
+                    chat.app.attention_mut().request_soon(Instant::now());
                 }
                 if matches!(event.kind, SessionEventKind::ModelChanged { .. }) {
                     ChatLoopState::queue_effect_cancellation(

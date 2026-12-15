@@ -750,3 +750,53 @@ fn monitor_test_styles(
         error: theme.error,
     }
 }
+
+fn render_rows(app: &mut BmuxApp, width: u16) -> String {
+    let mut buffer = Buffer::empty(Rect::new(0, 0, width, 24));
+    let mut frame = Frame::new(&mut buffer);
+    render::render(app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
+    rendered_text(&buffer)
+}
+
+#[test]
+fn monitor_rows_with_pending_inbox_items_carry_a_needs_you_badge() {
+    let root = SessionId::new();
+    let mut child = session_summary(SessionId::new());
+    child.parent_id = Some(root);
+    child.name = Some("blocked worker".to_owned());
+    child.explicit_name.clone_from(&child.name);
+    let mut app = BmuxApp::new_with_history(Some(root), &[], &[]);
+    app.apply_monitor_children(
+        root,
+        &SessionChildPage {
+            children: vec![child.clone()],
+            next_after: None,
+            complete: true,
+            issues: vec![],
+        },
+    );
+    app.toggle_child_panel();
+    let before = render_rows(&mut app, 100);
+    assert!(before.contains("blocked worker"), "{before}");
+    assert!(!before.contains("needs you"), "{before}");
+
+    assert!(app.absorb_inbox_summary(Ok(crate::attention::fixtures::summary_for(child.id, true))));
+    let wide = render_rows(&mut app, 100);
+    let row = wide
+        .lines()
+        .find(|line| line.contains("blocked worker"))
+        .expect("child row");
+    assert!(row.contains("! needs you"), "{row}");
+
+    let narrow = render_rows(&mut app, 40);
+    let row = narrow
+        .lines()
+        .find(|line| line.contains("> ! "))
+        .unwrap_or_else(|| panic!("narrow badge: {narrow}"));
+    assert!(row.contains("blo"), "the title keeps its share: {row}");
+
+    // An unavailable inbox removes the badge.
+    assert!(app.absorb_inbox_summary(Err("inbox disabled".to_owned())));
+    assert!(!render_rows(&mut app, 100).contains("needs you"));
+    drop(app);
+}
