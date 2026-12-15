@@ -246,6 +246,15 @@ async fn discover_receipt(
     original: &bcode_config::ResolvedModelSelection,
     provider: &str,
 ) -> Result<Option<ManagedDefaultRoute>, ModelRequestTargetError> {
+    // A remembered startup selection that names its own launch-environment credential is an
+    // explicit choice of credential, possibly for a different auth provider owned by the same
+    // plugin. Managed pools must never replace it.
+    if bcode_provider_auth::startup::selected_environment_for_selection(config, original)
+        .map_err(|_| unavailable())?
+        .is_some()
+    {
+        return Ok(None);
+    }
     // An unrelated provider must not depend on the optional managed-auth store.
     // Discover capability ownership before loading its durable membership state.
     if !state

@@ -492,6 +492,7 @@ async fn dispatch_selected_cli(
                 .await
                 .map_err(CliError::PluginCli)?;
             if classification.requires_daemon {
+                startup::prepare_remembered_source()?;
                 ensure_server_running().await?;
             }
             let outcome = extension
@@ -506,6 +507,9 @@ async fn dispatch_selected_cli(
             .await;
         }
         if plugin.requires_daemon(subcommand_matches) {
+            // Daemon clients verify the remembered startup credential source against enabled
+            // provider declarations, which `handle_cli` registers for built-in commands.
+            startup::prepare_remembered_source()?;
             ensure_server_running().await?;
         }
         let execution = bcode_plugin_sdk::StaticCliExecution {
