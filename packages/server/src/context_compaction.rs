@@ -125,11 +125,14 @@ pub async fn restart_session_context(
         None,
         None,
         None,
+        false,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+/// `fresh_selection` lets automatic provider-failure recovery replace the frozen prefix with a
+/// fresh complete selection when that covers more history; it never extends accepted carry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn restart_session_context_with_policy(
     state: &ServerState,
     request: &bcode_session_models::SessionCompactionRestartRequest,
@@ -139,64 +142,159 @@ async fn restart_session_context_with_policy(
     planning: Option<CompactionPlanningPolicy>,
     first_kept_sequence: Option<u64>,
     progress_requirement: Option<CompactionProgressRequirement>,
+    fresh_selection: bool,
 ) -> Result<CompactionCompletion, CompactionError> {
     context_compaction_request_budget::scope(Box::pin(async {
         request.validate().map_err(CompactionError::Provider)?;
-        if cancel.is_cancelled() { return Err(CompactionError::Cancelled); }
+        if cancel.is_cancelled() {
+            return Err(CompactionError::Cancelled);
+        }
         let session_id = request.session_id;
         let config = state.session_config(session_id).await;
         let old = checkpoint::load_archived_checkpoint(state, request).await?;
-        let start = request.expected_checkpoint_sequence.saturating_sub(511).max(1);
-        let events = checkpoint::recovery_events(state, session_id, start, request.expected_terminal_sequence).await?;
-        let started = events.iter().find(|event| {
-            event.sequence < request.expected_checkpoint_sequence && matches!(&event.kind,
-                SessionEventKind::TraceEvent { trace } if trace.phase == SessionTracePhase::ContextCompactionStarted)
-        }).ok_or_else(|| CompactionError::Provider("restart requires bounded canonical completed-failure evidence".into()))?;
-        let proof = checkpoint::read_restart_failure_proof(state, request, started.sequence, request.expected_terminal_sequence).await?;
-        let history = state.sessions.activated_conversation_snapshot(session_id).await?.events;
-        let frozen = checkpoint::frozen_plan(&history, config.model.tool_output.context_chars, old.boundary)?;
+        let proof = checkpoint::read_restart_failure_proof(state, request).await?;
+        let history = state
+            .sessions
+            .activated_conversation_snapshot(session_id)
+            .await?
+            .events;
+        let frozen = checkpoint::frozen_plan(
+            &history,
+            config.model.tool_output.context_chars,
+            old.boundary,
+        )?;
         // A retired batching manifest may cover too little history for today's continuation.
         // Supersede it with a fresh complete selection, never by extending accepted carry.
-        let plan = if old.needs_upgrade() {
-            let eligible = history.iter().filter(|event| first_kept_sequence.is_none_or(|cutoff| event.sequence < cutoff)).cloned().collect::<Vec<_>>();
+        let plan = if old.needs_upgrade() || fresh_selection {
+            let eligible = history
+                .iter()
+                .filter(|event| first_kept_sequence.is_none_or(|cutoff| event.sequence < cutoff))
+                .cloned()
+                .collect::<Vec<_>>();
             let candidate = structural_compaction_plan_with_coverage(
-                &eligible, config.model.tool_output.context_chars,
+                &eligible,
+                config.model.tool_output.context_chars,
                 planning.unwrap_or_else(|| CompactionPlanningPolicy::Proactive {
-                    keep_recent_tokens: effective_compaction_config(&config, selection).keep_recent_tokens as usize,
-                }), 4096,
-            ).map_err(CompactionError::PlanUnavailable)?;
-            if candidate.compacted_through_sequence > old.boundary { candidate } else { frozen }
-        } else { frozen };
+                    keep_recent_tokens: effective_compaction_config(&config, selection)
+                        .keep_recent_tokens as usize,
+                }),
+                4096,
+            )
+            .map_err(CompactionError::PlanUnavailable)?;
+            if candidate.compacted_through_sequence > old.boundary {
+                candidate
+            } else {
+                frozen
+            }
+        } else {
+            frozen
+        };
         let transcript = compaction_transcript_from_plan(&plan);
         if first_kept_sequence.is_some_and(|cutoff| plan.compacted_through_sequence >= cutoff) {
-            return Err(CompactionError::RecoveryRequired(CompactionRecoveryReason::PolicyChanged));
+            return Err(CompactionError::RecoveryRequired(
+                CompactionRecoveryReason::PolicyChanged,
+            ));
         }
-        let policy = resolve_summary_budget(state, session_id, selection, &history, plan.compacted_through_sequence,
-            progress_requirement.map_or(1, |requirement| requirement.minimum_reclaimable_tokens).max(1), cancel).await?;
-        let frozen: Option<budget::ResolvedSummaryPolicy> = if request.version == 2 && old.request_state.is_some() && !old.needs_upgrade()
-            && plan.compacted_through_sequence == old.boundary { Some(old.resolved_policy()?) } else { None };
-        let policy = frozen.filter(|old| old.same_dispatch_capacity(&policy)).unwrap_or(policy);
-        let seed = if old.needs_upgrade() && plan.compacted_through_sequence == old.boundary { Some(old.migration_seed(&transcript)?) } else { None };
-        let (chunks, packing) = synthesis_chunks(state, session_id, selection, &transcript, cancel, Some(&policy), seed.as_ref()).await?;
-        let mut replacement = checkpoint::LocalCheckpoint::create_with_policy(&plan, &transcript, &chunks, synthesis_limits(&policy))?;
+        let policy = resolve_summary_budget(
+            state,
+            session_id,
+            selection,
+            &history,
+            plan.compacted_through_sequence,
+            progress_requirement
+                .map_or(1, |requirement| requirement.minimum_reclaimable_tokens)
+                .max(1),
+            cancel,
+        )
+        .await?;
+        let frozen: Option<budget::ResolvedSummaryPolicy> = if request.version == 2
+            && old.request_state.is_some()
+            && !old.needs_upgrade()
+            && plan.compacted_through_sequence == old.boundary
+        {
+            Some(old.resolved_policy()?)
+        } else {
+            None
+        };
+        let policy = frozen
+            .filter(|old| old.same_dispatch_capacity(&policy))
+            .unwrap_or(policy);
+        let seed = if old.needs_upgrade() && plan.compacted_through_sequence == old.boundary {
+            Some(old.migration_seed(&transcript)?)
+        } else {
+            None
+        };
+        let (chunks, packing) = synthesis_chunks(
+            state,
+            session_id,
+            selection,
+            &transcript,
+            cancel,
+            Some(&policy),
+            seed.as_ref(),
+        )
+        .await?;
+        let mut replacement = checkpoint::LocalCheckpoint::create_with_policy(
+            &plan,
+            &transcript,
+            &chunks,
+            synthesis_limits(&policy),
+        )?;
         replacement.packing_policy = budget_packing_identity(&packing, &policy)?;
         replacement.bind_capacity_policy(&policy)?;
-        if request.version == 2 && old.request_state.is_some() { replacement.retain_accepted_prefix(&old); }
-        if let Some(seed) = seed { replacement.apply_migration_seed(seed); }
-        let restart = checkpoint::prepare_restart_domain(state, request, &old, &proof, &replacement, (&plan, &transcript, &chunks)).await?;
-        let replacement_key = restart.replacement_key.clone();
-        if cancel.is_cancelled() { return Err(CompactionError::Cancelled); }
-        state.sessions.restart_compaction_checkpoint(session_id, restart).await?;
-        if let Some(planning) = planning {
-            RESTART_KEY.scope(replacement_key, Box::pin(compact_session_context_with_policy(
-                state, session_id, selection, first_kept_sequence, command_context, cancel,
-                progress_requirement, planning,
-            ))).await
-        } else {
-            compact_session_context_with_policy_key(state, session_id, selection, command_context, cancel,
-                replacement_key).await
+        if request.version == 2 && old.request_state.is_some() {
+            replacement.retain_accepted_prefix(&old);
         }
-    })).await
+        if let Some(seed) = seed {
+            replacement.apply_migration_seed(seed);
+        }
+        let restart = checkpoint::prepare_restart_domain(
+            state,
+            request,
+            &old,
+            &proof,
+            &replacement,
+            (&plan, &transcript, &chunks),
+            fresh_selection,
+        )
+        .await?;
+        let replacement_key = restart.replacement_key.clone();
+        if cancel.is_cancelled() {
+            return Err(CompactionError::Cancelled);
+        }
+        state
+            .sessions
+            .restart_compaction_checkpoint(session_id, restart)
+            .await?;
+        if let Some(planning) = planning {
+            RESTART_KEY
+                .scope(
+                    replacement_key,
+                    Box::pin(compact_session_context_with_policy(
+                        state,
+                        session_id,
+                        selection,
+                        first_kept_sequence,
+                        command_context,
+                        cancel,
+                        progress_requirement,
+                        planning,
+                    )),
+                )
+                .await
+        } else {
+            compact_session_context_with_policy_key(
+                state,
+                session_id,
+                selection,
+                command_context,
+                cancel,
+                replacement_key,
+            )
+            .await
+        }
+    }))
+    .await
 }
 
 // Explicit restart supplies the newly committed key through a scoped override. It is never
@@ -322,8 +420,25 @@ async fn prepare_compaction_recovery_with_policy(
                         reason, compacted: false, message: Some(message), ..
                     } if reason == "compaction_finished" && message.starts_with("context compaction failed:")))
     });
-    let Some(terminal) = terminal else {
-        return Ok(blocked(Blocker::EvidenceUnavailable));
+    // The terminal can be older than the recent page when ordinary conversation continued
+    // after the failure. Scan a bounded window forward from the checkpoint itself instead.
+    let terminal_sequence = if let Some(terminal) = terminal {
+        terminal.sequence
+    } else {
+        let Some(tail) = page.events.last().map(|event| event.sequence) else {
+            return Ok(blocked(Blocker::EvidenceUnavailable));
+        };
+        let Some(sequence) = checkpoint::find_operation_terminal(
+            state,
+            request.session_id,
+            checkpoint.checkpoint_sequence,
+            tail,
+        )
+        .await
+        else {
+            return Ok(blocked(Blocker::EvidenceUnavailable));
+        };
+        sequence
     };
     checkpoint::prepare_recovery(
         state,
@@ -333,7 +448,7 @@ async fn prepare_compaction_recovery_with_policy(
             operation_id: request.operation_id,
             expected_operation_key: key,
             expected_checkpoint_sequence: checkpoint.checkpoint_sequence,
-            expected_terminal_sequence: terminal.sequence,
+            expected_terminal_sequence: terminal_sequence,
             budget: request.budget,
         },
     )
@@ -382,6 +497,37 @@ pub enum CompactionError {
     /// Retained reservations require explicit bounded recovery, not another automatic dispatch.
     #[error("compaction operation blocked; explicit recovery required; boundary unchanged")]
     OperationBlocked,
+    /// A settled provider failure (for example unavailable credentials) blocks the retained
+    /// operation; it is replaced automatically after a later provider request succeeds.
+    #[error(
+        "compaction operation blocked by a provider failure; automatic recovery is pending a later successful provider request; boundary unchanged"
+    )]
+    OperationBlockedAwaitingRecovery,
+}
+
+/// The exact explicit recovery commands for a blocked compaction operation in `session_id`.
+#[must_use]
+pub fn explicit_compaction_recovery_commands(session_id: SessionId) -> String {
+    format!(
+        "run `bcode session compact {session_id} --prepare-restart --restart-operation-id <new-uuid> --restart-max-provider-requests 64 --restart-timeout-ms 300000`, save its `restart` object to an absolute path, then run `bcode session compact {session_id} --restart-request <path> --json` (inspect with `bcode session compaction-status {session_id}`)"
+    )
+}
+
+/// Model- and user-facing notice for a blocked automatic compaction: what is blocked, its
+/// consequence, and either the pending automatic recovery or the explicit recovery commands.
+#[must_use]
+pub fn blocked_compaction_notice(session_id: SessionId, error: &CompactionError) -> String {
+    let commands = explicit_compaction_recovery_commands(session_id);
+    if matches!(error, CompactionError::OperationBlockedAwaitingRecovery) {
+        format!(
+            "auto compaction blocked: a retained compaction operation failed with a provider error (for example unavailable credentials), so context is not being reduced; it will be retried automatically after a later provider request succeeds (at most {} automatic replacements). Accepted work is retained and the context boundary is unchanged. To recover now, {commands}.",
+            auto_recovery::MAX_AUTOMATIC_PROVIDER_RECOVERIES
+        )
+    } else {
+        format!(
+            "auto compaction blocked: a retained compaction operation cannot be retried automatically, so context will keep growing until it is recovered. Accepted work is retained and the context boundary is unchanged. To recover, {commands}."
+        )
+    }
 }
 
 pub struct CompactionCompletion {
@@ -1140,7 +1286,9 @@ async fn publish_compaction_plan(
     if let Err(error) = &result {
         let outcome = match error {
             CompactionError::Cancelled => "cancelled",
-            CompactionError::OperationBlocked | CompactionError::RecoveryRequired(_) => "blocked",
+            CompactionError::OperationBlocked
+            | CompactionError::OperationBlockedAwaitingRecovery
+            | CompactionError::RecoveryRequired(_) => "blocked",
             _ => "failed",
         };
         diagnostics::emit(state, session_id, "publication", outcome, None, None).await?;
@@ -1887,14 +2035,28 @@ pub async fn maybe_auto_compact_session_context(
         )?,
         effective_compaction_config(&config, selection).backend
     );
-    let (_, retained) = checkpoint::load_resolved(state, session_id, &key).await?;
-    if retained
+    let (_, retained, supersessions) =
+        checkpoint::load_resolved_with_depth(state, session_id, &key).await?;
+    let mut provider_recovery = None;
+    if let Some(blocked) = retained
         .as_ref()
-        .is_some_and(checkpoint::LocalCheckpoint::admission_blocked)
+        .filter(|checkpoint| checkpoint.admission_blocked())
     {
         // The owning failure remains canonical. Do not emit another Started/Finished pair or
-        // spend another request for an unchanged blocked operation on each tool round.
-        return Err(CompactionError::OperationBlocked);
+        // spend another request for an unchanged blocked operation on each tool round. Only a
+        // settled provider failure, after a later successful provider request, is replaced
+        // automatically, and only a bounded number of times per operation chain.
+        match auto_recovery::provider_recovery(state, session_id, blocked, supersessions).await {
+            auto_recovery::ProviderRecovery::Unavailable => {
+                return Err(CompactionError::OperationBlocked);
+            }
+            auto_recovery::ProviderRecovery::Awaiting => {
+                return Err(CompactionError::OperationBlockedAwaitingRecovery);
+            }
+            auto_recovery::ProviderRecovery::Due => {
+                provider_recovery = Some(blocked.checkpoint_sequence);
+            }
+        }
     }
     let projected_context_chars =
         projected_model_context_chars(&history, config.model.tool_output.context_chars);
@@ -1970,21 +2132,36 @@ pub async fn maybe_auto_compact_session_context(
     if cancel_state.is_cancelled() {
         return Err(CompactionError::Cancelled);
     }
-    let completion = Box::pin(compact_session_context_with_limit(
-        state,
-        session_id,
-        selection,
-        None,
-        Some(command_context),
-        cancel_state,
-        Some(CompactionProgressRequirement {
-            minimum_reclaimable_tokens: projected_context_tokens
-                .saturating_sub(threshold_tokens)
-                .saturating_add(1),
-            previous_compacted_through_sequence: evaluation.previous_compacted_through_sequence,
-        }),
-    ))
-    .await?;
+    let progress = CompactionProgressRequirement {
+        minimum_reclaimable_tokens: projected_context_tokens
+            .saturating_sub(threshold_tokens)
+            .saturating_add(1),
+        previous_compacted_through_sequence: evaluation.previous_compacted_through_sequence,
+    };
+    let completion = if let Some(blocked_checkpoint_sequence) = provider_recovery {
+        Box::pin(auto_recovery::recover_provider_failure(
+            state,
+            session_id,
+            selection,
+            Some(command_context),
+            cancel_state,
+            blocked_checkpoint_sequence,
+            Some(progress),
+            policy,
+        ))
+        .await?
+    } else {
+        Box::pin(compact_session_context_with_limit(
+            state,
+            session_id,
+            selection,
+            None,
+            Some(command_context),
+            cancel_state,
+            Some(progress),
+        ))
+        .await?
+    };
     append_context_compaction_trace(
         state,
         session_id,

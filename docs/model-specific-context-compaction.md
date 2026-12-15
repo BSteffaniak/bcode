@@ -473,6 +473,49 @@ missing pages, unsupported events and exhausted bounds fail closed. Ordinary mod
 is not counted as settlement of compaction requests. The current tail remains independently
 identity-fenced; intervening conversation never becomes permission to replay an uncertain call.
 
+When the operation's terminal rejection is no longer in the latest 512 events, discovery scans at
+most 4,096 events forward from the retained checkpoint for the first complete rejection that
+closes the activation which saved it. A fully settled (version-1) selection whose span to the
+current tail exceeds 2,048 events, or whose tail contains later conversation, is proven from two
+bounded segments instead of everything since: the operation's own window (a Started trace up to
+511 events before the checkpoint through its first rejection, which must settle every reserved
+request) and, when a later activation re-admitted the same operation, that re-attempt's own
+Started/rejection pair, which must report the operation blocked or repeat the same rejection and
+must not reserve, settle or publish anything for it. Intervening conversation is not read and
+confers no settlement; checkpoint generation, prior marker, source prefix and exact tail remain
+compared atomically by the session transaction. Version-2 abandonment keeps the contiguous
+contract, so later work after an unresolved request still blocks abandonment.
+
+## Automatic recovery of provider-failed operations
+
+An operation is classified as blocked by provider availability only when its latest dispatch ended
+in an observed, normalized pre-output provider failure whose request identity is settled in the
+retained request state (for example unavailable account credentials, an outage or overload),
+including when bounded transport retries were then exhausted. Unresolved or interrupted requests,
+cancellation, output-before-error, retired formats, policy incompatibility and consistency failures
+are not provider-classified and still require explicit recovery.
+
+A provider-classified block is not dispatched again while credentials may still be unavailable.
+Proactive evaluation reads at most the latest 64 events for a terminal usage record of a
+non-compaction provider request after the blocked checkpoint. Until one exists, the turn reports
+that automatic recovery is pending. Once one exists and the threshold requires compaction, the host
+records a canonical re-admission Started/rejection pair, prepares a version-1 settled restart for
+the blocked checkpoint and supersedes it through the existing ownership-fenced discovery pointer:
+the original checkpoint, its spent requests and its failure evidence remain canonical. The
+replacement receives at most 64 provider requests and 300 seconds and may select a fresh,
+structurally complete prefix fenced before the re-admission rejection when that covers more history
+than the stale frozen prefix; it never extends or reuses old accepted carry. A chain that already
+holds three supersessions receives no further automatic replacement (the resolver still bounds every
+chain to eight), and each blocked checkpoint generation is attempted at most once per daemon
+process. A failed attempt records `compaction_recovery_failed`; the operation then remains blocked
+and the notice gives the explicit recovery commands.
+
+The per-turn blocked notice names the consequence (context is not being reduced) and either the
+pending automatic recovery or the exact commands:
+`bcode session compact ID --prepare-restart --restart-operation-id UUID
+--restart-max-provider-requests 64 --restart-timeout-ms 300000`, then
+`bcode session compact ID --restart-request /absolute/request.json --json`.
+
 ## Bounded local provider retries
 
 Current capacity-aware local checkpoints include an optional version-1 `request_state` host
@@ -499,7 +542,7 @@ Compact replace known incompatible work without deleting the old checkpoint, reo
 activation, settling an unknown provider response, or advancing the context boundary on failure.
 
 Blocked proactive operations are reported once per activation and are not dispatched on every
-subsequent tool round. Ordinary generation may continue only while the normal input-capacity
+subsequent tool round (provider-classified blocks are recovered as described above). Ordinary generation may continue only while the normal input-capacity
 check permits it; capacity exhaustion reports explicit recovery-required failure. Semantic
 rejection diagnostics record safe reason, response size and digest before repair; response bodies
 are excluded. Aggregate request totals are not a promise that the current chunk is dispatchable.
