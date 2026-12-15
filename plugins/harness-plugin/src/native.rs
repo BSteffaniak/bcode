@@ -490,6 +490,9 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
             if transient {
                 output["transient_failures"] = Value::String(TRANSIENT_HINT.to_owned());
             }
+            if let Some(pipeline) = pipeline_hint(&response) {
+                output["pipeline"] = Value::String(pipeline);
+            }
             let fixed = output.to_string().len();
             output["children"] = Value::Array(fit_children(
                 response.children,
@@ -499,6 +502,36 @@ pub fn wait(app: &dyn ManagedApplication, input: &WaitInput) -> Outcome {
         }
         Err(failure) => native_failure(None, "wait", &failure),
     }
+}
+
+/// Guidance that keeps a coordinator's lanes full: present when a listed child returned
+/// while others still run, or when at most one listed child is still working.
+fn pipeline_hint(response: &NativeSummariesResponse) -> Option<String> {
+    let working = response
+        .children
+        .iter()
+        .filter(|child| {
+            matches!(
+                child.status,
+                NativeChildStatus::Running | NativeChildStatus::NeedsAttention
+            )
+        })
+        .count();
+    let returned = response.children.len() - working;
+    if response.children.is_empty() || (returned == 0 && working > 1) {
+        return None;
+    }
+    let mut hint = format!(
+        "{returned} of the {} listed children returned and {working} still running.",
+        response.children.len()
+    );
+    if returned > 0 {
+        hint.push_str(" Before waiting again, integrate or redirect what returned and delegate any ready independent work, so finished lanes are replaced instead of the batch draining.");
+    }
+    if working <= 1 {
+        hint.push_str(" Few lanes are working: if requested work remains, split it into independent lanes and delegate them now (harness.context reports free delegation slots), and run long builds or validation in a lane rather than in your own foreground while nothing else runs.");
+    }
+    Some(hint)
 }
 
 /// `text` shortened to at most `max_bytes`, keeping its beginning and its (usually
@@ -877,6 +910,57 @@ mod tests {
             waited.output["children"][0]["failure"],
             "account credentials are unavailable"
         );
+    }
+
+    fn waited_with(statuses: &[&str], timed_out: bool) -> Outcome {
+        let children = statuses
+            .iter()
+            .map(|status| json!({"session_id": SessionId::new(), "status": status}))
+            .collect::<Vec<_>>();
+        let ids = children
+            .iter()
+            .map(|child| child["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        let response = json!({"children": children, "timed_out": timed_out});
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(move |_| Ok(response.clone())),
+        };
+        wait(
+            &recorder,
+            &WaitInput {
+                session_ids: ids,
+                until: NativeWaitUntil::Any,
+                timeout_seconds: None,
+            },
+        )
+    }
+
+    #[test]
+    fn a_returned_child_prompts_replacing_its_lane() {
+        let outcome = waited_with(&["settled", "running", "running"], false);
+        let hint = outcome.output["pipeline"].as_str().unwrap();
+        assert!(hint.contains("1 of the 3 listed children returned and 2 still running"));
+        assert!(hint.contains("delegate any ready independent work"));
+        assert!(!hint.contains("Few lanes"));
+    }
+
+    #[test]
+    fn busy_batches_get_no_pipeline_hint() {
+        let outcome = waited_with(&["running", "needs_attention", "running"], true);
+        assert!(outcome.output.get("pipeline").is_none());
+    }
+
+    #[test]
+    fn waiting_on_a_single_lane_prompts_fanning_out() {
+        let outcome = waited_with(&["running"], true);
+        let hint = outcome.output["pipeline"].as_str().unwrap();
+        assert!(hint.contains("Few lanes are working"));
+        assert!(!hint.contains("Before waiting again"));
+        let drained = waited_with(&["settled", "failed"], false);
+        let hint = drained.output["pipeline"].as_str().unwrap();
+        assert!(hint.contains("Before waiting again"));
+        assert!(hint.contains("Few lanes are working"));
     }
 
     #[test]
