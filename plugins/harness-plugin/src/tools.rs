@@ -70,8 +70,13 @@ fn delegate_description(native: bool, instances: Option<&str>) -> String {
         (false, Some(instances)) => format!("Configured external coding agents: {instances}."),
         (false, None) => String::new(),
     };
+    let worktrees = if native {
+        " For Bcode children, worktree_name gives the child its own new Git worktree and branch (from this checkout's HEAD; uncommitted changes are not copied): use it when several children edit files concurrently, touch the same hot files, or you want maximum parallel throughput, then merge or cherry-pick their branches. Worktrees are never removed automatically; remove them with worktree.remove once their work is integrated."
+    } else {
+        ""
+    };
     format!(
-        "Delegate a self-contained task to a child session of this session. Submits prompt as the child's first turn and returns immediately with session_id while the child keeps running in the background. Write a complete, standalone prompt: the child does not see this conversation. {targets} Follow children with harness.wait (block until they settle or need attention) or harness.result; send follow-ups with harness.continue."
+        "Delegate a self-contained task to a child session of this session. Submits prompt as the child's first turn and returns immediately with session_id while the child keeps running in the background. Write a complete, standalone prompt: the child does not see this conversation. {targets}{worktrees} Follow children with harness.wait (block until they settle or need attention) or harness.result; send follow-ups with harness.continue."
     )
 }
 
@@ -109,7 +114,7 @@ fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefiniti
         },
         ToolDefinition {
             name: crate::delegation::RESULT_TOOL.into(),
-            description: "Check a delegated child session: status (running, settled, needs_attention, interrupted, failed), latest_result text and pending approvals/questions. Settled means idle, not accepted: review latest_result. For external agents, pass the returned cursor as after to read only newer activity.".into(),
+            description: "Check a delegated child session: status (running, settled, needs_attention, interrupted, failed, failed_transient), latest_result text, the failure reason and pending approvals/questions with a preview of what they ask. Settled means idle, not accepted: review latest_result. For external agents, pass the returned cursor as after to read only newer activity.".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "required":["session_id"], "properties": {
                 "session_id": {"type":"string", "description":"Delegated child session_id."},
                 "after": {"type":"string", "description":"External agents only: cursor from a previous harness.result."},
@@ -119,7 +124,7 @@ fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefiniti
     if native {
         definitions.push(ToolDefinition {
             name: crate::native::WAIT_TOOL.into(),
-            description: "Block until delegated Bcode children settle, fail or need attention (until \"any\", the default, or \"all\"), or the timeout passes. Returns each child's status and latest_result. Prefer this to repeatedly calling harness.result.".into(),
+            description: "Block until delegated Bcode children settle, fail or need attention (until \"any\", the default, or \"all\"), or the timeout passes. Returns every child's status, failure reason and pending prompts, with latest_result previews shortened to share one output budget (latest_result_truncated marks a shortened preview; harness.result returns the longer text). Prefer this to repeatedly calling harness.result.".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "required":["session_ids"], "properties": {
                 "session_ids": {"type":"array", "items":{"type":"string"}, "minItems":1, "maxItems": bcode_session_models::delegation::MAX_DELEGATION_BATCH, "description":"Delegated Bcode child session_ids."},
                 "until": {"type":"string", "enum":["any","all"], "description":"Return when any child (default) or all children stop running."},
@@ -128,7 +133,7 @@ fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefiniti
         });
         definitions.push(ToolDefinition {
             name: crate::native::CONTEXT_TOOL.into(),
-            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, and the delegation limits.".into(),
+            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom).".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "properties": {}}),
         });
     }
@@ -270,7 +275,7 @@ fn delegates_natively(
         crate::delegation::resolve_instance(config, input.instance_id.as_deref())?;
     }
     if !native_target && !input.native_options().is_empty() {
-        return Err("title, agent, model, cwd, worktree, permissions and cancel_with_turn apply only to Bcode children (instance_id \"bcode\")".into());
+        return Err("title, agent, model, cwd, worktree, worktree_name, permissions and cancel_with_turn apply only to Bcode children (instance_id \"bcode\")".into());
     }
     Ok(native_target)
 }
@@ -410,14 +415,15 @@ impl crate::delegation::ManagedApplication for HostApplication<'_> {
             Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Responded {
                 payload,
             })) => Ok(payload),
-            // Fixed host codes only; native diagnostics never cross this boundary.
+            // Fixed host codes. Native (external agent) diagnostics never cross this boundary;
+            // only the native delegation host's own bounded detail is kept, re-bounded here.
             Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Failed {
                 code,
-                ..
+                message,
             })) if code.len() <= 128
                 && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
             {
-                Err(CallFailure::Host(code))
+                Err(host_failure(self.interface_id, code, &message))
             }
             Ok(ServiceBridgeResponse::Service(ToolInvocationServiceResolution::Unsupported)) => {
                 Err(CallFailure::Host("unsupported".into()))
@@ -425,6 +431,19 @@ impl crate::delegation::ManagedApplication for HostApplication<'_> {
             // Cancellation, timeout or a lost reply: the outcome is unknown, never retried.
             _ => Err(CallFailure::Unknown),
         }
+    }
+}
+
+/// A host refusal; the bounded detail is kept only for the native delegation interface.
+fn host_failure(interface_id: &str, code: String, message: &str) -> crate::delegation::CallFailure {
+    use bcode_session_models::delegation::{
+        MAX_DELEGATION_DETAIL_BYTES, NATIVE_DELEGATION_INTERFACE_ID, bounded_single_line,
+    };
+    let detail = bounded_single_line(message, MAX_DELEGATION_DETAIL_BYTES);
+    if interface_id == NATIVE_DELEGATION_INTERFACE_ID && !detail.is_empty() {
+        crate::delegation::CallFailure::HostDetail { code, detail }
+    } else {
+        crate::delegation::CallFailure::Host(code)
     }
 }
 

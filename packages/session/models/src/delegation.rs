@@ -64,6 +64,12 @@ pub const MAX_DELEGATION_RESULT_PREVIEW_BYTES: usize = 8 * 1024;
 pub const MAX_DELEGATION_FAILURE_BYTES: usize = 1024;
 /// Most pending interactions reported per child.
 pub const MAX_DELEGATION_PENDING: usize = 8;
+/// Largest preview of what a pending child interaction asks (arguments, question), in bytes.
+pub const MAX_DELEGATION_INTERACTION_PREVIEW_BYTES: usize = 512;
+/// Most resources reported per pending permission.
+pub const MAX_DELEGATION_INTERACTION_RESOURCES: usize = 4;
+/// Largest host-authored failure detail returned with a refused operation, in bytes.
+pub const MAX_DELEGATION_DETAIL_BYTES: usize = 512;
 /// Default bound on a parent's simultaneously active delegated children.
 pub const DEFAULT_MAX_ACTIVE_DELEGATED_CHILDREN: u32 = 32;
 
@@ -138,6 +144,31 @@ pub fn identity(value: &str, field: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Bound `text` to at most `max_bytes` bytes on a character boundary for a diagnostic or preview.
+///
+/// Control characters (including newlines) become spaces and surrounding whitespace is trimmed,
+/// so the result is a single line that cannot forge structure in model or terminal output. A
+/// truncated result ends with `…`; the marker is counted within `max_bytes`. Bounding never
+/// adds content: it is a presentation bound, not a redaction step, so callers pass only text
+/// that is already safe to show at the boundary.
+#[must_use]
+pub fn bounded_single_line(text: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "…";
+    let line = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>();
+    let line = line.trim();
+    if line.len() <= max_bytes {
+        return line.to_owned();
+    }
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{MARKER}", line[..end].trim_end())
+}
+
 fn prompt(value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err("prompt must not be empty".into());
@@ -192,6 +223,11 @@ pub struct NativeDelegateRequest {
     /// Whether `working_directory` must be a registered worktree of the parent's repository.
     #[serde(default)]
     pub worktree: bool,
+    /// Create a fresh Git worktree of the parent's repository and run the child in it.
+    ///
+    /// Exclusive with `working_directory` and `worktree`. The host never removes the worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_worktree: Option<NativeWorktreeCreation>,
     /// Authorization policy for the child.
     #[serde(default)]
     pub permissions: SessionDelegationPermissions,
@@ -210,9 +246,19 @@ impl NativeDelegateRequest {
     ///
     /// * Empty or oversized prompts, invalid identities or titles.
     /// * Relative working directories, or a worktree request without a directory.
+    /// * A worktree creation combined with a working directory or an existing worktree, or with
+    ///   an invalid name.
     /// * A zero active-children limit.
     pub fn validate(&self) -> Result<(), String> {
         prompt(&self.prompt)?;
+        if let Some(creation) = &self.create_worktree {
+            if self.working_directory.is_some() || self.worktree {
+                return Err(
+                    "create_worktree cannot be combined with working_directory or worktree".into(),
+                );
+            }
+            identity(&creation.name, "worktree name")?;
+        }
         if let Some(title) = &self.title {
             identity(title, "title")?;
         }
@@ -236,6 +282,30 @@ impl NativeDelegateRequest {
         }
         Ok(())
     }
+}
+
+/// A Git worktree to create for a delegated child.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWorktreeCreation {
+    /// Task name from which the worktree directory and branch are derived; the first free
+    /// `name-N` is used when the derived directory or branch is taken.
+    pub name: String,
+}
+
+/// The worktree a delegated child runs in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeDelegationWorktree {
+    /// Canonical worktree directory; the child's working directory.
+    pub path: PathBuf,
+    /// Branch checked out in the worktree, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Commit the worktree started from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    /// Whether this request created the worktree (false when an identical retry reused it).
+    pub created: bool,
 }
 
 /// Admit the next turn of a delegated child once it is idle.
@@ -345,6 +415,9 @@ pub struct NativeContextRequest {
     /// Limits the plugin enforces, reported back for the model.
     #[serde(default)]
     pub limits: NativeDelegationLimits,
+    /// Tool whose availability to the calling agent decides whether it can delegate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegate_tool: Option<String>,
 }
 
 /// Normalized delegated-child status, derived from observed activity.
@@ -359,6 +432,10 @@ pub enum NativeChildStatus {
     Settled,
     /// The latest turn failed.
     Failed,
+    /// The latest turn failed because its provider, account or credentials were unavailable,
+    /// which may be transient. The failure happened while preparing the model request; the
+    /// child keeps its transcript and continuing the same child may recover.
+    FailedTransient,
     /// The latest turn was interrupted.
     Interrupted,
     /// State cannot be verified.
@@ -406,18 +483,32 @@ pub enum NativePendingKind {
 }
 
 /// One pending child interaction.
+///
+/// Previews describe what is being asked so a coordinator can tell the user; they never grant
+/// the coordinator authority to answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativePendingInteraction {
     /// Request identity.
     pub request_id: String,
     /// Interaction kind.
     pub kind: NativePendingKind,
-    /// Tool that requested permission, if any.
+    /// Tool that requested permission, or the producer of a question.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
-    /// Bounded prompt preview; untrusted child output.
+    /// Bounded question text; untrusted child output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Bounded preview of the permission request's arguments (a command, path or the
+    /// compact arguments), with secret-named fields withheld; untrusted child output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_preview: Option<String>,
+    /// Bounded explanation from the permission policy of why it asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reason: Option<String>,
+    /// Resources the request reaches (for example URLs), at most
+    /// [`MAX_DELEGATION_INTERACTION_RESOURCES`], each bounded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<String>,
 }
 
 /// Bounded summary of one delegated child.
@@ -454,6 +545,9 @@ pub struct NativeAdmissionResponse {
     pub child: NativeChildSummary,
     /// Whether this request reused an earlier identical admission.
     pub reused: bool,
+    /// The worktree the child runs in, when delegation asked to create one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<NativeDelegationWorktree>,
 }
 
 /// Outcome of result or wait.
@@ -507,6 +601,21 @@ pub struct NativeContextResponse {
     pub children_truncated: bool,
     /// Limits the plugin enforces.
     pub limits: NativeDelegationLimits,
+    /// Whether this session's agent is offered the delegate tool; unknown when the request
+    /// named no tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_delegate: Option<bool>,
+    /// Nesting levels still available below this session (`max_depth - depth`): a child of
+    /// this session sits at `depth + 1`, so this session can delegate while this is positive.
+    /// Unlimited when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_depth: Option<u32>,
+    /// Active direct children (running, queued or waiting), counted up to the limit.
+    #[serde(default)]
+    pub active_children: u32,
+    /// Children that can still be started before `max_active_children` is reached.
+    #[serde(default)]
+    pub active_children_headroom: u32,
 }
 
 #[cfg(test)]
@@ -551,6 +660,7 @@ mod tests {
             model: None,
             working_directory: None,
             worktree: false,
+            create_worktree: None,
             permissions: SessionDelegationPermissions::default(),
             cancel_with_turn: false,
             limits: NativeDelegationLimits::default(),
@@ -594,6 +704,58 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn worktree_creation_excludes_explicit_directories_and_needs_a_name() {
+        let creation = || {
+            Some(NativeWorktreeCreation {
+                name: "lane-a".into(),
+            })
+        };
+        assert!(
+            NativeDelegateRequest {
+                create_worktree: creation(),
+                ..delegate()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            NativeDelegateRequest {
+                create_worktree: creation(),
+                working_directory: Some("/repo".into()),
+                ..delegate()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            NativeDelegateRequest {
+                create_worktree: Some(NativeWorktreeCreation { name: " ".into() }),
+                ..delegate()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn single_line_bounds_strip_controls_and_mark_truncation() {
+        assert_eq!(bounded_single_line("  a\nb\tc  ", 64), "a b c");
+        let bounded = bounded_single_line(&"é".repeat(100), 11);
+        assert!(bounded.len() <= 11, "{bounded}");
+        assert!(bounded.ends_with('…'));
+        assert_eq!(bounded_single_line("short", 5), "short");
+    }
+
+    #[test]
+    fn transient_failures_stop_waits_and_serialize_distinctly() {
+        assert!(NativeChildStatus::FailedTransient.is_terminal_for_wait());
+        assert_eq!(
+            serde_json::to_value(NativeChildStatus::FailedTransient).unwrap(),
+            "failed_transient"
         );
     }
 

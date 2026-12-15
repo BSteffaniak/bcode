@@ -93,6 +93,9 @@ pub struct DelegateInput {
     /// Bcode child only: whether `cwd` is a registered worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<bool>,
+    /// Bcode child only: create a new worktree with this task name and run the child in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_name: Option<String>,
     /// Bcode child only: authorization policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<bcode_session_models::delegation::SessionDelegationPermissions>,
@@ -111,6 +114,7 @@ impl DelegateInput {
             model: self.model.clone(),
             cwd: self.cwd.clone(),
             worktree: self.worktree,
+            worktree_name: self.worktree_name.clone(),
             permissions: self.permissions,
             cancel_with_turn: self.cancel_with_turn,
         }
@@ -356,6 +360,15 @@ impl InvocationScope {
 pub enum CallFailure {
     /// The host refused or could not route the call.
     Host(String),
+    /// The native delegation host refused the call with a bounded, single-line, host-authored
+    /// detail. Only the native delegation interface produces it; managed external-session
+    /// failures never carry native diagnostics.
+    HostDetail {
+        /// Fixed host code.
+        code: String,
+        /// Host-authored diagnostic, already bounded and single-line.
+        detail: String,
+    },
     /// The application answered with a typed harness failure.
     Harness(bcode_harness_models::HarnessFailure),
     /// The bridge failed, timed out or was cancelled; outcome is unknown.
@@ -367,7 +380,7 @@ pub enum CallFailure {
 impl CallFailure {
     fn label(&self) -> String {
         match self {
-            Self::Host(code) => code.clone(),
+            Self::Host(code) | Self::HostDetail { code, .. } => code.clone(),
             Self::Harness(failure) => serde_json::to_value(failure)
                 .ok()
                 .and_then(|value| value.as_str().map(str::to_owned))
@@ -386,6 +399,7 @@ impl CallFailure {
                 code.as_str(),
                 "managed_session_uncertain" | "managed_session_deadline"
             ),
+            Self::HostDetail { .. } => false,
         }
     }
 }
