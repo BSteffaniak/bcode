@@ -293,7 +293,9 @@ JSON receipts keep their existing identity/sequence contract.
 
 Worker progress is evidence, not task admission. Orchestration skills can use
 bounded worker history reads without sending each status report as a steering or
-follow-up prompt. No inter-session report protocol or automatic wakeup is required.
+follow-up prompt. Worker outcomes (a delegated turn that settles, fails, is
+interrupted, or waits on the user) are delivered to the parent as session
+notifications; see [`orchestration-runtime.md`](orchestration-runtime.md).
 
 ### Queued input after daemon loss
 

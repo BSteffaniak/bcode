@@ -1,0 +1,137 @@
+# Orchestration runtime
+
+Bcode coordinators orchestrate delegated child sessions with the native
+delegation tools (`docs/native-delegation.md`). This document defines the
+runtime support that lets a coordinator keep many lanes busy without blocking
+on them. The coordinator still decides what to delegate, how to split work,
+and how to integrate it. The host supplies events, durable state, and
+mechanical dispatch. Plugins own the tools, the policy, and the wording the
+model sees.
+
+## Problems this addresses
+
+* The coordinator learns about child outcomes only while it is inside
+  `harness.wait`. While it integrates, reviews, or runs a long command, nothing
+  observes the lanes, so finished lanes are not replaced.
+* Long builds and test runs block the coordinator's turn in the foreground.
+* Refilling lanes depends on the model remembering to do it, so batches drain
+  to one running child.
+* The continuation gate infers remaining work by scraping the final response.
+  It has no structured record of the requested outcomes.
+
+## 1. Session notifications
+
+A session notification is a short, bounded, model-visible message the host
+delivers to a session on behalf of a producer: a delegated child that reached
+an outcome, a background command that exited, or a dispatcher that started
+queued work.
+
+Delivery:
+
+* If the target session has an active turn that accepts steering, the
+  notification is accepted as a `Steer` submission targeting that turn. It is
+  activated at the next round boundary, never between a tool call and its
+  result, so tool exchanges stay intact. Pending steering at `EndTurn` keeps
+  the turn running, as for user steering.
+* Otherwise it is accepted as a `FollowUp` submission for its own turn, using
+  the execution context of the session's latest turn.
+* A steering notification whose target turn ended before activation is
+  re-accepted as a follow-up instead of remaining blocked as
+  `steering_target_unavailable`.
+* Notifications are user-role messages framed as automatic messages from
+  Bcode, attributed by `TurnOrigin` to the producer. They never use the system
+  role, which providers hoist into the cached system prefix.
+* Each notification has an idempotency key derived from the producer and the
+  outcome it reports (for example child session and turn), so recovery and
+  daemon handoff never deliver one outcome twice.
+* Text is bounded. Child output is untrusted and is summarized, not quoted in
+  full; the full result stays available through `harness.result`.
+
+Producers:
+
+* **Child outcomes.** When a delegated child's turn settles, fails, is
+  interrupted, or starts waiting on the user, the harness plugin's settled-turn
+  observer may ask the host to notify the parent. The host verifies the
+  durable delegation link and delivers to the parent, never to an arbitrary
+  session named in the payload. Children created with `notify_parent: false`
+  are not reported.
+* **Background commands** (section 2).
+* **Dispatcher events** (section 3).
+
+`harness.wait` keeps its contract. Because notifications arrive at round
+boundaries, a coordinator can work between waits and still see outcomes
+promptly.
+
+This replaces the earlier position that no inter-session report protocol or
+automatic wakeup is required. Worker progress reports are still not
+notifications: only outcomes are.
+
+## 2. Background commands
+
+`shell.run` accepts `background: true`. The command starts as a job owned by
+the shell plugin and the tool returns at once with a job handle, the log path,
+and the bounded first output. A `shell.job` tool reads status and bounded
+output, waits with a timeout, or terminates the job. When the job exits, the
+session receives a notification with the exit status and the log path.
+
+* Jobs run in their own process group with stdio redirected to a log file.
+  Cancelling the turn does not kill background jobs; ending the session or an
+  explicit terminate does.
+* Jobs are bounded per session and per daemon.
+* Jobs do not survive a daemon restart. After a restart a handle reports
+  `unknown`, and no exit notification is sent.
+* Permission and process admission apply exactly as for a foreground command.
+
+## 3. Work queue and dispatch
+
+A coordinator may enqueue delegation tasks instead of, or in addition to,
+delegating directly:
+
+* `harness.enqueue`: one or more tasks, each with the `harness.delegate`
+  arguments plus an optional key, priority, `depends_on` keys, and ledger item
+  references.
+* `harness.queue`: the queue with each task's state (`queued`, `blocked`,
+  `started` with child session, `cancelled`) and the session's target
+  concurrency.
+* `harness.dequeue`: cancel or reprioritize queued tasks.
+* `harness.dispatch`: set the target concurrency (bounded by
+  `max_active_children`) or pause dispatch.
+
+The queue is durable parent-session state. The host dispatcher starts the
+highest-priority ready task whenever the parent has fewer running children
+than its target and a delegation slot is free, using the same admission,
+limits, worktree creation, and spawn path as `harness.delegate`. It re-checks
+at daemon startup. Each start sends a dispatcher notification so the
+coordinator knows which lane began. A task whose dependency failed or was
+cancelled becomes `blocked` and is reported, not started.
+
+Coordinators that do not use the queue delegate exactly as before.
+
+## 4. Outcome ledger
+
+`harness.ledger` records the user's requested outcomes for the session: add,
+update state (`not_started`, `in_progress`, `delivered`, `blocked`), attach
+evidence, and link queue tasks or children. The ledger is durable session
+state with bounded item text and counts.
+
+The continuation gate receives a bounded ledger summary in its review context:
+counts per state, actionable items, queued tasks, and running children. When
+actionable items remain and nothing is running or queued, the gate continues
+the turn without needing a judge; a judge is consulted only when the ledger is
+empty or inconclusive.
+
+## 5. Resource budgets
+
+* Worktree creation checks free space on the target filesystem and refuses
+  with a clear error below a configured floor.
+* `harness.context` reports free disk space for the workspace alongside
+  delegation headroom so coordinators can size fan-out.
+
+## Execution context for host-produced work
+
+Notifications, gate follow-ups, dispatch, and judges run without a connected
+client. They use the execution context of the session's latest turn,
+including an account-routed selection, recorded in a secret-free recovery
+recipe. Work whose context can no longer be resolved is reported as blocked.
+The daemon does not treat itself as idle while executable submissions are
+pending.
