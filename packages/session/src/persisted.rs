@@ -663,7 +663,7 @@ impl PersistedSessionEvent {
         }
         let descriptor = match &kind {
             SessionEventKind::SubmissionAccepted { submission } => {
-                submission.execution_descriptor.as_ref()
+                submission.execution_descriptor.as_deref()
             }
             SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. } => Some(descriptor),
             _ => None,

@@ -5378,7 +5378,7 @@ impl SessionActor {
                         ..
                     } => prior == text && prior_admission == admission && descriptor.is_none(),
                     SessionEventKind::SubmissionAccepted { submission } => {
-                        submission.execution_descriptor == descriptor
+                        submission.execution_descriptor.as_deref() == descriptor.as_ref()
                             && submission.text == text
                             && submission.admission == admission
                             && submission.target
@@ -5402,7 +5402,7 @@ impl SessionActor {
         let receipt =
             TurnReceipt::from_accepted_event(self.state.summary.id, self.state.next_sequence);
         let submission = PromptSubmission {
-            execution_descriptor: descriptor,
+            execution_descriptor: descriptor.map(Box::new),
             id: SubmissionId::for_queued_turn(&receipt.turn_id),
             client_id,
             text,

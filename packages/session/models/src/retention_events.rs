@@ -923,6 +923,7 @@ fn prompt_submission(
         i.text(&descriptor.config_identity, depth + 3)?;
         i.optional_text(descriptor.model_profile.as_ref(), depth + 3)?;
         i.optional_text(descriptor.auth_profile.as_ref(), depth + 3)?;
+        i.optional_text(descriptor.account_reference.as_ref(), depth + 3)?;
         if let Some(reasoning) = &descriptor.reasoning {
             i.nodes(1, depth + 4)?;
             i.optional_text(reasoning.effort.as_ref(), depth + 5)?;

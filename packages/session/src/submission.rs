@@ -53,6 +53,17 @@ pub fn validate_descriptor(
             }
             r.config_source.validate().map_err(|_| invalid())?;
         }
+        // An exact account is the whole auth policy: it needs a recipe to resolve its
+        // configuration from and is never combined with profile or pool names.
+        if let Some(account) = &d.account_reference
+            && (account.is_empty()
+                || account.len() > 256
+                || d.recovery_recipe.as_ref().is_none_or(|r| {
+                    r.model_profile.is_some() || r.auth_profile.is_some() || r.auth_pool.is_some()
+                }))
+        {
+            return Err(invalid());
+        }
         let mut metadata = bcode_session_models::TurnAdmissionMetadata::default();
         metadata.execution.reasoning = d.reasoning.clone().map(Box::new);
         metadata.validate().map_err(|_| invalid())?;
@@ -181,7 +192,7 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
         }
         SessionEventKind::SubmissionAccepted { submission } => {
             submission.admission.validate().map_err(|_| invalid())?;
-            validate_descriptor(submission.execution_descriptor.as_ref())?;
+            validate_descriptor(submission.execution_descriptor.as_deref())?;
             if submission.id.0.is_empty()
                 || submission.id.0.len() > 256
                 || submission.target.turn_id().0.is_empty()
@@ -330,7 +341,7 @@ pub fn memory_transition(
         ),
         SessionEventKind::SubmissionAccepted { submission } => {
             submission.admission.validate().map_err(|_| invalid())?;
-            validate_descriptor(submission.execution_descriptor.as_ref())?;
+            validate_descriptor(submission.execution_descriptor.as_deref())?;
             if submission.id.0.is_empty()
                 || submission.id.0.len() > 256
                 || submission.target.turn_id().0.is_empty()
@@ -1301,7 +1312,7 @@ mod tests {
                         target: SubmissionTarget::OwnTurn {
                             turn_id: TurnId(format!("legacy-turn-{index}")),
                         },
-                        execution_descriptor: descriptor,
+                        execution_descriptor: descriptor.map(Box::new),
                     },
                 },
             });
@@ -1483,7 +1494,7 @@ mod tests {
             .unwrap()
             .config_source
             .schema_version = 999;
-        prompt.execution_descriptor = Some(d);
+        prompt.execution_descriptor = Some(Box::new(d));
         assert!(manager.accept_submission(session.id, prompt).await.is_err());
     }
 
@@ -1496,8 +1507,79 @@ mod tests {
             model_profile: Some("coding".into()),
             auth_profile: Some("work".into()),
             config_identity: "config-digest".into(),
+            account_reference: None,
             recovery_recipe: None,
         }
+    }
+
+    fn account_descriptor() -> bcode_session_models::SubmissionExecutionDescriptor {
+        bcode_session_models::SubmissionExecutionDescriptor {
+            version: 2,
+            model_profile: None,
+            auth_profile: None,
+            account_reference: Some("work-account".into()),
+            recovery_recipe: Some(Box::new(bcode_session_models::SubmissionRecoveryRecipe {
+                version: 1,
+                config_source: bcode_session_models::SubmissionConfigSource {
+                    schema_version: 1,
+                    sources: bcode_session_models::SubmissionConfigSources {
+                        cwd: std::env::temp_dir(),
+                        discovered_paths: Vec::new(),
+                        exclusive_config_path: None,
+                        base_config_path: None,
+                        env_config_path: None,
+                        cli_config_path: None,
+                        active_context: None,
+                        model_profile: None,
+                        inline_overrides: false,
+                    },
+                    execution_digest: "a".repeat(64),
+                    source_presence: Vec::new(),
+                },
+                model_profile: None,
+                auth_profile: None,
+                auth_pool: None,
+            })),
+            ..descriptor()
+        }
+    }
+
+    #[test]
+    fn an_account_descriptor_needs_a_recipe_without_profile_names_and_requires_its_feature() {
+        let account = account_descriptor();
+        assert!(validate_descriptor(Some(&account)).is_ok());
+        let mut without_recipe = account.clone();
+        without_recipe.recovery_recipe = None;
+        assert!(validate_descriptor(Some(&without_recipe)).is_err());
+        let mut with_pool = account.clone();
+        with_pool.recovery_recipe.as_mut().unwrap().auth_pool = Some("pool".into());
+        assert!(validate_descriptor(Some(&with_pool)).is_err());
+        let mut empty = account.clone();
+        empty.account_reference = Some(String::new());
+        assert!(validate_descriptor(Some(&empty)).is_err());
+
+        let accepted =
+            |execution_descriptor| bcode_session_models::SessionEventKind::SubmissionAccepted {
+                submission: bcode_session_models::PromptSubmission {
+                    id: SubmissionId("s".into()),
+                    client_id: ClientId::new(),
+                    text: "t".into(),
+                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                    requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                    target: bcode_session_models::SubmissionTarget::OwnTurn {
+                        turn_id: bcode_session_models::TurnId("turn".into()),
+                    },
+                    execution_descriptor,
+                },
+            };
+        assert_eq!(
+            bcode_session_models::event_storage_features(&accepted(Some(Box::new(account)))),
+            vec![bcode_session_models::SUBMISSION_ACCOUNT_RECIPE]
+        );
+        assert_eq!(
+            bcode_session_models::event_storage_features(&accepted(Some(Box::new(descriptor())))),
+            Vec::new()
+        );
     }
 
     #[tokio::test]
@@ -1532,7 +1614,7 @@ mod tests {
                         TurnId("other".into())
                     },
                 },
-                execution_descriptor: Some(descriptor()),
+                execution_descriptor: Some(Box::new(descriptor())),
             };
             accepted.push(
                 manager
@@ -1652,7 +1734,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(stored.submission.execution_descriptor, Some(descriptor()));
+        assert_eq!(
+            stored.submission.execution_descriptor,
+            Some(Box::new(descriptor()))
+        );
         let mut incompatible = descriptor();
         incompatible.auth_profile = Some("other".into());
         assert!(

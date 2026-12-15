@@ -102,6 +102,7 @@ fn resume_confirmation_discloses_exact_selection_without_config_identity() {
             model_profile: Some("chosen-profile".to_owned()),
             auth_profile: Some("chosen-account".to_owned()),
             config_identity: "private-config-digest".to_owned(),
+            account_reference: None,
             recovery_recipe: None,
         },
     };

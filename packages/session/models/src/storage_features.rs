@@ -58,8 +58,11 @@ pub struct StorageFeature {
 ///
 /// Everything up to writer epoch 31 is the base that every feature-era build understands and needs
 /// no entry here. Entries are only ever added; an identifier is never reused.
-pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] =
-    &[PERMISSION_REQUEST_OWNER, PAGE_RESOURCES_RESOLVED];
+pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
+    PERMISSION_REQUEST_OWNER,
+    PAGE_RESOURCES_RESOLVED,
+    SUBMISSION_ACCOUNT_RECIPE,
+];
 
 /// Permission requests owned by something other than a tool call
 /// ([`crate::PermissionOwner`]). Builds that do not know owners would read such a request as a
@@ -74,6 +77,16 @@ pub const PERMISSION_REQUEST_OWNER: StorageFeature = StorageFeature {
 pub const PAGE_RESOURCES_RESOLVED: StorageFeature = StorageFeature {
     id: "page_resources_resolved",
     class: StorageFeatureClass::Compat,
+};
+
+/// Submission execution descriptors that name an exact provider account.
+///
+/// See [`crate::SubmissionExecutionDescriptor::account_reference`]. Builds that do not know the
+/// field ignore it and would replay the recipe without the account, so they may not write the
+/// session.
+pub const SUBMISSION_ACCOUNT_RECIPE: StorageFeature = StorageFeature {
+    id: "submission_account_recipe",
+    class: StorageFeatureClass::WriteIncompat,
 };
 
 /// Whether this build implements the feature with this identifier.
@@ -93,6 +106,19 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             vec![PERMISSION_REQUEST_OWNER]
         }
         crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
+        crate::SessionEventKind::SubmissionAccepted { submission }
+            if submission
+                .execution_descriptor
+                .as_ref()
+                .is_some_and(|descriptor| descriptor.account_reference.is_some()) =>
+        {
+            vec![SUBMISSION_ACCOUNT_RECIPE]
+        }
+        crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. }
+            if descriptor.account_reference.is_some() =>
+        {
+            vec![SUBMISSION_ACCOUNT_RECIPE]
+        }
         _ => Vec::new(),
     }
 }

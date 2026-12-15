@@ -5317,6 +5317,7 @@ mod projection_paging_tests {
                 model_profile: Some("selected-profile".to_owned()),
                 auth_profile: None,
                 config_identity: "digest".to_owned(),
+                account_reference: None,
                 recovery_recipe: None,
             },
         };

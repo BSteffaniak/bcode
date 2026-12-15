@@ -25,8 +25,10 @@ pub struct PromptSubmission {
     pub admission: TurnAdmissionMetadata,
     pub requested_placement: SubmissionPlacement,
     pub target: SubmissionTarget,
+    /// Boxed: most submissions carry none, and it would otherwise dominate the size of
+    /// every session event.
     #[serde(default)]
-    pub execution_descriptor: Option<SubmissionExecutionDescriptor>,
+    pub execution_descriptor: Option<Box<SubmissionExecutionDescriptor>>,
 }
 
 /// Requested scheduling policy, retained independently of its resolved target.
@@ -113,7 +115,7 @@ impl SubmissionRecord {
         self.recovery_authorization
             .as_ref()
             .map(|a| &a.descriptor)
-            .or(self.submission.execution_descriptor.as_ref())
+            .or(self.submission.execution_descriptor.as_deref())
     }
 }
 
@@ -149,6 +151,16 @@ pub struct SubmissionExecutionDescriptor {
     /// Versioned config-owned source references and original account-selection policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_recipe: Option<Box<SubmissionRecoveryRecipe>>,
+    /// Secret-free reference to the exact provider account the selection routes to.
+    ///
+    /// Only a version 2 descriptor with a recovery recipe and no profile names carries one.
+    /// Replay resolves that same account's credentials again under the recipe's
+    /// configuration and is unavailable when the account is gone or signed out; it never
+    /// substitutes another account, profile or pool. Builds that predate the field would
+    /// replay the recipe without the account, so a session that records one requires the
+    /// `submission_account_recipe` storage feature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_reference: Option<String>,
 }
 
 /// Portable source provenance. Paths are references, never configuration or credentials.

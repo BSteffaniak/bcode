@@ -107,6 +107,7 @@ pub fn capture(
         model_profile: names.model_profile.clone(),
         auth_profile: names.auth_profile.clone(),
         config_identity: reference.execution_digest,
+        account_reference: None,
         recovery_recipe: Some(Box::new(SubmissionRecoveryRecipe {
             version: 1,
             config_source,

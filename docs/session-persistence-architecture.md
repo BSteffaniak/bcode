@@ -13,7 +13,9 @@ Checked daemon changes include an optional `execution_fingerprint` in the same e
 an execution-config digest, not a credential or a source of authority. Like `external_auth_binding`,
 it is omitted when absent. A bounded lookup by revision verifies the submitting caller's effective
 configuration. A missing fingerprint on an exact account requires reselection. No projection
-backfill is needed. Recovery recipes that cannot retain an exact account cannot authorize replay.
+backfill is needed. A recovery recipe retains an exact account by its secret-free reference
+(see "Queued input after daemon loss"); replay resolves that same account again and never
+substitutes another account, profile or pool.
 
 ## External credential connection selection
 
@@ -303,6 +305,17 @@ replay uses the captured layer order and context/profile selection, not the repl
 daemon's defaults. Authentication is materialized again through the provider-auth
 owner; credential refresh does not authorize a different model or account policy.
 Transient settings without verified declarative sources remain explicitly unrecoverable.
+
+An exact account selection is recorded as the descriptor's `account_reference`, a secret-free
+account reference, with no model profile, auth profile or pool names. Replay reads the recipe's
+configuration sources, routes that account under them, and resolves its complete credential set
+again before the input runs; an account that was removed or signed out leaves the input pending
+with an unavailable context. The resumed turn still verifies the account against the session's
+current selection and its execution fingerprint. Request-only recipes (workflow and spawned-session
+launches) never carry an account. Descriptors without the field parse and replay exactly as
+before. Builds that predate the field would ignore it and replay the recipe without the account,
+so an event whose descriptor names one uses the `write_incompat` storage feature
+`submission_account_recipe`. External auth bindings remain unrecoverable.
 
 The oldest pending independent acceptance retains FIFO priority. A missing or changed
 recipe pauses the queue rather than skipping an instruction or guessing its settings.
@@ -900,6 +913,7 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | --- | --- | --- |
 | `permission_request_owner` | `write_incompat` | `permission_requested` events owned by something other than a tool call (`owner`, with an empty `tool_call_id`): the external resources of a `page` fence. |
 | `page_resources_resolved` | `compat` | `page_resources_resolved` events: the resource state of a `page` fence and its fetched rendering (presentation only). |
+| `submission_account_recipe` | `write_incompat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor names an exact account (`account_reference`). |
 
 ### Schema steps
 

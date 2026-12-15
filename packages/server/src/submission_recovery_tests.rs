@@ -328,7 +328,7 @@ async fn restarted_fifo_fixture() -> (
                 target: SubmissionTarget::OwnTurn {
                     turn_id: bcode_session_models::TurnId("turn-two".into()),
                 },
-                execution_descriptor: Some(descriptor.clone()),
+                execution_descriptor: Some(Box::new(descriptor.clone())),
             },
         )
         .await
@@ -431,7 +431,10 @@ async fn assert_restarted_selection(
         turn_id: bcode_session_models::TurnId("conflicting-turn".into()),
     };
     conflicting_submission.admission.execution.model_id = Some("immutable-other-model".into());
-    conflicting_submission.execution_descriptor = first.effective_execution_descriptor().cloned();
+    conflicting_submission.execution_descriptor = first
+        .effective_execution_descriptor()
+        .cloned()
+        .map(Box::new);
     let conflict_id = conflicting_submission.id.clone();
     state
         .sessions
@@ -555,7 +558,7 @@ async fn blocked_head_fixture() -> (
                 target: SubmissionTarget::OwnTurn {
                     turn_id: bcode_session_models::TurnId("after-head-turn".into()),
                 },
-                execution_descriptor: Some(descriptor),
+                execution_descriptor: Some(Box::new(descriptor)),
             },
         )
         .await

@@ -639,7 +639,7 @@ async fn validate_capture(
     let source_descriptor = match &source.kind {
         SessionEventKind::SubmissionAccepted {
             submission: original,
-        } if original.id == submission.id => original.execution_descriptor.as_ref(),
+        } if original.id == submission.id => original.execution_descriptor.as_deref(),
         SessionEventKind::SubmissionRecoveryAuthorized {
             submission_id: original,
             descriptor,
@@ -978,7 +978,7 @@ async fn validate_execution_sources(
         .ok_or_else(invalid)?;
     let source_descriptor = match &original.kind {
         SessionEventKind::SubmissionAccepted { submission } if submission.id == id => {
-            submission.execution_descriptor.as_ref()
+            submission.execution_descriptor.as_deref()
         }
         SessionEventKind::SubmissionRecoveryAuthorized {
             submission_id,

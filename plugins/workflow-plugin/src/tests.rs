@@ -606,6 +606,7 @@ fn recipe(model: &str) -> Box<bcode_session_models::SubmissionExecutionDescripto
         model_profile: Some("astra".into()),
         auth_profile: Some("openai".into()),
         config_identity: "0".repeat(64),
+        account_reference: None,
         recovery_recipe: None,
     })
 }

@@ -935,6 +935,157 @@ async fn assert_unavailable_credentials(
     );
 }
 
+/// A queued submission on an account-bound session records the account in its recovery
+/// recipe, and replay after the daemon lost every client resolves that same account again.
+/// A session in `root` whose selection is the `go` account, and the launch provenance of a
+/// client whose configuration file authorizes it.
+async fn account_recipe_fixture(
+    root: &std::path::Path,
+    config: &bcode_config::BcodeConfig,
+) -> (
+    std::sync::Arc<ServerState>,
+    SessionId,
+    bcode_config::ConfigLaunchContext,
+) {
+    let path = root.join("original.toml");
+    std::fs::write(
+        &path,
+        bcode_config::encode_effective_config(config).unwrap(),
+    )
+    .unwrap();
+    let launch = bcode_config::ConfigLaunchContext {
+        recovery_sources: Some(bcode_config::recovery::ConfigRecoverySources {
+            cwd: root.to_owned(),
+            exclusive_config_path: Some(path),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sessions = bcode_session::SessionManager::persistent(root.join("sessions")).unwrap();
+    let session_id = sessions
+        .create_session(None, root.to_path_buf())
+        .await
+        .unwrap()
+        .id;
+    let state = std::sync::Arc::new(fixture_state(sessions, config.clone()));
+    set(
+        &state,
+        session_id,
+        config,
+        Some(PROVIDER.into()),
+        "glm-5".into(),
+        "go".into(),
+    )
+    .await
+    .unwrap();
+    (state, session_id, launch)
+}
+
+#[tokio::test]
+async fn account_recipes_replay_the_same_account_and_are_unavailable_once_it_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let config = config(root.path());
+    let (state, session_id, launch) = account_recipe_fixture(root.path(), &config).await;
+    let selection = crate::session_model_selection(&state, session_id).await;
+    let descriptor = crate::capture_submission_execution_descriptor(
+        &state,
+        session_id,
+        &selection,
+        &config,
+        &bcode_session_models::TurnExecutionOptions::default(),
+        Some(&launch),
+    )
+    .await
+    .expect("an account selection has a recovery recipe");
+    assert_eq!(descriptor.version, 2);
+    assert_eq!(descriptor.account_reference.as_deref(), Some("go"));
+    let recipe = descriptor.recovery_recipe.as_ref().unwrap();
+    assert_eq!(
+        (
+            &recipe.model_profile,
+            &recipe.auth_profile,
+            &recipe.auth_pool
+        ),
+        (&None, &None, &None),
+        "the account is the whole auth policy"
+    );
+    let encoded = serde_json::to_string(&descriptor).unwrap();
+    assert!(!encoded.contains("fixture-go-secret"), "secret-free");
+    assert_eq!(
+        serde_json::from_str::<bcode_session_models::SubmissionExecutionDescriptor>(&encoded)
+            .unwrap(),
+        descriptor
+    );
+
+    // Replay resolves the configuration from its sources and routes the same account.
+    let replayed = crate::resolve_submission_context(&state, session_id, &descriptor)
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed.provider_context.account_reference.as_deref(),
+        Some("go")
+    );
+    assert!(replayed.provider_context.auth.is_none());
+    crate::verify_submission_model_target(&state, &descriptor, &replayed)
+        .await
+        .unwrap();
+    // The replayed context authorizes the session's account exactly as its turn does.
+    let mut turn_selection = selection.clone();
+    assert!(
+        authorized_turn_config(
+            &state,
+            session_id,
+            Some(&replayed),
+            &mut turn_selection,
+            u64::MAX
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+    // Request-only recipes never stand in for a session's verified account.
+    assert!(
+        crate::execution_recipe_runtime_context(
+            &descriptor,
+            root.path(),
+            &state.startup_config.config_recovery
+        )
+        .is_err()
+    );
+
+    // Once the account's credentials are gone, the input stays pending as unavailable.
+    std::fs::remove_file(root.path().join("go")).unwrap();
+    assert_eq!(
+        crate::resolve_submission_context(&state, session_id, &descriptor)
+            .await
+            .unwrap_err(),
+        bcode_session_models::SubmissionContextIssue::Unavailable
+    );
+    state.sessions.shutdown_catalog_updates().await;
+}
+
+/// Descriptors written before accounts could be recorded still parse, without an account.
+#[test]
+fn descriptors_without_an_account_still_parse() {
+    let descriptor: bcode_session_models::SubmissionExecutionDescriptor =
+        serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "provider": "provider",
+            "model": "model",
+            "reasoning": null,
+            "model_profile": null,
+            "auth_profile": "work",
+            "config_identity": "identity",
+        }))
+        .unwrap();
+    assert_eq!(descriptor.account_reference, None);
+    assert!(
+        !serde_json::to_string(&descriptor)
+            .unwrap()
+            .contains("account_reference")
+    );
+}
+
 #[cfg(unix)]
 mod daemon_lifecycle;
 

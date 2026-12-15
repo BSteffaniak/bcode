@@ -112,6 +112,7 @@ fn descriptor() -> SubmissionExecutionDescriptor {
         model_profile: None,
         auth_profile: None,
         config_identity: "config".into(),
+        account_reference: None,
         recovery_recipe: Some(Box::new(SubmissionRecoveryRecipe {
             version: 1,
             model_profile: None,
@@ -503,7 +504,7 @@ async fn fixture(db: &dyn Database, session: SessionId) -> TurnContinuationOpera
         target: SubmissionTarget::OwnTurn {
             turn_id: TurnId("turn".into()),
         },
-        execution_descriptor: Some(descriptor()),
+        execution_descriptor: Some(Box::new(descriptor())),
     };
     let accepted = event(
         session,
@@ -534,7 +535,7 @@ async fn fixture(db: &dyn Database, session: SessionId) -> TurnContinuationOpera
     capture.activated = turn_continuation_source_ref(&activated).unwrap();
     capture.descriptor_source = capture.accepted.clone();
     capture.descriptor_digest =
-        turn_continuation_descriptor_digest(submission.execution_descriptor.as_ref().unwrap())
+        turn_continuation_descriptor_digest(submission.execution_descriptor.as_deref().unwrap())
             .unwrap();
     for (index, member) in capture.members.iter_mut().enumerate() {
         let request = event(

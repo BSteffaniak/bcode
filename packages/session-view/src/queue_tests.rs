@@ -50,6 +50,21 @@ fn private_queue_ipc_fixture() -> (
     (socket, endpoint, listener)
 }
 
+/// The recipe a confirmation displays before a targeted resume.
+fn displayed_descriptor() -> SubmissionExecutionDescriptor {
+    SubmissionExecutionDescriptor {
+        version: 2,
+        provider: "displayed-provider".to_owned(),
+        model: "displayed-model".to_owned(),
+        model_profile: Some("displayed-profile".to_owned()),
+        auth_profile: None,
+        reasoning: None,
+        config_identity: "digest".to_owned(),
+        account_reference: None,
+        recovery_recipe: None,
+    }
+}
+
 #[tokio::test]
 async fn queue_hydration_and_targeted_actions_use_only_bounded_application_operations() {
     let session_id = SessionId::new();
@@ -58,16 +73,7 @@ async fn queue_hydration_and_targeted_actions_use_only_bounded_application_opera
         version: 1,
         submission_id: pending.receipt.submission_id.clone(),
         expected_accepted_sequence: 7,
-        descriptor: SubmissionExecutionDescriptor {
-            version: 2,
-            provider: "displayed-provider".to_owned(),
-            model: "displayed-model".to_owned(),
-            model_profile: Some("displayed-profile".to_owned()),
-            auth_profile: None,
-            reasoning: None,
-            config_identity: "digest".to_owned(),
-            recovery_recipe: None,
-        },
+        descriptor: displayed_descriptor(),
     };
     let expected_confirmation = confirmation.clone();
     let expected_record = pending.clone();

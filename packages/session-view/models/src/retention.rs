@@ -296,11 +296,16 @@ fn inspect_submission_queue(
                 auth_profile,
                 config_identity,
                 recovery_recipe,
+                account_reference,
             } = &authorization.descriptor;
             for text in [provider, model, config_identity] {
                 walker.text(text, 7)?;
             }
-            for text in [model_profile.as_ref(), auth_profile.as_ref()] {
+            for text in [
+                model_profile.as_ref(),
+                auth_profile.as_ref(),
+                account_reference.as_ref(),
+            ] {
                 walker.optional_text(text, 7)?;
             }
             if let Some(reasoning) = reasoning {

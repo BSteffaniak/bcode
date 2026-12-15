@@ -527,7 +527,7 @@ mod tests {
                     target: SubmissionTarget::OwnTurn {
                         turn_id: TurnId("retry-turn".into()),
                     },
-                    execution_descriptor: Some(descriptor),
+                    execution_descriptor: Some(Box::new(descriptor)),
                 },
             )
             .await

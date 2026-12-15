@@ -11952,6 +11952,7 @@ fn submission_execution_descriptor(
         auth_profile: context.auth_profile.clone(),
         config_identity,
         recovery_recipe: None,
+        account_reference: None,
     })
 }
 
@@ -12013,17 +12014,15 @@ impl RecipeUnavailable {
 
 /// Capture `selection` as a secret-free recipe its credentials can be resolved again from.
 ///
-/// V2 recipes cannot encode an exact account or external approval; neither is silently
-/// reconstructed as a model profile on replay.
+/// An exact account is recorded by its reference alone, with no profile or pool names, and
+/// replay resolves that same account again. External approvals cannot be encoded; neither is
+/// silently reconstructed as a model profile on replay.
 fn execution_descriptor_with_recipe(
     selection: &SessionModelSelection,
     config: &bcode_config::BcodeConfig,
     launch: Option<&bcode_config::ConfigLaunchContext>,
 ) -> Result<bcode_session_models::SubmissionExecutionDescriptor, RecipeUnavailable> {
     let context = &selection.provider_context;
-    if context.account_reference.is_some() {
-        return Err(RecipeUnavailable::Account);
-    }
     if context.external_auth_binding.is_some() {
         return Err(RecipeUnavailable::External);
     }
@@ -12035,6 +12034,33 @@ fn execution_descriptor_with_recipe(
     };
     let reference =
         bcode_config::recovery::capture(config, launch).map_err(RecipeUnavailable::ConfigSource)?;
+    if let Some(account) = context.account_reference.clone() {
+        let config_source = serde_json::to_value(&reference)
+            .and_then(serde_json::from_value)
+            .map_err(|_| {
+                RecipeUnavailable::ProviderPolicy("the recovery reference is not portable")
+            })?;
+        return Ok(bcode_session_models::SubmissionExecutionDescriptor {
+            version: 2,
+            provider,
+            model,
+            reasoning: Some(bcode_session_models::TurnReasoningOptions {
+                effort: selection.reasoning_effort.clone(),
+                summary: selection.reasoning_summary.clone(),
+            }),
+            model_profile: None,
+            auth_profile: None,
+            config_identity: reference.execution_digest,
+            recovery_recipe: Some(Box::new(bcode_session_models::SubmissionRecoveryRecipe {
+                version: 1,
+                config_source,
+                model_profile: None,
+                auth_profile: None,
+                auth_pool: None,
+            })),
+            account_reference: Some(account),
+        });
+    }
     bcode_provider_auth::recovery::capture_policy(config, context)
         .map_err(RecipeUnavailable::ProviderPolicy)?;
     let names = bcode_provider_auth::recovery::recipe_names(config, context);
@@ -12059,6 +12085,7 @@ fn execution_descriptor_with_recipe(
             auth_profile: names.auth_profile,
             auth_pool: names.auth_pool,
         })),
+        account_reference: None,
     })
 }
 
@@ -12079,6 +12106,11 @@ pub(crate) async fn caller_execution(
         None => default_model_selection_with_runtime_context(state, Some(runtime.clone())),
     };
     let unavailable = |reason: String| Some(bcode_command::CallerExecution::Unavailable { reason });
+    // Request-only recipes are consumed before anything verifies an account against the
+    // target session's selection, so they never carry one.
+    if selection.provider_context.account_reference.is_some() {
+        return unavailable(RecipeUnavailable::Account.reason());
+    }
     let config = match submission_admission_config(state, Some(&runtime)) {
         Ok(config) => config,
         Err(error) => return unavailable(error.to_string()),
@@ -12408,7 +12440,7 @@ async fn enqueue_prompt_submission_inner(
                 admission,
                 requested_placement: placement,
                 target,
-                execution_descriptor,
+                execution_descriptor: execution_descriptor.map(Box::new),
             },
         )
         .await?;
@@ -13095,7 +13127,13 @@ async fn verify_submission_model_target(
     descriptor: &bcode_session_models::SubmissionExecutionDescriptor,
     context: &ClientRuntimeContext,
 ) -> Result<(), bcode_session_models::SubmissionContextIssue> {
-    let target = model_request_target::resolve_model_request_target(
+    // An account routes under the recipe's own verified configuration.
+    let account_config = if context.provider_context.account_reference.is_some() {
+        Some(submission_context_config(context)?)
+    } else {
+        None
+    };
+    let target = Box::pin(model_request_target::resolve_model_request_target_inner(
         state,
         model_request_target::ModelRequestTargetInput {
             session_id: None,
@@ -13104,7 +13142,8 @@ async fn verify_submission_model_target(
             provider_context: &context.provider_context,
             native_default: false,
         },
-    )
+        account_config.as_ref(),
+    ))
     .await
     .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?;
     if target.provider_plugin_id.as_deref() != Some(&descriptor.provider)
@@ -13127,6 +13166,12 @@ pub(crate) fn execution_recipe_runtime_context(
     reads: &bcode_config::ConfigRecoveryConfig,
 ) -> Result<ClientRuntimeContext, bcode_session::SessionError> {
     use bcode_session_models::{SubmissionContextIssue, TurnAdmissionMetadataError};
+    // A request-only recipe has no session selection that verified an account.
+    if recipe.account_reference.is_some() {
+        return Err(bcode_session::SessionError::TurnAdmission(
+            TurnAdmissionMetadataError::ExecutionRecipeUnavailable,
+        ));
+    }
     verified_submission_runtime_context(recipe, working_directory, reads).map_err(|issue| {
         bcode_session::SessionError::TurnAdmission(match issue {
             SubmissionContextIssue::Unavailable => {
@@ -13136,6 +13181,42 @@ pub(crate) fn execution_recipe_runtime_context(
                 TurnAdmissionMetadataError::ExecutionRecipeIncompatible
             }
         })
+    })
+}
+
+/// The runtime context an exact-account recipe stands for.
+///
+/// The account is the whole auth policy; the session's account routing resolves it again under
+/// the replayed configuration, and the caller checks it is still signed in.
+fn account_recipe_runtime_context(
+    descriptor: &bcode_session_models::SubmissionExecutionDescriptor,
+    recipe: &bcode_session_models::SubmissionRecoveryRecipe,
+    account: &str,
+    reference: bcode_config::recovery::ConfigRecoveryReference,
+    config: &bcode_config::BcodeConfig,
+) -> Result<ClientRuntimeContext, bcode_session_models::SubmissionContextIssue> {
+    use bcode_session_models::SubmissionContextIssue;
+    if recipe.model_profile.is_some() || recipe.auth_profile.is_some() || recipe.auth_pool.is_some()
+    {
+        return Err(SubmissionContextIssue::Incompatible);
+    }
+    Ok(ClientRuntimeContext {
+        working_directory: Some(reference.sources.cwd.clone()),
+        config_launch: Some(Box::new(bcode_config::ConfigLaunchContext {
+            recovery_sources: Some(reference.sources),
+            ..Default::default()
+        })),
+        effective_config_toml: Some(Box::new(
+            bcode_config::encode_effective_config(config)
+                .map_err(|_| SubmissionContextIssue::Unavailable)?,
+        )),
+        selected_provider_plugin_id: Some(descriptor.provider.clone()),
+        selected_model_id: Some(descriptor.model.clone()),
+        provider_context: bcode_model::ProviderRequestContext {
+            account_reference: Some(account.to_owned()),
+            ..Default::default()
+        },
+        ..Default::default()
     })
 }
 
@@ -13184,6 +13265,9 @@ fn verified_submission_runtime_context(
                 _ => SubmissionContextIssue::Unavailable,
             },
         )?;
+    if let Some(account) = &descriptor.account_reference {
+        return account_recipe_runtime_context(descriptor, recipe, account, reference, &config);
+    }
     let original_selection = if let Some(profile) = recipe.model_profile.as_deref() {
         config
             .resolved_model_profile(profile)
@@ -13245,13 +13329,33 @@ async fn resolve_submission_context_inner(
         .session_summary(session_id)
         .await
         .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?;
+    let account = descriptor.account_reference.clone();
+    let provider = descriptor.provider.clone();
+    let model = descriptor.model.clone();
     let descriptor = descriptor.clone();
     let reads = state.startup_config.config_recovery.clone();
-    tokio::task::spawn_blocking(move || {
+    let context = tokio::task::spawn_blocking(move || {
         verified_submission_runtime_context(&descriptor, &session.working_directory, &reads)
     })
     .await
-    .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?
+    .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)??;
+    if let Some(account) = account {
+        // Resolve the same account's complete credential set again, then discard it: an
+        // account that was removed or signed out leaves the input pending as unavailable.
+        let config = submission_context_config(&context)?;
+        provider_accounts::preflight(state, &config, Some(&provider), &model, &account)
+            .await
+            .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?;
+    }
+    Ok(context)
+}
+
+/// The verified configuration a replayed recipe's runtime context carries.
+fn submission_context_config(
+    context: &ClientRuntimeContext,
+) -> Result<bcode_config::BcodeConfig, bcode_session_models::SubmissionContextIssue> {
+    provider_accounts::explicit_config(Some(context))
+        .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)
 }
 
 async fn recover_pending_submission_hint(
@@ -40468,7 +40572,7 @@ abi_version = 5
                     target: bcode_session_models::SubmissionTarget::OwnTurn {
                         turn_id: bcode_session_models::TurnId(format!("{session_id}-follow-up")),
                     },
-                    execution_descriptor,
+                    execution_descriptor: execution_descriptor.map(Box::new),
                 },
             )
             .await
@@ -40537,6 +40641,7 @@ abi_version = 5
                 model_profile: None,
                 auth_profile: None,
                 config_identity: "identity".into(),
+                account_reference: None,
                 recovery_recipe: None,
             }),
         )
@@ -56083,7 +56188,7 @@ library = "libbcode_shell_plugin.dylib"
                     target: bcode_session_models::SubmissionTarget::OwnTurn {
                         turn_id: bcode_session_models::TurnId("recoverable-turn".into()),
                     },
-                    execution_descriptor: Some(descriptor.clone()),
+                    execution_descriptor: Some(Box::new(descriptor.clone())),
                 },
             )
             .await

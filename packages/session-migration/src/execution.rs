@@ -2696,9 +2696,10 @@ mod tests {
             model_profile: Some("coding".into()),
             auth_profile: Some("work".into()),
             config_identity: "config-digest".into(),
+            account_reference: None,
             recovery_recipe: None,
         };
-        for execution_descriptor in [None, Some(descriptor)] {
+        for execution_descriptor in [None, Some(Box::new(descriptor))] {
             let source = SessionEvent {
                 schema_version: 51,
                 session_id: SESSION_ID.parse().unwrap(),

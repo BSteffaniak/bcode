@@ -159,9 +159,9 @@ pub async fn prepare(
     Box::pin(prepare_inner(state, session_id, client_id, id, expected)).await
 }
 
-// A v2 recipe can name an auth profile, but it cannot represent an exact account
-// or an external approval. Check both at preparation and again before committing.
-async fn require_representable_account(
+// A v2 recipe can name an auth profile or an exact account, but it cannot represent an
+// external approval. Check at preparation and again before committing.
+async fn require_representable_auth_binding(
     state: &ServerState,
     session_id: SessionId,
 ) -> Result<(), ErrorResponse> {
@@ -170,16 +170,16 @@ async fn require_representable_account(
         .current_runtime_selection(session_id)
         .await
         .map_err(|error| session_failure(state, &error))?;
-    if durable.account_reference.is_some() || durable.external_auth_binding.is_some() {
-        return Err(exact_account_unavailable());
+    if durable.external_auth_binding.is_some() {
+        return Err(external_binding_unavailable());
     }
     Ok(())
 }
 
-fn exact_account_unavailable() -> ErrorResponse {
+fn external_binding_unavailable() -> ErrorResponse {
     rejected(
         "recovery_context_unavailable",
-        "submission recovery cannot reproduce an exact account or external auth binding",
+        "submission recovery cannot reproduce an external auth binding",
     )
 }
 
@@ -198,7 +198,7 @@ async fn prepare_inner(
             "pending steering cannot be redirected to another turn",
         ));
     }
-    require_representable_account(state, session_id).await?;
+    require_representable_auth_binding(state, session_id).await?;
     let runtime = state
         .client_runtime_context(client_id)
         .await
@@ -208,10 +208,8 @@ async fn prepare_inner(
                 "client configuration provenance is unavailable",
             )
         })?;
-    if runtime.provider_context.account_reference.is_some()
-        || runtime.provider_context.external_auth_binding.is_some()
-    {
-        return Err(exact_account_unavailable());
+    if runtime.provider_context.external_auth_binding.is_some() {
+        return Err(external_binding_unavailable());
     }
     let config = runtime
         .effective_config_toml
@@ -226,10 +224,26 @@ async fn prepare_inner(
     let mut selection =
         session_model_selection_with_runtime_context(state, session_id, Some(runtime.clone()))
             .await;
+    if selection.provider_context.external_auth_binding.is_some() {
+        return Err(external_binding_unavailable());
+    }
+    // An exact account is recorded only under a configuration that authorizes it for the
+    // session's current selection; the resumed turn verifies the same thing.
     if selection.provider_context.account_reference.is_some()
-        || selection.provider_context.external_auth_binding.is_some()
+        && super::provider_accounts::authorized_turn_config(
+            state,
+            session_id,
+            Some(&runtime),
+            &mut selection.clone(),
+            u64::MAX,
+        )
+        .await
+        .is_err()
     {
-        return Err(exact_account_unavailable());
+        return Err(rejected(
+            "recovery_context_unavailable",
+            "client configuration has not authorized the session's account",
+        ));
     }
     apply_turn_model_selection(&mut selection, &record.submission.admission.execution);
     let descriptor = capture_submission_execution_descriptor(
@@ -358,7 +372,7 @@ async fn resume_inner(
     let handle = live_submission_runtime(state, session_id).await;
     let lock = turn_admission_lock(state, session_id).await;
     let guard = lock.lock().await;
-    require_representable_account(state, session_id).await?;
+    require_representable_auth_binding(state, session_id).await?;
     let result = state
         .sessions
         .authorize_submission_recovery(
@@ -637,28 +651,27 @@ pub async fn cancel(
 
 #[cfg(test)]
 mod tests {
+    /// Recipes record an exact account by reference, so it may be recovered; the account's
+    /// own replay is covered with the account routing fixture.
     #[tokio::test]
-    async fn restart_rejects_profile_only_recovery_for_a_durable_exact_account() {
-        Box::pin(assert_recovery_rejected(
-            Some("private-account".into()),
-            None,
-        ))
-        .await;
+    async fn restart_admits_recovery_for_a_durable_exact_account() {
+        let result = Box::pin(recovery_binding_check(Some("private-account".into()), None)).await;
+        assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn restart_rejects_profile_only_recovery_for_external_approval() {
-        Box::pin(assert_recovery_rejected(
-            None,
-            Some("private-binding".into()),
-        ))
-        .await;
+        let error = Box::pin(recovery_binding_check(None, Some("private-binding".into())))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "recovery_context_unavailable");
+        assert!(!error.message.contains("private-"));
     }
 
-    async fn assert_recovery_rejected(
+    async fn recovery_binding_check(
         account_reference: Option<String>,
         external_auth_binding: Option<String>,
-    ) {
+    ) -> Result<(), crate::ErrorResponse> {
         let root = tempfile::tempdir().unwrap();
         let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
         let session = sessions
@@ -684,14 +697,11 @@ mod tests {
         drop(sessions);
         let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
         let state = crate::tests::test_server_state(sessions);
-        let error = super::require_representable_account(&state, session)
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "recovery_context_unavailable");
-        assert!(!error.message.contains("private-"));
+        let result = super::require_representable_auth_binding(&state, session).await;
         let empty = state.session_model_selections.lock().await.is_empty();
         assert!(empty);
         state.sessions.shutdown_catalog_updates().await;
         drop(state);
+        result
     }
 }

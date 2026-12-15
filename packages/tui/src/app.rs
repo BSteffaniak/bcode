@@ -5641,6 +5641,7 @@ mod tests {
                 auth_profile: Some("account".to_owned()),
                 reasoning: None,
                 config_identity: "digest".to_owned(),
+                account_reference: None,
                 recovery_recipe: None,
             },
         };

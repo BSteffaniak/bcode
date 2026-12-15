@@ -847,7 +847,7 @@ async fn submit_follow_up(
                         submission_id.0
                     )),
                 },
-                execution_descriptor,
+                execution_descriptor: execution_descriptor.map(Box::new),
             },
         )
         .await

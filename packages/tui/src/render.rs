@@ -794,6 +794,7 @@ fn queue_resume_settings_require_complete_presentation_and_survive_resize() {
             auth_profile: Some("account".to_owned()),
             reasoning: None,
             config_identity: "digest".to_owned(),
+            account_reference: None,
             recovery_recipe: None,
         },
     });
