@@ -12133,7 +12133,7 @@ mod command_control {
             let request = Request::InvokeApplicationCommand {
                 request: Box::new(request),
             };
-            let (mut reader, mut writer) = tokio::io::split(connection.stream);
+            let (mut reader, mut writer) = switchy_async::io::split(connection.stream);
             send_envelope(&mut writer, &request_envelope(invoke_id, &request)?).await?;
             let mut cancel_reply = None;
             let mut cancel_sent = false;

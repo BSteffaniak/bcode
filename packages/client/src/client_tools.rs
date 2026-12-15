@@ -295,7 +295,8 @@ type PendingResponses = std::sync::Arc<
 #[derive(Debug, Clone)]
 pub struct ClientToolHandle {
     provider_id: String,
-    writer: std::sync::Arc<tokio::sync::Mutex<tokio::io::WriteHalf<bcode_ipc::LocalIpcStream>>>,
+    writer:
+        std::sync::Arc<tokio::sync::Mutex<switchy_async::io::WriteHalf<bcode_ipc::LocalIpcStream>>>,
     pending: PendingResponses,
     next_request_id: std::sync::Arc<std::sync::atomic::AtomicU64>,
     request_timeout: std::time::Duration,
@@ -327,7 +328,7 @@ impl ClientToolProvider {
             request_timeout,
             ..
         } = self.connection;
-        let (read, write) = tokio::io::split(stream);
+        let (read, write) = switchy_async::io::split(stream);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         let pending = PendingResponses::default();
         let routes = pending.clone();
@@ -351,7 +352,7 @@ impl ClientToolProvider {
 /// Deliver the provider's daemon requests and route responses to their waiting requests until
 /// the connection closes.
 async fn read_provider_frames(
-    mut read: tokio::io::ReadHalf<bcode_ipc::LocalIpcStream>,
+    mut read: switchy_async::io::ReadHalf<bcode_ipc::LocalIpcStream>,
     pending_events: std::collections::VecDeque<Event>,
     sender: tokio::sync::mpsc::UnboundedSender<ClientToolRequest>,
     routes: PendingResponses,

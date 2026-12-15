@@ -35,7 +35,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+// The I/O traits of the runtime the IPC transport runs on: Tokio's in hosts, the
+// injected runtime's inside a dynamic plugin.
+use switchy_async::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use bmux_ipc::IpcEndpoint;
 pub use bmux_ipc::transport::{IpcTransportError, LocalIpcStream};

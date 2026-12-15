@@ -610,6 +610,7 @@ sshenv_vault = { version = "0.0.1-alpha.6", default-features = false, features =
 swc_common = { version = "28.0.0", default-features = false }
 swc_ts_fast_strip = { version = "61.0.0", default-features = false }
 switchy = { version = "0.6.0", default-features = false }
+switchy_async = { version = "0.6.0", default-features = false }
 switchy_database = { version = "0.6.0", default-features = false, features = [
     "schema",
     "sqlite-rusqlite",

@@ -2,9 +2,10 @@
 
 use super::{
     PathBuf, WORKTREE_CREATE_SCHEMA, WORKTREE_LIST_SCHEMA, WORKTREE_REMOVE_SCHEMA,
-    WORKTREE_REQUEST_SCHEMA, WorktreeCreateRequest, WorktreeInfo, display,
+    WORKTREE_REQUEST_SCHEMA, WorktreeCreateRequest, display,
 };
 use bcode_tui_components::tool_card::{ToolCardStyle, push_tool_card_detail, tool_card_header};
+use bcode_worktree_models::WorktreeInfo;
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui::component::{Component, Constraints, LayoutCx};
 use bmux_tui::event::Event;

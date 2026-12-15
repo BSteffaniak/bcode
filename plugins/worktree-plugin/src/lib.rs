@@ -21,9 +21,7 @@ use bcode_tool::{
     ToolArtifact, ToolDefinition, ToolInvocationRequest, ToolInvocationResponse,
     ToolInvocationResult, ToolList,
 };
-use bcode_worktree_models::{
-    WorktreeCreateRequest, WorktreeInfo, WorktreeListRequest, WorktreeRemoveRequest,
-};
+use bcode_worktree_models::{WorktreeCreateRequest, WorktreeListRequest, WorktreeRemoveRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
