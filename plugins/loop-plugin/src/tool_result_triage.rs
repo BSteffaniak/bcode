@@ -287,6 +287,7 @@ fn judgement_request(input: &TriageRequest) -> Option<OptionalRequest> {
         ),
     ]);
     Some(OptionalRequest {
+        route: bcode_model::judgement::OptionalRoute::Judgement,
         feature: Feature::ToolResultTriage,
         selection: None,
         request: judgement::Request {

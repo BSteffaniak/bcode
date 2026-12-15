@@ -148,6 +148,7 @@ pub fn optional_request(oracle: &Value, diagnosis: &Value) -> Option<OptionalReq
         return None;
     }
     Some(OptionalRequest {
+        route: bcode_model::judgement::OptionalRoute::Judgement,
         feature: Feature::EvalCategorization,
         selection: None,
         request: Request {

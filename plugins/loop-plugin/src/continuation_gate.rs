@@ -9,20 +9,23 @@
 //!    sessions or loaded a coordination skill);
 //! 2. whether the automatic chain must stop: too many consecutive continuations, a continuation
 //!    turn with no tool activity, or the same outstanding items twice in a row;
-//! 3. through one bounded judgement call (the `progress_monitoring` judgement route), whether
-//!    the turn ended `complete`, `needs_user`, `blocked`, or should `continue`.
+//! 3. how the turn ended, asking the configured judges in order until one answers. A dedicated
+//!    judgement provider or the session's own model (both through the `progress_monitoring`
+//!    judgement route) chooses `complete`, `needs_user`, `blocked`, or `continue`. When neither
+//!    answers, the `self_audit` fallback asks the coordinator itself to check its work against
+//!    the user's request.
 //!
-//! Only `continue` asks the host to admit a follow-up turn, attributed to this plugin and listing
-//! the outstanding items. The gate holds no state: the chain length and the previous outstanding
-//! items are read back from the gate's own turn origins in canonical history, so a real user
-//! message resets the chain. Unavailable judgement never continues.
+//! Only `continue` (or a self-audit) asks the host to admit a follow-up turn, attributed to this
+//! plugin. The gate holds no state: the chain length and the previous outstanding items are read
+//! back from the gate's own turn origins in canonical history, so a real user message resets the
+//! chain. A self-audit continuation that makes no tool calls ends the chain.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use bcode_model::judgement::{
     self, Answer, Feature, OptionalOperationObservation, OptionalOperationOutcome, OptionalRequest,
-    OptionalResponse, Question, State,
+    OptionalResponse, OptionalRoute, Question, State,
 };
 use bcode_plugin_sdk::prelude::*;
 use bcode_plugin_sdk::settled_turn::{
@@ -51,6 +54,33 @@ const CONTINUE_THRESHOLD: f64 = 0.5;
 const UNSPECIFIC_CONTINUE_THRESHOLD: f64 = 0.7;
 /// Probability an outstanding item must reach to be listed.
 const ITEM_THRESHOLD: f64 = 0.6;
+/// Correlation digest of self-audit continuations; they are exempt from the repeated-items stop.
+const SELF_AUDIT_DIGEST: &str = "self-audit";
+/// Longest quoted user request in a follow-up, in bytes.
+const MAX_QUOTED_OBJECTIVE_BYTES: usize = 2048;
+
+/// One way the gate decides how a turn ended, tried in configured order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateJudgeKind {
+    /// A dedicated judgement provider (`bcode.judgement-model-provider/v1`).
+    Judgement,
+    /// The session's own conversational model, asked for structured output.
+    SessionModel,
+    /// No model call: ask the coordinator to audit its own work against the user's request.
+    /// Always answers, so judges listed after it are never reached.
+    SelfAudit,
+}
+
+impl GateJudgeKind {
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Judgement => "judgement",
+            Self::SessionModel => "session_model",
+            Self::SelfAudit => "self_audit",
+        }
+    }
+}
 
 /// Which sessions the gate reviews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -78,6 +108,8 @@ pub struct GateConfig {
     pub coordinator_tools: BTreeSet<String>,
     /// Skills whose resolved context marks a turn as coordinating.
     pub coordinator_skills: BTreeSet<String>,
+    /// Judges tried in order until one answers; an empty list never continues.
+    pub judges: Vec<GateJudgeKind>,
 }
 
 impl Default for GateConfig {
@@ -96,6 +128,11 @@ impl Default for GateConfig {
             .map(str::to_owned)
             .collect(),
             coordinator_skills: BTreeSet::from(["orchestrate-lanes".to_owned()]),
+            judges: vec![
+                GateJudgeKind::Judgement,
+                GateJudgeKind::SessionModel,
+                GateJudgeKind::SelfAudit,
+            ],
         }
     }
 }
@@ -377,8 +414,8 @@ fn eligibility<'a>(
     if iteration > 0 && trigger.tool_calls == 0 {
         return Err(Box::new(stop(
             note_id,
-            "Continuation gate stopped: the last automatic continuation made no tool calls, \
-             so it is not making progress.",
+            "Continuation gate stopped: the last automatic continuation made no tool calls \
+             (it reported completion, a blocker or a question, or made no progress).",
         )));
     }
     let objectives: Vec<&str> = context
@@ -406,63 +443,131 @@ fn eligibility<'a>(
     })
 }
 
-/// One judgement call, then the continue decision.
+/// A judge's answer: verdict, its probability, and the confirmed outstanding items.
+struct Decision {
+    verdict: Verdict,
+    probability: f64,
+    items: Vec<String>,
+}
+
+/// Ask the configured judges in order; the first one that answers decides.
 fn judged(
     config: &GateConfig,
     request: &ReviewRequest,
     eligible: &Eligible<'_>,
     judge: &dyn GateJudge,
 ) -> ReviewResponse {
-    let context = &request.context;
-    let final_response = context.final_response.as_deref().unwrap_or_default();
+    let final_response = request
+        .context
+        .final_response
+        .as_deref()
+        .unwrap_or_default();
     let candidates = outstanding_candidates(final_response);
-    let request = judgement_request(
+    let mut skipped: Vec<String> = Vec::new();
+    for kind in &config.judges {
+        let route = match kind {
+            GateJudgeKind::SelfAudit => {
+                return self_audit(config, eligible, &candidates, &skipped);
+            }
+            GateJudgeKind::Judgement => OptionalRoute::Judgement,
+            GateJudgeKind::SessionModel => OptionalRoute::SessionModel,
+        };
+        match ask(route, eligible, final_response, &candidates, judge) {
+            Ok(decision) => {
+                return decide(config, eligible, *kind, &decision, &skipped);
+            }
+            Err(reason) => skipped.push(format!("{}: {reason}", kind.id())),
+        }
+    }
+    if skipped.is_empty() {
+        return summary("continuation gate inactive: no judges configured");
+    }
+    summary(format!(
+        "continuation gate inactive: {}",
+        skipped.join("; ")
+    ))
+}
+
+/// One judgement call on `route`; `Err` names why it gave no usable answer.
+fn ask(
+    route: OptionalRoute,
+    eligible: &Eligible<'_>,
+    final_response: &str,
+    candidates: &[String],
+    judge: &dyn GateJudge,
+) -> Result<Decision, String> {
+    let mut request = judgement_request(
         &eligible.objectives,
         final_response,
-        &candidates,
+        candidates,
         eligible.coordinating,
     );
+    request.route = route;
     if judgement::validate_request(&request.request).is_err() {
-        return summary("continuation gate: judgement request out of bounds");
+        return Err("judgement request out of bounds".into());
     }
-    let Some(response) = judge.judge(&request) else {
-        return summary("continuation gate inactive: judgement service unavailable");
-    };
     let OptionalResponse {
         response: answers,
         observation,
-    } = response;
-    let Some(answers) = answers else {
+    } = judge
+        .judge(&request)
+        .ok_or_else(|| "judgement service unavailable".to_owned())?;
+    let answers = answers.ok_or_else(|| unavailable_reason(observation.as_ref()).to_owned())?;
+    let (verdict, probability) =
+        verdict(&answers).ok_or_else(|| "judgement answer invalid".to_owned())?;
+    Ok(Decision {
+        verdict,
+        probability,
+        items: confirmed_items(&answers, candidates),
+    })
+}
+
+/// Prefix naming the judges that gave no answer before the deciding one.
+fn skipped_prefix(skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("{}; ", skipped.join("; "))
+    }
+}
+
+/// Apply a judge's decision.
+fn decide(
+    config: &GateConfig,
+    eligible: &Eligible<'_>,
+    kind: GateJudgeKind,
+    decision: &Decision,
+    skipped: &[String],
+) -> ReviewResponse {
+    let prefix = skipped_prefix(skipped);
+    let judge = kind.id();
+    let Decision {
+        verdict,
+        probability,
+        items,
+    } = decision;
+    if *verdict != Verdict::Continue {
         return summary(format!(
-            "continuation gate inactive: {}",
-            unavailable_reason(observation.as_ref())
-        ));
-    };
-    let Some((verdict, probability)) = verdict(&answers) else {
-        return summary("continuation gate: judgement answer invalid; no action");
-    };
-    if verdict != Verdict::Continue {
-        return summary(format!(
-            "continuation gate: {} ({probability:.2}); turn left ended",
+            "continuation gate: {prefix}{judge}: {} ({probability:.2}); turn left ended",
             verdict.id()
         ));
     }
-    let items = confirmed_items(&answers, &candidates);
     let threshold = if items.is_empty() {
         UNSPECIFIC_CONTINUE_THRESHOLD
     } else {
         CONTINUE_THRESHOLD
     };
-    if probability < threshold {
+    if *probability < threshold {
         return summary(format!(
-            "continuation gate: continue below threshold ({probability:.2}); turn left ended"
+            "continuation gate: {prefix}{judge}: continue below threshold ({probability:.2}); \
+             turn left ended"
         ));
     }
-    let digest = digest(&items);
+    let digest = digest(items);
     if eligible
         .chain
         .first()
-        .is_some_and(|previous| previous.digest == digest)
+        .is_some_and(|previous| previous.digest != SELF_AUDIT_DIGEST && previous.digest == digest)
     {
         return stop(
             eligible.note_id.clone(),
@@ -474,7 +579,8 @@ fn judged(
     ReviewResponse {
         summary: Some(bounded(
             &format!(
-                "continuation gate: continue ({probability:.2}), iteration {next}/{}, {} item(s)",
+                "continuation gate: {prefix}{judge}: continue ({probability:.2}), iteration \
+                 {next}/{}, {} item(s)",
                 config.max_consecutive,
                 items.len()
             ),
@@ -482,11 +588,67 @@ fn judged(
         )),
         note: None,
         follow_up: Some(FollowUp {
-            text: follow_up_text(&items, next, config.max_consecutive),
+            text: follow_up_text(
+                items,
+                latest_objective(eligible),
+                next,
+                config.max_consecutive,
+            ),
             correlation_id: format!("{CORRELATION_PREFIX}:{next}:{digest}"),
             display_label: DISPLAY_LABEL.to_owned(),
         }),
     }
+}
+
+/// No judge answered: ask the coordinator to check its own work against the user's request.
+fn self_audit(
+    config: &GateConfig,
+    eligible: &Eligible<'_>,
+    candidates: &[String],
+    skipped: &[String],
+) -> ReviewResponse {
+    let next = eligible.iteration + 1;
+    ReviewResponse {
+        summary: Some(bounded(
+            &format!(
+                "continuation gate: {}self_audit: continue, iteration {next}/{}",
+                skipped_prefix(skipped),
+                config.max_consecutive
+            ),
+            500,
+        )),
+        note: None,
+        follow_up: Some(FollowUp {
+            text: self_audit_text(
+                candidates,
+                latest_objective(eligible),
+                next,
+                config.max_consecutive,
+            ),
+            correlation_id: format!("{CORRELATION_PREFIX}:{next}:{SELF_AUDIT_DIGEST}"),
+            display_label: DISPLAY_LABEL.to_owned(),
+        }),
+    }
+}
+
+/// The newest real user message in the review window.
+fn latest_objective<'a>(eligible: &Eligible<'a>) -> Option<&'a str> {
+    eligible.objectives.last().copied()
+}
+
+/// The user's request as a bounded Markdown quote.
+fn quoted(objective: &str) -> String {
+    let text = bounded(objective.trim(), MAX_QUOTED_OBJECTIVE_BYTES);
+    let mut quote = String::new();
+    for line in text.lines() {
+        quote.push_str("> ");
+        quote.push_str(line);
+        quote.push('\n');
+    }
+    if text.len() < objective.trim().len() {
+        quote.push_str("> […]\n");
+    }
+    quote
 }
 
 fn unavailable_reason(observation: Option<&OptionalOperationObservation>) -> &'static str {
@@ -638,6 +800,7 @@ fn judgement_request(
     OptionalRequest {
         feature: Feature::ProgressMonitoring,
         selection: None,
+        route: OptionalRoute::Judgement,
         request: judgement::Request {
             model_id: "auto".to_owned(),
             state: State::Structured(json!({
@@ -655,15 +818,17 @@ fn verdict(response: &judgement::Response) -> Option<(Verdict, f64)> {
     let Answer::Choice {
         selected,
         probabilities,
-        ..
+        confidence,
     } = response.answers.get("verdict")?
     else {
         return None;
     };
     let verdict = Verdict::from_id(selected)?;
+    // A distribution wins; a model that reports only its confidence is taken at that value.
     let probability = probabilities
         .as_ref()
         .and_then(|probabilities| probabilities.get(selected).copied())
+        .or(*confidence)
         .unwrap_or(1.0);
     (probability.is_finite() && (0.0..=1.0).contains(&probability))
         .then_some((verdict, probability))
@@ -704,7 +869,7 @@ fn digest(items: &[String]) -> String {
     format!("{hash:016x}")
 }
 
-fn follow_up_text(items: &[String], iteration: u32, max: u32) -> String {
+fn follow_up_text(items: &[String], objective: Option<&str>, iteration: u32, max: u32) -> String {
     let mut text = String::from(
         "Continuation gate (automatic message from Bcode, not from the user): your last turn \
          ended while requested work still appears actionable.\n",
@@ -722,11 +887,51 @@ fn follow_up_text(items: &[String], iteration: u32, max: u32) -> String {
             text.push('\n');
         }
     }
+    if let Some(objective) = objective {
+        text.push_str("The user's latest request, verbatim:\n");
+        text.push_str(&quoted(objective));
+    }
     let _ = write!(
         text,
         "Continue executing; do not end the turn until they are delivered with evidence, or \
          until you can name a concrete external blocker or a decision only the user can make. \
          (Automatic continuation {iteration} of at most {max}.)"
+    );
+    bounded(&text, bcode_plugin_sdk::settled_turn::MAX_FOLLOW_UP_BYTES)
+}
+
+fn self_audit_text(
+    candidates: &[String],
+    objective: Option<&str>,
+    iteration: u32,
+    max: u32,
+) -> String {
+    let mut text = String::from(
+        "Continuation gate (automatic message from Bcode, not from the user): your last turn \
+         ended. No judgement model was available to check whether requested work remains, so \
+         check it yourself before stopping.\n",
+    );
+    if let Some(objective) = objective {
+        text.push_str("The user's latest request, verbatim:\n");
+        text.push_str(&quoted(objective));
+    }
+    if !candidates.is_empty() {
+        text.push_str("Your last response itself listed these as unfinished:\n");
+        for item in candidates {
+            text.push_str("- ");
+            text.push_str(item);
+            text.push('\n');
+        }
+    }
+    let _ = write!(
+        text,
+        "Walk every outcome the user asked for, including follow-on work such as \"after that, \
+         continue with the rest of the plan\", and check each against delivered evidence. A \
+         passing test run or a finished phase is not the whole request. If anything is still \
+         actionable without the user, continue executing it now and do not end the turn until \
+         it is delivered. If everything is delivered, or only a concrete external blocker or a \
+         decision only the user can make remains, say so briefly without calling any tools; \
+         the gate then stops. (Automatic continuation {iteration} of at most {max}.)"
     );
     bounded(&text, bcode_plugin_sdk::settled_turn::MAX_FOLLOW_UP_BYTES)
 }

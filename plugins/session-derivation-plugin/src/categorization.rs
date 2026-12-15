@@ -174,6 +174,7 @@ fn optional_request(facts: &NewestRequestFacts) -> Option<OptionalRequest> {
         );
     }
     Some(OptionalRequest {
+        route: bcode_model::judgement::OptionalRoute::Judgement,
         feature: Feature::SessionCategorization,
         selection: None,
         request: Request {

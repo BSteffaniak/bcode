@@ -135,6 +135,7 @@ pub fn prepare(input: &SelectionRequest) -> PreparedSelection {
         .collect();
     PreparedSelection {
         judgement: Some(OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             feature,
             selection: None,
             request: judgement::Request {

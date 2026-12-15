@@ -49,7 +49,38 @@ fn project_request(request: &judgement::Request) -> judgement::DecisionProjectio
     }
 }
 
-fn project_answers(
+/// Content-free request projection plus the bounded question/option keys needed to project
+/// validated answers after evaluation consumes the request. Keys never enter the projection.
+pub fn decision_projection(
+    request: &judgement::Request,
+) -> (judgement::DecisionProjection, Vec<(String, Vec<String>)>) {
+    let mapping: Vec<_> = if judgement::validate_request(request).is_ok() {
+        request
+            .questions
+            .iter()
+            .take(judgement::MAX_DECISION_QUESTIONS)
+            .map(|(id, question)| {
+                (
+                    id.clone(),
+                    match question {
+                        judgement::Question::Choice { options, .. } => options
+                            .keys()
+                            .take(judgement::MAX_OPTIONS)
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        _ => vec![],
+                    },
+                )
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    (project_request(request), mapping)
+}
+
+/// Project validated answers using keys retained by [`decision_projection`].
+pub fn project_answers(
     projection: &mut judgement::DecisionProjection,
     mapping: &[(String, Vec<String>)],
     response: &judgement::Response,
@@ -287,35 +318,21 @@ impl OptionalJudgementAccess {
         input: OptionalRequest,
     ) -> OptionalResponse {
         let started = Instant::now();
+        let (decision, mapping) = decision_projection(&input.request);
         let mut observation = OptionalOperationObservation {
-            decision: Some(project_request(&input.request)),
+            decision: Some(decision),
             ..OptionalOperationObservation::default()
         };
-        // Retain only bounded question/option keys transiently to map validated answers after
-        // evaluation consumes the request. These keys never enter the exported projection.
-        let mapping: Vec<_> = if judgement::validate_request(&input.request).is_ok() {
-            input
-                .request
-                .questions
-                .iter()
-                .take(judgement::MAX_DECISION_QUESTIONS)
-                .map(|(id, question)| {
-                    (
-                        id.clone(),
-                        match question {
-                            judgement::Question::Choice { options, .. } => options
-                                .keys()
-                                .take(judgement::MAX_OPTIONS)
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                            _ => vec![],
-                        },
-                    )
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        // Only session-bound host routes can serve the session's own model; never substitute a
+        // dedicated provider for it.
+        if input.route == judgement::OptionalRoute::SessionModel {
+            observation.elapsed_ms =
+                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return OptionalResponse {
+                response: None,
+                observation: Some(observation),
+            };
+        }
         let _permit = match self.begin(config.judgement.enabled(input.feature)) {
             Ok(permit) => permit,
             Err(outcome) => {

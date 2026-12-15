@@ -330,6 +330,7 @@ mod tests {
 
     fn query() -> OptionalRequest {
         OptionalRequest {
+            route: bcode_model::judgement::OptionalRoute::Judgement,
             feature: Feature::EvalCategorization,
             selection: None,
             request: Request {

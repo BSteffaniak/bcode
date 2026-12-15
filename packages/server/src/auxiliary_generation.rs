@@ -25,6 +25,9 @@ use std::{collections::BTreeMap, time::Duration};
 
 const MAX_REQUEST_BYTES: usize = 256 * 1024;
 const MAX_RESULT_BYTES: usize = 16 * 1024;
+/// Host-built resolved requests carry contract-bounded evidence plus host framing.
+const MAX_RESOLVED_REQUEST_BYTES: usize = 2 * MAX_REQUEST_BYTES;
+const MAX_RESOLVED_INPUT_TOKENS: u64 = 160_000;
 
 /// Run one explicitly selected tool-free request without creating conversational history.
 ///
@@ -37,7 +40,63 @@ pub async fn generate(
     cancellation: bcode_plugin_sdk::ServiceCancellation,
 ) -> Result<AuxiliaryGenerationResult, String> {
     let session_id = input.session_id;
-    match Box::pin(generate_inner(state, input, cancellation)).await {
+    traced(
+        state,
+        session_id,
+        Box::pin(generate_inner(state, input, cancellation)).await,
+    )
+    .await
+}
+
+/// One bounded tool-free request against a model target the caller already resolved, such as
+/// a session's current conversational selection.
+pub struct ResolvedRequest {
+    /// Canonical session used for configuration, provider custody and usage attribution.
+    pub session_id: bcode_session_models::SessionId,
+    /// Provider plugin that serves `target`.
+    pub provider_plugin_id: String,
+    /// Centrally resolved model identity, provider context and pricing.
+    pub target: ResolvedModelRequestTarget,
+    /// Request-only trusted system instruction.
+    pub system_prompt: String,
+    /// Request-only bounded untrusted evidence.
+    pub prompt: String,
+    /// Structured output to request; callers set it only when the provider guarantees it.
+    pub structured_output: Option<bcode_model::StructuredOutputRequest>,
+    /// Complete request token admission bound, including the system instruction.
+    pub max_input_tokens: u64,
+    /// Output token cap.
+    pub max_output_tokens: u32,
+    /// Operation deadline; cancellation propagates to provider work.
+    pub timeout_ms: u64,
+}
+
+/// Run one tool-free request against an already resolved target without creating
+/// conversational history. Observed usage is recorded as auxiliary session usage.
+///
+/// # Errors
+/// Returns normalized errors for invalid allowances, cancellation, deadline, failed provider
+/// settlement, malformed output, or unavailable durable usage recording.
+pub async fn generate_resolved(
+    state: &ServerState,
+    request: ResolvedRequest,
+    cancellation: ServiceCancellation,
+) -> Result<AuxiliaryGenerationResult, String> {
+    let session_id = request.session_id;
+    traced(
+        state,
+        session_id,
+        Box::pin(run(state, request, cancellation)).await,
+    )
+    .await
+}
+
+async fn traced(
+    state: &ServerState,
+    session_id: bcode_session_models::SessionId,
+    result: Result<AuxiliaryGenerationResult, GenerationError>,
+) -> Result<AuxiliaryGenerationResult, String> {
+    match result {
         Ok(result) => Ok(result),
         Err(error) => {
             let diagnostic = error.diagnostic().to_string();
@@ -64,13 +123,47 @@ async fn generate_inner(
         return Err("auxiliary generation cancelled".into());
     }
     let (provider, target) = Box::pin(resolve_target(state, &input)).await?;
-    let request = prepare_request(&input, &target);
+    Box::pin(run(
+        state,
+        ResolvedRequest {
+            session_id: input.session_id,
+            provider_plugin_id: provider,
+            target,
+            system_prompt: input.system_prompt,
+            prompt: input.prompt,
+            structured_output: None,
+            max_input_tokens: input.max_input_tokens,
+            max_output_tokens: input.max_output_tokens,
+            timeout_ms: input.timeout_ms,
+        },
+        cancellation,
+    ))
+    .await
+}
+
+async fn run(
+    state: &ServerState,
+    input: ResolvedRequest,
+    cancellation: ServiceCancellation,
+) -> Result<AuxiliaryGenerationResult, GenerationError> {
+    validate_resolved(&input)?;
+    if cancellation.is_cancelled() {
+        return Err("auxiliary generation cancelled".into());
+    }
+    let request = prepare_request(&input);
     if local_request_estimate(&request).tokens > input.max_input_tokens {
         return Err("auxiliary request exceeds input allowance".into());
     }
+    let ResolvedRequest {
+        session_id,
+        provider_plugin_id: provider,
+        target,
+        timeout_ms,
+        ..
+    } = input;
     let attempt = prepare_attempt(&provider, &request, target);
-    record_pending_request_usage(state, input.session_id, &attempt).await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(input.timeout_ms);
+    record_pending_request_usage(state, session_id, &attempt).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let streamed = state
         .plugins
         .registry()
@@ -107,7 +200,7 @@ async fn generate_inner(
     let usage_result = if let Some(usage) = &collected.usage {
         append_model_usage_event(
             state,
-            input.session_id,
+            session_id,
             request.turn_id.clone(),
             session_token_usage(usage, Some(&attempt)),
             Some(&attempt),
@@ -171,10 +264,8 @@ async fn resolve_target(
     Ok((provider, target))
 }
 
-fn prepare_request(
-    input: &AuxiliaryGenerationRequest,
-    target: &ResolvedModelRequestTarget,
-) -> ModelTurnRequest {
+fn prepare_request(input: &ResolvedRequest) -> ModelTurnRequest {
+    let target = &input.target;
     ModelTurnRequest {
         context_lineage: None,
         session_id: input.session_id,
@@ -194,7 +285,7 @@ fn prepare_request(
             ..Default::default()
         },
         tool_schema_mode: None,
-        structured_output: None,
+        structured_output: input.structured_output.clone(),
         context_management: ContextManagementRequest::default(),
         parameters: ModelParameters {
             max_output_tokens: Some(input.max_output_tokens),
@@ -465,6 +556,25 @@ fn validate_request(request: &AuxiliaryGenerationRequest) -> Result<(), String> 
             > MAX_REQUEST_BYTES
         || request.max_input_tokens == 0
         || request.max_input_tokens > 64_000
+        || request.max_output_tokens == 0
+        || request.max_output_tokens > 4096
+        || request.timeout_ms == 0
+        || request.timeout_ms > 120_000
+    {
+        return Err("invalid auxiliary generation request".into());
+    }
+    Ok(())
+}
+
+fn validate_resolved(request: &ResolvedRequest) -> Result<(), String> {
+    if request.prompt.trim().is_empty()
+        || request
+            .prompt
+            .len()
+            .saturating_add(request.system_prompt.len())
+            > MAX_RESOLVED_REQUEST_BYTES
+        || request.max_input_tokens == 0
+        || request.max_input_tokens > MAX_RESOLVED_INPUT_TOKENS
         || request.max_output_tokens == 0
         || request.max_output_tokens > 4096
         || request.timeout_ms == 0
