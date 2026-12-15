@@ -5,7 +5,7 @@ use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_fake_provider_plugin::prompt_cache::{
     FAKE_CACHE_EXPLICIT_MODEL_ID, FAKE_CACHE_PREFIX_MODEL_ID,
 };
-use bcode_model_provider_runtime::BlockingModelProviderInvoker;
+use bcode_model_provider_runtime::{BlockingModelProviderInvoker, run_turn_in_process};
 use bcode_plugin_sdk::{
     ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
     ServiceCancellation, ServiceEventEmitter, ServiceRequest,
@@ -18,19 +18,23 @@ use bcode_prompt_cache::{PromptCacheMechanism, PromptCacheScenarioOutcome, measu
 #[derive(Default)]
 struct FakePluginInvoker {
     plugin: FakeProviderPlugin,
-    starting_prepared_turn: bool,
 }
 
 impl BlockingModelProviderInvoker for FakePluginInvoker {
-    fn start_turn(
+    fn run_turn(
         &mut self,
-        provider_plugin_id: Option<&str>,
+        _provider_plugin_id: Option<&str>,
         request: &bcode_model::ModelTurnRequest,
-    ) -> Result<bcode_model::StartTurnResponse, String> {
-        self.starting_prepared_turn = true;
-        let result = self.invoke_json(provider_plugin_id, bcode_model::OP_START_TURN, request);
-        self.starting_prepared_turn = false;
-        result
+        cancellation: &ServiceCancellation,
+        on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
+    ) -> Result<bcode_model::RunTurnResponse, String> {
+        run_turn_in_process(
+            "bcode.fake-provider",
+            request,
+            cancellation,
+            on_event,
+            |context| self.plugin.invoke_service_concurrent(context),
+        )
     }
 
     fn invoke_json<Q, R>(
@@ -43,14 +47,15 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         Q: serde::Serialize,
         R: serde::de::DeserializeOwned,
     {
-        assert!(
-            operation != bcode_model::OP_START_TURN || self.starting_prepared_turn,
-            "every scenario turn must pass through host preparation"
+        assert_ne!(
+            operation,
+            bcode_model::OP_RUN_TURN,
+            "every scenario turn must stream through run_turn"
         );
         let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
             plugin_id: "bcode.fake-provider".to_string(),
             request: ServiceRequest {
-                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID_V2.to_string(),
+                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
                 operation: operation.to_string(),
                 payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
             },

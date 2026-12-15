@@ -1,8 +1,8 @@
-use bcode::{Agent, ModelProviderInvoker, RuntimeFuture, StructuredOutputOptions};
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse, StopReason,
+use bcode::{
+    Agent, CancellationToken, ModelProviderInvoker, ProviderTurnEventSink, RuntimeFuture,
+    StructuredOutputOptions,
 };
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent, RunTurnResponse, StopReason};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
@@ -16,65 +16,35 @@ struct ReviewSummary {
 
 struct JsonProvider {
     outputs: VecDeque<String>,
-    events: VecDeque<ProviderTurnEvent>,
 }
 
 impl JsonProvider {
     fn with_outputs(outputs: impl IntoIterator<Item = impl Into<String>>) -> Self {
         Self {
             outputs: outputs.into_iter().map(Into::into).collect(),
-            events: VecDeque::new(),
         }
     }
 }
 
 impl ModelProviderInvoker for JsonProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        _cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         Box::pin(async move {
             assert!(request.structured_output.is_some());
             let text = self.outputs.pop_front().unwrap_or_default();
-            self.events = VecDeque::from([
-                ProviderTurnEvent::TextDelta { text },
-                ProviderTurnEvent::TurnFinished {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ]);
-            Ok(StartTurnResponse {
-                provider_turn_id: "structured-turn".to_string(),
+            events.emit(ProviderTurnEvent::TextDelta { text });
+            events.emit(ProviderTurnEvent::TurnFinished {
+                stop_reason: StopReason::EndTurn,
+            });
+            Ok(RunTurnResponse {
+                stop_reason: Some(StopReason::EndTurn),
             })
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: self.events.pop_front().into_iter().collect(),
-            })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

@@ -10,12 +10,14 @@ pub mod setup;
 
 use bcode_model::{self as model, host_operation as wire};
 use bcode_model_provider_runtime::ProviderRuntime;
-use bcode_plugin_sdk::prelude::*;
+use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use reqwest::{Client, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     sync::Mutex,
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -23,6 +25,8 @@ const PROVIDER: &str = "bcode.auth-broker-provider";
 const TOKEN_ENV: &str = "BCODE_AUTH_BROKER_TOKEN";
 const LIMIT: usize = 1_048_576;
 const MAX_TURNS: usize = 64;
+/// Pause before re-polling a broker turn whose last page carried no events.
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
 type Failure = &'static str;
 
 #[derive(Clone)]
@@ -288,15 +292,13 @@ fn page_events(
     }
     Ok((sequence, events))
 }
-struct Turn {
-    broker: Broker,
-    cursor: u64,
-    busy: bool,
-}
+/// Owned broker turns, from reservation to verified release.
 #[derive(Default)]
 struct State {
+    /// Start reservations whose remote outcome is not yet known, keyed by request turn id.
     starts: BTreeMap<String, u64>,
-    turns: BTreeMap<String, Turn>,
+    /// Started broker turns not yet verifiably finished, keyed by broker turn id.
+    turns: BTreeMap<String, Broker>,
 }
 impl State {
     fn reserve_start(&mut self, id: &str, expiry: u64) -> Result<(), Failure> {
@@ -310,24 +312,26 @@ impl State {
         self.starts.insert(id.to_owned(), expiry);
         Ok(())
     }
-    fn claim(&mut self, id: &str) -> Result<(Broker, u64), Failure> {
-        let turn = self.turns.get_mut(id).ok_or("unknown_broker_turn")?;
-        if turn.busy {
-            return Err("broker_turn_busy");
+}
+/// Resolve `future`, or `None` as soon as the invocation is cancelled.
+async fn unless_cancelled<F: Future>(
+    future: F,
+    cancellation: &ServiceCancellation,
+) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let mut cancelled = std::pin::pin!(cancellation.cancelled());
+    std::future::poll_fn(move |context| {
+        if cancelled.as_mut().poll(context).is_ready() {
+            return Poll::Ready(None);
         }
-        turn.busy = true;
-        Ok((turn.broker.clone(), turn.cursor))
-    }
-    fn complete(&mut self, id: &str, cursor: Option<u64>, finished: bool) -> Result<(), Failure> {
-        let turn = self.turns.get_mut(id).ok_or("unknown_broker_turn")?;
-        turn.busy = false;
-        if let Some(cursor) = cursor {
-            turn.cursor = cursor;
-        }
-        if finished {
-            self.turns.remove(id);
-        }
-        Ok(())
+        future.as_mut().poll(context).map(Some)
+    })
+    .await
+}
+/// Emit one provider turn event as an incremental service event.
+fn emit(context: &NativeServiceContext, event: &model::ProviderTurnEvent) {
+    if let Ok(payload) = serde_json::to_vec(event) {
+        context.events.emit(&payload);
     }
 }
 fn tool_support() -> model::ModelFeatureSupport {
@@ -401,16 +405,25 @@ fn failed(code: Failure) -> ServiceResponse {
 }
 impl AuthBrokerProviderPlugin {
     fn shutdown(&self) -> Result<(), PluginError> {
-        let state = self.state.lock().map_err(|_| {
-            PluginError::failed("broker state unavailable; retain instance for cleanup")
-        })?;
-        // Lease expiry is not evidence that an uncertain remote start had no effects.
-        if !state.turns.is_empty() || !state.starts.is_empty() {
-            return Err(PluginError::failed(
+        let unverified = || {
+            PluginError::failed(
                 "broker outcomes remain unverified; retain instance and resolve remote turns before cleanup",
-            ));
+            )
+        };
+        let retained = {
+            let state = self.state.lock().map_err(|_| {
+                PluginError::failed("broker state unavailable; retain instance for cleanup")
+            })?;
+            // Lease expiry is not evidence that an uncertain remote start had no effects.
+            if !state.starts.is_empty() {
+                return Err(unverified());
+            }
+            state.turns.clone()
+        };
+        // Retry releasing turns whose in-call finish was not acknowledged.
+        for (turn_id, broker) in retained {
+            self.release(&turn_id, broker).map_err(|_| unverified())?;
         }
-        drop(state);
         if let Ok(runtime) = &self.runtime {
             runtime.shutdown(Duration::from_secs(5)).map_err(|_| {
                 PluginError::failed(
@@ -421,9 +434,7 @@ impl AuthBrokerProviderPlugin {
         Ok(())
     }
     fn invoke(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let result = self.handle(context);
-        diagnostics::operation(&context.request.operation, &result);
-        match result {
+        match self.handle(context) {
             Ok(response) => response,
             Err(code) => failed(code),
         }
@@ -473,9 +484,7 @@ impl AuthBrokerProviderPlugin {
                     metadata: BTreeMap::new(),
                 }))
             }
-            model::OP_START_TURN => self.start(context),
-            model::OP_POLL_TURN_EVENTS => self.poll(request),
-            model::OP_CANCEL_TURN | model::OP_FINISH_TURN => self.lifecycle(request),
+            model::OP_RUN_TURN => self.run_turn(context),
             _ => Err("unsupported_operation"),
         }
     }
@@ -495,10 +504,27 @@ impl AuthBrokerProviderPlugin {
             .map_err(|_| "broker_runtime_unavailable")?
     }
 
-    fn start(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
-        if context.cancellation.is_cancelled() {
-            return Err("broker_cancelled");
-        }
+    /// Like [`Self::remote`], but abandons the request with `None` once `cancellation` fires.
+    fn remote_unless_cancelled<T: DeserializeOwned + Send + 'static>(
+        &self,
+        broker: Broker,
+        path: String,
+        body: Option<Vec<u8>>,
+        cancellation: &ServiceCancellation,
+    ) -> Result<Option<T>, Failure> {
+        let cancellation = cancellation.clone();
+        self.runtime
+            .as_ref()
+            .map_err(|_| "broker_runtime_unavailable")?
+            .block_on(diagnostics::scope(async move {
+                unless_cancelled(broker.post(&path, body), &cancellation).await
+            }))
+            .map_err(|_| "broker_runtime_unavailable")?
+            .transpose()
+    }
+
+    /// Serve one complete turn over the invocation's push event stream.
+    fn run_turn(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
         let value: model::ModelTurnRequest = context
             .request
             .payload_json()
@@ -508,96 +534,137 @@ impl AuthBrokerProviderPlugin {
         }
         let broker = Broker::from_context(&value.provider_context)?;
         let body = serde_json::to_vec(&start_body(&value)?).map_err(|_| "invalid_request")?;
+        self.serve_turn(context, &value.turn_id, body, broker)
+    }
+
+    /// Start a validated broker turn, stream its events, and release it as the call unwinds.
+    fn serve_turn(
+        &self,
+        context: &NativeServiceContext,
+        request_id: &str,
+        body: Vec<u8>,
+        broker: Broker,
+    ) -> Result<ServiceResponse, Failure> {
+        let started = self.start(&context.cancellation, request_id, body, &broker);
+        diagnostics::operation(diagnostics::Stage::Start, &started);
+        let turn_id = started?;
+        let streamed = self.stream(context, &turn_id, &broker);
+        diagnostics::operation(diagnostics::Stage::Stream, &streamed);
+        // Always release the broker turn, whatever ended the stream.
+        let released = self.release(&turn_id, broker);
+        match (streamed, released) {
+            (Ok(stop_reason), _) => Ok(json(&model::RunTurnResponse {
+                stop_reason: Some(stop_reason),
+            })),
+            (Err(_), Err(cleanup)) => Err(cleanup),
+            (Err(error), Ok(())) => Err(error),
+        }
+    }
+
+    fn start(
+        &self,
+        cancellation: &ServiceCancellation,
+        request_id: &str,
+        body: Vec<u8>,
+        broker: &Broker,
+    ) -> Result<String, Failure> {
+        if cancellation.is_cancelled() {
+            return Err("broker_cancelled");
+        }
         {
             let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
-            state.reserve_start(&value.turn_id, broker.expires_at)?;
+            state.reserve_start(request_id, broker.expires_at)?;
         }
         // An uncertain remote start retains its bounded reservation. Never automatically retry.
         let started: wire::StartResponse =
             self.remote(broker.clone(), "/v1/turns".to_owned(), Some(body))?;
         turn_path(&started.turn_id, "poll")?;
-        {
-            let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
-            if state.turns.contains_key(&started.turn_id) {
-                return Err("broker_turn_identity_conflict");
+        let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
+        if state.turns.contains_key(&started.turn_id) {
+            return Err("broker_turn_identity_conflict");
+        }
+        state.starts.remove(request_id);
+        state.turns.insert(started.turn_id.clone(), broker.clone());
+        drop(state);
+        Ok(started.turn_id)
+    }
+
+    /// Pull the broker turn's events in order, emitting each as it arrives, until a terminal
+    /// event or invocation cancellation.
+    fn stream(
+        &self,
+        context: &NativeServiceContext,
+        turn_id: &str,
+        broker: &Broker,
+    ) -> Result<model::StopReason, Failure> {
+        let path = turn_path(turn_id, "poll")?;
+        let mut cursor = 0;
+        loop {
+            if context.cancellation.is_cancelled() {
+                return Ok(self.cancel(context, turn_id, broker));
             }
-            state.starts.remove(&value.turn_id);
-            state.turns.insert(
-                started.turn_id.clone(),
-                Turn {
-                    broker,
-                    cursor: 0,
-                    busy: false,
-                },
-            );
-        }
-        Ok(json(&model::StartTurnResponse {
-            provider_turn_id: started.turn_id,
-        }))
-    }
-
-    fn claim(&self, id: &str) -> Result<(Broker, u64), Failure> {
-        let claimed = {
-            let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
-            state.claim(id)?
-        };
-        Ok(claimed)
-    }
-
-    fn poll(&self, request: &ServiceRequest) -> Result<ServiceResponse, Failure> {
-        let value: model::PollTurnEventsRequest =
-            request.payload_json().map_err(|_| "invalid_request")?;
-        let path = turn_path(&value.provider_turn_id, "poll")?;
-        let (broker, cursor) = self.claim(&value.provider_turn_id)?;
-        let body = serde_json::to_vec(&serde_json::json!({"after_sequence": cursor}))
-            .map_err(|_| "invalid_request");
-        let outcome = body
-            .and_then(|body| self.remote(broker, path, Some(body)))
-            .and_then(|page| page_events(page, cursor));
-        {
-            let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
-            state.complete(
-                &value.provider_turn_id,
-                outcome.as_ref().ok().map(|(cursor, _)| *cursor),
-                false,
-            )?;
-        }
-        let (_, events) = match outcome {
-            Ok(page) => page,
-            Err(error) => {
-                let finish = ServiceRequest {
-                    interface_id: model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-                    operation: model::OP_FINISH_TURN.to_owned(),
-                    payload: serde_json::to_vec(&model::FinishTurnRequest {
-                        provider_turn_id: value.provider_turn_id,
-                    })
-                    .map_err(|_| "broker_cleanup_unverified")?,
-                };
-                self.lifecycle(&finish)?;
-                return Err(error);
+            let body = serde_json::to_vec(&serde_json::json!({"after_sequence": cursor}))
+                .map_err(|_| "invalid_request")?;
+            let Some(page) = self.remote_unless_cancelled::<wire::PollResponse>(
+                broker.clone(),
+                path.clone(),
+                Some(body),
+                &context.cancellation,
+            )?
+            else {
+                return Ok(self.cancel(context, turn_id, broker));
+            };
+            let terminal = page.terminal;
+            let (next, events) = page_events(page, cursor)?;
+            cursor = next;
+            if events.is_empty() {
+                if terminal {
+                    return Err("broker_turn_incomplete");
+                }
+                let _cancelled = context.cancellation.wait_cancelled(POLL_INTERVAL);
+                continue;
             }
-        };
-        Ok(json(&model::PollTurnEventsResponse { events }))
+            for event in events {
+                emit(context, &event);
+                match event {
+                    model::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                        return Ok(stop_reason);
+                    }
+                    model::ProviderTurnEvent::Cancelled => return Ok(model::StopReason::Cancelled),
+                    _ => {}
+                }
+            }
+        }
     }
 
-    fn lifecycle(&self, request: &ServiceRequest) -> Result<ServiceResponse, Failure> {
-        let value: model::FinishTurnRequest =
-            request.payload_json().map_err(|_| "invalid_request")?;
-        let finish = request.operation == model::OP_FINISH_TURN;
-        let path = turn_path(
-            &value.provider_turn_id,
-            if finish { "finish" } else { "cancel" },
-        )?;
-        let (broker, _) = self.claim(&value.provider_turn_id)?;
-        let outcome: Result<model::AckResponse, Failure> = self.remote(broker, path, None);
-        {
-            let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
-            // Retain identity on every failed/uncertain cleanup, so explicit retry remains possible.
-            state.complete(&value.provider_turn_id, None, finish && outcome.is_ok())?;
-        }
-        outcome
-            .map(|ack| json(&ack))
-            .map_err(|_| "broker_cleanup_unverified")
+    /// Ask the broker to cancel a turn the invocation abandoned, and end the stream cancelled.
+    ///
+    /// The acknowledgement is best effort: the caller's release still finishes the turn.
+    fn cancel(
+        &self,
+        context: &NativeServiceContext,
+        turn_id: &str,
+        broker: &Broker,
+    ) -> model::StopReason {
+        let acknowledged = turn_path(turn_id, "cancel")
+            .and_then(|path| self.remote::<model::AckResponse>(broker.clone(), path, None));
+        diagnostics::operation(diagnostics::Stage::Cancel, &acknowledged);
+        emit(context, &model::ProviderTurnEvent::Cancelled);
+        model::StopReason::Cancelled
+    }
+
+    /// Finish a broker turn, forgetting it only once the broker acknowledges.
+    ///
+    /// An unacknowledged finish keeps the turn so deactivation retries it.
+    fn release(&self, turn_id: &str, broker: Broker) -> Result<(), Failure> {
+        let acknowledged = turn_path(turn_id, "finish")
+            .and_then(|path| self.remote::<model::AckResponse>(broker, path, None));
+        diagnostics::operation(diagnostics::Stage::Finish, &acknowledged);
+        acknowledged.map_err(|_| "broker_cleanup_unverified")?;
+        let mut state = self.state.lock().map_err(|_| "broker_state_unavailable")?;
+        state.turns.remove(turn_id);
+        drop(state);
+        Ok(())
     }
 }
 
@@ -959,30 +1026,61 @@ mod tests {
         assert!(!encoded.contains("provider_context"));
     }
     #[test]
-    fn uncertain_cleanup_keeps_identity_and_cursor_for_retry() {
+    fn start_reservations_are_unique_and_bounded() {
         let broker = Broker::from_context(&context("https://broker.example")).expect("broker");
         let mut state = State::default();
-        state.turns.insert(
-            "turn".to_owned(),
-            Turn {
-                broker,
-                cursor: 7,
-                busy: false,
-            },
-        );
-        assert_eq!(state.claim("turn").expect("claim").1, 7);
-        assert!(state.claim("turn").is_err());
-        state
-            .complete("turn", None, false)
-            .expect("failed finish retains");
-        assert_eq!(state.claim("turn").expect("retry").1, 7);
-        state.complete("turn", None, true).expect("verified finish");
-        assert!(!state.turns.contains_key("turn"));
         state.reserve_start("start", now() + 60).expect("reserve");
         assert_eq!(
             state.reserve_start("start", now() + 60),
             Err("broker_start_outcome_unverified")
         );
+        for index in 1..MAX_TURNS {
+            state.turns.insert(format!("turn-{index}"), broker.clone());
+        }
+        assert_eq!(
+            state.reserve_start("other", now() + 60),
+            Err("broker_turn_capacity")
+        );
+    }
+    fn run_turn_context(request: &model::ModelTurnRequest) -> NativeServiceContext {
+        serde_json::from_value(serde_json::json!({
+            "plugin_id": PROVIDER,
+            "request": {
+                "interface_id": model::MODEL_PROVIDER_INTERFACE_ID,
+                "operation": model::OP_RUN_TURN,
+                "payload": serde_json::to_vec(request).expect("payload"),
+            },
+        }))
+        .expect("context")
+    }
+    #[test]
+    fn run_turn_validates_before_any_broker_request() {
+        let mut request: model::ModelTurnRequest = serde_json::from_value(serde_json::json!({
+            "session_id": "00000000-0000-0000-0000-000000000001", "turn_id": "test-turn",
+            "model_id": "other", "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        })).expect("model request");
+        request.provider_context = context("https://broker.example");
+        let plugin = AuthBrokerProviderPlugin::default();
+        let error =
+            |context: &NativeServiceContext| plugin.invoke(context).error.expect("rejected").code;
+        assert_eq!(
+            error(&run_turn_context(&request)),
+            "broker_model_must_be_scoped"
+        );
+        request.model_id = "broker-scoped".into();
+        let context = run_turn_context(&request);
+        context.cancellation.cancel();
+        assert_eq!(error(&context), "broker_cancelled");
+        let mut legacy = run_turn_context(&request);
+        legacy.request.interface_id = "bcode.model-provider/v1".into();
+        assert_eq!(error(&legacy), "unsupported_interface");
+        legacy.request.interface_id = model::MODEL_PROVIDER_INTERFACE_ID.into();
+        legacy.request.operation = "start_turn".into();
+        assert_eq!(error(&legacy), "unsupported_operation");
+        let state = plugin.state.lock().expect("state");
+        let idle = state.starts.is_empty() && state.turns.is_empty();
+        drop(state);
+        assert!(idle);
     }
     #[test]
     fn subscription_auth_is_never_accepted() {

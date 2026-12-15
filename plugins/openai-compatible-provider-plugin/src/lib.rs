@@ -26,22 +26,19 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bcode_config::AuthMode;
 use bcode_model::{
-    AckResponse, CancelTurnRequest, CompactContextRequest, CompactContextResponse, ContentBlock,
-    ContextManagementCapabilities, ContextManagementCapabilitiesRequest, FinishTurnRequest,
-    MODEL_PROVIDER_INTERFACE_ID, MODEL_PROVIDER_INTERFACE_ID_V2, MODEL_PROVIDER_INTERFACE_ID_V3,
-    MessageRole, ModelCapability, ModelCatalogHints, ModelCatalogPolicy, ModelCatalogSupportHint,
-    ModelInfo, ModelList, ModelListAuthority, ModelListRequest, ModelMessage, ModelMetadataSource,
+    CompactContextRequest, CompactContextResponse, ContentBlock, ContextManagementCapabilities,
+    ContextManagementCapabilitiesRequest, MODEL_PROVIDER_INTERFACE_ID, MessageRole,
+    ModelCapability, ModelCatalogHints, ModelCatalogPolicy, ModelCatalogSupportHint, ModelInfo,
+    ModelList, ModelListAuthority, ModelListRequest, ModelMessage, ModelMetadataSource,
     ModelPricingInfo, ModelPricingSource, ModelPricingUnit, ModelReasoningCapabilitySource,
     ModelTokenPrice, ModelTurnRequest, NativeWebSearchRequest, NativeWebSearchResponse,
     NativeWebSearchResult, OP_AUTH_PRIME, OP_AUTH_RESET_CREDIT_CONSUME, OP_AUTH_RESET_CREDITS,
-    OP_AUTH_USAGE, OP_CANCEL_TURN, OP_CAPABILITIES, OP_COMPACT_CONTEXT,
-    OP_CONTEXT_MANAGEMENT_CAPABILITIES, OP_FINISH_TURN, OP_MODELS, OP_NATIVE_WEB_SEARCH,
-    OP_POLL_TURN_EVENTS, OP_RUN_TURN, OP_START_TURN, OP_VALIDATE_CONFIG, OP_VERIFY_MODEL,
-    PollTurnEventsRequest, PollTurnEventsResponse, ProviderAuthCandidate, ProviderCapabilities,
-    ProviderCapability, ProviderContextFormat, ProviderError, ProviderErrorCategory,
-    ProviderErrorSource, ProviderRequestContext, ProviderRequestProjection, ProviderRetryRule,
-    ProviderRetryRuleMatch, ProviderTurnEvent, RunTurnResponse, StartTurnResponse, StopReason,
-    TokenUsage, ToolCall, ValidateConfigResponse,
+    OP_AUTH_USAGE, OP_CAPABILITIES, OP_COMPACT_CONTEXT, OP_CONTEXT_MANAGEMENT_CAPABILITIES,
+    OP_MODELS, OP_NATIVE_WEB_SEARCH, OP_RUN_TURN, OP_VALIDATE_CONFIG, OP_VERIFY_MODEL,
+    ProviderAuthCandidate, ProviderCapabilities, ProviderCapability, ProviderContextFormat,
+    ProviderError, ProviderErrorCategory, ProviderErrorSource, ProviderRequestContext,
+    ProviderRequestProjection, ProviderRetryRule, ProviderRetryRuleMatch, ProviderTurnEvent,
+    RunTurnResponse, StopReason, TokenUsage, ToolCall, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::{
     ProviderOutputPositionAllocator, ProviderRuntime, retry_hint_from_json_value,
@@ -188,22 +185,19 @@ pub struct OpenAiCompatibleProviderPlugin {
 struct OpenAiCompatibleProviderState {
     next_turn: u64,
     routing: turn_routing::TurnRouting,
-    turns: BTreeMap<String, TurnState>,
+    /// Turns whose `run_turn` call is still streaming, so deactivation can cancel them.
+    turns: BTreeMap<u64, TurnState>,
     auth_flows: BTreeMap<String, OpenAiAuthFlowState>,
 }
 
 struct PushTurnCleanup<'a> {
     state: &'a Mutex<OpenAiCompatibleProviderState>,
-    id: String,
+    id: u64,
     turn: TurnState,
-    transferred: bool,
 }
 
 impl Drop for PushTurnCleanup<'_> {
     fn drop(&mut self) {
-        if self.transferred {
-            return;
-        }
         self.turn.cancel();
         self.state
             .lock()
@@ -229,9 +223,7 @@ struct TurnState {
     timing: Arc<Mutex<attempt_timing::Recorder>>,
     routing: turn_routing::TurnRouting,
     events: Arc<Mutex<VecDeque<ProviderTurnEvent>>>,
-    output_positions: Arc<Mutex<ProviderOutputPositionAllocator>>,
     usage_recorder: Arc<Mutex<Option<bcode_model_provider_runtime::UsageRecorder<'static>>>>,
-    positioned_output: Arc<AtomicBool>,
     semantic_output_started: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -371,14 +363,6 @@ impl TurnState {
                 recorder.finish(false, |event| self.push(event));
             }
         }
-        let event = if self.positioned_output.load(Ordering::Acquire) {
-            match self.output_positions.lock() {
-                Ok(mut positions) => positions.position(event),
-                Err(_) => event,
-            }
-        } else {
-            event
-        };
         if let Ok(mut events) = self.events.lock() {
             events.push_back(event);
         }
@@ -440,10 +424,6 @@ impl TurnState {
             .as_mut()
             .filter(|recorder| complete || recorder.is_complete())
             .and_then(|recorder| recorder.finish(complete, |event| self.push(event)))
-    }
-
-    fn enable_positioned_output(&self) {
-        self.positioned_output.store(true, Ordering::Release);
     }
 
     fn drain(&self) -> Vec<ProviderTurnEvent> {
@@ -1574,12 +1554,7 @@ impl OpenAiCompatibleProviderPlugin {
         if context.request.interface_id == AUTH_INTERFACE_ID {
             return self.invoke_auth_service(&context.request);
         }
-        if !matches!(
-            context.request.interface_id.as_str(),
-            MODEL_PROVIDER_INTERFACE_ID
-                | MODEL_PROVIDER_INTERFACE_ID_V2
-                | MODEL_PROVIDER_INTERFACE_ID_V3
-        ) {
+        if context.request.interface_id != MODEL_PROVIDER_INTERFACE_ID {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported model provider service interface",
@@ -1640,14 +1615,7 @@ impl OpenAiCompatibleProviderPlugin {
             OP_AUTH_RESET_CREDITS => self.auth_reset_credits(&context.request),
             OP_AUTH_RESET_CREDIT_CONSUME => self.auth_reset_credit_consume(&context.request),
             OP_NATIVE_WEB_SEARCH => self.native_web_search(&context.request),
-            OP_START_TURN => self.start_turn(
-                context,
-                context.request.interface_id == MODEL_PROVIDER_INTERFACE_ID_V2,
-            ),
             OP_RUN_TURN => self.run_turn(context),
-            OP_POLL_TURN_EVENTS => self.poll_turn_events(&context.request),
-            OP_CANCEL_TURN => self.cancel_turn(&context.request),
-            OP_FINISH_TURN => self.finish_turn(&context.request),
             _ => ServiceResponse::error(
                 "unsupported_operation",
                 "unsupported model provider operation",
@@ -1820,11 +1788,12 @@ impl OpenAiCompatibleProviderPlugin {
         }
     }
 
-    fn start_turn(
-        &self,
-        context: &NativeServiceContext,
-        positioned_output: bool,
-    ) -> ServiceResponse {
+    /// Serve one complete turn over a push event stream.
+    ///
+    /// Prepares credentials, starts the provider request, then forwards produced events to the
+    /// host emitter until the turn reaches a terminal event. Host cancellation is observed through
+    /// `context.cancellation`, and turn state is released as this call unwinds.
+    fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
         let request = match context.request.payload_json::<ModelTurnRequest>() {
             Ok(request) => request,
             Err(error) => return invalid_request(&error),
@@ -1898,121 +1867,26 @@ impl OpenAiCompatibleProviderPlugin {
             .lock()
             .expect("openai-compatible provider state lock should not be poisoned");
         state.next_turn += 1;
-        let provider_turn_id = format!("openai-compatible-turn-{}", state.next_turn);
+        let turn_key = state.next_turn;
         let turn = TurnState {
             routing: state.routing.clone(),
             ..TurnState::default()
         };
-        if positioned_output {
-            turn.enable_positioned_output();
-        }
         turn.push(ProviderTurnEvent::TurnStarted);
-        state.turns.insert(provider_turn_id.clone(), turn.clone());
+        state.turns.insert(turn_key, turn.clone());
         drop(state);
-        let mut cleanup = PushTurnCleanup {
+        let cleanup = PushTurnCleanup {
             state: &self.state,
-            id: provider_turn_id.clone(),
+            id: turn_key,
             turn: turn.clone(),
-            transferred: false,
         };
         match &self.runtime {
             Ok(runtime) => start_chat_completion(runtime, request, &turn),
             Err(error) => push_runtime_error(&turn, error),
         }
-        let response = json_response(&StartTurnResponse { provider_turn_id });
-        cleanup.transferred = response.error.is_none();
-        drop(cleanup);
-        response
-    }
-
-    /// Serve one complete turn over a push event stream.
-    ///
-    /// Reuses the existing turn setup, then forwards produced events to the host emitter until the
-    /// turn reaches a terminal event. Host cancellation is observed through `context.cancellation`,
-    /// and turn state is removed as this call unwinds, so no separate cancel or finish operation is
-    /// needed on the push path.
-    fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let start = self.start_turn(context, true);
-        if start.error.is_some() {
-            return start;
-        }
-        let Ok(started) = serde_json::from_slice::<StartTurnResponse>(&start.payload) else {
-            return start;
-        };
-        let provider_turn_id = started.provider_turn_id;
-        let Some(turn) = self
-            .state
-            .lock()
-            .expect("openai-compatible provider state lock should not be poisoned")
-            .turns
-            .get(&provider_turn_id)
-            .cloned()
-        else {
-            return ServiceResponse::error(
-                "unknown_turn",
-                "openai-compatible provider turn was not registered",
-            );
-        };
-
-        let cleanup = PushTurnCleanup {
-            state: &self.state,
-            id: provider_turn_id,
-            turn: turn.clone(),
-            transferred: false,
-        };
         let outcome = stream_turn_events(&turn, context);
         drop(cleanup);
         outcome
-    }
-
-    fn poll_turn_events(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<PollTurnEventsRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let events = self
-            .state
-            .lock()
-            .expect("openai-compatible provider state lock should not be poisoned")
-            .turns
-            .get(&request.provider_turn_id)
-            .map_or_else(Vec::new, TurnState::drain);
-        json_response(&PollTurnEventsResponse { events })
-    }
-
-    fn cancel_turn(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<CancelTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let turn = self
-            .state
-            .lock()
-            .expect("openai-compatible provider state lock should not be poisoned")
-            .turns
-            .get(&request.provider_turn_id)
-            .cloned();
-        if let Some(turn) = turn {
-            turn.cancel();
-        }
-        json_response(&AckResponse::default())
-    }
-
-    fn finish_turn(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<FinishTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let turn = self
-            .state
-            .lock()
-            .expect("openai-compatible provider state lock should not be poisoned")
-            .turns
-            .remove(&request.provider_turn_id);
-        if let Some(turn) = turn {
-            turn.cancel();
-        }
-        json_response(&AckResponse::default())
     }
 }
 
@@ -2481,6 +2355,7 @@ const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 /// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
 /// cancellation handle rather than a separate cancel operation.
 fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> ServiceResponse {
+    let mut positions = ProviderOutputPositionAllocator::default();
     loop {
         if context.cancellation.is_cancelled() {
             turn.cancel();
@@ -2492,23 +2367,30 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
             {
                 recorder.finish(false, |event| turn.push(event));
             }
-            for event in turn.drain() {
-                emit_provider_turn_event(context, &event);
+            let mut events = turn.drain();
+            // The request task may not observe cancellation before this call returns, so end the
+            // stream with the terminal events it would have published.
+            if !events
+                .iter()
+                .any(|event| matches!(event, ProviderTurnEvent::TurnFinished { .. }))
+            {
+                if !events
+                    .iter()
+                    .any(|event| matches!(event, ProviderTurnEvent::Cancelled))
+                {
+                    events.push(ProviderTurnEvent::Cancelled);
+                }
+                events.push(ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::Cancelled,
+                });
             }
+            let stop_reason =
+                forward_events(events, &mut positions, context).unwrap_or(StopReason::Cancelled);
             return json_response(&RunTurnResponse {
-                stop_reason: Some(StopReason::Cancelled),
+                stop_reason: Some(stop_reason),
             });
         }
-        let mut terminal = None;
-        for event in turn.drain() {
-            emit_provider_turn_event(context, &event);
-            match &event {
-                ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(*stop_reason),
-                ProviderTurnEvent::Cancelled => terminal = Some(StopReason::Cancelled),
-                _ => {}
-            }
-        }
-        if let Some(stop_reason) = terminal {
+        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, context) {
             return json_response(&RunTurnResponse {
                 stop_reason: Some(stop_reason),
             });
@@ -2517,19 +2399,39 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
     }
 }
 
-/// Emit one provider turn event as an incremental service event.
+/// Position and emit `events` in order, returning the stop reason of a terminal event among them.
+fn forward_events(
+    events: Vec<ProviderTurnEvent>,
+    positions: &mut ProviderOutputPositionAllocator,
+    context: &NativeServiceContext,
+) -> Option<StopReason> {
+    let mut terminal = None;
+    for event in events {
+        let event = positions.position(event);
+        emit_provider_turn_event(context, &event);
+        match event {
+            ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
+            ProviderTurnEvent::Cancelled => terminal = terminal.or(Some(StopReason::Cancelled)),
+            _ => {}
+        }
+    }
+    terminal
+}
+
+/// Report a turn startup failure as a typed error event and a service error.
 fn startup_error_response(context: &NativeServiceContext, error: ProviderError) -> ServiceResponse {
     let mut response = ServiceResponse::error(error.code.clone(), error.message.clone());
     let event = ProviderTurnEvent::Error { error };
     emit_provider_turn_event(context, &event);
-    // Polling startup has no retained turn yet. Carry the normalized event in its error
-    // payload too; older hosts still consume the service code and message.
+    // Startup failed before a turn existed. Carry the normalized event in the error payload too,
+    // so a caller that reads only the terminal response still sees the typed failure.
     if let Ok(payload) = serde_json::to_vec(&event) {
         response.payload = payload;
     }
     response
 }
 
+/// Emit one provider turn event as an incremental service event.
 fn emit_provider_turn_event(context: &NativeServiceContext, event: &ProviderTurnEvent) {
     if let Ok(payload) = serde_json::to_vec(event) {
         context.events.emit(&payload);
@@ -10815,39 +10717,15 @@ mod tests {
     }
 
     #[test]
-    fn transferred_turn_remains_registered() {
-        let state = Mutex::new(OpenAiCompatibleProviderState::default());
-        let turn = TurnState::default();
-        state
-            .lock()
-            .unwrap()
-            .turns
-            .insert("turn".to_owned(), turn.clone());
-        drop(PushTurnCleanup {
-            state: &state,
-            id: "turn".to_owned(),
-            turn: turn.clone(),
-            transferred: true,
-        });
-        assert!(!turn.is_cancelled());
-        assert!(state.lock().unwrap().turns.contains_key("turn"));
-    }
-
-    #[test]
     fn push_turn_cleanup_releases_registry_on_unwind() {
         let state = Mutex::new(OpenAiCompatibleProviderState::default());
         let turn = TurnState::default();
-        state
-            .lock()
-            .unwrap()
-            .turns
-            .insert("turn".to_owned(), turn.clone());
+        state.lock().unwrap().turns.insert(1, turn.clone());
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _cleanup = PushTurnCleanup {
                 state: &state,
-                id: "turn".to_owned(),
+                id: 1,
                 turn: turn.clone(),
-                transferred: false,
             };
             panic!("failed invocation");
         }));
@@ -10882,7 +10760,7 @@ mod tests {
         let turn = TurnState::default();
         {
             let mut state = plugin.state.lock().unwrap();
-            state.turns.insert("turn".to_owned(), turn.clone());
+            state.turns.insert(1, turn.clone());
             state.auth_flows.insert(
                 "flow".to_owned(),
                 OpenAiAuthFlowState::Browser {
@@ -12259,6 +12137,22 @@ mod tests {
     }
 
     impl BlockingModelProviderInvoker for OpenAiPluginInvoker {
+        fn run_turn(
+            &mut self,
+            _provider_plugin_id: Option<&str>,
+            request: &ModelTurnRequest,
+            cancellation: &ServiceCancellation,
+            on_event: &mut (dyn FnMut(ProviderTurnEvent) + Send),
+        ) -> Result<RunTurnResponse, String> {
+            bcode_model_provider_runtime::run_turn_in_process(
+                PROVIDER_ID,
+                request,
+                cancellation,
+                on_event,
+                |context| self.plugin.invoke_service_concurrent(context),
+            )
+        }
+
         fn invoke_json<Q, R>(
             &mut self,
             _provider_plugin_id: Option<&str>,
@@ -12272,7 +12166,7 @@ mod tests {
             let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
                 plugin_id: PROVIDER_ID.to_string(),
                 request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID_V2.to_string(),
+                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
                     operation: operation.to_string(),
                     payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
                 },
@@ -13522,24 +13416,28 @@ mod tests {
     }
 
     #[test]
-    fn openai_provider_cancel_turn_signals_active_adapter_state() {
-        let plugin = OpenAiCompatibleProviderPlugin::default();
+    fn cancelled_run_turn_signals_active_adapter_state() {
         let turn = TurnState::default();
-        plugin
-            .state
-            .lock()
-            .expect("provider state")
-            .turns
-            .insert("cancel-me".to_owned(), turn.clone());
-        let response = plugin.cancel_turn(&ServiceRequest {
-            interface_id: MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: OP_CANCEL_TURN.to_owned(),
-            payload: serde_json::to_vec(&CancelTurnRequest {
-                provider_turn_id: "cancel-me".to_owned(),
-            })
-            .expect("cancel request"),
-        });
+        turn.push(ProviderTurnEvent::TurnStarted);
+        let context = NativeServiceContext {
+            plugin_id: PROVIDER_ID.to_string(),
+            request: ServiceRequest {
+                interface_id: MODEL_PROVIDER_INTERFACE_ID.to_owned(),
+                operation: OP_RUN_TURN.to_owned(),
+                payload: Vec::new(),
+            },
+            config: PluginConfigContext::default(),
+            events: ServiceEventEmitter::default(),
+            cancellation: ServiceCancellation::default(),
+            bridge: ServiceBridge::default(),
+            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+        };
+        context.cancellation.cancel();
+        let response = stream_turn_events(&turn, &context);
         assert!(response.error.is_none());
+        let response: RunTurnResponse =
+            serde_json::from_slice(&response.payload).expect("run response");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
         assert!(turn.is_cancelled());
     }
 

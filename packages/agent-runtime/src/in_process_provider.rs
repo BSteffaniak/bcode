@@ -1,16 +1,16 @@
 //! Ergonomic in-process provider extension boundary.
 
-use crate::{CancellationToken, ModelProviderInvoker, RuntimeFuture};
+use crate::{CancellationToken, ModelProviderInvoker, ProviderTurnEventSink, RuntimeFuture};
 use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderError, ProviderErrorCategory, ProviderTurnEvent,
-    StartTurnResponse, StopReason,
+    ModelTurnRequest, ProviderError, ProviderErrorCategory, ProviderTurnEvent, RunTurnResponse,
+    StopReason,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Notify;
 
 /// Boxed future returned by an [`InProcessModelProvider`].
 pub type InProcessProviderFuture<'a> = Pin<
@@ -130,14 +130,16 @@ pub trait InProcessModelProvider: Send + Sync + 'static {
 }
 
 /// Adapt an [`InProcessModelProvider`] to the canonical [`ModelProviderInvoker`] boundary.
+///
+/// Each turn runs inline inside [`ModelProviderInvoker::run_turn`]: provider events are queued
+/// in a bounded buffer and forwarded in order to the runtime's sink while the provider future
+/// is polled, and dropping or cancelling the turn drops the provider future.
 #[derive(Debug)]
 pub struct InProcessModelProviderAdapter<P> {
-    provider: Arc<P>,
-    next_turn: AtomicU64,
+    provider: P,
     closed: bool,
     event_capacity: std::num::NonZeroUsize,
     event_byte_limit: std::num::NonZeroUsize,
-    turns: Arc<Mutex<BTreeMap<String, Arc<InProcessTurnState>>>>,
 }
 
 impl<P> InProcessModelProviderAdapter<P>
@@ -146,22 +148,21 @@ where
 {
     /// Create an adapter around an application-defined provider.
     #[must_use]
-    pub fn new(provider: P) -> Self {
+    pub const fn new(provider: P) -> Self {
         Self {
-            provider: Arc::new(provider),
-            next_turn: AtomicU64::new(0),
+            provider,
             closed: false,
             event_capacity: const { std::num::NonZeroUsize::new(1024).unwrap() },
             event_byte_limit: const { std::num::NonZeroUsize::new(1024 * 1024).unwrap() },
-            turns: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
-    /// Limit queued events for subsequently started turns.
+    /// Limit events queued between the provider and the runtime for subsequent turns.
     ///
-    /// Defaults to 1024 events. Two additional slots are reserved for terminal
-    /// error/cancellation and finish events. Overflow terminates the turn rather
-    /// than silently dropping output. This limits event count, not payload bytes.
+    /// Defaults to 1024 events. Events are forwarded whenever the turn is polled, so this bounds
+    /// output a provider emits without yielding. Two additional slots are reserved for terminal
+    /// error/cancellation and finish events. Overflow terminates the turn rather than silently
+    /// dropping output. This limits event count, not payload bytes.
     #[must_use]
     pub const fn with_event_capacity(mut self, capacity: std::num::NonZeroUsize) -> Self {
         self.event_capacity = capacity;
@@ -182,126 +183,46 @@ where
         self
     }
 
-    /// Close admission, cancel admitted turns, and await worker release.
+    /// Close admission; subsequent turns are rejected.
     ///
-    /// Admission closes and cancellation is requested when this method is called,
-    /// even if the returned future is never polled. Success releases retained turn
-    /// state. Timeout or abandonment retains ownership for a subsequent retry.
-    /// The deadline uses the selected runtime clock and requires cooperative tasks.
-    ///
-    /// # Panics
-    /// Panics if an internal turn-registry lock has been poisoned.
+    /// Turns run inline in [`ModelProviderInvoker::run_turn`], which borrows the adapter
+    /// mutably, so no admitted turn can outlive its call and release is already acknowledged.
+    /// The budget is therefore never consumed.
     ///
     /// # Errors
-    /// Returns an invocation error if workers have not acknowledged release within
-    /// `budget`. The adapter remains closed after either success or failure.
-    pub fn shutdown(&mut self, budget: std::time::Duration) -> RuntimeFuture<'_, ()> {
-        let drain = self.shutdown_wait();
-        Box::pin(async move {
-            switchy::unsync::time::timeout(budget, drain)
-                .await
-                .map_err(|_| {
-                    crate::RuntimeError::ProviderInvocation(
-                        "in-process provider shutdown incomplete; retry cleanup".into(),
-                    )
-                })?
-        })
+    /// Never fails; the signature matches [`ModelProviderInvoker::shutdown`].
+    pub fn shutdown(&mut self, _budget: std::time::Duration) -> RuntimeFuture<'_, ()> {
+        self.shutdown_wait()
     }
 
-    /// Close admission, cancel admitted turns, and await release without a timer.
+    /// Close admission and acknowledge release without a timer.
     ///
-    /// Hosts may wrap this wait in their own deadline. Admission closes and cancellation
-    /// is requested on call, even if the future is never polled. An abandoned wait
-    /// retains cleanup ownership for retry; success releases retained turn state.
-    /// This does not change the execution backend used by provider workers.
-    ///
-    /// # Panics
-    /// Panics if an internal turn-registry lock has been poisoned.
+    /// Admission closes on call, even if the returned future is never polled.
     pub fn shutdown_wait(&mut self) -> RuntimeFuture<'_, ()> {
         self.closed = true;
-        let mut after = None;
-        loop {
-            let next = {
-                let turns = self.turns.lock().expect("turn registry");
-                let lower = after
-                    .as_ref()
-                    .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-                turns
-                    .range::<String, _>((lower, std::ops::Bound::Unbounded))
-                    .next()
-                    .map(|(id, state)| (id.clone(), Arc::clone(state)))
-            };
-            let Some((id, state)) = next else { break };
-            after = Some(id);
-            // Cancellation may synchronously wake code that accesses the registry.
-            state.finish_cancelled();
-            state.cancellation.cancel();
-        }
-        Box::pin(async move {
-            loop {
-                let next = self
-                    .turns
-                    .lock()
-                    .expect("turn registry")
-                    .iter()
-                    .next()
-                    .map(|(id, state)| (id.clone(), Arc::clone(state)));
-                let Some((id, state)) = next else {
-                    break;
-                };
-                state.released.cancelled().await;
-                self.turns.lock().expect("turn registry").remove(&id);
-            }
-            Ok(())
-        })
-    }
-
-    fn turn_id(&self) -> Result<String, crate::RuntimeError> {
-        let sequence = self
-            .next_turn
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| {
-                crate::RuntimeError::ProviderInvocation(
-                    "in-process provider turn ID space exhausted".into(),
-                )
-            })?;
-        Ok(format!("in-process-turn-{}", sequence + 1))
+        Box::pin(async { Ok(()) })
     }
 }
 
-struct InProcessTurnCleanup {
-    turns: Arc<Mutex<BTreeMap<String, Arc<InProcessTurnState>>>>,
-    turn_id: String,
-    armed: bool,
-}
+/// Owns one inline turn's state; dropping it terminalizes the turn and cancels its context.
+struct InProcessTurnGuard(Arc<InProcessTurnState>);
 
-impl crate::ProviderTurnCleanup for InProcessTurnCleanup {}
-
-impl Drop for InProcessTurnCleanup {
+impl Drop for InProcessTurnGuard {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let state = self
-            .turns
-            .lock()
-            .expect("in-process provider turn lock should not be poisoned")
-            .get(&self.turn_id)
-            .cloned();
-        if let Some(state) = state {
-            state.abandoned.store(true, Ordering::Release);
-            state.finish_cancelled();
-            state.cancellation.cancel();
-            if state.released.is_cancelled() {
-                self.turns
-                    .lock()
-                    .expect("turn registry")
-                    .remove(&self.turn_id);
-            }
+        // Retained sinks must reject late events, and provider work the application spawned
+        // observes cancellation through its retained context.
+        self.0.finish_cancelled();
+        self.0.cancellation.cancel();
+        if let Some(capture) = &self.0.capture {
+            capture.emit("provider", "worker_released", serde_json::json!({}), false);
         }
     }
+}
+
+enum InProcessTurnWake {
+    Cancelled,
+    Queued,
+    Provider(std::thread::Result<Result<InProcessProviderOutcome, ProviderError>>),
 }
 
 impl<P> ModelProviderInvoker for InProcessModelProviderAdapter<P>
@@ -316,24 +237,15 @@ where
         Self::shutdown(self, budget)
     }
 
-    fn turn_cleanup_handle(
-        &mut self,
-        _provider_plugin_id: Option<&str>,
-        provider_turn_id: &str,
-    ) -> Option<Box<dyn crate::ProviderTurnCleanup>> {
-        Some(Box::new(InProcessTurnCleanup {
-            turns: self.turns.clone(),
-            turn_id: provider_turn_id.to_owned(),
-            armed: true,
-        }))
-    }
-
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         Box::pin(async move {
+            use futures::FutureExt as _;
             if self.closed {
                 let error = in_process_provider_error(
                     "in_process_admission_closed",
@@ -346,169 +258,76 @@ where
                     error: Box::new(error),
                 });
             }
-            let provider_turn_id = self.turn_id()?;
             let state = Arc::new(InProcessTurnState {
                 capacity: self.event_capacity.get(),
                 byte_limit: self.event_byte_limit.get(),
                 capture: bcode_xray::CaptureContext::current(),
                 ..InProcessTurnState::new()
             });
+            let _guard = InProcessTurnGuard(Arc::clone(&state));
             state.push(ProviderTurnEvent::TurnStarted);
-            self.turns
-                .lock()
-                .expect("in-process provider turn lock should not be poisoned")
-                .insert(provider_turn_id.clone(), Arc::clone(&state));
-            let mut acquisition = InProcessTurnCleanup {
-                turns: Arc::clone(&self.turns),
-                turn_id: provider_turn_id.clone(),
-                armed: true,
-            };
-            let provider = Arc::clone(&self.provider);
-            let request = request.clone();
-            let worker = RegisteredWorker {
-                worker: Some(InProcessWorkerGuard(Arc::clone(&state))),
-                turns: Arc::clone(&self.turns),
-                id: provider_turn_id.clone(),
-                state: Arc::clone(&state),
-            };
             let capture = state.capture.clone();
-            if let Some(capture) = &capture {
-                capture.emit(
-                    "provider",
-                    "request_started",
-                    serde_json::json!({
-                        "message_count": request.messages.len(),
-                        "tool_count": request.tools.len(),
-                        "surface": "in_process",
-                    }),
-                    false,
-                );
-            }
-            let worker_future = async move {
-                use futures::FutureExt as _;
-                let _worker = worker;
-                let context = InProcessProviderContext {
-                    events: InProcessProviderEventSink {
-                        state: Arc::clone(&state),
-                    },
-                    cancellation: state.cancellation.clone(),
-                };
+            state.observe_request_started(request);
+            let context = InProcessProviderContext {
+                events: InProcessProviderEventSink {
+                    state: Arc::clone(&state),
+                },
+                cancellation: state.cancellation.clone(),
+            };
+            let provider = &self.provider;
+            let execution = async move {
                 let execution = std::panic::AssertUnwindSafe(async {
-                    provider.run_turn(request, context).await
+                    provider.run_turn(request.clone(), context).await
                 })
                 .catch_unwind();
-                switchy::unsync::select! {
-                    biased;
-                    () = state.cancellation.cancelled() => state.finish_cancelled(),
-                    result = execution => match result {
-                        Ok(Ok(outcome)) => state.finish(outcome.stop_reason()),
-                        Ok(Err(error)) => state.finish_error(error),
-                        // The worker guard publishes the normalized failure and release
-                        // acknowledgment; no panic payload crosses the provider boundary.
-                        Err(_) => {},
-                    },
+                if let Some(capture) = capture {
+                    capture.scope(execution).await
+                } else {
+                    execution.await
                 }
             };
-            switchy::unsync::task::spawn(async move {
-                if let Some(capture) = capture {
-                    capture.scope(worker_future).await;
-                } else {
-                    worker_future.await;
+            let mut execution = Some(Box::pin(execution));
+            loop {
+                for event in state.drain() {
+                    let stop_reason = match &event {
+                        ProviderTurnEvent::TurnFinished { stop_reason } => Some(*stop_reason),
+                        _ => None,
+                    };
+                    if !events.emit(event) {
+                        // The consumer abandoned the turn; stop the provider.
+                        return Ok(RunTurnResponse {
+                            stop_reason: Some(StopReason::Cancelled),
+                        });
+                    }
+                    if stop_reason.is_some() {
+                        return Ok(RunTurnResponse { stop_reason });
+                    }
                 }
-            });
-            acquisition.armed = false;
-            drop(acquisition);
-            Ok(StartTurnResponse { provider_turn_id })
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            let events = self
-                .turns
-                .lock()
-                .expect("in-process provider turn lock should not be poisoned")
-                .get(&request.provider_turn_id)
-                .ok_or_else(|| {
-                    crate::RuntimeError::ProviderInvocation(
-                        "in-process provider turn is unknown or released".into(),
-                    )
-                })?
-                .drain();
-            Ok(PollTurnEventsResponse { events })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        let state = self
-            .turns
-            .lock()
-            .expect("in-process provider turn lock should not be poisoned")
-            .get(&request.provider_turn_id)
-            .cloned();
-        if let Some(state) = state {
-            if let Some(capture) = &state.capture {
-                capture.emit(
-                    "provider",
-                    "cancellation_requested",
-                    serde_json::json!({}),
-                    false,
-                );
+                let Some(running) = execution.as_mut() else {
+                    // Every provider outcome queues a terminal event, so this is unreachable;
+                    // still end the turn explicitly rather than waiting forever.
+                    state.finish_cancelled();
+                    continue;
+                };
+                let wake = switchy::unsync::select! {
+                    biased;
+                    () = cancellation.cancelled() => InProcessTurnWake::Cancelled,
+                    () = state.queued.notified() => InProcessTurnWake::Queued,
+                    result = running => InProcessTurnWake::Provider(result),
+                };
+                match wake {
+                    InProcessTurnWake::Cancelled => {
+                        state.cancel_requested();
+                        execution = None;
+                    }
+                    InProcessTurnWake::Queued => {}
+                    InProcessTurnWake::Provider(result) => {
+                        execution = None;
+                        state.finish_outcome(result);
+                    }
+                }
             }
-            state.finish_cancelled();
-            state.cancellation.cancel();
-        }
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        let state = self
-            .turns
-            .lock()
-            .expect("in-process provider turn lock should not be poisoned")
-            .get(&request.provider_turn_id)
-            .cloned();
-        if let Some(state) = &state {
-            state.finish_cancelled();
-            state.cancellation.cancel();
-        }
-        Box::pin(async move {
-            if let Some(state) = state {
-                state.released.cancelled().await;
-                self.turns
-                    .lock()
-                    .expect("in-process provider turn lock should not be poisoned")
-                    .remove(&request.provider_turn_id);
-            }
-            Ok(AckResponse::default())
         })
-    }
-}
-
-impl<P> Drop for InProcessModelProviderAdapter<P> {
-    fn drop(&mut self) {
-        let turns = std::mem::take(
-            &mut *self
-                .turns
-                .lock()
-                .expect("in-process provider turn lock should not be poisoned"),
-        );
-        for turn in turns.into_values() {
-            turn.finish_cancelled();
-            turn.cancellation.cancel();
-        }
     }
 }
 
@@ -525,9 +344,8 @@ struct InProcessTurnState {
     capacity: usize,
     byte_limit: usize,
     events: Mutex<VecDeque<ProviderTurnEvent>>,
+    queued: Notify,
     cancellation: CancellationToken,
-    released: CancellationToken,
-    abandoned: AtomicBool,
     terminal: AtomicBool,
     capture: Option<bcode_xray::CaptureContext>,
 }
@@ -662,50 +480,60 @@ impl std::io::Write for EventSizeBudget {
     }
 }
 
-struct RegisteredWorker {
-    worker: Option<InProcessWorkerGuard>,
-    turns: Arc<Mutex<BTreeMap<String, Arc<InProcessTurnState>>>>,
-    id: String,
-    state: Arc<InProcessTurnState>,
-}
-
-impl Drop for RegisteredWorker {
-    fn drop(&mut self) {
-        // Release must precede registry removal: shutdown never loses sight of
-        // work that has not yet relinquished its provider future.
-        drop(self.worker.take());
-        if self.state.abandoned.load(Ordering::Acquire) {
-            self.turns.lock().expect("turn registry").remove(&self.id);
-        }
-    }
-}
-
-struct InProcessWorkerGuard(Arc<InProcessTurnState>);
-
-impl Drop for InProcessWorkerGuard {
-    fn drop(&mut self) {
-        self.0.finish_error(in_process_provider_error(
-            "in_process_worker_stopped",
-            ProviderErrorCategory::ProviderInternal,
-            "in-process provider worker stopped before completing its turn",
-        ));
-        self.0.cancellation.cancel();
-        self.0.released.cancel();
-        if let Some(capture) = &self.0.capture {
-            capture.emit("provider", "worker_released", serde_json::json!({}), false);
-        }
-    }
-}
-
 impl InProcessTurnState {
+    fn observe_request_started(&self, request: &ModelTurnRequest) {
+        if let Some(capture) = &self.capture {
+            capture.emit(
+                "provider",
+                "request_started",
+                serde_json::json!({
+                    "message_count": request.messages.len(),
+                    "tool_count": request.tools.len(),
+                    "surface": "in_process",
+                }),
+                false,
+            );
+        }
+    }
+
+    /// Terminalize the turn because the runtime cancelled it, and cancel the provider context.
+    fn cancel_requested(&self) {
+        if let Some(capture) = &self.capture {
+            capture.emit(
+                "provider",
+                "cancellation_requested",
+                serde_json::json!({}),
+                false,
+            );
+        }
+        self.finish_cancelled();
+        self.cancellation.cancel();
+    }
+
+    /// Terminalize the turn from the provider future's outcome.
+    fn finish_outcome(
+        &self,
+        result: std::thread::Result<Result<InProcessProviderOutcome, ProviderError>>,
+    ) {
+        match result {
+            Ok(Ok(outcome)) => self.finish(outcome.stop_reason()),
+            Ok(Err(error)) => self.finish_error(error),
+            // No panic payload crosses the provider boundary.
+            Err(_) => self.finish_error(in_process_provider_error(
+                "in_process_worker_stopped",
+                ProviderErrorCategory::ProviderInternal,
+                "in-process provider worker stopped before completing its turn",
+            )),
+        }
+    }
+
     fn new() -> Self {
         Self {
             capacity: 1024,
             byte_limit: 1024 * 1024,
             events: Mutex::new(VecDeque::new()),
+            queued: Notify::new(),
             cancellation: CancellationToken::new(),
-            released: CancellationToken::new(),
-            abandoned: AtomicBool::new(false),
             terminal: AtomicBool::new(false),
             capture: None,
         }
@@ -812,12 +640,14 @@ impl InProcessTurnState {
                 ]);
             }
             drop(events);
+            self.queued.notify_one();
             self.cancellation.cancel();
             return Err(InProcessProviderEmitError::BufferFull);
         }
         self.observe(&event);
         events.push_back(event);
         drop(events);
+        self.queued.notify_one();
         Ok(())
     }
 
@@ -845,6 +675,8 @@ impl InProcessTurnState {
                 self.observe(event);
             }
             events.extend(terminal_events);
+            drop(events);
+            self.queued.notify_one();
         }
     }
 
@@ -919,6 +751,7 @@ mod tests {
     use super::*;
     use crate::{AgentRuntime, AgentTurnRequest, RuntimeError};
     use bcode_model::{TokenUsage, ToolCall};
+    use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
     #[derive(Debug)]
@@ -966,7 +799,6 @@ mod tests {
         };
         assert!(matches!(*error, RuntimeError::Provider { code, .. }
             if code == "in_process_buffer_full"));
-        assert!(provider.turns.lock().expect("turn registry").is_empty());
     }
 
     #[tokio::test]
@@ -982,204 +814,354 @@ mod tests {
             if code == "in_process_admission_closed" && !error.retryable));
     }
 
-    #[tokio::test]
-    async fn abandoned_turn_remains_owned_until_shutdown_acknowledgment() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let state = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
-            .lock()
-            .unwrap()
-            .insert("abandoned".into(), state.clone());
-        drop(provider.turn_cleanup_handle(None, "abandoned"));
-        assert!(state.cancellation.is_cancelled());
-        assert_eq!(provider.turns.lock().unwrap().len(), 1);
-        assert!(provider.shutdown(Duration::from_millis(1)).await.is_err());
-        state.released.cancel();
-        provider.shutdown(Duration::from_secs(1)).await.unwrap();
-        assert!(provider.turns.lock().unwrap().is_empty());
+    /// Drive one adapter turn directly, collecting every pushed event.
+    async fn drive_turn<P: InProcessModelProvider>(
+        adapter: &mut InProcessModelProviderAdapter<P>,
+        cancellation: CancellationToken,
+    ) -> (crate::Result<RunTurnResponse>, Vec<ProviderTurnEvent>) {
+        let request = model_request("direct");
+        let (sink, mut receiver) = ProviderTurnEventSink::channel();
+        let result = adapter.run_turn(None, &request, sink, cancellation).await;
+        let mut events = Vec::new();
+        while let Some(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        (result, events)
     }
 
     #[tokio::test]
-    async fn shutdown_timeout_retains_ownership_and_retry_drains() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let state = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
-            .lock()
-            .unwrap()
-            .insert("held".into(), state.clone());
-        drop(provider.shutdown(Duration::from_secs(1)));
-        assert!(provider.closed);
-        assert!(state.cancellation.is_cancelled());
-        assert!(provider.shutdown(Duration::from_millis(1)).await.is_err());
-        assert_eq!(provider.turns.lock().unwrap().len(), 1);
-        state.released.cancel();
-        provider.shutdown(Duration::from_secs(1)).await.unwrap();
-        assert!(provider.turns.lock().unwrap().is_empty());
-        provider.shutdown(Duration::from_secs(1)).await.unwrap();
-        assert!(
-            AgentRuntime::new()
-                .run_text_turn(&mut provider, AgentTurnRequest::new("model", "rejected"),)
-                .await
-                .is_err()
-        );
+    async fn run_turn_pushes_ordered_events_and_returns_stop_reason() {
+        let mut adapter = InProcessModelProviderAdapter::new(EchoProvider);
+        let (result, events) = drive_turn(&mut adapter, CancellationToken::new()).await;
+        assert_eq!(result.expect("turn").stop_reason, Some(StopReason::EndTurn));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ProviderTurnEvent::TurnStarted,
+                ProviderTurnEvent::TextDelta { .. },
+                ProviderTurnEvent::Usage { .. },
+                ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::EndTurn
+                }
+            ]
+        ));
     }
 
     #[tokio::test]
-    async fn boxed_provider_shutdown_wait_delegates_and_closes_before_polling() {
+    async fn shutdown_closes_admission_on_call() {
         let mut provider: Box<dyn ModelProviderInvoker> =
             Box::new(InProcessModelProviderAdapter::new(EchoProvider));
         drop(provider.shutdown_wait());
         let request = model_request("closed");
-        assert!(provider.start_turn(None, &request).await.is_err());
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        assert!(
+            provider
+                .run_turn(None, &request, sink, CancellationToken::new())
+                .await
+                .is_err()
+        );
         provider.shutdown_wait().await.unwrap();
-        provider.shutdown_wait().await.unwrap();
-        drop(provider);
+        provider.shutdown(Duration::ZERO).await.unwrap();
     }
 
     #[test]
-    fn shutdown_wait_requires_every_worker_release() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let first = Arc::new(InProcessTurnState::new());
-        let second = Arc::new(InProcessTurnState::new());
-        provider.turns.lock().unwrap().extend([
-            ("a".into(), Arc::clone(&first)),
-            ("b".into(), Arc::clone(&second)),
-        ]);
-        {
-            let mut wait = provider.shutdown_wait();
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(first.cancellation.is_cancelled());
-            assert!(second.cancellation.is_cancelled());
-            assert!(wait.as_mut().poll(&mut context).is_pending());
-            first.released.cancel();
-            assert!(wait.as_mut().poll(&mut context).is_pending());
+    fn turn_guard_cancels_retained_context_and_terminalizes_once() {
+        let state = Arc::new(InProcessTurnState::new());
+        let cancellation = state.cancellation.clone();
+        drop(InProcessTurnGuard(Arc::clone(&state)));
+        assert!(cancellation.is_cancelled());
+        assert!(matches!(
+            state.drain().as_slice(),
+            [
+                ProviderTurnEvent::Cancelled,
+                ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::Cancelled
+                }
+            ]
+        ));
+        drop(InProcessTurnGuard(Arc::clone(&state)));
+        assert_eq!(state.drain(), [] as [ProviderTurnEvent; 0]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_turn_drops_provider_future_resource() {
+        let started = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
+            started: Arc::clone(&started),
+            released: Arc::clone(&released),
+        });
+        let cancellation = CancellationToken::new();
+        let request = model_request("resource");
+        let (sink, mut receiver) = ProviderTurnEventSink::channel();
+        let mut turn = adapter.run_turn(None, &request, sink, cancellation.clone());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    result = &mut turn => panic!("pending provider completed: {result:?}"),
+                    () = tokio::task::yield_now() => {
+                        if started.load(Ordering::Acquire) { break; }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("provider acquired resource");
+        assert!(!released.load(Ordering::Acquire));
+        cancellation.cancel();
+        let response = turn.await.expect("cancelled turn");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        assert!(released.load(Ordering::Acquire));
+        let mut events = Vec::new();
+        while let Some(event) = receiver.try_recv() {
+            events.push(event);
         }
-        assert_eq!(provider.turns.lock().unwrap().len(), 1);
-        assert!(provider.turns.lock().unwrap().contains_key("b"));
-        second.released.cancel();
-        {
-            let mut wait = provider.shutdown_wait();
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(matches!(
-                wait.as_mut().poll(&mut context),
-                std::task::Poll::Ready(Ok(()))
-            ));
-        }
-        assert!(provider.turns.lock().unwrap().is_empty());
-        drop(provider);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ProviderTurnEvent::TurnStarted,
+                ProviderTurnEvent::Cancelled,
+                ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::Cancelled
+                }
+            ]
+        ));
+    }
+
+    #[tokio::test]
+    async fn abandoning_runtime_generation_releases_running_provider_resource() {
+        let started = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
+            started: started.clone(),
+            released: released.clone(),
+        });
+        let runtime = AgentRuntime::new();
+        let mut generation = Box::pin(
+            runtime.run_text_turn(&mut adapter, AgentTurnRequest::new("model", "abandon")),
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                tokio::select! {
+                    result = &mut generation => panic!("pending provider completed: {result:?}"),
+                    () = tokio::task::yield_now() => {
+                        if started.load(Ordering::Acquire) { break; }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("provider acquired resource");
+        assert!(!released.load(Ordering::Acquire));
+        drop(generation);
+        assert!(released.load(Ordering::Acquire));
+        assert!(runtime.active_turn_generation().is_none());
+        adapter.shutdown(Duration::from_secs(1)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn consumer_abandonment_stops_the_provider() {
+        let started = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
+            started: Arc::clone(&started),
+            released: Arc::clone(&released),
+        });
+        let request = model_request("abandoned consumer");
+        let (sink, receiver) = ProviderTurnEventSink::channel();
+        drop(receiver);
+        let response = adapter
+            .run_turn(None, &request, sink, CancellationToken::new())
+            .await
+            .expect("abandoned turn");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        assert!(!started.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_poll_skips_provider_invocation() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut adapter = InProcessModelProviderAdapter::new(CountInvocations(calls.clone()));
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let (result, events) = drive_turn(&mut adapter, cancellation).await;
+        assert_eq!(
+            result.expect("cancelled turn").stop_reason,
+            Some(StopReason::Cancelled)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            events.last(),
+            Some(ProviderTurnEvent::TurnFinished {
+                stop_reason: StopReason::Cancelled
+            })
+        ));
     }
 
     #[test]
-    fn shutdown_cancellation_wakes_outside_registry_lock() {
-        struct RegistryWake(Arc<Mutex<BTreeMap<String, Arc<InProcessTurnState>>>>);
-        impl std::task::Wake for RegistryWake {
-            fn wake(self: Arc<Self>) {
-                let mut turns = self
-                    .0
-                    .try_lock()
-                    .expect("registry held during cancellation wake");
-                let state = turns.remove("held").expect("woken turn remains owned");
-                drop(turns);
-                state.released.cancel();
+    fn unpolled_turn_does_not_invoke_provider() {
+        // No async executor is installed: constructing a future must not run provider work.
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut adapter = InProcessModelProviderAdapter::new(CountInvocations(calls.clone()));
+        let request = model_request("unpolled");
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        drop(adapter.run_turn(None, &request, sink, CancellationToken::new()));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn runtime_timeout_cancels_custom_provider() {
+        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
+        let mut request = AgentTurnRequest::new("model", "wait");
+        request.timeout = Duration::from_millis(10);
+        let runtime = AgentRuntime::new();
+        let error = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.run_text_turn(&mut provider, request),
+        )
+        .await
+        .expect("turn deadline must interrupt the blocked provider")
+        .expect_err("blocking provider must time out");
+        assert!(matches!(error, RuntimeError::Timeout { .. }));
+        assert!(runtime.active_turn_generation().is_none());
+    }
+
+    #[tokio::test]
+    async fn request_cancellation_interrupts_blocked_provider() {
+        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
+        let mut request = AgentTurnRequest::new("model", "cancel while waiting");
+        request.timeout = Duration::from_mins(2);
+        let cancellation = request.cancellation.clone();
+        let runtime = AgentRuntime::new();
+        let mut generation = Box::pin(runtime.run_text_turn(&mut provider, request));
+        std::future::poll_fn(|context| {
+            assert!(generation.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancellation.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), generation)
+            .await
+            .expect("request cancellation must interrupt the blocked provider")
+            .expect_err("cancelled request");
+        assert!(matches!(error, RuntimeError::Cancelled));
+        assert!(runtime.active_turn_generation().is_none());
+    }
+
+    #[tokio::test]
+    async fn scope_cancellation_interrupts_blocked_provider() {
+        struct Sink;
+        impl crate::TurnEventSink for Sink {
+            fn emit(&self, _event: crate::ScopedTurnEvent) -> bool {
+                true
             }
         }
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let state = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
-            .lock()
-            .unwrap()
-            .insert("held".into(), Arc::clone(&state));
-        let later = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
-            .lock()
-            .unwrap()
-            .insert("later".into(), Arc::clone(&later));
-        let waker = std::task::Waker::from(Arc::new(RegistryWake(Arc::clone(&provider.turns))));
-        let mut cancelled = Box::pin(state.cancellation.cancelled());
-        let mut context = std::task::Context::from_waker(&waker);
-        assert!(cancelled.as_mut().poll(&mut context).is_pending());
-        drop(provider.shutdown_wait());
-        assert!(cancelled.as_mut().poll(&mut context).is_ready());
-        assert!(state.released.is_cancelled());
-        assert!(later.cancellation.is_cancelled());
-        assert_eq!(provider.turns.lock().unwrap().len(), 1);
-        later.released.cancel();
-        {
-            let mut wait = provider.shutdown_wait();
-            assert!(matches!(
-                wait.as_mut().poll(&mut context),
-                std::task::Poll::Ready(Ok(()))
-            ));
-        }
-        drop(provider);
+        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
+        let mut request = AgentTurnRequest::new("model", "scope cancellation");
+        request.timeout = Duration::from_mins(2);
+        let runtime = AgentRuntime::new();
+        let scope = runtime.begin_turn_scope(
+            "scoped wait",
+            Arc::new(Sink),
+            crate::InvocationCapabilities::default(),
+        );
+        let mut generation =
+            Box::pin(runtime.run_text_turn_in_scope(&mut provider, &request, &scope));
+        std::future::poll_fn(|context| {
+            assert!(generation.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(runtime.cancel_turn_scope(&scope));
+        let error = tokio::time::timeout(Duration::from_secs(2), generation)
+            .await
+            .expect("scope cancellation interrupts the blocked provider")
+            .expect_err("cancelled scope");
+        assert!(matches!(error, RuntimeError::Cancelled));
+        assert!(!request.cancellation.is_cancelled());
     }
 
-    #[test]
-    fn shutdown_wait_is_woken_by_worker_release() {
-        struct ReleaseWake(std::sync::atomic::AtomicUsize);
-        impl std::task::Wake for ReleaseWake {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
+    #[tokio::test]
+    async fn superseded_turn_releases_provider_without_releasing_new_scope() {
+        struct Sink;
+        impl crate::TurnEventSink for Sink {
+            fn emit(&self, _event: crate::ScopedTurnEvent) -> bool {
+                true
             }
         }
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let state = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
-            .lock()
-            .unwrap()
-            .insert("held".into(), Arc::clone(&state));
-        let wake = Arc::new(ReleaseWake(std::sync::atomic::AtomicUsize::new(0)));
-        let waker = std::task::Waker::from(Arc::clone(&wake));
-        {
-            let mut wait = provider.shutdown_wait();
-            let mut context = std::task::Context::from_waker(&waker);
-            assert!(wait.as_mut().poll(&mut context).is_pending());
-            assert_eq!(wake.0.load(Ordering::SeqCst), 0);
-            state.released.cancel();
-            assert!(wake.0.load(Ordering::SeqCst) > 0);
-            assert!(matches!(
-                wait.as_mut().poll(&mut context),
-                std::task::Poll::Ready(Ok(()))
-            ));
-        }
-        assert!(provider.turns.lock().unwrap().is_empty());
-        drop(provider);
+        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
+        let mut request = AgentTurnRequest::new("model", "superseded");
+        request.timeout = Duration::from_mins(2);
+        let runtime = AgentRuntime::new();
+        let mut generation = Box::pin(runtime.run_text_turn(&mut provider, request));
+        std::future::poll_fn(|context| {
+            assert!(generation.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let replacement = runtime.begin_turn_scope(
+            "replacement",
+            Arc::new(Sink),
+            crate::InvocationCapabilities::default(),
+        );
+        let active = runtime.active_turn_generation();
+        let error = tokio::time::timeout(Duration::from_secs(2), generation)
+            .await
+            .expect("superseding scope interrupts the blocked provider")
+            .expect_err("superseded turn");
+        assert!(matches!(error, RuntimeError::Cancelled));
+        assert!(replacement.accepts_work());
+        assert_eq!(runtime.active_turn_generation(), active);
+        assert!(runtime.cancel_turn_scope(&replacement));
     }
 
-    #[test]
-    fn shutdown_wait_needs_no_runtime_and_retains_abandoned_work() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let state = Arc::new(InProcessTurnState::new());
-        provider
-            .turns
+    #[derive(Debug, Default)]
+    struct RetainingProvider {
+        retained: Mutex<Option<InProcessProviderContext>>,
+    }
+
+    impl InProcessModelProvider for RetainingProvider {
+        fn run_turn(
+            &self,
+            _request: ModelTurnRequest,
+            context: InProcessProviderContext,
+        ) -> InProcessProviderFuture<'_> {
+            *self.retained.lock().expect("retained context") = Some(context.clone());
+            Box::pin(async move {
+                context.cancellation().cancelled().await;
+                Ok(InProcessProviderOutcome::EndTurn)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ended_turn_rejects_retained_event_sink_and_cancels_context() {
+        let mut adapter = InProcessModelProviderAdapter::new(RetainingProvider::default());
+        let cancellation = CancellationToken::new();
+        let request = model_request("retained");
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        let mut turn = adapter.run_turn(None, &request, sink, cancellation.clone());
+        std::future::poll_fn(|context| {
+            assert!(turn.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancellation.cancel();
+        turn.await.expect("cancelled turn");
+        let retained = adapter
+            .provider
+            .retained
             .lock()
-            .unwrap()
-            .insert("held".into(), state.clone());
-        drop(provider.shutdown_wait());
-        assert!(provider.closed);
-        assert!(state.cancellation.is_cancelled());
-        {
-            let mut wait = provider.shutdown_wait();
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(wait.as_mut().poll(&mut context).is_pending());
-        }
-        assert_eq!(provider.turns.lock().unwrap().len(), 1);
-        state.released.cancel();
-        {
-            let mut wait = provider.shutdown_wait();
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(matches!(
-                wait.as_mut().poll(&mut context),
-                std::task::Poll::Ready(Ok(()))
-            ));
-        }
-        assert!(provider.turns.lock().unwrap().is_empty());
-        drop(provider);
+            .expect("retained context")
+            .take()
+            .expect("provider retained its context");
+        assert!(retained.cancellation().is_cancelled());
+        assert_eq!(
+            retained.events().emit(ProviderTurnEvent::TextDelta {
+                text: "late".into()
+            }),
+            Err(InProcessProviderEmitError::TurnFinished)
+        );
     }
 
     #[test]
@@ -1288,208 +1270,6 @@ mod tests {
             })
         ));
         assert!(state.cancellation.is_cancelled());
-    }
-
-    #[tokio::test]
-    async fn abandoned_finish_retains_state_until_worker_release() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        let started = provider
-            .start_turn(None, &model_request("finish ownership"))
-            .await
-            .expect("start");
-        let request = FinishTurnRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        let state =
-            provider.turns.lock().expect("turn registry")[&request.provider_turn_id].clone();
-        // The current-thread executor has not polled the spawned worker yet.
-        let mut finish = provider.finish_turn(None, &request);
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        assert!(finish.as_mut().poll(&mut context).is_pending());
-        drop(finish);
-        assert!(state.cancellation.is_cancelled());
-        assert!(!state.released.is_cancelled());
-        assert!(
-            provider
-                .turns
-                .lock()
-                .expect("turn registry")
-                .contains_key(&request.provider_turn_id)
-        );
-        provider
-            .finish_turn(None, &request)
-            .await
-            .expect("resume finish");
-        assert!(state.released.is_cancelled());
-        assert!(provider.turns.lock().expect("turn registry").is_empty());
-    }
-
-    #[test]
-    fn failed_worker_spawn_releases_partial_turn_acquisition() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        for _ in 0..2 {
-            let request = model_request("no executor");
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut start = provider.start_turn(None, &request);
-                let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-                let _ = start.as_mut().poll(&mut context);
-            }));
-            assert!(result.is_err(), "native spawning requires an executor");
-            assert!(provider.turns.lock().expect("turn registry").is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn exhausted_turn_ids_fail_before_registering_work() {
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        provider.next_turn.store(u64::MAX - 1, Ordering::Relaxed);
-        let started = provider
-            .start_turn(None, &model_request("last-valid"))
-            .await
-            .expect("last available ID starts a turn");
-        assert_eq!(
-            started.provider_turn_id,
-            format!("in-process-turn-{}", u64::MAX)
-        );
-        let state =
-            provider.turns.lock().expect("turn registry")[&started.provider_turn_id].clone();
-        for _ in 0..2 {
-            let error = provider
-                .start_turn(None, &model_request("exhausted"))
-                .await
-                .expect_err("ID exhaustion must reject start");
-            assert!(matches!(error, RuntimeError::ProviderInvocation(message)
-                if message == "in-process provider turn ID space exhausted"));
-            let turns = provider.turns.lock().expect("turn registry");
-            assert_eq!(turns.len(), 1);
-            assert!(Arc::ptr_eq(&turns[&started.provider_turn_id], &state));
-            drop(turns);
-            assert_eq!(provider.next_turn.load(Ordering::Relaxed), u64::MAX);
-        }
-        provider
-            .finish_turn(
-                None,
-                &FinishTurnRequest {
-                    provider_turn_id: started.provider_turn_id,
-                },
-            )
-            .await
-            .expect("last valid turn remains releasable");
-        assert!(provider.turns.lock().expect("turn registry").is_empty());
-    }
-
-    #[tokio::test]
-    async fn exhausted_provider_start_releases_runtime_scope() {
-        let runtime = AgentRuntime::new();
-        let mut provider = InProcessModelProviderAdapter::new(EchoProvider);
-        provider.next_turn.store(u64::MAX, Ordering::Relaxed);
-        for _ in 0..2 {
-            let error = runtime
-                .run_text_turn(&mut provider, AgentTurnRequest::new("model", "exhausted"))
-                .await
-                .expect_err("exhausted provider rejects runtime turn");
-            assert!(matches!(error, RuntimeError::ProviderInvocation(message)
-                if message == "in-process provider turn ID space exhausted"));
-            assert!(runtime.active_turn_generation().is_none());
-            assert!(provider.turns.lock().expect("turn registry").is_empty());
-        }
-        let mut replacement = InProcessModelProviderAdapter::new(EchoProvider);
-        let response = runtime
-            .run_text_turn(&mut replacement, AgentTurnRequest::new("model", "recovery"))
-            .await
-            .expect("runtime remains usable after rejected start");
-        assert_eq!(response.text, "hello from custom provider");
-        assert!(runtime.active_turn_generation().is_none());
-        assert!(replacement.turns.lock().expect("turn registry").is_empty());
-    }
-
-    #[tokio::test]
-    async fn exhausted_provider_stream_emits_one_error_and_closes() {
-        let runtime = AgentRuntime::new();
-        let provider = InProcessModelProviderAdapter::new(EchoProvider);
-        provider.next_turn.store(u64::MAX, Ordering::Relaxed);
-        let turns = Arc::clone(&provider.turns);
-        let mut stream = runtime
-            .run_streaming_text_turn(provider, AgentTurnRequest::new("model", "exhausted stream"));
-        let item = tokio::time::timeout(Duration::from_secs(2), stream.next())
-            .await
-            .expect("stream reports failure promptly")
-            .expect("terminal error");
-        assert!(matches!(item,
-            crate::AgentRuntimeStreamItem::Error(RuntimeError::ProviderInvocation(message))
-            if message == "in-process provider turn ID space exhausted"));
-        assert!(
-            tokio::time::timeout(Duration::from_secs(2), stream.next())
-                .await
-                .expect("stream closes promptly")
-                .is_none()
-        );
-        assert!(runtime.active_turn_generation().is_none());
-        assert!(turns.lock().expect("turn registry").is_empty());
-    }
-
-    #[tokio::test]
-    async fn closed_scope_cancellation_disposition_releases_acquired_adapter_turn() {
-        let runtime = AgentRuntime::new();
-        let scope = runtime.begin_turn_scope(
-            "closed-adapter",
-            Arc::new(crate::RuntimeStreamEventSink::default()),
-            crate::InvocationCapabilities::default(),
-        );
-        let polled = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
-            started: polled.clone(),
-            released: released.clone(),
-        });
-        let started = adapter
-            .start_turn(None, &model_request("acquired"))
-            .await
-            .expect("acquire provider turn");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !polled.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider resource acquired before scope cancellation");
-        assert!(!released.load(Ordering::Acquire));
-        assert_eq!(adapter.turns.lock().expect("registry").len(), 1);
-        assert!(runtime.cancel_turn_scope(&scope));
-        let cancel = CancelTurnRequest {
-            provider_turn_id: started.provider_turn_id.clone(),
-        };
-        let finish = FinishTurnRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        let mut events = Vec::new();
-        let result = crate::apply_provider_event_disposition(
-            &mut adapter,
-            &crate::ProviderEventContext {
-                provider_plugin_id: None,
-                cancel_request: &cancel,
-                finish_request: &finish,
-                scope: &scope,
-                start: crate::instant_now(),
-            },
-            crate::EventDisposition::Cancelled(crate::AgentRuntimeEvent::Cancelled),
-            &mut String::new(),
-            &mut None,
-            &mut events,
-        )
-        .await;
-        assert!(matches!(result, Err(RuntimeError::Cancelled)));
-        assert_eq!(events, [] as [crate::AgentRuntimeEvent; 0]);
-        assert!(adapter.turns.lock().expect("registry").is_empty());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !released.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("closed-scope disposition releases the running provider resource");
-        assert!(scope.control().mark_cancelled());
-        assert!(runtime.turns.release_terminal_turn(&scope));
     }
 
     #[tokio::test]
@@ -1615,22 +1395,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn abandoned_worker_cancels_retained_context_and_terminalizes_once() {
-        let state = Arc::new(InProcessTurnState::new());
-        let cancellation = state.cancellation.clone();
-        drop(InProcessWorkerGuard(state.clone()));
-        assert!(cancellation.is_cancelled());
-        let events = state.drain();
-        assert!(
-            matches!(events.as_slice(), [ProviderTurnEvent::Error { error },
-            ProviderTurnEvent::TurnFinished { stop_reason: StopReason::Error }]
-            if error.code == "in_process_worker_stopped" && !error.retryable)
-        );
-        drop(InProcessWorkerGuard(state.clone()));
-        assert_eq!(state.drain(), [] as [bcode_model::ProviderTurnEvent; 0]);
-    }
-
     #[derive(Debug)]
     struct ResourceProvider {
         started: Arc<AtomicBool>,
@@ -1657,218 +1421,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn cancelling_polled_worker_drops_provider_future_resource() {
-        let started = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
-            started: started.clone(),
-            released: released.clone(),
-        });
-        let turn = adapter
-            .start_turn(None, &model_request("resource"))
-            .await
-            .expect("start");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !started.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider polled");
-        assert!(!released.load(Ordering::Acquire));
-        adapter
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: turn.provider_turn_id.clone(),
-                },
-            )
-            .await
-            .expect("cancel");
-        adapter
-            .finish_turn(
-                None,
-                &FinishTurnRequest {
-                    provider_turn_id: turn.provider_turn_id,
-                },
-            )
-            .await
-            .expect("finish");
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !released.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider future resource released");
-        assert!(adapter.turns.lock().expect("turns").is_empty());
-    }
-
-    #[tokio::test]
-    async fn shutdown_wait_releases_all_running_provider_resources() {
-        struct Resources {
-            started: std::sync::atomic::AtomicUsize,
-            released: Arc<std::sync::atomic::AtomicUsize>,
-        }
-        struct ResourceCount(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for ResourceCount {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::Release);
-            }
-        }
-        impl InProcessModelProvider for Resources {
-            fn run_turn(
-                &self,
-                _: ModelTurnRequest,
-                _: InProcessProviderContext,
-            ) -> InProcessProviderFuture<'_> {
-                Box::pin(async move {
-                    let _resource = ResourceCount(Arc::clone(&self.released));
-                    self.started.fetch_add(1, Ordering::Release);
-                    std::future::pending().await
-                })
-            }
-        }
-        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut adapter = InProcessModelProviderAdapter::new(Resources {
-            started: std::sync::atomic::AtomicUsize::new(0),
-            released: Arc::clone(&released),
-        });
-        for _ in 0..2 {
-            adapter
-                .start_turn(None, &model_request("multiple resources"))
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while adapter.provider.started.load(Ordering::Acquire) != 2 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both provider workers started");
-        assert_eq!(released.load(Ordering::Acquire), 0);
-        tokio::time::timeout(Duration::from_secs(2), adapter.shutdown_wait())
-            .await
-            .expect("all workers released")
-            .unwrap();
-        assert_eq!(released.load(Ordering::Acquire), 2);
-        assert!(adapter.turns.lock().unwrap().is_empty());
-        adapter.shutdown_wait().await.unwrap();
-        drop(adapter);
-        assert_eq!(released.load(Ordering::Acquire), 2);
-    }
-
-    #[tokio::test]
-    async fn shutdown_wait_acknowledges_running_provider_resource_release() {
-        let started = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
-            started: Arc::clone(&started),
-            released: Arc::clone(&released),
-        });
-        adapter
-            .start_turn(None, &model_request("shutdown resource"))
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !started.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider acquired resource");
-        assert!(!released.load(Ordering::Acquire));
-        {
-            let invoker: &mut dyn ModelProviderInvoker = &mut adapter;
-            tokio::time::timeout(Duration::from_secs(2), invoker.shutdown_wait())
-                .await
-                .expect("shutdown completed")
-                .unwrap();
-        }
-        assert!(released.load(Ordering::Acquire));
-        assert!(adapter.turns.lock().unwrap().is_empty());
-        assert!(
-            adapter
-                .start_turn(None, &model_request("closed"))
-                .await
-                .is_err()
-        );
-        drop(adapter);
-    }
-
-    #[tokio::test]
-    async fn abandoning_borrowed_generation_releases_running_provider_resource() {
-        let started = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
-            started: started.clone(),
-            released: released.clone(),
-        });
-        let runtime = AgentRuntime::new();
-        let mut generation = Box::pin(
-            runtime.run_text_turn(&mut adapter, AgentTurnRequest::new("model", "abandon")),
-        );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                tokio::select! {
-                    result = &mut generation => panic!("pending provider completed: {result:?}"),
-                    () = tokio::task::yield_now() => {
-                        if started.load(Ordering::Acquire) { break; }
-                    }
-                }
-            }
-        })
-        .await
-        .expect("provider acquired resource");
-        assert!(!released.load(Ordering::Acquire));
-        drop(generation);
-        assert_eq!(adapter.turns.lock().expect("registry").len(), 1);
-        assert!(runtime.active_turn_generation().is_none());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !released.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("abandoned provider resource released while adapter remains alive");
-        adapter.shutdown(Duration::from_secs(1)).await.unwrap();
-        assert!(adapter.turns.lock().expect("registry").is_empty());
-    }
-
-    #[tokio::test]
-    async fn dropping_adapter_releases_polled_provider_future_resource() {
-        let started = Arc::new(AtomicBool::new(false));
-        let released = Arc::new(AtomicBool::new(false));
-        let mut adapter = InProcessModelProviderAdapter::new(ResourceProvider {
-            started: started.clone(),
-            released: released.clone(),
-        });
-        adapter
-            .start_turn(None, &model_request("drop resource"))
-            .await
-            .expect("start");
-        let turns = adapter.turns.clone();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !started.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider polled");
-        assert!(!released.load(Ordering::Acquire));
-        drop(adapter);
-        assert!(turns.lock().expect("turns").is_empty());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !released.load(Ordering::Acquire) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("adapter drop releases provider future resource");
-    }
-
     #[derive(Debug)]
     struct PanickingProvider;
 
@@ -1892,7 +1444,6 @@ mod tests {
         assert!(matches!(error, RuntimeError::Provider { code, message, .. }
             if code == "in_process_worker_stopped"
             && message == "in-process provider worker stopped before completing its turn"));
-        assert!(adapter.turns.lock().expect("turns").is_empty());
     }
 
     #[derive(Debug)]
@@ -1907,385 +1458,6 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Box::pin(async { Ok(InProcessProviderOutcome::EndTurn) })
         }
-    }
-
-    #[tokio::test]
-    async fn cancellation_before_worker_poll_skips_provider_invocation() {
-        let calls = Arc::new(AtomicU64::new(0));
-        let mut adapter = InProcessModelProviderAdapter::new(CountInvocations(calls.clone()));
-        let started = adapter
-            .start_turn(None, &model_request("cancel-before-poll"))
-            .await
-            .expect("start");
-        adapter
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: started.provider_turn_id,
-                },
-            )
-            .await
-            .expect("cancel");
-        // Current-thread executor cannot poll the spawned worker before this yield.
-        tokio::task::yield_now().await;
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn cancellation_wakes_outside_turn_map_lock() {
-        struct CheckWake(Box<dyn Fn() + Send + Sync>);
-        impl std::task::Wake for CheckWake {
-            fn wake(self: Arc<Self>) {
-                (self.0)();
-            }
-        }
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let started = adapter
-            .start_turn(None, &model_request("wake"))
-            .await
-            .expect("start");
-        let turns = adapter.turns.clone();
-        let token = turns
-            .lock()
-            .expect("turns")
-            .get(&started.provider_turn_id)
-            .expect("active")
-            .cancellation
-            .clone();
-        let woke = Arc::new(AtomicBool::new(false));
-        let observed = woke.clone();
-        let waker = std::task::Waker::from(Arc::new(CheckWake(Box::new(move || {
-            assert!(turns.try_lock().is_ok(), "wake must not hold turn map lock");
-            observed.store(true, Ordering::Release);
-        }))));
-        let mut cancelled = Box::pin(token.cancelled());
-        assert!(
-            cancelled
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(&waker))
-                .is_pending()
-        );
-        adapter
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: started.provider_turn_id,
-                },
-            )
-            .await
-            .expect("cancel");
-        assert!(woke.load(Ordering::Acquire));
-    }
-
-    #[tokio::test]
-    async fn polling_unknown_or_released_turn_fails_explicitly() {
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let unknown = PollTurnEventsRequest {
-            provider_turn_id: "unknown".into(),
-        };
-        assert!(matches!(
-            adapter.poll_turn_events(None, &unknown).await,
-            Err(RuntimeError::ProviderInvocation(_))
-        ));
-        let started = adapter
-            .start_turn(None, &model_request("released"))
-            .await
-            .expect("start");
-        let finish = FinishTurnRequest {
-            provider_turn_id: started.provider_turn_id.clone(),
-        };
-        adapter.finish_turn(None, &finish).await.expect("finish");
-        adapter
-            .finish_turn(None, &finish)
-            .await
-            .expect("duplicate finish");
-        let released = PollTurnEventsRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        assert!(matches!(
-            adapter.poll_turn_events(None, &released).await,
-            Err(RuntimeError::ProviderInvocation(_))
-        ));
-    }
-
-    #[tokio::test]
-    async fn unpolled_poll_preserves_queued_events() {
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let started = adapter
-            .start_turn(None, &model_request("poll"))
-            .await
-            .expect("start");
-        let request = PollTurnEventsRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        drop(adapter.poll_turn_events(None, &request));
-        let response = adapter
-            .poll_turn_events(None, &request)
-            .await
-            .expect("poll");
-        assert_eq!(response.events, vec![ProviderTurnEvent::TurnStarted]);
-        assert_eq!(
-            adapter
-                .poll_turn_events(None, &request)
-                .await
-                .expect("second poll")
-                .events,
-            [] as [bcode_model::ProviderTurnEvent; 0]
-        );
-    }
-
-    #[test]
-    fn unpolled_start_does_not_allocate_or_spawn() {
-        // No async executor is installed: constructing a future must not spawn work.
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let request = model_request("unpolled");
-        let future = adapter.start_turn(None, &request);
-        drop(future);
-        assert!(adapter.turns.lock().expect("turns").is_empty());
-        assert_eq!(adapter.next_turn.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn runtime_timeout_cancels_and_finishes_custom_provider() {
-        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
-        let mut request = AgentTurnRequest::new("model", "wait");
-        request.timeout = Duration::from_millis(10);
-
-        let runtime = AgentRuntime::new().with_poll_interval(Duration::from_mins(1));
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            runtime.run_text_turn(&mut provider, request),
-        )
-        .await
-        .expect("turn deadline must interrupt the one-minute poll wait")
-        .expect_err("blocking provider must time out");
-
-        assert!(matches!(error, RuntimeError::Timeout { .. }));
-        assert!(
-            provider.turns.lock().expect("turns").is_empty(),
-            "finish_turn must release custom provider state"
-        );
-    }
-
-    #[tokio::test]
-    async fn request_cancellation_interrupts_long_poll_wait() {
-        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
-        let mut request = AgentTurnRequest::new("model", "cancel while waiting");
-        request.timeout = Duration::from_mins(2);
-        let cancellation = request.cancellation.clone();
-        let turns = provider.turns.clone();
-        let runtime = AgentRuntime::new().with_poll_interval(Duration::from_mins(1));
-        let mut generation = Box::pin(runtime.run_text_turn(&mut provider, request));
-        std::future::poll_fn(|context| {
-            assert!(generation.as_mut().poll(context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        {
-            let turns = turns.lock().expect("turns");
-            assert_eq!(turns.len(), 1, "provider started before cancellation");
-            let state = turns.values().next().expect("active provider turn").clone();
-            drop(turns);
-            assert!(state.events.lock().expect("events").is_empty());
-            assert!(!state.cancellation.is_cancelled());
-        }
-        cancellation.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(2), generation)
-            .await
-            .expect("request cancellation must interrupt the one-minute poll wait")
-            .expect_err("cancelled request");
-        assert!(matches!(error, RuntimeError::Cancelled));
-        assert!(provider.turns.lock().expect("turns").is_empty());
-        assert!(runtime.active_turn_generation().is_none());
-    }
-
-    #[tokio::test]
-    async fn scope_cancellation_interrupts_long_poll_wait() {
-        struct Sink;
-        impl crate::TurnEventSink for Sink {
-            fn emit(&self, _event: crate::ScopedTurnEvent) -> bool {
-                true
-            }
-        }
-        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
-        let turns = provider.turns.clone();
-        let mut request = AgentTurnRequest::new("model", "scope cancellation");
-        request.timeout = Duration::from_mins(2);
-        let runtime = AgentRuntime::new().with_poll_interval(Duration::from_mins(1));
-        let scope = runtime.begin_turn_scope(
-            "scoped wait",
-            Arc::new(Sink),
-            crate::InvocationCapabilities::default(),
-        );
-        let mut generation =
-            Box::pin(runtime.run_text_turn_in_scope(&mut provider, &request, &scope));
-        std::future::poll_fn(|context| {
-            assert!(generation.as_mut().poll(context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        assert_eq!(turns.lock().expect("turns").len(), 1);
-        assert!(runtime.cancel_turn_scope(&scope));
-        let error = tokio::time::timeout(Duration::from_secs(2), generation)
-            .await
-            .expect("scope cancellation interrupts poll wait")
-            .expect_err("cancelled scope");
-        assert!(matches!(error, RuntimeError::Cancelled));
-        assert!(!request.cancellation.is_cancelled());
-        assert!(turns.lock().expect("turns").is_empty());
-    }
-
-    #[tokio::test]
-    async fn superseded_long_poll_releases_provider_without_releasing_new_scope() {
-        struct Sink;
-        impl crate::TurnEventSink for Sink {
-            fn emit(&self, _event: crate::ScopedTurnEvent) -> bool {
-                true
-            }
-        }
-        let mut provider = InProcessModelProviderAdapter::new(BlockingProvider);
-        let turns = provider.turns.clone();
-        let mut request = AgentTurnRequest::new("model", "superseded");
-        request.timeout = Duration::from_mins(2);
-        let runtime = AgentRuntime::new().with_poll_interval(Duration::from_mins(1));
-        let mut generation = Box::pin(runtime.run_text_turn(&mut provider, request));
-        std::future::poll_fn(|context| {
-            assert!(generation.as_mut().poll(context).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        assert_eq!(turns.lock().expect("turns").len(), 1);
-        let replacement = runtime.begin_turn_scope(
-            "replacement",
-            Arc::new(Sink),
-            crate::InvocationCapabilities::default(),
-        );
-        let active = runtime.active_turn_generation();
-        let error = tokio::time::timeout(Duration::from_secs(2), generation)
-            .await
-            .expect("superseding scope interrupts poll wait")
-            .expect_err("superseded turn");
-        assert!(matches!(error, RuntimeError::Cancelled));
-        assert!(turns.lock().expect("turns").is_empty());
-        assert!(replacement.accepts_work());
-        assert_eq!(runtime.active_turn_generation(), active);
-        assert!(runtime.cancel_turn_scope(&replacement));
-    }
-
-    #[tokio::test]
-    async fn cancellation_closes_sink_and_preserves_existing_terminal_outcome() {
-        for completed in [false, true] {
-            let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-            let started = adapter
-                .start_turn(None, &model_request("cancel"))
-                .await
-                .expect("start");
-            let state = adapter
-                .turns
-                .lock()
-                .expect("turns")
-                .get(&started.provider_turn_id)
-                .expect("active")
-                .clone();
-            let _ = state.drain();
-            if completed {
-                state.finish(StopReason::EndTurn);
-            }
-            let request = CancelTurnRequest {
-                provider_turn_id: started.provider_turn_id,
-            };
-            adapter.cancel_turn(None, &request).await.expect("cancel");
-            adapter
-                .cancel_turn(None, &request)
-                .await
-                .expect("duplicate cancel");
-            assert!(state.cancellation.is_cancelled());
-            let sink = InProcessProviderEventSink {
-                state: state.clone(),
-            };
-            assert_eq!(
-                sink.emit(ProviderTurnEvent::TextDelta {
-                    text: "late".into()
-                }),
-                Err(InProcessProviderEmitError::TurnFinished)
-            );
-            let events = state.drain();
-            if completed {
-                assert!(matches!(
-                    events.as_slice(),
-                    [ProviderTurnEvent::TurnFinished {
-                        stop_reason: StopReason::EndTurn
-                    }]
-                ));
-            } else {
-                assert!(matches!(
-                    events.as_slice(),
-                    [
-                        ProviderTurnEvent::Cancelled,
-                        ProviderTurnEvent::TurnFinished {
-                            stop_reason: StopReason::Cancelled
-                        }
-                    ]
-                ));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn finishing_adapter_turn_rejects_retained_event_sink() {
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let started = adapter
-            .start_turn(None, &model_request("finish"))
-            .await
-            .expect("start");
-        let state = adapter
-            .turns
-            .lock()
-            .expect("turns")
-            .get(&started.provider_turn_id)
-            .expect("active turn")
-            .clone();
-        let sink = InProcessProviderEventSink {
-            state: state.clone(),
-        };
-        adapter
-            .finish_turn(
-                None,
-                &FinishTurnRequest {
-                    provider_turn_id: started.provider_turn_id,
-                },
-            )
-            .await
-            .expect("finish");
-        assert!(adapter.turns.lock().expect("turns").is_empty());
-        assert!(state.cancellation.is_cancelled());
-        assert_eq!(
-            sink.emit(ProviderTurnEvent::TextDelta {
-                text: "late".into()
-            }),
-            Err(InProcessProviderEmitError::TurnFinished)
-        );
-    }
-
-    #[tokio::test]
-    async fn dropping_adapter_cancels_active_custom_provider_work() {
-        let mut adapter = InProcessModelProviderAdapter::new(BlockingProvider);
-        let started = adapter
-            .start_turn(None, &model_request("drop"))
-            .await
-            .expect("start custom provider");
-        let cancellation = adapter
-            .turns
-            .lock()
-            .expect("turns")
-            .get(&started.provider_turn_id)
-            .expect("active turn")
-            .cancellation
-            .clone();
-
-        drop(adapter);
-
-        assert!(cancellation.is_cancelled());
     }
 
     fn model_request(turn_id: &str) -> ModelTurnRequest {
@@ -2305,7 +1477,7 @@ mod tests {
             context_management: bcode_model::ContextManagementRequest::default(),
             prompt_cache: bcode_model::PromptCacheHints::default(),
             conversation_reuse: bcode_model::ConversationReuseHints::default(),
-            metadata: BTreeMap::new(),
+            metadata: std::collections::BTreeMap::new(),
         }
     }
 

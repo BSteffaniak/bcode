@@ -1,5 +1,5 @@
-use crate::{ServerState, external_context_for_dispatch, invoke_model_provider_start_turn_at_home};
-use bcode_model::{ModelTurnRequest, OP_START_TURN, StartTurnResponse};
+use crate::{ServerState, external_context_for_dispatch, invoke_model_provider_run_turn_at_home};
+use bcode_model::{ModelTurnRequest, OP_RUN_TURN};
 use bcode_plugin::PluginInvocationScope;
 use bcode_plugin_sdk::{
     AuthRegistrar, NativeServiceContext, PluginError, RustPlugin, ServiceResponse,
@@ -22,7 +22,7 @@ id = "test.external-dispatch"
 name = "Synthetic External Dispatch"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.model-provider/v1"
+interface_id = "model-provider/v1"
 name = "Synthetic Provider"
 [concurrency]
 type = "exclusive"
@@ -103,13 +103,19 @@ impl RustPlugin for SyntheticProvider {
                 })
                 .unwrap()
             }
-            OP_START_TURN => {
+            OP_RUN_TURN => {
                 let request: ModelTurnRequest = context.request.payload_json().unwrap();
                 assert_eq!(request.provider_context.settings["transport"], "synthetic");
                 let auth = request.provider_context.auth.unwrap();
-                // Return the synthetic key as evidence of the exact bytes received by the provider.
-                ServiceResponse::json(&StartTurnResponse {
-                    provider_turn_id: auth.credentials["api_key"].value.clone(),
+                // Emit the synthetic key as evidence of the exact bytes received by the provider.
+                context.events.emit(
+                    &serde_json::to_vec(&bcode_model::ProviderTurnEvent::TextDelta {
+                        text: auth.credentials["api_key"].value.clone(),
+                    })
+                    .unwrap(),
+                );
+                ServiceResponse::json(&bcode_model::RunTurnResponse {
+                    stop_reason: Some(bcode_model::StopReason::EndTurn),
                 })
                 .unwrap()
             }
@@ -206,8 +212,8 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn dispatch(&self, request: &ModelTurnRequest) -> Result<StartTurnResponse, String> {
-        invoke_model_provider_start_turn_at_home(
+    async fn dispatch(&self, request: &ModelTurnRequest) -> Result<String, String> {
+        let invocation = invoke_model_provider_run_turn_at_home(
             &self.server,
             Some(PLUGIN.into()),
             request,
@@ -216,7 +222,8 @@ impl Fixture {
             None,
             Some(self.home.path()),
         )
-        .await
+        .await?;
+        Ok(crate::tests::run_turn_text(invocation).await)
     }
 }
 
@@ -226,11 +233,7 @@ async fn approval_rotation_revocation_reach_real_dispatch_without_retaining_cred
     assert!(fixture.dispatch(&fixture.request).await.is_err());
     let grant = fixture.approve();
     assert_eq!(
-        fixture
-            .dispatch(&fixture.request)
-            .await
-            .unwrap()
-            .provider_turn_id,
+        fixture.dispatch(&fixture.request).await.unwrap(),
         "synthetic-first"
     );
     std::fs::write(
@@ -239,11 +242,7 @@ async fn approval_rotation_revocation_reach_real_dispatch_without_retaining_cred
     )
     .unwrap();
     assert_eq!(
-        fixture
-            .dispatch(&fixture.request)
-            .await
-            .unwrap()
-            .provider_turn_id,
+        fixture.dispatch(&fixture.request).await.unwrap(),
         "synthetic-rotated"
     );
     assert!(fixture.request.provider_context.auth.is_none());
@@ -271,10 +270,7 @@ async fn injected_credentials_overrides_and_custom_destinations_never_fall_back(
         .provider_context
         .settings
         .insert("reasoning_summary".into(), "detailed".into());
-    assert_eq!(
-        fixture.dispatch(&request).await.unwrap().provider_turn_id,
-        "synthetic-first"
-    );
+    assert_eq!(fixture.dispatch(&request).await.unwrap(), "synthetic-first");
     let mut request = fixture.request.clone();
     request
         .provider_context

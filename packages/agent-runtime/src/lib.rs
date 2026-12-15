@@ -43,10 +43,9 @@ pub use turn::{
 };
 
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ContentBlock, FinishTurnRequest, MessageRole, ModelMessage,
-    ModelParameters, ModelTurnRequest, PollTurnEventsRequest, PollTurnEventsResponse,
-    ProviderError, ProviderRequestContext, ProviderRequestProjection, ProviderTurnEvent,
-    StartTurnResponse, StopReason, TokenUsage, ToolCall, ToolResult,
+    ContentBlock, MessageRole, ModelMessage, ModelParameters, ModelTurnRequest, ProviderError,
+    ProviderRequestContext, ProviderRequestProjection, ProviderTurnEvent, RunTurnResponse,
+    StopReason, TokenUsage, ToolCall, ToolResult,
 };
 use bcode_session_models::SessionId;
 use bcode_tool::{
@@ -816,10 +815,60 @@ impl TurnEventSink for RuntimeStreamEventSink {
     }
 }
 
-/// Provider-owned, nonblocking cleanup obligation released through Drop.
+/// Ordered sink a [`ModelProviderInvoker`] pushes one turn's [`ProviderTurnEvent`]s into.
 ///
-/// Implementations must be idempotent with explicit turn cancellation and finish.
-pub trait ProviderTurnCleanup: Send {}
+/// The consumer drains events concurrently with the running turn, so the sink itself is
+/// unbounded; providers that buffer output bound it themselves (see
+/// [`InProcessModelProviderAdapter::with_event_capacity`]). Cloning yields another handle to the
+/// same ordered stream.
+#[derive(Debug, Clone)]
+pub struct ProviderTurnEventSink {
+    sender: mpsc::UnboundedSender<ProviderTurnEvent>,
+}
+
+impl ProviderTurnEventSink {
+    /// Create a connected sink and receiver for one provider turn.
+    #[must_use]
+    pub fn channel() -> (Self, ProviderTurnEventReceiver) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self { sender }, ProviderTurnEventReceiver { receiver })
+    }
+
+    /// Deliver one event in production order.
+    ///
+    /// Returns `false` when the consumer stopped receiving, meaning the turn was abandoned and the
+    /// provider should stop producing output.
+    // Providers may deliberately ignore whether the consumer is still listening, since
+    // cancellation also arrives through the turn's token; forcing use would add noise.
+    #[allow(clippy::must_use_candidate)]
+    pub fn emit(&self, event: ProviderTurnEvent) -> bool {
+        self.sender.send(event).is_ok()
+    }
+
+    /// Return whether the consumer stopped receiving events.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
+}
+
+/// Receiving half of a [`ProviderTurnEventSink`].
+#[derive(Debug)]
+pub struct ProviderTurnEventReceiver {
+    receiver: mpsc::UnboundedReceiver<ProviderTurnEvent>,
+}
+
+impl ProviderTurnEventReceiver {
+    /// Wait for the next event; `None` once every sink handle is dropped and the queue is empty.
+    pub async fn recv(&mut self) -> Option<ProviderTurnEvent> {
+        self.receiver.recv().await
+    }
+
+    /// Take the next already-delivered event without waiting.
+    pub fn try_recv(&mut self) -> Option<ProviderTurnEvent> {
+        self.receiver.try_recv().ok()
+    }
+}
 
 /// Invokes normalized provider turn operations.
 pub trait ModelProviderInvoker: Send {
@@ -861,58 +910,29 @@ pub trait ModelProviderInvoker: Send {
         })
     }
 
-    /// Acquire an owned cleanup handle for a successfully started turn.
+    /// Run one complete model turn, pushing its events as they are produced.
     ///
-    /// The runtime drops this handle on every exit, including caller abandonment. Implementations
-    /// must make Drop nonblocking and idempotent with cancel/finish, and must not retain borrowed
-    /// provider state. Returning `None` means abandonment cleanup is unsupported. Dropping a handle
-    /// requests cleanup; it does not acknowledge termination of external work.
-    fn turn_cleanup_handle(
-        &mut self,
-        _provider_plugin_id: Option<&str>,
-        _provider_turn_id: &str,
-    ) -> Option<Box<dyn ProviderTurnCleanup>> {
-        None
-    }
-
-    /// Start a model turn.
+    /// Implementations deliver every [`ProviderTurnEvent`] for the turn to `events` in order,
+    /// normally starting with [`ProviderTurnEvent::TurnStarted`] and ending with a terminal
+    /// [`ProviderTurnEvent::TurnFinished`] (preceded by `Error` or `Cancelled` when applicable),
+    /// and return [`RunTurnResponse`] once the turn has ended and its resources are released.
     ///
-    /// The runtime may drop this future when cancellation or a deadline wins the start race.
-    /// Until a successful response supplies a provider turn ID, the runtime cannot address
-    /// that turn with `cancel_turn` or `finish_turn`. Implementations must account for partial
-    /// acquisition when their start future is dropped; dropping it is not an acknowledgment
-    /// that externally dispatched work stopped.
-    fn start_turn<'a>(
+    /// Cancellation is end-to-end: when `cancellation` fires, the implementation must stop the
+    /// provider's work promptly and return. Dropping the returned future must also request
+    /// cancellation of any externally dispatched work without blocking; dropping is not an
+    /// acknowledgment that such work stopped. The runtime treats completion of this future as
+    /// the provider's release acknowledgment.
+    ///
+    /// # Errors
+    /// Returns an error when the turn cannot be started or its invocation fails outside the
+    /// normalized event stream.
+    fn run_turn<'a>(
         &'a mut self,
         provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse>;
-
-    /// Poll model turn events.
-    ///
-    /// This future may be dropped when cancellation or a deadline wins the polling race.
-    /// Explicit runtime cancellation subsequently attempts cancellation and finish, but dropping
-    /// the entire caller future does not drive those asynchronous cleanup methods. Providers
-    /// may support abandonment separately through `turn_cleanup_handle`.
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse>;
-
-    /// Cancel an active model turn.
-    fn cancel_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse>;
-
-    /// Finish and clean up an active model turn.
-    fn finish_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse>;
+        events: ProviderTurnEventSink,
+        cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse>;
 }
 
 impl<T> ModelProviderInvoker for Box<T>
@@ -927,44 +947,14 @@ where
         (**self).shutdown(budget)
     }
 
-    fn turn_cleanup_handle(
-        &mut self,
-        provider_plugin_id: Option<&str>,
-        provider_turn_id: &str,
-    ) -> Option<Box<dyn ProviderTurnCleanup>> {
-        (**self).turn_cleanup_handle(provider_plugin_id, provider_turn_id)
-    }
-
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
-        (**self).start_turn(provider_plugin_id, request)
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        (**self).poll_turn_events(provider_plugin_id, request)
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        (**self).cancel_turn(provider_plugin_id, request)
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        (**self).finish_turn(provider_plugin_id, request)
+        events: ProviderTurnEventSink,
+        cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
+        (**self).run_turn(provider_plugin_id, request, events, cancellation)
     }
 }
 
@@ -1642,7 +1632,6 @@ pub trait ProviderRequestIdentitySource: std::fmt::Debug + Send + Sync {
 /// Reusable runtime for one or more agent turns.
 #[derive(Debug, Clone)]
 pub struct AgentRuntime {
-    poll_interval: Duration,
     stream_buffer_capacity: NonZeroUsize,
     tool_result_policy: ToolResultPolicy,
     turns: TurnScopeOwner,
@@ -1695,7 +1684,6 @@ impl Drop for ActiveRuntimeTurn {
 impl Default for AgentRuntime {
     fn default() -> Self {
         Self {
-            poll_interval: Duration::from_millis(50),
             stream_buffer_capacity: NonZeroUsize::new(DEFAULT_STREAM_BUFFER_CAPACITY)
                 .expect("default stream buffer capacity must be positive"),
             tool_result_policy: ToolResultPolicy::default(),
@@ -1706,7 +1694,7 @@ impl Default for AgentRuntime {
 }
 
 impl AgentRuntime {
-    /// Create a runtime with default polling behavior.
+    /// Create a runtime with default settings.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -1722,13 +1710,6 @@ impl AgentRuntime {
         source: Arc<dyn ProviderRequestIdentitySource>,
     ) -> Self {
         self.provider_request_identity_source = Some(source);
-        self
-    }
-
-    /// Configure provider event poll interval.
-    #[must_use]
-    pub const fn with_poll_interval(mut self, poll_interval: Duration) -> Self {
-        self.poll_interval = poll_interval;
         self
     }
 
@@ -2403,98 +2384,50 @@ impl AgentRuntime {
         let start = instant_now();
         let model_request =
             model_turn_request(request, self.provider_request_identity_source.as_deref())?;
+        // Identity allocation may synchronously request cancellation. Do not even
+        // construct the provider future after admission has closed.
+        if request.cancellation.is_cancelled() || !scope.accepts_work() {
+            return Err(RuntimeError::Cancelled);
+        }
+        if remaining_provider_time(request, start).is_zero() {
+            return Err(RuntimeError::Timeout {
+                timeout: request.timeout,
+            });
+        }
         let provider_plugin_id = request.provider_plugin_id.as_deref();
-        let start_response = start_provider_turn(
-            provider,
+        let mut turn = RunningProviderTurn::start(provider, provider_plugin_id, &model_request);
+        let mut output = ProviderTurnOutput {
             provider_plugin_id,
-            &model_request,
-            request,
             scope,
             start,
-        )
-        .await?;
-        let id = &start_response.provider_turn_id;
-        let _provider_cleanup = acquire_provider_cleanup(provider, provider_plugin_id, id).await?;
-        let poll_request = PollTurnEventsRequest {
-            provider_turn_id: start_response.provider_turn_id.clone(),
+            events: Vec::new(),
+            text: String::new(),
+            usage: None,
+            started: false,
         };
-        let finish_request = FinishTurnRequest {
-            provider_turn_id: start_response.provider_turn_id.clone(),
-        };
-        let cancel_request = CancelTurnRequest {
-            provider_turn_id: start_response.provider_turn_id,
-        };
-        let mut events = Vec::new();
-        let mut text = String::new();
-        let mut usage = None;
-
-        emit_turn_started(
-            provider,
-            provider_plugin_id,
-            &cancel_request,
-            &finish_request,
-            scope,
-            &mut events,
-        )
-        .await?;
-
         loop {
-            ensure_scope_active(
-                provider,
-                provider_plugin_id,
-                &cancel_request,
-                &finish_request,
-                scope,
-            )
-            .await?;
-            let poll = poll_provider_events(
-                provider,
-                &ProviderPollContext {
-                    provider_plugin_id,
-                    poll_request: &poll_request,
-                    cancel_request: &cancel_request,
-                    finish_request: &finish_request,
-                    request,
-                    scope,
-                    start,
-                },
-            )
-            .await
-            .map_err(|error| terminal_after_visible_output(error, &events))?;
-            let should_sleep = poll.events.is_empty();
-            for event in poll.events {
-                let disposition = normalize_provider_event_or_cleanup(
-                    provider,
-                    provider_plugin_id,
-                    &cancel_request,
-                    &finish_request,
-                    event,
-                    &mut text,
-                    &mut usage,
-                )
-                .await
-                .map_err(|error| terminal_after_visible_output(error, &events))?;
-                if let Some(response) = apply_provider_event_disposition(
-                    provider,
-                    &ProviderEventContext {
-                        provider_plugin_id,
-                        cancel_request: &cancel_request,
-                        finish_request: &finish_request,
-                        scope,
-                        start,
-                    },
-                    disposition,
-                    &mut text,
-                    &mut usage,
-                    &mut events,
-                )
-                .await?
-                {
-                    return Ok(response);
-                }
+            if !scope.accepts_work() {
+                turn.cancel_and_settle().await;
+                return Err(RuntimeError::Cancelled);
             }
-            if should_sleep {
-                wait_provider_poll_interval(request, scope, start, self.poll_interval).await;
+            let event = match turn.next_step(request, scope, start).await {
+                ProviderTurnStep::Event(event) => *event,
+                ProviderTurnStep::Cancelled => {
+                    turn.cancel_and_settle().await;
+                    return Err(RuntimeError::Cancelled);
+                }
+                ProviderTurnStep::TimedOut => {
+                    turn.cancel_and_settle().await;
+                    return Err(RuntimeError::Timeout {
+                        timeout: request.timeout,
+                    });
+                }
+                ProviderTurnStep::Ended(result) => {
+                    return output.finish_without_terminal_event(result);
+                }
+            };
+            if let Some(response) = output.apply(&mut turn, event).await? {
+                return Ok(response);
             }
         }
     }
@@ -2549,136 +2482,366 @@ enum EventDisposition {
     Cancelled(AgentRuntimeEvent),
 }
 
-async fn ensure_scope_active<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    cancel_request: &CancelTurnRequest,
-    finish_request: &FinishTurnRequest,
-    scope: &TurnScope,
-) -> Result<()>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    if scope.accepts_work() {
-        return Ok(());
-    }
-    cancel_and_finish(provider, provider_plugin_id, cancel_request, finish_request).await;
-    Err(RuntimeError::Cancelled)
+fn remaining_provider_time(request: &AgentTurnRequest, start: Instant) -> Duration {
+    request
+        .timeout
+        .saturating_sub(instant_now().saturating_duration_since(start))
 }
 
-async fn emit_turn_started<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    cancel_request: &CancelTurnRequest,
-    finish_request: &FinishTurnRequest,
-    scope: &TurnScope,
-    events: &mut Vec<AgentRuntimeEvent>,
-) -> Result<()>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    let event = AgentRuntimeEvent::TurnStarted;
-    if scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
-        events.push(event);
-        return Ok(());
-    }
-    cancel_and_finish(provider, provider_plugin_id, cancel_request, finish_request).await;
-    Err(RuntimeError::Cancelled)
+/// Next thing observed from a running provider turn.
+enum ProviderTurnStep {
+    /// The provider pushed an event.
+    Event(Box<ProviderTurnEvent>),
+    /// The provider's turn future completed and every queued event was delivered.
+    Ended(Result<RunTurnResponse>),
+    /// The request or scope was cancelled.
+    Cancelled,
+    /// The turn deadline expired.
+    TimedOut,
 }
 
-struct ProviderEventContext<'a> {
+enum ProviderTurnWake {
+    Cancelled,
+    TimedOut,
+    Event(Option<Box<ProviderTurnEvent>>),
+    Settled(Result<RunTurnResponse>),
+}
+
+/// One provider [`ModelProviderInvoker::run_turn`] call driven by the runtime.
+///
+/// The turn future is polled only while the runtime waits for its next event, so events are
+/// consumed in the order they are produced. Dropping this value cancels the provider turn.
+struct RunningProviderTurn<'a> {
+    future: Option<RuntimeFuture<'a, RunTurnResponse>>,
+    settled: Option<Result<RunTurnResponse>>,
+    events: ProviderTurnEventReceiver,
+    events_closed: bool,
+    cancellation: CancellationToken,
     provider_plugin_id: Option<&'a str>,
-    cancel_request: &'a CancelTurnRequest,
-    finish_request: &'a FinishTurnRequest,
+    turn_id: &'a str,
+}
+
+impl<'a> RunningProviderTurn<'a> {
+    fn start<P>(
+        provider: &'a mut P,
+        provider_plugin_id: Option<&'a str>,
+        request: &'a ModelTurnRequest,
+    ) -> Self
+    where
+        P: ModelProviderInvoker + ?Sized,
+    {
+        use futures::FutureExt as _;
+        let (sink, events) = ProviderTurnEventSink::channel();
+        let cancellation = CancellationToken::new();
+        let provider_cancellation = cancellation.clone();
+        let provider_span = tracing::info_span!(
+            target: "bcode::sdk",
+            "bcode.provider_operation",
+            turn_id = %request.turn_id,
+            provider_id = provider_plugin_id.unwrap_or(""),
+            model_id = %request.model_id,
+            operation = "run",
+        );
+        // Custom providers can panic while constructing or polling the turn future. Isolate
+        // both without exposing the payload or treating the failure as release.
+        let future: RuntimeFuture<'a, RunTurnResponse> = if let Ok(future) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                provider.run_turn(provider_plugin_id, request, sink, provider_cancellation)
+            })) {
+            Box::pin(
+                std::panic::AssertUnwindSafe(future.instrument(provider_span))
+                    .catch_unwind()
+                    .map(|result| {
+                        result.unwrap_or_else(|_| {
+                            Err(RuntimeError::ProviderExecutionUnverified(
+                                "provider turn panicked; resource release is unverified".into(),
+                            ))
+                        })
+                    }),
+            )
+        } else {
+            Box::pin(async {
+                Err(RuntimeError::ProviderExecutionUnverified(
+                    "provider startup panicked; partial acquisition cleanup is unverified".into(),
+                ))
+            })
+        };
+        Self {
+            future: Some(future),
+            settled: None,
+            events,
+            events_closed: false,
+            cancellation,
+            provider_plugin_id,
+            turn_id: &request.turn_id,
+        }
+    }
+
+    /// Wait for the next provider event, the end of the turn, cancellation, or the deadline.
+    ///
+    /// Events queued before the turn future completed are always delivered before
+    /// [`ProviderTurnStep::Ended`].
+    async fn next_step(
+        &mut self,
+        request: &AgentTurnRequest,
+        scope: &TurnScope,
+        start: Instant,
+    ) -> ProviderTurnStep {
+        loop {
+            let Some(future) = self.future.as_mut() else {
+                if let Some(event) = self.events.try_recv() {
+                    return ProviderTurnStep::Event(Box::new(event));
+                }
+                return ProviderTurnStep::Ended(self.settled.take().unwrap_or_else(|| {
+                    Err(RuntimeError::ProviderInvocation(
+                        "provider turn already ended".into(),
+                    ))
+                }));
+            };
+            let remaining = remaining_provider_time(request, start);
+            let scope_cancellation = scope.control().cancellation();
+            let events = &mut self.events;
+            let events_closed = self.events_closed;
+            let next_event = async move {
+                if events_closed {
+                    std::future::pending().await
+                } else {
+                    events.recv().await.map(Box::new)
+                }
+            };
+            let wake = switchy::unsync::select! {
+                biased;
+                () = request.cancellation.cancelled() => ProviderTurnWake::Cancelled,
+                () = scope_cancellation.cancelled() => ProviderTurnWake::Cancelled,
+                () = sleep(remaining) => ProviderTurnWake::TimedOut,
+                event = next_event => ProviderTurnWake::Event(event),
+                result = future => ProviderTurnWake::Settled(result),
+            };
+            match wake {
+                ProviderTurnWake::Cancelled => return ProviderTurnStep::Cancelled,
+                ProviderTurnWake::TimedOut => return ProviderTurnStep::TimedOut,
+                ProviderTurnWake::Event(Some(event)) => return ProviderTurnStep::Event(event),
+                // Every sink handle is gone; only the turn's completion remains to observe.
+                ProviderTurnWake::Event(None) => self.events_closed = true,
+                ProviderTurnWake::Settled(result) => {
+                    self.future = None;
+                    self.settled = Some(result);
+                }
+            }
+        }
+    }
+
+    /// Wait (bounded) for the provider turn to end without requesting cancellation.
+    ///
+    /// A provider that does not end within [`PROVIDER_SETTLEMENT_GRACE`] after its terminal event
+    /// is cancelled and dropped, and its release is reported as unverified.
+    async fn settle(&mut self) -> Result<RunTurnResponse> {
+        if let Some(future) = self.future.take() {
+            if let Ok(result) = runtime_timeout(PROVIDER_SETTLEMENT_GRACE, future).await {
+                self.settled = Some(result);
+            } else {
+                self.cancellation.cancel();
+                return Err(RuntimeError::ProviderExecutionUnverified(
+                    "provider turn did not end after its terminal event; resource release is unverified"
+                        .into(),
+                ));
+            }
+        }
+        self.settled
+            .take()
+            .unwrap_or_else(|| Ok(RunTurnResponse::default()))
+    }
+
+    /// Cancel the provider turn and wait (bounded) for it to end.
+    ///
+    /// Returns whether the provider's release is verified: the turn future completed without
+    /// panicking within [`PROVIDER_SETTLEMENT_GRACE`]. A turn that does not end in time is
+    /// dropped, which requests cancellation of any externally dispatched work.
+    async fn cancel_and_settle(&mut self) -> bool {
+        tracing::info!(
+            target: "bcode::sdk",
+            event = "bcode.cancellation",
+            provider_id = self.provider_plugin_id.unwrap_or(""),
+            provider_turn_id = %self.turn_id,
+        );
+        self.cancellation.cancel();
+        let released = match self.future.take() {
+            Some(future) => matches!(
+                runtime_timeout(PROVIDER_SETTLEMENT_GRACE, future).await,
+                Ok(result) if !matches!(result, Err(RuntimeError::ProviderExecutionUnverified(_)))
+            ),
+            None => !matches!(
+                self.settled.take(),
+                Some(Err(RuntimeError::ProviderExecutionUnverified(_)))
+            ),
+        };
+        if !released {
+            // Custom provider errors may contain secrets; expose only the failed operation.
+            tracing::warn!(
+                target: "bcode::sdk",
+                event = "bcode.provider_cleanup_failed",
+                operation = "cancel",
+                "provider turn cancellation failed; resource release is not confirmed"
+            );
+        }
+        released
+    }
+}
+
+impl Drop for RunningProviderTurn<'_> {
+    fn drop(&mut self) {
+        // Abandonment (including the caller dropping the runtime future) cancels the provider
+        // turn; the turn future itself is dropped right after this.
+        if self.future.is_some() {
+            self.cancellation.cancel();
+        }
+    }
+}
+
+/// Runtime-visible output accumulated from one provider turn.
+struct ProviderTurnOutput<'a> {
+    provider_plugin_id: Option<&'a str>,
     scope: &'a TurnScope,
     start: Instant,
+    events: Vec<AgentRuntimeEvent>,
+    text: String,
+    usage: Option<TokenUsage>,
+    started: bool,
 }
 
-async fn apply_provider_event_disposition<P>(
-    provider: &mut P,
-    context: &ProviderEventContext<'_>,
-    disposition: EventDisposition,
-    text: &mut String,
-    usage: &mut Option<TokenUsage>,
-    events: &mut Vec<AgentRuntimeEvent>,
-) -> Result<Option<AgentTurnResponse>>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    match disposition {
-        EventDisposition::Continue(event) => {
-            if !context.scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
-                cancel_and_finish(
-                    provider,
-                    context.provider_plugin_id,
-                    context.cancel_request,
-                    context.finish_request,
-                )
-                .await;
-                return Err(RuntimeError::Cancelled);
-            }
-            events.push(event);
-            Ok(None)
+impl ProviderTurnOutput<'_> {
+    /// Emit the runtime's `TurnStarted` once the provider demonstrably started its turn.
+    fn ensure_started(&mut self) -> bool {
+        if self.started {
+            return true;
         }
-        EventDisposition::PrivateMetadata => Ok(None),
-        EventDisposition::Finished { stop_reason } => {
-            finish_provider_safely(provider, context.provider_plugin_id, context.finish_request)
-                .await
-                .map_err(|error| terminal_after_visible_output(error, events))?;
-            record_usage(context, usage.as_ref());
-            let finished_event = finished_event(
-                usage.as_ref(),
-                instant_now().saturating_duration_since(context.start),
-                stop_reason,
-            );
-            if !context
-                .scope
-                .emit(ScopedTurnEvent::Runtime(finished_event.clone()))
-            {
-                return Err(RuntimeError::Cancelled);
-            }
-            events.push(finished_event);
-            Ok(Some(AgentTurnResponse {
-                text: std::mem::take(text),
-                stop_reason: Some(stop_reason),
-                usage: usage.take(),
-                latency_ms: duration_millis(instant_now().saturating_duration_since(context.start)),
-                termination_reason: AgentLoopTerminationReason::ProviderStop,
-                events: std::mem::take(events),
-            }))
+        let event = AgentRuntimeEvent::TurnStarted;
+        if !self.scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
+            return false;
         }
-        EventDisposition::Cancelled(event) => {
-            // Event delivery may be rejected by a closed scope, but the acquired provider
-            // turn still requires a finish attempt.
-            if context.scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
-                events.push(event);
-            }
-            if !provider_cleanup_succeeded(|| {
-                provider.finish_turn(context.provider_plugin_id, context.finish_request)
-            })
-            .await
-            {
-                tracing::warn!(
-                    target: "bcode::sdk",
-                    event = "bcode.provider_cleanup_failed",
-                    operation = "finish",
-                    "provider finish failed; resource release is not confirmed"
-                );
-            }
-            Err(RuntimeError::Cancelled)
+        self.events.push(event);
+        self.started = true;
+        true
+    }
+
+    async fn apply(
+        &mut self,
+        turn: &mut RunningProviderTurn<'_>,
+        event: ProviderTurnEvent,
+    ) -> Result<Option<AgentTurnResponse>> {
+        if !self.ensure_started() {
+            turn.cancel_and_settle().await;
+            return Err(RuntimeError::Cancelled);
         }
+        let disposition = match normalize_provider_event_logged(
+            self.provider_plugin_id,
+            event,
+            &mut self.text,
+            &mut self.usage,
+        ) {
+            Ok(disposition) => disposition,
+            Err(error) => {
+                let error = if turn.cancel_and_settle().await {
+                    error
+                } else {
+                    RuntimeError::ProviderExecutionUnverified(
+                        "provider event failed and resource release is unverified".into(),
+                    )
+                };
+                return Err(terminal_after_visible_output(error, &self.events));
+            }
+        };
+        match disposition {
+            EventDisposition::Continue(event) => {
+                if !self.scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
+                    turn.cancel_and_settle().await;
+                    return Err(RuntimeError::Cancelled);
+                }
+                self.events.push(event);
+                Ok(None)
+            }
+            EventDisposition::PrivateMetadata => Ok(None),
+            EventDisposition::Finished { stop_reason } => {
+                turn.settle()
+                    .await
+                    .map_err(|error| match error {
+                        RuntimeError::ProviderExecutionUnverified(_) => error,
+                        _ => RuntimeError::ProviderExecutionUnverified(
+                            "provider turn failed after finishing; resource release is unverified"
+                                .into(),
+                        ),
+                    })
+                    .map_err(|error| terminal_after_visible_output(error, &self.events))?;
+                self.finish(stop_reason).map(Some)
+            }
+            EventDisposition::Cancelled(event) => {
+                // Event delivery may be rejected by a closed scope, but the provider turn still
+                // has to end before cancellation is reported.
+                if self.scope.emit(ScopedTurnEvent::Runtime(event.clone())) {
+                    self.events.push(event);
+                }
+                turn.cancel_and_settle().await;
+                Err(RuntimeError::Cancelled)
+            }
+        }
+    }
+
+    /// Complete a turn whose future ended without delivering a terminal event.
+    fn finish_without_terminal_event(
+        &mut self,
+        result: Result<RunTurnResponse>,
+    ) -> Result<AgentTurnResponse> {
+        let response =
+            result.map_err(|error| terminal_after_visible_output(error, &self.events))?;
+        if !self.ensure_started() {
+            return Err(RuntimeError::Cancelled);
+        }
+        match response.stop_reason {
+            Some(StopReason::Cancelled) => Err(RuntimeError::Cancelled),
+            Some(StopReason::Error) | None => Err(terminal_after_visible_output(
+                RuntimeError::ProviderInvocation(
+                    "provider turn ended without a terminal event".into(),
+                ),
+                &self.events,
+            )),
+            Some(stop_reason) => self.finish(stop_reason),
+        }
+    }
+
+    fn finish(&mut self, stop_reason: StopReason) -> Result<AgentTurnResponse> {
+        record_usage(self.scope, self.provider_plugin_id, self.usage.as_ref());
+        let finished_event = finished_event(
+            self.usage.as_ref(),
+            instant_now().saturating_duration_since(self.start),
+            stop_reason,
+        );
+        if !self
+            .scope
+            .emit(ScopedTurnEvent::Runtime(finished_event.clone()))
+        {
+            return Err(RuntimeError::Cancelled);
+        }
+        self.events.push(finished_event);
+        Ok(AgentTurnResponse {
+            text: std::mem::take(&mut self.text),
+            stop_reason: Some(stop_reason),
+            usage: self.usage.take(),
+            latency_ms: duration_millis(instant_now().saturating_duration_since(self.start)),
+            termination_reason: AgentLoopTerminationReason::ProviderStop,
+            events: std::mem::take(&mut self.events),
+        })
     }
 }
 
-fn record_usage(context: &ProviderEventContext<'_>, usage: Option<&TokenUsage>) {
+fn record_usage(scope: &TurnScope, provider_plugin_id: Option<&str>, usage: Option<&TokenUsage>) {
     let Some(usage) = usage else {
         return;
     };
     tracing::info!(
         target: "bcode::sdk",
         event = "bcode.usage",
-        turn_id = %context.scope.turn_id(),
-        provider_id = context.provider_plugin_id.unwrap_or(""),
+        turn_id = %scope.turn_id(),
+        provider_id = provider_plugin_id.unwrap_or(""),
         input_tokens = usage.input_tokens.map_or(0, u64::from),
         output_tokens = usage.output_tokens.map_or(0, u64::from),
         total_tokens = usage.metered_total_tokens().map_or(0, u64::from),
@@ -2717,378 +2880,25 @@ fn terminal_after_visible_output(
     }
 }
 
-async fn normalize_provider_event_or_cleanup<P>(
-    provider: &mut P,
+fn normalize_provider_event_logged(
     provider_plugin_id: Option<&str>,
-    cancel_request: &CancelTurnRequest,
-    finish_request: &FinishTurnRequest,
     event: ProviderTurnEvent,
     text: &mut String,
     usage: &mut Option<TokenUsage>,
-) -> Result<EventDisposition>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    let provider_error = match &event {
-        ProviderTurnEvent::Error { error } => Some((
-            error.code.clone(),
-            error.category,
-            error.retryable,
-            error.request_id.as_deref().unwrap_or("").to_owned(),
-        )),
-        _ => None,
-    };
-    match normalize_provider_event(event, text, usage) {
-        Ok(disposition) => Ok(disposition),
-        Err(error) => {
-            if let Some((code, category, retryable, request_id)) = provider_error {
-                tracing::info!(
-                    target: "bcode::sdk",
-                    event = "bcode.error",
-                    error_origin = "provider",
-                    provider_id = provider_plugin_id.unwrap_or(""),
-                    provider_error_code = code,
-                    provider_error_category = provider_error_category_label(category),
-                    retryable,
-                    request_id,
-                );
-            }
-            if cancel_and_finish(provider, provider_plugin_id, cancel_request, finish_request).await
-            {
-                Err(error)
-            } else {
-                Err(RuntimeError::ProviderExecutionUnverified(
-                    "provider event failed and resource release is unverified".into(),
-                ))
-            }
-        }
-    }
-}
-
-async fn wait_provider_poll_interval(
-    request: &AgentTurnRequest,
-    scope: &TurnScope,
-    start: Instant,
-    interval: Duration,
-) {
-    let scope_cancellation = scope.control().cancellation();
-    let remaining = request
-        .timeout
-        .saturating_sub(instant_now().saturating_duration_since(start));
-    switchy::unsync::select! {
-        () = request.cancellation.cancelled() => {},
-        () = scope_cancellation.cancelled() => {},
-        () = sleep(interval.min(remaining)) => {},
-    }
-}
-
-async fn start_provider_turn<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    model_request: &ModelTurnRequest,
-    request: &AgentTurnRequest,
-    scope: &TurnScope,
-    start: Instant,
-) -> Result<StartTurnResponse>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    let scope_cancellation = scope.control().cancellation();
-    let provider_span = tracing::info_span!(
-        target: "bcode::sdk",
-        "bcode.provider_operation",
-        turn_id = %model_request.turn_id,
-        provider_id = provider_plugin_id.unwrap_or(""),
-        model_id = %model_request.model_id,
-        operation = "start",
-    );
-    async move {
-        // Identity allocation may synchronously request cancellation. Do not even
-        // construct the provider future after admission has closed.
-        if request.cancellation.is_cancelled() || !scope.accepts_work() {
-            return Err(RuntimeError::Cancelled);
-        }
-        let remaining = request
-            .timeout
-            .saturating_sub(instant_now().saturating_duration_since(start));
-        if remaining.is_zero() {
-            return Err(RuntimeError::Timeout {
-                timeout: request.timeout,
-            });
-        }
-        switchy::unsync::select! {
-            biased;
-            () = request.cancellation.cancelled() => Err(RuntimeError::Cancelled),
-            () = scope_cancellation.cancelled() => Err(RuntimeError::Cancelled),
-            () = sleep(remaining) => {
-                Err(RuntimeError::Timeout { timeout: request.timeout })
-            }
-            response = start_provider_safely(provider, provider_plugin_id, model_request) => response,
-        }
-    }
-    .instrument(provider_span)
-    .await
-}
-
-async fn start_provider_safely<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    request: &ModelTurnRequest,
-) -> Result<StartTurnResponse>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    use futures::FutureExt as _;
-    std::panic::AssertUnwindSafe(async { provider.start_turn(provider_plugin_id, request).await })
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| {
-            Err(RuntimeError::ProviderExecutionUnverified(
-                "provider startup panicked; partial acquisition cleanup is unverified".into(),
-            ))
-        })
-}
-
-struct ProviderPollContext<'a> {
-    provider_plugin_id: Option<&'a str>,
-    poll_request: &'a PollTurnEventsRequest,
-    cancel_request: &'a CancelTurnRequest,
-    finish_request: &'a FinishTurnRequest,
-    request: &'a AgentTurnRequest,
-    scope: &'a TurnScope,
-    start: Instant,
-}
-
-async fn poll_provider_events<P>(
-    provider: &mut P,
-    context: &ProviderPollContext<'_>,
-) -> Result<PollTurnEventsResponse>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    if context.request.cancellation.is_cancelled() || !context.scope.accepts_work() {
-        cancel_and_finish(
-            provider,
-            context.provider_plugin_id,
-            context.cancel_request,
-            context.finish_request,
-        )
-        .await;
-        return Err(RuntimeError::Cancelled);
-    }
-    let remaining = context
-        .request
-        .timeout
-        .saturating_sub(instant_now().saturating_duration_since(context.start));
-    if remaining.is_zero() {
-        cancel_and_finish(
-            provider,
-            context.provider_plugin_id,
-            context.cancel_request,
-            context.finish_request,
-        )
-        .await;
-        return Err(RuntimeError::Timeout {
-            timeout: context.request.timeout,
-        });
-    }
-    let request_cancellation = context.request.cancellation.clone();
-    let scope_cancellation = context.scope.control().cancellation();
-    let provider_span = tracing::info_span!(
-        target: "bcode::sdk",
-        "bcode.provider_operation",
-        turn_id = %context.scope.turn_id(),
-        provider_id = context.provider_plugin_id.unwrap_or(""),
-        model_id = %context.request.model_id,
-        operation = "poll",
-    );
-    async move {
-        switchy::unsync::select! {
-        biased;
-        () = request_cancellation.cancelled() => {
-            cancel_and_finish(
-                provider,
-                context.provider_plugin_id,
-                context.cancel_request,
-                context.finish_request,
-            ).await;
-            Err(RuntimeError::Cancelled)
-        }
-        () = scope_cancellation.cancelled() => {
-            cancel_and_finish(
-                provider,
-                context.provider_plugin_id,
-                context.cancel_request,
-                context.finish_request,
-            ).await;
-            Err(RuntimeError::Cancelled)
-        }
-        () = sleep(remaining) => {
-            cancel_and_finish(
-                provider,
-                context.provider_plugin_id,
-                context.cancel_request,
-                context.finish_request,
-            ).await;
-            Err(RuntimeError::Timeout { timeout: context.request.timeout })
-        }
-        poll = poll_provider_safely(provider, context.provider_plugin_id, context.poll_request) => {
-            match poll {
-                Ok(response) => Ok(response),
-                Err(error) => {
-                    let released = cancel_and_finish(
-                        provider,
-                        context.provider_plugin_id,
-                        context.cancel_request,
-                        context.finish_request,
-                    ).await;
-                    if released {
-                        Err(error)
-                    } else {
-                        Err(RuntimeError::ProviderExecutionUnverified(
-                            "provider polling failed and resource release is unverified".into(),
-                        ))
-                    }
-                }
-            }
-        },
-        }
-    }
-    .instrument(provider_span)
-    .await
-}
-
-async fn acquire_provider_cleanup<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    provider_turn_id: &str,
-) -> Result<Option<Box<dyn ProviderTurnCleanup>>>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    if let Ok(cleanup) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        provider.turn_cleanup_handle(provider_plugin_id, provider_turn_id)
-    })) {
-        Ok(cleanup)
-    } else {
-        cancel_and_finish(
-            provider,
-            provider_plugin_id,
-            &CancelTurnRequest {
-                provider_turn_id: provider_turn_id.into(),
-            },
-            &FinishTurnRequest {
-                provider_turn_id: provider_turn_id.into(),
-            },
-        )
-        .await;
-        Err(RuntimeError::ProviderExecutionUnverified(
-            "provider cleanup acquisition panicked; execution is unverified".into(),
-        ))
-    }
-}
-
-async fn finish_provider_safely<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    request: &FinishTurnRequest,
-) -> Result<AckResponse>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    use futures::FutureExt as _;
-    std::panic::AssertUnwindSafe(async { provider.finish_turn(provider_plugin_id, request).await })
-        .catch_unwind()
-        .await
-        .unwrap_or_else(|_| {
-            Err(RuntimeError::ProviderExecutionUnverified(
-                "provider finish panicked; resource release is unverified".into(),
-            ))
-        })
-        .map_err(|error| match error {
-            RuntimeError::ProviderExecutionUnverified(_) => error,
-            _ => RuntimeError::ProviderExecutionUnverified(
-                "provider finish failed; resource release is unverified".into(),
-            ),
-        })
-}
-
-async fn poll_provider_safely<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    request: &PollTurnEventsRequest,
-) -> Result<PollTurnEventsResponse>
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    use futures::FutureExt as _;
-    std::panic::AssertUnwindSafe(async {
-        provider.poll_turn_events(provider_plugin_id, request).await
-    })
-    .catch_unwind()
-    .await
-    .unwrap_or_else(|_| {
-        Err(RuntimeError::ProviderExecutionUnverified(
-            "provider event polling panicked".into(),
-        ))
-    })
-}
-
-// Custom providers can panic either while constructing or polling a cleanup
-// future. Isolate both without exposing the payload or treating failure as release.
-async fn provider_cleanup_succeeded<F, Fut>(operation: F) -> bool
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<AckResponse>>,
-{
-    use futures::FutureExt as _;
-    let Ok(future) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) else {
-        return false;
-    };
-    matches!(
-        std::panic::AssertUnwindSafe(future).catch_unwind().await,
-        Ok(Ok(_))
-    )
-}
-
-async fn cancel_and_finish<P>(
-    provider: &mut P,
-    provider_plugin_id: Option<&str>,
-    cancel_request: &CancelTurnRequest,
-    finish_request: &FinishTurnRequest,
-) -> bool
-where
-    P: ModelProviderInvoker + ?Sized,
-{
-    tracing::info!(
-        target: "bcode::sdk",
-        event = "bcode.cancellation",
-        provider_id = provider_plugin_id.unwrap_or(""),
-        provider_turn_id = %cancel_request.provider_turn_id,
-    );
-    if !provider_cleanup_succeeded(|| provider.cancel_turn(provider_plugin_id, cancel_request))
-        .await
-    {
-        // Custom provider errors may contain secrets; expose only the failed operation.
-        tracing::warn!(
+) -> Result<EventDisposition> {
+    if let ProviderTurnEvent::Error { error } = &event {
+        tracing::info!(
             target: "bcode::sdk",
-            event = "bcode.provider_cleanup_failed",
-            operation = "cancel",
-            "provider cancellation failed; attempting finish"
+            event = "bcode.error",
+            error_origin = "provider",
+            provider_id = provider_plugin_id.unwrap_or(""),
+            provider_error_code = error.code.as_str(),
+            provider_error_category = provider_error_category_label(error.category),
+            retryable = error.retryable,
+            request_id = error.request_id.as_deref().unwrap_or(""),
         );
     }
-    let released =
-        provider_cleanup_succeeded(|| provider.finish_turn(provider_plugin_id, finish_request))
-            .await;
-    if !released {
-        tracing::warn!(
-            target: "bcode::sdk",
-            event = "bcode.provider_cleanup_failed",
-            operation = "finish",
-            "provider finish failed; resource release is not confirmed"
-        );
-    }
-    released
+    normalize_provider_event(event, text, usage)
 }
 
 fn finished_event(
@@ -3994,6 +3804,9 @@ impl RuntimeToolGroupExecution {
         self.observed_concurrency
     }
 }
+
+/// Bounds how long a provider turn may take to end after cancellation or its terminal event.
+const PROVIDER_SETTLEMENT_GRACE: Duration = Duration::from_secs(2);
 
 // Bounds cooperative cleanup of active calls; queued calls still fail the scope gate.
 const TOOL_SETTLEMENT_GRACE: Duration = Duration::from_secs(3);
@@ -5191,9 +5004,9 @@ mod tests {
             let runtime =
                 AgentRuntime::new().with_provider_request_identity_source(identities.clone());
             let lifecycle = Arc::new(ProviderLifecycle::default());
-            let mut provider = LifecyclePollProvider {
+            let mut provider = LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
+                outcome: LifecycleOutcome::Pending,
             };
             assert!(matches!(
                 runtime.run_text_turn(&mut provider, request).await,
@@ -5210,106 +5023,71 @@ mod tests {
 
     #[tokio::test]
     async fn expired_start_budget_does_not_construct_provider_future() {
-        for elapsed in [Duration::from_secs(1), Duration::from_secs(2)] {
-            let runtime = AgentRuntime::new();
-            let scope = runtime.begin_turn_scope(
-                "expired",
-                Arc::new(RuntimeStreamEventSink::default()),
-                InvocationCapabilities::default(),
-            );
-            let mut request = AgentTurnRequest::new("model", "expired");
-            request.timeout = Duration::from_secs(1);
-            let model_request = model_turn_request(&request, None).expect("request");
-            let lifecycle = Arc::new(ProviderLifecycle::default());
-            let mut provider = LifecyclePollProvider {
-                lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
-            };
-            let result = start_provider_turn(
-                &mut provider,
-                None,
-                &model_request,
-                &request,
-                &scope,
-                instant_now().checked_sub(elapsed).expect("past instant"),
-            )
+        let runtime = AgentRuntime::new();
+        let scope = runtime.begin_turn_scope(
+            "expired",
+            Arc::new(RuntimeStreamEventSink::default()),
+            InvocationCapabilities::default(),
+        );
+        let mut request = AgentTurnRequest::new("model", "expired");
+        request.timeout = Duration::ZERO;
+        let lifecycle = Arc::new(ProviderLifecycle::default());
+        let mut provider = LifecycleProvider {
+            lifecycle: Arc::clone(&lifecycle),
+            outcome: LifecycleOutcome::Pending,
+        };
+        let result = runtime
+            .run_text_turn_in_scope(&mut provider, &request, &scope)
             .await;
-            assert!(
-                matches!(result, Err(RuntimeError::Timeout { timeout }) if timeout == request.timeout)
-            );
-            assert!(!lifecycle.started.load(Ordering::Acquire));
-            assert!(runtime.complete_turn_scope(&scope));
-        }
+        assert!(
+            matches!(result, Err(RuntimeError::Timeout { timeout }) if timeout == request.timeout)
+        );
+        assert!(!lifecycle.started.load(Ordering::Acquire));
+        assert!(runtime.complete_turn_scope(&scope));
     }
 
     #[tokio::test]
-    async fn polling_admission_preserves_cancellation_and_rejects_expired_budget() {
-        for cancelled in [false, true] {
-            let runtime = AgentRuntime::new();
-            let scope = runtime.begin_turn_scope(
-                "poll-admission",
-                Arc::new(RuntimeStreamEventSink::default()),
-                InvocationCapabilities::default(),
-            );
-            let mut request = AgentTurnRequest::new("model", "poll");
-            request.timeout = Duration::from_secs(1);
-            if cancelled {
-                request.cancellation.cancel();
-            }
-            let lifecycle = Arc::new(ProviderLifecycle::default());
-            let mut provider = LifecyclePollProvider {
-                lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
-            };
-            let result = poll_provider_events(
-                &mut provider,
-                &ProviderPollContext {
-                    provider_plugin_id: None,
-                    poll_request: &PollTurnEventsRequest {
-                        provider_turn_id: "acquired".into(),
-                    },
-                    cancel_request: &CancelTurnRequest {
-                        provider_turn_id: "acquired".into(),
-                    },
-                    finish_request: &FinishTurnRequest {
-                        provider_turn_id: "acquired".into(),
-                    },
-                    request: &request,
-                    scope: &scope,
-                    start: instant_now().checked_sub(Duration::from_secs(2)).unwrap(),
-                },
-            )
-            .await;
-            if cancelled {
-                assert!(matches!(result, Err(RuntimeError::Cancelled)));
-            } else {
-                assert!(matches!(result, Err(RuntimeError::Timeout { .. })));
-            }
-            assert_eq!(lifecycle.poll_count.load(Ordering::Acquire), 0);
-            assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
-            assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-            assert!(runtime.complete_turn_scope(&scope));
-        }
+    async fn expired_turn_budget_cancels_running_provider() {
+        let runtime = AgentRuntime::new();
+        let mut request = AgentTurnRequest::new("model", "expires");
+        request.timeout = Duration::from_millis(20);
+        let lifecycle = Arc::new(ProviderLifecycle::default());
+        let mut provider = LifecycleProvider {
+            lifecycle: Arc::clone(&lifecycle),
+            outcome: LifecycleOutcome::Pending,
+        };
+        let result = runtime.run_text_turn(&mut provider, request).await;
+        assert!(matches!(result, Err(RuntimeError::Timeout { .. })));
+        assert_eq!(lifecycle.turn_count.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
+        assert_eq!(runtime.active_turn_generation(), None);
     }
 
     #[tokio::test]
     async fn provider_start_panics_report_unverified_partial_acquisition() {
-        for panic in 1..=2 {
+        for (panic, expected) in [
+            (
+                1,
+                "provider startup panicked; partial acquisition cleanup is unverified",
+            ),
+            (2, "provider turn panicked; resource release is unverified"),
+        ] {
             let runtime = AgentRuntime::new();
             let lifecycle = Arc::new(ProviderLifecycle::default());
             lifecycle.panic_start.store(panic, Ordering::Release);
-            let mut provider = LifecyclePollProvider {
+            let mut provider = LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
+                outcome: LifecycleOutcome::Pending,
             };
             let result = runtime
                 .run_text_turn(&mut provider, AgentTurnRequest::new("model", "start"))
                 .await;
             assert!(
                 matches!(result, Err(RuntimeError::ProviderExecutionUnverified(message))
-                if message == "provider startup panicked; partial acquisition cleanup is unverified")
+                if message == expected)
             );
-            assert_eq!(lifecycle.poll_count.load(Ordering::Acquire), 0);
+            assert_eq!(lifecycle.turn_count.load(Ordering::Acquire), 0);
             assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 0);
             assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 0);
             assert_eq!(runtime.active_turn_generation(), None);
@@ -5318,49 +5096,23 @@ mod tests {
 
     #[tokio::test]
     async fn provider_finish_panics_do_not_publish_success_or_retry_cleanup() {
-        for panic in 1..=2 {
-            let runtime = AgentRuntime::new();
-            let lifecycle = Arc::new(ProviderLifecycle::default());
-            lifecycle.panic_finish.store(panic, Ordering::Release);
-            lifecycle.release_poll.notify_one();
-            let mut provider = LifecyclePollProvider {
-                lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Finish,
-            };
-            let result = runtime
-                .run_text_turn(&mut provider, AgentTurnRequest::new("model", "finish"))
-                .await;
-            assert!(
-                matches!(result, Err(RuntimeError::ProviderExecutionUnverified(message))
-                if message == "provider finish panicked; resource release is unverified")
-            );
-            assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-            assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 0);
-            assert_eq!(runtime.active_turn_generation(), None);
-        }
-    }
-
-    #[tokio::test]
-    async fn cleanup_acquisition_panic_cleans_up_started_provider() {
         let runtime = AgentRuntime::new();
         let lifecycle = Arc::new(ProviderLifecycle::default());
-        lifecycle
-            .panic_cleanup_acquisition
-            .store(true, Ordering::Release);
-        let mut provider = LifecyclePollProvider {
+        lifecycle.panic_finish.store(true, Ordering::Release);
+        lifecycle.release_turn.notify_one();
+        let mut provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::Pending,
+            outcome: LifecycleOutcome::Finish,
         };
         let result = runtime
-            .run_text_turn(&mut provider, AgentTurnRequest::new("model", "cleanup"))
+            .run_text_turn(&mut provider, AgentTurnRequest::new("model", "finish"))
             .await;
-        assert!(matches!(
-            result,
-            Err(RuntimeError::ProviderExecutionUnverified(_))
-        ));
-        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
+        assert!(
+            matches!(result, Err(RuntimeError::ProviderExecutionUnverified(message))
+            if message == "provider turn panicked; resource release is unverified")
+        );
         assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-        assert!(!lifecycle.polling.load(Ordering::Acquire));
+        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 0);
         assert_eq!(runtime.active_turn_generation(), None);
     }
 
@@ -5369,17 +5121,17 @@ mod tests {
         let runtime = AgentRuntime::new();
         let lifecycle = Arc::new(ProviderLifecycle::default());
         lifecycle.fail_finish.store(true, Ordering::Release);
-        lifecycle.release_poll.notify_one();
-        let mut provider = LifecyclePollProvider {
+        lifecycle.release_turn.notify_one();
+        let mut provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::Finish,
+            outcome: LifecycleOutcome::Finish,
         };
         let result = runtime
             .run_text_turn(&mut provider, AgentTurnRequest::new("model", "finish"))
             .await;
         assert!(
             matches!(result, Err(RuntimeError::ProviderExecutionUnverified(message))
-            if message == "provider finish failed; resource release is unverified")
+            if message == "provider turn failed after finishing; resource release is unverified")
         );
         assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
         assert_eq!(runtime.active_turn_generation(), None);
@@ -5387,15 +5139,15 @@ mod tests {
 
     #[tokio::test]
     async fn finalization_failure_after_visible_output_is_not_retryable() {
-        for panic in 0..=2 {
+        for panic in [false, true] {
             let runtime = AgentRuntime::new();
             let lifecycle = Arc::new(ProviderLifecycle::default());
-            lifecycle.fail_finish.store(panic == 0, Ordering::Release);
+            lifecycle.fail_finish.store(!panic, Ordering::Release);
             lifecycle.panic_finish.store(panic, Ordering::Release);
-            lifecycle.release_poll.notify_one();
-            let mut provider = LifecyclePollProvider {
+            lifecycle.release_turn.notify_one();
+            let mut provider = LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::ToolCall,
+                outcome: LifecycleOutcome::ToolCall,
             };
             let result = runtime
                 .run_text_turn(&mut provider, AgentTurnRequest::new("model", "finish"))
@@ -5429,47 +5181,49 @@ mod tests {
         assert!(!provider.finished);
     }
 
+    /// Push scripted events one at a time until a terminal event, then stay pending until
+    /// cancellation, mirroring a provider whose stream has gone quiet.
+    async fn push_scripted_events(
+        queue: &mut VecDeque<ProviderTurnEvent>,
+        events: &ProviderTurnEventSink,
+        cancellation: &CancellationToken,
+    ) -> Option<RunTurnResponse> {
+        while let Some(event) = queue.pop_front() {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            let stop_reason = match &event {
+                ProviderTurnEvent::TurnFinished { stop_reason } => Some(*stop_reason),
+                _ => None,
+            };
+            events.emit(event);
+            if stop_reason.is_some() {
+                return Some(RunTurnResponse { stop_reason });
+            }
+            tokio::task::yield_now().await;
+        }
+        cancellation.cancelled().await;
+        None
+    }
+
     impl ModelProviderInvoker for FakeProvider {
-        fn start_turn<'a>(
+        fn run_turn<'a>(
             &'a mut self,
             _provider_plugin_id: Option<&'a str>,
             _request: &'a ModelTurnRequest,
-        ) -> RuntimeFuture<'a, StartTurnResponse> {
-            Box::pin(async {
-                Ok(StartTurnResponse {
-                    provider_turn_id: "turn-1".to_string(),
-                })
-            })
-        }
-
-        fn poll_turn_events<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a PollTurnEventsRequest,
-        ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
+            events: ProviderTurnEventSink,
+            cancellation: CancellationToken,
+        ) -> RuntimeFuture<'a, RunTurnResponse> {
             Box::pin(async move {
-                Ok(PollTurnEventsResponse {
-                    events: self.events.pop_front().into_iter().collect(),
-                })
+                let response = push_scripted_events(&mut self.events, &events, &cancellation).await;
+                self.finished = true;
+                Ok(response.unwrap_or_else(|| {
+                    self.cancelled = true;
+                    RunTurnResponse {
+                        stop_reason: Some(StopReason::Cancelled),
+                    }
+                }))
             })
-        }
-
-        fn cancel_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a CancelTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.cancelled = true;
-            Box::pin(async { Ok(AckResponse::default()) })
-        }
-
-        fn finish_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a FinishTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.finished = true;
-            Box::pin(async { Ok(AckResponse::default()) })
         }
     }
 
@@ -5892,47 +5646,28 @@ mod tests {
     }
 
     impl ModelProviderInvoker for MultiRoundProvider {
-        fn start_turn<'a>(
+        fn run_turn<'a>(
             &'a mut self,
             _provider_plugin_id: Option<&'a str>,
             request: &'a ModelTurnRequest,
-        ) -> RuntimeFuture<'a, StartTurnResponse> {
+            events: ProviderTurnEventSink,
+            cancellation: CancellationToken,
+        ) -> RuntimeFuture<'a, RunTurnResponse> {
             self.requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(request.clone());
             self.active = self.rounds.pop_front().expect("configured provider round");
             self.next_turn += 1;
-            let provider_turn_id = format!("turn-{}", self.next_turn);
-            Box::pin(async move { Ok(StartTurnResponse { provider_turn_id }) })
-        }
-
-        fn poll_turn_events<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a PollTurnEventsRequest,
-        ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
             Box::pin(async move {
-                Ok(PollTurnEventsResponse {
-                    events: self.active.pop_front().into_iter().collect(),
-                })
+                Ok(
+                    push_scripted_events(&mut self.active, &events, &cancellation)
+                        .await
+                        .unwrap_or(RunTurnResponse {
+                            stop_reason: Some(StopReason::Cancelled),
+                        }),
+                )
             })
-        }
-
-        fn cancel_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a CancelTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            Box::pin(async { Ok(AckResponse::default()) })
-        }
-
-        fn finish_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a FinishTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            Box::pin(async { Ok(AckResponse::default()) })
         }
     }
 
@@ -9138,7 +8873,7 @@ mod tests {
 
     #[tokio::test]
     async fn newer_runtime_text_turn_supersedes_blocked_older_turn() {
-        let runtime = AgentRuntime::new().with_poll_interval(Duration::from_millis(1));
+        let runtime = AgentRuntime::new();
         let mut first = runtime.run_streaming_text_turn(
             FakeProvider::new([]),
             AgentTurnRequest::new("test-model", "first"),
@@ -9198,26 +8933,71 @@ mod tests {
     }
     #[derive(Debug, Default)]
     struct ProviderLifecycle {
-        panic_cleanup_acquisition: AtomicBool,
         started: AtomicBool,
-        polling: AtomicBool,
-        poll_count: AtomicUsize,
+        running: AtomicBool,
+        turn_count: AtomicUsize,
         cancelled: AtomicBool,
         fail_cancel: AtomicBool,
         fail_finish: AtomicBool,
         panic_start: AtomicUsize,
-        panic_cancel: AtomicUsize,
-        panic_finish: AtomicUsize,
+        panic_cancel: AtomicBool,
+        panic_finish: AtomicBool,
         cancel_count: AtomicUsize,
         finish_count: AtomicUsize,
         finished: AtomicBool,
         dropped: AtomicBool,
-        release_poll: Notify,
+        release_turn: Notify,
+    }
+
+    impl ProviderLifecycle {
+        /// End the turn after the provider observed cancellation.
+        fn cancelled_turn(&self) -> Result<RunTurnResponse> {
+            self.cancelled.store(true, Ordering::Release);
+            self.cancel_count.fetch_add(1, Ordering::AcqRel);
+            assert!(
+                !self.panic_cancel.load(Ordering::Acquire),
+                "cancel polling secret"
+            );
+            if self.fail_cancel.load(Ordering::Acquire) {
+                return Err(RuntimeError::ProviderInvocation(
+                    "CANCEL_SECRET_SENTINEL".into(),
+                ));
+            }
+            Ok(RunTurnResponse {
+                stop_reason: Some(StopReason::Cancelled),
+            })
+        }
+
+        /// End the turn after the provider delivered its terminal event.
+        fn finished_turn(&self, stop_reason: StopReason) -> Result<RunTurnResponse> {
+            assert!(
+                !self.panic_finish.load(Ordering::Acquire),
+                "finish polling secret"
+            );
+            if self.fail_finish.load(Ordering::Acquire) {
+                return Err(RuntimeError::ProviderInvocation(
+                    "FINISH_SECRET_SENTINEL".into(),
+                ));
+            }
+            Ok(RunTurnResponse {
+                stop_reason: Some(stop_reason),
+            })
+        }
+    }
+
+    /// Counts a provider turn's end however it ends, including unwinding or being dropped.
+    struct LifecycleTurnEnd<'a>(&'a ProviderLifecycle);
+
+    impl Drop for LifecycleTurnEnd<'_> {
+        fn drop(&mut self) {
+            self.0.finished.store(true, Ordering::Release);
+            self.0.finish_count.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     #[derive(Clone, Copy)]
-    enum LifecyclePollOutcome {
-        PollError,
+    enum LifecycleOutcome {
+        TurnError,
         Finish,
         Cancelled,
         ProviderError,
@@ -9227,72 +9007,56 @@ mod tests {
         Panic,
     }
 
-    struct LifecyclePollProvider {
+    struct LifecycleProvider {
         lifecycle: Arc<ProviderLifecycle>,
-        outcome: LifecyclePollOutcome,
+        outcome: LifecycleOutcome,
     }
 
-    impl Drop for LifecyclePollProvider {
+    impl Drop for LifecycleProvider {
         fn drop(&mut self) {
             self.lifecycle.dropped.store(true, Ordering::Release);
         }
     }
 
-    impl ModelProviderInvoker for LifecyclePollProvider {
-        fn turn_cleanup_handle(
-            &mut self,
-            _provider_plugin_id: Option<&str>,
-            _provider_turn_id: &str,
-        ) -> Option<Box<dyn ProviderTurnCleanup>> {
-            assert!(
-                !self
-                    .lifecycle
-                    .panic_cleanup_acquisition
-                    .load(Ordering::Acquire),
-                "private cleanup acquisition panic"
-            );
-            None
-        }
-        fn start_turn<'a>(
+    impl ModelProviderInvoker for LifecycleProvider {
+        fn run_turn<'a>(
             &'a mut self,
             _provider_plugin_id: Option<&'a str>,
             _request: &'a ModelTurnRequest,
-        ) -> RuntimeFuture<'a, StartTurnResponse> {
+            events: ProviderTurnEventSink,
+            cancellation: CancellationToken,
+        ) -> RuntimeFuture<'a, RunTurnResponse> {
             self.lifecycle.started.store(true, Ordering::Release);
             assert_ne!(
                 self.lifecycle.panic_start.load(Ordering::Acquire),
                 1,
                 "private startup construction payload"
             );
+            let outcome = self.outcome;
             Box::pin(async move {
+                let lifecycle = &*self.lifecycle;
                 assert_ne!(
-                    self.lifecycle.panic_start.load(Ordering::Acquire),
+                    lifecycle.panic_start.load(Ordering::Acquire),
                     2,
                     "private startup polling payload"
                 );
-                Ok(StartTurnResponse {
-                    provider_turn_id: "lifecycle".to_string(),
-                })
-            })
-        }
-
-        fn poll_turn_events<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a PollTurnEventsRequest,
-        ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-            Box::pin(async move {
-                let poll_count = self.lifecycle.poll_count.fetch_add(1, Ordering::AcqRel);
-                self.lifecycle.polling.store(true, Ordering::Release);
-                if poll_count == 0 {
-                    self.lifecycle.release_poll.notified().await;
+                let _end = LifecycleTurnEnd(lifecycle);
+                let round = lifecycle.turn_count.fetch_add(1, Ordering::AcqRel);
+                lifecycle.running.store(true, Ordering::Release);
+                if round == 0 {
+                    switchy::unsync::select! {
+                        biased;
+                        () = cancellation.cancelled() => return lifecycle.cancelled_turn(),
+                        () = lifecycle.release_turn.notified() => {},
+                    }
                 }
-                match self.outcome {
-                    LifecyclePollOutcome::Cancelled => Ok(PollTurnEventsResponse {
-                        events: vec![ProviderTurnEvent::Cancelled],
-                    }),
-                    LifecyclePollOutcome::ProviderError => Ok(PollTurnEventsResponse {
-                        events: vec![ProviderTurnEvent::Error {
+                match outcome {
+                    LifecycleOutcome::Cancelled => {
+                        events.emit(ProviderTurnEvent::Cancelled);
+                        lifecycle.finished_turn(StopReason::Cancelled)
+                    }
+                    LifecycleOutcome::ProviderError => {
+                        events.emit(ProviderTurnEvent::Error {
                             error: ProviderError {
                                 code: "lifecycle_error".to_string(),
                                 category: bcode_model::ProviderErrorCategory::ProviderInternal,
@@ -9305,162 +9069,104 @@ mod tests {
                                 sources: Box::default(),
                                 retry: None,
                             },
-                        }],
-                    }),
-                    LifecyclePollOutcome::Flood => Ok(PollTurnEventsResponse {
-                        events: vec![
-                            ProviderTurnEvent::TextDelta {
-                                text: "first".to_string(),
-                            },
-                            ProviderTurnEvent::TextDelta {
-                                text: "second".to_string(),
-                            },
-                            ProviderTurnEvent::TurnFinished {
-                                stop_reason: StopReason::EndTurn,
-                            },
-                        ],
-                    }),
-                    LifecyclePollOutcome::ToolCall if poll_count == 0 => {
-                        Ok(PollTurnEventsResponse {
-                            events: vec![
-                                ProviderTurnEvent::ToolCallFinished {
-                                    call: ToolCall {
-                                        id: "lifecycle-call".to_string(),
-                                        name: "fails".to_string(),
-                                        arguments: serde_json::json!({}),
-                                    },
-                                },
-                                ProviderTurnEvent::TurnFinished {
-                                    stop_reason: StopReason::ToolCall,
-                                },
-                            ],
-                        })
+                        });
+                        cancellation.cancelled().await;
+                        lifecycle.cancelled_turn()
                     }
-                    LifecyclePollOutcome::Finish | LifecyclePollOutcome::ToolCall => {
-                        Ok(PollTurnEventsResponse {
-                            events: vec![ProviderTurnEvent::TurnFinished {
-                                stop_reason: StopReason::EndTurn,
-                            }],
-                        })
+                    LifecycleOutcome::Flood => {
+                        for text in ["first", "second"] {
+                            events.emit(ProviderTurnEvent::TextDelta {
+                                text: text.to_string(),
+                            });
+                        }
+                        events.emit(ProviderTurnEvent::TurnFinished {
+                            stop_reason: StopReason::EndTurn,
+                        });
+                        lifecycle.finished_turn(StopReason::EndTurn)
                     }
-                    LifecyclePollOutcome::PollError => Err(RuntimeError::ProviderInvocation(
+                    LifecycleOutcome::ToolCall if round == 0 => {
+                        events.emit(ProviderTurnEvent::ToolCallFinished {
+                            call: ToolCall {
+                                id: "lifecycle-call".to_string(),
+                                name: "fails".to_string(),
+                                arguments: serde_json::json!({}),
+                            },
+                        });
+                        events.emit(ProviderTurnEvent::TurnFinished {
+                            stop_reason: StopReason::ToolCall,
+                        });
+                        lifecycle.finished_turn(StopReason::ToolCall)
+                    }
+                    LifecycleOutcome::Finish | LifecycleOutcome::ToolCall => {
+                        events.emit(ProviderTurnEvent::TurnFinished {
+                            stop_reason: StopReason::EndTurn,
+                        });
+                        lifecycle.finished_turn(StopReason::EndTurn)
+                    }
+                    LifecycleOutcome::TurnError => Err(RuntimeError::ProviderInvocation(
                         "temporary polling failure".into(),
                     )),
-                    LifecyclePollOutcome::Panic => panic!("private provider panic payload"),
-                    LifecyclePollOutcome::Pending => std::future::pending().await,
-                }
-            })
-        }
-
-        fn cancel_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a CancelTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.lifecycle.cancelled.store(true, Ordering::Release);
-            self.lifecycle.cancel_count.fetch_add(1, Ordering::AcqRel);
-            assert_ne!(
-                self.lifecycle.panic_cancel.load(Ordering::Acquire),
-                1,
-                "cancel construction secret"
-            );
-            Box::pin(async move {
-                assert_ne!(
-                    self.lifecycle.panic_cancel.load(Ordering::Acquire),
-                    2,
-                    "cancel polling secret"
-                );
-                if self.lifecycle.fail_cancel.load(Ordering::Acquire) {
-                    Err(RuntimeError::ProviderInvocation(
-                        "CANCEL_SECRET_SENTINEL".into(),
-                    ))
-                } else {
-                    Ok(AckResponse::default())
-                }
-            })
-        }
-
-        fn finish_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a FinishTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.lifecycle.finished.store(true, Ordering::Release);
-            self.lifecycle.finish_count.fetch_add(1, Ordering::AcqRel);
-            assert_ne!(
-                self.lifecycle.panic_finish.load(Ordering::Acquire),
-                1,
-                "finish construction secret"
-            );
-            Box::pin(async move {
-                assert_ne!(
-                    self.lifecycle.panic_finish.load(Ordering::Acquire),
-                    2,
-                    "finish polling secret"
-                );
-                if self.lifecycle.fail_finish.load(Ordering::Acquire) {
-                    Err(RuntimeError::ProviderInvocation(
-                        "FINISH_SECRET_SENTINEL".into(),
-                    ))
-                } else {
-                    Ok(AckResponse::default())
+                    LifecycleOutcome::Panic => panic!("private provider panic payload"),
+                    LifecycleOutcome::Pending => {
+                        cancellation.cancelled().await;
+                        lifecycle.cancelled_turn()
+                    }
                 }
             })
         }
     }
 
     #[tokio::test]
-    async fn cleanup_panics_still_attempt_finish_and_preserve_cancellation() {
-        for cancel in 0..=2 {
-            for finish in 0..=2 {
-                let lifecycle = Arc::new(ProviderLifecycle::default());
-                lifecycle.panic_cancel.store(cancel, Ordering::Release);
-                lifecycle.panic_finish.store(finish, Ordering::Release);
-                let runtime = AgentRuntime::new();
-                let mut stream = runtime.run_streaming_text_turn(
-                    LifecyclePollProvider {
-                        lifecycle: Arc::clone(&lifecycle),
-                        outcome: LifecyclePollOutcome::Pending,
-                    },
-                    AgentTurnRequest::new("model", "cancel"),
-                );
-                wait_for_flag(&lifecycle.polling, "provider polling").await;
-                stream.cancel();
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    let mut errors = 0;
-                    while let Some(item) = stream.next().await {
-                        match item {
-                            AgentRuntimeStreamItem::Error(RuntimeError::Cancelled) => errors += 1,
-                            AgentRuntimeStreamItem::Event(_) => {}
-                            other => panic!("unexpected cancellation outcome: {other:?}"),
-                        }
+    async fn cancellation_panics_still_release_and_preserve_cancellation() {
+        for panic in [false, true] {
+            let lifecycle = Arc::new(ProviderLifecycle::default());
+            lifecycle.panic_cancel.store(panic, Ordering::Release);
+            let runtime = AgentRuntime::new();
+            let mut stream = runtime.run_streaming_text_turn(
+                LifecycleProvider {
+                    lifecycle: Arc::clone(&lifecycle),
+                    outcome: LifecycleOutcome::Pending,
+                },
+                AgentTurnRequest::new("model", "cancel"),
+            );
+            wait_for_flag(&lifecycle.running, "provider running").await;
+            stream.cancel();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut errors = 0;
+                while let Some(item) = stream.next().await {
+                    match item {
+                        AgentRuntimeStreamItem::Error(RuntimeError::Cancelled) => errors += 1,
+                        AgentRuntimeStreamItem::Event(_) => {}
+                        other => panic!("unexpected cancellation outcome: {other:?}"),
                     }
-                    assert_eq!(errors, 1);
-                })
-                .await
-                .expect("cleanup terminates");
-                assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
-                assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-                assert_eq!(runtime.active_turn_generation(), None);
-            }
+                }
+                assert_eq!(errors, 1);
+            })
+            .await
+            .expect("cleanup terminates");
+            assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
+            assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
+            assert_eq!(runtime.active_turn_generation(), None);
         }
     }
 
     #[tokio::test]
     async fn provider_error_event_requires_verified_release() {
-        for fail_finish in [false, true] {
+        for panic_cancel in [false, true] {
             let lifecycle = Arc::new(ProviderLifecycle::default());
-            lifecycle.fail_finish.store(fail_finish, Ordering::Release);
-            lifecycle.release_poll.notify_one();
+            lifecycle
+                .panic_cancel
+                .store(panic_cancel, Ordering::Release);
+            lifecycle.release_turn.notify_one();
             let runtime = AgentRuntime::new();
-            let mut provider = LifecyclePollProvider {
+            let mut provider = LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::ProviderError,
+                outcome: LifecycleOutcome::ProviderError,
             };
             let result = runtime
                 .run_text_turn(&mut provider, AgentTurnRequest::new("model", "error"))
                 .await;
-            if fail_finish {
+            if panic_cancel {
                 assert!(matches!(
                     result,
                     Err(RuntimeError::ProviderExecutionUnverified(_))
@@ -9475,76 +9181,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn polling_failure_requires_verified_release_before_retry() {
-        for fail_finish in [false, true] {
-            let lifecycle = Arc::new(ProviderLifecycle::default());
-            lifecycle.fail_finish.store(fail_finish, Ordering::Release);
-            lifecycle.release_poll.notify_one();
-            let runtime = AgentRuntime::new();
-            let mut provider = LifecyclePollProvider {
-                lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::PollError,
-            };
-            let result = runtime
-                .run_text_turn(&mut provider, AgentTurnRequest::new("model", "poll"))
-                .await;
-            if fail_finish {
-                assert!(matches!(
-                    result,
-                    Err(RuntimeError::ProviderExecutionUnverified(_))
-                ));
-            } else {
-                assert!(matches!(result, Err(RuntimeError::ProviderInvocation(_))));
-            }
-            assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
-            assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-            assert_eq!(runtime.active_turn_generation(), None);
-        }
+    async fn turn_call_failure_is_terminal_after_release() {
+        let lifecycle = Arc::new(ProviderLifecycle::default());
+        lifecycle.release_turn.notify_one();
+        let runtime = AgentRuntime::new();
+        let mut provider = LifecycleProvider {
+            lifecycle: Arc::clone(&lifecycle),
+            outcome: LifecycleOutcome::TurnError,
+        };
+        let result = runtime
+            .run_text_turn(&mut provider, AgentTurnRequest::new("model", "poll"))
+            .await;
+        assert!(matches!(result, Err(RuntimeError::ProviderInvocation(_))));
+        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 0);
+        assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
+        assert_eq!(runtime.active_turn_generation(), None);
     }
 
     #[tokio::test]
-    async fn provider_poll_panic_cancels_and_finishes_acquired_turn() {
+    async fn provider_turn_panic_reports_unverified_release() {
         let lifecycle = Arc::new(ProviderLifecycle::default());
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
         let runtime = AgentRuntime::new();
-        let mut provider = LifecyclePollProvider {
+        let mut provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::Panic,
+            outcome: LifecycleOutcome::Panic,
         };
         let result = runtime
             .run_text_turn(&mut provider, AgentTurnRequest::new("model", "panic"))
             .await;
         assert!(
             matches!(result, Err(RuntimeError::ProviderExecutionUnverified(message))
-            if message == "provider event polling panicked")
+            if message == "provider turn panicked; resource release is unverified")
         );
-        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 1);
+        assert_eq!(lifecycle.cancel_count.load(Ordering::Acquire), 0);
         assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
         assert_eq!(runtime.active_turn_generation(), None);
     }
 
     #[tokio::test]
     async fn provider_cancelled_event_preserves_outcome_when_finish_panics() {
-        for panic in 1..=2 {
-            let lifecycle = Arc::new(ProviderLifecycle::default());
-            lifecycle.panic_finish.store(panic, Ordering::Release);
-            lifecycle.release_poll.notify_one();
-            let runtime = AgentRuntime::new();
-            let mut provider = LifecyclePollProvider {
-                lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Cancelled,
-            };
-            let result = runtime
-                .run_text_turn(&mut provider, AgentTurnRequest::new("model", "cancel"))
-                .await;
-            assert!(matches!(result, Err(RuntimeError::Cancelled)));
-            assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
-            assert_eq!(runtime.active_turn_generation(), None);
-        }
+        let lifecycle = Arc::new(ProviderLifecycle::default());
+        lifecycle.panic_finish.store(true, Ordering::Release);
+        lifecycle.release_turn.notify_one();
+        let runtime = AgentRuntime::new();
+        let mut provider = LifecycleProvider {
+            lifecycle: Arc::clone(&lifecycle),
+            outcome: LifecycleOutcome::Cancelled,
+        };
+        let result = runtime
+            .run_text_turn(&mut provider, AgentTurnRequest::new("model", "cancel"))
+            .await;
+        assert!(matches!(result, Err(RuntimeError::Cancelled)));
+        assert_eq!(lifecycle.finish_count.load(Ordering::Acquire), 1);
+        assert_eq!(runtime.active_turn_generation(), None);
     }
 
     #[tokio::test]
-    async fn cancelled_event_on_closed_scope_still_finishes_provider() {
+    async fn cancelled_event_on_closed_scope_still_ends_provider_turn() {
         let runtime = AgentRuntime::new();
         let scope = runtime.begin_turn_scope(
             "closed",
@@ -9553,32 +9247,27 @@ mod tests {
         );
         assert!(runtime.cancel_turn_scope(&scope));
         let mut provider = FakeProvider::new([]);
-        let cancel = CancelTurnRequest {
-            provider_turn_id: "turn-1".into(),
+        let model_request = model_turn_request(&AgentTurnRequest::new("model", "closed"), None)
+            .expect("model request");
+        let mut turn = RunningProviderTurn::start(&mut provider, None, &model_request);
+        let mut output = ProviderTurnOutput {
+            provider_plugin_id: None,
+            scope: &scope,
+            start: instant_now(),
+            events: Vec::new(),
+            text: String::new(),
+            usage: None,
+            started: true,
         };
-        let finish = FinishTurnRequest {
-            provider_turn_id: "turn-1".into(),
-        };
-        let mut events = Vec::new();
-        let result = apply_provider_event_disposition(
-            &mut provider,
-            &ProviderEventContext {
-                provider_plugin_id: None,
-                cancel_request: &cancel,
-                finish_request: &finish,
-                scope: &scope,
-                start: instant_now(),
-            },
-            EventDisposition::Cancelled(AgentRuntimeEvent::Cancelled),
-            &mut String::new(),
-            &mut None,
-            &mut events,
-        )
-        .await;
+        let result = output.apply(&mut turn, ProviderTurnEvent::Cancelled).await;
         assert!(matches!(result, Err(RuntimeError::Cancelled)));
-        assert!(events.is_empty(), "closed scope must reject event delivery");
+        assert!(
+            output.events.is_empty(),
+            "closed scope must reject event delivery"
+        );
+        drop(turn);
         assert!(provider.finished);
-        assert!(!provider.cancelled);
+        assert!(provider.cancelled);
         // This direct disposition test owns scope release (normally ActiveRuntimeTurn does).
         assert!(scope.control().mark_cancelled());
         assert!(runtime.turns.release_terminal_turn(&scope));
@@ -9589,10 +9278,10 @@ mod tests {
     async fn provider_cancellation_survives_finish_error() {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         lifecycle.fail_finish.store(true, Ordering::Release);
-        lifecycle.release_poll.notify_one();
-        let mut provider = LifecyclePollProvider {
+        lifecycle.release_turn.notify_one();
+        let mut provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::Cancelled,
+            outcome: LifecycleOutcome::Cancelled,
         };
         let runtime = AgentRuntime::new();
         let error = runtime
@@ -9609,10 +9298,10 @@ mod tests {
     async fn streaming_provider_cancellation_survives_finish_error() {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         lifecycle.fail_finish.store(true, Ordering::Release);
-        lifecycle.release_poll.notify_one();
-        let provider = LifecyclePollProvider {
+        lifecycle.release_turn.notify_one();
+        let provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::Cancelled,
+            outcome: LifecycleOutcome::Cancelled,
         };
         let runtime = AgentRuntime::new();
         let mut stream = runtime
@@ -9639,18 +9328,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_error_still_finishes_after_poll_error() {
+    async fn cancel_error_after_provider_error_preserves_provider_error() {
         check_cleanup_errors(true, false).await;
     }
 
     #[tokio::test]
-    async fn finish_error_reports_unverified_provider_release() {
+    async fn cancel_panic_reports_unverified_provider_release() {
         check_cleanup_errors(false, true).await;
-    }
-
-    #[tokio::test]
-    async fn both_cleanup_errors_report_unverified_provider_release() {
-        check_cleanup_errors(true, true).await;
     }
 
     #[derive(Clone, Default)]
@@ -9672,14 +9356,12 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_diagnostics_omit_provider_error_text() {
-        for (fail_cancel, fail_finish) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            check_cleanup_diagnostics(fail_cancel, fail_finish).await;
+        for (fail_cancel, panic_cancel) in [(false, false), (true, false), (false, true)] {
+            check_cleanup_diagnostics(fail_cancel, panic_cancel).await;
         }
     }
 
-    async fn check_cleanup_diagnostics(fail_cancel: bool, fail_finish: bool) {
+    async fn check_cleanup_diagnostics(fail_cancel: bool, panic_cancel: bool) {
         use tracing::instrument::WithSubscriber as _;
 
         let capture = CleanupLog::default();
@@ -9690,36 +9372,37 @@ mod tests {
             .with_max_level(tracing::Level::WARN)
             .with_writer(move || writer.clone())
             .finish();
-        check_cleanup_errors(fail_cancel, fail_finish)
+        check_cleanup_errors(fail_cancel, panic_cancel)
             .with_subscriber(subscriber)
             .await;
         let text = String::from_utf8(capture.0.lock().expect("capture lock").clone())
             .expect("UTF-8 diagnostics");
         assert_eq!(
             text.matches("bcode.provider_cleanup_failed").count(),
-            usize::from(fail_cancel) + usize::from(fail_finish)
+            usize::from(panic_cancel)
         );
-        assert_eq!(text.contains("operation=\"cancel\""), fail_cancel);
-        assert_eq!(text.contains("operation=\"finish\""), fail_finish);
+        assert_eq!(text.contains("operation=\"cancel\""), panic_cancel);
         assert!(!text.contains("CANCEL_SECRET_SENTINEL"));
-        assert!(!text.contains("FINISH_SECRET_SENTINEL"));
+        assert!(!text.contains("cancel polling secret"));
     }
 
-    async fn check_cleanup_errors(fail_cancel: bool, fail_finish: bool) {
+    async fn check_cleanup_errors(fail_cancel: bool, panic_cancel: bool) {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         lifecycle.fail_cancel.store(fail_cancel, Ordering::Release);
-        lifecycle.fail_finish.store(fail_finish, Ordering::Release);
-        lifecycle.release_poll.notify_one();
-        let mut provider = LifecyclePollProvider {
+        lifecycle
+            .panic_cancel
+            .store(panic_cancel, Ordering::Release);
+        lifecycle.release_turn.notify_one();
+        let mut provider = LifecycleProvider {
             lifecycle: Arc::clone(&lifecycle),
-            outcome: LifecyclePollOutcome::ProviderError,
+            outcome: LifecycleOutcome::ProviderError,
         };
         let runtime = AgentRuntime::new();
         let error = runtime
             .run_text_turn(&mut provider, AgentTurnRequest::new("model", "cleanup"))
             .await
-            .expect_err("poll error remains terminal");
-        if fail_finish {
+            .expect_err("provider error remains terminal");
+        if panic_cancel {
             assert!(matches!(
                 error,
                 RuntimeError::ProviderExecutionUnverified(_)
@@ -9752,56 +9435,32 @@ mod tests {
     }
 
     impl ModelProviderInvoker for FinalizationBlockingProvider {
-        fn start_turn<'a>(
+        fn run_turn<'a>(
             &'a mut self,
             _provider_plugin_id: Option<&'a str>,
             _request: &'a ModelTurnRequest,
-        ) -> RuntimeFuture<'a, StartTurnResponse> {
+            events: ProviderTurnEventSink,
+            cancellation: CancellationToken,
+        ) -> RuntimeFuture<'a, RunTurnResponse> {
             self.round = self.round.saturating_add(1);
             self.lifecycle.started.store(true, Ordering::Release);
-            let provider_turn_id = format!("finalization-round-{}", self.round);
-            Box::pin(async move { Ok(StartTurnResponse { provider_turn_id }) })
-        }
-
-        fn poll_turn_events<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a PollTurnEventsRequest,
-        ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-            self.lifecycle.polling.store(true, Ordering::Release);
-            if self.round == 1 {
-                return Box::pin(async {
-                    Ok(PollTurnEventsResponse {
-                        events: vec![
-                            ProviderTurnEvent::TextDelta {
-                                text: "work complete".to_string(),
-                            },
-                            ProviderTurnEvent::TurnFinished {
-                                stop_reason: StopReason::EndTurn,
-                            },
-                        ],
-                    })
-                });
-            }
-            Box::pin(std::future::pending())
-        }
-
-        fn cancel_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a CancelTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.lifecycle.cancelled.store(true, Ordering::Release);
-            Box::pin(async { Ok(AckResponse::default()) })
-        }
-
-        fn finish_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a FinishTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            self.lifecycle.finished.store(true, Ordering::Release);
-            Box::pin(async { Ok(AckResponse::default()) })
+            Box::pin(async move {
+                let _end = LifecycleTurnEnd(&self.lifecycle);
+                self.lifecycle.running.store(true, Ordering::Release);
+                if self.round == 1 {
+                    events.emit(ProviderTurnEvent::TextDelta {
+                        text: "work complete".to_string(),
+                    });
+                    events.emit(ProviderTurnEvent::TurnFinished {
+                        stop_reason: StopReason::EndTurn,
+                    });
+                    return Ok(RunTurnResponse {
+                        stop_reason: Some(StopReason::EndTurn),
+                    });
+                }
+                cancellation.cancelled().await;
+                self.lifecycle.cancelled_turn()
+            })
         }
     }
 
@@ -9946,56 +9605,32 @@ mod tests {
         assert_eq!(runtime.active_turn_generation(), None);
     }
 
-    struct BlockingPollProvider;
+    struct UnresponsiveProvider;
 
-    impl ModelProviderInvoker for BlockingPollProvider {
-        fn start_turn<'a>(
+    impl ModelProviderInvoker for UnresponsiveProvider {
+        fn run_turn<'a>(
             &'a mut self,
             _provider_plugin_id: Option<&'a str>,
             _request: &'a ModelTurnRequest,
-        ) -> RuntimeFuture<'a, StartTurnResponse> {
-            Box::pin(async {
-                Ok(StartTurnResponse {
-                    provider_turn_id: "blocked".to_string(),
-                })
-            })
-        }
-
-        fn poll_turn_events<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a PollTurnEventsRequest,
-        ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
+            _events: ProviderTurnEventSink,
+            _cancellation: CancellationToken,
+        ) -> RuntimeFuture<'a, RunTurnResponse> {
+            // Ignores its cancellation token; only dropping the turn future stops it.
             Box::pin(std::future::pending())
-        }
-
-        fn cancel_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a CancelTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            Box::pin(async { Ok(AckResponse::default()) })
-        }
-
-        fn finish_turn<'a>(
-            &'a mut self,
-            _provider_plugin_id: Option<&'a str>,
-            _request: &'a FinishTurnRequest,
-        ) -> RuntimeFuture<'a, AckResponse> {
-            Box::pin(async { Ok(AckResponse::default()) })
         }
     }
 
     #[tokio::test]
-    async fn cancellation_interrupts_blocked_provider_poll() {
+    async fn cancellation_interrupts_blocked_provider_turn() {
         let cancellation = CancellationToken::new();
         let mut request = AgentTurnRequest::new("test-model", "hello");
         request.cancellation = cancellation.clone();
         let runtime = AgentRuntime::new();
-        let mut stream = runtime.run_streaming_text_turn(BlockingPollProvider, request);
+        let mut stream = runtime.run_streaming_text_turn(UnresponsiveProvider, request);
 
         cancellation.cancel();
-        let cancelled = tokio::time::timeout(Duration::from_millis(100), async {
+        // The provider ignores its token, so the runtime drops it after the settlement grace.
+        let cancelled = tokio::time::timeout(PROVIDER_SETTLEMENT_GRACE * 2, async {
             while let Some(item) = stream.next().await {
                 if matches!(item, AgentRuntimeStreamItem::Error(RuntimeError::Cancelled)) {
                     return true;
@@ -10004,7 +9639,7 @@ mod tests {
             false
         })
         .await
-        .expect("cancellation should interrupt a blocked provider poll");
+        .expect("cancellation should interrupt a blocked provider turn");
 
         assert!(cancelled);
     }
@@ -10049,18 +9684,18 @@ mod tests {
             NonZeroUsize::new(1).expect("test capacity should be positive"),
         );
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Flood,
+                outcome: LifecycleOutcome::Flood,
             },
             AgentTurnRequest::new("test-model", "hello"),
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before overflow",
         )
         .await;
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
         wait_for_flag(
             &lifecycle.dropped,
             "provider task should terminate after overflow",
@@ -10080,7 +9715,6 @@ mod tests {
                 RuntimeError::StreamBufferFull { capacity: 1 }
             ))
         ));
-        assert!(lifecycle.cancelled.load(Ordering::Acquire));
         assert!(lifecycle.finished.load(Ordering::Acquire));
         assert_eq!(runtime.active_turn_generation(), None);
     }
@@ -10094,9 +9728,9 @@ mod tests {
         let catalog =
             Arc::new(UnifiedToolCatalog::new().with_inline_tool(tool_definition("fails")));
         let mut stream = runtime.run_streaming_provider_tool_loop(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::ToolCall,
+                outcome: LifecycleOutcome::ToolCall,
             },
             request,
             catalog,
@@ -10111,11 +9745,11 @@ mod tests {
             Arc::new(NoopProviderRoundPlanner),
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before tool failure",
         )
         .await;
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
 
         let mut saw_tool_error = false;
         let mut terminal = None;
@@ -10147,18 +9781,18 @@ mod tests {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Finish,
+                outcome: LifecycleOutcome::Finish,
             },
             AgentTurnRequest::new("test-model", "hello"),
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before completion",
         )
         .await;
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
 
         let mut terminals = Vec::new();
         while let Some(item) = stream.next().await {
@@ -10190,18 +9824,18 @@ mod tests {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::ProviderError,
+                outcome: LifecycleOutcome::ProviderError,
             },
             AgentTurnRequest::new("test-model", "hello"),
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before failure",
         )
         .await;
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
 
         let mut terminal = None;
         while let Some(item) = stream.next().await {
@@ -10231,9 +9865,9 @@ mod tests {
         let mut request = AgentTurnRequest::new("test-model", "hello");
         request.timeout = Duration::from_millis(20);
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
+                outcome: LifecycleOutcome::Pending,
             },
             request,
         );
@@ -10264,13 +9898,13 @@ mod tests {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
+                outcome: LifecycleOutcome::Pending,
             },
             AgentTurnRequest::new("test-model", "hello"),
         );
-        wait_for_flag(&lifecycle.polling, "provider should enter polling").await;
+        wait_for_flag(&lifecycle.running, "provider should enter polling").await;
         stream.cancel();
         stream.cancel();
         let terminals = tokio::time::timeout(Duration::from_secs(2), async {
@@ -10296,12 +9930,12 @@ mod tests {
     #[tokio::test]
     async fn panicking_stream_worker_publishes_one_sanitized_terminal() {
         let lifecycle = Arc::new(ProviderLifecycle::default());
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Panic,
+                outcome: LifecycleOutcome::Panic,
             },
             AgentTurnRequest::new("model", "hello"),
         );
@@ -10313,7 +9947,10 @@ mod tests {
                     AgentRuntimeStreamItem::Error(RuntimeError::ProviderExecutionUnverified(
                         message,
                     )) => {
-                        assert_eq!(message, "provider event polling panicked");
+                        assert_eq!(
+                            message,
+                            "provider turn panicked; resource release is unverified"
+                        );
                         errors += 1;
                     }
                     AgentRuntimeStreamItem::Event(_) => {}
@@ -10333,12 +9970,12 @@ mod tests {
     #[tokio::test]
     async fn panicking_loop_worker_publishes_terminal_before_channel_closure() {
         let lifecycle = Arc::new(ProviderLifecycle::default());
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_provider_tool_loop(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Panic,
+                outcome: LifecycleOutcome::Panic,
             },
             AgentTurnRequest::new("model", "hello"),
             Arc::new(UnifiedToolCatalog::new()),
@@ -10360,7 +9997,10 @@ mod tests {
                     AgentLoopStreamItem::Error(RuntimeError::ProviderExecutionUnverified(
                         message,
                     )) => {
-                        assert_eq!(message, "provider event polling panicked");
+                        assert_eq!(
+                            message,
+                            "provider turn panicked; resource release is unverified"
+                        );
                         errors += 1;
                     }
                     AgentLoopStreamItem::Event(_) => {}
@@ -10404,14 +10044,14 @@ mod tests {
         let lifecycle = Arc::new(ProviderLifecycle::default());
         let runtime = AgentRuntime::new();
         let stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Pending,
+                outcome: LifecycleOutcome::Pending,
             },
             AgentTurnRequest::new("test-model", "hello"),
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before drop",
         )
         .await;
@@ -10424,7 +10064,7 @@ mod tests {
         )
         .await;
         assert!(lifecycle.started.load(Ordering::Acquire));
-        assert!(lifecycle.polling.load(Ordering::Acquire));
+        assert!(lifecycle.running.load(Ordering::Acquire));
         assert!(lifecycle.cancelled.load(Ordering::Acquire));
         assert!(lifecycle.finished.load(Ordering::Acquire));
         assert_eq!(runtime.active_turn_generation(), None);
@@ -10438,20 +10078,20 @@ mod tests {
         request.cancellation = cancellation.clone();
         let runtime = AgentRuntime::new();
         let mut stream = runtime.run_streaming_text_turn(
-            LifecyclePollProvider {
+            LifecycleProvider {
                 lifecycle: Arc::clone(&lifecycle),
-                outcome: LifecyclePollOutcome::Finish,
+                outcome: LifecycleOutcome::Finish,
             },
             request,
         );
         wait_for_flag(
-            &lifecycle.polling,
+            &lifecycle.running,
             "provider should enter polling before cancellation race",
         )
         .await;
 
         cancellation.cancel();
-        lifecycle.release_poll.notify_one();
+        lifecycle.release_turn.notify_one();
 
         let mut terminals = Vec::new();
         while let Some(item) = stream.next().await {
@@ -10484,7 +10124,7 @@ mod tests {
         let mut request = AgentTurnRequest::new("test-model", "hello");
         request.cancellation = cancellation.clone();
         let runtime = AgentRuntime::new();
-        let stream = runtime.run_streaming_text_turn(BlockingPollProvider, request);
+        let stream = runtime.run_streaming_text_turn(UnresponsiveProvider, request);
 
         drop(stream);
 

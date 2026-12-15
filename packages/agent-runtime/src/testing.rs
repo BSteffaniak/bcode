@@ -6,19 +6,17 @@
 //! and failure paths as well as successful responses.
 
 use crate::{
-    ModelProviderInvoker, ProviderRequestIdentity, ProviderRequestIdentitySource, RuntimeError,
-    RuntimeFuture,
+    CancellationToken, ModelProviderInvoker, ProviderRequestIdentity,
+    ProviderRequestIdentitySource, ProviderTurnEventSink, RuntimeError, RuntimeFuture,
 };
 use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelMessage, ModelParameters,
-    ModelTurnRequest, PollTurnEventsRequest, PollTurnEventsResponse, ProviderError,
-    ProviderErrorCategory, ProviderTurnEvent, StartTurnResponse, StopReason,
-    StructuredOutputRequest, ToolDefinition,
+    ModelMessage, ModelParameters, ModelTurnRequest, ProviderError, ProviderErrorCategory,
+    ProviderTurnEvent, RunTurnResponse, StopReason, StructuredOutputRequest, ToolDefinition,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Finite provider request identities consumed in allocation order.
 ///
@@ -69,20 +67,22 @@ impl ProviderRequestIdentitySource for ScriptedRequestIdentities {
     }
 }
 
-/// One poll operation in a scripted provider turn.
+/// One step in a scripted provider turn.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptedProviderAction {
-    /// Return this exact ordered event batch from one poll.
+    /// Push this exact ordered event batch.
+    ///
+    /// A batch containing [`ProviderTurnEvent::TurnFinished`] ends the turn after it is pushed.
     Events(Vec<ProviderTurnEvent>),
-    /// Wait for the duration and return an empty event batch.
+    /// Wait for the duration, ending early if the turn is cancelled.
     ///
     /// The delay uses the selected Switchy runtime clock. With the production Tokio backend,
     /// applications can use Tokio's optional paused-time support in their test configuration.
     Delay(Duration),
-    /// Fail the poll operation before returning provider events.
-    PollError(ProviderError),
-    /// Keep polling pending until the turn is cancelled, including across abandoned polls.
+    /// Fail the turn call after the events pushed so far.
+    TurnError(ProviderError),
+    /// Stay pending until the turn is cancelled.
     Pending,
 }
 
@@ -91,8 +91,6 @@ pub enum ScriptedProviderAction {
 pub struct ScriptedProviderTurn {
     start_error: Option<ProviderError>,
     actions: VecDeque<ScriptedProviderAction>,
-    cancel_error: Option<ProviderError>,
-    finish_error: Option<ProviderError>,
 }
 
 impl Default for ScriptedProviderTurn {
@@ -104,15 +102,13 @@ impl Default for ScriptedProviderTurn {
 impl ScriptedProviderTurn {
     /// Create an empty turn script.
     ///
-    /// An exhausted nonterminal script remains pending rather than busy-spinning. Successful
-    /// scripts should therefore include a terminal event.
+    /// An exhausted nonterminal script remains pending until cancellation rather than
+    /// busy-spinning. Successful scripts should therefore include a terminal event.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             start_error: None,
             actions: VecDeque::new(),
-            cancel_error: None,
-            finish_error: None,
         }
     }
 
@@ -137,7 +133,7 @@ impl ScriptedProviderTurn {
         ])
     }
 
-    /// Create a turn whose start operation fails.
+    /// Create a turn whose call fails before the provider starts it.
     #[must_use]
     pub fn start_error(error: ProviderError) -> Self {
         Self {
@@ -165,32 +161,18 @@ impl ScriptedProviderTurn {
         self
     }
 
-    /// Append a poll-operation failure.
+    /// Append a failure of the turn call after the events pushed so far.
     #[must_use]
-    pub fn poll_error(mut self, error: ProviderError) -> Self {
+    pub fn turn_error(mut self, error: ProviderError) -> Self {
         self.actions
-            .push_back(ScriptedProviderAction::PollError(error));
+            .push_back(ScriptedProviderAction::TurnError(error));
         self
     }
 
-    /// Append a poll that remains pending until cancellation or timeout.
+    /// Append a step that remains pending until cancellation or timeout.
     #[must_use]
     pub fn pending(mut self) -> Self {
         self.actions.push_back(ScriptedProviderAction::Pending);
-        self
-    }
-
-    /// Configure the provider cleanup cancellation operation to fail.
-    #[must_use]
-    pub fn cancel_error(mut self, error: ProviderError) -> Self {
-        self.cancel_error = Some(error);
-        self
-    }
-
-    /// Configure the provider finish operation to fail.
-    #[must_use]
-    pub fn finish_error(mut self, error: ProviderError) -> Self {
-        self.finish_error = Some(error);
         self
     }
 }
@@ -406,13 +388,13 @@ impl ScriptedProviderProbe {
         lock_state(&self.state).requests.clone()
     }
 
-    /// Snapshot provider turn IDs passed to cancellation, in call order.
+    /// Snapshot scripted turn IDs that ended by cancellation or abandonment, in order.
     #[must_use]
     pub fn cancellations(&self) -> Vec<String> {
         lock_state(&self.state).cancellations.clone()
     }
 
-    /// Snapshot provider turn IDs passed to finish, in call order.
+    /// Snapshot scripted turn IDs whose turn call ended (released), in order.
     #[must_use]
     pub fn finishes(&self) -> Vec<String> {
         lock_state(&self.state).finishes.clone()
@@ -441,7 +423,7 @@ impl ScriptedProviderProbe {
         Ok(())
     }
 
-    /// Assert how many provider cancellation calls occurred.
+    /// Assert how many started turns ended by cancellation or abandonment.
     ///
     /// # Errors
     ///
@@ -453,7 +435,7 @@ impl ScriptedProviderProbe {
         assert_call_count("cancellation", expected, self.cancellations().len())
     }
 
-    /// Assert how many provider finish calls occurred.
+    /// Assert how many started turns were released.
     ///
     /// # Errors
     ///
@@ -485,30 +467,22 @@ const fn assert_call_count(
 /// Deterministic in-process implementation of the production provider boundary.
 ///
 /// Clones share scripts and captures, which allows a probe to outlive a provider moved into an
-/// SDK stream or provider factory. Each `start_turn` consumes exactly one configured turn.
+/// SDK stream or provider factory. Each `run_turn` consumes exactly one configured turn.
 #[derive(Debug, Clone)]
 pub struct ScriptedProvider {
     state: Arc<Mutex<ScriptedProviderState>>,
+    released: Arc<Notify>,
 }
 
 #[derive(Debug)]
 struct ScriptedProviderState {
     closed: bool,
     turns: VecDeque<ScriptedProviderTurn>,
-    active: BTreeMap<String, ActiveScriptedTurn>,
+    active: BTreeMap<String, CancellationToken>,
     requests: Vec<CapturedProviderRequest>,
     cancellations: Vec<String>,
     finishes: Vec<String>,
     next_turn_id: u64,
-}
-
-#[derive(Debug)]
-struct ActiveScriptedTurn {
-    cancelled: bool,
-    cancellation_attempted: bool,
-    actions: VecDeque<ScriptedProviderAction>,
-    cancel_error: Option<ProviderError>,
-    finish_error: Option<ProviderError>,
 }
 
 impl ScriptedProvider {
@@ -525,6 +499,7 @@ impl ScriptedProvider {
                 finishes: Vec::new(),
                 next_turn_id: 0,
             })),
+            released: Arc::new(Notify::new()),
         }
     }
 
@@ -535,26 +510,71 @@ impl ScriptedProvider {
             state: Arc::clone(&self.state),
         }
     }
+
+    /// Record the request and admit the next scripted turn.
+    fn admit(
+        &self,
+        provider_plugin_id: Option<&str>,
+        request: &ModelTurnRequest,
+        cancellation: &CancellationToken,
+    ) -> crate::Result<(String, VecDeque<ScriptedProviderAction>)> {
+        let mut state = lock_state(&self.state);
+        if state.closed {
+            return Err(RuntimeError::ProviderExecutionUnverified(
+                "scripted provider admission is closed".into(),
+            ));
+        }
+        let next_turn_id = state.next_turn_id.checked_add(1).ok_or_else(|| {
+            RuntimeError::ProviderInvocation("scripted provider turn ID space exhausted".into())
+        })?;
+        let sequence = state.requests.len();
+        state.requests.push(CapturedProviderRequest {
+            sequence,
+            provider_plugin_id: provider_plugin_id.map(str::to_string),
+            request: request.clone(),
+        });
+        let Some(mut turn) = state.turns.pop_front() else {
+            return Err(script_exhausted_error());
+        };
+        if let Some(error) = turn.start_error.take() {
+            return Err(runtime_provider_error(error));
+        }
+        state.next_turn_id = next_turn_id;
+        let turn_id = format!("scripted-turn-{next_turn_id}");
+        state.active.insert(turn_id.clone(), cancellation.clone());
+        drop(state);
+        Ok((turn_id, turn.actions))
+    }
 }
 
-struct ScriptedTurnCleanup {
+/// Releases one admitted scripted turn when its call ends, however it ends.
+struct ScriptedTurnRelease {
     state: Arc<Mutex<ScriptedProviderState>>,
+    released: Arc<Notify>,
     turn_id: String,
+    completed: bool,
 }
 
-impl crate::ProviderTurnCleanup for ScriptedTurnCleanup {}
-
-impl Drop for ScriptedTurnCleanup {
+impl Drop for ScriptedTurnRelease {
     fn drop(&mut self) {
         let mut state = lock_state(&self.state);
-        // Explicit finish already removes the active turn, including its scripted failure path.
-        // Abandonment releases only this turn; it must not consume a recovery script.
-        if let Some(turn) = state.active.remove(&self.turn_id) {
-            if !turn.cancellation_attempted {
-                state.cancellations.push(self.turn_id.clone());
-            }
-            state.finishes.push(self.turn_id.clone());
+        state.active.remove(&self.turn_id);
+        if !self.completed {
+            state.cancellations.push(self.turn_id.clone());
         }
+        state.finishes.push(self.turn_id.clone());
+        drop(state);
+        self.released.notify_waiters();
+    }
+}
+
+fn cancelled_turn(events: &ProviderTurnEventSink) -> RunTurnResponse {
+    events.emit(ProviderTurnEvent::Cancelled);
+    events.emit(ProviderTurnEvent::TurnFinished {
+        stop_reason: StopReason::Cancelled,
+    });
+    RunTurnResponse {
+        stop_reason: Some(StopReason::Cancelled),
     }
 }
 
@@ -562,44 +582,19 @@ impl ModelProviderInvoker for ScriptedProvider {
     fn shutdown_wait(&mut self) -> RuntimeFuture<'_, ()> {
         let mut state = lock_state(&self.state);
         state.closed = true;
-        let ids: Vec<_> = state.active.keys().cloned().collect();
-        for id in ids {
-            let turn = state.active.get_mut(&id).expect("active turn");
-            if turn.cancel_error.is_none() {
-                turn.cancelled = true;
-                turn.actions.clear();
-            }
-            if !turn.cancellation_attempted {
-                turn.cancellation_attempted = true;
-                state.cancellations.push(id);
-            }
+        for cancellation in state.active.values() {
+            cancellation.cancel();
         }
         drop(state);
         Box::pin(async move {
-            let mut state = lock_state(&self.state);
-            let ids: Vec<_> = state.active.keys().cloned().collect();
-            let mut incomplete = false;
-            for id in ids {
-                let failed = state
-                    .active
-                    .get(&id)
-                    .expect("active turn")
-                    .finish_error
-                    .is_some();
-                state.finishes.push(id.clone());
-                if failed {
-                    incomplete = true;
-                } else {
-                    state.active.remove(&id);
+            loop {
+                let released = self.released.notified();
+                let mut released = std::pin::pin!(released);
+                released.as_mut().enable();
+                if lock_state(&self.state).active.is_empty() {
+                    return Ok(());
                 }
-            }
-            drop(state);
-            if incomplete {
-                Err(RuntimeError::ProviderExecutionUnverified(
-                    "scripted provider shutdown release is unverified".into(),
-                ))
-            } else {
-                Ok(())
+                released.await;
             }
         })
     }
@@ -608,148 +603,57 @@ impl ModelProviderInvoker for ScriptedProvider {
         // Scripted turns own no background work; draining requires no clock advancement.
         self.shutdown_wait()
     }
-    fn turn_cleanup_handle(
-        &mut self,
-        _provider_plugin_id: Option<&str>,
-        provider_turn_id: &str,
-    ) -> Option<Box<dyn crate::ProviderTurnCleanup>> {
-        Some(Box::new(ScriptedTurnCleanup {
-            state: Arc::clone(&self.state),
-            turn_id: provider_turn_id.to_owned(),
-        }))
-    }
 
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         Box::pin(async move {
-            let mut state = lock_state(&self.state);
-            if state.closed {
-                return Err(RuntimeError::ProviderExecutionUnverified(
-                    "scripted provider admission is closed".into(),
-                ));
-            }
-            let next_turn_id = state.next_turn_id.checked_add(1).ok_or_else(|| {
-                RuntimeError::ProviderInvocation("scripted provider turn ID space exhausted".into())
-            })?;
-            let sequence = state.requests.len();
-            state.requests.push(CapturedProviderRequest {
-                sequence,
-                provider_plugin_id: provider_plugin_id.map(str::to_string),
-                request: request.clone(),
-            });
-            let turn = state.turns.pop_front();
-            let result = if let Some(mut turn) = turn {
-                if let Some(error) = turn.start_error.take() {
-                    Err(runtime_provider_error(error))
-                } else {
-                    state.next_turn_id = next_turn_id;
-                    let provider_turn_id = format!("scripted-turn-{}", state.next_turn_id);
-                    state.active.insert(
-                        provider_turn_id.clone(),
-                        ActiveScriptedTurn {
-                            cancelled: false,
-                            cancellation_attempted: false,
-                            actions: turn.actions,
-                            cancel_error: turn.cancel_error,
-                            finish_error: turn.finish_error,
-                        },
-                    );
-                    Ok(StartTurnResponse { provider_turn_id })
-                }
-            } else {
-                Err(script_exhausted_error())
+            let (turn_id, mut actions) = self.admit(provider_plugin_id, request, &cancellation)?;
+            let mut release = ScriptedTurnRelease {
+                state: Arc::clone(&self.state),
+                released: Arc::clone(&self.released),
+                turn_id,
+                completed: false,
             };
-            drop(state);
-            result
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            let action = {
-                let mut state = lock_state(&self.state);
-                state.active.get_mut(&request.provider_turn_id).map_or_else(
-                    || Err(unknown_turn_error(&request.provider_turn_id)),
-                    |turn| {
-                        if turn.cancelled {
-                            return Ok(ScriptedProviderAction::Events(vec![
-                                ProviderTurnEvent::Cancelled,
-                            ]));
-                        }
-                        if matches!(turn.actions.front(), Some(ScriptedProviderAction::Pending)) {
-                            return Ok(ScriptedProviderAction::Pending);
-                        }
-                        Ok(turn
-                            .actions
-                            .pop_front()
-                            .unwrap_or(ScriptedProviderAction::Pending))
-                    },
-                )
-            };
-            match action? {
-                ScriptedProviderAction::Events(events) => Ok(PollTurnEventsResponse { events }),
-                ScriptedProviderAction::Delay(delay) => {
-                    switchy::unsync::time::sleep(delay).await;
-                    Ok(PollTurnEventsResponse { events: Vec::new() })
+            loop {
+                if cancellation.is_cancelled() {
+                    return Ok(cancelled_turn(&events));
                 }
-                ScriptedProviderAction::PollError(error) => Err(runtime_provider_error(error)),
-                ScriptedProviderAction::Pending => future::pending().await,
-            }
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        let result = {
-            let mut state = lock_state(&self.state);
-            state.cancellations.push(request.provider_turn_id.clone());
-            state
-                .active
-                .get_mut(&request.provider_turn_id)
-                .and_then(|turn| {
-                    turn.cancellation_attempted = true;
-                    if turn.cancel_error.is_none() {
-                        turn.cancelled = true;
-                        turn.actions.clear();
+                match actions
+                    .pop_front()
+                    .unwrap_or(ScriptedProviderAction::Pending)
+                {
+                    ScriptedProviderAction::Events(batch) => {
+                        let stop_reason = batch.iter().find_map(|event| match event {
+                            ProviderTurnEvent::TurnFinished { stop_reason } => Some(*stop_reason),
+                            _ => None,
+                        });
+                        for event in batch {
+                            events.emit(event);
+                        }
+                        if stop_reason.is_some() {
+                            release.completed = true;
+                            return Ok(RunTurnResponse { stop_reason });
+                        }
                     }
-                    turn.cancel_error.clone()
-                })
-                .map_or_else(
-                    || Ok(AckResponse::default()),
-                    |error| Err(runtime_provider_error(error)),
-                )
-        };
-        Box::pin(async move { result })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        let result = {
-            let mut state = lock_state(&self.state);
-            state.finishes.push(request.provider_turn_id.clone());
-            state
-                .active
-                .remove(&request.provider_turn_id)
-                .and_then(|turn| turn.finish_error)
-                .map_or_else(
-                    || Ok(AckResponse::default()),
-                    |error| Err(runtime_provider_error(error)),
-                )
-        };
-        Box::pin(async move { result })
+                    ScriptedProviderAction::Delay(delay) => {
+                        switchy::unsync::select! {
+                            () = cancellation.cancelled() => {},
+                            () = switchy::unsync::time::sleep(delay) => {},
+                        }
+                    }
+                    ScriptedProviderAction::TurnError(error) => {
+                        release.completed = true;
+                        return Err(runtime_provider_error(error));
+                    }
+                    ScriptedProviderAction::Pending => cancellation.cancelled().await,
+                }
+            }
+        })
     }
 }
 
@@ -782,272 +686,147 @@ fn script_exhausted_error() -> RuntimeError {
     })
 }
 
-fn unknown_turn_error(provider_turn_id: &str) -> RuntimeError {
-    runtime_provider_error(ProviderError {
-        code: "unknown_scripted_turn".to_string(),
-        category: ProviderErrorCategory::InvalidRequest,
-        message: format!("scripted provider turn {provider_turn_id} is not active"),
-        retryable: false,
-        provider_message: None,
-        failure: None,
-        request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
-        retry: None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn model_request(prompt: &str) -> ModelTurnRequest {
+        crate::model_turn_request(&crate::AgentTurnRequest::new("model", prompt), None)
+            .expect("request")
+    }
+
     #[tokio::test]
-    async fn abandoned_pending_poll_does_not_advance_script() {
+    async fn cancellation_ends_pending_turn_and_records_release() {
         let mut provider = ScriptedProvider::new([ScriptedProviderTurn::new().pending().events([
             ProviderTurnEvent::TextDelta {
                 text: "unreachable".into(),
             },
         ])]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "pending"), None)
-                .expect("request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        let poll = PollTurnEventsRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        for _ in 0..2 {
-            let mut future = provider.poll_turn_events(None, &poll);
-            std::future::poll_fn(|cx| {
-                assert!(future.as_mut().poll(cx).is_pending());
-                std::task::Poll::Ready(())
-            })
-            .await;
-        }
-        provider
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: poll.provider_turn_id.clone(),
-                },
-            )
-            .await
-            .expect("cancel");
-        let response = provider
-            .poll_turn_events(None, &poll)
-            .await
-            .expect("cancelled poll");
-        assert_eq!(response.events, [ProviderTurnEvent::Cancelled]);
+        let request = model_request("pending");
+        let (sink, mut receiver) = ProviderTurnEventSink::channel();
+        let cancellation = CancellationToken::new();
+        let mut turn = provider.run_turn(None, &request, sink, cancellation.clone());
+        std::future::poll_fn(|cx| {
+            assert!(turn.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        cancellation.cancel();
+        let response = turn.await.expect("cancelled turn");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        assert_eq!(receiver.try_recv(), Some(ProviderTurnEvent::Cancelled));
+        let probe = provider.probe();
+        assert_eq!(probe.cancellations(), ["scripted-turn-1"]);
+        assert_eq!(probe.finishes(), ["scripted-turn-1"]);
         provider.shutdown_wait().await.expect("drain");
     }
 
     #[tokio::test]
-    async fn unpolled_poll_preserves_scripted_action() {
-        let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("retained")]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "poll"), None)
-                .expect("request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        let poll = PollTurnEventsRequest {
-            provider_turn_id: started.provider_turn_id,
-        };
-        drop(provider.poll_turn_events(None, &poll));
-        let response = provider.poll_turn_events(None, &poll).await.expect("poll");
-        assert!(response.events.iter().any(|event| matches!(event,
-            ProviderTurnEvent::TextDelta { text } if text == "retained")));
-        provider.shutdown_wait().await.expect("drain");
-    }
-
-    #[tokio::test]
-    async fn successful_cancellation_prevents_queued_output() {
+    async fn cancellation_before_start_prevents_scripted_output() {
         let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("stale")]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "cancel"), None)
-                .expect("request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        provider
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: started.provider_turn_id.clone(),
-                },
-            )
+        let request = model_request("cancel");
+        let (sink, mut receiver) = ProviderTurnEventSink::channel();
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
+        let response = provider
+            .run_turn(None, &request, sink, cancellation)
             .await
-            .expect("cancel");
-        for _ in 0..2 {
-            let response = provider
-                .poll_turn_events(
-                    None,
-                    &PollTurnEventsRequest {
-                        provider_turn_id: started.provider_turn_id.clone(),
-                    },
-                )
-                .await
-                .expect("poll cancelled turn");
-            assert!(matches!(
-                response.events.as_slice(),
-                [ProviderTurnEvent::Cancelled]
-            ));
+            .expect("cancelled turn");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
+        while let Some(event) = receiver.try_recv() {
+            assert!(!matches!(event, ProviderTurnEvent::TextDelta { .. }));
         }
-        provider.shutdown_wait().await.expect("drain");
     }
 
     #[tokio::test]
-    async fn failed_shutdown_retains_active_turn_for_explicit_cleanup() {
-        let mut provider = ScriptedProvider::new([
-            ScriptedProviderTurn::new().pending(),
-            ScriptedProviderTurn::new().pending(),
-        ]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "shutdown"), None)
-                .expect("request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        let healthy = provider
-            .start_turn(None, &request)
+    async fn terminal_batch_ends_turn_without_cancellation() {
+        let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("done")]);
+        let request = model_request("done");
+        let (sink, mut receiver) = ProviderTurnEventSink::channel();
+        let response = provider
+            .run_turn(None, &request, sink, CancellationToken::new())
             .await
-            .expect("second start");
-        let RuntimeError::Provider { error, .. } = script_exhausted_error() else {
-            panic!("typed fixture error");
-        };
-        lock_state(&provider.state)
-            .active
-            .get_mut(&started.provider_turn_id)
-            .expect("active")
-            .finish_error = Some(*error);
-        assert!(matches!(
-            provider.shutdown_wait().await,
-            Err(RuntimeError::ProviderExecutionUnverified(_))
-        ));
-        assert_eq!(lock_state(&provider.state).active.len(), 1);
-        assert!(
-            !lock_state(&provider.state)
-                .active
-                .contains_key(&healthy.provider_turn_id)
-        );
-        assert_eq!(lock_state(&provider.state).finishes.len(), 2);
-        lock_state(&provider.state)
-            .active
-            .get_mut(&started.provider_turn_id)
-            .expect("retained")
-            .finish_error = None;
-        provider
-            .shutdown_wait()
-            .await
-            .expect("release after recovery");
-        assert!(lock_state(&provider.state).active.is_empty());
+            .expect("turn");
+        assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
+        assert_eq!(receiver.try_recv(), Some(ProviderTurnEvent::TurnStarted));
+        let probe = provider.probe();
+        assert_eq!(probe.cancellations(), [] as [String; 0]);
+        assert_eq!(probe.finishes(), ["scripted-turn-1"]);
     }
 
     #[tokio::test]
-    async fn abandoned_shutdown_closes_admission_and_retains_turn_until_drained() {
+    async fn abandoned_shutdown_closes_admission_and_drains_turns() {
         let mut provider = ScriptedProvider::new([ScriptedProviderTurn::new().pending()]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "shutdown"), None)
-                .expect("request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        drop(provider.shutdown_wait());
-        assert!(provider.start_turn(None, &request).await.is_err());
-        {
-            let state = lock_state(&provider.state);
-            assert_eq!(state.requests.len(), 1);
-            assert_eq!(state.active.len(), 1);
-            assert_eq!(
-                state.cancellations,
-                std::slice::from_ref(&started.provider_turn_id)
-            );
-            assert!(state.finishes.is_empty());
-            drop(state);
+        let mut running = provider.clone();
+        let request = model_request("shutdown");
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        let turn = tokio::spawn({
+            let request = request.clone();
+            async move {
+                running
+                    .run_turn(None, &request, sink, CancellationToken::new())
+                    .await
+            }
+        });
+        while lock_state(&provider.state).active.is_empty() {
+            tokio::task::yield_now().await;
         }
+        drop(provider.shutdown_wait());
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        assert!(
+            provider
+                .run_turn(None, &request, sink, CancellationToken::new())
+                .await
+                .is_err()
+        );
         provider.shutdown(Duration::ZERO).await.expect("drain");
         provider.shutdown_wait().await.expect("idempotent drain");
+        let response = turn.await.expect("join").expect("cancelled turn");
+        assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
         let state = lock_state(&provider.state);
         assert!(state.active.is_empty());
-        assert_eq!(state.finishes, [started.provider_turn_id]);
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn explicit_cancel_then_abandonment_records_no_duplicate_cancellation() {
-        let mut provider = ScriptedProvider::new([ScriptedProviderTurn::new().pending()]);
-        let request = crate::model_turn_request(
-            &crate::AgentTurnRequest::new("model", "cancel then abandon"),
-            None,
-        )
-        .expect("model request");
-        let started = provider.start_turn(None, &request).await.expect("start");
-        let cleanup = provider.turn_cleanup_handle(None, &started.provider_turn_id);
-        provider
-            .cancel_turn(
-                None,
-                &CancelTurnRequest {
-                    provider_turn_id: started.provider_turn_id.clone(),
-                },
-            )
-            .await
-            .expect("explicit cancel");
-        // Capture history is observational, not the source of active lifecycle state.
-        lock_state(&provider.state).cancellations.clear();
-        drop(cleanup);
-        let state = lock_state(&provider.state);
-        assert!(state.active.is_empty());
-        assert!(state.cancellations.is_empty());
-        assert_eq!(state.finishes, [started.provider_turn_id]);
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn exhausted_turn_ids_preserve_active_turn_and_unused_script() {
-        let mut provider = ScriptedProvider::new([
-            ScriptedProviderTurn::new().pending(),
-            ScriptedProviderTurn::complete_text("unused"),
-        ]);
-        lock_state(&provider.state).next_turn_id = u64::MAX - 1;
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "exhaustion"), None)
-                .expect("model request");
-        let started = provider.start_turn(None, &request).await.expect("last ID");
         assert_eq!(
-            started.provider_turn_id,
-            format!("scripted-turn-{}", u64::MAX)
+            state.requests.len(),
+            1,
+            "closed admission records no request"
         );
-        let cleanup = provider.turn_cleanup_handle(None, &started.provider_turn_id);
+        assert_eq!(state.finishes, ["scripted-turn-1"]);
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn exhausted_turn_ids_preserve_unused_script() {
+        let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("unused")]);
+        lock_state(&provider.state).next_turn_id = u64::MAX;
+        let request = model_request("exhaustion");
         for _ in 0..2 {
+            let (sink, _receiver) = ProviderTurnEventSink::channel();
             let error = provider
-                .start_turn(None, &request)
+                .run_turn(None, &request, sink, CancellationToken::new())
                 .await
                 .expect_err("ID exhaustion");
             assert!(matches!(error, RuntimeError::ProviderInvocation(message)
                 if message == "scripted provider turn ID space exhausted"));
             let state = lock_state(&provider.state);
-            assert_eq!(state.active.len(), 1);
-            assert!(state.active.contains_key(&started.provider_turn_id));
-            assert_eq!(state.requests.len(), 1);
+            assert!(state.active.is_empty());
+            assert_eq!(state.requests, [] as [CapturedProviderRequest; 0]);
             assert_eq!(state.turns.len(), 1);
             drop(state);
         }
-        drop(cleanup);
-        let state = lock_state(&provider.state);
-        assert!(state.active.is_empty());
-        assert_eq!(
-            state.cancellations,
-            std::slice::from_ref(&started.provider_turn_id)
-        );
-        assert_eq!(state.finishes, [started.provider_turn_id]);
-        assert_eq!(state.turns.len(), 1);
-        drop(state);
     }
 
     #[tokio::test]
-    async fn dropping_unpolled_start_preserves_script_and_acquires_nothing() {
+    async fn dropping_unpolled_turn_preserves_script_and_acquires_nothing() {
         let mut provider = ScriptedProvider::new([ScriptedProviderTurn::complete_text("retained")]);
-        let request =
-            crate::model_turn_request(&crate::AgentTurnRequest::new("model", "unpolled"), None)
-                .expect("model request");
-        drop(provider.start_turn(None, &request));
+        let request = model_request("unpolled");
+        let (sink, _receiver) = ProviderTurnEventSink::channel();
+        drop(provider.run_turn(None, &request, sink, CancellationToken::new()));
         {
             let state = lock_state(&provider.state);
             assert!(state.active.is_empty());
-            assert!(state.requests.is_empty());
-            assert!(state.cancellations.is_empty());
-            assert!(state.finishes.is_empty());
+            assert_eq!(state.requests, [] as [CapturedProviderRequest; 0]);
+            assert_eq!(state.cancellations, [] as [String; 0]);
+            assert_eq!(state.finishes, [] as [String; 0]);
             assert_eq!(state.turns.len(), 1);
             drop(state);
         }
@@ -1063,7 +842,7 @@ mod tests {
         assert!(state.active.is_empty());
         assert_eq!(state.requests.len(), 1);
         assert_eq!(state.finishes.len(), 1);
-        assert!(state.cancellations.is_empty());
+        assert_eq!(state.cancellations, [] as [String; 0]);
         drop(state);
     }
 }

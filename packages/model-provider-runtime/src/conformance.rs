@@ -1,23 +1,25 @@
-//! Deterministic conformance checks for `bcode.model-provider/v1` adapters.
+//! Deterministic conformance checks for [`bcode_model::MODEL_PROVIDER_INTERFACE_ID`] adapters.
 //!
-//! The suite uses only the public typed provider operations. Provider authors can therefore run
+//! The suite uses only the public typed provider operations, and serves every turn through the
+//! push-streamed [`bcode_model::OP_RUN_TURN`] call. Provider authors can therefore run
 //! it against an in-process adapter, a loaded native plugin, or a transport proxy by implementing
 //! [`BlockingModelProviderInvoker`]. It intentionally does not depend on Bcode's TUI, daemon, or
 //! bundled provider implementations.
 
-use crate::BlockingModelProviderInvoker;
+use crate::{BlockingModelProviderInvoker, BoundedTurn, run_turn_with_timeout};
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ContentBlock, FinishTurnRequest, MessageRole, ModelCapability,
-    ModelInfo, ModelList, ModelListRequest, ModelMessage, ModelParameters, ModelTurnRequest,
-    NativeWebSearchRequest, NativeWebSearchResponse, PollTurnEventsRequest, PollTurnEventsResponse,
-    PromptCacheHints, PromptCacheMode, PromptCachePoint, ProviderCapabilities, ProviderCapability,
-    ProviderErrorCategory, ProviderRequestContext, ProviderRequestProjection, ProviderTurnEvent,
-    StartTurnResponse, StopReason, StructuredOutputRequest, ToolCallRequestPolicy, ToolChoice,
-    ToolDefinition, ToolResult, ToolSchemaMode, ValidateConfigRequest, ValidateConfigResponse,
+    ContentBlock, MessageRole, ModelCapability, ModelInfo, ModelList, ModelListRequest,
+    ModelMessage, ModelParameters, ModelTurnRequest, NativeWebSearchRequest,
+    NativeWebSearchResponse, PromptCacheHints, PromptCacheMode, PromptCachePoint,
+    ProviderCapabilities, ProviderCapability, ProviderErrorCategory, ProviderRequestContext,
+    ProviderRequestProjection, ProviderTurnEvent, StopReason, StructuredOutputRequest,
+    ToolCallRequestPolicy, ToolChoice, ToolDefinition, ToolResult, ToolSchemaMode,
+    ValidateConfigRequest, ValidateConfigResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::ops::ControlFlow;
+use std::time::Duration;
 
 const BASE_TURN: &str = "baseline turn";
 const CANCELLATION: &str = "cancellation";
@@ -42,10 +44,8 @@ pub struct ProviderConformanceOptions {
     pub validation_config: BTreeMap<String, String>,
     /// Optional profile passed to `validate_config`.
     pub validation_profile: Option<String>,
-    /// Maximum time to wait for each provider turn to terminate.
+    /// Maximum time to wait for each provider turn to terminate before cancelling its call.
     pub turn_timeout: Duration,
-    /// Delay between empty event polls.
-    pub poll_interval: Duration,
 }
 
 impl Default for ProviderConformanceOptions {
@@ -57,7 +57,6 @@ impl Default for ProviderConformanceOptions {
             validation_config: BTreeMap::new(),
             validation_profile: None,
             turn_timeout: Duration::from_secs(30),
-            poll_interval: Duration::from_millis(10),
         }
     }
 }
@@ -98,11 +97,8 @@ pub enum ProviderConformanceError {
     Invocation { case: &'static str, message: String },
     /// The adapter returned typed data that violates the provider contract.
     Violation { case: &'static str, message: String },
-    /// A turn did not terminate within the configured bound.
-    Timeout {
-        case: &'static str,
-        provider_turn_id: String,
-    },
+    /// A turn did not terminate within the configured bound, so the suite cancelled its call.
+    Timeout { case: &'static str },
 }
 
 impl fmt::Display for ProviderConformanceError {
@@ -120,12 +116,9 @@ impl fmt::Display for ProviderConformanceError {
                     "provider conformance case '{case}' failed: {message}"
                 )
             }
-            Self::Timeout {
-                case,
-                provider_turn_id,
-            } => write!(
+            Self::Timeout { case } => write!(
                 formatter,
-                "provider conformance case '{case}' timed out for turn '{provider_turn_id}'"
+                "provider conformance case '{case}' timed out before its turn terminated"
             ),
         }
     }
@@ -135,7 +128,7 @@ impl std::error::Error for ProviderConformanceError {}
 
 /// Stateful validator for normalized events from one provider turn.
 ///
-/// The validator accepts empty poll batches and all optional metadata events, while enforcing
+/// The validator accepts empty event batches and all optional metadata events, while enforcing
 /// ordering, tool-call correlation, usage coherence, normalized error shape, and one terminal
 /// outcome. Call [`Self::finish`] after the provider reports a terminal event.
 #[derive(Debug, Default)]
@@ -1397,57 +1390,36 @@ where
     execute_turn(invoker, options, case, request, cancel_immediately).map(|(summary, _)| summary)
 }
 
+/// Serve one turn through `run_turn`, validating every streamed event as it arrives.
+///
+/// With `cancel_after_start`, the suite cancels the streaming call once the provider has emitted
+/// its first event; the provider must still end the turn with a valid terminal sequence.
 fn execute_turn<I>(
     invoker: &mut I,
     options: &ProviderConformanceOptions,
     case: &'static str,
     request: &ModelTurnRequest,
-    cancel_immediately: bool,
+    cancel_after_start: bool,
 ) -> Result<(ProviderEventSummary, String), ProviderConformanceError>
 where
     I: BlockingModelProviderInvoker,
 {
-    let start: StartTurnResponse =
-        invoke(invoker, options, case, bcode_model::OP_START_TURN, &request)?;
-    if start.provider_turn_id.is_empty() {
-        return violation(case, "start_turn returned an empty provider turn id");
-    }
-    if cancel_immediately
-        && let Err(error) = cancel_turn(invoker, options, case, &start.provider_turn_id)
-    {
-        let _ = finish_turn(invoker, options, case, &start.provider_turn_id);
-        return Err(error);
-    }
-
-    let deadline = Instant::now() + options.turn_timeout;
     let mut validator = ProviderEventValidator::default();
     let mut text = String::new();
-    while !validator.is_terminal() {
-        if Instant::now() >= deadline {
-            cancel_turn(invoker, options, case, &start.provider_turn_id)?;
-            finish_turn(invoker, options, case, &start.provider_turn_id)?;
-            return Err(ProviderConformanceError::Timeout {
-                case,
-                provider_turn_id: start.provider_turn_id,
-            });
-        }
-        let response: PollTurnEventsResponse = match invoke(
-            invoker,
-            options,
-            case,
-            bcode_model::OP_POLL_TURN_EVENTS,
-            &PollTurnEventsRequest {
-                provider_turn_id: start.provider_turn_id.clone(),
-            },
-        ) {
-            Ok(response) => response,
-            Err(error) => {
-                best_effort_cleanup(invoker, options, case, &start.provider_turn_id);
-                return Err(error);
+    let mut stream_violation = None;
+    let BoundedTurn {
+        response,
+        timed_out,
+    } = run_turn_with_timeout(
+        invoker,
+        options.provider_plugin_id.as_deref(),
+        request,
+        options.turn_timeout,
+        &mut |event| {
+            if stream_violation.is_some() {
+                return ControlFlow::Break(());
             }
-        };
-        for event in &response.events {
-            match event {
+            match &event {
                 ProviderTurnEvent::TextDelta { text: delta }
                 | ProviderTurnEvent::Output {
                     event: bcode_model::ProviderOutputEvent::TextDelta { text: delta },
@@ -1455,114 +1427,37 @@ where
                 } => text.push_str(delta),
                 _ => {}
             }
-        }
-        if let Err(error) = validator.observe(&response.events) {
-            best_effort_cleanup(invoker, options, case, &start.provider_turn_id);
-            return Err(recase(error, case));
-        }
-        if response.events.is_empty() {
-            std::thread::sleep(options.poll_interval);
-        }
-    }
-    let summary = match validator.finish() {
-        Ok(summary) => summary,
-        Err(error) => {
-            best_effort_cleanup(invoker, options, case, &start.provider_turn_id);
-            return Err(recase(error, case));
-        }
-    };
-    if let Err(error) = assert_turn_drained(invoker, options, case, &start.provider_turn_id) {
-        best_effort_cleanup(invoker, options, case, &start.provider_turn_id);
-        return Err(error);
-    }
-    finish_turn(invoker, options, case, &start.provider_turn_id)?;
-    // Cleanup is required to be idempotent and safe after completion races.
-    finish_turn(invoker, options, case, &start.provider_turn_id)?;
-    cancel_turn(invoker, options, case, &start.provider_turn_id)?;
-    assert_turn_drained(invoker, options, case, &start.provider_turn_id)?;
-    Ok((summary, text))
-}
-
-fn best_effort_cleanup<I>(
-    invoker: &mut I,
-    options: &ProviderConformanceOptions,
-    case: &'static str,
-    provider_turn_id: &str,
-) where
-    I: BlockingModelProviderInvoker,
-{
-    let _ = cancel_turn(invoker, options, case, provider_turn_id);
-    let _ = finish_turn(invoker, options, case, provider_turn_id);
-}
-
-fn assert_turn_drained<I>(
-    invoker: &mut I,
-    options: &ProviderConformanceOptions,
-    case: &'static str,
-    provider_turn_id: &str,
-) -> Result<(), ProviderConformanceError>
-where
-    I: BlockingModelProviderInvoker,
-{
-    let response: PollTurnEventsResponse = invoke(
-        invoker,
-        options,
-        case,
-        bcode_model::OP_POLL_TURN_EVENTS,
-        &PollTurnEventsRequest {
-            provider_turn_id: provider_turn_id.to_string(),
+            if let Err(error) = validator.observe(std::slice::from_ref(&event)) {
+                // The verdict is known; end the provider call instead of waiting it out.
+                stream_violation = Some(error);
+                return ControlFlow::Break(());
+            }
+            if cancel_after_start {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
         },
-    )?;
-    if response.events.is_empty() {
-        Ok(())
-    } else {
-        violation(
+    );
+    if let Some(error) = stream_violation {
+        return Err(recase(error, case));
+    }
+    if timed_out {
+        return Err(ProviderConformanceError::Timeout { case });
+    }
+    let response =
+        response.map_err(|message| ProviderConformanceError::Invocation { case, message })?;
+    let summary = validator.finish().map_err(|error| recase(error, case))?;
+    if response
+        .stop_reason
+        .is_some_and(|stop_reason| stop_reason != summary.stop_reason)
+    {
+        return violation(
             case,
-            "polling replayed events after terminal delivery or cleanup",
-        )
+            "run_turn returned a stop reason that differs from its streamed TurnFinished",
+        );
     }
-}
-
-fn cancel_turn<I>(
-    invoker: &mut I,
-    options: &ProviderConformanceOptions,
-    case: &'static str,
-    provider_turn_id: &str,
-) -> Result<(), ProviderConformanceError>
-where
-    I: BlockingModelProviderInvoker,
-{
-    let _: AckResponse = invoke(
-        invoker,
-        options,
-        case,
-        bcode_model::OP_CANCEL_TURN,
-        &CancelTurnRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        },
-    )?;
-    Ok(())
-}
-
-fn finish_turn<I>(
-    invoker: &mut I,
-    options: &ProviderConformanceOptions,
-    case: &'static str,
-    provider_turn_id: &str,
-) -> Result<(), ProviderConformanceError>
-where
-    I: BlockingModelProviderInvoker,
-{
-    let _: AckResponse = invoke(
-        invoker,
-        options,
-        case,
-        bcode_model::OP_FINISH_TURN,
-        &FinishTurnRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        },
-    )?;
-    Ok(())
+    Ok((summary, text))
 }
 
 fn invoke<I, Q, R>(
@@ -1871,12 +1766,7 @@ fn recase(error: ProviderConformanceError, case: &'static str) -> ProviderConfor
         ProviderConformanceError::Violation { message, .. } => {
             ProviderConformanceError::Violation { case, message }
         }
-        ProviderConformanceError::Timeout {
-            provider_turn_id, ..
-        } => ProviderConformanceError::Timeout {
-            case,
-            provider_turn_id,
-        },
+        ProviderConformanceError::Timeout { .. } => ProviderConformanceError::Timeout { case },
     }
 }
 

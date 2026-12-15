@@ -719,22 +719,24 @@ impl ModelHostOperations {
             if turn.cancel.load(Ordering::Acquire) || turn.expires_at <= now() {
                 return Ok(());
             }
-            let started = tokio::time::timeout(
-                Duration::from_mins(1),
-                invoke_model_provider_start_turn_with_custody(
-                    state,
-                    Some(route.clone()),
-                    &request,
-                    scope.clone(),
-                    &self.config,
-                    credential_custody.clone(),
-                ),
+            let Some(error) = stream_provider_turn(
+                turn,
+                tokio::time::timeout(
+                    Duration::from_mins(1),
+                    invoke_model_provider_run_turn_with_custody(
+                        state,
+                        Some(route.clone()),
+                        &request,
+                        scope.clone(),
+                        &self.config,
+                        credential_custody.clone(),
+                    ),
+                )
+                .await
+                .map_err(|_| "start_failed_no_retry")?
+                .map_err(|_| "start_failed_no_retry")?,
             )
-            .await
-            .map_err(|_| "start_failed_no_retry")?
-            .map_err(|_| "start_failed_no_retry")?;
-            let Some(error) =
-                poll_provider_turn(state, turn, route.clone(), started, scope.clone()).await?
+            .await?
             else {
                 return Ok(());
             };
@@ -909,15 +911,19 @@ fn build_turn_request(
     }
 }
 
-async fn poll_provider_turn(
-    state: &ServerState,
+/// Retain the events one provider turn pushes until it ends, the lease is cancelled or expires,
+/// or a retryable failure arrives before any output.
+///
+/// A turn that has not answered when this stops is cancelled with its call, and its release is
+/// awaited: an unconfirmed release stays capacity-accounted as `cleanup_failed`.
+async fn stream_provider_turn(
     turn: &Turn,
-    route: String,
-    started: StartTurnResponse,
-    scope: PluginInvocationScope,
+    mut invocation: bcode_plugin::StreamingServiceInvocation,
 ) -> Result<Option<bcode_model::ProviderError>, &'static str> {
     let mut cancelled = false;
-    let mut polling_failed = false;
+    let mut stream_failed = false;
+    let mut responded = false;
+    let mut received = false;
     let mut retry_failure = None;
     let mut output_seen = false;
     loop {
@@ -925,91 +931,69 @@ async fn poll_provider_turn(
             cancelled = true;
             break;
         }
-        let batch: Result<bcode_model::PollTurnEventsResponse, String> = provider_call(
-            state,
-            Some(route.clone()),
-            OP_POLL_TURN_EVENTS,
-            bcode_model::PollTurnEventsRequest {
-                provider_turn_id: started.provider_turn_id.clone(),
-            },
-            scope.clone(),
-        )
-        .await;
-        let Ok(batch) = batch else {
-            polling_failed = true;
+        let Ok(next) =
+            tokio::time::timeout(Duration::from_millis(100), invocation.next_event()).await
+        else {
+            continue;
+        };
+        let payload = match next {
+            Ok(StreamingServiceInvocationEvent::Event(payload)) => payload,
+            Ok(StreamingServiceInvocationEvent::Response(response)) => {
+                responded = true;
+                let refused = response.map_or(true, |response| response.error.is_some());
+                // A provider that refuses the turn before any event never started it.
+                if refused && !received {
+                    return Err("start_failed_no_retry");
+                }
+                // A turn's call ends after its terminal event; ending without one is a failure.
+                stream_failed = refused || !turn.inner.lock().await.terminal;
+                break;
+            }
+            Err(_) => {
+                stream_failed = true;
+                break;
+            }
+        };
+        received = true;
+        let Ok(event) = serde_json::from_slice::<bcode_model::ProviderTurnEvent>(&payload) else {
+            stream_failed = true;
             break;
         };
         let mut inner = turn.inner.lock().await;
-        for event in batch.events {
-            if let bcode_model::ProviderTurnEvent::Error { error } = &event
-                && !output_seen
-                && bcode_model_provider_runtime::normalized_retry_delay(
-                    error,
-                    1,
-                    3,
-                    Duration::from_secs(1),
-                    Duration::from_secs(30),
-                    SystemTime::now(),
-                )
-                .is_some()
-            {
-                retry_failure = Some(error.clone());
-                continue;
-            }
-            output_seen |= !matches!(event, bcode_model::ProviderTurnEvent::Usage { .. });
-            if output_seen && let Some(error) = retry_failure.take() {
-                inner.terminal = true;
-                retain_event(&mut inner, bcode_model::ProviderTurnEvent::Error { error });
-            }
-            if matches!(
-                event,
-                bcode_model::ProviderTurnEvent::TurnFinished { .. }
-                    | bcode_model::ProviderTurnEvent::Cancelled
-                    | bcode_model::ProviderTurnEvent::Error { .. }
-            ) {
-                inner.terminal = true;
-            }
-            if let Some(event) = project_event(event) {
-                retain_event(&mut inner, event);
-            }
-        }
-        let terminal = inner.terminal;
-        drop(inner);
-        if terminal || retry_failure.is_some() {
+        if let bcode_model::ProviderTurnEvent::Error { error } = &event
+            && !output_seen
+            && bcode_model_provider_runtime::normalized_retry_delay(
+                error,
+                1,
+                3,
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                SystemTime::now(),
+            )
+            .is_some()
+        {
+            retry_failure = Some(error.clone());
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        output_seen |= !matches!(event, bcode_model::ProviderTurnEvent::Usage { .. });
+        if matches!(
+            event,
+            bcode_model::ProviderTurnEvent::TurnFinished { .. }
+                | bcode_model::ProviderTurnEvent::Cancelled
+                | bcode_model::ProviderTurnEvent::Error { .. }
+        ) {
+            inner.terminal = true;
+        }
+        if let Some(event) = project_event(event) {
+            retain_event(&mut inner, event);
+        }
+        drop(inner);
     }
-    let cancellation = if cancelled || polling_failed {
-        let cancellation: Result<bcode_model::AckResponse, String> = provider_call(
-            state,
-            Some(route.clone()),
-            OP_CANCEL_TURN,
-            bcode_model::CancelTurnRequest {
-                provider_turn_id: started.provider_turn_id.clone(),
-            },
-            scope.clone(),
-        )
-        .await;
-        cancellation
-    } else {
-        Ok(bcode_model::AckResponse::default())
-    };
-    let finish: Result<bcode_model::AckResponse, String> = provider_call(
-        state,
-        Some(route),
-        OP_FINISH_TURN,
-        bcode_model::FinishTurnRequest {
-            provider_turn_id: started.provider_turn_id,
-        },
-        scope,
-    )
-    .await;
-    // Finish acknowledgement alone does not prove a failed cancellation stopped
-    // provider work. Keep unresolved cleanup capacity-accounted on either failure.
-    acknowledge_cleanup(cancellation, finish)?;
-    if polling_failed {
-        return Err("provider_poll_failed");
+    if !responded {
+        release_provider_turn(invocation).await?;
+    }
+    if stream_failed {
+        return Err("provider_stream_failed");
     }
     if cancelled {
         let mut inner = turn.inner.lock().await;
@@ -1018,32 +1002,14 @@ async fn poll_provider_turn(
     Ok(retry_failure)
 }
 
-fn acknowledge_cleanup(
-    cancellation: Result<bcode_model::AckResponse, String>,
-    finish: Result<bcode_model::AckResponse, String>,
+/// Cancel a provider turn's call and wait for the provider to release it.
+async fn release_provider_turn(
+    mut invocation: bcode_plugin::StreamingServiceInvocation,
 ) -> Result<(), &'static str> {
-    cancellation.map_err(|_| "cleanup_failed")?;
-    finish.map_err(|_| "cleanup_failed")?;
-    Ok(())
-}
-
-async fn provider_call<Q, R>(
-    state: &ServerState,
-    route: Option<String>,
-    operation: &'static str,
-    request: Q,
-    scope: PluginInvocationScope,
-) -> Result<R, String>
-where
-    Q: serde::Serialize + Send + Sync + 'static,
-    R: serde::de::DeserializeOwned + Send + 'static,
-{
-    tokio::time::timeout(
-        Duration::from_secs(30),
-        invoke_model_provider_json_blocking_scoped(state, route, operation, request, scope),
-    )
-    .await
-    .map_err(|_| "provider lifecycle deadline exceeded".to_owned())?
+    match invocation.cancel_and_settle(Duration::from_secs(30)).await {
+        bcode_plugin::PluginInvocationSettlement::Settled(_) => Ok(()),
+        bcode_plugin::PluginInvocationSettlement::Unknown => Err("cleanup_failed"),
+    }
 }
 
 fn owned_by(turn: &Turn, caller: &str, invocation: &str, scope: &str, time: u64) -> bool {
@@ -1729,20 +1695,6 @@ mod tests {
         assert_eq!(host.turns.lock().await.len(), 2);
         host.shutdown().await;
         drop(host);
-    }
-
-    #[test]
-    fn cleanup_requires_both_provider_acknowledgements() {
-        let ack = || Ok(bcode_model::AckResponse::default());
-        assert!(acknowledge_cleanup(ack(), ack()).is_ok());
-        assert_eq!(
-            acknowledge_cleanup(Err("private cancel failure".into()), ack()),
-            Err("cleanup_failed")
-        );
-        assert_eq!(
-            acknowledge_cleanup(ack(), Err("private finish failure".into())),
-            Err("cleanup_failed")
-        );
     }
 
     #[test]

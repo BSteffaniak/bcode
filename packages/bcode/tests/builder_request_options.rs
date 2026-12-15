@@ -3,10 +3,7 @@ use bcode::{
     ObjectStreamItem, RuntimeFuture, StopReason, TextStreamItem, generate_object_builder,
     stream_object_builder, stream_text_builder,
 };
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelParameters, ModelTurnRequest,
-    PollTurnEventsRequest, PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse,
-};
+use bcode_model::{ModelParameters, ModelTurnRequest, ProviderTurnEvent};
 use futures::StreamExt;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -36,59 +33,52 @@ impl RecordingProvider {
 }
 
 impl ModelProviderInvoker for RecordingProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: bcode::ProviderTurnEventSink,
+        cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         self.requests
             .lock()
             .expect("requests lock should be available")
             .push(request.clone());
-        Box::pin(async {
-            Ok(StartTurnResponse {
-                provider_turn_id: "builder-options".to_string(),
-            })
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
         Box::pin(async move {
-            let events = if self.emitted {
-                Vec::new()
-            } else {
-                self.emitted = true;
-                vec![
-                    ProviderTurnEvent::TextDelta {
-                        text: self.output.clone(),
-                    },
-                    ProviderTurnEvent::TurnFinished {
-                        stop_reason: StopReason::EndTurn,
-                    },
-                ]
-            };
-            Ok(PollTurnEventsResponse { events })
+            loop {
+                let batch: Vec<bcode::ProviderTurnEvent> = if self.emitted {
+                    Vec::new()
+                } else {
+                    self.emitted = true;
+                    vec![
+                        ProviderTurnEvent::TextDelta {
+                            text: self.output.clone(),
+                        },
+                        ProviderTurnEvent::TurnFinished {
+                            stop_reason: StopReason::EndTurn,
+                        },
+                    ]
+                };
+                if batch.is_empty() {
+                    cancellation.cancelled().await;
+                    return Ok(bcode::RunTurnResponse {
+                        stop_reason: Some(bcode::StopReason::Cancelled),
+                    });
+                }
+                for event in batch {
+                    let stop_reason = match &event {
+                        bcode::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                            Some(*stop_reason)
+                        }
+                        _ => None,
+                    };
+                    events.emit(event);
+                    if stop_reason.is_some() {
+                        return Ok(bcode::RunTurnResponse { stop_reason });
+                    }
+                }
+            }
         })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

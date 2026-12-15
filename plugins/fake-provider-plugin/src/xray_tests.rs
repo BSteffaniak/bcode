@@ -12,7 +12,7 @@ fn fixture_context() -> NativeServiceContext {
     serde_json::from_value(serde_json::json!({
         "plugin_id": "bcode.fake-provider",
         "request": {
-            "interface_id": MODEL_PROVIDER_INTERFACE_ID_V3,
+            "interface_id": MODEL_PROVIDER_INTERFACE_ID,
             "operation": OP_RUN_TURN,
             "payload": serde_json::to_vec(&request).unwrap()
         }

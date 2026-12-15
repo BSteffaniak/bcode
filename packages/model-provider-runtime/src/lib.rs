@@ -496,7 +496,10 @@ pub enum StreamOutcome {
     Cancelled,
 }
 
-/// Allocates stable monotonic positions for legacy semantic provider events.
+/// Allocates stable monotonic positions for flat semantic provider events.
+///
+/// A provider queues flat events internally and positions them with one allocator per
+/// [`bcode_model::OP_RUN_TURN`] stream as it forwards them to the host.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOutputPositionAllocator {
     next_position: u64,
@@ -506,7 +509,7 @@ pub struct ProviderOutputPositionAllocator {
 }
 
 impl ProviderOutputPositionAllocator {
-    /// Convert a legacy semantic event to a positioned v2 envelope.
+    /// Convert a flat semantic event to a positioned output envelope.
     ///
     /// Already-positioned and non-semantic lifecycle events pass through unchanged.
     #[must_use]
@@ -678,10 +681,8 @@ mod attempt_timing_transport_tests {
 #[derive(Debug, Clone, Default)]
 pub struct TurnState {
     events: Arc<Mutex<VecDeque<ProviderTurnEvent>>>,
-    output_positions: Arc<Mutex<ProviderOutputPositionAllocator>>,
     original_usage_enabled: Arc<AtomicBool>,
     attempt_timing_enabled: Arc<AtomicBool>,
-    positioned_output: Arc<AtomicBool>,
     cancelled: Arc<AtomicBool>,
     terminal: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
@@ -742,7 +743,7 @@ impl TurnState {
     pub const fn diagnostics(&self) -> &ProviderDiagnostics {
         &self.diagnostics
     }
-    /// Queue a provider event for the host to poll.
+    /// Queue a provider event for the turn's stream to forward to the host.
     ///
     /// Events published after `TurnFinished` are ignored, even after the terminal
     /// event has been drained. Terminal publication does not acknowledge worker release.
@@ -779,14 +780,6 @@ impl TurnState {
         if matches!(&event, ProviderTurnEvent::TurnFinished { .. }) {
             self.terminal.store(true, Ordering::Release);
         }
-        let event = if self.positioned_output.load(Ordering::Acquire) {
-            match self.output_positions.lock() {
-                Ok(mut positions) => positions.position(event),
-                Err(_) => event,
-            }
-        } else {
-            event
-        };
         self.diagnostics.event(&event);
         events.push_back(event);
     }
@@ -806,11 +799,6 @@ impl TurnState {
     /// Disabled by default; does not enable provider instrumentation by itself.
     pub fn enable_attempt_timing(&self) {
         self.attempt_timing_enabled.store(true, Ordering::Release);
-    }
-
-    /// Enable positioned v2 semantic output for this turn.
-    pub fn enable_positioned_output(&self) {
-        self.positioned_output.store(true, Ordering::Release);
     }
 
     /// Drain currently queued provider events.
@@ -2057,22 +2045,30 @@ pub enum SingleTurnStatus {
     ProviderError,
 }
 
-/// Blocking provider invoker used by the reusable single-turn executor.
+/// Blocking provider invoker used by the reusable single-turn executor and conformance suites.
 pub trait BlockingModelProviderInvoker {
-    /// Start a turn, allowing the host adapter to prepare request authentication.
+    /// Serve one complete turn through the provider's push-streamed [`bcode_model::OP_RUN_TURN`]
+    /// call.
+    ///
+    /// Implementations deliver each [`bcode_model::ProviderTurnEvent`] to `on_event` in the order
+    /// the provider emitted it, and return the provider's terminal
+    /// [`bcode_model::RunTurnResponse`] once the call ends. Cancelling `cancellation` cancels the
+    /// streaming call, which ends the turn promptly. Host adapters may prepare request
+    /// authentication before the call starts.
     ///
     /// # Errors
     ///
-    /// Returns an error when provider invocation fails.
-    fn start_turn(
+    /// Returns an error when provider routing, request encoding, service invocation, service
+    /// response status, or response decoding fails.
+    fn run_turn(
         &mut self,
         provider_plugin_id: Option<&str>,
         request: &bcode_model::ModelTurnRequest,
-    ) -> Result<bcode_model::StartTurnResponse, String> {
-        self.invoke_json(provider_plugin_id, bcode_model::OP_START_TURN, request)
-    }
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
+    ) -> Result<bcode_model::RunTurnResponse, String>;
 
-    /// Invoke one typed model provider operation.
+    /// Invoke one typed request/response model provider operation.
     ///
     /// # Errors
     ///
@@ -2087,6 +2083,138 @@ pub trait BlockingModelProviderInvoker {
     where
         Q: serde::Serialize,
         R: serde::de::DeserializeOwned;
+}
+
+/// Serve [`BlockingModelProviderInvoker::run_turn`] by invoking an in-process provider directly.
+///
+/// `invoke` receives a [`bcode_plugin_sdk::NativeServiceContext`] for
+/// [`bcode_model::OP_RUN_TURN`] on [`bcode_model::MODEL_PROVIDER_INTERFACE_ID`] whose event
+/// emitter decodes each emitted event and hands it to `on_event`, and whose cancellation is
+/// `cancellation`. Use this for invokers that call a provider plugin's service entry point
+/// without a plugin host, such as provider unit tests and conformance harnesses.
+///
+/// # Errors
+///
+/// Returns an error when the request cannot be encoded, the provider returns a service error,
+/// or the terminal response cannot be decoded.
+pub fn run_turn_in_process(
+    plugin_id: &str,
+    request: &bcode_model::ModelTurnRequest,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
+    invoke: impl FnOnce(bcode_plugin_sdk::NativeServiceContext) -> bcode_plugin_sdk::ServiceResponse,
+) -> Result<bcode_model::RunTurnResponse, String> {
+    type EventSink<'a> = Mutex<&'a mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send)>;
+    extern "C" fn deliver(payload: *const u8, length: usize, user_data: *mut std::ffi::c_void) {
+        if payload.is_null() || user_data.is_null() {
+            return;
+        }
+        // SAFETY: `user_data` points at the `EventSink` below, which outlives the provider call
+        // that owns this emitter, and the provider passes a payload valid for `length` bytes.
+        let (payload, sink) = unsafe {
+            (
+                std::slice::from_raw_parts(payload, length),
+                &*user_data.cast::<EventSink<'_>>(),
+            )
+        };
+        if let Ok(event) = serde_json::from_slice(payload)
+            && let Ok(mut on_event) = sink.lock()
+        {
+            (on_event)(event);
+        }
+    }
+    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let sink: EventSink<'_> = Mutex::new(on_event);
+    let context = bcode_plugin_sdk::NativeServiceContext {
+        plugin_id: plugin_id.to_owned(),
+        request: bcode_plugin_sdk::ServiceRequest {
+            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
+            operation: bcode_model::OP_RUN_TURN.to_owned(),
+            payload,
+        },
+        config: bcode_plugin_sdk::PluginConfigContext::default(),
+        events: bcode_plugin_sdk::ServiceEventEmitter::new(
+            Some(deliver),
+            std::ptr::from_ref(&sink).cast_mut().cast(),
+        ),
+        cancellation: cancellation.clone(),
+        bridge: bcode_plugin_sdk::ServiceBridge::default(),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    };
+    let response = invoke(context);
+    drop(sink);
+    if let Some(error) = response.error {
+        return Err(format!("{}: {}", error.code, error.message));
+    }
+    serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+}
+
+/// Run `run` while a watchdog cancels `cancellation` once `timeout` elapses.
+///
+/// Returns `run`'s result and whether the watchdog fired. The watchdog stops as soon as `run`
+/// returns.
+fn with_deadline<T>(
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    timeout: Duration,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    let fired = AtomicBool::new(false);
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let watchdog_cancellation = cancellation.clone();
+        let fired = &fired;
+        scope.spawn(move || {
+            if matches!(
+                wait.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                fired.store(true, Ordering::Release);
+                watchdog_cancellation.cancel();
+            }
+        });
+        let result = run();
+        drop(done);
+        (result, fired.load(Ordering::Acquire))
+    })
+}
+
+/// Result of [`run_turn_with_timeout`].
+#[derive(Debug)]
+pub struct BoundedTurn {
+    /// The provider call's terminal response, or the invocation error.
+    pub response: Result<bcode_model::RunTurnResponse, String>,
+    /// Whether `timeout` elapsed and cancelled the call before it returned.
+    pub timed_out: bool,
+}
+
+/// Serve one turn through [`BlockingModelProviderInvoker::run_turn`], bounded by `timeout`.
+///
+/// `on_event` sees each streamed event in order, including the events a provider emits while it
+/// ends a cancelled turn. Returning [`std::ops::ControlFlow::Break`] cancels the streaming call.
+/// When `timeout` elapses first, the call is cancelled the same way and the result reports it.
+pub fn run_turn_with_timeout<I>(
+    invoker: &mut I,
+    provider_plugin_id: Option<&str>,
+    request: &bcode_model::ModelTurnRequest,
+    timeout: Duration,
+    on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) -> std::ops::ControlFlow<()> + Send),
+) -> BoundedTurn
+where
+    I: BlockingModelProviderInvoker + ?Sized,
+{
+    let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+    let (response, timed_out) = with_deadline(&cancellation, timeout, || {
+        let stop = cancellation.clone();
+        invoker.run_turn(provider_plugin_id, request, &cancellation, &mut |event| {
+            if on_event(event).is_break() {
+                stop.cancel();
+            }
+        })
+    });
+    BoundedTurn {
+        response,
+        timed_out,
+    }
 }
 
 /// Run a small single-turn provider request through the normal provider operation pipeline.
@@ -2127,83 +2255,51 @@ where
         conversation_reuse: bcode_model::ConversationReuseHints::default(),
         metadata: request.metadata,
     };
-    let start_response =
-        invoker.start_turn(request.provider_plugin_id.as_deref(), &turn_request)?;
     let mut text = String::new();
     let mut last_error = None;
-    loop {
-        if start.elapsed() >= request.timeout {
-            finish_single_turn(
-                invoker,
-                request.provider_plugin_id.as_deref(),
-                &start_response.provider_turn_id,
-            );
-            return Ok(SingleTurnResult {
-                status: SingleTurnStatus::Timeout,
-                text,
-                latency_ms: start.elapsed().as_millis(),
-                error: last_error,
-            });
-        }
-        let poll: bcode_model::PollTurnEventsResponse = invoker.invoke_json(
-            request.provider_plugin_id.as_deref(),
-            bcode_model::OP_POLL_TURN_EVENTS,
-            &bcode_model::PollTurnEventsRequest {
-                provider_turn_id: start_response.provider_turn_id.clone(),
-            },
-        )?;
-        for event in poll.events {
+    let mut cancelled = false;
+    let BoundedTurn {
+        response,
+        timed_out,
+    } = run_turn_with_timeout(
+        invoker,
+        request.provider_plugin_id.as_deref(),
+        &turn_request,
+        request.timeout,
+        &mut |event| {
+            if let Some((_, bcode_model::ProviderOutputEvent::TextDelta { text: delta })) =
+                event.positioned_output()
+            {
+                text.push_str(delta);
+                return std::ops::ControlFlow::Continue(());
+            }
             match event {
-                bcode_model::ProviderTurnEvent::TextDelta { text: delta } => text.push_str(&delta),
+                bcode_model::ProviderTurnEvent::TextDelta { text: delta } => {
+                    text.push_str(&delta);
+                }
                 bcode_model::ProviderTurnEvent::Error { error } => last_error = Some(error),
-                bcode_model::ProviderTurnEvent::TurnFinished { .. } => {
-                    finish_single_turn(
-                        invoker,
-                        request.provider_plugin_id.as_deref(),
-                        &start_response.provider_turn_id,
-                    );
-                    return Ok(SingleTurnResult {
-                        status: if last_error.is_some() {
-                            SingleTurnStatus::ProviderError
-                        } else {
-                            SingleTurnStatus::Finished
-                        },
-                        text,
-                        latency_ms: start.elapsed().as_millis(),
-                        error: last_error,
-                    });
-                }
-                bcode_model::ProviderTurnEvent::Cancelled => {
-                    finish_single_turn(
-                        invoker,
-                        request.provider_plugin_id.as_deref(),
-                        &start_response.provider_turn_id,
-                    );
-                    return Ok(SingleTurnResult {
-                        status: SingleTurnStatus::Cancelled,
-                        text,
-                        latency_ms: start.elapsed().as_millis(),
-                        error: last_error,
-                    });
-                }
+                bcode_model::ProviderTurnEvent::Cancelled => cancelled = true,
                 _ => {}
             }
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-fn finish_single_turn<I>(invoker: &mut I, provider_plugin_id: Option<&str>, provider_turn_id: &str)
-where
-    I: BlockingModelProviderInvoker,
-{
-    let _: Result<bcode_model::AckResponse, String> = invoker.invoke_json(
-        provider_plugin_id,
-        bcode_model::OP_FINISH_TURN,
-        &bcode_model::FinishTurnRequest {
-            provider_turn_id: provider_turn_id.to_string(),
+            std::ops::ControlFlow::Continue(())
         },
     );
+    let response = response?;
+    let status = if timed_out {
+        SingleTurnStatus::Timeout
+    } else if cancelled || response.stop_reason == Some(bcode_model::StopReason::Cancelled) {
+        SingleTurnStatus::Cancelled
+    } else if last_error.is_some() {
+        SingleTurnStatus::ProviderError
+    } else {
+        SingleTurnStatus::Finished
+    };
+    Ok(SingleTurnResult {
+        status,
+        text,
+        latency_ms: start.elapsed().as_millis(),
+        error: last_error,
+    })
 }
 
 #[cfg(test)]

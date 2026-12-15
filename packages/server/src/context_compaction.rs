@@ -3710,140 +3710,28 @@ async fn dispatch_synthesis_request_inner(
     command_context: Option<&mut RuntimeCommandContext<'_>>,
     cancel_state: &TurnCancelState,
 ) -> Result<String, CompactionError> {
-    if let Some((push_plugin_id, push_interface_id)) =
-        model_provider_push_route(state, selection.provider_plugin_id.as_deref())
-    {
-        let payload = serde_json::to_vec(&request)
-            .map_err(|error| CompactionError::Provider(error.to_string()))?;
-        return Box::pin(stream_compaction_summary(
-            state,
-            session_id,
-            attempt,
-            state
-                .plugins
-                .invoke_service_with_events(
-                    &push_plugin_id,
-                    push_interface_id,
-                    OP_RUN_TURN,
-                    payload,
-                )
-                .await
-                .map_err(|error| CompactionError::Provider(error.to_string()))?,
-            command_context,
-            cancel_state,
-        ))
-        .await;
-    }
-
-    Box::pin(collect_polled_compaction_summary(
+    let provider_plugin_id = model_provider_route(state, selection.provider_plugin_id.as_deref())
+        .map_err(CompactionError::Provider)?;
+    let payload = serde_json::to_vec(&request)
+        .map_err(|error| CompactionError::Provider(error.to_string()))?;
+    Box::pin(stream_compaction_summary(
         state,
         session_id,
-        selection,
-        request,
         attempt,
+        state
+            .plugins
+            .invoke_service_with_events(
+                &provider_plugin_id,
+                MODEL_PROVIDER_INTERFACE_ID,
+                OP_RUN_TURN,
+                payload,
+            )
+            .await
+            .map_err(|error| CompactionError::Provider(error.to_string()))?,
         command_context,
         cancel_state,
     ))
     .await
-}
-
-async fn collect_polled_compaction_summary(
-    state: &ServerState,
-    session_id: SessionId,
-    selection: &SessionModelSelection,
-    request: ModelTurnRequest,
-    attempt: &mut ModelRequestAttempt,
-    mut command_context: Option<&mut RuntimeCommandContext<'_>>,
-    cancel_state: &TurnCancelState,
-) -> Result<String, CompactionError> {
-    let provider_turn_id = if let Some(context) = &mut command_context {
-        match wait_for_finalizable_provider_call(
-            state,
-            session_id,
-            context,
-            cancel_state,
-            Box::pin(invoke_model_provider_json_blocking::<_, StartTurnResponse>(
-                state,
-                selection.provider_plugin_id.clone(),
-                OP_START_TURN,
-                request,
-            )),
-        )
-        .await
-        {
-            FinalizedProviderCall::Completed(result) => {
-                result.map_err(CompactionError::Provider)?.provider_turn_id
-            }
-            FinalizedProviderCall::Cancelled(result) => {
-                if let Some(Ok(response)) = result {
-                    finish_provider_turn(
-                        state,
-                        selection.provider_plugin_id.clone(),
-                        response.provider_turn_id,
-                    )
-                    .await;
-                }
-                return Err(CompactionError::Cancelled);
-            }
-        }
-    } else {
-        match finalize_provider_call_after_cancellation(
-            cancel_state,
-            Box::pin(invoke_model_provider_json_blocking::<_, StartTurnResponse>(
-                state,
-                selection.provider_plugin_id.clone(),
-                OP_START_TURN,
-                request,
-            )),
-        )
-        .await
-        {
-            FinalizedProviderCall::Completed(result) => {
-                result.map_err(CompactionError::Provider)?.provider_turn_id
-            }
-            FinalizedProviderCall::Cancelled(result) => {
-                if let Some(Ok(response)) = result {
-                    finish_provider_turn(
-                        state,
-                        selection.provider_plugin_id.clone(),
-                        response.provider_turn_id,
-                    )
-                    .await;
-                }
-                return Err(CompactionError::Cancelled);
-            }
-        }
-    };
-
-    let result = if let Some(context) = command_context {
-        poll_compaction_summary_actor_aware(
-            state,
-            session_id,
-            selection,
-            &provider_turn_id,
-            attempt,
-            context,
-            cancel_state,
-        )
-        .await
-    } else {
-        poll_compaction_summary(
-            state,
-            session_id,
-            selection,
-            &provider_turn_id,
-            attempt,
-            cancel_state,
-        )
-        .await
-    };
-    finish_provider_turn(
-        state,
-        selection.provider_plugin_id.clone(),
-        provider_turn_id,
-    )
-    .await;
-    result
 }
 
 pub fn build_compaction_request(
@@ -4126,201 +4014,8 @@ async fn stream_compaction_summary_inner(
     }
 }
 
-pub async fn poll_compaction_summary_actor_aware(
-    state: &ServerState,
-    session_id: SessionId,
-    selection: &SessionModelSelection,
-    provider_turn_id: &str,
-    attempt: &mut ModelRequestAttempt,
-    command_context: &mut RuntimeCommandContext<'_>,
-    cancel_state: &TurnCancelState,
-) -> Result<String, CompactionError> {
-    let mut summary = String::new();
-    let mut output_started = false;
-    let mut idle_for = Duration::ZERO;
-    loop {
-        let poll = PollTurnEventsRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        };
-        let response = match wait_for_provider_call(
-            state,
-            session_id,
-            command_context,
-            cancel_state,
-            Box::pin(poll_model_turn(
-                state,
-                session_id,
-                selection.provider_plugin_id.as_deref(),
-                &poll,
-            )),
-        )
-        .await
-        {
-            ProviderCallWait::Completed(result) => result.map_err(CompactionError::Provider)?,
-            ProviderCallWait::Cancelled => return Err(CompactionError::Cancelled),
-        };
-        if response.events.is_empty() {
-            idle_for = wait_for_compaction_progress_actor_aware(
-                state,
-                session_id,
-                command_context,
-                cancel_state,
-                idle_for,
-            )
-            .await?;
-            continue;
-        }
-        let saw_progress = compaction_events_include_progress(&response.events);
-        match handle_compaction_events(
-            state,
-            session_id,
-            attempt,
-            &mut summary,
-            &mut output_started,
-            response.events,
-        )
-        .await
-        {
-            CompactionPollStatus::Continue => {
-                if saw_progress {
-                    idle_for = Duration::ZERO;
-                } else {
-                    idle_for = wait_for_compaction_progress_actor_aware(
-                        state,
-                        session_id,
-                        command_context,
-                        cancel_state,
-                        idle_for,
-                    )
-                    .await?;
-                }
-            }
-            CompactionPollStatus::Finished => return Ok(summary),
-            CompactionPollStatus::ProviderFailure(error) => {
-                return Err(CompactionError::ProviderFailure(error));
-            }
-            CompactionPollStatus::Cancelled => return Err(CompactionError::Cancelled),
-            CompactionPollStatus::Failed(error) => return Err(CompactionError::Provider(error)),
-        }
-    }
-}
-
-pub async fn wait_for_compaction_progress_actor_aware(
-    state: &ServerState,
-    session_id: SessionId,
-    command_context: &mut RuntimeCommandContext<'_>,
-    cancel_state: &TurnCancelState,
-    idle_for: Duration,
-) -> Result<Duration, CompactionError> {
-    let idle_for = idle_for.saturating_add(MODEL_POLL_INTERVAL);
-    let timeout = Duration::from_secs(state.model_streaming.no_progress_timeout_secs);
-    if idle_for > timeout {
-        return Err(CompactionError::Provider(format!(
-            "model provider made no compaction progress for {} seconds before timeout",
-            timeout.as_secs()
-        )));
-    }
-    tokio::select! {
-        () = tokio::time::sleep(MODEL_POLL_INTERVAL) => Ok(idle_for),
-        cancel_command = command_context.cancel_commands.recv() => {
-            if let Some(command) = cancel_command {
-                process_cancel_turn_command(
-                    state,
-                    session_id,
-                    command_context.followup_commands,
-                    command_context.queued_followups,
-                    command,
-                )
-                .await;
-            }
-            if cancel_state.is_cancelled() {
-                Err(CompactionError::Cancelled)
-            } else {
-                Ok(idle_for)
-            }
-        }
-        steering_command = command_context.steering_commands.recv() => {
-            if let Some(command) = steering_command {
-                process_steering_message_command(
-                    state,
-                    session_id,
-                    command,
-                )
-                .await;
-            }
-            Ok(idle_for)
-        }
-    }
-}
-
-pub async fn poll_compaction_summary(
-    state: &ServerState,
-    session_id: SessionId,
-    selection: &SessionModelSelection,
-    provider_turn_id: &str,
-    attempt: &mut ModelRequestAttempt,
-    cancel_state: &TurnCancelState,
-) -> Result<String, CompactionError> {
-    let mut summary = String::new();
-    let mut output_started = false;
-    let mut idle_for = Duration::ZERO;
-    loop {
-        let poll = PollTurnEventsRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        };
-        let response = tokio::select! {
-            () = cancel_state.cancelled() => return Err(CompactionError::Cancelled),
-            response = poll_model_turn(
-                state,
-                session_id,
-                selection.provider_plugin_id.as_deref(),
-                &poll,
-            ) => response.map_err(CompactionError::Provider)?,
-        };
-        if response.events.is_empty() {
-            idle_for = wait_for_compaction_progress(&state.model_streaming, idle_for, cancel_state)
-                .await?;
-            continue;
-        }
-        let saw_progress = compaction_events_include_progress(&response.events);
-        match handle_compaction_events(
-            state,
-            session_id,
-            attempt,
-            &mut summary,
-            &mut output_started,
-            response.events,
-        )
-        .await
-        {
-            CompactionPollStatus::Continue => {
-                if saw_progress {
-                    idle_for = Duration::ZERO;
-                } else {
-                    idle_for = wait_for_compaction_progress(
-                        &state.model_streaming,
-                        idle_for,
-                        cancel_state,
-                    )
-                    .await?;
-                }
-            }
-            CompactionPollStatus::Finished => return Ok(summary),
-            CompactionPollStatus::ProviderFailure(error) => {
-                return Err(CompactionError::ProviderFailure(error));
-            }
-            CompactionPollStatus::Cancelled => return Err(CompactionError::Cancelled),
-            CompactionPollStatus::Failed(error) => return Err(CompactionError::Provider(error)),
-        }
-    }
-}
-
 fn compaction_progress_at(event: &ProviderTurnEvent) -> Option<Instant> {
     compaction_event_is_progress(event).then(Instant::now)
-}
-
-pub fn compaction_events_include_progress(events: &[ProviderTurnEvent]) -> bool {
-    events.iter().any(compaction_event_is_progress)
 }
 
 pub const fn compaction_event_is_output(event: &ProviderTurnEvent) -> bool {
@@ -4342,25 +4037,6 @@ pub const fn compaction_event_is_progress(event: &ProviderTurnEvent) -> bool {
             !text.is_empty()
         }
         _ => false,
-    }
-}
-
-pub async fn wait_for_compaction_progress(
-    streaming: &bcode_config::StreamingConfig,
-    idle_for: Duration,
-    cancel_state: &TurnCancelState,
-) -> Result<Duration, CompactionError> {
-    let idle_for = idle_for.saturating_add(MODEL_POLL_INTERVAL);
-    let timeout = Duration::from_secs(streaming.no_progress_timeout_secs);
-    if idle_for > timeout {
-        return Err(CompactionError::Provider(format!(
-            "model provider made no compaction progress for {} seconds before timeout",
-            timeout.as_secs()
-        )));
-    }
-    tokio::select! {
-        () = tokio::time::sleep(MODEL_POLL_INTERVAL) => Ok(idle_for),
-        () = cancel_state.cancelled() => Err(CompactionError::Cancelled),
     }
 }
 
@@ -4494,21 +4170,6 @@ pub async fn handle_compaction_events(
         }
     }
     CompactionPollStatus::Continue
-}
-
-pub async fn finish_provider_turn(
-    state: &ServerState,
-    provider_plugin_id: Option<String>,
-    provider_turn_id: String,
-) {
-    let finish = FinishTurnRequest { provider_turn_id };
-    let _ = invoke_model_provider_json_blocking::<_, bcode_model::AckResponse>(
-        state,
-        provider_plugin_id,
-        OP_FINISH_TURN,
-        finish,
-    )
-    .await;
 }
 
 pub fn conversational_units(
@@ -5196,65 +4857,6 @@ mod generic_result_tests {
                 .collect::<Vec<_>>(),
             vec![3, 4, 5, 6, 7]
         );
-    }
-}
-
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancelled_progress_wait_returns_cancelled() {
-        let cancel_state = TurnCancelState::default();
-        cancel_state.cancel().await;
-
-        let result = wait_for_compaction_progress(
-            &bcode_config::StreamingConfig::default(),
-            Duration::ZERO,
-            &cancel_state,
-        )
-        .await;
-
-        assert!(matches!(result, Err(CompactionError::Cancelled)));
-    }
-
-    #[tokio::test]
-    async fn cancellation_stops_waiting_after_cleanup_grace() {
-        let cancel_state = TurnCancelState::default();
-        cancel_state.cancel().await;
-
-        let started = Instant::now();
-        let outcome = finalize_provider_call_after_cancellation(
-            &cancel_state,
-            Box::pin(async {
-                std::future::pending::<()>().await;
-                "unreachable"
-            }),
-        )
-        .await;
-
-        assert!(matches!(outcome, FinalizedProviderCall::Cancelled(None)));
-        assert!(started.elapsed() < PROVIDER_CANCELLATION_GRACE + Duration::from_secs(1));
-    }
-
-    #[tokio::test]
-    async fn cancellation_waits_for_started_provider_call_to_be_finalizable() {
-        let cancel_state = TurnCancelState::default();
-        cancel_state.cancel().await;
-
-        let outcome = finalize_provider_call_after_cancellation(
-            &cancel_state,
-            Box::pin(async {
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                "provider-turn-id"
-            }),
-        )
-        .await;
-
-        assert!(matches!(
-            outcome,
-            FinalizedProviderCall::Cancelled(Some("provider-turn-id"))
-        ));
     }
 }
 

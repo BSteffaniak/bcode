@@ -12971,7 +12971,6 @@ async fn verify_model_caches(args: &VerifyCacheArgs) -> Result<(), CliError> {
                 tool_rounds: args.tool_rounds,
                 conversation_turns: args.conversation_turns,
                 turn_timeout: std::time::Duration::from_secs(args.timeout_seconds),
-                ..Default::default()
             };
             match bcode_prompt_cache::scenarios::run_prompt_cache_scenarios(&mut invoker, &options)
             {
@@ -13086,12 +13085,13 @@ struct CliPluginTurnInvoker<'a> {
     location: external_execution::ExecutionLocation,
 }
 
-impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
-    fn start_turn(
+impl CliPluginTurnInvoker<'_> {
+    /// Resolve external execution or auth-pool routing for a turn before it starts.
+    fn prepare_turn_request(
         &mut self,
         provider_plugin_id: Option<&str>,
         request: &bcode_model::ModelTurnRequest,
-    ) -> Result<bcode_model::StartTurnResponse, String> {
+    ) -> Result<bcode_model::ModelTurnRequest, String> {
         use bcode_provider_auth::auth_pool_routing::{
             apply_auth_pool_selection, prepare_auth_pool_usage, record_auth_pool_usage,
         };
@@ -13104,7 +13104,7 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
             &self.location,
         )? {
             request.provider_context = context;
-            return self.invoke_json(provider_plugin_id, bcode_model::OP_START_TURN, &request);
+            return Ok(request);
         }
         bcode_provider_auth::session_routing::prepare_session_auth_pool(
             &request.session_id.to_string(),
@@ -13121,7 +13121,43 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
             }
         }
         apply_auth_pool_selection(&mut request.provider_context);
-        self.invoke_json(provider_plugin_id, bcode_model::OP_START_TURN, &request)
+        Ok(request)
+    }
+}
+
+impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
+    fn run_turn(
+        &mut self,
+        provider_plugin_id: Option<&str>,
+        request: &bcode_model::ModelTurnRequest,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+        on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
+    ) -> Result<bcode_model::RunTurnResponse, String> {
+        let plugin_id =
+            provider_plugin_id.ok_or_else(|| "missing provider plugin id".to_string())?;
+        let request = self.prepare_turn_request(provider_plugin_id, request)?;
+        let plugin = self
+            .host
+            .loaded_plugins()
+            .iter()
+            .find(|plugin| plugin.manifest().id == plugin_id)
+            .ok_or_else(|| format!("plugin '{plugin_id}' is not loaded"))?;
+        let payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        let response = plugin
+            .invoke_service_with_bridge(
+                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
+                bcode_model::OP_RUN_TURN,
+                payload,
+                |payload| {
+                    if let Ok(event) = serde_json::from_slice(&payload) {
+                        on_event(event);
+                    }
+                },
+                |_, _| Err("invocation bridge is unavailable".to_string()),
+                cancellation,
+            )
+            .map_err(|error| error.to_string())?;
+        bcode_plugin::decode_service_response(response).map_err(|error| error.to_string())
     }
 
     fn invoke_json<Q, R>(
@@ -13733,18 +13769,10 @@ fn diagnostic_observations(status: &ServerStatus) -> Vec<DiagnosticObservation> 
     add_histogram_observation(
         &mut observations,
         status,
-        "model.provider.start_turn_duration_ms",
+        "model.provider.run_turn_start_duration_ms",
         2_000,
-        "slow_model_start_turn",
-        "model provider start_turn has exceeded 2s",
-    );
-    add_histogram_observation(
-        &mut observations,
-        status,
-        "model.provider.poll_turn_events_duration_ms",
-        2_000,
-        "slow_model_poll",
-        "model provider poll_turn_events has exceeded 2s",
+        "slow_model_run_turn_start",
+        "model provider run_turn has taken over 2s to start",
     );
     add_histogram_observation(
         &mut observations,

@@ -135,7 +135,7 @@ fn malformed_auth_and_unknown_profile_are_not_deferred() {
 #[test]
 fn managed_route_surface_rejects_models_and_arbitrary_services() {
     for (interface, operation, payload) in [
-        ("bcode.model-provider/v1", "start_turn", b"{}".as_slice()),
+        ("model-provider/v1", "run_turn", b"{}".as_slice()),
         ("other.service/v1", "anything", b"{}".as_slice()),
         (CONFIGURATION_INTERFACE, "other", b"{}".as_slice()),
         (CONFIGURATION_INTERFACE, "prepare", b"{}".as_slice()),

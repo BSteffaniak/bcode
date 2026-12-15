@@ -3,10 +3,9 @@ use bcode::{
     StopReason, TextStreamItem, generate_text_builder, stream_text_builder,
 };
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ExactRequestInputTokens, FinishTurnRequest, ModelTurnRequest,
-    PollTurnEventsRequest, PollTurnEventsResponse, ProviderError, ProviderErrorCategory,
+    ExactRequestInputTokens, ModelTurnRequest, ProviderError, ProviderErrorCategory,
     ProviderErrorSource, ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent,
-    StartTurnResponse, TokenUsage,
+    TokenUsage,
 };
 use std::collections::VecDeque;
 
@@ -65,41 +64,36 @@ impl EventProvider {
 }
 
 impl ModelProviderInvoker for EventProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
-        Box::pin(async {
-            Ok(StartTurnResponse {
-                provider_turn_id: "event-coherence".to_string(),
-            })
+        events: bcode::ProviderTurnEventSink,
+        cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
+        Box::pin(async move {
+            loop {
+                let batch: Vec<bcode::ProviderTurnEvent> = self.events.drain(..).collect();
+                if batch.is_empty() {
+                    cancellation.cancelled().await;
+                    return Ok(bcode::RunTurnResponse {
+                        stop_reason: Some(bcode::StopReason::Cancelled),
+                    });
+                }
+                for event in batch {
+                    let stop_reason = match &event {
+                        bcode::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                            Some(*stop_reason)
+                        }
+                        _ => None,
+                    };
+                    events.emit(event);
+                    if stop_reason.is_some() {
+                        return Ok(bcode::RunTurnResponse { stop_reason });
+                    }
+                }
+            }
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        let events = self.events.drain(..).collect();
-        Box::pin(async move { Ok(PollTurnEventsResponse { events }) })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

@@ -3,10 +3,7 @@ use bcode::{
     ProviderRetryHint, RetryPolicy, RuntimeFuture, StopReason, TextStreamItem, ToolCall,
     ToolDefinition, ToolInvocationResponse, generate_text_builder, stream_text_builder,
 };
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse,
-};
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -21,11 +18,13 @@ struct FlakyProvider {
 }
 
 impl ModelProviderInvoker for FlakyProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: bcode::ProviderTurnEventSink,
+        cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         self.starts += 1;
         Box::pin(async move {
             assert!(!self.panic_on_start, "private provider panic");
@@ -42,39 +41,29 @@ impl ModelProviderInvoker for FlakyProvider {
                         stop_reason: StopReason::EndTurn,
                     },
                 ];
-                Ok(StartTurnResponse {
-                    provider_turn_id: format!("retry-turn-{}", self.starts),
-                })
+                loop {
+                    let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
+                    if batch.is_empty() {
+                        cancellation.cancelled().await;
+                        return Ok(bcode::RunTurnResponse {
+                            stop_reason: Some(bcode::StopReason::Cancelled),
+                        });
+                    }
+                    for event in batch {
+                        let stop_reason = match &event {
+                            bcode::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                                Some(*stop_reason)
+                            }
+                            _ => None,
+                        };
+                        events.emit(event);
+                        if stop_reason.is_some() {
+                            return Ok(bcode::RunTurnResponse { stop_reason });
+                        }
+                    }
+                }
             }
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: std::mem::take(&mut self.events),
-            })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 
@@ -86,11 +75,13 @@ struct ContinuationRetryProvider {
 }
 
 impl ModelProviderInvoker for ContinuationRetryProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: bcode::ProviderTurnEventSink,
+        cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         self.starts += 1;
         let continued = request.messages.iter().any(|message| {
             message
@@ -131,38 +122,28 @@ impl ModelProviderInvoker for ContinuationRetryProvider {
                     },
                 ]
             };
-            Ok(StartTurnResponse {
-                provider_turn_id: format!("continuation-{continuation_attempt}"),
-            })
+            loop {
+                let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
+                if batch.is_empty() {
+                    cancellation.cancelled().await;
+                    return Ok(bcode::RunTurnResponse {
+                        stop_reason: Some(bcode::StopReason::Cancelled),
+                    });
+                }
+                for event in batch {
+                    let stop_reason = match &event {
+                        bcode::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                            Some(*stop_reason)
+                        }
+                        _ => None,
+                    };
+                    events.emit(event);
+                    if stop_reason.is_some() {
+                        return Ok(bcode::RunTurnResponse { stop_reason });
+                    }
+                }
+            }
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: std::mem::take(&mut self.events),
-            })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 
@@ -208,11 +189,13 @@ struct StructuredFailureProvider {
 }
 
 impl ModelProviderInvoker for StructuredFailureProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        _events: bcode::ProviderTurnEventSink,
+        _cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         self.starts += 1;
         let retryable = self.retryable;
         Box::pin(async move {
@@ -241,30 +224,6 @@ impl ModelProviderInvoker for StructuredFailureProvider {
                 }),
             })
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        unreachable!("start always fails")
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 
@@ -310,58 +269,26 @@ async fn retry_policy_never_retries_nonretryable_typed_provider_error() {
 #[derive(Debug, Default)]
 struct VisibleThenFailsProvider {
     starts: u32,
-    polls: u32,
 }
 
 impl ModelProviderInvoker for VisibleThenFailsProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: bcode::ProviderTurnEventSink,
+        _cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         self.starts += 1;
-        Box::pin(async {
-            Ok(StartTurnResponse {
-                provider_turn_id: "visible-failure".to_string(),
-            })
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        self.polls += 1;
         Box::pin(async move {
-            if self.polls == 1 {
-                Ok(PollTurnEventsResponse {
-                    events: vec![ProviderTurnEvent::TextDelta {
-                        text: "visible".to_string(),
-                    }],
-                })
-            } else {
-                Err(bcode::RuntimeError::ProviderInvocation(
-                    "stream failed".to_string(),
-                ))
-            }
+            events.emit(ProviderTurnEvent::TextDelta {
+                text: "visible".to_string(),
+            });
+            tokio::task::yield_now().await;
+            Err(bcode::RuntimeError::ProviderInvocation(
+                "stream failed".to_string(),
+            ))
         })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

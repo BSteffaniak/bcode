@@ -101,18 +101,35 @@ fn redact(value: &mut Value) {
     }
 }
 
-/// Observe a broker operation result without exporting remote or transport error text.
-pub fn operation(operation: &str, result: &Result<impl Sized, &'static str>) {
+/// One broker request a streamed turn makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Starting the broker turn.
+    Start,
+    /// Pulling and emitting the broker turn's events.
+    Stream,
+    /// Requesting cancellation after the invocation was cancelled.
+    Cancel,
+    /// Releasing the broker turn.
+    Finish,
+}
+impl Stage {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stream => "stream",
+            Self::Cancel => "cancel_request",
+            Self::Finish => "finish_request",
+        }
+    }
+}
+
+/// Observe a broker stage result without exporting remote or transport error text.
+pub fn operation(stage: Stage, result: &Result<impl Sized, &'static str>) {
     let Some(context) = CaptureContext::current() else {
         return;
     };
-    let operation = match operation {
-        bcode_model::OP_START_TURN => "start",
-        bcode_model::OP_POLL_TURN_EVENTS => "poll",
-        bcode_model::OP_CANCEL_TURN => "cancel_request",
-        bcode_model::OP_FINISH_TURN => "finish_request",
-        _ => return,
-    };
+    let operation = stage.as_str();
     let outcome = match result {
         Ok(_) => "acknowledged",
         Err("broker_cancelled") => "invocation_cancelled",
@@ -259,7 +276,7 @@ mod tests {
         capture.scope_sync(|| {
             record("fixture_inline", &json!({"payload_id":"ordinary-user-data", "byte_len":7, "sha256":"not-a-reference"}));
             record("fixture_large", &json!({"text":"界🙂".repeat(8192), "api_key":"private-fixture-key"}));
-            operation(bcode_model::OP_CANCEL_TURN, &Err::<(), _>("broker_cancelled"));
+            operation(Stage::Cancel, &Err::<(), _>("broker_cancelled"));
             emit_json(&capture, "fixture_invalid", b"{");
         });
         observation.finalize().unwrap();
@@ -417,8 +434,8 @@ mod tests {
             });
             capture
                 .scope(async {
-                    operation(bcode_model::OP_CANCEL_TURN, &Ok::<_, &'static str>(()));
-                    operation(bcode_model::OP_CANCEL_TURN, &Err::<(), _>("private-error"));
+                    operation(Stage::Cancel, &Ok::<_, &'static str>(()));
+                    operation(Stage::Cancel, &Err::<(), _>("private-error"));
                 })
                 .await;
             observation.finalize().unwrap();

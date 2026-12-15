@@ -152,11 +152,11 @@ pub(super) fn decode_error(error: &serde_json::Error) -> Rejection {
 mod tests {
     use super::*;
 
-    #[test]
-    fn fake_provider_default_and_fixture_responses_satisfy_actual_replace_and_consolidation_schemas()
+    #[tokio::test]
+    async fn fake_provider_default_and_fixture_responses_satisfy_actual_replace_and_consolidation_schemas()
      {
-        use bcode_plugin_sdk::ConcurrentRustPlugin as _;
-        let provider = bcode_fake_provider_plugin::FakeProviderPlugin::default();
+        let state =
+            crate::tests::test_server_state_with_fake_provider(crate::SessionManager::default());
         for (fixture, contract) in [
             (false, ResponseContract::Replace),
             (true, ResponseContract::Replace),
@@ -183,34 +183,27 @@ mod tests {
                 "replace-schema".into(),
             );
             request.structured_output = Some(contract.request());
-            let invocation = |operation: &str, payload: Vec<u8>| {
-                serde_json::from_value::<bcode_plugin_sdk::NativeServiceContext>(serde_json::json!({
-                    "plugin_id":"bcode.fake-provider",
-                    "request":{"interface_id":bcode_model::MODEL_PROVIDER_INTERFACE_ID,"operation":operation,"payload":payload}
-                })).unwrap()
-            };
-            let started = provider.invoke_service_concurrent(invocation(
-                bcode_model::OP_START_TURN,
-                serde_json::to_vec(&request).unwrap(),
-            ));
-            assert!(started.error.is_none(), "{started:?}");
-            let started: bcode_model::StartTurnResponse =
-                serde_json::from_slice(&started.payload).unwrap();
-            let polled = provider.invoke_service_concurrent(invocation(
-                bcode_model::OP_POLL_TURN_EVENTS,
-                serde_json::to_vec(&bcode_model::PollTurnEventsRequest {
-                    provider_turn_id: started.provider_turn_id,
-                })
-                .unwrap(),
-            ));
-            assert!(polled.error.is_none(), "{polled:?}");
-            let polled: bcode_model::PollTurnEventsResponse =
-                serde_json::from_slice(&polled.payload).unwrap();
-            let text: String = polled
-                .events
+            let events = crate::tests::collect_run_turn_events(
+                state
+                    .plugins
+                    .invoke_service_with_events(
+                        "bcode.fake-provider",
+                        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
+                        bcode_model::OP_RUN_TURN,
+                        serde_json::to_vec(&request).unwrap(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let text: String = events
                 .iter()
                 .filter_map(|event| match event {
-                    bcode_model::ProviderTurnEvent::TextDelta { text } => Some(text.as_str()),
+                    bcode_model::ProviderTurnEvent::TextDelta { text }
+                    | bcode_model::ProviderTurnEvent::Output {
+                        event: bcode_model::ProviderOutputEvent::TextDelta { text },
+                        ..
+                    } => Some(text.as_str()),
                     _ => None,
                 })
                 .collect();

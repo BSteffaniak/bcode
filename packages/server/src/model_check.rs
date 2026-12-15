@@ -198,20 +198,6 @@ fn check_request(
     }
 }
 
-fn check_route(
-    state: &ServerState,
-    provider: Option<&str>,
-) -> Result<(String, &'static str), String> {
-    provider.map_or_else(
-        || unique_model_provider_route(state),
-        |provider| {
-            model_provider_interface_for_plugin(state, provider)
-                .map(|interface| (provider.to_owned(), interface))
-                .ok_or_else(|| "model provider unavailable".to_owned())
-        },
-    )
-}
-
 async fn check_one(
     state: &ServerState,
     provider: Option<String>,
@@ -221,8 +207,7 @@ async fn check_one(
     timeout_seconds: u64,
 ) -> ModelCheckResult {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_seconds);
-    let route = check_route(state, provider.as_deref());
-    let Ok((provider_id, interface)) = route else {
+    let Ok(provider_id) = model_provider_route(state, provider.as_deref()) else {
         return result(
             &request.model_id,
             Status::Inconclusive,
@@ -236,33 +221,31 @@ async fn check_one(
         &request.turn_id,
         &provider_id,
     );
-    let service_cancel = bcode_plugin_sdk::ServiceCancellation::default();
-    let start_call = state
-        .plugins
-        .invoke_service_json_response_with_bridge_scoped_cancellable(
+    let Ok(payload) = serde_json::to_vec(&request) else {
+        return result(
+            &request.model_id,
+            Status::Inconclusive,
+            Reason::InvalidRequest,
+        );
+    };
+    let start_call = tokio::time::timeout_at(
+        deadline,
+        state.plugins.invoke_service_with_events_and_bridge_scoped(
             &provider_id,
-            interface,
-            OP_START_TURN,
-            &request,
+            MODEL_PROVIDER_INTERFACE_ID,
+            OP_RUN_TURN,
+            payload,
             PluginInvocationScope::Global,
             Some(bridge),
-            Duration::from_secs(timeout_seconds),
-            &service_cancel,
-        );
-    tokio::pin!(start_call);
-    let start_response = tokio::select! {
+        ),
+    );
+    let Ok(Ok(mut invocation)) = (tokio::select! {
         biased;
         () = cancellation.cancelled() => {
-            service_cancel.cancel();
-            let _ = start_call.await;
             return result(&request.model_id, Status::Cancelled, Reason::Cancelled);
         },
-        response = &mut start_call => response,
-    };
-    let start = start_response.ok().and_then(|response| {
-        bcode_plugin::decode_service_response::<StartTurnResponse>(response).ok()
-    });
-    let Some(start) = start else {
+        started = start_call => started,
+    }) else {
         let timed_out = tokio::time::Instant::now() >= deadline;
         return result(
             &request.model_id,
@@ -285,102 +268,34 @@ async fn check_one(
     );
     let mut terminal = false;
     while !terminal {
-        let polled = tokio::select! {
+        let next = tokio::select! {
             biased;
             () = cancellation.cancelled() => { report.status = Status::Cancelled; report.reason = Reason::Cancelled; break; },
             () = tokio::time::sleep_until(deadline) => { report.status = Status::Timeout; report.reason = Reason::Timeout; break; },
-            response = invoke_model_provider_json_blocking::<_, PollTurnEventsResponse>(state, provider.clone(), OP_POLL_TURN_EVENTS, PollTurnEventsRequest { provider_turn_id: start.provider_turn_id.clone() }) => response,
+            next = invocation.next_event() => next,
         };
-        let Ok(polled) = polled else {
+        let Ok(StreamingServiceInvocationEvent::Event(payload)) = next else {
             break;
         };
-        for event in polled.events {
-            match event {
-                ProviderTurnEvent::ModelAvailability { observation } => {
-                    report.evidence_persisted = model_evidence::persist(state, &observation);
-                    report.status = observation.status;
-                    report.reason = observation.reason;
-                    report.scope = Some(observation.scope);
-                }
-                ProviderTurnEvent::TurnFinished { .. } | ProviderTurnEvent::Cancelled => {
-                    terminal = true;
-                }
-                _ => {}
+        match serde_json::from_slice::<ProviderTurnEvent>(&payload) {
+            Ok(ProviderTurnEvent::ModelAvailability { observation }) => {
+                report.evidence_persisted = model_evidence::persist(state, &observation);
+                report.status = observation.status;
+                report.reason = observation.reason;
+                report.scope = Some(observation.scope);
             }
-        }
-        if !terminal {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok(ProviderTurnEvent::TurnFinished { .. } | ProviderTurnEvent::Cancelled) => {
+                terminal = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
         }
     }
-    settle_check(state, provider, start.provider_turn_id, terminal).await;
+    // Cancelling the call cancels an unfinished check turn; settlement is bounded and does not
+    // claim the provider stopped.
+    let _ = invocation.cancel_and_settle(Duration::from_secs(2)).await;
 
     report
-}
-
-async fn settle_check(
-    state: &ServerState,
-    provider: Option<String>,
-    provider_turn_id: String,
-    mut terminal: bool,
-) {
-    if !terminal {
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            invoke_model_provider_json_blocking::<_, bcode_model::AckResponse>(
-                state,
-                provider.clone(),
-                OP_CANCEL_TURN,
-                CancelTurnRequest {
-                    provider_turn_id: provider_turn_id.clone(),
-                },
-            ),
-        )
-        .await;
-        // Cancellation acknowledgment is not settlement. Drain a bounded terminal observation
-        // window before releasing the provider handle; do not claim completed cancellation.
-        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !terminal && tokio::time::Instant::now() < cleanup_deadline {
-            let response = tokio::time::timeout_at(
-                cleanup_deadline,
-                invoke_model_provider_json_blocking::<_, PollTurnEventsResponse>(
-                    state,
-                    provider.clone(),
-                    OP_POLL_TURN_EVENTS,
-                    PollTurnEventsRequest {
-                        provider_turn_id: provider_turn_id.clone(),
-                    },
-                ),
-            )
-            .await;
-            let Ok(Ok(response)) = response else {
-                break;
-            };
-            for event in response.events {
-                match event {
-                    ProviderTurnEvent::ModelAvailability { observation } => {
-                        model_evidence::persist(state, &observation);
-                    }
-                    ProviderTurnEvent::TurnFinished { .. } | ProviderTurnEvent::Cancelled => {
-                        terminal = true;
-                    }
-                    _ => {}
-                }
-            }
-            if !terminal {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-    }
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        invoke_model_provider_json_blocking::<_, bcode_model::AckResponse>(
-            state,
-            provider,
-            OP_FINISH_TURN,
-            FinishTurnRequest { provider_turn_id },
-        ),
-    )
-    .await;
 }
 
 #[cfg(test)]

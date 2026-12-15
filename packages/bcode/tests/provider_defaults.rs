@@ -6,11 +6,10 @@ use bcode::{
 };
 use bcode_config::{BcodeConfig, ConfigEnvironmentSnapshot};
 use bcode_model::{
-    AckResponse, CancelTurnRequest, CapabilityExecution, CapabilityFidelity, CapabilityMechanism,
-    CapabilitySource, CapabilitySupport, FinishTurnRequest, ModelCapability, ModelCatalogHints,
-    ModelFeatureSupport, ModelInfo, ModelList, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderCapabilities, ProviderCapability, StartTurnResponse,
-    StructuredOutputMode, ToolChoiceMode,
+    CapabilityExecution, CapabilityFidelity, CapabilityMechanism, CapabilitySource,
+    CapabilitySupport, ModelCapability, ModelCatalogHints, ModelFeatureSupport, ModelInfo,
+    ModelList, ModelTurnRequest, ProviderCapabilities, ProviderCapability, StructuredOutputMode,
+    ToolChoiceMode,
 };
 use std::collections::BTreeSet;
 
@@ -662,40 +661,18 @@ fn selection_report_combines_registration_and_model_discovery_provenance() {
 struct UnexpectedProvider;
 
 impl ModelProviderInvoker for UnexpectedProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
-        Box::pin(async {
+        _events: bcode::ProviderTurnEventSink,
+        _cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
+        Box::pin(async move {
             Err(RuntimeError::HostExtension(
                 "provider reached after successful capability admission".to_string(),
             ))
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        unreachable!()
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        unreachable!()
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        unreachable!()
     }
 }
 

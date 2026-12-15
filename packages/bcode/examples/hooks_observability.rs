@@ -1,11 +1,9 @@
 use bcode::{
-    Action, Agent, AgentConfig, AgentEvent, BcodeError, ModelCallContext, ModelProviderInvoker,
-    PermissionDecision, RuntimeFuture, TextStreamItem, ToolCall, ToolCallContext,
+    Action, Agent, AgentConfig, AgentEvent, BcodeError, CancellationToken, ModelCallContext,
+    ModelProviderInvoker, PermissionDecision, ProviderTurnEventSink, RuntimeFuture, TextStreamItem,
+    ToolCall, ToolCallContext,
 };
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse, StopReason,
-};
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent, RunTurnResponse, StopReason};
 use bcode_tool::{ToolDefinition, ToolInvocationDescriptor, ToolInvocationResponse};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
@@ -35,44 +33,21 @@ impl ExampleProvider {
 }
 
 impl ModelProviderInvoker for ExampleProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
-        Box::pin(async {
-            Ok(StartTurnResponse {
-                provider_turn_id: "observed-turn".to_string(),
-            })
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
+        events: ProviderTurnEventSink,
+        _cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: self.events.pop_front().into_iter().collect(),
+            for event in self.events.drain(..) {
+                events.emit(event);
+            }
+            Ok(RunTurnResponse {
+                stop_reason: Some(StopReason::EndTurn),
             })
         })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

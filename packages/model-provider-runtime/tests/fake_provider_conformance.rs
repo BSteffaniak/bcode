@@ -1,7 +1,7 @@
 use bcode_fake_provider_plugin::FakeProviderPlugin;
 use bcode_model_provider_runtime::{
     BlockingModelProviderInvoker, ProviderConformanceError, ProviderConformanceOptions,
-    ProviderConformanceOutcome, run_provider_conformance_suite,
+    ProviderConformanceOutcome, run_provider_conformance_suite, run_turn_in_process,
 };
 use bcode_plugin_sdk::{
     ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
@@ -62,32 +62,67 @@ fn panel_model_reads_real_pngs_through_public_provider_operations() {
     }
 }
 
+/// How the test invoker distorts the fake provider's event stream.
 #[derive(Debug, Clone, Copy, Default)]
-enum PollBehavior {
+enum StreamBehavior {
     #[default]
     Normal,
-    Empty,
+    /// Deliver nothing and hold the call open until it is cancelled.
+    Hang,
     OmitTurnStarted,
 }
 
 #[derive(Default)]
 struct FakePluginInvoker {
     plugin: FakeProviderPlugin,
-    poll_behavior: PollBehavior,
-    cancel_calls: usize,
-    finish_calls: usize,
+    stream_behavior: StreamBehavior,
+    cancelled_calls: usize,
 }
 
 impl FakePluginInvoker {
-    fn with_poll_behavior(poll_behavior: PollBehavior) -> Self {
+    fn with_stream_behavior(stream_behavior: StreamBehavior) -> Self {
         Self {
-            poll_behavior,
+            stream_behavior,
             ..Self::default()
         }
     }
 }
 
 impl BlockingModelProviderInvoker for FakePluginInvoker {
+    fn run_turn(
+        &mut self,
+        _provider_plugin_id: Option<&str>,
+        request: &bcode_model::ModelTurnRequest,
+        cancellation: &ServiceCancellation,
+        on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
+    ) -> Result<bcode_model::RunTurnResponse, String> {
+        let behavior = self.stream_behavior;
+        let response = if matches!(behavior, StreamBehavior::Hang) {
+            while !cancellation.wait_cancelled(Duration::from_millis(1)) {}
+            Ok(bcode_model::RunTurnResponse { stop_reason: None })
+        } else {
+            let mut forward = |event: bcode_model::ProviderTurnEvent| {
+                if matches!(behavior, StreamBehavior::OmitTurnStarted)
+                    && matches!(event, bcode_model::ProviderTurnEvent::TurnStarted)
+                {
+                    return;
+                }
+                on_event(event);
+            };
+            run_turn_in_process(
+                "bcode.fake-provider",
+                request,
+                cancellation,
+                &mut forward,
+                |context| self.plugin.invoke_service_concurrent(context),
+            )
+        };
+        if cancellation.is_cancelled() {
+            self.cancelled_calls += 1;
+        }
+        response
+    }
+
     fn invoke_json<Q, R>(
         &mut self,
         _provider_plugin_id: Option<&str>,
@@ -98,15 +133,10 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         Q: serde::Serialize,
         R: serde::de::DeserializeOwned,
     {
-        if operation == bcode_model::OP_CANCEL_TURN {
-            self.cancel_calls += 1;
-        } else if operation == bcode_model::OP_FINISH_TURN {
-            self.finish_calls += 1;
-        }
         let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
             plugin_id: "bcode.fake-provider".to_string(),
             request: ServiceRequest {
-                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID_V2.to_string(),
+                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
                 operation: operation.to_string(),
                 payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
             },
@@ -119,25 +149,8 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         if let Some(error) = response.error {
             return Err(format!("{}: {}", error.code, error.message));
         }
-        let mut payload = response.payload;
-        if operation == bcode_model::OP_POLL_TURN_EVENTS {
-            payload = rewrite_poll_payload(&payload, self.poll_behavior)?;
-        }
-        serde_json::from_slice(&payload).map_err(|error| error.to_string())
+        serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
     }
-}
-
-fn rewrite_poll_payload(payload: &[u8], behavior: PollBehavior) -> Result<Vec<u8>, String> {
-    let mut response: bcode_model::PollTurnEventsResponse =
-        serde_json::from_slice(payload).map_err(|error| error.to_string())?;
-    match behavior {
-        PollBehavior::Normal => {}
-        PollBehavior::Empty => response.events.clear(),
-        PollBehavior::OmitTurnStarted => response
-            .events
-            .retain(|event| !matches!(event, bcode_model::ProviderTurnEvent::TurnStarted)),
-    }
-    serde_json::to_vec(&response).map_err(|error| error.to_string())
 }
 
 #[test]
@@ -199,8 +212,8 @@ fn bundled_fake_cache_models_pass_public_conformance_including_prompt_caching() 
 }
 
 #[test]
-fn suite_reports_actionable_case_and_cleans_up_after_event_violation() {
-    let mut invoker = FakePluginInvoker::with_poll_behavior(PollBehavior::OmitTurnStarted);
+fn suite_reports_actionable_case_and_cancels_the_call_after_event_violation() {
+    let mut invoker = FakePluginInvoker::with_stream_behavior(StreamBehavior::OmitTurnStarted);
     let error =
         run_provider_conformance_suite(&mut invoker, &ProviderConformanceOptions::default())
             .expect_err("missing TurnStarted must violate the contract");
@@ -212,28 +225,24 @@ fn suite_reports_actionable_case_and_cleans_up_after_event_violation() {
             ref message,
         } if message.contains("TurnStarted must be the first event")
     ));
-    assert_eq!(invoker.cancel_calls, 1);
-    assert_eq!(invoker.finish_calls, 1);
+    assert_eq!(invoker.cancelled_calls, 1);
 }
 
 #[test]
-fn suite_times_out_actionably_and_runs_cancel_then_finish_cleanup() {
-    let mut invoker = FakePluginInvoker::with_poll_behavior(PollBehavior::Empty);
+fn suite_times_out_actionably_by_cancelling_the_streaming_call() {
+    let mut invoker = FakePluginInvoker::with_stream_behavior(StreamBehavior::Hang);
     let options = ProviderConformanceOptions {
         turn_timeout: Duration::from_millis(5),
-        poll_interval: Duration::from_millis(1),
         ..ProviderConformanceOptions::default()
     };
     let error = run_provider_conformance_suite(&mut invoker, &options)
-        .expect_err("an endlessly empty provider stream must time out");
+        .expect_err("a provider call that never terminates must time out");
 
-    assert!(matches!(
+    assert_eq!(
         error,
         ProviderConformanceError::Timeout {
-            case: "baseline turn",
-            ..
+            case: "baseline turn"
         }
-    ));
-    assert_eq!(invoker.cancel_calls, 1);
-    assert_eq!(invoker.finish_calls, 1);
+    );
+    assert_eq!(invoker.cancelled_calls, 1);
 }

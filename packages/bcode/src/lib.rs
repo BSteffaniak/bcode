@@ -20,9 +20,8 @@ use bcode_agent_runtime::{
 };
 #[cfg(feature = "embedded-plugins")]
 use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, MODEL_PROVIDER_INTERFACE_ID, OP_CANCEL_TURN,
-    OP_CAPABILITIES, OP_FINISH_TURN, OP_MODELS, OP_POLL_TURN_EVENTS, OP_START_TURN,
-    PollTurnEventsRequest, PollTurnEventsResponse, ProviderCapabilitiesRequest, StartTurnResponse,
+    MODEL_PROVIDER_INTERFACE_ID, OP_CAPABILITIES, OP_MODELS, OP_RUN_TURN,
+    ProviderCapabilitiesRequest,
 };
 use bcode_plugin_sdk::path::display_from_current_dir;
 #[cfg(feature = "embedded-plugins")]
@@ -65,10 +64,11 @@ pub use bcode_agent_runtime::{
     InProcessProviderEmitError, InProcessProviderEventSink, InProcessProviderFuture,
     InProcessProviderOutcome, ModelProviderInvoker, PermissionDecision, PermissionPolicy,
     ProviderRequestIdentity, ProviderRequestIdentitySource, ProviderRoundPlan,
-    ProviderRoundPlanContext, ProviderRoundPlanner, RegisteredTool, RuntimeError, RuntimeFuture,
-    RuntimePermissionContext, RuntimePermissionRequest, ToolCatalog, ToolExecutionOutput,
-    ToolResultPolicy, ToolResultTransform, ToolRoundObserver, ToolRoundState, ToolSource,
-    UnifiedToolCatalog, in_process_provider_error,
+    ProviderRoundPlanContext, ProviderRoundPlanner, ProviderTurnEventReceiver,
+    ProviderTurnEventSink, RegisteredTool, RuntimeError, RuntimeFuture, RuntimePermissionContext,
+    RuntimePermissionRequest, ToolCatalog, ToolExecutionOutput, ToolResultPolicy,
+    ToolResultTransform, ToolRoundObserver, ToolRoundState, ToolSource, UnifiedToolCatalog,
+    in_process_provider_error,
 };
 pub use bcode_agent_runtime::{
     ArtifactCommitGuard, HostTurnEventSink, InvocationArtifactSink, InvocationCapabilities,
@@ -90,8 +90,8 @@ pub use bcode_model::{
     PromptCacheFeature, ProviderCapabilities, ProviderError, ProviderErrorCategory,
     ProviderErrorSource, ProviderRequestContext, ProviderRequestExtension,
     ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent, RequestedModelFeature,
-    StopReason, StructuredOutputMode, StructuredOutputRequest, TokenUsage, ToolCall, ToolChoice,
-    ToolChoiceMode, ToolResult, ToolResultContent,
+    RunTurnResponse, StopReason, StructuredOutputMode, StructuredOutputRequest, TokenUsage,
+    ToolCall, ToolChoice, ToolChoiceMode, ToolResult, ToolResultContent,
 };
 #[cfg(feature = "evaluation")]
 pub mod evaluation;
@@ -5047,13 +5047,40 @@ mod explicit_provider_auth_tests {
     }
 }
 
+/// How long a cancelled plugin provider turn may take to return its final response.
+#[cfg(feature = "embedded-plugins")]
+const PROVIDER_TURN_SETTLEMENT: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(feature = "embedded-plugins")]
+fn plugin_run_turn_response(
+    response: bcode_plugin::ServiceResponse,
+) -> bcode_agent_runtime::Result<RunTurnResponse> {
+    if let Some(error) = response.error {
+        return Err(RuntimeError::ProviderInvocation(format!(
+            "{}: {}",
+            error.code, error.message
+        )));
+    }
+    if response.payload.is_empty() {
+        return Ok(RunTurnResponse::default());
+    }
+    response
+        .payload_json()
+        .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
+}
+
 #[cfg(feature = "embedded-plugins")]
 impl ModelProviderInvoker for PluginModelProviderInvoker {
-    fn start_turn<'a>(
+    // The streaming invocation is the turn itself: it must live until the stream ends, which
+    // `significant_drop_tightening` cannot see through the event loop.
+    #[allow(clippy::significant_drop_tightening)]
+    fn run_turn<'a>(
         &'a mut self,
         provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         Box::pin(async move {
             let provider_plugin_id = self.resolve_provider(provider_plugin_id)?;
             #[cfg(feature = "config")]
@@ -5087,95 +5114,62 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                 #[cfg(feature = "config")]
                 self.custody.clone(),
             );
+            // Dropping the invocation before its final response requests cancellation, so
+            // abandoning this future cancels the plugin's turn as well. The invocation is the
+            // turn's live stream and must outlive the loop below.
             let mut invocation = self
                 .plugins
                 .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
                     MODEL_PROVIDER_INTERFACE_ID,
-                    OP_START_TURN,
+                    OP_RUN_TURN,
                     payload,
                     bcode_plugin::PluginInvocationScope::Global,
                     Some(bridge),
                 )
                 .await
                 .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))?;
-            let response = loop {
-                match invocation
-                    .next_event()
-                    .await
-                    .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))?
-                {
-                    bcode_plugin::StreamingServiceInvocationEvent::Event(_) => {}
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => {
+                        return match invocation.cancel_and_settle(PROVIDER_TURN_SETTLEMENT).await {
+                            bcode_plugin::PluginInvocationSettlement::Settled(response) => {
+                                plugin_run_turn_response(response)
+                            }
+                            bcode_plugin::PluginInvocationSettlement::Unknown => {
+                                Err(RuntimeError::ProviderExecutionUnverified(
+                                    "provider turn did not settle after cancellation".into(),
+                                ))
+                            }
+                        };
+                    }
+                    event = invocation.next_event() => event,
+                };
+                match event.map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))? {
+                    bcode_plugin::StreamingServiceInvocationEvent::Event(payload) => {
+                        let event = serde_json::from_slice::<ProviderTurnEvent>(&payload).map_err(
+                            |error| {
+                                RuntimeError::ProviderInvocation(format!(
+                                    "invalid provider turn event: {error}"
+                                ))
+                            },
+                        )?;
+                        if !events.emit(event) {
+                            // The runtime stopped consuming this turn; dropping the invocation
+                            // cancels the plugin's work.
+                            return Ok(RunTurnResponse {
+                                stop_reason: Some(bcode_model::StopReason::Cancelled),
+                            });
+                        }
+                    }
                     bcode_plugin::StreamingServiceInvocationEvent::Response(response) => {
-                        break response.map_err(|error| {
-                            RuntimeError::ProviderInvocation(error.to_string())
-                        })?;
+                        let response = response
+                            .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))?;
+                        return plugin_run_turn_response(response);
                     }
                 }
-            };
-            response
-                .payload_json()
-                .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
-        })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            let provider_plugin_id = self.resolve_provider(provider_plugin_id)?;
-            self.plugins
-                .invoke_service_json_scoped(
-                    &provider_plugin_id,
-                    MODEL_PROVIDER_INTERFACE_ID,
-                    OP_POLL_TURN_EVENTS,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                )
-                .await
-                .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async move {
-            let provider_plugin_id = self.resolve_provider(provider_plugin_id)?;
-            self.plugins
-                .invoke_service_json_scoped(
-                    &provider_plugin_id,
-                    MODEL_PROVIDER_INTERFACE_ID,
-                    OP_CANCEL_TURN,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                )
-                .await
-                .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
-        })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        provider_plugin_id: Option<&'a str>,
-        request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async move {
-            let provider_plugin_id = self.resolve_provider(provider_plugin_id)?;
-            self.plugins
-                .invoke_service_json_scoped(
-                    &provider_plugin_id,
-                    MODEL_PROVIDER_INTERFACE_ID,
-                    OP_FINISH_TURN,
-                    request,
-                    bcode_plugin::PluginInvocationScope::Global,
-                )
-                .await
-                .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
+            }
         })
     }
 }
@@ -8391,11 +8385,12 @@ impl AgentSession {
             model_id = %self.agent.model_id,
             operation = "regenerate",
         );
-        let response = self
-            .agent
-            .generate_text_with_provider_and_history(provider, prompt, prior_messages)
-            .instrument(session_span)
-            .await?;
+        let response = Box::pin(
+            self.agent
+                .generate_text_with_provider_and_history(provider, prompt, prior_messages)
+                .instrument(session_span),
+        )
+        .await?;
         let mut updated = self.session.messages[..user_index].to_vec();
         updated.push(user_message);
         updated.extend(transcript_messages_from_response(&response));
@@ -8467,11 +8462,12 @@ impl AgentSession {
             model_id = %self.agent.model_id,
             operation = "generate",
         );
-        let response = self
-            .agent
-            .generate_text_with_provider_and_history(provider, prompt.clone(), messages)
-            .instrument(session_span)
-            .await?;
+        let response = Box::pin(
+            self.agent
+                .generate_text_with_provider_and_history(provider, prompt.clone(), messages)
+                .instrument(session_span),
+        )
+        .await?;
         let mut updated = self.session.messages.clone();
         updated.push(user_message(prompt));
         updated.extend(transcript_messages_from_response(&response));

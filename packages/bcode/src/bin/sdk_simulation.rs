@@ -1006,7 +1006,7 @@ async fn run() -> bcode::Result<()> {
     run_pending_tool_cancellation(ToolCancellation::StreamDrop).await?;
     run_pending_tool_cancellation(ToolCancellation::RecorderBudget).await?;
     run_pending_tool_cancellation(ToolCancellation::Deadline).await?;
-    for operation in [ProviderFailure::Event, ProviderFailure::Poll] {
+    for operation in [ProviderFailure::Event, ProviderFailure::Turn] {
         for partial_output in [false, true] {
             run_provider_error(operation, partial_output).await?;
         }
@@ -1460,11 +1460,7 @@ async fn run_response_cache_terminal_case(mode: CacheTermination) -> bcode::Resu
     };
     let agent = AgentBuilder::from_context(session_id, "/".into())
         .timeout(timeout)
-        .runtime(
-            AgentRuntime::new()
-                .with_poll_interval(Duration::from_mins(1))
-                .with_provider_request_identity_source(Arc::new(identities)),
-        )
+        .runtime(AgentRuntime::new().with_provider_request_identity_source(Arc::new(identities)))
         .provider_plugin("test-provider")
         .model("test-model")
         .response_cache(Arc::new(bcode::InMemoryModelResponseCache::new(
@@ -1588,7 +1584,7 @@ async fn run_response_cache_failure_case(started: bool) -> bcode::Result<()> {
         retry: None,
     };
     let failed_turn = if started {
-        ScriptedProviderTurn::new().poll_error(error)
+        ScriptedProviderTurn::new().turn_error(error)
     } else {
         ScriptedProviderTurn::start_error(error)
     };
@@ -1630,8 +1626,8 @@ async fn run_response_cache_failure_case(started: bool) -> bcode::Result<()> {
         .assert_finish_count(1 + usize::from(started))
         .expect("failed and recovered providers released");
     probe
-        .assert_cancellation_count(usize::from(started))
-        .expect("only failed started provider cancelled");
+        .assert_cancellation_count(0)
+        .expect("a failed turn ends itself without cancellation");
     Ok(())
 }
 
@@ -1834,7 +1830,7 @@ async fn run_pre_cancelled() -> bcode::Result<()> {
 #[derive(Clone, Copy)]
 enum ProviderFailure {
     Start,
-    Poll,
+    Turn,
     Event,
 }
 
@@ -1872,7 +1868,7 @@ async fn run_provider_error(operation: ProviderFailure, partial_output: bool) ->
     });
     let turn = match operation {
         ProviderFailure::Start => ScriptedProviderTurn::start_error(error),
-        ProviderFailure::Poll => ScriptedProviderTurn::new().events(deltas).poll_error(error),
+        ProviderFailure::Turn => ScriptedProviderTurn::new().events(deltas).turn_error(error),
         ProviderFailure::Event => ScriptedProviderTurn::new().events(
             deltas
                 .into_iter()
@@ -1923,8 +1919,8 @@ async fn run_provider_error(operation: ProviderFailure, partial_output: bool) ->
         .assert_finish_count(started)
         .expect("finish only a started turn");
     probe
-        .assert_cancellation_count(started)
-        .expect("cancel only a started turn");
+        .assert_cancellation_count(usize::from(matches!(operation, ProviderFailure::Event)))
+        .expect("cancel only a turn still running after its error event");
     probe
         .assert_requests(&[ScriptedRequestExpectation::new()
             .provider_plugin_id("test-provider")

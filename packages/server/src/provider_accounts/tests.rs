@@ -13,7 +13,7 @@ id = "bcode.test-account-provider"
 name = "Account routing fixture"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.model-provider/v1"
+interface_id = "model-provider/v1"
 [runtime]
 type = "native"
 library = "libaccount_fixture.dylib"
@@ -110,7 +110,7 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
             })
             .unwrap();
         }
-        if context.request.operation == bcode_model::OP_START_TURN {
+        if context.request.operation == bcode_model::OP_RUN_TURN {
             let request: bcode_model::ModelTurnRequest = context.request.payload_json().unwrap();
             assert_eq!(
                 request.provider_context.account_reference.as_deref(),
@@ -129,10 +129,7 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
             let auth = request.provider_context.auth.as_ref().unwrap();
             assert_eq!(auth.profile.as_deref(), Some("go"));
             assert_eq!(auth.credentials["api_key"].value, "fixture-go-secret");
-            return bcode_plugin_sdk::ServiceResponse::json(&bcode_model::StartTurnResponse {
-                provider_turn_id: "account-dispatched".into(),
-            })
-            .unwrap();
+            return account_dispatched(&context);
         }
         assert_eq!(
             context.request.operation,
@@ -478,7 +475,7 @@ async fn assert_account_discovery_and_dispatch(
         crate::external_auth::context_for_dispatch(state, PROVIDER, &conflicting, None).await,
         Err(bcode_provider_auth_models::external::ExternalAuthError::DestinationRejected)
     ));
-    let response = crate::invoke_model_provider_start_turn_at_home(
+    let invocation = crate::invoke_model_provider_run_turn_at_home(
         state,
         Some(PROVIDER.into()),
         &request,
@@ -489,7 +486,10 @@ async fn assert_account_discovery_and_dispatch(
     )
     .await
     .unwrap();
-    assert_eq!(response.provider_turn_id, "account-dispatched");
+    assert_eq!(
+        crate::tests::run_turn_text(invocation).await,
+        "account-dispatched"
+    );
     request
 }
 
@@ -594,7 +594,7 @@ async fn assert_account_resume(
         .provider_context
         .request
         .clone_from(&request.provider_context.request);
-    let response = crate::invoke_model_provider_start_turn_at_home(
+    let invocation = crate::invoke_model_provider_run_turn_at_home(
         restored,
         Some(PROVIDER.into()),
         &resumed_request,
@@ -605,7 +605,10 @@ async fn assert_account_resume(
     )
     .await
     .unwrap();
-    assert_eq!(response.provider_turn_id, "account-dispatched");
+    assert_eq!(
+        crate::tests::run_turn_text(invocation).await,
+        "account-dispatched"
+    );
 }
 
 /// A delegated child inheriting the parent's account records it durably, so the child's own
@@ -813,3 +816,17 @@ async fn assert_unavailable_credentials(
 
 #[cfg(unix)]
 mod daemon_lifecycle;
+
+/// Finish a fixture turn, emitting the evidence that it was dispatched with the account.
+fn account_dispatched(
+    context: &bcode_plugin_sdk::NativeServiceContext,
+) -> bcode_plugin_sdk::ServiceResponse {
+    let evidence = bcode_model::ProviderTurnEvent::TextDelta {
+        text: "account-dispatched".into(),
+    };
+    context.events.emit(&serde_json::to_vec(&evidence).unwrap());
+    bcode_plugin_sdk::ServiceResponse::json(&bcode_model::RunTurnResponse {
+        stop_reason: Some(bcode_model::StopReason::EndTurn),
+    })
+    .unwrap()
+}

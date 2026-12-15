@@ -180,23 +180,17 @@ fn check_continuation(body: serde_json::Value) {
     assert_eq!(result.call_id, call.id);
     assert_eq!(result.output, "file text");
 }
-fn check_poll(body: serde_json::Value) {
+fn check_after_0(body: serde_json::Value) {
     assert_eq!(body, serde_json::json!({"after_sequence":0}));
+    drop(body);
+}
+fn check_after_1(body: serde_json::Value) {
+    assert_eq!(body, serde_json::json!({"after_sequence":1}));
     drop(body);
 }
 fn check_empty(body: serde_json::Value) {
     assert!(body.is_null());
     drop(body);
-}
-fn request(operation: &str, id: &str) -> ServiceRequest {
-    ServiceRequest {
-        interface_id: model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-        operation: operation.to_owned(),
-        payload: serde_json::to_vec(&model::FinishTurnRequest {
-            provider_turn_id: id.to_owned(),
-        })
-        .expect("request"),
-    }
 }
 fn initial() -> model::ModelTurnRequest {
     serde_json::from_value(serde_json::json!({
@@ -206,97 +200,199 @@ fn initial() -> model::ModelTurnRequest {
         "tool_schema_mode":"permissive", "tool_call_policy":{"choice":{"mode":"auto"},"parallel":false}
     })).expect("initial model request")
 }
-fn insert(plugin: &AuthBrokerProviderPlugin, id: &str, broker: Broker) {
-    let mut state = plugin.state.lock().expect("state");
-    state.turns.insert(
-        id.to_owned(),
-        Turn {
-            broker,
-            cursor: 0,
-            busy: false,
-        },
-    );
-    drop(state);
+fn page(first: u64, events: Vec<model::ProviderTurnEvent>, terminal: bool) -> serde_json::Value {
+    let events: Vec<_> = (first..).zip(events).collect();
+    let next_sequence = events
+        .last()
+        .map_or_else(|| first.saturating_sub(1), |(sequence, _)| *sequence);
+    serde_json::to_value(wire::PollResponse {
+        events: events
+            .into_iter()
+            .map(|(sequence, event)| wire::SequencedEvent { sequence, event })
+            .collect(),
+        next_sequence,
+        terminal,
+    })
+    .expect("page")
+}
+fn step(
+    path: &'static str,
+    status: u16,
+    response: serde_json::Value,
+    check: fn(serde_json::Value),
+) -> Step {
+    Step {
+        path,
+        status,
+        response,
+        check,
+    }
+}
+fn ack(path: &'static str, status: u16) -> Step {
+    step(path, status, serde_json::json!({}), check_empty)
 }
 
-fn http_tool_steps() -> Vec<Step> {
-    let call = model::ToolCall {
-        id: "call-1".to_owned(),
-        name: "read".to_owned(),
-        arguments: serde_json::json!({"path":"README.md"}),
+/// Events one streamed turn emitted, plus an optional point at which to cancel the invocation.
+struct Recorder {
+    events: Vec<model::ProviderTurnEvent>,
+    cancel_after: Option<usize>,
+    cancellation: bcode_plugin_sdk::ServiceCancellation,
+}
+extern "C" fn record_event(payload: *const u8, length: usize, user_data: *mut std::ffi::c_void) {
+    // SAFETY: `serve` owns this recorder until its synchronous `serve_turn` returns, and the
+    // emitter invokes this callback only on that thread.
+    let (payload, recorder) = unsafe {
+        (
+            std::slice::from_raw_parts(payload, length),
+            &mut *user_data.cast::<Recorder>(),
+        )
     };
-    let page = wire::PollResponse {
-        events: vec![wire::SequencedEvent {
-            sequence: 1,
-            event: model::ProviderTurnEvent::ToolCallFinished { call },
-        }],
-        next_sequence: 1,
-        terminal: true,
+    recorder
+        .events
+        .push(serde_json::from_slice(payload).expect("provider turn event"));
+    if recorder.cancel_after == Some(recorder.events.len()) {
+        recorder.cancellation.cancel();
+    }
+}
+/// Serve one turn against `broker`, collecting every event it emitted.
+fn serve(
+    plugin: &AuthBrokerProviderPlugin,
+    request: &model::ModelTurnRequest,
+    broker: Broker,
+    cancel_after: Option<usize>,
+) -> (
+    Result<ServiceResponse, Failure>,
+    Vec<model::ProviderTurnEvent>,
+) {
+    let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
+        "plugin_id": PROVIDER,
+        "request": {
+            "interface_id": model::MODEL_PROVIDER_INTERFACE_ID,
+            "operation": model::OP_RUN_TURN,
+            "payload": serde_json::to_vec(request).expect("payload"),
+        },
+    }))
+    .expect("context");
+    let mut recorder = Recorder {
+        events: Vec::new(),
+        cancel_after,
+        cancellation: context.cancellation.clone(),
     };
+    context.events =
+        ServiceEventEmitter::new(Some(record_event), std::ptr::from_mut(&mut recorder).cast());
+    let body = serde_json::to_vec(&start_body(request).expect("start body")).expect("encode");
+    let result = plugin.serve_turn(&context, &request.turn_id, body, broker);
+    drop(context);
+    (result, recorder.events)
+}
+fn stop_reason(response: &ServiceResponse) -> Option<model::StopReason> {
+    assert!(
+        response.error.is_none(),
+        "turn failed: {:?}",
+        response.error
+    );
+    serde_json::from_slice::<model::RunTurnResponse>(&response.payload)
+        .expect("run turn response")
+        .stop_reason
+}
+fn retained(plugin: &AuthBrokerProviderPlugin) -> Vec<String> {
+    plugin
+        .state
+        .lock()
+        .expect("state")
+        .turns
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// A tool turn polled across an empty page, then a continuation whose first release fails.
+fn round_trip_steps(call: &model::ToolCall) -> Vec<Step> {
     vec![
-        Step {
-            path: "/v1/turns",
-            status: 200,
-            response: serde_json::json!({"turn_id":"turn-1"}),
-            check: check_start,
-        },
-        Step {
-            path: "/v1/turns/turn-1/poll",
-            status: 200,
-            response: serde_json::to_value(page).expect("page"),
-            check: check_poll,
-        },
-        Step {
-            path: "/v1/turns",
-            status: 200,
-            response: serde_json::json!({"turn_id":"turn-2"}),
-            check: check_continuation,
-        },
-        Step {
-            path: "/v1/turns/turn-1/cancel",
-            status: 200,
-            response: serde_json::json!({}),
-            check: check_empty,
-        },
-        Step {
-            path: "/v1/turns/turn-1/finish",
-            status: 503,
-            response: serde_json::json!({"code":"cleanup_pending"}),
-            check: check_empty,
-        },
-        Step {
-            path: "/v1/turns/turn-1/finish",
-            status: 200,
-            response: serde_json::json!({}),
-            check: check_empty,
-        },
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-1"}),
+            check_start,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(1, vec![model::ProviderTurnEvent::TurnStarted], false),
+            check_after_0,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(2, Vec::new(), false),
+            check_after_1,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(
+                2,
+                vec![
+                    model::ProviderTurnEvent::ToolCallFinished { call: call.clone() },
+                    model::ProviderTurnEvent::TurnFinished {
+                        stop_reason: model::StopReason::ToolCall,
+                    },
+                ],
+                true,
+            ),
+            check_after_1,
+        ),
+        ack("/v1/turns/turn-1/finish", 200),
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-2"}),
+            check_continuation,
+        ),
+        step(
+            "/v1/turns/turn-2/poll",
+            200,
+            page(
+                1,
+                vec![model::ProviderTurnEvent::TurnFinished {
+                    stop_reason: model::StopReason::EndTurn,
+                }],
+                true,
+            ),
+            check_after_0,
+        ),
+        ack("/v1/turns/turn-2/finish", 503),
+        ack("/v1/turns/turn-2/finish", 200),
     ]
 }
 
 #[test]
-fn http_tool_round_trip_validates_server_shape_and_cleanup_acknowledgement() {
+fn http_tool_round_trip_streams_each_page_and_releases_every_turn() {
     let call = model::ToolCall {
         id: "call-1".to_owned(),
         name: "read".to_owned(),
         arguments: serde_json::json!({"path":"README.md"}),
     };
-    let mock = Mock::new(http_tool_steps());
+    let mock = Mock::new(round_trip_steps(&call));
     let plugin = AuthBrokerProviderPlugin::default();
     let mut model_request = initial();
-    let started: wire::StartResponse = plugin
-        .remote(
-            mock.broker.clone(),
-            "/v1/turns".to_owned(),
-            Some(
-                serde_json::to_vec(&start_body(&model_request).expect("start body"))
-                    .expect("encode"),
-            ),
-        )
-        .expect("start HTTP");
-    insert(&plugin, &started.turn_id, mock.broker.clone());
-    plugin
-        .poll(&request(model::OP_POLL_TURN_EVENTS, &started.turn_id))
-        .expect("poll HTTP");
+    let (response, events) = serve(&plugin, &model_request, mock.broker.clone(), None);
+    assert_eq!(
+        stop_reason(&response.expect("tool turn")),
+        Some(model::StopReason::ToolCall)
+    );
+    assert_eq!(
+        events,
+        vec![
+            model::ProviderTurnEvent::TurnStarted,
+            model::ProviderTurnEvent::ToolCallFinished { call: call.clone() },
+            model::ProviderTurnEvent::TurnFinished {
+                stop_reason: model::StopReason::ToolCall,
+            },
+        ]
+    );
+    assert_eq!(retained(&plugin), Vec::<String>::new());
+
     model_request.turn_id = "continuation".to_owned();
     model_request.messages.extend([
         model::ModelMessage {
@@ -317,88 +413,121 @@ fn http_tool_round_trip_validates_server_shape_and_cleanup_acknowledgement() {
             }],
         },
     ]);
-    let _: wire::StartResponse = plugin
-        .remote(
-            mock.broker.clone(),
-            "/v1/turns".to_owned(),
-            Some(
-                serde_json::to_vec(&start_body(&model_request).expect("continuation body"))
-                    .expect("encode"),
-            ),
-        )
-        .expect("continuation HTTP");
-    plugin
-        .lifecycle(&request(model::OP_CANCEL_TURN, &started.turn_id))
-        .expect("cancel HTTP");
-    let finish = request(model::OP_FINISH_TURN, &started.turn_id);
-    assert!(matches!(
-        plugin.lifecycle(&finish),
-        Err("broker_cleanup_unverified")
-    ));
-    {
-        let state = plugin.state.lock().expect("state");
-        let turn = state
-            .turns
-            .get(&started.turn_id)
-            .expect("uncertain cleanup retained");
-        let cursor = turn.cursor;
-        let busy = turn.busy;
-        drop(state);
-        assert_eq!(cursor, 1);
-        assert!(!busy);
-    }
-    plugin
-        .lifecycle(&finish)
-        .expect("explicit verified finish retry");
-    assert!(
-        !plugin
-            .state
-            .lock()
-            .expect("state")
-            .turns
-            .contains_key(&started.turn_id)
+    // A completed turn whose release is unacknowledged still reports its result, and keeps
+    // the broker turn so deactivation retries the release.
+    let (response, _) = serve(&plugin, &model_request, mock.broker.clone(), None);
+    assert_eq!(
+        stop_reason(&response.expect("continuation turn")),
+        Some(model::StopReason::EndTurn)
     );
+    assert_eq!(retained(&plugin), vec!["turn-2".to_owned()]);
+    plugin
+        .deactivate_concurrent()
+        .expect("deactivation retries the release");
+    assert_eq!(retained(&plugin), Vec::<String>::new());
     mock.finish();
 }
 
 #[test]
-fn malformed_poll_surfaces_unverified_cleanup_and_preserves_retry_identity() {
+fn cancelled_invocation_cancels_and_releases_the_broker_turn() {
     let mock = Mock::new(vec![
-        Step {
-            path: "/v1/turns/turn-1/poll",
-            status: 200,
-            response: serde_json::json!({"events":[],"next_sequence":3,"terminal":false}),
-            check: check_poll,
-        },
-        Step {
-            path: "/v1/turns/turn-1/finish",
-            status: 503,
-            response: serde_json::json!({"code":"cleanup_pending"}),
-            check: check_empty,
-        },
-        Step {
-            path: "/v1/turns/turn-1/finish",
-            status: 200,
-            response: serde_json::json!({}),
-            check: check_empty,
-        },
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-1"}),
+            check_start,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(1, vec![model::ProviderTurnEvent::TurnStarted], false),
+            check_after_0,
+        ),
+        ack("/v1/turns/turn-1/cancel", 200),
+        ack("/v1/turns/turn-1/finish", 200),
     ]);
     let plugin = AuthBrokerProviderPlugin::default();
-    insert(&plugin, "turn-1", mock.broker.clone());
-    assert!(matches!(
-        plugin.poll(&request(model::OP_POLL_TURN_EVENTS, "turn-1")),
-        Err("broker_cleanup_unverified")
-    ));
-    assert_eq!(plugin.claim("turn-1").expect("retry identity").1, 0);
+    let (response, events) = serve(&plugin, &initial(), mock.broker.clone(), Some(1));
+    assert_eq!(
+        stop_reason(&response.expect("cancelled turn")),
+        Some(model::StopReason::Cancelled)
+    );
+    assert_eq!(
+        events,
+        vec![
+            model::ProviderTurnEvent::TurnStarted,
+            model::ProviderTurnEvent::Cancelled,
+        ]
+    );
+    assert_eq!(retained(&plugin), Vec::<String>::new());
+    mock.finish();
+}
+
+#[test]
+fn broker_turn_error_is_normalized_and_still_released() {
+    let mock = Mock::new(vec![
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-1"}),
+            check_start,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            page(
+                1,
+                vec![model::ProviderTurnEvent::Error {
+                    error: serde_json::from_value(serde_json::json!({
+                        "code": "upstream", "category": "network", "message": "private detail"
+                    }))
+                    .expect("provider error"),
+                }],
+                true,
+            ),
+            check_after_0,
+        ),
+        ack("/v1/turns/turn-1/finish", 200),
+    ]);
+    let plugin = AuthBrokerProviderPlugin::default();
+    let (response, events) = serve(&plugin, &initial(), mock.broker.clone(), None);
+    assert!(matches!(response, Err("broker_turn_failed")));
+    assert_eq!(events, Vec::new());
+    assert_eq!(retained(&plugin), Vec::<String>::new());
+    mock.finish();
+}
+
+#[test]
+fn malformed_poll_surfaces_unverified_cleanup_and_retains_the_turn_for_deactivation() {
+    let mock = Mock::new(vec![
+        step(
+            "/v1/turns",
+            200,
+            serde_json::json!({"turn_id":"turn-1"}),
+            check_start,
+        ),
+        step(
+            "/v1/turns/turn-1/poll",
+            200,
+            serde_json::json!({"events":[],"next_sequence":3,"terminal":false}),
+            check_after_0,
+        ),
+        step(
+            "/v1/turns/turn-1/finish",
+            503,
+            serde_json::json!({"code":"cleanup_pending"}),
+            check_empty,
+        ),
+        ack("/v1/turns/turn-1/finish", 200),
+    ]);
+    let plugin = AuthBrokerProviderPlugin::default();
+    let (response, _) = serve(&plugin, &initial(), mock.broker.clone(), None);
+    assert!(matches!(response, Err("broker_cleanup_unverified")));
+    assert_eq!(retained(&plugin), vec!["turn-1".to_owned()]);
     plugin
-        .state
-        .lock()
-        .expect("state")
-        .complete("turn-1", None, false)
-        .expect("release claim");
-    plugin
-        .lifecycle(&request(model::OP_FINISH_TURN, "turn-1"))
-        .expect("explicit cleanup retry");
+        .deactivate_concurrent()
+        .expect("deactivation retries cleanup");
+    assert_eq!(retained(&plugin), Vec::<String>::new());
     mock.finish();
 }
 

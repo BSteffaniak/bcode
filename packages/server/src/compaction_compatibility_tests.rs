@@ -248,43 +248,21 @@ async fn ordinary_assembled_request_excludes_canonical_compaction_checkpoint() {
     assert!(!json.contains(bcode_session_models::COMPACTION_SYNTHESIS_CHECKPOINT_EVENT));
     // Dispatch the exact assembled request through the real plugin service contract.
     // The bundled echo provider is offline and needs no credentials.
-    let started: bcode_model::StartTurnResponse = state
-        .plugins
-        .invoke_service_json(
-            "bcode.fake-provider",
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_START_TURN,
-            &prepared.request,
-        )
-        .await
-        .unwrap();
-    let events: bcode_model::PollTurnEventsResponse = state
-        .plugins
-        .invoke_service_json(
-            "bcode.fake-provider",
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_POLL_TURN_EVENTS,
-            &bcode_model::PollTurnEventsRequest {
-                provider_turn_id: started.provider_turn_id.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    let acknowledgement: bcode_model::AckResponse = state
-        .plugins
-        .invoke_service_json(
-            "bcode.fake-provider",
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_FINISH_TURN,
-            &bcode_model::FinishTurnRequest {
-                provider_turn_id: started.provider_turn_id,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(acknowledgement, bcode_model::AckResponse::default());
+    let events = crate::tests::collect_run_turn_events(
+        state
+            .plugins
+            .invoke_service_with_events(
+                "bcode.fake-provider",
+                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
+                bcode_model::OP_RUN_TURN,
+                serde_json::to_vec(&prepared.request).unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
     assert_checkpoint_private(&events);
-    assert_ne!(events.events, [] as [bcode_model::ProviderTurnEvent; 0]);
+    assert_ne!(events, [] as [bcode_model::ProviderTurnEvent; 0]);
 }
 
 #[tokio::test]

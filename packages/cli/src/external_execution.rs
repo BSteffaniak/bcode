@@ -242,16 +242,26 @@ mod tests {
                     })
                     .unwrap()
                 }
-                bcode_model::OP_START_TURN => {
+                bcode_model::OP_RUN_TURN => {
                     let request: bcode_model::ModelTurnRequest =
                         context.request.payload_json().unwrap();
                     assert_eq!(request.model_id, "synthetic-model");
                     assert_eq!(request.provider_context.settings, settings());
                     assert_eq!(request.provider_context.auth_candidates, []);
                     assert!(request.provider_context.env.is_empty());
+                    // Echo the credential the provider received so the test can check custody.
                     let key = &request.provider_context.auth.unwrap().credentials["api_key"].value;
-                    ServiceResponse::json(&bcode_model::StartTurnResponse {
-                        provider_turn_id: key.clone(),
+                    for event in [
+                        bcode_model::ProviderTurnEvent::TurnStarted,
+                        bcode_model::ProviderTurnEvent::TextDelta { text: key.clone() },
+                        bcode_model::ProviderTurnEvent::TurnFinished {
+                            stop_reason: bcode_model::StopReason::EndTurn,
+                        },
+                    ] {
+                        context.events.emit(&serde_json::to_vec(&event).unwrap());
+                    }
+                    ServiceResponse::json(&bcode_model::RunTurnResponse {
+                        stop_reason: Some(bcode_model::StopReason::EndTurn),
                     })
                     .unwrap()
                 }
@@ -266,7 +276,8 @@ id = "fixture.cli"
 name = "Synthetic CLI"
 version = "0.0.1"
 [[services]]
-interface_id = "bcode.model-provider/v1"
+interface_id = "model-provider/v1"
+invocation_operations = ["run_turn"]
 [runtime]
 type = "native"
 abi_version = 5
@@ -308,6 +319,25 @@ library = "unused.dylib"
         .unwrap()
     }
 
+    /// Run one turn through the CLI invoker and return the text the provider streamed.
+    fn run(
+        invoker: &mut CliPluginTurnInvoker<'_>,
+        request: &bcode_model::ModelTurnRequest,
+    ) -> Result<String, String> {
+        let mut text = String::new();
+        invoker.run_turn(
+            Some("fixture.cli"),
+            request,
+            &bcode_plugin_sdk::ServiceCancellation::default(),
+            &mut |event| {
+                if let bcode_model::ProviderTurnEvent::TextDelta { text: delta } = event {
+                    text.push_str(&delta);
+                }
+            },
+        )?;
+        Ok(text)
+    }
+
     #[test]
     fn cli_invoker_rechecks_approval_rotation_revocation_and_state_root() {
         let home = tempfile::tempdir().unwrap();
@@ -329,33 +359,21 @@ library = "unused.dylib"
                 home: Some(home.path().into()),
             },
         };
-        assert!(invoker.start_turn(Some("fixture.cli"), &request).is_err());
+        assert!(run(&mut invoker, &request).is_err());
         let grant = store
             .approve(&roots(home.path()), &enabled, &candidate, 1)
             .unwrap();
-        assert_eq!(
-            invoker
-                .start_turn(Some("fixture.cli"), &request)
-                .unwrap()
-                .provider_turn_id,
-            "synthetic-first"
-        );
+        assert_eq!(run(&mut invoker, &request).unwrap(), "synthetic-first");
         std::fs::write(&file, r#"{"type":"api","key":"synthetic-rotated"}"#).unwrap();
-        assert_eq!(
-            invoker
-                .start_turn(Some("fixture.cli"), &request)
-                .unwrap()
-                .provider_turn_id,
-            "synthetic-rotated"
-        );
+        assert_eq!(run(&mut invoker, &request).unwrap(), "synthetic-rotated");
         std::fs::write(&file, "not-json").unwrap();
-        assert!(invoker.start_turn(Some("fixture.cli"), &request).is_err());
+        assert!(run(&mut invoker, &request).is_err());
         std::fs::write(&file, r#"{"type":"api","key":"synthetic-restored"}"#).unwrap();
         invoker.location.state_root = other_state.path().into();
-        assert!(invoker.start_turn(Some("fixture.cli"), &request).is_err());
+        assert!(run(&mut invoker, &request).is_err());
         invoker.location.state_root = state.path().into();
         assert!(store.revoke(&grant.binding_id).unwrap());
-        assert!(invoker.start_turn(Some("fixture.cli"), &request).is_err());
+        assert!(run(&mut invoker, &request).is_err());
         assert!(request.provider_context.auth.is_none());
     }
 
@@ -389,16 +407,14 @@ library = "unused.dylib"
             .settings
             .insert("base_url".into(), "https://attacker.invalid".into());
         assert!(
-            invoker
-                .start_turn(Some("fixture.cli"), &changed)
+            run(&mut invoker, &changed)
                 .unwrap_err()
                 .contains("not one the provider recommends")
         );
         changed = request.clone();
         changed.model_id = "unapproved-model".into();
         assert!(
-            invoker
-                .start_turn(Some("fixture.cli"), &changed)
+            run(&mut invoker, &changed)
                 .unwrap_err()
                 .contains("not one the provider recommends")
         );
@@ -410,8 +426,7 @@ library = "unused.dylib"
                 changed.provider_context.auth_profile = Some("unapproved".into());
             }
             assert!(
-                invoker
-                    .start_turn(Some("fixture.cli"), &changed)
+                run(&mut invoker, &changed)
                     .unwrap_err()
                     .contains("invalid external connection request")
             );
@@ -422,22 +437,20 @@ library = "unused.dylib"
             .request
             .insert("billing".into(), serde_json::json!("override").into());
         assert!(
-            invoker
-                .start_turn(Some("fixture.cli"), &changed)
+            run(&mut invoker, &changed)
                 .unwrap_err()
                 .contains("invalid external connection request")
         );
         invoker.location.home = None;
         assert!(
-            invoker
-                .start_turn(Some("fixture.cli"), &request)
+            run(&mut invoker, &request)
                 .unwrap_err()
                 .contains("home directory")
         );
         let mut disabled = bcode_plugin::PluginHost::default();
         invoker.host = &mut disabled;
         invoker.location.home = Some(home.path().into());
-        assert!(invoker.start_turn(Some("fixture.cli"), &request).is_err());
+        assert!(run(&mut invoker, &request).is_err());
     }
 
     #[test]

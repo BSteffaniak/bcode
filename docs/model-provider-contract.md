@@ -1,18 +1,14 @@
 # Model provider contract
 
-This document is the normative behavioral contract for the versioned
-`bcode.model-provider/v1` and `bcode.model-provider/v2` plugin services. The Rust payload types and
-operation inventory live in `bcode_model`; the reusable deterministic harness lives in
-`bcode_model_provider_runtime`.
+This document is the normative behavioral contract for the `model-provider/v1` plugin service.
+The Rust payload types and operation inventory live in `bcode_model`; the reusable deterministic
+harness lives in `bcode_model_provider_runtime`.
 
-Version 2 retains the v1 operation and request/response inventory, but semantic provider-round output uses
-`ProviderTurnEvent::Output` with stable `TurnOutputPosition` values across assistant text,
+A provider serves each turn as one push-streamed `run_turn` call. Semantic provider-round output
+uses `ProviderTurnEvent::Output` with stable `TurnOutputPosition` values across assistant text,
 structured reasoning, and tool calls. Positions are scoped to one provider round; hosts that compose
 multiple provider rounds into one application turn must rebase them into a non-overlapping turn-wide
-ordering domain before publishing or persisting shared transcript state. Bundled providers advertise both versions during the
-compatibility window. Hosts prefer v2 for a provider that advertises it and fall back to v1 for
-legacy plugins. A turn must use one selected interface consistently for start, poll, cancellation,
-and finish.
+ordering domain before publishing or persisting shared transcript state.
 
 The contract applies equally to bundled providers, third-party native plugins, in-process test
 adapters, and proxies that expose the same typed operations. A provider must not advertise a
@@ -38,11 +34,10 @@ are not delivery, remote acceptance, mandatory-source compliance or quality evid
 
 ## Version and compatibility
 
-`bcode.model-provider/v1` identifies the legacy flat-output JSON family.
-`bcode.model-provider/v2` identifies the positioned-output family. Both publish the operation names,
+`model-provider/v1` (`bcode_model::MODEL_PROVIDER_INTERFACE_ID`) publishes the operation names,
 payload types, and requirement levels in `bcode_model::MODEL_PROVIDER_OPERATIONS`.
 
-Within either version:
+Within the version:
 
 * providers must ignore unknown additive JSON fields when deserializing host requests;
 * hosts must tolerate unknown provider metadata keys and provider extension content;
@@ -54,8 +49,8 @@ Within either version:
 
 A plugin service error means the operation could not enter its typed protocol, such as malformed
 JSON, unavailable routing, or an unsupported operation. A model/provider failure after
-`start_turn` succeeds is represented by normalized `ProviderTurnEvent::Error` followed by
-`TurnFinished(Error)`, not by making later polls fail with an opaque service error.
+`run_turn` starts is represented by normalized `ProviderTurnEvent::Error` followed by
+`TurnFinished(Error)`, not by failing the call with an opaque service error.
 
 ## Optional remote history retrieval
 
@@ -125,15 +120,13 @@ Every provider implements these operations:
 * `capabilities: () -> ProviderCapabilities`
 * `models: ModelListRequest -> ModelList`
 * `validate_config: ValidateConfigRequest -> ValidateConfigResponse`
-* `start_turn: ModelTurnRequest -> StartTurnResponse`
-* `poll_turn_events: PollTurnEventsRequest -> PollTurnEventsResponse`
-* `cancel_turn: CancelTurnRequest -> AckResponse`
-* `finish_turn: FinishTurnRequest -> AckResponse`
+* `run_turn: ModelTurnRequest -> RunTurnResponse`, streaming `ProviderTurnEvent`s
 
-`cancel_turn` is a required lifecycle operation even when active transport cancellation is not
-advertised. This gives every host one safe cleanup path. Advertising `Cancellation` additionally
-promises that active provider work observes cancellation promptly and emits the cancellation
-terminal sequence when cancellation wins the completion race.
+Cancelling the `run_turn` call is the one cleanup path every host has: the provider stops its work
+and releases the turn's state as the call unwinds, even when active transport cancellation is not
+advertised. Advertising `Cancellation` additionally promises that active provider work observes
+cancellation promptly and emits the cancellation terminal sequence when cancellation wins the
+completion race.
 
 Context compaction and native web search are required only when their corresponding provider
 capability is advertised. Verification and provider-auth usage/reset operations are optional
@@ -142,7 +135,7 @@ extensions. The complete machine-readable classification is
 
 ## Model request target resolution
 
-Before any production `start_turn` invocation, the application host resolves one normalized request
+Before any production `run_turn` invocation, the application host resolves one normalized request
 target containing the effective model ID and provider API surface. Both values come from the same
 resolved provider-model view, with the application model catalog supplying the surface while live
 discovery is incomplete. If neither source knows a surface, an existing profile-resolved surface is
@@ -157,7 +150,7 @@ transport mapping; request metadata such as `bcode_request_kind` must not affect
 
 `ProviderCapabilities` returns a stable, non-empty provider ID and display name. `ModelList`
 returns non-empty, unique model IDs with non-empty display names. A selected model must advertise
-`StreamingText` because normalized polling is the baseline `v1` generation transport.
+`StreamingText` because the pushed event stream is the generation transport.
 
 Provider and model declarations must agree:
 
@@ -196,32 +189,26 @@ retained only in private provider metadata needed for replay.
 `ReasoningDelta` remains a lossy compatibility event for providers or consumers that have not yet
 migrated. New provider implementations should emit structured reasoning activities.
 
-## Turn lifecycle and polling
+## Turn lifecycle
 
-A successful `start_turn` allocates a unique, non-empty provider turn ID and an isolated active
-turn. All later lifecycle operations use that ID.
+`run_turn` serves one turn inside a single streaming call. The provider pushes each event as it
+produces it and returns `RunTurnResponse` when the turn reaches its terminal state; the turn's state
+lives only as long as the call.
 
-The event protocol is ordered and draining:
+The event protocol is ordered:
 
 1. `TurnStarted` is first and appears exactly once.
 2. Zero or more content, tool, usage, warning, retry, projection, compaction, or metadata events
    follow.
 3. Exactly one `TurnFinished` is the final event.
-4. Polling drains events. A later poll must not replay events returned by an earlier poll.
-5. Empty poll batches are valid while work remains active.
-6. No event may be emitted after `TurnFinished`.
-7. Under v2, every assistant text segment, reasoning activity, and tool call has one monotonic
+4. Each event is delivered once, in order; none is replayed.
+5. No event may be emitted after `TurnFinished`.
+6. Every assistant text segment, reasoning activity, and tool call has one monotonic
    `TurnOutputPosition`; every update for the same semantic unit reuses that position, and later
    events must not regress below the last emitted position.
 
-A host may poll, cancel, and finish from different tasks. Providers must synchronize active-turn
-state and handle completion races without panics, duplicate terminal events, leaked work, or reused
-turn IDs.
-
-`finish_turn` is idempotent. It releases all provider-visible state and requests cancellation of
-remaining work. Calling it for an already-finished or unknown ID succeeds. `cancel_turn` is also
-idempotent and succeeds for an already-completed or unknown ID. Polling a finished-and-released or
-unknown ID returns an empty event batch.
+Cancelling the call cancels the turn. Providers must handle the race between cancellation and
+completion without panics, duplicate terminal events, or leaked work.
 
 ## Capability negotiation
 
@@ -469,9 +456,9 @@ uses `Overloaded`, provider/network deadlines use `Timeout`, and host-requested 
 
 ## Timeouts and cancellation
 
-The host owns the whole-turn timeout. On timeout it requests `cancel_turn`, then `finish_turn`, and
-returns a host timeout even if provider completion races with cleanup. Providers must make both
-operations bounded and must not leave background work or active-turn state after finish.
+The host owns the whole-turn timeout. On timeout it cancels the `run_turn` call and returns a host
+timeout even if provider completion races with cleanup. Providers must end the call promptly once
+cancelled and must not leave background work or active-turn state after it returns.
 
 A provider-native request deadline is a normalized `Timeout` error followed by
 `TurnFinished(Error)`. Active cancellation checks must cover network waits, retry sleeps, and stream
@@ -482,7 +469,7 @@ processing. Cancellation does not permit partial tool calls to be reported as co
 Provider authors implement
 `bcode_model_provider_runtime::BlockingModelProviderInvoker` over their adapter and call
 `run_provider_conformance_suite`. The deterministic suite validates discovery, configuration,
-ordered draining events, successful generation, usage, idempotent cleanup, and all advertised tool,
+ordered streamed events, successful generation, usage, cleanup on cancellation, and all advertised tool,
 structured-output, and cancellation behavior. `ProviderEventValidator` can validate additional
 provider-specific scenarios such as warnings, metadata, retry schedules, normalized errors, and
 provider-native timeouts.

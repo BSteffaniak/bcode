@@ -188,13 +188,10 @@ use bcode_ipc::{
 };
 use bcode_metrics::{MetricLabels, MetricsContext, MetricsEventLogConfig, MetricsRegistry};
 use bcode_model::{
-    CancelTurnRequest, ContentBlock, FinishTurnRequest, ImageMetadata as ModelImageMetadata,
-    ImageRefContent, MODEL_PROVIDER_INTERFACE_ID, MODEL_PROVIDER_INTERFACE_ID_V2,
-    MODEL_PROVIDER_INTERFACE_ID_V3, MessageRole, ModelList, ModelMessage, ModelParameters,
-    ModelTurnRequest, OP_AUTH_USAGE, OP_CANCEL_TURN, OP_FINISH_TURN, OP_MODELS,
-    OP_POLL_TURN_EVENTS, OP_RUN_TURN, OP_START_TURN, PollTurnEventsRequest, PollTurnEventsResponse,
-    ProviderTurnEvent, ReasoningEffort, RunTurnResponse, StartTurnResponse, TokenUsage,
-    ToolCallRequestPolicy, ToolChoice,
+    ContentBlock, ImageMetadata as ModelImageMetadata, ImageRefContent,
+    MODEL_PROVIDER_INTERFACE_ID, MessageRole, ModelList, ModelMessage, ModelParameters,
+    ModelTurnRequest, OP_AUTH_USAGE, OP_MODELS, OP_RUN_TURN, ProviderTurnEvent, ReasoningEffort,
+    RunTurnResponse, TokenUsage, ToolCallRequestPolicy, ToolChoice,
 };
 use bcode_plugin::{
     PluginInvocationBridge, PluginInvocationScope, StreamingServiceInvocationEvent,
@@ -735,8 +732,6 @@ struct MessageQueueStatus {
     disposition: bcode_ipc::MessageAcceptanceDisposition,
 }
 
-const PROVIDER_CANCELLATION_GRACE: Duration = Duration::from_secs(2);
-
 type ProviderCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 enum ProviderCallWait<T> {
@@ -757,26 +752,6 @@ fn completed_result_after_cancellation<T, E>(
         | FinalizedProviderCall::Cancelled(Some(Ok(value))) => Some(value),
         FinalizedProviderCall::Completed(Err(_))
         | FinalizedProviderCall::Cancelled(Some(Err(_)) | None) => None,
-    }
-}
-
-async fn finalize_cancelled_provider_call<T>(
-    provider_call: &mut ProviderCallFuture<'_, T>,
-) -> FinalizedProviderCall<T> {
-    let result = tokio::time::timeout(PROVIDER_CANCELLATION_GRACE, provider_call).await;
-    FinalizedProviderCall::Cancelled(result.ok())
-}
-
-async fn finalize_provider_call_after_cancellation<'a, T>(
-    cancel_state: &TurnCancelState,
-    mut provider_call: ProviderCallFuture<'a, T>,
-) -> FinalizedProviderCall<T>
-where
-    T: Send + 'a,
-{
-    tokio::select! {
-        result = &mut provider_call => FinalizedProviderCall::Completed(result),
-        () = cancel_state.cancelled() => finalize_cancelled_provider_call(&mut provider_call).await,
     }
 }
 
@@ -3364,35 +3339,24 @@ async fn run_invariant_selector(
         )]),
     };
     let response = if let Some(timeout_ms) = timeout_ms {
-        let active_turn = Arc::new(Mutex::new(None::<(String, String)>));
         let task_runtime = runtime.clone();
-        let task_active_turn = Arc::clone(&active_turn);
-        let mut selector_task = tokio::spawn(async move {
-            collect_invariant_selector_output(&task_runtime, request, Some(task_active_turn)).await
-        });
+        let mut selector_task =
+            tokio::spawn(
+                async move { collect_invariant_selector_output(&task_runtime, request).await },
+            );
         if let Ok(joined) =
             tokio::time::timeout(Duration::from_millis(timeout_ms.get()), &mut selector_task).await
         {
             joined.unwrap_or_else(|error| Err(error.to_string()))
         } else {
-            if runtime.config.selector.cancel_on_timeout
-                && let Some((provider, provider_turn_id)) = active_turn.lock().await.clone()
-            {
-                let _ = runtime
-                    .plugins
-                    .invoke_service_json::<_, bcode_model::AckResponse>(
-                        &provider,
-                        MODEL_PROVIDER_INTERFACE_ID,
-                        OP_CANCEL_TURN,
-                        &CancelTurnRequest { provider_turn_id },
-                    )
-                    .await;
+            // Aborting the task drops its streaming call, which cancels the provider's turn.
+            if runtime.config.selector.cancel_on_timeout {
                 selector_task.abort();
             }
             return InvariantSelectorRun::TimedOut;
         }
     } else {
-        collect_invariant_selector_output(runtime, request, None).await
+        collect_invariant_selector_output(runtime, request).await
     };
     let Ok(response) = response else {
         return InvariantSelectorRun::Failed;
@@ -3407,12 +3371,9 @@ async fn run_invariant_selector(
     .map_or(InvariantSelectorRun::Failed, InvariantSelectorRun::Selected)
 }
 
-type ActiveInvariantSelectorTurn = Arc<Mutex<Option<(String, String)>>>;
-
 async fn collect_invariant_selector_output(
     runtime: &InvariantSelectorRuntime,
     request: ModelTurnRequest,
-    active_turn: Option<ActiveInvariantSelectorTurn>,
 ) -> Result<String, String> {
     let provider = runtime.model.provider_plugin_id.clone().or_else(|| {
         runtime
@@ -3427,98 +3388,14 @@ async fn collect_invariant_selector_output(
         return Err("no unique model provider is available for invariant selection".to_string());
     };
 
-    // Prefer push delivery so selector output arrives as the provider produces it. Cancellation on
-    // timeout is handled by the caller aborting this future, which drops the invocation and stops
-    // provider work, so no separate cancel operation is needed on this path.
-    if invariant_selector_provider_serves_push(runtime, &provider) {
-        return collect_invariant_selector_output_streamed(runtime, &provider, &request).await;
-    }
-
-    let start = runtime
-        .plugins
-        .invoke_service_json::<_, StartTurnResponse>(
-            &provider,
-            MODEL_PROVIDER_INTERFACE_ID,
-            OP_START_TURN,
-            &request,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(active_turn) = &active_turn {
-        *active_turn.lock().await = Some((provider.clone(), start.provider_turn_id.clone()));
-    }
-    let mut output = String::new();
-    let result = loop {
-        tokio::time::sleep(MODEL_POLL_INTERVAL).await;
-        let response = runtime
-            .plugins
-            .invoke_service_json::<_, PollTurnEventsResponse>(
-                &provider,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_POLL_TURN_EVENTS,
-                &PollTurnEventsRequest {
-                    provider_turn_id: start.provider_turn_id.clone(),
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut finished = false;
-        for event in response.events {
-            match event {
-                ProviderTurnEvent::TextDelta { text } => output.push_str(&text),
-                ProviderTurnEvent::Error { error } => return Err(error.message),
-                ProviderTurnEvent::Cancelled => return Err("selector cancelled".to_string()),
-                ProviderTurnEvent::TurnFinished { stop_reason } => {
-                    if matches!(
-                        stop_reason,
-                        bcode_model::StopReason::Error | bcode_model::StopReason::Cancelled
-                    ) {
-                        return Err(format!("selector ended with {stop_reason:?}"));
-                    }
-                    finished = true;
-                }
-                _ => {}
-            }
-        }
-        if finished {
-            break Ok(output);
-        }
-    };
-    let _ = runtime
-        .plugins
-        .invoke_service_json::<_, bcode_model::AckResponse>(
-            &provider,
-            MODEL_PROVIDER_INTERFACE_ID,
-            OP_FINISH_TURN,
-            &FinishTurnRequest {
-                provider_turn_id: start.provider_turn_id,
-            },
-        )
-        .await;
-    result
-}
-
-/// Return whether the selector's provider serves the push-streaming interface.
-fn invariant_selector_provider_serves_push(
-    runtime: &InvariantSelectorRuntime,
-    provider: &str,
-) -> bool {
-    runtime
-        .plugins
-        .registry()
-        .manifests()
-        .get(provider)
-        .is_some_and(|manifest| {
-            manifest
-                .services
-                .iter()
-                .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID_V3)
-        })
+    // Cancellation on timeout aborts this future, which drops the invocation and stops provider
+    // work.
+    collect_invariant_selector_output_streamed(runtime, &provider, &request).await
 }
 
 /// Collect selector output from one turn-long push-streamed provider call.
 ///
-/// Preserves the poll path's semantics: assistant text accumulates, a provider error or cancellation
+/// Assistant text accumulates, a provider error or cancellation
 /// fails the run, and an `Error`/`Cancelled` stop reason is an error.
 async fn collect_invariant_selector_output_streamed(
     runtime: &InvariantSelectorRuntime,
@@ -3528,12 +3405,7 @@ async fn collect_invariant_selector_output_streamed(
     let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
     let mut invocation = runtime
         .plugins
-        .invoke_service_with_events(
-            provider,
-            MODEL_PROVIDER_INTERFACE_ID_V3,
-            OP_RUN_TURN,
-            payload,
-        )
+        .invoke_service_with_events(provider, MODEL_PROVIDER_INTERFACE_ID, OP_RUN_TURN, payload)
         .await
         .map_err(|error| error.to_string())?;
     let mut output = String::new();
@@ -14106,54 +13978,6 @@ where
     }
 }
 
-async fn wait_for_finalizable_provider_call<'a, T>(
-    state: &ServerState,
-    session_id: SessionId,
-    context: &mut RuntimeCommandContext<'_>,
-    cancel_state: &TurnCancelState,
-    mut provider_call: ProviderCallFuture<'a, T>,
-) -> FinalizedProviderCall<T>
-where
-    T: Send + 'a,
-{
-    loop {
-        tokio::select! {
-            result = &mut provider_call => return FinalizedProviderCall::Completed(result),
-            cancel_command = context.cancel_commands.recv() => {
-                if let Some(command) = cancel_command {
-                    process_cancel_turn_command(
-                        state,
-                        session_id,
-                        context.followup_commands,
-                        context.queued_followups,
-                        command,
-                    )
-                    .await;
-                }
-                if cancel_state.is_cancelled() {
-                    return finalize_cancelled_provider_call(&mut provider_call).await;
-                }
-            }
-            steering_command = context.steering_commands.recv() => {
-                if let Some(command) = steering_command {
-                    process_steering_message_command(
-                        state,
-                        session_id,
-                        command,
-                    )
-                    .await;
-                }
-                if cancel_state.is_cancelled() {
-                    return finalize_cancelled_provider_call(&mut provider_call).await;
-                }
-            }
-            () = cancel_state.cancelled() => {
-                return finalize_cancelled_provider_call(&mut provider_call).await;
-            }
-        }
-    }
-}
-
 async fn wait_for_provider_call<'a, T>(
     state: &ServerState,
     session_id: SessionId,
@@ -16032,57 +15856,6 @@ async fn restore_preferred_skill_model_override(
     Ok(())
 }
 
-fn dispatch_provider_turn_cleanup(
-    plugins: bcode_plugin::PluginRuntimeHost,
-    metrics: MetricsRegistry,
-    provider_plugin_id: String,
-    interface_id: &'static str,
-    request: CancelTurnRequest,
-    scope: PluginInvocationScope,
-) {
-    tokio::spawn(async move {
-        let started_at = Instant::now();
-        let result = plugins
-            .invoke_service_json_scoped::<_, bcode_model::AckResponse>(
-                &provider_plugin_id,
-                interface_id,
-                OP_CANCEL_TURN,
-                &request,
-                scope,
-            )
-            .await;
-        let outcome = if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        let mut labels = MetricLabels::new();
-        labels.insert("cleanup_kind".to_owned(), "provider_turn".to_owned());
-        labels.insert("outcome".to_owned(), outcome.to_owned());
-        metrics.add_counter_with_labels("provider.cleanup_total", 1, labels.clone());
-        metrics.record_histogram_with_labels(
-            "provider.cleanup_duration_ms",
-            elapsed_ms(started_at),
-            labels,
-        );
-        match result {
-            Ok(_) => tracing::debug!(
-                target: "bcode_server::cleanup",
-                plugin_id = %provider_plugin_id,
-                provider_turn_id = %request.provider_turn_id,
-                "detached provider cleanup completed"
-            ),
-            Err(error) => tracing::warn!(
-                target: "bcode_server::cleanup",
-                plugin_id = %provider_plugin_id,
-                provider_turn_id = %request.provider_turn_id,
-                %error,
-                "detached provider cleanup failed"
-            ),
-        }
-    });
-}
-
 async fn finish_session_turn_cancellation(
     state: &ServerState,
     session_id: SessionId,
@@ -16090,34 +15863,6 @@ async fn finish_session_turn_cancellation(
     requested_by: Option<ClientId>,
 ) {
     current_turn.cancel_state.wait_for_commit_boundary().await;
-    if current_turn.kind == RuntimeOperationKind::ModelTurn
-        && let Some(model) = current_turn.model.as_ref()
-    {
-        let provider_plugin_id = Some(model.identity.provider_plugin_id.clone()).or_else(|| {
-            state
-                .plugins
-                .registry()
-                .service_registry()
-                .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
-                .ok()
-                .map(ToString::to_string)
-        });
-        if let Some(provider_plugin_id) = provider_plugin_id
-            && let Some(interface_id) =
-                model_provider_interface_for_plugin(state, &provider_plugin_id)
-        {
-            dispatch_provider_turn_cleanup(
-                state.plugins.clone(),
-                state.metrics.clone(),
-                provider_plugin_id,
-                interface_id,
-                CancelTurnRequest {
-                    provider_turn_id: model.provider_turn_id.clone(),
-                },
-                current_turn.plugin_scope_for_provider(session_id),
-            );
-        }
-    }
     let turn_id = current_turn.turn_id;
     if current_turn.kind == RuntimeOperationKind::ModelTurn {
         append_model_turn_cancel_requested_event(state, session_id, turn_id.clone(), requested_by)
@@ -16451,7 +16196,6 @@ async fn handle_compact_session(
     }
 }
 
-const MODEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MODEL_STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const TOOL_ARGUMENTS_DECODE_FAILED_CODE: &str = "tool_arguments_decode_failed";
 const MODEL_NO_PROGRESS_TIMEOUT_CODE: &str = "model_no_progress_timeout";
@@ -16496,7 +16240,6 @@ enum ProviderStreamDelivery {
     #[default]
     Unknown,
     Push,
-    Poll,
 }
 
 impl ProviderStreamDelivery {
@@ -16505,7 +16248,6 @@ impl ProviderStreamDelivery {
         match self {
             Self::Unknown => "unknown",
             Self::Push => "push",
-            Self::Poll => "poll",
         }
     }
 }
@@ -20010,6 +19752,9 @@ struct ModelTurnRoundContext<'a> {
 }
 
 #[allow(clippy::too_many_lines)]
+// The run_turn invocation is the round's live stream and must be held until it is consumed;
+// `significant_drop_tightening` cannot see through the round's trace and bookkeeping steps.
+#[allow(clippy::significant_drop_tightening)]
 async fn run_model_turn_round(
     state: &ServerState,
     session_id: SessionId,
@@ -20129,129 +19874,62 @@ async fn run_model_turn_round(
         .await
         .map_err(|error| ModelTurnCompletion::with_message(ModelTurnOutcome::Error, error))?;
 
-    // Prefer push delivery when the provider serves the streaming interface. Events then arrive as
-    // the provider produces them, with no poll interval between them.
-    let (delivery, provider_turn_id) = if let Some((push_plugin_id, push_interface_id)) =
-        model_provider_push_route(state, provider_plugin_id)
-    {
-        let mut push_request = request.clone();
-        if let Some(context) =
-            external_context_for_dispatch(state, Some(&push_plugin_id), request, None)
-                .await
-                .map_err(|message| {
-                    ModelTurnCompletion::with_message(ModelTurnOutcome::Error, message)
-                })?
-        {
-            push_request.provider_context = context;
-        }
-        let request = &push_request;
-        let payload = match serde_json::to_vec(request) {
-            Ok(payload) => payload,
-            Err(error) => {
-                return Err(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Error,
-                    format!("model provider error: {error}"),
-                ));
-            }
-        };
-        let invocation = Box::pin(state.plugins.invoke_service_with_events_and_bridge_scoped(
-            &push_plugin_id,
-            push_interface_id,
-            OP_RUN_TURN,
-            payload,
-            scope,
-            if request.provider_context.external_auth_binding.is_some() {
-                None
-            } else {
-                Some(server_model_provider_bridge(
-                    state.plugins.clone(),
-                    config.clone(),
-                    state.optional_judgement.invalidation_handle(),
-                    &request.turn_id,
-                    &push_plugin_id,
-                ))
-            },
-        ))
-        .await;
+    // The provider pushes each turn event as it produces it over one turn-long streaming call.
+    let record_start = || {
         state.metrics.record_histogram_with_labels(
             "model.provider.run_turn_start_duration_ms",
             start_timer.elapsed_ms(),
             provider_labels.clone(),
         );
-        match invocation {
-            Ok(invocation) => (
-                ModelRoundDelivery::Push(invocation),
-                format!("push-{}", request.turn_id),
-            ),
-            Err(error) => {
-                let message = format!("model provider error: {error}");
-                append_provider_round_error_trace(
-                    state,
-                    session_id,
-                    request,
-                    &provider_label,
-                    round_start,
-                    &message,
-                )
-                .await;
-                append_system_event(state, session_id, message.clone()).await;
-                return Err(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Error,
-                    message,
-                ));
-            }
-        }
-    } else {
-        let start = wait_for_provider_call(
+    };
+    // The invocation is the turn's live stream: it is held until the stream is consumed below.
+    let invocation = match wait_for_provider_call(
+        state,
+        session_id,
+        command_context,
+        cancel_state.as_ref(),
+        Box::pin(invoke_model_provider_run_turn_scoped(
             state,
-            session_id,
-            command_context,
-            cancel_state.as_ref(),
-            Box::pin(invoke_model_provider_start_turn_scoped(
+            provider_plugin_id.map(ToString::to_string),
+            request,
+            scope,
+            config,
+        )),
+    )
+    .await
+    {
+        ProviderCallWait::Completed(Ok(invocation)) => {
+            record_start();
+            invocation
+        }
+        ProviderCallWait::Completed(Err(error)) => {
+            record_start();
+            let message = format!("model provider error: {error}");
+            append_provider_round_error_trace(
                 state,
-                provider_plugin_id.map(ToString::to_string),
+                session_id,
                 request,
-                scope,
-                config,
-            )),
-        )
-        .await;
-        state.metrics.record_histogram_with_labels(
-            "model.provider.start_turn_duration_ms",
-            start_timer.elapsed_ms(),
-            provider_labels.clone(),
-        );
-        match start {
-            ProviderCallWait::Completed(Ok(start)) => {
-                (ModelRoundDelivery::Poll(()), start.provider_turn_id)
-            }
-            ProviderCallWait::Completed(Err(error)) => {
-                let message = format!("model provider error: {error}");
-                append_provider_round_error_trace(
-                    state,
-                    session_id,
-                    request,
-                    &provider_label,
-                    round_start,
-                    &message,
-                )
-                .await;
-                append_system_event(state, session_id, message.clone()).await;
-                return Err(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Error,
-                    message,
-                ));
-            }
-            ProviderCallWait::Cancelled => {
-                return Err(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Cancelled,
-                    "model turn cancelled",
-                ));
-            }
+                &provider_label,
+                round_start,
+                &message,
+            )
+            .await;
+            append_system_event(state, session_id, message.clone()).await;
+            return Err(ModelTurnCompletion::with_message(
+                ModelTurnOutcome::Error,
+                message,
+            ));
+        }
+        ProviderCallWait::Cancelled => {
+            record_start();
+            return Err(ModelTurnCompletion::with_message(
+                ModelTurnOutcome::Cancelled,
+                "model turn cancelled",
+            ));
         }
     };
+    let provider_turn_id = format!("push-{}", request.turn_id);
 
-    let delivery_is_push = delivery.is_push();
     active_model_turn.provider_turn_id = provider_turn_id.clone();
     begin_provider_round(command_context, active_model_turn).await;
 
@@ -20260,7 +19938,6 @@ async fn run_model_turn_round(
         %session_id,
         turn_id = %request.turn_id,
         %provider_turn_id,
-        delivery_is_push,
         "provider delivery admitted; recording round start"
     );
     append_trace_event(
@@ -20290,29 +19967,15 @@ async fn run_model_turn_round(
         structured_output: request.structured_output.is_some(),
         streaming,
     };
-    let (mut assistant_text, mut outcome) = match delivery {
-        ModelRoundDelivery::Push(invocation) => {
-            Box::pin(stream_model_turn_events(
-                state,
-                session_id,
-                poll_context,
-                invocation,
-                Arc::clone(&cancel_state),
-                command_context,
-            ))
-            .await
-        }
-        ModelRoundDelivery::Poll(()) => {
-            Box::pin(poll_model_turn_events(
-                state,
-                session_id,
-                poll_context,
-                Arc::clone(&cancel_state),
-                command_context,
-            ))
-            .await
-        }
-    };
+    let (mut assistant_text, mut outcome) = Box::pin(stream_model_turn_events(
+        state,
+        session_id,
+        poll_context,
+        invocation,
+        Arc::clone(&cancel_state),
+        command_context,
+    ))
+    .await;
 
     service_runtime_priority_commands(state, session_id, command_context).await;
     ensure_terminal_poll_outcome(state, session_id, &mut outcome).await;
@@ -20504,34 +20167,6 @@ async fn run_model_turn_round(
         &outcome,
     )
     .await;
-    // Push turns complete when their streaming call returns, so provider-side turn state is already
-    // released. Only the poll contract needs an explicit finish operation.
-    if !delivery_is_push {
-        let finish_result = wait_for_provider_call(
-            state,
-            session_id,
-            command_context,
-            cancel_state.as_ref(),
-            Box::pin(invoke_model_provider_json_blocking::<
-                _,
-                bcode_model::AckResponse,
-            >(
-                state,
-                active_turn.map(|turn| turn.identity.provider_plugin_id),
-                OP_FINISH_TURN,
-                FinishTurnRequest { provider_turn_id },
-            )),
-        )
-        .await;
-        if let ProviderCallWait::Completed(Err(error)) = finish_result {
-            append_system_event(
-                state,
-                session_id,
-                format!("model provider finish turn failed: {error}"),
-            )
-            .await;
-        }
-    }
     state.metrics.record_histogram_with_labels(
         "model.provider.round_duration_ms",
         elapsed_ms(round_start),
@@ -20937,21 +20572,6 @@ struct ModelPollContext<'a> {
     originating_request_id: &'a str,
     structured_output: bool,
     streaming: &'a bcode_config::StreamingConfig,
-}
-
-/// How one provider round receives its turn events.
-enum ModelRoundDelivery {
-    /// Turn-long streaming call on `bcode.model-provider/v3`; events are pushed as produced.
-    Push(bcode_plugin::StreamingServiceInvocation),
-    /// Request/response `start_turn` + `poll_turn_events` on older provider interfaces.
-    Poll(()),
-}
-
-impl ModelRoundDelivery {
-    /// Return whether this round uses push delivery.
-    const fn is_push(&self) -> bool {
-        matches!(self, Self::Push(_))
-    }
 }
 
 /// Record a provider-round failure trace before the round returns an error.
@@ -21385,239 +21005,6 @@ async fn receive_final_billing_usage(
     .flatten()
 }
 
-#[allow(clippy::too_many_lines)]
-async fn poll_model_turn_events(
-    state: &ServerState,
-    session_id: SessionId,
-    poll: ModelPollContext<'_>,
-    cancel_state: Arc<TurnCancelState>,
-    command_context: &mut RuntimeCommandContext<'_>,
-) -> (Option<AssistantSegmentOutput>, ModelPollOutcome) {
-    let ModelPollContext {
-        tool_catalog: _,
-        turn_id,
-        next_assistant_segment_order,
-        next_output_position,
-        provider_plugin_id,
-        provider_turn_id,
-        originating_request_id: _,
-        structured_output,
-        streaming,
-    } = poll;
-    let mut stream = ModelStreamAccumulator::new(
-        session_id,
-        turn_id,
-        *next_assistant_segment_order,
-        !structured_output,
-        Arc::clone(&cancel_state),
-    );
-    let mut outcome = ModelPollOutcome {
-        tool_catalog: poll.tool_catalog.clone(),
-        originating_request_id: poll.originating_request_id.to_owned(),
-        ..ModelPollOutcome::default()
-    };
-    outcome.stream.delivery = ProviderStreamDelivery::Poll;
-    let output_position_base = *next_output_position;
-    let provider_context = Box::pin(session_model_selection(state, session_id))
-        .await
-        .provider_context;
-    let mut stream_progress = ModelStreamProgress::with_sensitive_values(
-        provider_request_context_sensitive_values(&provider_context),
-    );
-    let mut idle_for = Duration::ZERO;
-    let mut no_progress_warned = false;
-    let round_started_at = Instant::now();
-    let mut first_output_recorded = false;
-    let mut idle_wait_total = Duration::ZERO;
-    loop {
-        service_runtime_priority_commands(state, session_id, command_context).await;
-        if cancel_state.is_cancelled() {
-            outcome.stream.record_close("host_cancelled");
-            outcome.stop_reason = Some(bcode_model::StopReason::Cancelled);
-            outcome.completion = Some(ModelTurnCompletion::with_message(
-                ModelTurnOutcome::Cancelled,
-                "model turn cancelled",
-            ));
-            break;
-        }
-        let poll = PollTurnEventsRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        };
-        let poll_timer = state.metrics.timer();
-        let response = wait_for_provider_call(
-            state,
-            session_id,
-            command_context,
-            cancel_state.as_ref(),
-            Box::pin(poll_model_turn(
-                state,
-                session_id,
-                provider_plugin_id,
-                &poll,
-            )),
-        )
-        .await;
-        state.metrics.record_histogram_with_labels(
-            "model.provider.poll_turn_events_duration_ms",
-            poll_timer.elapsed_ms(),
-            provider_poll_metric_labels(session_id, provider_plugin_id, turn_id),
-        );
-        let response = match response {
-            ProviderCallWait::Completed(Ok(response)) => response,
-            ProviderCallWait::Completed(Err(error)) => {
-                outcome.stream.record_close("plugin_error");
-                let message = format!("model provider error: {error}");
-                append_system_event(state, session_id, message.clone()).await;
-                outcome.completion = Some(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Error,
-                    message,
-                ));
-                break;
-            }
-            ProviderCallWait::Cancelled => {
-                outcome.stream.record_close("host_cancelled");
-                outcome.stop_reason = Some(bcode_model::StopReason::Cancelled);
-                outcome.completion = Some(ModelTurnCompletion::with_message(
-                    ModelTurnOutcome::Cancelled,
-                    "model turn cancelled",
-                ));
-                break;
-            }
-        };
-        if response.events.is_empty() {
-            state.metrics.add_counter_with_labels(
-                "model.provider.poll_empty_total",
-                1,
-                provider_poll_metric_labels(session_id, provider_plugin_id, turn_id),
-            );
-            let Some(next_idle_for) = wait_for_model_progress_or_timeout(
-                state,
-                session_id,
-                streaming,
-                idle_for,
-                &mut no_progress_warned,
-                cancel_state.as_ref(),
-                stream_progress.tool_progress_snapshot(),
-                &mut outcome,
-                command_context,
-            )
-            .await
-            else {
-                break;
-            };
-            idle_wait_total =
-                idle_wait_total.saturating_add(next_idle_for.saturating_sub(idle_for));
-            idle_for = next_idle_for;
-            continue;
-        }
-        let saw_progress = model_events_include_progress(&response.events);
-        if saw_progress && !first_output_recorded {
-            first_output_recorded = true;
-            state.metrics.record_histogram_with_labels(
-                "model.provider.first_output_latency_ms",
-                elapsed_ms(round_started_at),
-                provider_poll_metric_labels(session_id, provider_plugin_id, turn_id),
-            );
-        }
-        state.metrics.record_histogram(
-            "model.provider.poll_events_per_response",
-            response.events.len() as u64,
-        );
-        for event in response.events {
-            outcome.stream.events_received = outcome.stream.events_received.saturating_add(1);
-            outcome.stream.events_decoded = outcome.stream.events_decoded.saturating_add(1);
-            outcome.stream.last_decoded_event = Some(provider_turn_event_kind(&event).to_string());
-            let event = rebase_provider_output_event(event, output_position_base);
-            handle_provider_turn_event(
-                state,
-                session_id,
-                provider_turn_id,
-                turn_id,
-                next_assistant_segment_order,
-                event,
-                &mut stream,
-                &mut outcome,
-                &mut stream_progress,
-                command_context,
-            )
-            .await;
-        }
-        if outcome.stop_reason.is_some() || outcome.completion.is_some() {
-            outcome.stream.record_close("provider_event");
-            break;
-        }
-        if saw_progress {
-            idle_for = Duration::ZERO;
-            no_progress_warned = false;
-        } else {
-            let Some(next_idle_for) = wait_for_model_progress_or_timeout(
-                state,
-                session_id,
-                streaming,
-                idle_for,
-                &mut no_progress_warned,
-                cancel_state.as_ref(),
-                stream_progress.tool_progress_snapshot(),
-                &mut outcome,
-                command_context,
-            )
-            .await
-            else {
-                break;
-            };
-            idle_wait_total =
-                idle_wait_total.saturating_add(next_idle_for.saturating_sub(idle_for));
-            idle_for = next_idle_for;
-        }
-    }
-    outcome.stream.record_close("loop_exited");
-    state.metrics.record_histogram_with_labels(
-        "model.provider.poll_idle_wait_duration_ms",
-        u64::try_from(idle_wait_total.as_millis()).unwrap_or(u64::MAX),
-        provider_poll_metric_labels(session_id, provider_plugin_id, turn_id),
-    );
-    finish_all_tool_request_drafts(
-        state,
-        session_id,
-        turn_id,
-        &mut stream_progress,
-        if cancel_state.is_cancelled() {
-            bcode_session_models::ToolRequestDraftTerminalReason::Cancelled
-        } else {
-            bcode_session_models::ToolRequestDraftTerminalReason::Invalid
-        },
-    )
-    .await;
-    stream.flush(state).await;
-    let assistant = stream.finish();
-    let max_position = outcome
-        .tool_output_positions
-        .values()
-        .map(|(_, position)| position.get())
-        .chain(
-            outcome
-                .reasoning_activities
-                .values()
-                .filter_map(|activity| activity.output_position)
-                .map(bcode_session_models::TurnOutputPosition::get),
-        )
-        .chain(
-            assistant
-                .as_ref()
-                .and_then(|segment| segment.output_position)
-                .map(bcode_session_models::TurnOutputPosition::get),
-        )
-        .max();
-    if let Some(max_position) = max_position {
-        *next_output_position = max_position.saturating_add(1);
-    }
-    (assistant, outcome)
-}
-
-fn model_events_include_progress(events: &[ProviderTurnEvent]) -> bool {
-    events.iter().any(model_event_is_progress)
-}
-
 const fn model_event_is_progress(event: &ProviderTurnEvent) -> bool {
     match event {
         ProviderTurnEvent::Output { event, .. } => match event {
@@ -21651,93 +21038,6 @@ const fn model_event_is_progress(event: &ProviderTurnEvent) -> bool {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn wait_for_model_progress_or_timeout(
-    state: &ServerState,
-    session_id: SessionId,
-    streaming: &bcode_config::StreamingConfig,
-    idle_for: Duration,
-    warned: &mut bool,
-    cancel_state: &TurnCancelState,
-    active_tool_call: Option<ProviderToolCallProgress>,
-    outcome: &mut ModelPollOutcome,
-    command_context: &mut RuntimeCommandContext<'_>,
-) -> Option<Duration> {
-    let idle_for = idle_for.saturating_add(MODEL_POLL_INTERVAL);
-    let warning_after = Duration::from_secs(streaming.no_progress_warning_secs);
-    let timeout_after = Duration::from_secs(streaming.no_progress_timeout_secs);
-    if !*warned && idle_for >= warning_after {
-        publish_provider_stream_progress_live(
-            state,
-            session_id,
-            "model-stream",
-            ProviderStreamEvent::NoProgressWarning {
-                idle_seconds: idle_for.as_secs(),
-                active_tool_call: active_tool_call.clone(),
-            },
-        )
-        .await;
-        *warned = true;
-    }
-    if idle_for > timeout_after {
-        let detail = active_tool_call
-            .as_ref()
-            .map_or_else(String::new, |progress| {
-                format!(
-                    " while assembling {} arguments · {} received",
-                    progress.tool_name,
-                    format_bytes(progress.argument_bytes)
-                )
-            });
-        let message = format!(
-            "model provider made no progress for {} seconds before timeout{detail}",
-            timeout_after.as_secs()
-        );
-        let error = model_no_progress_timeout_error(message.clone());
-        outcome.completion = Some(ModelTurnCompletion::with_message(
-            ModelTurnOutcome::IdleTimeout,
-            message,
-        ));
-        outcome.provider_error = Some(error);
-        return None;
-    }
-    tokio::select! {
-        () = tokio::time::sleep(MODEL_POLL_INTERVAL) => Some(idle_for),
-        cancel_command = command_context.cancel_commands.recv() => {
-            if let Some(command) = cancel_command {
-                process_cancel_turn_command(
-                    state,
-                    session_id,
-                    command_context.followup_commands,
-                    command_context.queued_followups,
-                    command,
-                )
-                .await;
-            }
-            Some(idle_for)
-        }
-        steering_command = command_context.steering_commands.recv() => {
-            if let Some(command) = steering_command {
-                process_steering_message_command(
-                    state,
-                    session_id,
-                    command,
-                )
-                .await;
-            }
-            Some(idle_for)
-        }
-        () = cancel_state.cancelled() => {
-            outcome.stop_reason = Some(bcode_model::StopReason::Cancelled);
-            outcome.completion = Some(ModelTurnCompletion::with_message(
-                ModelTurnOutcome::Cancelled,
-                "model turn cancelled",
-            ));
-            None
-        }
-    }
-}
-
 fn rebase_provider_output_event(
     event: ProviderTurnEvent,
     output_position_base: u64,
@@ -21752,23 +21052,6 @@ fn rebase_provider_output_event(
         position: rebased,
         event,
     }
-}
-
-async fn poll_model_turn(
-    state: &ServerState,
-    session_id: SessionId,
-    provider_plugin_id: Option<&str>,
-    poll: &PollTurnEventsRequest,
-) -> Result<PollTurnEventsResponse, String> {
-    let scope = active_plugin_scope_for_session(state, session_id).await;
-    invoke_model_provider_json_blocking_scoped::<_, PollTurnEventsResponse>(
-        state,
-        provider_plugin_id.map(ToString::to_string),
-        OP_POLL_TURN_EVENTS,
-        poll.clone(),
-        scope,
-    )
-    .await
 }
 
 async fn finish_all_tool_request_drafts(
@@ -23784,11 +23067,10 @@ fn runtime_context_targets_selection(
     let Some(context_provider) = context.selected_provider_plugin_id.as_deref() else {
         return true;
     };
-    let effective_provider = selection.provider_plugin_id.clone().or_else(|| {
-        unique_model_provider_route(state)
-            .ok()
-            .map(|(plugin_id, _)| plugin_id)
-    });
+    let effective_provider = selection
+        .provider_plugin_id
+        .clone()
+        .or_else(|| model_provider_route(state, None).ok());
     effective_provider.is_none_or(|provider| provider == context_provider)
 }
 
@@ -24329,85 +23611,47 @@ async fn session_runtime_selection_payload(
     }
 }
 
-fn model_provider_interface_for_plugin(
-    state: &ServerState,
-    provider_plugin_id: &str,
-) -> Option<&'static str> {
-    let manifest = state
+/// Whether `provider_plugin_id` serves the model-provider interface.
+fn serves_model_provider(state: &ServerState, provider_plugin_id: &str) -> bool {
+    state
         .plugins
         .registry()
         .manifests()
-        .get(provider_plugin_id)?;
-    if manifest
-        .services
-        .iter()
-        .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID_V2)
-    {
-        Some(MODEL_PROVIDER_INTERFACE_ID_V2)
-    } else if manifest
-        .services
-        .iter()
-        .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID)
-    {
-        Some(MODEL_PROVIDER_INTERFACE_ID)
-    } else {
-        None
-    }
+        .get(provider_plugin_id)
+        .is_some_and(|manifest| {
+            manifest
+                .services
+                .iter()
+                .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID)
+        })
 }
 
-fn unique_model_provider_route(state: &ServerState) -> Result<(String, &'static str), String> {
-    for interface_id in [MODEL_PROVIDER_INTERFACE_ID_V2, MODEL_PROVIDER_INTERFACE_ID] {
-        if let Ok(plugin_id) = state
-            .plugins
-            .registry()
-            .service_registry()
-            .unique_provider(interface_id)
-        {
-            return Ok((plugin_id.to_owned(), interface_id));
-        }
-    }
-    Err("no unique model provider is available".to_owned())
-}
-
-/// Resolve the push-streaming provider route for this turn, when one is available.
-///
-/// Providers declare `bcode.model-provider/v3` alongside the older request/response interfaces, so
-/// this is a capability probe rather than a replacement for [`model_provider_interface_for_plugin`].
-/// Returning `None` makes the caller fall back to the poll contract instead of failing the turn.
-fn model_provider_push_route(
+/// The model provider to call: `provider_plugin_id` when it serves the model-provider
+/// interface, otherwise the unique provider of that interface.
+fn model_provider_route(
     state: &ServerState,
     provider_plugin_id: Option<&str>,
-) -> Option<(String, &'static str)> {
+) -> Result<String, String> {
     if let Some(provider_plugin_id) = provider_plugin_id {
-        let serves_push = state
-            .plugins
-            .registry()
-            .manifests()
-            .get(provider_plugin_id)?
-            .services
-            .iter()
-            .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID_V3);
-        return serves_push.then(|| {
-            (
-                provider_plugin_id.to_owned(),
-                MODEL_PROVIDER_INTERFACE_ID_V3,
-            )
-        });
+        return if serves_model_provider(state, provider_plugin_id) {
+            Ok(provider_plugin_id.to_owned())
+        } else {
+            Err(format!(
+                "plugin {provider_plugin_id} is not a model provider"
+            ))
+        };
     }
     state
         .plugins
         .registry()
         .service_registry()
-        .unique_provider(MODEL_PROVIDER_INTERFACE_ID_V3)
-        .ok()
-        .map(|plugin_id| (plugin_id.to_owned(), MODEL_PROVIDER_INTERFACE_ID_V3))
+        .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
+        .map(ToOwned::to_owned)
+        .map_err(|_| "no unique model provider is available".to_owned())
 }
 
 fn has_model_provider(state: &ServerState, provider_plugin_id: Option<&str>) -> bool {
-    if let Some(provider_plugin_id) = provider_plugin_id {
-        return model_provider_interface_for_plugin(state, provider_plugin_id).is_some();
-    }
-    unique_model_provider_route(state).is_ok()
+    model_provider_route(state, provider_plugin_id).is_ok()
 }
 
 async fn invoke_model_provider_json_blocking<Q, R>(
@@ -24430,20 +23674,19 @@ where
     .await
 }
 
-/// Start one request/response (`start_turn` + `poll_turn_events`) provider turn.
+/// Start one push-streamed provider turn (`run_turn`).
 ///
-/// Unlike the generic JSON invocation helper, this attaches the model-provider host bridge so a
-/// provider that refreshes credentials while starting the turn can persist them through
-/// `bcode.provider-auth-host`. Poll, cancel, and finish calls do not refresh credentials and stay
-/// on the bridge-less helper.
-async fn invoke_model_provider_start_turn_scoped(
+/// This attaches the model-provider host bridge so a provider that refreshes credentials during
+/// the turn can persist them through `bcode.provider-auth-host`. Dropping or cancelling the
+/// returned invocation cancels the provider's turn.
+async fn invoke_model_provider_run_turn_scoped(
     state: &ServerState,
     provider_plugin_id: Option<String>,
     request: &ModelTurnRequest,
     scope: PluginInvocationScope,
     config: &bcode_config::BcodeConfig,
-) -> Result<StartTurnResponse, String> {
-    invoke_model_provider_start_turn_with_custody(
+) -> Result<bcode_plugin::StreamingServiceInvocation, String> {
+    invoke_model_provider_run_turn_with_custody(
         state,
         provider_plugin_id,
         request,
@@ -24454,15 +23697,15 @@ async fn invoke_model_provider_start_turn_scoped(
     .await
 }
 
-async fn invoke_model_provider_start_turn_with_custody(
+async fn invoke_model_provider_run_turn_with_custody(
     state: &ServerState,
     provider_plugin_id: Option<String>,
     request: &ModelTurnRequest,
     scope: PluginInvocationScope,
     config: &bcode_config::BcodeConfig,
     custody: Option<Arc<dyn bcode_provider_auth::operations::AuthCredentialCustody>>,
-) -> Result<StartTurnResponse, String> {
-    invoke_model_provider_start_turn_at_home(
+) -> Result<bcode_plugin::StreamingServiceInvocation, String> {
+    invoke_model_provider_run_turn_at_home(
         state,
         provider_plugin_id,
         request,
@@ -24475,7 +23718,7 @@ async fn invoke_model_provider_start_turn_with_custody(
 }
 
 /// Home is host-owned dependency injection, never a serialized client parameter.
-async fn invoke_model_provider_start_turn_at_home(
+async fn invoke_model_provider_run_turn_at_home(
     state: &ServerState,
     provider_plugin_id: Option<String>,
     request: &ModelTurnRequest,
@@ -24483,15 +23726,8 @@ async fn invoke_model_provider_start_turn_at_home(
     config: &bcode_config::BcodeConfig,
     custody: Option<Arc<dyn bcode_provider_auth::operations::AuthCredentialCustody>>,
     home: Option<&Path>,
-) -> Result<StartTurnResponse, String> {
-    let (provider_plugin_id, interface_id) =
-        if let Some(provider_plugin_id) = provider_plugin_id.as_deref() {
-            let interface_id = model_provider_interface_for_plugin(state, provider_plugin_id)
-                .ok_or_else(|| format!("plugin {provider_plugin_id} is not a model provider"))?;
-            (provider_plugin_id.to_owned(), interface_id)
-        } else {
-            unique_model_provider_route(state)?
-        };
+) -> Result<bcode_plugin::StreamingServiceInvocation, String> {
+    let provider_plugin_id = model_provider_route(state, provider_plugin_id.as_deref())?;
     let mut dispatch_request = request.clone();
     if let Some(account) = request.provider_context.account_reference.as_deref() {
         dispatch_request.provider_context = provider_accounts::materialize(
@@ -24507,9 +23743,9 @@ async fn invoke_model_provider_start_turn_at_home(
             &request.provider_context,
         );
     }
-    if let Some(context) =
-        external_context_for_dispatch(state, Some(&provider_plugin_id), request, home).await?
-    {
+    let external_context =
+        external_context_for_dispatch(state, Some(&provider_plugin_id), request, home).await?;
+    if let Some(context) = external_context {
         dispatch_request.provider_context = context;
     }
     let request = &dispatch_request;
@@ -24529,24 +23765,22 @@ async fn invoke_model_provider_start_turn_at_home(
     };
     let mut labels = MetricLabels::new();
     labels.insert("provider_plugin_id".to_owned(), provider_plugin_id.clone());
-    labels.insert("operation".to_owned(), OP_START_TURN.to_owned());
+    labels.insert("operation".to_owned(), OP_RUN_TURN.to_owned());
     labels.insert("scope".to_owned(), plugin_scope_kind(&scope).to_owned());
     state
         .metrics
         .time_result_async("model.provider.service", labels, async {
-            let response = state
+            state
                 .plugins
-                .invoke_service_with_bridge_scoped(
+                .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
-                    interface_id,
-                    OP_START_TURN,
+                    MODEL_PROVIDER_INTERFACE_ID,
+                    OP_RUN_TURN,
                     payload,
                     scope,
                     bridge,
                 )
                 .await
-                .map_err(|error| error.to_string())?;
-            bcode_plugin::decode_service_response::<StartTurnResponse>(response)
                 .map_err(|error| error.to_string())
         })
         .await
@@ -24563,14 +23797,7 @@ where
     Q: serde::Serialize + Send + Sync + 'static,
     R: serde::de::DeserializeOwned + Send + 'static,
 {
-    let (provider_plugin_id, interface_id) =
-        if let Some(provider_plugin_id) = provider_plugin_id.as_deref() {
-            let interface_id = model_provider_interface_for_plugin(state, provider_plugin_id)
-                .ok_or_else(|| format!("plugin {provider_plugin_id} is not a model provider"))?;
-            (provider_plugin_id.to_owned(), interface_id)
-        } else {
-            unique_model_provider_route(state)?
-        };
+    let provider_plugin_id = model_provider_route(state, provider_plugin_id.as_deref())?;
     let mut labels = MetricLabels::new();
     labels.insert("provider_plugin_id".to_owned(), provider_plugin_id.clone());
     labels.insert("operation".to_owned(), operation.to_owned());
@@ -24582,7 +23809,7 @@ where
             labels,
             state.plugins.invoke_service_json_scoped::<_, R>(
                 &provider_plugin_id,
-                interface_id,
+                MODEL_PROVIDER_INTERFACE_ID,
                 operation,
                 &request,
                 scope,
@@ -41114,146 +40341,6 @@ abi_version = 5
     }
 
     #[derive(Default)]
-    struct NonReturningCancelProvider;
-
-    static NON_RETURNING_CANCEL_STARTED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-    static NON_RETURNING_CANCEL_RELEASED: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    impl bcode_plugin_sdk::RustPlugin for NonReturningCancelProvider {
-        fn invoke_service(
-            &mut self,
-            context: bcode_plugin_sdk::NativeServiceContext,
-        ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.operation == OP_CANCEL_TURN {
-                NON_RETURNING_CANCEL_STARTED.store(true, Ordering::SeqCst);
-                while !NON_RETURNING_CANCEL_RELEASED.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                return bcode_plugin_sdk::ServiceResponse::json(
-                    &bcode_model::AckResponse::default(),
-                )
-                .expect("ack response should encode");
-            }
-            bcode_plugin_sdk::ServiceResponse::error(
-                "unsupported_operation",
-                "only cancellation is supported",
-            )
-        }
-    }
-
-    fn non_returning_cancel_provider_plugin() -> bcode_plugin::StaticBundledPlugin {
-        const MANIFEST: &str = r#"
-id = "test.non-returning-provider"
-name = "Non-returning Cancel Provider"
-version = "0.0.1"
-
-[[services]]
-interface_id = "bcode.model-provider/v1"
-name = "Test Provider"
-
-[concurrency]
-type = "exclusive"
-
-[runtime]
-type = "native"
-abi_version = 5
-library = "test"
-"#;
-        bcode_plugin::StaticBundledPlugin::from_definition(MANIFEST, || {
-            bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<NonReturningCancelProvider>(
- MANIFEST,
- <NonReturningCancelProvider as bcode_plugin_sdk::RustPlugin>::component_registrations(),
- )
- .expect("fixture definition")
-        })
-    }
-
-    #[tokio::test]
-    async fn provider_cleanup_failure_records_aggregate_diagnostic() {
-        let metrics = MetricsRegistry::default();
-        dispatch_provider_turn_cleanup(
-            bcode_plugin::PluginHost::default().into(),
-            metrics.clone(),
-            "missing.provider".to_owned(),
-            MODEL_PROVIDER_INTERFACE_ID,
-            CancelTurnRequest {
-                provider_turn_id: "provider-turn".to_owned(),
-            },
-            PluginInvocationScope::Global,
-        );
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while metrics
-                .snapshot()
-                .counters
-                .get("provider.cleanup_total")
-                .copied()
-                != Some(1)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider cleanup diagnostic");
-        let report = metrics.report();
-        assert!(report.events.iter().any(|event| {
-            event.name == "provider.cleanup_total"
-                && event.labels.get("cleanup_kind").map(String::as_str) == Some("provider_turn")
-                && event.labels.get("outcome").map(String::as_str) == Some("failed")
-                && !event.labels.contains_key("provider_turn_id")
-        }));
-        assert!(
-            metrics
-                .snapshot()
-                .histograms
-                .contains_key("provider.cleanup_duration_ms")
-        );
-    }
-
-    #[tokio::test]
-    async fn non_returning_provider_cleanup_cannot_delay_local_completion() {
-        NON_RETURNING_CANCEL_STARTED.store(false, Ordering::SeqCst);
-        NON_RETURNING_CANCEL_RELEASED.store(false, Ordering::SeqCst);
-        let plugin = non_returning_cancel_provider_plugin();
-        let plugins = crate::tests::load_test_plugins(
-            &bcode_plugin::PluginSelection {
-                mode: bcode_plugin::PluginSelectionMode::Explicit,
-                enabled: BTreeSet::from(["test.non-returning-provider".to_string()]),
-                disabled: BTreeSet::new(),
-            },
-            &[plugin],
-        )
-        .expect("blocking provider should load");
-
-        tokio::time::timeout(Duration::from_millis(100), async {
-            dispatch_provider_turn_cleanup(
-                plugins,
-                MetricsRegistry::default(),
-                "test.non-returning-provider".to_string(),
-                MODEL_PROVIDER_INTERFACE_ID,
-                CancelTurnRequest {
-                    provider_turn_id: "provider-turn".to_string(),
-                },
-                PluginInvocationScope::Global,
-            );
-        })
-        .await
-        .expect("provider cleanup dispatch must return locally");
-
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !NON_RETURNING_CANCEL_STARTED.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("provider cancellation callback should start");
-        assert!(!NON_RETURNING_CANCEL_RELEASED.load(Ordering::SeqCst));
-        NON_RETURNING_CANCEL_RELEASED.store(true, Ordering::SeqCst);
-    }
-
-    #[derive(Default)]
     struct NonReturningSearchProvider;
 
     static NON_RETURNING_SEARCH_STARTED: std::sync::atomic::AtomicBool =
@@ -41294,7 +40381,7 @@ name = "Non-returning Search Provider"
 version = "0.0.1"
 
 [[services]]
-interface_id = "bcode.model-provider/v1"
+interface_id = "model-provider/v1"
 name = "Test Provider"
 invocation_operations = ["native_web_search"]
 
@@ -41348,7 +40435,7 @@ library = "test"
                     invocation_id: "search-call".to_string(),
                     request_id: "search-request".to_string(),
                     route_id: Some(
-                        "service-route:test.non-returning-search-provider:bcode.model-provider/v1"
+                        "service-route:test.non-returning-search-provider:model-provider/v1"
                             .to_owned(),
                     ),
                     interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
@@ -49679,163 +48766,6 @@ library = "test"
         ));
     }
 
-    #[tokio::test]
-    async fn model_no_progress_timeout_marks_outcome_with_active_tool_context() {
-        let mut state = test_server_state(SessionManager::default());
-        state.model_streaming.no_progress_warning_secs = 0;
-        state.model_streaming.no_progress_timeout_secs = 0;
-        let session_id = SessionId::new();
-        let cancel_state = TurnCancelState::default();
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
-        let (_steering_tx, mut steering_rx) = mpsc::channel(1);
-        let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
-        let queued_followups = ActivityCounter::new(0);
-        let current_turn = Arc::new(Mutex::new(None));
-        let mut command_context = RuntimeCommandContext::new(
-            &mut followup_rx,
-            &mut steering_rx,
-            &mut cancel_rx,
-            &queued_followups,
-            current_turn,
-        );
-        let mut outcome = ModelPollOutcome::default();
-        let mut warned = false;
-        let result = wait_for_model_progress_or_timeout(
-            &state,
-            session_id,
-            &state.model_streaming,
-            Duration::ZERO,
-            &mut warned,
-            &cancel_state,
-            Some(ProviderToolCallProgress {
-                tool_call_id: "call-timeout".to_owned(),
-                tool_name: "filesystem.write".to_owned(),
-                argument_bytes: 4096,
-            }),
-            &mut outcome,
-            &mut command_context,
-        )
-        .await;
-        assert!(result.is_none());
-        assert!(warned);
-        assert!(matches!(
-            outcome.completion,
-            Some(ModelTurnCompletion {
-                outcome: ModelTurnOutcome::IdleTimeout,
-                message: Some(ref message),
-                ..
-            }) if message.contains("filesystem.write") && message.contains("4.0 KiB")
-        ));
-        assert!(outcome.provider_error.is_some());
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn provider_assembly_timeout_removes_active_request_draft() {
-        let mut state = test_server_state(SessionManager::default());
-        state.model_streaming.no_progress_warning_secs = 0;
-        state.model_streaming.no_progress_timeout_secs = 0;
-        let session_id = state
-            .sessions
-            .create_session(
-                Some("provider assembly timeout".to_owned()),
-                test_working_directory(),
-            )
-            .await
-            .expect("session")
-            .id;
-        let mut attachment = state
-            .sessions
-            .attach_session(session_id, ClientId::new())
-            .await
-            .expect("attach");
-        let mut progress = ModelStreamProgress::default();
-        progress.start_tool_call(
-            "call-timeout".to_owned(),
-            "filesystem.write".to_owned(),
-            Some("bcode.filesystem".to_owned()),
-        );
-        progress.record_tool_call_delta("call-timeout", "{\"path\":\"partial");
-        let checkpoint = progress
-            .take_tool_request_draft_event("turn-timeout", "call-timeout")
-            .expect("draft checkpoint");
-        publish_tool_request_draft_live(&state, session_id, checkpoint).await;
-        assert_eq!(
-            active_tool_request_draft_snapshot_events(&state, session_id).len(),
-            1
-        );
-
-        let cancel_state = TurnCancelState::default();
-        let (_followup_tx, mut followup_rx) = mpsc::channel(1);
-        let (_steering_tx, mut steering_rx) = mpsc::channel(1);
-        let (_cancel_tx, mut cancel_rx) = mpsc::channel(1);
-        let queued_followups = ActivityCounter::new(0);
-        let current_turn = Arc::new(Mutex::new(None));
-        let mut command_context = RuntimeCommandContext::new(
-            &mut followup_rx,
-            &mut steering_rx,
-            &mut cancel_rx,
-            &queued_followups,
-            current_turn,
-        );
-        let mut outcome = ModelPollOutcome::default();
-        let mut warned = false;
-        assert!(
-            wait_for_model_progress_or_timeout(
-                &state,
-                session_id,
-                &state.model_streaming,
-                Duration::ZERO,
-                &mut warned,
-                &cancel_state,
-                progress.tool_progress_snapshot(),
-                &mut outcome,
-                &mut command_context,
-            )
-            .await
-            .is_none()
-        );
-        finish_all_tool_request_drafts(
-            &state,
-            session_id,
-            "turn-timeout",
-            &mut progress,
-            bcode_session_models::ToolRequestDraftTerminalReason::Invalid,
-        )
-        .await;
-
-        assert_eq!(
-            active_tool_request_draft_snapshot_events(&state, session_id),
-            [] as [bcode_session_models::SessionLiveEvent; 0]
-        );
-        assert_eq!(
-            progress.tool_request_draft_checkpoints("turn-timeout"),
-            [] as [bcode_session_models::ToolRequestDraftEvent; 0]
-        );
-        assert!(matches!(
-            attachment.live_events.recv().await.expect("checkpoint").kind,
-            SessionLiveEventKind::ToolRequestDraft { event }
-                if !matches!(event.operation, bcode_session_models::ToolRequestDraftOperation::Remove { .. })
-        ));
-        let removal = loop {
-            let event = attachment
-                .live_events
-                .recv()
-                .await
-                .expect("timeout removal");
-            if let SessionLiveEventKind::ToolRequestDraft { event } = event.kind {
-                break event;
-            }
-        };
-        assert!(matches!(
-            removal.operation,
-            bcode_session_models::ToolRequestDraftOperation::Remove {
-                reason: bcode_session_models::ToolRequestDraftTerminalReason::Invalid
-            }
-        ));
-        drop(state);
-    }
-
     #[test]
     fn model_no_progress_timeout_is_a_structured_retryable_error() {
         let message = "model provider made no progress for 300 seconds before timeout while assembling shell.run arguments · 2.0 KiB received".to_string();
@@ -57341,7 +56271,7 @@ library = "libbcode_shell_plugin.dylib"
             .expect("prepare web search through generic host context");
         assert_eq!(
             preparation.descriptor["model_provider_route_id"],
-            "service-route:bcode.fake-provider:bcode.model-provider/v1"
+            "service-route:bcode.fake-provider:model-provider/v1"
         );
         let policy_metadata =
             tool_policy_authorization_metadata(&preparation.authorization, &call.name)
@@ -57397,9 +56327,7 @@ library = "libbcode_shell_plugin.dylib"
             .invoke(ToolInvocationServiceRequest {
                 invocation_id: call.id.clone(),
                 request_id: "native-search".to_string(),
-                route_id: Some(
-                    "service-route:bcode.fake-provider:bcode.model-provider/v1".to_owned(),
-                ),
+                route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
                 interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
                 operation: bcode_model::OP_NATIVE_WEB_SEARCH.to_string(),
                 payload: serde_json::json!({"query": "rust"}),
@@ -57416,7 +56344,7 @@ library = "libbcode_shell_plugin.dylib"
                 .invoke(ToolInvocationServiceRequest {
                     invocation_id: "wrong-call".to_string(),
                     request_id: "wrong".to_string(),
-                    route_id: Some("service-route:bcode.fake-provider:bcode.model-provider/v1".to_owned()),
+                    route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
                     interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
                     operation: bcode_model::OP_NATIVE_WEB_SEARCH.to_string(),
                     payload: serde_json::json!({"query": "rust"}),
@@ -59093,7 +58021,7 @@ library = "libbcode_shell_plugin.dylib"
         let token = scope.control().cancellation();
         let batch = Box::pin(async move {
             token.cancelled().await;
-            tokio::time::sleep(PROVIDER_CANCELLATION_GRACE + Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(2_100)).await;
             Ok::<_, RuntimeError>("settled outcome")
         });
         let outcome = tokio::time::timeout(
@@ -59403,11 +58331,9 @@ library = "libbcode_shell_plugin.dylib"
             )
             .await;
         // An actual deadline expires while independently running physical work remains alive.
-        let mut awaiting: ProviderCallFuture<
-            '_,
+        let expired: FinalizedProviderCall<
             Result<bcode_agent_runtime::ToolBatchExecutionOutput, RuntimeError>,
-        > = Box::pin(std::future::pending());
-        let expired = finalize_cancelled_provider_call(&mut awaiting).await;
+        > = FinalizedProviderCall::Cancelled(None);
         assert!(completed_result_after_cancellation(expired).is_none());
         assert!(!physical.is_finished());
         for failed_flush in [true, false] {
@@ -65347,9 +64273,7 @@ library = "libbcode_shell_plugin.dylib"
             .id;
         let state = test_server_state_with_fake_provider(sessions);
         assert_eq!(
-            unique_model_provider_route(&state)
-                .map(|(plugin_id, _)| plugin_id)
-                .as_deref(),
+            model_provider_route(&state, None).as_deref(),
             Ok("bcode.fake-provider")
         );
         let sticky_context = bcode_model::ProviderRequestContext {
@@ -65458,30 +64382,17 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[test]
-    fn bundled_model_provider_route_prefers_v2_and_keeps_v1_compatibility() {
+    fn bundled_model_provider_route_serves_the_model_provider_interface() {
         let state = test_server_state_with_fake_provider(SessionManager::default());
+        assert!(serves_model_provider(&state, "bcode.fake-provider"));
         assert_eq!(
-            model_provider_interface_for_plugin(&state, "bcode.fake-provider"),
-            Some(MODEL_PROVIDER_INTERFACE_ID_V2)
+            model_provider_route(&state, Some("bcode.fake-provider")).as_deref(),
+            Ok("bcode.fake-provider")
         );
+        assert!(model_provider_route(&state, Some("bcode.absent-provider")).is_err());
         assert_eq!(
-            unique_model_provider_route(&state),
-            Ok((
-                "bcode.fake-provider".to_owned(),
-                MODEL_PROVIDER_INTERFACE_ID_V2
-            ))
-        );
-        let manifest = state
-            .plugins
-            .registry()
-            .manifests()
-            .get("bcode.fake-provider")
-            .expect("fake provider manifest");
-        assert!(
-            manifest
-                .services
-                .iter()
-                .any(|service| { service.interface_id == MODEL_PROVIDER_INTERFACE_ID })
+            model_provider_route(&state, None).as_deref(),
+            Ok("bcode.fake-provider")
         );
         drop(state);
     }
@@ -65518,12 +64429,12 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn bundled_v2_provider_route_emits_positioned_output() {
+    async fn bundled_provider_run_turn_emits_positioned_output() {
         let state = test_server_state_with_fake_provider(SessionManager::default());
         let request = ModelTurnRequest {
             context_lineage: None,
             session_id: SessionId::new(),
-            turn_id: "turn-v2".to_owned(),
+            turn_id: "turn-positioned".to_owned(),
             model_id: "fake-model".to_owned(),
             provider_context: bcode_model::ProviderRequestContext::default(),
             system_prompt: None,
@@ -65546,35 +64457,19 @@ library = "libbcode_shell_plugin.dylib"
             conversation_reuse: bcode_model::ConversationReuseHints::default(),
             metadata: BTreeMap::new(),
         };
-        let start = invoke_model_provider_json_blocking::<_, StartTurnResponse>(
-            &state,
-            Some("bcode.fake-provider".to_owned()),
-            OP_START_TURN,
-            request,
-        )
-        .await
-        .expect("start v2 fake turn");
-        let mut events = Vec::new();
-        for _ in 0..20 {
-            let response = invoke_model_provider_json_blocking::<_, PollTurnEventsResponse>(
+        let config = bcode_config::BcodeConfig::default();
+        let events = collect_run_turn_events(
+            invoke_model_provider_run_turn_scoped(
                 &state,
                 Some("bcode.fake-provider".to_owned()),
-                OP_POLL_TURN_EVENTS,
-                PollTurnEventsRequest {
-                    provider_turn_id: start.provider_turn_id.clone(),
-                },
+                &request,
+                PluginInvocationScope::Global,
+                &config,
             )
             .await
-            .expect("poll v2 fake turn");
-            events.extend(response.events);
-            if events
-                .iter()
-                .any(|event| matches!(event, ProviderTurnEvent::TurnFinished { .. }))
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+            .expect("start fake turn"),
+        )
+        .await;
         assert!(events.iter().any(|event| matches!(
             event,
             ProviderTurnEvent::Output {
@@ -65588,6 +64483,44 @@ library = "libbcode_shell_plugin.dylib"
                 .any(|event| matches!(event, ProviderTurnEvent::TextDelta { .. }))
         );
         drop(state);
+    }
+
+    /// The text a `run_turn` invocation pushes as flat text deltas.
+    pub async fn run_turn_text(invocation: bcode_plugin::StreamingServiceInvocation) -> String {
+        collect_run_turn_events(invocation)
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                ProviderTurnEvent::TextDelta { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every event a `run_turn` invocation pushes, in order, until its final response.
+    pub async fn collect_run_turn_events(
+        mut invocation: bcode_plugin::StreamingServiceInvocation,
+    ) -> Vec<ProviderTurnEvent> {
+        let mut events = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), invocation.next_event())
+                .await
+                .expect("run_turn should progress")
+                .expect("run_turn stream")
+            {
+                StreamingServiceInvocationEvent::Event(payload) => events
+                    .push(serde_json::from_slice(&payload).expect("provider turn event decodes")),
+                StreamingServiceInvocationEvent::Response(response) => {
+                    let response = response.expect("run_turn response");
+                    assert!(
+                        response.error.is_none(),
+                        "run_turn failed: {:?}",
+                        response.error
+                    );
+                    return events;
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -67240,58 +66173,6 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn every_in_tree_caller_prefers_push_delivery_when_available() {
-        let state = test_server_state_with_fake_provider(SessionManager::default());
-
-        // The turn path, compaction, and the invariant selector all resolve the same push route, so a
-        // push-capable provider is never served by a fixed-interval poll loop.
-        let turn_route = model_provider_push_route(&state, Some("bcode.fake-provider"))
-            .expect("turn path resolves the push route");
-        assert_eq!(turn_route.1, MODEL_PROVIDER_INTERFACE_ID_V3);
-
-        let runtime = InvariantSelectorRuntime {
-            state_root: tempfile::tempdir()
-                .expect("state root")
-                .path()
-                .to_path_buf(),
-            plugins: state.plugins.clone(),
-            config: bcode_config::InvariantsConfig::default(),
-            model: InvariantSelectorModel {
-                provider_plugin_id: Some("bcode.fake-provider".to_owned()),
-                model_id: "fake-echo".to_owned(),
-                provider_context: bcode_model::ProviderRequestContext::default(),
-            },
-            guidance: Arc::new(Mutex::new(BTreeMap::new())),
-            full_fallback: Arc::new(Mutex::new(BTreeSet::new())),
-            generations: Arc::new(Mutex::new(BTreeMap::new())),
-        };
-        assert!(
-            invariant_selector_provider_serves_push(&runtime, "bcode.fake-provider"),
-            "the invariant selector must stream when the provider serves push"
-        );
-
-        // Every in-tree provider plugin serves the push interface, so no shipped provider is served by
-        // the poll fallback. The fallback itself is retained for external providers.
-        for manifest in [
-            include_str!("../../../plugins/fake-provider-plugin/bcode-plugin.toml"),
-            include_str!("../../../plugins/openai-compatible-provider-plugin/bcode-plugin.toml"),
-            include_str!("../../../plugins/bedrock-provider-plugin/bcode-plugin.toml"),
-        ] {
-            let manifest: bcode_plugin::PluginManifest =
-                toml::from_str(manifest).expect("provider manifest should parse");
-            assert!(
-                manifest
-                    .services
-                    .iter()
-                    .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID_V3),
-                "in-tree provider {} must serve the push interface",
-                manifest.id
-            );
-        }
-        drop(state);
-    }
-
-    #[tokio::test]
     async fn admission_phase_boxes_unpolled_payload_without_starting_metrics() {
         let mut state = test_server_state_with_fake_provider(SessionManager::default());
         state.metrics = MetricsRegistry::in_memory();
@@ -67493,15 +66374,6 @@ library = "libbcode_shell_plugin.dylib"
             generations: Arc::new(Mutex::new(BTreeMap::new())),
         };
 
-        assert!(
-            invariant_selector_provider_serves_push(&runtime, "bcode.fake-provider"),
-            "fake provider serves the push interface, so the selector must stream"
-        );
-        assert!(
-            !invariant_selector_provider_serves_push(&runtime, "bcode.absent-provider"),
-            "an unknown provider must fall back to the selector's poll route"
-        );
-
         let request = ModelTurnRequest {
             context_lineage: None,
             session_id: SessionId::new(),
@@ -67542,51 +66414,6 @@ library = "libbcode_shell_plugin.dylib"
             "streamed selector must accumulate provider text: {output:?}"
         );
         drop(runtime);
-    }
-
-    #[tokio::test]
-    async fn compaction_uses_push_delivery_when_the_provider_serves_it() {
-        let state = test_server_state_with_fake_provider(SessionManager::default());
-
-        let route = model_provider_push_route(&state, Some("bcode.fake-provider"))
-            .expect("fake provider serves the push interface");
-
-        assert_eq!(
-            route.1, MODEL_PROVIDER_INTERFACE_ID_V3,
-            "compaction resolves the same push route as the turn path, so it streams too"
-        );
-        assert!(
-            model_provider_push_route(&state, Some("bcode.absent-provider")).is_none(),
-            "compaction must fall back to the poll contract for non-push providers"
-        );
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn push_capable_provider_negotiates_the_streaming_interface() {
-        let state = test_server_state_with_fake_provider(SessionManager::default());
-
-        let route = model_provider_push_route(&state, Some("bcode.fake-provider"))
-            .expect("fake provider declares the push interface");
-
-        assert_eq!(route.0, "bcode.fake-provider");
-        assert_eq!(route.1, MODEL_PROVIDER_INTERFACE_ID_V3);
-        drop(state);
-    }
-
-    #[tokio::test]
-    async fn provider_without_push_interface_falls_back_to_poll_delivery() {
-        let state = test_server_state_with_fake_provider(SessionManager::default());
-
-        assert!(
-            model_provider_push_route(&state, Some("bcode.does-not-serve-push")).is_none(),
-            "an unknown provider must not resolve a push route"
-        );
-        assert_eq!(
-            model_provider_interface_for_plugin(&state, "bcode.fake-provider"),
-            Some(MODEL_PROVIDER_INTERFACE_ID_V2),
-            "request/response routing stays on the newest non-push interface"
-        );
     }
 
     #[tokio::test]

@@ -3,9 +3,10 @@ name    = "Bcode Auth Broker Provider"
 version = "0.0.1"
 
 [[services]]
-description  = "Normalized text/tool model turns using an opaque broker lease; no subscription credentials"
-interface_id = "bcode.model-provider/v1"
-name         = "Scoped text model gateway"
+description           = "Normalized text/tool model turns using an opaque broker lease; no subscription credentials"
+interface_id          = "model-provider/v1"
+invocation_operations = ["run_turn"]
+name                  = "Scoped text model gateway"
 
 [[services]]
 description  = "Local GitHub OIDC exchange and private runner configuration; credentials never cross the service payload"

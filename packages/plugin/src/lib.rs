@@ -5613,10 +5613,10 @@ fn classify_invocation(interface_id: &str, operation: &str) -> PluginInvocationC
         {
             PluginInvocationClass::Query
         }
-        ("bcode.model-provider/v1", "capabilities" | "models" | "validate_config") => {
+        ("model-provider/v1", "capabilities" | "models" | "validate_config") => {
             PluginInvocationClass::Query
         }
-        ("bcode.model-provider/v1", _) => PluginInvocationClass::ModelProvider,
+        ("model-provider/v1", _) => PluginInvocationClass::ModelProvider,
         ("bcode.profile", "policy_status" | "list_agents" | "agent_context") => {
             PluginInvocationClass::Control
         }
@@ -7397,11 +7397,11 @@ library = "libexample_plugin.dylib"
             PluginInvocationClass::Query
         );
         assert_eq!(
-            classify_invocation("bcode.model-provider/v1", "start_turn"),
+            classify_invocation("model-provider/v1", "run_turn"),
             PluginInvocationClass::ModelProvider
         );
         assert_eq!(
-            classify_invocation("bcode.model-provider/v1", "models"),
+            classify_invocation("model-provider/v1", "models"),
             PluginInvocationClass::Query
         );
     }
@@ -9884,11 +9884,7 @@ library = "libexample_plugin.dylib"
             .unwrap();
         for (interface, operation, expected) in [
             ("tool/v1", "list_tools", PluginInvocationClass::Query),
-            (
-                "bcode.model-provider/v1",
-                "models",
-                PluginInvocationClass::Query,
-            ),
+            ("model-provider/v1", "models", PluginInvocationClass::Query),
             (
                 "bcode.profile",
                 "policy_status",
@@ -11848,7 +11844,7 @@ library = "libexample_plugin.dylib"
             let mut manifest = test_manifest("model");
             manifest.concurrency = PluginConcurrencyConfig::Concurrent;
             manifest.services = vec![PluginService {
-                interface_id: "bcode.model-provider/v1".to_string(),
+                interface_id: "model-provider/v1".to_string(),
                 name: Some("model".to_string()),
                 description: None,
                 class: Some(PluginInvocationClass::ModelProvider),
@@ -11889,7 +11885,7 @@ library = "libexample_plugin.dylib"
                 slow_runtime
                     .invoke_service_scoped(
                         "model",
-                        "bcode.model-provider/v1",
+                        "model-provider/v1",
                         "slow_start_turn",
                         Vec::new(),
                         PluginInvocationScope::session("session-a"),
@@ -11902,7 +11898,7 @@ library = "libexample_plugin.dylib"
             let fast = runtime
                 .invoke_service_scoped(
                     "model",
-                    "bcode.model-provider/v1",
+                    "model-provider/v1",
                     "fast_start_turn",
                     Vec::new(),
                     PluginInvocationScope::session("session-b"),

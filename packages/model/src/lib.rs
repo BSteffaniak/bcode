@@ -56,17 +56,11 @@ pub struct ProviderCapabilitiesRequest {
 /// Provider context setting for explicit catalog provider mapping.
 pub const CATALOG_PROVIDER_ID_SETTING: &str = "catalog_provider_id";
 
-/// Plugin service interface used by legacy flat provider output events.
-pub const MODEL_PROVIDER_INTERFACE_ID: &str = "bcode.model-provider/v1";
-/// Plugin service interface for positioned provider output events.
-pub const MODEL_PROVIDER_INTERFACE_ID_V2: &str = "bcode.model-provider/v2";
-/// Plugin service interface for push-streamed provider turns.
+/// Plugin service interface every model provider serves.
 ///
-/// A `v3` provider serves one turn inside a single long-lived [`OP_RUN_TURN`] streaming service
-/// call, emitting each [`ProviderTurnEvent`] as it is produced. This replaces the
-/// [`OP_START_TURN`] → [`OP_POLL_TURN_EVENTS`] → [`OP_FINISH_TURN`] triple, which cannot push
-/// because a streaming invocation's event channel closes when its service call returns.
-pub const MODEL_PROVIDER_INTERFACE_ID_V3: &str = "bcode.model-provider/v3";
+/// A provider answers the request/response operations and serves each turn inside one long-lived
+/// [`OP_RUN_TURN`] streaming call, emitting each [`ProviderTurnEvent`] as it is produced.
+pub const MODEL_PROVIDER_INTERFACE_ID: &str = "model-provider/v1";
 
 /// Operation for provider capability discovery.
 pub const OP_CAPABILITIES: &str = "capabilities";
@@ -176,32 +170,19 @@ pub struct StartupModelChoicesResponse {
 /// Operation for validating provider configuration.
 pub const OP_VALIDATE_CONFIG: &str = "validate_config";
 
-/// Operation for starting a model turn.
-pub const OP_START_TURN: &str = "start_turn";
-
 /// Operation for serving one complete model turn over a push event stream.
 ///
-/// Available on [`MODEL_PROVIDER_INTERFACE_ID_V3`]. The provider keeps this service call open for
-/// the whole turn, emits each [`ProviderTurnEvent`] as an incremental service event, observes
-/// cancellation through its invocation cancellation handle, and returns when the turn reaches a
-/// terminal state. Turn cleanup happens as the call unwinds, so no separate cancel or finish
-/// operation is required.
+/// The provider keeps this service call open for the whole turn, emits each
+/// [`ProviderTurnEvent`] as an incremental service event, observes cancellation through its
+/// invocation cancellation handle, and returns [`RunTurnResponse`] when the turn reaches a
+/// terminal state. Turn cleanup happens as the call unwinds; cancelling the call cancels the turn.
 pub const OP_RUN_TURN: &str = "run_turn";
 
 /// Operation for model verification.
 pub const OP_VERIFY_MODEL: &str = "verify_model";
 
-/// Operation for polling model turn stream events.
-pub const OP_POLL_TURN_EVENTS: &str = "poll_turn_events";
-
-/// Operation for cancelling a model turn.
-pub const OP_CANCEL_TURN: &str = "cancel_turn";
-
 /// Operation for provider-native web search.
 pub const OP_NATIVE_WEB_SEARCH: &str = "native_web_search";
-
-/// Operation for provider turn cleanup.
-pub const OP_FINISH_TURN: &str = "finish_turn";
 
 /// Operation for provider-confirmed auth usage window discovery.
 pub const OP_AUTH_USAGE: &str = "auth_usage";
@@ -218,7 +199,7 @@ pub const OP_AUTH_RESET_CREDIT_CONSUME: &str = "auth_reset_credit_consume";
 /// Whether an operation is part of the baseline provider contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderOperationRequirement {
-    /// Every `bcode.model-provider/v1` implementation must implement the operation.
+    /// Every [`MODEL_PROVIDER_INTERFACE_ID`] implementation must implement the operation.
     Required,
     /// The operation is required only when the provider advertises the associated capability.
     CapabilityGated(ProviderCapability),
@@ -226,7 +207,7 @@ pub enum ProviderOperationRequirement {
     Optional,
 }
 
-/// Static description of one typed `bcode.model-provider/v1` operation.
+/// Static description of one typed [`MODEL_PROVIDER_INTERFACE_ID`] operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderOperationContract {
     /// Stable operation name sent through the plugin service boundary.
@@ -298,32 +279,11 @@ pub const MODEL_PROVIDER_OPERATIONS: &[ProviderOperationContract] = &[
         behavior: "report invalid configuration as typed validation data without panicking",
     },
     ProviderOperationContract {
-        operation: OP_START_TURN,
+        operation: OP_RUN_TURN,
         request_type: "ModelTurnRequest",
-        response_type: "StartTurnResponse",
+        response_type: "RunTurnResponse",
         requirement: ProviderOperationRequirement::Required,
-        behavior: "allocate a unique active turn and enqueue TurnStarted before content",
-    },
-    ProviderOperationContract {
-        operation: OP_POLL_TURN_EVENTS,
-        request_type: "PollTurnEventsRequest",
-        response_type: "PollTurnEventsResponse",
-        requirement: ProviderOperationRequirement::Required,
-        behavior: "drain ordered normalized events without replaying previously drained events",
-    },
-    ProviderOperationContract {
-        operation: OP_CANCEL_TURN,
-        request_type: "CancelTurnRequest",
-        response_type: "AckResponse",
-        requirement: ProviderOperationRequirement::Required,
-        behavior: "idempotently request cancellation; completed-turn races remain valid",
-    },
-    ProviderOperationContract {
-        operation: OP_FINISH_TURN,
-        request_type: "FinishTurnRequest",
-        response_type: "AckResponse",
-        requirement: ProviderOperationRequirement::Required,
-        behavior: "idempotently release all host-visible state for the provider turn id",
+        behavior: "stream ordered normalized events for one turn, starting with TurnStarted, end at a terminal event, and stop promptly when the call is cancelled",
     },
     ProviderOperationContract {
         operation: OP_CONTEXT_MANAGEMENT_CAPABILITIES,
@@ -3239,12 +3199,6 @@ impl PromptCacheMode {
     }
 }
 
-/// Provider response after starting a turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartTurnResponse {
-    pub provider_turn_id: String,
-}
-
 /// Verify that a provider can answer a tiny request with one model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifyModelRequest {
@@ -3286,18 +3240,6 @@ pub enum VerifyModelStatus {
     NetworkError,
 }
 
-/// Poll queued provider turn events.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PollTurnEventsRequest {
-    pub provider_turn_id: String,
-}
-
-/// Provider turn event batch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PollTurnEventsResponse {
-    pub events: Vec<ProviderTurnEvent>,
-}
-
 /// Terminal result of one push-streamed provider turn.
 ///
 /// Returned by [`OP_RUN_TURN`] when the turn-long streaming call completes. Every
@@ -3308,18 +3250,6 @@ pub struct RunTurnResponse {
     /// Provider-reported stop reason, when the turn reached one.
     #[serde(default)]
     pub stop_reason: Option<StopReason>,
-}
-
-/// Cancel an active provider turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelTurnRequest {
-    pub provider_turn_id: String,
-}
-
-/// Finish or clean up a provider turn.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FinishTurnRequest {
-    pub provider_turn_id: String,
 }
 
 /// Empty acknowledgement response.
@@ -4278,10 +4208,7 @@ mod tests {
             super::OP_CAPABILITIES,
             super::OP_MODELS,
             super::OP_VALIDATE_CONFIG,
-            super::OP_START_TURN,
-            super::OP_POLL_TURN_EVENTS,
-            super::OP_CANCEL_TURN,
-            super::OP_FINISH_TURN,
+            super::OP_RUN_TURN,
         ] {
             let contract = super::provider_operation_contract(operation)
                 .expect("published operation should have a contract");

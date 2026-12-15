@@ -894,12 +894,9 @@ fn invoke_dynamic_capture(plugin: &bcode_plugin::LoadedPlugin, hub: &XrayHub, la
     let mut ordinary = Vec::new();
     let result = capture
         .scope_sync(|| {
-            plugin.invoke_service_with_events(
-                "bcode.model-provider/v3",
-                "run_turn",
-                payload,
-                |event| ordinary.push(event),
-            )
+            plugin.invoke_service_with_events("model-provider/v1", "run_turn", payload, |event| {
+                ordinary.push(event);
+            })
         })
         .expect("dynamic invocation");
     assert!(result.error.is_none());

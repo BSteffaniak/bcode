@@ -10,11 +10,9 @@ use super::{
     session_token_usage, stable_json_hash,
 };
 use bcode_model::{
-    CancelTurnRequest, ContentBlock, ContextManagementRequest, ConversationReuseHints,
-    FinishTurnRequest, MODEL_PROVIDER_INTERFACE_ID, MODEL_PROVIDER_INTERFACE_ID_V3, MessageRole,
-    ModelMessage, ModelParameters, ModelTurnRequest, OP_CANCEL_TURN, OP_FINISH_TURN,
-    OP_POLL_TURN_EVENTS, OP_RUN_TURN, OP_START_TURN, PollTurnEventsRequest, PollTurnEventsResponse,
-    PromptCacheHints, ProviderTurnEvent, StartTurnResponse,
+    ContentBlock, ContextManagementRequest, ConversationReuseHints, MODEL_PROVIDER_INTERFACE_ID,
+    MessageRole, ModelMessage, ModelParameters, ModelTurnRequest, OP_RUN_TURN, PromptCacheHints,
+    ProviderTurnEvent,
 };
 use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
 use bcode_plugin_sdk::ServiceCancellation;
@@ -71,39 +69,16 @@ async fn generate_inner(
     let attempt = prepare_attempt(&provider, &request, target);
     record_pending_request_usage(state, input.session_id, &attempt).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_millis(input.timeout_ms);
-    let streamed = state
-        .plugins
-        .registry()
-        .manifests()
-        .get(&provider)
-        .is_some_and(|manifest| {
-            manifest
-                .services
-                .iter()
-                .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID_V3)
-        });
     let mut collected = Collected::default();
-    let inference = if streamed {
-        stream(
-            state,
-            &provider,
-            &request,
-            &cancellation,
-            deadline,
-            &mut collected,
-        )
-        .await
-    } else {
-        poll(
-            state,
-            &provider,
-            &request,
-            &cancellation,
-            deadline,
-            &mut collected,
-        )
-        .await
-    };
+    let inference = stream(
+        state,
+        &provider,
+        &request,
+        &cancellation,
+        deadline,
+        &mut collected,
+    )
+    .await;
     let usage_result = if let Some(usage) = &collected.usage {
         append_model_usage_event(
             state,
@@ -265,7 +240,7 @@ async fn stream(
         deadline,
         state.plugins.invoke_service_with_events_and_bridge_scoped(
             provider,
-            MODEL_PROVIDER_INTERFACE_ID_V3,
+            MODEL_PROVIDER_INTERFACE_ID,
             OP_RUN_TURN,
             payload,
             PluginInvocationScope::session(request.session_id.to_string()),
@@ -338,120 +313,6 @@ fn decode_response<R: serde::de::DeserializeOwned>(
         return Err(GenerationError::Provider(Box::new(error)));
     }
     bcode_plugin::decode_service_response(response).map_err(GenerationError::from)
-}
-
-async fn call<Q: serde::Serialize + Sync, R: serde::de::DeserializeOwned>(
-    state: &ServerState,
-    provider: &str,
-    operation: &str,
-    request: &Q,
-    cancellation: &ServiceCancellation,
-    deadline: tokio::time::Instant,
-) -> Result<R, GenerationError> {
-    check_cancel(cancellation, deadline)?;
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let response = state
-        .plugins
-        .invoke_service_json_response_with_bridge_scoped_cancellable(
-            provider,
-            MODEL_PROVIDER_INTERFACE_ID,
-            operation,
-            request,
-            PluginInvocationScope::Global,
-            None,
-            remaining,
-            cancellation,
-        )
-        .await?;
-    decode_response(response)
-}
-
-async fn poll(
-    state: &ServerState,
-    provider: &str,
-    request: &ModelTurnRequest,
-    cancellation: &ServiceCancellation,
-    deadline: tokio::time::Instant,
-    collected: &mut Collected,
-) -> Result<(), GenerationError> {
-    check_cancel(cancellation, deadline)?;
-    let response = state
-        .plugins
-        .invoke_service_json_response_with_bridge_scoped_cancellable(
-            provider,
-            MODEL_PROVIDER_INTERFACE_ID,
-            OP_START_TURN,
-            request,
-            PluginInvocationScope::session(request.session_id.to_string()),
-            Some(super::server_model_provider_bridge(
-                state.plugins.clone(),
-                state.session_config(request.session_id).await,
-                state.optional_judgement.invalidation_handle(),
-                &request.turn_id,
-                provider,
-            )),
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            cancellation,
-        )
-        .await?;
-    let started: StartTurnResponse = decode_response(response)?;
-    let result: Result<(), GenerationError> = async {
-        loop {
-            let page: PollTurnEventsResponse = call(
-                state,
-                provider,
-                OP_POLL_TURN_EVENTS,
-                &PollTurnEventsRequest {
-                    provider_turn_id: started.provider_turn_id.clone(),
-                },
-                cancellation,
-                deadline,
-            )
-            .await?;
-            for event in page.events {
-                if collected.apply(event)? {
-                    return Ok(());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-    .await;
-    let cleanup = ServiceCancellation::default();
-    let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let mut result = result;
-    if result.is_err() {
-        let cancellation_result: Result<bcode_model::AckResponse, GenerationError> = call(
-            state,
-            provider,
-            OP_CANCEL_TURN,
-            &CancelTurnRequest {
-                provider_turn_id: started.provider_turn_id.clone(),
-            },
-            &cleanup,
-            cleanup_deadline,
-        )
-        .await;
-        if let Err(error) = cancellation_result {
-            result = result.map_err(|primary| primary.secondary(error));
-        }
-    }
-    let finish_result: Result<bcode_model::AckResponse, GenerationError> = call(
-        state,
-        provider,
-        OP_FINISH_TURN,
-        &FinishTurnRequest {
-            provider_turn_id: started.provider_turn_id,
-        },
-        &cleanup,
-        tokio::time::Instant::now() + Duration::from_secs(2),
-    )
-    .await;
-    match (result, finish_result) {
-        (Err(primary), Err(secondary)) => Err(primary.secondary(secondary)),
-        (Err(error), _) | (_, Err(error)) => Err(error),
-        (Ok(()), Ok(_)) => Ok(()),
-    }
 }
 
 fn validate_request(request: &AuxiliaryGenerationRequest) -> Result<(), String> {

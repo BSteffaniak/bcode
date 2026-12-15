@@ -9,14 +9,15 @@ use crate::analysis::{analyze_rounds, analyze_warm_repeat};
 use crate::expectations::{PromptCacheExpectationOverrides, expectations_from_claims};
 use crate::planning::{PromptCachePlanInput, estimated_tool_definition_tokens, plan_prompt_cache};
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ContentBlock, FinishTurnRequest, MessageRole, ModelInfo,
-    ModelList, ModelListRequest, ModelMessage, ModelParameters, ModelTurnRequest,
-    PollTurnEventsRequest, PollTurnEventsResponse, PromptCacheHints, PromptCacheMode,
-    PromptCachePoint, ProviderCapabilities, ProviderCapabilitiesRequest, ProviderErrorCategory,
-    ProviderRequestContext, ProviderTurnEvent, StartTurnResponse, StopReason, ToolCall,
-    ToolCallRequestPolicy, ToolChoice, ToolDefinition, ToolResult,
+    ContentBlock, MessageRole, ModelInfo, ModelList, ModelListRequest, ModelMessage,
+    ModelParameters, ModelTurnRequest, PromptCacheHints, PromptCacheMode, PromptCachePoint,
+    ProviderCapabilities, ProviderCapabilitiesRequest, ProviderErrorCategory,
+    ProviderRequestContext, ProviderTurnEvent, StopReason, ToolCall, ToolCallRequestPolicy,
+    ToolChoice, ToolDefinition, ToolResult,
 };
-use bcode_model_provider_runtime::{BlockingModelProviderInvoker, ProviderEventValidator};
+use bcode_model_provider_runtime::{
+    BlockingModelProviderInvoker, BoundedTurn, ProviderEventValidator, run_turn_with_timeout,
+};
 use bcode_prompt_cache_models::{
     CacheRoundObservation, PROMPT_CACHE_VERIFICATION_REPORT_SCHEMA_VERSION,
     PromptCacheExpectations, PromptCacheMechanism, PromptCacheScenarioOutcome,
@@ -24,7 +25,8 @@ use bcode_prompt_cache_models::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::time::{Duration, Instant};
+use std::ops::ControlFlow;
+use std::time::Duration;
 
 /// Stable scenario identifiers.
 pub mod scenario {
@@ -66,10 +68,8 @@ pub struct PromptCacheScenarioOptions {
     pub tool_rounds: usize,
     /// Number of appended exchanges in the growing-conversation scenario.
     pub conversation_turns: usize,
-    /// Maximum time to wait for each provider turn to terminate.
+    /// Maximum time to wait for each provider turn to terminate before cancelling its call.
     pub turn_timeout: Duration,
-    /// Delay between empty event polls.
-    pub poll_interval: Duration,
 }
 
 impl Default for PromptCacheScenarioOptions {
@@ -83,7 +83,6 @@ impl Default for PromptCacheScenarioOptions {
             tool_rounds: 6,
             conversation_turns: 4,
             turn_timeout: Duration::from_mins(1),
-            poll_interval: Duration::from_millis(10),
         }
     }
 }
@@ -105,12 +104,10 @@ pub enum PromptCacheScenarioError {
         /// Contract violation.
         message: String,
     },
-    /// A turn did not terminate within the configured bound.
+    /// A turn did not terminate within the configured bound, so the suite cancelled its call.
     Timeout {
         /// Scenario that was running.
         scenario: &'static str,
-        /// Provider turn that timed out.
-        provider_turn_id: String,
     },
 }
 
@@ -127,12 +124,9 @@ impl fmt::Display for PromptCacheScenarioError {
                 formatter,
                 "prompt cache scenario '{scenario}' hit a provider contract violation: {message}"
             ),
-            Self::Timeout {
-                scenario,
-                provider_turn_id,
-            } => write!(
+            Self::Timeout { scenario } => write!(
                 formatter,
-                "prompt cache scenario '{scenario}' timed out waiting for turn '{provider_turn_id}'"
+                "prompt cache scenario '{scenario}' timed out before its turn terminated"
             ),
         }
     }
@@ -869,103 +863,57 @@ fn execute_turn<I>(
 where
     I: BlockingModelProviderInvoker,
 {
-    let start: StartTurnResponse = invoker
-        .start_turn(options.provider_plugin_id.as_deref(), request)
-        .map_err(|message| PromptCacheScenarioError::Invocation { scenario, message })?;
-    let deadline = Instant::now() + options.turn_timeout;
     let mut validator = ProviderEventValidator::default();
     let mut usage = None;
     let mut error = None;
-    while !validator.is_terminal() {
-        if Instant::now() >= deadline {
-            cleanup(invoker, options, scenario, &start.provider_turn_id);
-            return Err(PromptCacheScenarioError::Timeout {
-                scenario,
-                provider_turn_id: start.provider_turn_id,
-            });
-        }
-        let response: PollTurnEventsResponse = match invoke(
-            invoker,
-            options,
-            scenario,
-            bcode_model::OP_POLL_TURN_EVENTS,
-            &PollTurnEventsRequest {
-                provider_turn_id: start.provider_turn_id.clone(),
-            },
-        ) {
-            Ok(response) => response,
-            Err(error) => {
-                cleanup(invoker, options, scenario, &start.provider_turn_id);
-                return Err(error);
+    let mut violation = None;
+    let BoundedTurn {
+        response,
+        timed_out,
+    } = run_turn_with_timeout(
+        invoker,
+        options.provider_plugin_id.as_deref(),
+        request,
+        options.turn_timeout,
+        &mut |event| {
+            if violation.is_some() {
+                return ControlFlow::Break(());
             }
-        };
-        for event in &response.events {
-            match event {
+            match &event {
                 ProviderTurnEvent::Usage { usage: snapshot } => usage = Some(snapshot.clone()),
                 ProviderTurnEvent::Error { error: failure } => error = Some(failure.clone()),
                 _ => {}
             }
-        }
-        if let Err(error) = validator.observe(&response.events) {
-            cleanup(invoker, options, scenario, &start.provider_turn_id);
-            return Err(PromptCacheScenarioError::Contract {
-                scenario,
-                message: error.to_string(),
-            });
-        }
-        if response.events.is_empty() {
-            std::thread::sleep(options.poll_interval);
-        }
-    }
-    let summary = validator.finish().map_err(|error| {
-        cleanup(invoker, options, scenario, &start.provider_turn_id);
-        PromptCacheScenarioError::Contract {
-            scenario,
-            message: error.to_string(),
-        }
-    })?;
-    let _: AckResponse = invoke(
-        invoker,
-        options,
-        scenario,
-        bcode_model::OP_FINISH_TURN,
-        &FinishTurnRequest {
-            provider_turn_id: start.provider_turn_id.clone(),
+            match validator.observe(std::slice::from_ref(&event)) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(failure) => {
+                    violation = Some(failure);
+                    ControlFlow::Break(())
+                }
+            }
         },
-    )?;
+    );
+    if let Some(failure) = violation {
+        return Err(PromptCacheScenarioError::Contract {
+            scenario,
+            message: failure.to_string(),
+        });
+    }
+    if timed_out {
+        return Err(PromptCacheScenarioError::Timeout { scenario });
+    }
+    response.map_err(|message| PromptCacheScenarioError::Invocation { scenario, message })?;
+    let summary = validator
+        .finish()
+        .map_err(|failure| PromptCacheScenarioError::Contract {
+            scenario,
+            message: failure.to_string(),
+        })?;
     Ok(TurnOutcome {
         summary,
         usage,
         error,
     })
-}
-
-fn cleanup<I>(
-    invoker: &mut I,
-    options: &PromptCacheScenarioOptions,
-    scenario: &'static str,
-    provider_turn_id: &str,
-) where
-    I: BlockingModelProviderInvoker,
-{
-    let _ = invoke::<I, _, AckResponse>(
-        invoker,
-        options,
-        scenario,
-        bcode_model::OP_CANCEL_TURN,
-        &CancelTurnRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        },
-    );
-    let _ = invoke::<I, _, AckResponse>(
-        invoker,
-        options,
-        scenario,
-        bcode_model::OP_FINISH_TURN,
-        &FinishTurnRequest {
-            provider_turn_id: provider_turn_id.to_string(),
-        },
-    );
 }
 
 fn invoke<I, Q, R>(

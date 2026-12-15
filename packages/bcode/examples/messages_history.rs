@@ -1,71 +1,40 @@
-use bcode::{MessageRole, ModelContentBlock, ModelMessage, ModelProviderInvoker, RuntimeFuture};
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse, StopReason,
+use bcode::{
+    CancellationToken, MessageRole, ModelContentBlock, ModelMessage, ModelProviderInvoker,
+    ProviderTurnEventSink, RuntimeFuture,
 };
-use std::collections::VecDeque;
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent, RunTurnResponse, StopReason};
 
-#[derive(Debug, Default)]
-struct HistoryAwareProvider {
-    events: VecDeque<ProviderTurnEvent>,
-}
+#[derive(Debug)]
+struct HistoryAwareProvider;
 
 impl ModelProviderInvoker for HistoryAwareProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        _cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         let message_count = request.messages.len();
         let metadata_topic = request
             .metadata
             .get("topic")
             .cloned()
             .unwrap_or_else(|| "unknown".to_string());
-        self.events = VecDeque::from([
-            ProviderTurnEvent::TextDelta {
-                text: format!(
-                    "saw {message_count} prior messages about {metadata_topic}; prompt: {}",
-                    last_user_text(request)
-                ),
-            },
-            ProviderTurnEvent::TurnFinished {
-                stop_reason: StopReason::EndTurn,
-            },
-        ]);
+        events.emit(ProviderTurnEvent::TextDelta {
+            text: format!(
+                "saw {message_count} prior messages about {metadata_topic}; prompt: {}",
+                last_user_text(request)
+            ),
+        });
+        events.emit(ProviderTurnEvent::TurnFinished {
+            stop_reason: StopReason::EndTurn,
+        });
         Box::pin(async {
-            Ok(StartTurnResponse {
-                provider_turn_id: "history-aware-turn".to_string(),
+            Ok(RunTurnResponse {
+                stop_reason: Some(StopReason::EndTurn),
             })
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: self.events.pop_front().into_iter().collect(),
-            })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 
@@ -86,7 +55,7 @@ async fn main() -> bcode::Result<()> {
         .timeout(std::time::Duration::from_secs(30))
         .build();
 
-    let mut provider = HistoryAwareProvider::default();
+    let mut provider = HistoryAwareProvider;
     let response = agent
         .generate_text_with_provider_and_messages(
             &mut provider,
@@ -97,7 +66,7 @@ async fn main() -> bcode::Result<()> {
     println!("{}", response.text);
     println!("latency={}ms", response.runtime.latency_ms);
 
-    let mut helper_provider = HistoryAwareProvider::default();
+    let mut helper_provider = HistoryAwareProvider;
     let helper_response = bcode::generate_text_with_messages(
         &mut helper_provider,
         messages,

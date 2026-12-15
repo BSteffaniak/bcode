@@ -3,15 +3,17 @@
 //! Fixtures and expected answers are caller-owned. Expected answers never enter requests.
 //! Reports contain measurements and verdicts, not image bytes, answers, or provider handles.
 
-use crate::{BlockingModelProviderInvoker, ProviderEventValidator};
+use crate::{
+    BlockingModelProviderInvoker, BoundedTurn, ProviderEventValidator, run_turn_with_timeout,
+};
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ContentBlock, ConversationReuseHints, ConversationReuseMode,
-    FinishTurnRequest, ImageContent, MediaInputFeature, MessageRole, ModelInfo, ModelMessage,
-    ModelTurnRequest, PollTurnEventsRequest, PollTurnEventsResponse, ProviderCapabilities,
+    ContentBlock, ConversationReuseHints, ConversationReuseMode, ImageContent, MediaInputFeature,
+    MessageRole, ModelInfo, ModelMessage, ModelTurnRequest, ProviderCapabilities,
     ProviderCapabilitiesRequest, ProviderOutputEvent, ProviderRequestContext,
     ProviderRequestProjection, ProviderTurnEvent, StopReason,
 };
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -579,144 +581,127 @@ fn execute<I: BlockingModelProviderInvoker>(
     expected: &str,
 ) -> Result<Observation, String> {
     let started = Instant::now();
-    let start = invoker
-        .start_turn(options.provider_plugin_id.as_deref(), request)
-        .map_err(|_| "image verification start failed")?;
-    let result = collect(
+    let mut collector = Collector::default();
+    let BoundedTurn {
+        response,
+        timed_out,
+    } = run_turn_with_timeout(
         invoker,
-        options,
-        &start.provider_turn_id,
-        started,
-        name,
-        expected,
+        options.provider_plugin_id.as_deref(),
+        request,
+        options.timeout,
+        &mut |event| match collector
+            .failure
+            .map_or_else(|| collector.observe(&event), Err)
+        {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(failure) => {
+                // A rejected stream is not worth finishing: end the provider call now.
+                collector.failure = Some(failure);
+                ControlFlow::Break(())
+            }
+        },
     );
-    let cancel = if result.is_err() {
-        invoker
-            .invoke_json::<_, AckResponse>(
-                options.provider_plugin_id.as_deref(),
-                bcode_model::OP_CANCEL_TURN,
-                &CancelTurnRequest {
-                    provider_turn_id: start.provider_turn_id.clone(),
-                },
-            )
-            .map(|_| ())
-    } else {
-        Ok(())
-    };
-    let finish = invoker
-        .invoke_json::<_, AckResponse>(
-            options.provider_plugin_id.as_deref(),
-            bcode_model::OP_FINISH_TURN,
-            &FinishTurnRequest {
-                provider_turn_id: start.provider_turn_id,
-            },
-        )
-        .map(|_| ());
-    if cancel.is_err() || finish.is_err() {
-        return Err("image verification cleanup failed".to_string());
+    if let Some(failure) = collector.failure {
+        return Err(failure.to_string());
     }
-    result
+    if timed_out {
+        return Err("image verification timed out".to_string());
+    }
+    response.map_err(|_| "image verification run failed")?;
+    collector.finish(started, name, expected)
 }
 
-fn collect<I: BlockingModelProviderInvoker>(
-    invoker: &mut I,
-    options: &ImageVerificationOptions,
-    turn: &str,
-    started: Instant,
-    name: &str,
-    expected: &str,
-) -> Result<Observation, String> {
-    let mut validator = ProviderEventValidator::default();
-    let mut text = String::new();
-    let mut response_id = None;
-    let mut projections = Vec::new();
-    let mut events_seen = 0usize;
-    loop {
-        if started.elapsed() >= options.timeout {
-            return Err("image verification timed out".to_string());
+/// Bounded accumulation of one probe turn's streamed events.
+#[derive(Default)]
+struct Collector {
+    validator: ProviderEventValidator,
+    text: String,
+    response_id: Option<String>,
+    projections: Vec<ProviderRequestProjection>,
+    events_seen: usize,
+    failure: Option<&'static str>,
+}
+
+impl Collector {
+    fn observe(&mut self, event: &ProviderTurnEvent) -> Result<(), &'static str> {
+        self.events_seen = self.events_seen.saturating_add(1);
+        if self.events_seen > MAX_EVENTS {
+            return Err("image verification event limit exceeded");
         }
-        let poll: PollTurnEventsResponse = invoker
-            .invoke_json(
-                options.provider_plugin_id.as_deref(),
-                bcode_model::OP_POLL_TURN_EVENTS,
-                &PollTurnEventsRequest {
-                    provider_turn_id: turn.to_string(),
-                },
-            )
-            .map_err(|_| "image verification poll failed")?;
-        events_seen = events_seen.saturating_add(poll.events.len());
-        if events_seen > MAX_EVENTS {
-            return Err("image verification event limit exceeded".to_string());
-        }
-        for event in &poll.events {
-            validator
-                .observe(std::slice::from_ref(event))
-                .map_err(|_| "image verification stream contract violation")?;
-            match event {
-                ProviderTurnEvent::TextDelta { text: delta }
-                | ProviderTurnEvent::Output {
-                    event: ProviderOutputEvent::TextDelta { text: delta },
-                    ..
-                } => {
-                    if text.len().saturating_add(delta.len()) > MAX_TEXT_BYTES {
-                        return Err("image verification output limit exceeded".to_string());
-                    }
-                    text.push_str(delta);
+        self.validator
+            .observe(std::slice::from_ref(event))
+            .map_err(|_| "image verification stream contract violation")?;
+        match event {
+            ProviderTurnEvent::TextDelta { text: delta }
+            | ProviderTurnEvent::Output {
+                event: ProviderOutputEvent::TextDelta { text: delta },
+                ..
+            } => {
+                if self.text.len().saturating_add(delta.len()) > MAX_TEXT_BYTES {
+                    return Err("image verification output limit exceeded");
                 }
-                ProviderTurnEvent::RequestProjection { projection } => {
-                    projections.push(projection.clone());
-                }
-                ProviderTurnEvent::ProviderMetadata { key, value }
-                    if key == "provider_response_id" =>
-                {
-                    if value.len() > MAX_TEXT_BYTES {
-                        return Err("image verification metadata limit exceeded".to_string());
-                    }
-                    response_id = Some(value.clone());
-                }
-                _ => {}
+                self.text.push_str(delta);
             }
+            ProviderTurnEvent::RequestProjection { projection } => {
+                self.projections.push(projection.clone());
+            }
+            ProviderTurnEvent::ProviderMetadata { key, value } if key == "provider_response_id" => {
+                if value.len() > MAX_TEXT_BYTES {
+                    return Err("image verification metadata limit exceeded");
+                }
+                self.response_id = Some(value.clone());
+            }
+            _ => {}
         }
-        if validator.is_terminal() {
-            let summary = validator
-                .finish()
-                .map_err(|_| "image verification terminal contract violation")?;
-            return Ok(Observation {
-                completed: summary.stop_reason == StopReason::EndTurn && !text.trim().is_empty(),
-                case: ImageVerificationCase {
-                    name: name.to_string(),
-                    context: if summary.stop_reason == StopReason::EndTurn
-                        && text.trim().eq_ignore_ascii_case(expected.trim())
-                    {
-                        ImageVerificationOutcome::Passed
-                    } else {
-                        ImageVerificationOutcome::Failed
-                    },
-                    transfer: ImageVerificationOutcome::Inconclusive,
-                    serialized_body_bytes: measured_bytes(&projections),
-                    encoded_body_bytes: measured_encoded_bytes(&projections),
-                    latency_ms: started.elapsed().as_millis(),
-                    stop_reason: Some(summary.stop_reason),
-                    error_category: summary.error_category,
-                    used_continuation: !projections.is_empty()
-                        && projections.iter().all(|projection| {
-                            projection.used_previous_response_id
-                                && projection
-                                    .omitted_message_count
-                                    .is_some_and(|count| count > 0)
-                                && projection
-                                    .original_message_count
-                                    .zip(projection.sent_message_count)
-                                    .zip(projection.omitted_message_count)
-                                    .is_some_and(|((original, sent), omitted)| {
-                                        sent.checked_add(omitted) == Some(original)
-                                    })
-                        }),
+        Ok(())
+    }
+
+    fn finish(self, started: Instant, name: &str, expected: &str) -> Result<Observation, String> {
+        let Self {
+            validator,
+            text,
+            response_id,
+            projections,
+            ..
+        } = self;
+        let summary = validator
+            .finish()
+            .map_err(|_| "image verification terminal contract violation")?;
+        Ok(Observation {
+            completed: summary.stop_reason == StopReason::EndTurn && !text.trim().is_empty(),
+            case: ImageVerificationCase {
+                name: name.to_string(),
+                context: if summary.stop_reason == StopReason::EndTurn
+                    && text.trim().eq_ignore_ascii_case(expected.trim())
+                {
+                    ImageVerificationOutcome::Passed
+                } else {
+                    ImageVerificationOutcome::Failed
                 },
-                response_id,
-            });
-        }
-        std::thread::sleep(Duration::from_millis(10));
+                transfer: ImageVerificationOutcome::Inconclusive,
+                serialized_body_bytes: measured_bytes(&projections),
+                encoded_body_bytes: measured_encoded_bytes(&projections),
+                latency_ms: started.elapsed().as_millis(),
+                stop_reason: Some(summary.stop_reason),
+                error_category: summary.error_category,
+                used_continuation: !projections.is_empty()
+                    && projections.iter().all(|projection| {
+                        projection.used_previous_response_id
+                            && projection
+                                .omitted_message_count
+                                .is_some_and(|count| count > 0)
+                            && projection
+                                .original_message_count
+                                .zip(projection.sent_message_count)
+                                .zip(projection.omitted_message_count)
+                                .is_some_and(|((original, sent), omitted)| {
+                                    sent.checked_add(omitted) == Some(original)
+                                })
+                    }),
+            },
+            response_id,
+        })
     }
 }
 
@@ -741,24 +726,24 @@ fn measured_bytes(projections: &[ProviderRequestProjection]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bcode_plugin_sdk::ServiceCancellation;
 
     #[derive(Clone, Copy, Default)]
     enum ProbeFault {
         #[default]
         None,
-        EmptyPoll,
+        Hang,
         MissingUsage,
         OversizedOutput,
         ExcessEvents,
         LateText,
-        Cleanup,
         Auth,
     }
 
     impl ProbeFault {
         fn apply(self, events: &mut Vec<ProviderTurnEvent>) {
             match self {
-                Self::None | Self::Cleanup => {}
+                Self::None => {}
                 Self::Auth => {
                     let error = serde_json::from_value(serde_json::json!({
                         "code": "test_auth", "category": "auth", "message": "secret auth diagnostic", "retryable": false
@@ -771,7 +756,7 @@ mod tests {
                         },
                     ];
                 }
-                Self::EmptyPoll => events.clear(),
+                Self::Hang => events.clear(),
                 Self::MissingUsage => {
                     events.retain(|event| !matches!(event, ProviderTurnEvent::Usage { .. }));
                 }
@@ -783,7 +768,14 @@ mod tests {
                     }
                 }
                 Self::ExcessEvents => {
-                    *events = vec![ProviderTurnEvent::TurnStarted; MAX_EVENTS + 1];
+                    *events = std::iter::once(ProviderTurnEvent::TurnStarted)
+                        .chain(std::iter::repeat_n(
+                            ProviderTurnEvent::Warning {
+                                message: "fixture".to_string(),
+                            },
+                            MAX_EVENTS,
+                        ))
+                        .collect();
                 }
                 Self::LateText => events.push(ProviderTurnEvent::TextDelta {
                     text: "stale".to_string(),
@@ -795,25 +787,111 @@ mod tests {
     #[derive(Default)]
     struct ProbeProvider {
         requests: Vec<ModelTurnRequest>,
-        finishes: usize,
         cancels: usize,
-        fail_poll: bool,
+        fail_run: bool,
         fault: ProbeFault,
         guess_without_image: bool,
         lose_continued_image: bool,
         tool_images: bcode_model::CapabilitySupport,
     }
 
+    impl ProbeProvider {
+        fn turn_events(&self) -> Vec<ProviderTurnEvent> {
+            let request = self.requests.last().expect("started request");
+            let continued = request
+                .conversation_reuse
+                .previous_provider_response_id
+                .is_some();
+            let image_present = request
+                .messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| match block {
+                    ContentBlock::Image { .. } => true,
+                    ContentBlock::ToolResult { result } => result.content.iter().any(|content| {
+                        matches!(content, bcode_model::ToolResultContent::Image { .. })
+                    }),
+                    _ => false,
+                });
+            let answer = if request.turn_id.ends_with("-no-image") {
+            if self.guess_without_image {
+                "BLUE"
+            } else {
+                "UNKNOWN"
+            }
+        } else if request.messages.last().is_some_and(|message| message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Reply only READY")))) {
+            "READY"
+        } else if (continued && self.lose_continued_image) || !image_present {
+            "UNKNOWN"
+        } else {
+            "BLUE"
+        };
+            let mut events = vec![
+                ProviderTurnEvent::TurnStarted,
+                ProviderTurnEvent::RequestProjection {
+                    projection: ProviderRequestProjection {
+                        context_representation: None,
+                        serialized_body_bytes: Some(if continued { 100 } else { 1000 }),
+                        used_previous_response_id: continued,
+                        original_message_count: Some(request.messages.len()),
+                        sent_message_count: Some(if continued {
+                            1
+                        } else {
+                            request.messages.len()
+                        }),
+                        omitted_message_count: Some(if continued {
+                            request.messages.len() - 1
+                        } else {
+                            0
+                        }),
+                        ..Default::default()
+                    },
+                },
+                ProviderTurnEvent::TextDelta {
+                    text: answer.to_string(),
+                },
+                ProviderTurnEvent::Usage {
+                    usage: bcode_model::TokenUsage {
+                        input_tokens: Some(10),
+                        output_tokens: Some(1),
+                        ..Default::default()
+                    },
+                },
+                ProviderTurnEvent::ProviderMetadata {
+                    key: "provider_response_id".to_string(),
+                    value: "private-response".to_string(),
+                },
+                ProviderTurnEvent::TurnFinished {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ];
+            self.fault.apply(&mut events);
+            events
+        }
+    }
+
     impl BlockingModelProviderInvoker for ProbeProvider {
-        fn start_turn(
+        fn run_turn(
             &mut self,
             _: Option<&str>,
             request: &ModelTurnRequest,
-        ) -> Result<bcode_model::StartTurnResponse, String> {
+            cancellation: &ServiceCancellation,
+            on_event: &mut (dyn FnMut(ProviderTurnEvent) + Send),
+        ) -> Result<bcode_model::RunTurnResponse, String> {
             self.requests.push(request.clone());
-            Ok(bcode_model::StartTurnResponse {
-                provider_turn_id: "private-turn".to_string(),
-            })
+            if self.fail_run {
+                return Err("secret provider failure".to_string());
+            }
+            for event in self.turn_events() {
+                on_event(event);
+            }
+            if matches!(self.fault, ProbeFault::Hang) {
+                while !cancellation.wait_cancelled(Duration::from_millis(5)) {}
+            }
+            if cancellation.is_cancelled() {
+                self.cancels += 1;
+            }
+            Ok(bcode_model::RunTurnResponse { stop_reason: None })
         }
 
         fn invoke_json<Q: Serialize, R: serde::de::DeserializeOwned>(
@@ -830,94 +908,6 @@ mod tests {
                         "tool_result_image": self.tool_images
                     }}
                 }),
-                bcode_model::OP_POLL_TURN_EVENTS => {
-                    if self.fail_poll {
-                        return Err("secret provider failure".to_string());
-                    }
-                    let request = self.requests.last().expect("started request");
-                    let continued = request
-                        .conversation_reuse
-                        .previous_provider_response_id
-                        .is_some();
-                    let image_present = request
-                        .messages
-                        .iter()
-                        .flat_map(|message| &message.content)
-                        .any(|block| match block {
-                            ContentBlock::Image { .. } => true,
-                            ContentBlock::ToolResult { result } => {
-                                result.content.iter().any(|content| {
-                                    matches!(content, bcode_model::ToolResultContent::Image { .. })
-                                })
-                            }
-                            _ => false,
-                        });
-                    let answer = if request.turn_id.ends_with("-no-image") {
-                        if self.guess_without_image {
-                            "BLUE"
-                        } else {
-                            "UNKNOWN"
-                        }
-                    } else if request.messages.last().is_some_and(|message| message.content.iter().any(|block| matches!(block, ContentBlock::Text { text } if text.contains("Reply only READY")))) {
-                        "READY"
-                    } else if (continued && self.lose_continued_image) || !image_present {
-                        "UNKNOWN"
-                    } else {
-                        "BLUE"
-                    };
-                    let mut events = vec![
-                        ProviderTurnEvent::TurnStarted,
-                        ProviderTurnEvent::RequestProjection {
-                            projection: ProviderRequestProjection {
-                                context_representation: None,
-                                serialized_body_bytes: Some(if continued { 100 } else { 1000 }),
-                                used_previous_response_id: continued,
-                                original_message_count: Some(request.messages.len()),
-                                sent_message_count: Some(if continued {
-                                    1
-                                } else {
-                                    request.messages.len()
-                                }),
-                                omitted_message_count: Some(if continued {
-                                    request.messages.len() - 1
-                                } else {
-                                    0
-                                }),
-                                ..Default::default()
-                            },
-                        },
-                        ProviderTurnEvent::TextDelta {
-                            text: answer.to_string(),
-                        },
-                        ProviderTurnEvent::Usage {
-                            usage: bcode_model::TokenUsage {
-                                input_tokens: Some(10),
-                                output_tokens: Some(1),
-                                ..Default::default()
-                            },
-                        },
-                        ProviderTurnEvent::ProviderMetadata {
-                            key: "provider_response_id".to_string(),
-                            value: "private-response".to_string(),
-                        },
-                        ProviderTurnEvent::TurnFinished {
-                            stop_reason: StopReason::EndTurn,
-                        },
-                    ];
-                    self.fault.apply(&mut events);
-                    serde_json::to_value(PollTurnEventsResponse { events }).expect("poll response")
-                }
-                bcode_model::OP_FINISH_TURN => {
-                    self.finishes += 1;
-                    if matches!(self.fault, ProbeFault::Cleanup) {
-                        return Err("secret cleanup failure".to_string());
-                    }
-                    serde_json::json!({})
-                }
-                bcode_model::OP_CANCEL_TURN => {
-                    self.cancels += 1;
-                    serde_json::json!({})
-                }
                 _ => return Err("unexpected operation".to_string()),
             };
             serde_json::from_value(value).map_err(|error| error.to_string())
@@ -952,7 +942,7 @@ mod tests {
         let report = run_image_verification(&mut provider, &probe_options(true)).expect("report");
         assert!(!report.has_failures());
         assert_eq!(provider.requests.len(), 5);
-        assert_eq!(provider.finishes, 5);
+        assert_eq!(provider.cancels, 0);
         assert_eq!(provider.requests[2].messages, provider.requests[4].messages);
         assert_eq!(report.cases[4].transfer, ImageVerificationOutcome::Passed);
         for request in &provider.requests {
@@ -969,7 +959,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_requires_authorization_and_poll_failure_cleans_up() {
+    fn storage_requires_authorization_and_run_failure_is_secret_safe() {
         let mut provider = ProbeProvider::default();
         let report = run_image_verification(&mut provider, &probe_options(false)).expect("report");
         assert_eq!(provider.requests.len(), 4);
@@ -981,13 +971,13 @@ mod tests {
         );
         assert_eq!(report.cases[4].context, ImageVerificationOutcome::Blocked);
         let mut provider = ProbeProvider {
-            fail_poll: true,
+            fail_run: true,
             ..Default::default()
         };
         let error =
-            run_image_verification(&mut provider, &probe_options(false)).expect_err("poll fails");
+            run_image_verification(&mut provider, &probe_options(false)).expect_err("run fails");
         assert!(!error.contains("secret"));
-        assert_eq!((provider.cancels, provider.finishes), (1, 1));
+        assert_eq!(provider.requests.len(), 1);
     }
 
     #[test]
@@ -1131,13 +1121,13 @@ mod tests {
     }
 
     #[test]
-    fn stream_faults_are_bounded_cleaned_up_and_secret_safe() {
-        for (fault, diagnostic) in [
-            (ProbeFault::EmptyPoll, "timed out"),
-            (ProbeFault::MissingUsage, "terminal contract violation"),
-            (ProbeFault::OversizedOutput, "output limit exceeded"),
-            (ProbeFault::ExcessEvents, "event limit exceeded"),
-            (ProbeFault::LateText, "stream contract violation"),
+    fn stream_faults_are_bounded_cancelled_and_secret_safe() {
+        for (fault, diagnostic, cancels) in [
+            (ProbeFault::Hang, "timed out", 1),
+            (ProbeFault::MissingUsage, "terminal contract violation", 0),
+            (ProbeFault::OversizedOutput, "output limit exceeded", 1),
+            (ProbeFault::ExcessEvents, "event limit exceeded", 1),
+            (ProbeFault::LateText, "stream contract violation", 1),
         ] {
             let mut provider = ProbeProvider {
                 fault,
@@ -1149,18 +1139,9 @@ mod tests {
                 run_image_verification(&mut provider, &options).expect_err("fault rejected");
             assert!(error.contains(diagnostic), "{error}");
             assert!(!error.contains("secret"));
-            assert_eq!((provider.cancels, provider.finishes), (1, 1));
+            assert_eq!(provider.cancels, cancels, "{error}");
             assert_eq!(provider.requests.len(), 1);
         }
-        let mut provider = ProbeProvider {
-            fault: ProbeFault::Cleanup,
-            ..Default::default()
-        };
-        let error = run_image_verification(&mut provider, &probe_options(false))
-            .expect_err("cleanup failure");
-        assert_eq!(error, "image verification cleanup failed");
-        assert_eq!(provider.finishes, 1);
-        assert_eq!(provider.requests.len(), 1);
     }
 
     #[test]
@@ -1172,7 +1153,6 @@ mod tests {
         let report = run_image_verification(&mut provider, &probe_options(false)).expect("report");
         assert!(report.has_failures());
         assert_eq!(provider.requests.len(), 1);
-        assert_eq!(provider.finishes, 1);
         assert_eq!(report.cases.len(), 1);
         assert_eq!(report.cases[0].stop_reason, Some(StopReason::Error));
         assert_eq!(

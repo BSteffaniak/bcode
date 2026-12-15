@@ -34,20 +34,17 @@ use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::{Document, Number};
 use base64::Engine as _;
 use bcode_model::{
-    AckResponse, CancelTurnRequest, ContentBlock, FinishTurnRequest, MODEL_PROVIDER_INTERFACE_ID,
-    MODEL_PROVIDER_INTERFACE_ID_V2, MODEL_PROVIDER_INTERFACE_ID_V3, MessageRole, ModelCapability,
-    ModelCatalogHints, ModelInfo, ModelList, ModelListRequest, ModelMessage, ModelTurnRequest,
-    OP_CANCEL_TURN, OP_CAPABILITIES, OP_FINISH_TURN, OP_MODELS, OP_POLL_TURN_EVENTS, OP_RUN_TURN,
-    OP_START_TURN, OP_VALIDATE_CONFIG, PollTurnEventsRequest, PollTurnEventsResponse,
-    ProviderCapabilities, ProviderCapability, ProviderError, ProviderErrorCategory,
-    ProviderErrorSource, ProviderRequestContext, ProviderRequestProjection, ProviderTurnEvent,
-    RunTurnResponse, StartTurnResponse, StopReason, ToolCall, ToolChoice, ToolDefinition,
-    ValidateConfigResponse,
+    ContentBlock, MODEL_PROVIDER_INTERFACE_ID, MessageRole, ModelCapability, ModelCatalogHints,
+    ModelInfo, ModelList, ModelListRequest, ModelMessage, ModelTurnRequest, OP_CAPABILITIES,
+    OP_MODELS, OP_RUN_TURN, OP_VALIDATE_CONFIG, ProviderCapabilities, ProviderCapability,
+    ProviderError, ProviderErrorCategory, ProviderErrorSource, ProviderRequestContext,
+    ProviderRequestProjection, ProviderTurnEvent, RunTurnResponse, StopReason, ToolCall,
+    ToolChoice, ToolDefinition, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::{
-    ProviderRuntime, STRUCTURED_OUTPUT_WIRE_INSTRUCTION, StreamOutcome,
-    StructuredOutputWireEncoding, SyntheticStructuredOutput, TurnState, TurnStore, provider_error,
-    retry_hint_from_body, sanitize_provider_diagnostic,
+    ProviderOutputPositionAllocator, ProviderRuntime, STRUCTURED_OUTPUT_WIRE_INSTRUCTION,
+    StreamOutcome, StructuredOutputWireEncoding, SyntheticStructuredOutput, TurnState, TurnStore,
+    provider_error, retry_hint_from_body, sanitize_provider_diagnostic,
 };
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -78,18 +75,15 @@ pub struct BedrockProviderPlugin {
     turn_executor: Arc<dyn BedrockTurnExecutor>,
 }
 
+/// Releases a streaming turn from the store when its `run_turn` call unwinds.
 struct PushTurnCleanup<'a> {
     store: &'a Mutex<TurnStore>,
     id: String,
     turn: TurnState,
-    transferred: bool,
 }
 
 impl Drop for PushTurnCleanup<'_> {
     fn drop(&mut self) {
-        if self.transferred {
-            return;
-        }
         self.turn.cancel();
         self.store
             .lock()
@@ -261,12 +255,7 @@ impl BedrockProviderPlugin {
     }
 
     fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if !matches!(
-            context.request.interface_id.as_str(),
-            MODEL_PROVIDER_INTERFACE_ID
-                | MODEL_PROVIDER_INTERFACE_ID_V2
-                | MODEL_PROVIDER_INTERFACE_ID_V3
-        ) {
+        if context.request.interface_id != MODEL_PROVIDER_INTERFACE_ID {
             return ServiceResponse::error(
                 "unsupported_interface",
                 "unsupported model provider service interface",
@@ -283,14 +272,7 @@ impl BedrockProviderPlugin {
             }
             OP_MODELS => self.models_response(&context.request),
             OP_VALIDATE_CONFIG => self.validate_config_response(&context.request),
-            OP_START_TURN => self.start_turn(
-                &context.request,
-                context.request.interface_id == MODEL_PROVIDER_INTERFACE_ID_V2,
-            ),
             OP_RUN_TURN => self.run_turn(context),
-            OP_POLL_TURN_EVENTS => self.poll_turn_events(&context.request),
-            OP_CANCEL_TURN => self.cancel_turn(&context.request),
-            OP_FINISH_TURN => self.finish_turn(&context.request),
             _ => ServiceResponse::error(
                 "unsupported_operation",
                 "unsupported model provider operation",
@@ -310,50 +292,11 @@ impl BedrockProviderPlugin {
         json_response(&self.models(&model_list_request(request)))
     }
 
-    fn start_turn(&self, request: &ServiceRequest, positioned_output: bool) -> ServiceResponse {
-        let request = match request.payload_json::<ModelTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let (provider_turn_id, turn) = self
-            .turns
-            .lock()
-            .expect("bedrock turn store lock should not be poisoned")
-            .insert_started("bedrock-turn");
-        let mut cleanup = PushTurnCleanup {
-            store: &self.turns,
-            id: provider_turn_id.clone(),
-            turn: turn.clone(),
-            transferred: false,
-        };
-        if request
-            .metadata
-            .get(bcode_model::CAPTURE_ORIGINAL_USAGE_METADATA_KEY)
-            .is_some_and(|value| value == "true")
-        {
-            turn.enable_original_usage();
-        }
-        if positioned_output {
-            turn.enable_positioned_output();
-        }
-        if let Ok(route) = resolve_bedrock_route(&request, &Settings::resolve(Some(&request))) {
-            turn.push(ProviderTurnEvent::RequestProjection {
-                projection: bedrock_request_projection(&request, route),
-            });
-        }
-        self.start_turn_executor(request, &turn);
-        let response = json_response(&StartTurnResponse { provider_turn_id });
-        cleanup.transferred = response.error.is_none();
-        drop(cleanup);
-        response
-    }
-
     /// Serve one complete turn over a push event stream.
     ///
-    /// Reuses the existing turn setup, then forwards produced events to the host emitter until the
-    /// turn reaches a terminal event. Host cancellation is observed through `context.cancellation`,
-    /// and the turn is finished as this call unwinds, so no separate cancel or finish operation is
-    /// needed on the push path.
+    /// Starts the turn executor, then forwards produced events to the host emitter until the turn
+    /// reaches a terminal event. Host cancellation is observed through `context.cancellation`, and
+    /// the turn is finished as this call unwinds.
     fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
         let request = match context.request.payload_json::<ModelTurnRequest>() {
             Ok(request) => request,
@@ -368,7 +311,6 @@ impl BedrockProviderPlugin {
             store: &self.turns,
             id: provider_turn_id,
             turn: turn.clone(),
-            transferred: false,
         };
         if request
             .metadata
@@ -377,7 +319,6 @@ impl BedrockProviderPlugin {
         {
             turn.enable_original_usage();
         }
-        turn.enable_positioned_output();
         if let Ok(route) = resolve_bedrock_route(&request, &Settings::resolve(Some(&request))) {
             turn.push(ProviderTurnEvent::RequestProjection {
                 projection: bedrock_request_projection(&request, route),
@@ -389,43 +330,6 @@ impl BedrockProviderPlugin {
 
         drop(cleanup);
         outcome
-    }
-
-    fn poll_turn_events(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<PollTurnEventsRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let events = self
-            .turns
-            .lock()
-            .expect("bedrock turn store lock should not be poisoned")
-            .drain(&request.provider_turn_id);
-        json_response(&PollTurnEventsResponse { events })
-    }
-
-    fn cancel_turn(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<CancelTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        self.turns
-            .lock()
-            .expect("bedrock turn store lock should not be poisoned")
-            .cancel(&request.provider_turn_id);
-        json_response(&AckResponse::default())
-    }
-
-    fn finish_turn(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<FinishTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        self.turns
-            .lock()
-            .expect("bedrock turn store lock should not be poisoned")
-            .finish(&request.provider_turn_id);
-        json_response(&AckResponse::default())
     }
 }
 
@@ -458,10 +362,11 @@ const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 /// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
 /// cancellation handle rather than a separate cancel operation.
 fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> ServiceResponse {
+    let mut positions = ProviderOutputPositionAllocator::default();
     loop {
         if context.cancellation.is_cancelled() {
             turn.cancel();
-            let stop_reason = forward_turn_events(turn, |event| {
+            let stop_reason = forward_turn_events(turn, &mut positions, |event| {
                 emit_provider_turn_event(context, event);
             })
             .unwrap_or(StopReason::Cancelled);
@@ -469,7 +374,7 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
                 stop_reason: Some(stop_reason),
             });
         }
-        let terminal = forward_turn_events(turn, |event| {
+        let terminal = forward_turn_events(turn, &mut positions, |event| {
             emit_provider_turn_event(context, event);
         });
         if let Some(stop_reason) = terminal {
@@ -481,12 +386,15 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
     }
 }
 
+/// Position and emit the turn's queued events, returning the stop reason of a terminal event.
 fn forward_turn_events(
     turn: &TurnState,
+    positions: &mut ProviderOutputPositionAllocator,
     mut emit: impl FnMut(&ProviderTurnEvent),
 ) -> Option<StopReason> {
     let mut terminal = None;
     for event in turn.drain() {
+        let event = positions.position(event);
         emit(&event);
         match event {
             ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
@@ -7531,7 +7439,7 @@ mod tests {
             let context = NativeServiceContext {
                 plugin_id: PROVIDER_ID.to_string(),
                 request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID_V2.to_string(),
+                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
                     operation: OP_RUN_TURN.to_string(),
                     payload: Vec::new(),
                 },
@@ -7564,7 +7472,11 @@ mod tests {
             turn.cancel();
             let mut emitted = Vec::new();
             assert_eq!(
-                forward_turn_events(&turn, |event| emitted.push(event.clone())),
+                forward_turn_events(
+                    &turn,
+                    &mut ProviderOutputPositionAllocator::default(),
+                    |event| emitted.push(event.clone())
+                ),
                 Some(reason)
             );
             assert!(
@@ -7574,7 +7486,11 @@ mod tests {
         let turn = TurnState::default();
         turn.cancel();
         assert_eq!(
-            forward_turn_events(&turn, |_| panic!("no queued events")),
+            forward_turn_events(
+                &turn,
+                &mut ProviderOutputPositionAllocator::default(),
+                |_| panic!("no queued events")
+            ),
             None
         );
     }
@@ -7593,25 +7509,6 @@ mod tests {
     }
 
     #[test]
-    fn transferred_turn_remains_owned_by_polling_caller() {
-        let store = Mutex::new(TurnStore::default());
-        let (id, turn) = store.lock().unwrap().insert_started("test");
-        drop(PushTurnCleanup {
-            store: &store,
-            id: id.clone(),
-            turn: turn.clone(),
-            transferred: true,
-        });
-        assert!(!turn.is_cancelled());
-        assert_ne!(
-            store.lock().unwrap().drain(&id),
-            [] as [bcode_model::ProviderTurnEvent; 0]
-        );
-        store.lock().unwrap().finish(&id);
-        assert!(turn.is_cancelled());
-    }
-
-    #[test]
     fn push_turn_cleanup_releases_registry_on_unwind() {
         let store = Mutex::new(TurnStore::default());
         let (id, turn) = store.lock().unwrap().insert_started("test");
@@ -7620,7 +7517,6 @@ mod tests {
                 store: &store,
                 id: id.clone(),
                 turn: turn.clone(),
-                transferred: false,
             };
             panic!("failed invocation");
         }));
@@ -10378,6 +10274,22 @@ mod tests {
     }
 
     impl BlockingModelProviderInvoker for BedrockPluginInvoker {
+        fn run_turn(
+            &mut self,
+            _provider_plugin_id: Option<&str>,
+            request: &ModelTurnRequest,
+            cancellation: &ServiceCancellation,
+            on_event: &mut (dyn FnMut(ProviderTurnEvent) + Send),
+        ) -> Result<RunTurnResponse, String> {
+            bcode_model_provider_runtime::run_turn_in_process(
+                PROVIDER_ID,
+                request,
+                cancellation,
+                on_event,
+                |context| self.plugin.invoke_service_concurrent(context),
+            )
+        }
+
         fn invoke_json<Q, R>(
             &mut self,
             _provider_plugin_id: Option<&str>,
@@ -10391,7 +10303,7 @@ mod tests {
             let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
                 plugin_id: PROVIDER_ID.to_string(),
                 request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID_V2.to_string(),
+                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
                     operation: operation.to_string(),
                     payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
                 },
@@ -10571,24 +10483,6 @@ mod tests {
         let value = serde_json::json!({"path":"/tmp/file", "count": 2, "ok": true});
         let document = json_value_to_document(&value);
         assert_eq!(document_to_json_value(&document), value);
-    }
-
-    #[test]
-    fn bedrock_provider_cancel_turn_signals_active_adapter_state() {
-        let plugin = BedrockProviderPlugin::default();
-        let (provider_turn_id, turn) = plugin
-            .turns
-            .lock()
-            .expect("turn store")
-            .insert_started("cancel-me");
-        let response = plugin.cancel_turn(&ServiceRequest {
-            interface_id: MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: OP_CANCEL_TURN.to_owned(),
-            payload: serde_json::to_vec(&CancelTurnRequest { provider_turn_id })
-                .expect("cancel request"),
-        });
-        assert!(response.error.is_none());
-        assert!(turn.is_cancelled());
     }
 
     #[test]

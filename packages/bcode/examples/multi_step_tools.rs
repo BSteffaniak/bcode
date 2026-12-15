@@ -1,12 +1,9 @@
 use bcode::{
-    Agent, BcodeError, ModelProviderInvoker, PermissionDecision, PermissionPolicy, RuntimeFuture,
-    RuntimePermissionRequest, StopReason, ToolCall, ToolDefinition, ToolInvocationDescriptor,
-    ToolInvocationResponse,
+    Agent, BcodeError, CancellationToken, ModelProviderInvoker, PermissionDecision,
+    PermissionPolicy, ProviderTurnEventSink, RuntimeFuture, RuntimePermissionRequest, StopReason,
+    ToolCall, ToolDefinition, ToolInvocationDescriptor, ToolInvocationResponse,
 };
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse,
-};
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent, RunTurnResponse};
 
 fn definition() -> ToolDefinition {
     ToolDefinition {
@@ -29,7 +26,6 @@ fn echo(request: ToolInvocationDescriptor) -> Result<ToolInvocationResponse, Str
 #[derive(Debug, Default)]
 struct ToolThenTextProvider {
     round: u32,
-    events: Vec<ProviderTurnEvent>,
     repeat_tools: bool,
 }
 
@@ -43,69 +39,43 @@ impl ToolThenTextProvider {
 }
 
 impl ModelProviderInvoker for ToolThenTextProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         _provider_plugin_id: Option<&'a str>,
         _request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: ProviderTurnEventSink,
+        _cancellation: CancellationToken,
+    ) -> RuntimeFuture<'a, RunTurnResponse> {
         self.round += 1;
         let request_tool = self.round == 1 || self.repeat_tools;
-        self.events = if request_tool {
-            vec![
-                ProviderTurnEvent::ToolCallFinished {
+        let (turn_events, stop_reason) = if request_tool {
+            (
+                vec![ProviderTurnEvent::ToolCallFinished {
                     call: ToolCall {
                         id: format!("call-{}", self.round),
                         name: "echo".to_string(),
                         arguments: serde_json::json!({"round": self.round}),
                     },
-                },
-                ProviderTurnEvent::TurnFinished {
-                    stop_reason: StopReason::ToolCall,
-                },
-            ]
+                }],
+                StopReason::ToolCall,
+            )
         } else {
-            vec![
-                ProviderTurnEvent::TextDelta {
+            (
+                vec![ProviderTurnEvent::TextDelta {
                     text: "finished after tool".to_string(),
-                },
-                ProviderTurnEvent::TurnFinished {
-                    stop_reason: StopReason::EndTurn,
-                },
-            ]
+                }],
+                StopReason::EndTurn,
+            )
         };
+        for event in turn_events {
+            events.emit(event);
+        }
+        events.emit(ProviderTurnEvent::TurnFinished { stop_reason });
         Box::pin(async move {
-            Ok(StartTurnResponse {
-                provider_turn_id: format!("turn-{}", self.round),
+            Ok(RunTurnResponse {
+                stop_reason: Some(stop_reason),
             })
         })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
-        Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: std::mem::take(&mut self.events),
-            })
-        })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

@@ -1,7 +1,7 @@
 # Judgement model provider contract
 
 `bcode.judgement-model-provider/v1` is a non-conversational typed service, separate from
-`bcode.model-provider/v1–v3`. It evaluates bounded application state against caller-owned
+`model-provider/v1`. It evaluates bounded application state against caller-owned
 question IDs. Advertising it does not grant chat, tool-call, turn-stream, permission, or
 completion capabilities. Portable types live in `bcode_model::judgement`; vendor wire schemas
 are not this contract.

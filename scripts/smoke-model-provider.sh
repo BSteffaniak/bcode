@@ -47,7 +47,7 @@ for _ in {1..100}; do
     sleep 0.1
 done
 
-"${root}/target/debug/bcode" plugin services --daemon | grep "bcode.model-provider/v1" >/dev/null
+"${root}/target/debug/bcode" plugin services --daemon | grep "model-provider/v1" >/dev/null
 "${root}/target/debug/bcode" server status | grep "model provider: bcode.fake-provider" >/dev/null
 "${root}/target/debug/bcode" server status | grep "model: fake-echo" >/dev/null
 "${root}/target/debug/bcode" model list | grep "fake-echo" >/dev/null

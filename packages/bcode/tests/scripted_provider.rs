@@ -135,7 +135,7 @@ async fn pending_script_observes_runtime_timeout_cleanup() {
 }
 
 #[tokio::test]
-async fn start_and_poll_failures_are_scriptable() {
+async fn start_and_turn_failures_are_scriptable() {
     let start_provider = ScriptedProvider::new([ScriptedProviderTurn::start_error(error(
         "start_failed",
         ProviderErrorCategory::Network,
@@ -145,13 +145,13 @@ async fn start_and_poll_failures_are_scriptable() {
     let start_result = agent.run(&mut start_provider.clone(), "hello").await;
     assert!(start_result.is_err());
 
-    let poll_provider = ScriptedProvider::new([ScriptedProviderTurn::new().poll_error(error(
-        "poll_failed",
+    let turn_provider = ScriptedProvider::new([ScriptedProviderTurn::new().turn_error(error(
+        "turn_failed",
         ProviderErrorCategory::ProviderInternal,
         false,
     ))]);
-    let poll_result = agent.run(&mut poll_provider.clone(), "hello").await;
-    assert!(poll_result.is_err());
+    let turn_result = agent.run(&mut turn_provider.clone(), "hello").await;
+    assert!(turn_result.is_err());
 }
 
 #[tokio::test]

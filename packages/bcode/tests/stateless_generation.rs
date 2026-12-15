@@ -1,8 +1,5 @@
 use bcode::{ModelProviderInvoker, RuntimeFuture, generate_text};
-use bcode_model::{
-    AckResponse, CancelTurnRequest, FinishTurnRequest, ModelTurnRequest, PollTurnEventsRequest,
-    PollTurnEventsResponse, ProviderTurnEvent, StartTurnResponse, StopReason,
-};
+use bcode_model::{ModelTurnRequest, ProviderTurnEvent, StopReason};
 
 #[derive(Debug, Default)]
 struct StatelessProvider {
@@ -12,11 +9,13 @@ struct StatelessProvider {
 }
 
 impl ModelProviderInvoker for StatelessProvider {
-    fn start_turn<'a>(
+    fn run_turn<'a>(
         &'a mut self,
         provider_plugin_id: Option<&'a str>,
         request: &'a ModelTurnRequest,
-    ) -> RuntimeFuture<'a, StartTurnResponse> {
+        events: bcode::ProviderTurnEventSink,
+        cancellation: bcode::CancellationToken,
+    ) -> RuntimeFuture<'a, bcode::RunTurnResponse> {
         assert!(provider_plugin_id.is_none());
         self.requests.push(request.clone());
         self.next_turn += 1;
@@ -28,36 +27,29 @@ impl ModelProviderInvoker for StatelessProvider {
                 stop_reason: StopReason::EndTurn,
             },
         ];
-        let provider_turn_id = format!("stateless-turn-{}", self.next_turn);
-        Box::pin(async move { Ok(StartTurnResponse { provider_turn_id }) })
-    }
-
-    fn poll_turn_events<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a PollTurnEventsRequest,
-    ) -> RuntimeFuture<'a, PollTurnEventsResponse> {
         Box::pin(async move {
-            Ok(PollTurnEventsResponse {
-                events: std::mem::take(&mut self.events),
-            })
+            loop {
+                let batch: Vec<bcode::ProviderTurnEvent> = std::mem::take(&mut self.events);
+                if batch.is_empty() {
+                    cancellation.cancelled().await;
+                    return Ok(bcode::RunTurnResponse {
+                        stop_reason: Some(bcode::StopReason::Cancelled),
+                    });
+                }
+                for event in batch {
+                    let stop_reason = match &event {
+                        bcode::ProviderTurnEvent::TurnFinished { stop_reason } => {
+                            Some(*stop_reason)
+                        }
+                        _ => None,
+                    };
+                    events.emit(event);
+                    if stop_reason.is_some() {
+                        return Ok(bcode::RunTurnResponse { stop_reason });
+                    }
+                }
+            }
         })
-    }
-
-    fn cancel_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a CancelTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
-    }
-
-    fn finish_turn<'a>(
-        &'a mut self,
-        _provider_plugin_id: Option<&'a str>,
-        _request: &'a FinishTurnRequest,
-    ) -> RuntimeFuture<'a, AckResponse> {
-        Box::pin(async { Ok(AckResponse::default()) })
     }
 }
 

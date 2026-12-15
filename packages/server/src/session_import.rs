@@ -153,8 +153,10 @@ impl ServerState {
         if cancellation.is_cancelled() {
             return Err("history retrieval cancelled".into());
         }
-        let interface = crate::model_provider_interface_for_plugin(self, provider_plugin_id)
-            .ok_or("history provider is unavailable")?;
+        if !crate::serves_model_provider(self, provider_plugin_id) {
+            return Err("history provider is unavailable".into());
+        }
+        let interface = bcode_model::MODEL_PROVIDER_INTERFACE_ID;
         let response = self
             .plugins
             .invoke_service_json_response_scoped_cancellable(
@@ -272,8 +274,10 @@ impl ServerState {
         if cancellation.is_cancelled() {
             return Err("history retrieval cancelled".into());
         }
-        let interface = crate::model_provider_interface_for_plugin(self, provider_plugin_id)
-            .ok_or("history provider is unavailable")?;
+        if !crate::serves_model_provider(self, provider_plugin_id) {
+            return Err("history provider is unavailable".into());
+        }
+        let interface = bcode_model::MODEL_PROVIDER_INTERFACE_ID;
         let config_paths = bcode_config::default_config_paths_from(working_directory);
         let provider = provider_plugin_id.to_owned();
         let profile = profile.to_owned();
