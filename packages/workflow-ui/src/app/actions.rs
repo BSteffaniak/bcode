@@ -6,8 +6,8 @@ use std::time::Instant;
 
 use bcode_workflow_models::{RunId, RunStatus, SignalDelivery, StepKey, outline};
 use bcode_workflow_ui_models::{
-    AbortTarget, GateKind, RetryTarget, SessionGlance, SignalTarget, StartRun, TaskTarget,
-    approval_value,
+    AbortTarget, GateKind, PersonRequest, PersonRequestKind, RetryTarget, SessionGlance,
+    SignalTarget, StartRun, TaskDetail, TaskTarget, approval_value,
 };
 
 use super::WorkflowUi;
@@ -44,6 +44,22 @@ pub enum Completion {
     Retried(Result<RunId, HostError>),
     /// The edited definition was saved.
     Saved(Result<PathBuf, HostError>),
+    /// A blocked step's requests arrived.
+    Requested {
+        /// The session.
+        session: String,
+        /// Its requests.
+        result: Result<Vec<PersonRequest>, HostError>,
+    },
+    /// A permission was decided (or not).
+    Decided {
+        /// The permission.
+        permission_id: String,
+        /// What was decided, for the message.
+        what: String,
+        /// Whether this decision resolved it.
+        result: Result<bool, HostError>,
+    },
     /// A glance at a session arrived.
     Glanced {
         /// The session.
@@ -75,6 +91,34 @@ impl WorkflowUi {
                 glance.in_flight = false;
                 if glance.session.as_deref() == Some(session.as_str()) {
                     glance.latest = Some(result.map_err(|error| error.message));
+                }
+            }
+            Completion::Requested { session, result } => {
+                let requests = &mut self.runs.requests;
+                requests.in_flight = false;
+                if requests.session.as_deref() == Some(session.as_str()) {
+                    requests.latest = Some(result.map_err(|error| error.message));
+                }
+            }
+            Completion::Decided {
+                permission_id,
+                what,
+                result,
+            } => {
+                // A decided (or already gone) request leaves the list now; the next read
+                // confirms what is still pending.
+                if result.is_ok()
+                    && let Some(Ok(list)) = self.runs.requests.latest.as_mut()
+                {
+                    list.retain(|request| request.source_id != permission_id);
+                }
+                match result {
+                    Ok(true) => self.say(what, false),
+                    Ok(false) => self.say(
+                        "That request is no longer waiting: it was decided elsewhere",
+                        true,
+                    ),
+                    Err(error) => self.say(format!("{what}: {error}"), true),
                 }
             }
             Completion::Started { definition, result } => match result {
@@ -257,6 +301,73 @@ impl WorkflowUi {
         });
     }
 
+    /// The selected step's task while it is blocked on a person, with its session.
+    pub(super) fn blocked_selection(&self) -> Option<(&TaskDetail, String)> {
+        if self.area != Area::Runs {
+            return None;
+        }
+        let open = self.runs.open.as_ref()?;
+        let snapshot = open.live.snapshot()?;
+        let Some(Selection::Node(key)) = open.graph.selection() else {
+            return None;
+        };
+        let task = open.graph.model().node(key)?.task?;
+        let task = snapshot.task(task)?;
+        task.waiting_on?;
+        if !task.record.is_live() {
+            return None;
+        }
+        let session = task.child_session.clone()?;
+        Some((task, session))
+    }
+
+    /// Keep the selected blocked step's requests fresh: ask at once for a newly selected
+    /// step, then again [`GLANCE_INTERVAL`] after each answer while it stays selected and
+    /// blocked. One request at a time.
+    pub(super) fn refresh_requests(&mut self) {
+        let Some((_, session)) = self.blocked_selection() else {
+            return;
+        };
+        let requests = &mut self.runs.requests;
+        if requests.in_flight {
+            return;
+        }
+        let fresh = requests.session.as_deref() != Some(session.as_str());
+        if fresh {
+            requests.session = Some(session.clone());
+            requests.latest = None;
+        }
+        requests.in_flight = true;
+        let host = self.host.clone();
+        let asked = session.clone();
+        let future: HostFuture<Vec<PersonRequest>> = Box::pin(async move {
+            if !fresh {
+                tokio::time::sleep(GLANCE_INTERVAL).await;
+            }
+            host.person_requests(asked).await
+        });
+        self.spawn(future, move |result| Completion::Requested {
+            session,
+            result,
+        });
+    }
+
+    /// The selected blocked step's first pending permission, as last read.
+    fn first_permission(&self) -> Option<&PersonRequest> {
+        let (_, session) = self.blocked_selection()?;
+        let requests = &self.runs.requests;
+        if requests.session.as_deref() != Some(session.as_str()) {
+            return None;
+        }
+        requests
+            .latest
+            .as_ref()?
+            .as_ref()
+            .ok()?
+            .iter()
+            .find(|request| request.kind == PersonRequestKind::Permission)
+    }
+
     /// The inspector rows as shown.
     pub(super) fn inspector_rows(&self) -> Vec<Row> {
         inspector::rows(&InspectorContext {
@@ -317,6 +428,33 @@ impl WorkflowUi {
             RowAction::OpenSession(session) => {
                 self.spawn(self.host.open_session(session), |result| Completion::Done {
                     what: "Open session",
+                    result,
+                });
+            }
+            RowAction::Decide {
+                permission_id,
+                summary,
+                approved,
+                remember,
+            } => {
+                let what = match (approved, remember) {
+                    (true, false) => format!("Approved {summary}"),
+                    (true, true) => format!("Approved {summary} (remembered)"),
+                    (false, _) => format!("Denied {summary}"),
+                };
+                self.spawn(
+                    self.host
+                        .resolve_permission(permission_id.clone(), approved, remember),
+                    move |result| Completion::Decided {
+                        permission_id,
+                        what,
+                        result,
+                    },
+                );
+            }
+            RowAction::OpenInbox => {
+                self.spawn(self.host.open_inbox(), |result| Completion::Done {
+                    what: "Open the inbox",
                     result,
                 });
             }
@@ -530,7 +668,23 @@ impl WorkflowUi {
                 .and_then(|task| snapshot.task(task)),
             _ => None,
         };
+        let permission = self.first_permission().cloned();
         let row = match action {
+            Action::Approve | Action::Deny | Action::ApproveRemember
+                if self.gate_target().is_none() && permission.is_some() =>
+            {
+                permission.map(|request| RowAction::Decide {
+                    permission_id: request.source_id,
+                    summary: request.summary,
+                    approved: action != Action::Deny,
+                    remember: action == Action::ApproveRemember,
+                })
+            }
+            Action::ApproveRemember => {
+                self.say("No permission is waiting on the selected step", true);
+                None
+            }
+            Action::OpenInbox => Some(RowAction::OpenInbox),
             Action::Approve | Action::Deny | Action::ProvideInput => {
                 match (self.gate_target(), action) {
                     (Some((target, GateKind::Approval, _)), Action::Approve) => {
@@ -540,6 +694,13 @@ impl WorkflowUi {
                         Some(RowAction::Deny(target))
                     }
                     (Some((target, _, schema)), _) => Some(RowAction::Answer(target, schema)),
+                    (None, _) if self.blocked_selection().is_some() => {
+                        self.say(
+                            "The step waits on a question: open its session (o) or the inbox",
+                            true,
+                        );
+                        None
+                    }
                     (None, _) => {
                         self.say("No gate is waiting here", true);
                         None

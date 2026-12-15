@@ -7,8 +7,8 @@ use bcode_workflow_ui::models::{
     TaskTree, Timestamp, Workflow, outline,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, RunSummary, SignalTarget,
-    StartRun, TaskTarget,
+    AbortTarget, CatalogSnapshot, PersonRequest, PersonRequestKind, PersonWait, RetryTarget,
+    RunList, RunSnapshot, RunSummary, SignalTarget, StartRun, TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, WorkflowUiHost,
@@ -29,6 +29,7 @@ fn snapshot(run: &str, status: RunStatus, step: NodeStatus) -> RunSnapshot {
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,
+            blocked_on_person: 0,
             session: None,
             parent: None,
             working_directory: None,
@@ -177,6 +178,25 @@ impl WorkflowUiHost for FakeHost {
 
     fn open_session(&self, _session_id: String) -> HostFuture<()> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn person_requests(&self, session_id: String) -> HostFuture<Vec<PersonRequest>> {
+        Box::pin(async move {
+            Ok(vec![PersonRequest {
+                id: "perm:p-1".into(),
+                source_id: "p-1".into(),
+                kind: PersonRequestKind::Permission,
+                session_id,
+                summary: "workflow.spawn: review".into(),
+                can_remember: true,
+                commands: vec![
+                    "bcode inbox approve perm:p-1".into(),
+                    "bcode inbox approve perm:p-1 --remember".into(),
+                    "bcode inbox deny perm:p-1".into(),
+                    "bcode inbox open perm:p-1".into(),
+                ],
+            }])
+        })
     }
 
     fn save_definition(&self, _path: Option<PathBuf>, _workflow: Workflow) -> HostFuture<PathBuf> {
@@ -462,4 +482,60 @@ fn the_ui_is_the_default_command() {
         parse(&["ui", "review"]),
         WorkflowsCommand::Ui { target: Some(target) } if target == "review"
     ));
+}
+
+/// A run whose agent step `build` (task 2, in session `s-1`) waits on a person for `wait`.
+fn blocked_snapshot(wait: Option<PersonWait>) -> RunSnapshot {
+    let mut snapshot = snapshot("r1", RunStatus::Active, NodeStatus::Sleeping);
+    let record = serde_json::from_value(json!({
+        "run_id": "r1",
+        "id": 2,
+        "kind": "agent",
+        "version": 1,
+        "step_key": "build",
+        "input": null,
+        "state": { "status": "sleeping", "checkpoint": {} },
+        "created_at": 0,
+        "revision": 1,
+    }))
+    .expect("a task record");
+    let mut task = TaskDetail::new(record);
+    task.child_session = Some("s-1".into());
+    task.waiting_on = wait;
+    snapshot.tasks = vec![task];
+    snapshot.summary.blocked_on_person = u32::from(wait.is_some());
+    snapshot
+}
+
+#[tokio::test]
+async fn watch_says_when_a_step_is_blocked_on_a_person_and_how_to_resolve_it() {
+    let host = FakeHost::new(vec![(
+        "r1".into(),
+        vec![
+            blocked_snapshot(None),
+            blocked_snapshot(Some(PersonWait::Permission)),
+            blocked_snapshot(Some(PersonWait::Permission)),
+            blocked_snapshot(None),
+            snapshot("r1", RunStatus::Completed, NodeStatus::Completed),
+        ],
+    )]);
+    let (outcome, _, err) = exec(&host, &["watch", "r1"]).await;
+    assert_eq!(outcome, Outcome::Completed);
+    assert_eq!(
+        err.matches("⚠ build needs approval: workflow.spawn: review")
+            .count(),
+        1,
+        "reported once while it lasts: {err}"
+    );
+    assert!(err.contains("$ bcode inbox approve perm:p-1\n"), "{err}");
+    assert!(
+        err.contains("$ bcode inbox approve perm:p-1 --remember"),
+        "{err}"
+    );
+    assert!(err.contains("$ bcode inbox deny perm:p-1"), "{err}");
+    let blocked_at = err.find("needs approval").unwrap();
+    let continued_at = err
+        .find("build continues: nothing waits on a person any more")
+        .expect("the unblock is reported");
+    assert!(blocked_at < continued_at, "{err}");
 }

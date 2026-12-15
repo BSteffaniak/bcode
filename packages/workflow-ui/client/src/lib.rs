@@ -13,6 +13,8 @@
 //! * [`ServiceHost`]: a [`WorkflowUiHost`] and [`WorkflowCliHost`] over a client, which is what
 //!   `/workflows`, `bcode workflows` and `bcode-workflows` run the UI and the command line
 //!   with;
+//! * [`person`]: the requests a blocked agent step waits on, and deciding its permissions
+//!   through their owner, as the inbox does;
 //! * [`appearance`]: bcode's configured appearance, for the hosts that draw on a terminal of
 //!   their own ([`ServiceHost::with_bcode_appearance`]).
 //!
@@ -24,6 +26,7 @@
 //! sends a fresh snapshot. Dropping the feed ends the task at its next poll.
 
 pub mod appearance;
+pub mod person;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -46,8 +49,8 @@ use bcode_workflow_ui::models::{
     Diagnostic, PlanEdit, RunId, SignalDelivery, Timestamp, TriggerStatus, Workflow,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SessionGlance,
-    SignalTarget, StartRun,
+    AbortTarget, CatalogSnapshot, FeedState, PersonRequest, RetryTarget, RunList, RunSnapshot,
+    SessionGlance, SignalTarget, StartRun,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, Redraw, WorkflowUiHost,
@@ -370,6 +373,9 @@ impl WorkflowClient {
 /// Opens a child session however the embedding application shows sessions.
 pub type OpenSession = Arc<dyn Fn(String) -> HostFuture<()> + Send + Sync>;
 
+/// Opens the inbox however the embedding application shows it.
+pub type OpenInbox = Arc<dyn Fn() -> HostFuture<()> + Send + Sync>;
+
 /// Options of a [`ServiceHost`].
 #[derive(Clone, Default)]
 pub struct ServiceHostOptions {
@@ -383,6 +389,11 @@ pub struct ServiceHostOptions {
     pub keymap_overrides: BTreeMap<String, BTreeMap<String, String>>,
     /// How to open a child session; rejected when absent.
     pub open_session: Option<OpenSession>,
+    /// Where a blocked agent step's requests are read and its permissions decided; rejected
+    /// when absent.
+    pub person_requests: Option<Arc<dyn person::PersonRequests>>,
+    /// How to open the inbox; rejected when absent.
+    pub open_inbox: Option<OpenInbox>,
 }
 
 impl std::fmt::Debug for ServiceHostOptions {
@@ -782,6 +793,50 @@ impl WorkflowUiHost for ServiceHost {
     fn session_glance(&self, session_id: String) -> HostFuture<SessionGlance> {
         let client = self.client.clone();
         Box::pin(async move { client.session_glance(&session_id).await })
+    }
+
+    fn person_requests(&self, session_id: String) -> HostFuture<Vec<PersonRequest>> {
+        match self.options.person_requests.clone() {
+            Some(requests) => Box::pin(async move { requests.pending(&session_id).await }),
+            None => Box::pin(async move {
+                Err(HostError::rejected(format!(
+                    "this host cannot read the requests of session {session_id}; run `bcode \
+                     inbox`"
+                )))
+            }),
+        }
+    }
+
+    fn resolve_permission(
+        &self,
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+    ) -> HostFuture<bool> {
+        match self.options.person_requests.clone() {
+            Some(requests) => Box::pin(async move {
+                requests
+                    .resolve_permission(&permission_id, approved, remember)
+                    .await
+            }),
+            None => Box::pin(async move {
+                Err(HostError::rejected(format!(
+                    "this host cannot decide permissions; run `bcode inbox approve \
+                     perm:{permission_id}` or `bcode inbox deny perm:{permission_id}`"
+                )))
+            }),
+        }
+    }
+
+    fn open_inbox(&self) -> HostFuture<()> {
+        match &self.options.open_inbox {
+            Some(open) => open(),
+            None => Box::pin(async {
+                Err(HostError::rejected(
+                    "this host cannot open the inbox; run `bcode inbox`",
+                ))
+            }),
+        }
     }
 
     fn open_session(&self, session_id: String) -> HostFuture<()> {

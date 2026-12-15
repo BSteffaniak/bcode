@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use bcode_workflow_models::{CatalogEntry, RunGraph, RunId, Severity, StepKey, Workflow};
 use bcode_workflow_ui_models::{
-    CatalogSnapshot, RunList, RunSnapshot, RunSummary, SessionGlance, SignalTarget,
+    CatalogSnapshot, PersonRequest, RunList, RunSnapshot, RunSummary, SessionGlance, SignalTarget,
 };
 use bmux_text_edit::TextEditBuffer;
 use bmux_tui_components::plane::{ConnectorFlow, PlaneEditor, PlaneEditorConfig};
@@ -319,6 +319,20 @@ pub struct Runs {
     pub open: Option<RunView>,
     /// The latest glance at the selected agent step's session.
     pub glance: Glance,
+    /// The requests the selected blocked agent step's session waits on.
+    pub requests: Requests,
+}
+
+/// The requests a blocked agent step's session waits on a person for, refreshed while that
+/// step is selected and blocked.
+#[derive(Debug, Default)]
+pub struct Requests {
+    /// The session asked about.
+    pub session: Option<String>,
+    /// The latest answer, or why there is none.
+    pub latest: Option<Result<Vec<PersonRequest>, String>>,
+    /// A request is on its way.
+    pub in_flight: bool,
 }
 
 /// The Session tab's view of an agent step's session, refreshed while the tab shows it.

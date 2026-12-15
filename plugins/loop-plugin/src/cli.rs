@@ -6,7 +6,10 @@ use std::path::PathBuf;
 
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_workflow_models::{RunId, RunStatus, TaskId};
-use bcode_workflow_plugin_models::ui::RunSnapshot;
+use bcode_workflow_plugin_models::person::session_requests;
+use bcode_workflow_plugin_models::ui::{
+    BlockedChange, BlockedSteps, PersonRequest, RunSnapshot, blocked_lines, unblocked_line,
+};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
@@ -273,6 +276,51 @@ fn new_questions(snapshot: &RunSnapshot, asked: &mut BTreeSet<TaskId>) -> Vec<St
         .collect()
 }
 
+/// A blocked step's session's pending requests, as the inbox names them; none when they
+/// cannot be read (the report then points at `bcode inbox`).
+async fn pending_requests(workflows: &Workflows, session: &str) -> Vec<PersonRequest> {
+    let client = workflows.application();
+    let permissions = client.list_permissions().await.unwrap_or_default();
+    let questions = client
+        .list_pending_tool_exchanges()
+        .await
+        .unwrap_or_default();
+    session_requests(session, &permissions, &questions)
+}
+
+/// The lines reporting what changed in `snapshot`'s steps blocked on a person: each newly
+/// blocked step with the commands that resolve what it waits on (read with `requests`), and
+/// each step that continues.
+async fn blocked_report<F, Fut>(
+    blocked: &mut BlockedSteps,
+    snapshot: &RunSnapshot,
+    requests: F,
+) -> Vec<String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Vec<PersonRequest>>,
+{
+    let mut lines = Vec::new();
+    for change in blocked.update(snapshot) {
+        match change {
+            BlockedChange::Blocked {
+                step,
+                wait,
+                session,
+                ..
+            } => {
+                let pending = match session {
+                    Some(session) => requests(session).await,
+                    None => Vec::new(),
+                };
+                lines.extend(blocked_lines(&step, wait, &pending));
+            }
+            BlockedChange::Unblocked { step, .. } => lines.push(unblocked_line(&step)),
+        }
+    }
+    lines
+}
+
 /// Report the started `run` and, unless detached, follow it until it ends; the exit code is 0
 /// when the goal was achieved, 1 when it ended otherwise and 2 when it was aborted.
 async fn follow(
@@ -292,6 +340,7 @@ async fn follow(
     let mut after = None;
     let mut reported = 0;
     let mut asked = BTreeSet::new();
+    let mut blocked = BlockedSteps::default();
     let snapshot = loop {
         let response = workflows.watch(&run, after).await?;
         after = Some(response.head_seq);
@@ -301,6 +350,13 @@ async fn follow(
         if !options.json {
             for question in new_questions(&snapshot, &mut asked) {
                 eprintln!("{question}");
+            }
+            let report = blocked_report(&mut blocked, &snapshot, |session| async move {
+                pending_requests(workflows, &session).await
+            })
+            .await;
+            for line in report {
+                eprintln!("{line}");
             }
             let judged = runs::iterations(&snapshot);
             for output in judged.iter().skip(reported) {
@@ -423,5 +479,82 @@ mod tests {
         let args = parse(&["goal", "ship", "it"]).expect("a start");
         assert!(args.command.is_none());
         assert_eq!(args.objective, ["ship", "it"]);
+    }
+
+    /// A goal run whose agent step `work/implement` (session `s-1`) waits for `wait`.
+    fn goal_run(wait: Option<&str>) -> RunSnapshot {
+        let mut task = json!({
+            "record": {
+                "run_id": "run-1",
+                "id": 3,
+                "kind": "agent",
+                "version": 1,
+                "step_key": "work/implement",
+                "input": null,
+                "state": { "status": "sleeping", "checkpoint": {} },
+                "created_at": 0,
+                "revision": 1,
+            },
+            "child_session": "s-1",
+        });
+        if let Some(wait) = wait {
+            task["waiting_on"] = json!(wait);
+        }
+        serde_json::from_value(json!({
+            "summary": {
+                "run_id": "run-1",
+                "definition": { "name": "goal", "hash": "h" },
+                "status": "active",
+                "created_at": 0,
+            },
+            "graph": { "run_id": "run-1", "seq": 1, "nodes": [], "edges": [], "clusters": [] },
+            "tree": { "run_id": "run-1", "seq": 1, "root": null },
+            "tasks": [task],
+        }))
+        .expect("a run snapshot")
+    }
+
+    #[tokio::test]
+    async fn following_a_goal_reports_a_step_blocked_on_a_person_and_when_it_continues() {
+        use bcode_workflow_plugin_models::ui::PersonRequestKind;
+
+        let requests = |session: String| async move {
+            vec![PersonRequest {
+                id: "perm:p-1".into(),
+                source_id: "p-1".into(),
+                kind: PersonRequestKind::Permission,
+                session_id: session,
+                summary: "workflow.spawn: review".into(),
+                can_remember: false,
+                commands: vec![
+                    "bcode inbox approve perm:p-1".into(),
+                    "bcode inbox deny perm:p-1".into(),
+                    "bcode inbox open perm:p-1 --run".into(),
+                ],
+            }]
+        };
+        let mut blocked = BlockedSteps::default();
+        assert_eq!(
+            blocked_report(&mut blocked, &goal_run(None), requests).await,
+            Vec::<String>::new()
+        );
+        let report = blocked_report(&mut blocked, &goal_run(Some("permission")), requests).await;
+        assert_eq!(
+            report,
+            [
+                "⚠ work/implement needs approval: workflow.spawn: review",
+                "  $ bcode inbox approve perm:p-1",
+                "  $ bcode inbox deny perm:p-1",
+            ]
+        );
+        assert_eq!(
+            blocked_report(&mut blocked, &goal_run(Some("permission")), requests).await,
+            Vec::<String>::new(),
+            "reported once while it lasts"
+        );
+        assert_eq!(
+            blocked_report(&mut blocked, &goal_run(None), requests).await,
+            ["work/implement continues: nothing waits on a person any more"]
+        );
     }
 }

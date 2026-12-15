@@ -23,6 +23,7 @@ async-trait                  = { workspace = true }
 bcode_client                 = { workspace = true }
 bcode_config                 = { workspace = true }
 bcode_daemon_lifecycle       = { workspace = true }
+bcode_inbox_plugin_models    = { workspace = true }
 bcode_ipc                    = { workspace = true }
 bcode_command                = { workspace = true }
 bcode_plugin_sdk             = { workspace = true, features = ["tui"] }

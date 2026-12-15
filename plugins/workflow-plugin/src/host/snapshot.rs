@@ -6,7 +6,7 @@ use bcode_workflow::{Engine, EngineError, RunInspection};
 use bcode_workflow_ui_models::{Gate, GateKind, RunSnapshot, RunSummary, TaskDetail};
 use serde_json::Value;
 
-use crate::agent::{memoed_session, recorded_session};
+use crate::agent::{memoed_session, recorded_session, waiting_on};
 
 /// The run input, from the root task's input (`{ "scope": { "input", "params" } }`).
 #[must_use]
@@ -103,6 +103,10 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
             )
         })
         .count();
+    let blocked = tasks
+        .iter()
+        .filter(|task| waiting_on(task).is_some())
+        .count();
     RunSummary {
         run_id: run.id.clone(),
         definition: run.definition.clone(),
@@ -111,6 +115,7 @@ pub fn summary(run: &RunRecord, tasks: &[TaskRecord]) -> RunSummary {
         ended_at: run.ended_at,
         open_gates: u32::try_from(open_gates).unwrap_or(u32::MAX),
         failed_tasks: u32::try_from(failed).unwrap_or(u32::MAX),
+        blocked_on_person: u32::try_from(blocked).unwrap_or(u32::MAX),
         session: run.session.clone(),
         parent: run.parent.as_ref().map(|parent| parent.run_id.clone()),
         working_directory: run.working_directory.clone(),
@@ -156,8 +161,10 @@ pub async fn snapshot(
         .into_iter()
         .map(|task| {
             let child = child_session(&task);
+            let waiting = waiting_on(&task);
             let mut detail = TaskDetail::new(task);
             detail.child_session = child;
+            detail.waiting_on = waiting;
             detail
         })
         .collect();

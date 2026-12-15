@@ -137,3 +137,119 @@ fn approval_values_are_objects() {
     assert_eq!(approval_value(true), json!({"approved": true}));
     assert_eq!(approval_value(false), json!({"approved": false}));
 }
+
+#[test]
+fn run_summaries_and_task_details_from_before_blocked_steps_still_decode() {
+    let summary: crate::RunSummary = serde_json::from_value(json!({
+        "run_id": "run-1",
+        "definition": { "name": "deploy", "hash": "h" },
+        "status": "active",
+        "created_at": 0,
+        "open_gates": 1,
+    }))
+    .expect("an older summary decodes");
+    assert_eq!(summary.blocked_on_person, 0);
+    assert!(
+        serde_json::to_value(&summary)
+            .unwrap()
+            .get("blocked_on_person")
+            .is_none(),
+        "nothing blocked writes what older readers wrote"
+    );
+    let detail: crate::TaskDetail = serde_json::from_value(json!({
+        "record": {
+            "run_id": "run-1",
+            "id": 2,
+            "kind": "agent",
+            "version": 1,
+            "input": null,
+            "state": { "status": "sleeping", "checkpoint": { "polls": 3 } },
+            "created_at": 0,
+            "revision": 1,
+        },
+        "child_session": "s-1",
+    }))
+    .expect("an older task detail decodes");
+    assert_eq!(detail.waiting_on, None);
+}
+
+#[test]
+fn a_followed_run_reports_steps_as_they_block_and_continue() {
+    use crate::{BlockedChange, BlockedSteps, PersonWait, RunSnapshot};
+
+    let run = |waits: &[(&str, Option<&str>)]| -> RunSnapshot {
+        let tasks: Vec<_> = waits
+            .iter()
+            .enumerate()
+            .map(|(index, (step, wait))| {
+                json!({
+                    "record": {
+                        "run_id": "run-1",
+                        "id": index + 2,
+                        "kind": "agent",
+                        "version": 1,
+                        "step_key": step,
+                        "input": null,
+                        "state": { "status": "sleeping", "checkpoint": {} },
+                        "created_at": 0,
+                        "revision": 1,
+                    },
+                    "child_session": format!("s-{step}"),
+                    "waiting_on": wait,
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "summary": {
+                "run_id": "run-1",
+                "definition": { "name": "deploy", "hash": "h" },
+                "status": "active",
+                "created_at": 0,
+            },
+            "graph": { "run_id": "run-1", "seq": 1, "nodes": [], "edges": [], "clusters": [] },
+            "tree": { "run_id": "run-1", "seq": 1, "root": null },
+            "tasks": tasks,
+        }))
+        .expect("a snapshot")
+    };
+    let mut blocked = BlockedSteps::default();
+    assert_eq!(
+        blocked.update(&run(&[("a", None), ("b", None)])),
+        Vec::new()
+    );
+    let changes = blocked.update(&run(&[("a", Some("permission")), ("b", None)]));
+    assert_eq!(
+        changes,
+        [BlockedChange::Blocked {
+            task: TaskId(2),
+            step: "a".into(),
+            wait: PersonWait::Permission,
+            session: Some("s-a".into()),
+        }]
+    );
+    assert_eq!(
+        blocked.update(&run(&[("a", Some("permission")), ("b", None)])),
+        Vec::new(),
+        "a lasting wait is reported once"
+    );
+    let changes = blocked.update(&run(&[("a", None), ("b", Some("input"))]));
+    assert_eq!(
+        changes,
+        [
+            BlockedChange::Unblocked {
+                task: TaskId(2),
+                step: "a".into(),
+            },
+            BlockedChange::Blocked {
+                task: TaskId(3),
+                step: "b".into(),
+                wait: PersonWait::Input,
+                session: Some("s-b".into()),
+            },
+        ]
+    );
+    assert_eq!(
+        crate::blocked_lines("b", PersonWait::Input, &[]),
+        ["⚠ b needs an answer: run `bcode inbox` to see and resolve it"]
+    );
+}

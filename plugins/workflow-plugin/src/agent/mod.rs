@@ -25,6 +25,15 @@
 //! 2. reads the turn's result. While the turn runs, the task parks on a durable sleep and
 //!    polls again when woken, so no phase stays open for the length of an agent turn.
 //!
+//! # Blocked on a person
+//!
+//! When a poll finds the session waiting for a permission decision or for an answer, the
+//! park's checkpoint records it as `waiting_on` (`"permission"` or `"input"`); the next poll
+//! that finds no such wait parks without it. [`waiting_on`] reads it back for the run views.
+//! It is an observation only: the step keeps polling exactly as for any running turn, and
+//! the task's status does not change. Checkpoints written before this field existed simply
+//! lack it, and builds that do not know it ignore it.
+//!
 //! # Lost turns and failures
 //!
 //! When the daemon running a turn dies, the next daemon recovers the session on its own and
@@ -71,6 +80,8 @@ use bcode_workflow::steps::AGENT_KIND;
 use bcode_workflow::{PhaseResult, TaskKind, TaskRuntime};
 use serde_json::{Value, json};
 
+use bcode_workflow_ui_models::PersonWait;
+
 use self::sessions::{
     Activity, AgentExecution, AgentSessions, AgentTurnRequest, SESSION_ACTIVE_ELSEWHERE,
     SessionError, TurnEnd, TurnResult,
@@ -95,6 +106,9 @@ const LOST_TURN_IDLE_MS: u64 = 5_000;
 /// Turn outcomes worth trying again later, as the provider's own retries were spent: an
 /// unavailable provider and a stalled provider stream.
 const TRANSIENT_FAILURES: [&str; 2] = ["provider_unavailable", "idle_timeout"];
+
+/// Checkpoint field recording what the session waited on a person for at the last poll.
+const WAITING_ON: &str = "waiting_on";
 
 /// Memo holding a fork's source.
 const FORK_MEMO: &str = "fork";
@@ -174,6 +188,17 @@ fn turn_memo(attempt: u32, resume: u32) -> String {
     } else {
         format!("{base}#{resume}")
     }
+}
+
+/// What a live agent task's session waited on a person for at its last poll, as its
+/// checkpoint records it. `None` for other kinds, ended tasks and unknown values.
+#[must_use]
+pub fn waiting_on(record: &bcode_workflow::models::TaskRecord) -> Option<PersonWait> {
+    if record.kind != AGENT_KIND || !record.is_live() {
+        return None;
+    }
+    let value = record.state.checkpoint()?.get(WAITING_ON)?;
+    serde_json::from_value(value.clone()).ok()
 }
 
 /// The session named by an ended agent task's output or error detail.
@@ -441,11 +466,13 @@ const TOOLS_DENY_MESSAGE: &str = "agent sessions take a tool allow list only, so
                                   cannot be honoured; list the tools the agent may use in \
                                   `tools.allow` instead";
 
-/// Park until the next poll of the session's turn, keeping when it was first seen idle.
+/// Park until the next poll of the session's turn, keeping when it was first seen idle and
+/// what it waits on a person for, if anything.
 async fn park(
     runtime: &mut TaskRuntime,
     session: &AgentSession,
     idle_since: Option<u64>,
+    waiting_on: Option<PersonWait>,
 ) -> PhaseResult {
     let polls = runtime
         .checkpoint()
@@ -456,18 +483,16 @@ async fn park(
         .saturating_mul(1_u64 << polls.min(16))
         .min(MAX_POLL_MS);
     let until: Timestamp = runtime.now().plus_millis(delay);
-    runtime
-        .sleep(
-            Some(until),
-            Vec::new(),
-            json!({
-                "polls": polls + 1,
-                "idle_since": idle_since,
-                "session_id": session.session,
-                "turn_id": session.turn,
-            }),
-        )
-        .await
+    let mut checkpoint = json!({
+        "polls": polls + 1,
+        "idle_since": idle_since,
+        "session_id": session.session,
+        "turn_id": session.turn,
+    });
+    if let Some(wait) = waiting_on {
+        checkpoint[WAITING_ON] = serde_json::to_value(wait).unwrap_or(Value::Null);
+    }
+    runtime.sleep(Some(until), Vec::new(), checkpoint).await
 }
 
 impl AgentKind {
@@ -525,7 +550,7 @@ impl AgentKind {
             .await
         {
             Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
-                return park(runtime, session, None).await;
+                return park(runtime, session, None, None).await;
             }
             Err(error) => tracing::debug!(%error, "workflow: cannot clear a lost agent turn"),
             Ok(()) => {}
@@ -533,7 +558,7 @@ impl AgentKind {
         let turn = match self.sessions.submit(&session.session, &request).await {
             Ok(turn) => turn,
             Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
-                return park(runtime, session, None).await;
+                return park(runtime, session, None, None).await;
             }
             Err(error) => return Err(session_error(&error).into()),
         };
@@ -575,7 +600,7 @@ impl TaskKind for AgentKind {
         let result = match self.sessions.turn_result(&session.session, &turn).await {
             Ok(result) => result,
             Err(error) if error.code == SESSION_ACTIVE_ELSEWHERE => {
-                return park(runtime, &session, None).await;
+                return park(runtime, &session, None, None).await;
             }
             Err(error) => return Err(session_error(&error).into()),
         };
@@ -600,7 +625,11 @@ impl TaskKind for AgentKind {
             {
                 return self.resume(runtime, &step, &session).await;
             }
-            return park(runtime, &session, idle_since).await;
+            let waiting_on = match activity {
+                Activity::WaitingOnPerson(wait) => Some(wait),
+                Activity::Busy | Activity::Idle | Activity::Unknown => None,
+            };
+            return park(runtime, &session, idle_since, waiting_on).await;
         };
         let detail = json!({ "session_id": session.session, "turn_id": turn });
         match outcome {

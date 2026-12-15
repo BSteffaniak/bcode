@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bcode_workflow_models::{GraphCluster, GraphNode, RunGraph, StepKey};
+use bcode_workflow_ui_models::PersonWait;
 use bmux_arrange::{Input, Item, Options, Size};
 
 /// A node's size in world cells: wide enough for a short name and status, tall enough for a
@@ -22,6 +23,10 @@ pub struct GraphModel {
     by_key: BTreeMap<StepKey, usize>,
     /// Clusters by their producing step's key.
     clusters: BTreeMap<StepKey, GraphCluster>,
+    /// Steps blocked on a person, and what for (a run's [`TaskDetail::waiting_on`]).
+    ///
+    /// [`TaskDetail::waiting_on`]: bcode_workflow_ui_models::TaskDetail::waiting_on
+    blocked: BTreeMap<StepKey, PersonWait>,
 }
 
 impl GraphModel {
@@ -43,7 +48,22 @@ impl GraphModel {
             graph: Some(graph),
             by_key,
             clusters,
+            blocked: BTreeMap::new(),
         }
+    }
+
+    /// Mark the steps in `blocked` as blocked on a person; every other step is not. Returns
+    /// whether anything changed.
+    pub fn set_blocked(&mut self, blocked: BTreeMap<StepKey, PersonWait>) -> bool {
+        let changed = self.blocked != blocked;
+        self.blocked = blocked;
+        changed
+    }
+
+    /// What step `key` is blocked on a person for, if it is.
+    #[must_use]
+    pub fn blocked(&self, key: &StepKey) -> Option<PersonWait> {
+        self.blocked.get(key).copied()
     }
 
     /// The node keyed `key`.

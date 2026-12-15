@@ -10,15 +10,12 @@ use std::collections::BTreeMap;
 use bcode_inbox_plugin_models::{
     AttentionAction, AttentionGroup, AttentionItem, AttentionKind, AttentionRelation,
     AttentionSource, GateKind, INBOX_CONTRACT_VERSION, InboxSnapshot, WorkflowContext,
-    gate_item_id, permission_item_id, question_item_id,
+    clip_summary, gate_item_id, one_line,
 };
-use bcode_session_models::{
-    PendingToolExchangeSummary, PermissionOwner, PermissionSummary, SessionId,
-};
+use bcode_session_models::SessionId;
 use bcode_workflow_plugin_models::ui::{
     Gate, GateKind as WorkflowGateKind, RunSnapshot, RunSummary,
 };
-use serde_json::Value;
 
 use crate::error::InboxError;
 use crate::source::{InboxSource, SessionInfo};
@@ -32,25 +29,7 @@ pub const MAX_SESSION_LOOKUPS: usize = 64;
 /// Most parents walked when deciding whether a session descends from the viewer.
 pub const MAX_ANCESTOR_DEPTH: usize = 8;
 
-/// Longest one-line summary, in characters. A content preview limit; renderers clip to cells.
-pub const MAX_SUMMARY_CHARS: usize = 160;
-
-/// Argument fields that best describe a tool call, in preference order.
-const SALIENT_ARGUMENTS: [&str; 9] = [
-    "command",
-    "cmd",
-    "path",
-    "file_path",
-    "url",
-    "pattern",
-    "query",
-    "name",
-    "description",
-];
-
-/// Question payload fields that carry the question text, in preference order.
-const QUESTION_TEXT_FIELDS: [&str; 6] =
-    ["question", "title", "prompt", "message", "header", "text"];
+pub use bcode_inbox_plugin_models::MAX_SUMMARY_CHARS;
 
 /// Where a session appears in a workflow run.
 #[derive(Debug, Clone)]
@@ -152,7 +131,9 @@ pub async fn collect(
             run,
         )
         .await;
-        items.push(permission_item(permission, workflow, relation));
+        items.push(AttentionItem::from_permission(
+            permission, workflow, relation,
+        ));
     }
     for question in &questions {
         let link = links.get(&question.session_id);
@@ -164,7 +145,7 @@ pub async fn collect(
         let workflow = link.map(|link| workflow_context(&runs[link.run], Some(link)));
         let run = link.map(|link| &runs[link.run].summary);
         let relation = relate(&mut sessions, viewer, Some(question.session_id), route, run).await;
-        items.push(question_item(question, workflow, relation));
+        items.push(AttentionItem::from_question(question, workflow, relation));
     }
     for snapshot in &runs {
         let run_session = run_session(&snapshot.summary);
@@ -314,156 +295,6 @@ async fn relate(
     None
 }
 
-const fn group(relation: Option<AttentionRelation>) -> AttentionGroup {
-    if relation.is_some() {
-        AttentionGroup::Mine
-    } else {
-        AttentionGroup::Other
-    }
-}
-
-fn permission_item(
-    permission: &PermissionSummary,
-    workflow: Option<WorkflowContext>,
-    relation: Option<AttentionRelation>,
-) -> AttentionItem {
-    let arguments = serde_json::from_str::<Value>(&permission.arguments_json).ok();
-    let brief = match &permission.owner {
-        Some(PermissionOwner::Page { .. }) => {
-            let hosts = bcode_session_models::url_hosts(&permission.resources);
-            if hosts.is_empty() {
-                "page resources".to_owned()
-            } else {
-                format!("page resources from {}", hosts.join(", "))
-            }
-        }
-        None => arguments
-            .as_ref()
-            .map_or_else(|| one_line(&permission.arguments_json), argument_brief),
-    };
-    let summary = clip(&if brief.is_empty() {
-        permission.tool_name.clone()
-    } else {
-        format!("{}: {brief}", permission.tool_name)
-    });
-    let mut detail = vec![
-        format!("Tool: {}", permission.tool_name),
-        format!("Agent: {}", permission.agent_id),
-    ];
-    if let Some(source) = &permission.policy_source {
-        detail.push(format!("Policy: {source}"));
-    }
-    if let Some(reason) = &permission.policy_reason {
-        detail.push(format!("Reason: {reason}"));
-    }
-    if !permission.resources.is_empty() {
-        detail.push(format!("Resources: {}", permission.resources.join(", ")));
-    }
-    if let Some(batch) = &permission.batch {
-        detail.push(format!(
-            "Batch: call {} of {} ({})",
-            batch.call_index + 1,
-            batch.call_count,
-            batch.batch_id
-        ));
-    }
-    detail.push(format!(
-        "Remember: {}",
-        if permission.can_remember_policy {
-            "available"
-        } else {
-            "not offered by this request's policy"
-        }
-    ));
-    detail.push("Arguments:".to_owned());
-    detail.push(arguments.as_ref().map_or_else(
-        || permission.arguments_json.clone(),
-        |value| serde_json::to_string_pretty(value).unwrap_or_default(),
-    ));
-    let mut actions = vec![AttentionAction::Approve];
-    if permission.can_remember_policy {
-        actions.push(AttentionAction::ApproveAndRemember);
-    }
-    actions.extend([AttentionAction::Deny, AttentionAction::OpenSession]);
-    if workflow.is_some() {
-        actions.push(AttentionAction::OpenRun);
-    }
-    AttentionItem {
-        id: permission_item_id(&permission.permission_id),
-        kind: AttentionKind::Permission,
-        group: group(relation),
-        relation,
-        session_id: Some(permission.session_id),
-        session_name: None,
-        workflow,
-        summary,
-        detail: detail.join("\n"),
-        since_ms: None,
-        actions,
-        source: AttentionSource::Permission {
-            permission_id: permission.permission_id.clone(),
-            tool_call_id: permission.tool_call_id.clone(),
-            tool_name: permission.tool_name.clone(),
-            agent_id: permission.agent_id.clone(),
-            can_remember: permission.can_remember_policy,
-        },
-    }
-}
-
-fn question_item(
-    question: &PendingToolExchangeSummary,
-    workflow: Option<WorkflowContext>,
-    relation: Option<AttentionRelation>,
-) -> AttentionItem {
-    let request = &question.request;
-    let summary = question_text(&request.payload).map_or_else(
-        || {
-            clip(&format!(
-                "{} asks ({})",
-                request.producer_id, request.schema
-            ))
-        },
-        |text| clip(&text),
-    );
-    let detail = [
-        format!("From: {}", request.producer_id),
-        format!("Schema: {} v{}", request.schema, request.schema_version),
-        format!(
-            "Respond: open the session, or `bcode interaction respond {} --payload <file>`",
-            request.exchange_id
-        ),
-        "Request:".to_owned(),
-        serde_json::to_string_pretty(&request.payload).unwrap_or_default(),
-    ]
-    .join("\n");
-    let mut actions = vec![
-        AttentionAction::RespondInSession,
-        AttentionAction::OpenSession,
-    ];
-    if workflow.is_some() {
-        actions.push(AttentionAction::OpenRun);
-    }
-    AttentionItem {
-        id: question_item_id(&request.exchange_id),
-        kind: AttentionKind::Question,
-        group: group(relation),
-        relation,
-        session_id: Some(question.session_id),
-        session_name: None,
-        workflow,
-        summary,
-        detail,
-        since_ms: None,
-        actions,
-        source: AttentionSource::Question {
-            exchange_id: request.exchange_id.clone(),
-            producer_id: request.producer_id.clone(),
-            schema: request.schema.clone(),
-            schema_version: request.schema_version,
-        },
-    }
-}
-
 fn gate_item(
     snapshot: &RunSnapshot,
     gate: &Gate,
@@ -489,7 +320,7 @@ fn gate_item(
         one_line,
     );
     let name = &snapshot.summary.definition.name;
-    let summary = clip(&step_key.as_ref().map_or_else(
+    let summary = clip_summary(&step_key.as_ref().map_or_else(
         || format!("{name}: {asks}"),
         |step| format!("{name} › {step}: {asks}"),
     ));
@@ -526,7 +357,7 @@ fn gate_item(
     AttentionItem {
         id: gate_item_id(&run_id, gate.task.get(), &gate.key.signal, &gate.key.key),
         kind: AttentionKind::WorkflowGate,
-        group: group(relation),
+        group: AttentionGroup::of(relation),
         relation,
         session_id: run_session,
         session_name: None,
@@ -549,61 +380,6 @@ fn gate_item(
             gate: kind,
             schema: gate.schema.as_ref().map(|schema| schema.0.clone()),
         },
-    }
-}
-
-/// A short description of tool arguments: the most telling string field, else compact JSON.
-fn argument_brief(arguments: &Value) -> String {
-    if let Value::Object(fields) = arguments {
-        for name in SALIENT_ARGUMENTS {
-            if let Some(Value::String(text)) = fields.get(name)
-                && !text.trim().is_empty()
-            {
-                return one_line(text);
-            }
-        }
-        if fields.is_empty() {
-            return String::new();
-        }
-    }
-    one_line(&arguments.to_string())
-}
-
-/// The question text of an exchange payload, when it carries one in a common field.
-fn question_text(payload: &Value) -> Option<String> {
-    let text_of = |object: &serde_json::Map<String, Value>| {
-        QUESTION_TEXT_FIELDS
-            .iter()
-            .find_map(|name| match object.get(*name) {
-                Some(Value::String(text)) if !text.trim().is_empty() => Some(one_line(text)),
-                _ => None,
-            })
-    };
-    let Value::Object(object) = payload else {
-        return None;
-    };
-    text_of(object).or_else(|| {
-        let questions = object.get("questions")?.as_array()?;
-        let first = text_of(questions.first()?.as_object()?)?;
-        Some(if questions.len() > 1 {
-            format!("{first} (+{} more)", questions.len() - 1)
-        } else {
-            first
-        })
-    })
-}
-
-/// `text` on one line: whitespace runs (including newlines) become single spaces.
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// `text` limited to [`MAX_SUMMARY_CHARS`] characters, marked with an ellipsis when cut.
-fn clip(text: &str) -> String {
-    let mut chars = text.char_indices();
-    match chars.nth(MAX_SUMMARY_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
     }
 }
 

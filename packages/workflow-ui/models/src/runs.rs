@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::attention::PersonWait;
 use crate::workflow::{
     DefinitionRef, OutputRecord, RunGraph, RunId, RunStatus, Schema, SignalKey, StepKey, TaskError,
     TaskId, TaskRecord, TaskTree, Timestamp, Workflow,
@@ -28,6 +29,10 @@ pub struct RunSummary {
     /// Tasks that failed or faulted.
     #[serde(default)]
     pub failed_tasks: u32,
+    /// Agent steps blocked on a person: their session waits for a permission decision or an
+    /// answer ([`TaskDetail::waiting_on`]). Absent from older services, which read as 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocked_on_person: u32,
     /// The session that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -68,6 +73,10 @@ pub struct TaskDetail {
     /// The child session an agent step runs in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_session: Option<String>,
+    /// What the agent step's session waited on a person for when the step last looked, while
+    /// the task is live. An observation for display; it never affects the task's status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<PersonWait>,
 }
 
 impl TaskDetail {
@@ -78,8 +87,14 @@ impl TaskDetail {
             record,
             failures: Vec::new(),
             child_session: None,
+            waiting_on: None,
         }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+const fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// What a gate asks for.
@@ -164,6 +179,23 @@ impl RunSnapshot {
             .iter()
             .rev()
             .find(|task| task.record.step_key.as_ref() == Some(step_key))
+    }
+
+    /// Live tasks blocked on a person, in creation order.
+    pub fn blocked_tasks(&self) -> impl Iterator<Item = (&TaskDetail, PersonWait)> {
+        self.tasks.iter().filter_map(|task| {
+            task.waiting_on
+                .filter(|_| task.record.is_live())
+                .map(|wait| (task, wait))
+        })
+    }
+
+    /// What the task executing `step_key` waits on a person for, if anything.
+    #[must_use]
+    pub fn step_waiting_on(&self, step_key: &StepKey) -> Option<PersonWait> {
+        self.task_of_step(step_key)
+            .filter(|task| task.record.is_live())
+            .and_then(|task| task.waiting_on)
     }
 
     /// The gates of the task executing `step_key`.

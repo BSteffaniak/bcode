@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use bcode_inbox_plugin_models::{
-    AttentionAction, AttentionGroup, AttentionItem, AttentionSource, InboxSnapshot,
-};
+use bcode_inbox_plugin_models::{AttentionAction, AttentionGroup, AttentionItem, InboxSnapshot};
 use bcode_plugin_sdk::{
     StaticCliFuture, StaticCliHostAction, StaticCliOutcome, StaticCliRegistration,
 };
@@ -269,28 +267,6 @@ pub fn origin(item: &AttentionItem) -> String {
     parts.join(" · ")
 }
 
-/// The commands that act on `item`.
-fn action_hints(item: &AttentionItem) -> Vec<String> {
-    let id = &item.id;
-    item.actions
-        .iter()
-        .map(|action| match action {
-            AttentionAction::Approve => format!("bcode inbox approve {id}"),
-            AttentionAction::ApproveAndRemember => format!("bcode inbox approve {id} --remember"),
-            AttentionAction::Deny => format!("bcode inbox deny {id}"),
-            AttentionAction::Answer => format!("bcode inbox answer {id} <text>"),
-            AttentionAction::OpenSession => format!("bcode inbox open {id}"),
-            AttentionAction::OpenRun => format!("bcode inbox open {id} --run"),
-            AttentionAction::RespondInSession => match &item.source {
-                AttentionSource::Question { exchange_id, .. } => {
-                    format!("bcode interaction respond {exchange_id} --payload <file>")
-                }
-                _ => format!("bcode inbox open {id}"),
-            },
-        })
-        .collect()
-}
-
 fn render_list(snapshot: &InboxSnapshot, now_ms: u64) -> String {
     let mut out = String::new();
     if snapshot.items.is_empty() {
@@ -325,7 +301,7 @@ fn render_list(snapshot: &InboxSnapshot, now_ms: u64) -> String {
         if !origin.is_empty() {
             let _ = writeln!(out, "      {origin}");
         }
-        for hint in action_hints(item) {
+        for hint in item.commands() {
             let _ = writeln!(out, "      $ {hint}");
         }
     }
@@ -352,7 +328,7 @@ fn render_item(item: &AttentionItem, now_ms: u64) -> String {
     }
     let _ = writeln!(out, "\n{}\n", item.detail);
     let _ = writeln!(out, "Actions:");
-    for hint in action_hints(item) {
+    for hint in item.commands() {
         let _ = writeln!(out, "  $ {hint}");
     }
     out

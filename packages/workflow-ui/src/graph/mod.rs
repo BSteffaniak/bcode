@@ -204,6 +204,15 @@ impl GraphView {
         changed
     }
 
+    /// Mark the steps blocked on a person (see [`GraphModel::set_blocked`]). Returns whether
+    /// anything changed.
+    pub fn set_blocked(
+        &mut self,
+        blocked: BTreeMap<StepKey, bcode_workflow_ui_models::PersonWait>,
+    ) -> bool {
+        self.model.set_blocked(blocked)
+    }
+
     /// Clear the plane (another run or definition is about to be shown).
     pub fn clear(&mut self) {
         *self = Self::new(if self.activity.period.is_zero() {

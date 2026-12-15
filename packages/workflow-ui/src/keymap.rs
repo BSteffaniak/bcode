@@ -139,14 +139,16 @@ actions! {
     Launch => Discover, "launch", "Start a run…", ["r"];
     Edit => Discover, "edit", "Edit the definition", ["e"];
 
-    Approve => Run, "approve", "Approve the selected gate", ["a"];
-    Deny => Run, "deny", "Deny the selected gate", ["d"];
+    Approve => Run, "approve", "Approve the selected gate, or the selected step's permission", ["a"];
+    ApproveRemember => Run, "approve-remember", "Approve the selected step's permission and remember it", ["m"];
+    Deny => Run, "deny", "Deny the selected gate, or the selected step's permission", ["d"];
     ProvideInput => Run, "input", "Answer the selected gate…", ["i"];
     AbortTask => Run, "abort-task", "Abort the selected task", ["x"];
     AbortRun => Run, "abort-run", "Abort the run", ["shift+x"];
     Retry => Run, "retry", "Retry the run", ["shift+r"];
     Detach => Run, "detach", "Detach the run from its session", ["shift+d"];
     OpenSession => Run, "open-session", "Open the selected step's session", ["o"];
+    OpenInbox => Run, "open-inbox", "Open the inbox", ["shift+i"];
 
     AddStep => Author, "add-step", "Add a step", ["a"];
     RemoveStep => Author, "remove-step", "Remove the selected step", ["x", "delete"];

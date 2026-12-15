@@ -25,7 +25,23 @@ permissions, the complete arguments exactly as `bcode permission list` shows the
 wait began when the source records one, and the actions that apply.
 
 Permissions and questions do not record when they were made; workflow gates report the start of
-their run. Items are observations: one may be resolved elsewhere before you act on it, and the
+their run.
+
+### Workflow agent steps
+
+A workflow agent step whose session waits on a person appears here as that session's permission
+or question, not as a separate item: approving or answering it is what unblocks the step. The
+item carries the run, task and step (its `workflow` context, derived from the agent steps of the
+inspected active runs), its detail starts with `Workflow: <definition> (run <id>)` and
+`Step: <step>`, the list shows `workflow <definition> run <id> step <step>`, and `open --run`
+opens the run. The workflow side reports the same wait as an annotation on the step
+([blocked on a person](workflows.md#blocked-on-a-person)): the run list's `⚠N`, the graph marker,
+`blocked_on_person` in the run summary, the run card and `bcode workflows watch`/`bcode goal`
+output. Those are views of the step, not inbox items, so the attention indicator and the inbox
+summary count the request once. `/workflows` and those commands name requests with the inbox's
+ids and commands (`perm:<id>`, `bcode inbox approve <id>`), built with the same item builders
+(`AttentionItem::from_permission`/`from_question` in `bcode_inbox_plugin_models`), and decide
+permissions through the same owner call as `bcode inbox approve|deny`. Items are observations: one may be resolved elsewhere before you act on it, and the
 inbox then says so.
 
 When the workflow plugin is disabled or a run cannot be read, the inbox still lists everything

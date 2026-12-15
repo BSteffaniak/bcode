@@ -28,11 +28,15 @@
 //! with defaults within a version; removing or changing the meaning of a field, or an enum
 //! variant, bumps the version. Consumers reject versions they do not know.
 
+mod items;
+
 use std::collections::BTreeMap;
 
 use bcode_session_models::SessionId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use items::{MAX_SUMMARY_CHARS, clip_summary, one_line};
 
 /// The inbox plugin's identity.
 pub const INBOX_PLUGIN_ID: &str = "bcode.inbox";

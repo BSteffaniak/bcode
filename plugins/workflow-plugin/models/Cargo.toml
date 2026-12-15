@@ -11,6 +11,8 @@ repository  = { workspace = true }
 version     = { workspace = true }
 
 [dependencies]
+bcode_inbox_plugin_models = { workspace = true }
+bcode_session_models     = { workspace = true }
 bcode_workflow_models    = { workspace = true }
 bcode_workflow_ui_models = { workspace = true }
 serde                    = { workspace = true, features = ["derive", "std"] }

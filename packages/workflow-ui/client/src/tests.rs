@@ -44,6 +44,7 @@ impl WorkflowService for Flaky {
             ended_at: None,
             open_gates: 0,
             failed_tasks: 0,
+            blocked_on_person: 0,
             session: None,
             parent: None,
             working_directory: None,

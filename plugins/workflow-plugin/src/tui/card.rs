@@ -1,6 +1,8 @@
-//! The transcript card of a `workflow.run` result: the run, its status and its steps.
+//! The transcript card of a `workflow.run` result: the run, its status, its steps, and the
+//! steps blocked on a person with where to act on them (`/inbox`).
 
 use bcode_tui_components::tool_card::{ToolCardStyle, tool_card_header_rows};
+use bcode_workflow_ui_models::PersonWait;
 use bmux_tui::prelude::{Line, Span, Style};
 use serde_json::Value;
 
@@ -61,7 +63,11 @@ pub fn rows(payload: &Value, width: u16, style: &ToolCardStyle) -> Vec<Line> {
         .flatten()
     {
         let status = text(step, "status").unwrap_or("planned");
-        let (icon, icon_style) = glyph(status, style);
+        let (icon, icon_style) = if step.get("waiting_on").is_some() {
+            ("⚠", style.warning)
+        } else {
+            glyph(status, style)
+        };
         let depth = step
             .get("depth")
             .and_then(Value::as_u64)
@@ -89,6 +95,26 @@ pub fn rows(payload: &Value, width: u16, style: &ToolCardStyle) -> Vec<Line> {
             format!("  … {more} more steps"),
             style.muted,
         )]));
+    }
+    for blocked in payload
+        .get("blocked")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let wait = blocked
+            .get("waiting_on")
+            .cloned()
+            .and_then(|wait| serde_json::from_value::<PersonWait>(wait).ok());
+        let needs = wait.map_or("waits on a person", PersonWait::needs);
+        rows.push(Line::from_spans(vec![
+            Span::styled("  ⚠ ", style.warning),
+            Span::styled(
+                format!("{} {needs}", text(blocked, "step").unwrap_or("a step")),
+                style.warning,
+            ),
+            Span::styled(" · /inbox", style.muted),
+        ]));
     }
     if let Some(error) = text(payload, "error") {
         rows.push(Line::from_spans(vec![Span::styled(

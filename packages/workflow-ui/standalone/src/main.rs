@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use bcode_client::{BcodeClient, InstalledDaemonStart};
 use bcode_workflow_ui_cli::{Outcome, WorkflowCliHost, WorkflowsArgs};
+use bcode_workflow_ui_client::person::DaemonPersonRequests;
 use bcode_workflow_ui_client::{DaemonService, ServiceHost, ServiceHostOptions, WorkflowClient};
 use clap::Parser;
 
@@ -86,10 +87,12 @@ async fn main() -> ExitCode {
         }
     };
     let executable = installed.executable().to_path_buf();
+    let client = installed.into_client();
     let host = ServiceHost::new(
-        WorkflowClient::new(Arc::new(DaemonService::new(installed.into_client()))),
+        WorkflowClient::new(Arc::new(DaemonService::new(client.clone()))),
         ServiceHostOptions {
             keymap_overrides: keymap_overrides(),
+            person_requests: Some(Arc::new(DaemonPersonRequests::new(client))),
             ..ServiceHostOptions::current_directory()
         },
         tokio::runtime::Handle::current(),

@@ -25,12 +25,13 @@ use bcode_session_models::SessionId;
 use bcode_workflow_ui::keymap::Action;
 use bcode_workflow_ui::models::{RunId, Timestamp};
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, SessionGlance, SignalTarget,
-    StartRun,
+    AbortTarget, CatalogSnapshot, PersonRequest, RetryTarget, RunList, RunSnapshot, SessionGlance,
+    SignalTarget, StartRun,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, HostError, HostFuture, HostTask, UiOptions, WorkflowUi, WorkflowUiHost,
 };
+use bcode_workflow_ui_client::person::DaemonPersonRequests;
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
 use bmux_tui::event::{Event, EventOutcome};
 use bmux_tui::geometry::Rect;
@@ -72,6 +73,7 @@ impl PluginTuiSurfaceFactory for Factory {
                     workspace: request.repo_path.filter(|path| path.is_absolute()),
                     session: request.session_id.map(|session| session.to_string()),
                     keymap_overrides: crate::config::ui_keymap_overrides(),
+                    person_requests: Some(Arc::new(DaemonPersonRequests::default_endpoint())),
                     ..ServiceHostOptions::default()
                 },
                 runtime,
@@ -95,6 +97,8 @@ struct Pending {
     sessions: Vec<String>,
     /// Text to copy.
     copies: Vec<String>,
+    /// The inbox was asked for.
+    inbox: bool,
 }
 
 /// bcode's host, once a call has lent it.
@@ -222,6 +226,31 @@ impl WorkflowUiHost for SurfaceHost {
         self.service.session_glance(session_id)
     }
 
+    fn person_requests(&self, session_id: String) -> HostFuture<Vec<PersonRequest>> {
+        self.service.person_requests(session_id)
+    }
+
+    fn resolve_permission(
+        &self,
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+    ) -> HostFuture<bool> {
+        self.service
+            .resolve_permission(permission_id, approved, remember)
+    }
+
+    /// bcode opens the inbox through the inbox plugin's own command, as `/inbox` does. When
+    /// the inbox plugin is disabled, bcode reports that the command is unavailable.
+    fn open_inbox(&self) -> HostFuture<()> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .inbox = true;
+        self.request_redraw();
+        Box::pin(async { Ok(()) })
+    }
+
     /// bcode opens the session in its chat view in place of the surface.
     fn open_session(&self, session_id: String) -> HostFuture<()> {
         let valid = session_id.parse::<SessionId>().is_ok();
@@ -281,6 +310,16 @@ impl WorkflowUiHost for SurfaceHost {
     }
 }
 
+/// What opens the inbox: the inbox plugin's own open command, as `/inbox` and `alt+i` run it.
+#[must_use]
+pub fn open_inbox_action() -> PluginTuiAction {
+    PluginTuiAction::InvokePluginCommand {
+        plugin_id: bcode_inbox_plugin_models::INBOX_PLUGIN_ID.to_owned(),
+        command_id: bcode_inbox_plugin_models::INBOX_OPEN_COMMAND.to_owned(),
+        arguments: None,
+    }
+}
+
 /// The `/workflows` surface: [`WorkflowUi`] over a [`SurfaceHost`].
 pub struct WorkflowSurface {
     host: Arc<SurfaceHost>,
@@ -316,8 +355,8 @@ impl WorkflowSurface {
         &self.ui
     }
 
-    /// What the UI asked of bcode since the last call: open a session, or nothing. Copies run
-    /// through `host` at once.
+    /// What the UI asked of bcode since the last call: open the inbox or a session, or
+    /// nothing. Copies run through `host` at once.
     fn settle(&self, host: &dyn PluginTuiHost) -> Option<PluginTuiAction> {
         self.host.retain(host);
         let pending = self.host.take_pending();
@@ -325,6 +364,9 @@ impl WorkflowSurface {
             if let Err(error) = host.copy_text(text) {
                 tracing::debug!(%error, "workflow: clipboard unavailable");
             }
+        }
+        if pending.inbox {
+            return Some(open_inbox_action());
         }
         pending
             .sessions

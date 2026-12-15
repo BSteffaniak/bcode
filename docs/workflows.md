@@ -215,6 +215,41 @@ unavailable provider or a stalled provider stream as `transient` (`agent_provide
 (`agent_failed`). An answer that is not the requested JSON fails it with
 `agent_output_invalid`.
 
+#### Blocked on a person
+
+An agent's session may stop to wait for a person: a tool call waits for a permission decision,
+or the agent asked a question or opened a form. The step reports this while it lasts: each poll
+of its turn records what the session waits for (`permission` or `input`), and the next poll that
+finds no such wait clears it. This is an observation only. The step keeps polling as for any
+running turn, its task status does not change (it stays `sleeping` between polls), and nothing
+about how the run continues depends on it. It shows within a poll (at most five seconds) of the
+wait starting and ending, and only while the step's task is live.
+
+Where it shows:
+
+* the run's summary counts the blocked steps (`blocked_on_person`, also in `bcode workflows
+  inspect --json` and the run list), and each task detail carries `waiting_on`;
+* `/workflows`: the run list shows `⚠N` beside the gates badge `◐N`, the graph marks the
+  step `⚠` and says what it needs ("needs approval", "needs an answer"), and the run overview
+  lists the blocked steps;
+* the transcript's run card of a `workflow.run` result lists each blocked step, e.g.
+  `⚠ work/implement needs approval · /inbox`;
+* `bcode workflows watch`, `run --wait` and `bcode goal` print when a step becomes blocked,
+  with the exact commands that resolve each request, and when it continues:
+
+  ```text
+  ⚠ work/implement needs approval: workflow.spawn: review the change
+    $ bcode inbox approve perm:perm-3f2…
+    $ bcode inbox approve perm:perm-3f2… --remember
+    $ bcode inbox deny perm:perm-3f2…
+    $ bcode inbox open perm:perm-3f2…
+  work/implement continues: nothing waits on a person any more
+  ```
+
+* the inbox lists the request itself (the permission or question, not the step), with the run
+  and step it belongs to; see [Inbox](inbox.md). The TUI's attention indicator counts that one
+  item, so a blocked step is never counted twice.
+
 ### `script` (provided by plugins)
 
 Runs a script: `runtime` (`js` or `lua`) and `entry`, the script's file name beside the
@@ -599,6 +634,14 @@ the workflows of recent runs and recent run ids. It has three areas, switched wi
   what the session is doing and its latest messages, refreshed while the tab is open. `o`
   opens the selected agent step's session in bcode's chat view; leaving the chat with bcode's
   exit key (`ctrl+d` by default) returns to `/workflows` where you left it.
+  A step [blocked on a person](#blocked-on-a-person) is marked `⚠` on the graph and counted
+  `⚠N` in the run list. Selecting it lists what its session waits for, read every two seconds
+  while it stays selected and blocked, with an action for each request: **Approve**,
+  **Approve and remember** (when the request's policy offers it) and **Deny** for a
+  permission, **Answer in its session** for a question or form, and **Open the inbox**. With no
+  gate on the step, `a` approves its first pending permission, `m` approves and remembers it
+  and `d` denies it; `I` opens the inbox. Decisions go to the permission's owner exactly as
+  `bcode inbox approve|deny` sends them; questions are answered in their session.
 * **Author:** the same graph as an editor; `ctrl+s` saves the definition.
 
 `y` copies the selection's id. `esc` clears the search or moves focus back to the list;
@@ -612,7 +655,8 @@ space = ""                                  # unbind
 ```
 
 When an agent starts a run with `workflow.run`, the transcript shows a card of the run: its
-status and each step's status.
+status, each step's status and the steps blocked on a person, as they were when the tool
+returned.
 
 ### The standalone app: `bcode-workflows`
 

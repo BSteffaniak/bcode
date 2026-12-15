@@ -16,6 +16,7 @@ use bcode_session_models::{
     SessionHistoryQuery, SessionId, SessionOrigin, SessionSpawnRequest, TurnAdmission,
     TurnAdmissionMetadata, TurnExecutionOptions, TurnOrigin, TurnStructuredOutputRequest,
 };
+use bcode_workflow_ui_models::PersonWait;
 use serde_json::Value;
 
 /// The producer namespace of turns and sessions the `agent` step starts.
@@ -238,13 +239,38 @@ pub trait AgentSessions: Send + Sync {
 /// A session's activity as this daemon sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
-    /// Work runs, is queued, or waits on a person.
+    /// Work runs or is queued.
     Busy,
+    /// A turn waits on a person: for a permission decision, or for an answer. The session
+    /// has work, as with [`Self::Busy`]; the step only reports the wait.
+    WaitingOnPerson(PersonWait),
     /// This daemon schedules the session and it has no work.
     Idle,
     /// This daemon does not schedule the session: another daemon may own it, or nothing has
     /// recovered it yet.
     Unknown,
+}
+
+/// A session's activity from its observed activity states. A wait on a person wins over
+/// running work, so the wait is reported while it lasts.
+#[must_use]
+pub fn activity_of(states: &[SessionActivityState]) -> Activity {
+    if states.contains(&SessionActivityState::PermissionWait) {
+        Activity::WaitingOnPerson(PersonWait::Permission)
+    } else if states.contains(&SessionActivityState::InputWait) {
+        Activity::WaitingOnPerson(PersonWait::Input)
+    } else if states.iter().any(|state| {
+        matches!(
+            state,
+            SessionActivityState::Running | SessionActivityState::Queued
+        )
+    }) {
+        Activity::Busy
+    } else if states.is_empty() || states.contains(&SessionActivityState::Unknown) {
+        Activity::Unknown
+    } else {
+        Activity::Idle
+    }
 }
 
 /// The failure code of an operation on a session another live daemon owns.
@@ -558,24 +584,7 @@ where
             )
             .await
             .map_err(failure)?;
-        let states = &page.own.states;
-        Ok(
-            if states.iter().any(|state| {
-                matches!(
-                    state,
-                    SessionActivityState::Running
-                        | SessionActivityState::Queued
-                        | SessionActivityState::PermissionWait
-                        | SessionActivityState::InputWait
-                )
-            }) {
-                Activity::Busy
-            } else if states.is_empty() || states.contains(&SessionActivityState::Unknown) {
-                Activity::Unknown
-            } else {
-                Activity::Idle
-            },
-        )
+        Ok(activity_of(&page.own.states))
     }
 
     async fn cancel(

@@ -1072,7 +1072,8 @@ fn run_result(snapshot: &RunSnapshot) -> Value {
     result
 }
 
-/// What the transcript card of a run shows: the run, its status and its steps in plan order.
+/// What the transcript card of a run shows: the run, its status, its steps in plan order and
+/// the steps blocked on a person (`blocked`, each with `waiting_on`).
 fn run_card(snapshot: &RunSnapshot) -> Value {
     let nodes: Vec<Value> = snapshot
         .graph
@@ -1080,12 +1081,29 @@ fn run_card(snapshot: &RunSnapshot) -> Value {
         .iter()
         .take(MAX_RESULT_STEPS)
         .map(|node| {
-            json!({
+            let mut step = json!({
                 "step": node.step_key.as_str(),
                 "label": node.label,
                 "kind": node.kind,
                 "status": node.status,
                 "depth": node.step_key.as_str().matches('/').count(),
+            });
+            if let Some(wait) = snapshot.step_waiting_on(&node.step_key) {
+                step["waiting_on"] = json!(wait);
+            }
+            step
+        })
+        .collect();
+    let blocked: Vec<Value> = snapshot
+        .blocked_tasks()
+        .map(|(task, wait)| {
+            json!({
+                "step": task
+                    .record
+                    .step_key
+                    .as_ref()
+                    .map_or_else(|| task.record.id.to_string(), ToString::to_string),
+                "waiting_on": wait,
             })
         })
         .collect();
@@ -1093,6 +1111,7 @@ fn run_card(snapshot: &RunSnapshot) -> Value {
         "run": snapshot.summary.run_id,
         "workflow": snapshot.summary.definition.name,
         "status": snapshot.summary.status.as_str(),
+        "blocked": blocked,
         "steps": nodes,
         "more_steps": snapshot.graph.nodes.len().saturating_sub(MAX_RESULT_STEPS),
         "error": snapshot.error.as_ref().map(|error| error.message.clone()),

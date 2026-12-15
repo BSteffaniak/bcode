@@ -2,8 +2,9 @@
 //!
 //! The UI reaches everything outside its own state through [`WorkflowUiHost`]: the catalog,
 //! the run list and one run's live view (as [`Feed`]s), control actions, opening child
-//! sessions, saving edited definitions, the theme and keymap, the clipboard, URLs, spawning
-//! work and redraw requests. Three hosts implement it: the `/workflows` plugin surface, the
+//! sessions, the requests a blocked agent step waits on (and deciding its permissions through
+//! their owner), opening the inbox, saving edited definitions, the theme and keymap, the
+//! clipboard, URLs, spawning work and redraw requests. Three hosts implement it: the `/workflows` plugin surface, the
 //! in-process `bcode workflows` command and the standalone `bcode-workflows` binary.
 //!
 //! # Feeds
@@ -26,8 +27,8 @@ use std::sync::Arc;
 
 use bcode_workflow_models::{RunId, SignalDelivery, Timestamp, Workflow};
 use bcode_workflow_ui_models::{
-    AbortTarget, CatalogSnapshot, FeedState, RetryTarget, RunList, RunSnapshot, SessionGlance,
-    SignalTarget, StartRun,
+    AbortTarget, CatalogSnapshot, FeedState, PersonRequest, RetryTarget, RunList, RunSnapshot,
+    SessionGlance, SignalTarget, StartRun,
 };
 use bmux_tui_components::theme::ComponentTheme;
 use tokio::sync::mpsc;
@@ -188,6 +189,44 @@ pub trait WorkflowUiHost: Send + Sync {
             Err(HostError::rejected(format!(
                 "this host cannot read session {session_id}"
             )))
+        })
+    }
+
+    /// The requests a blocked agent step's session waits on a person for (its pending
+    /// permissions and questions), as the inbox names them. Hosts that cannot read them
+    /// reject it, and the inspector offers the session instead.
+    fn person_requests(&self, session_id: String) -> HostFuture<Vec<PersonRequest>> {
+        Box::pin(async move {
+            Err(HostError::rejected(format!(
+                "this host cannot read the requests of session {session_id}"
+            )))
+        })
+    }
+
+    /// Decide a pending permission through its owner: approve (`remember` asks the owner to
+    /// remember the decision) or deny. Returns whether this call resolved it; `false` when it
+    /// was no longer pending. Hosts that cannot reach permission owners reject it.
+    fn resolve_permission(
+        &self,
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+    ) -> HostFuture<bool> {
+        let _ = (approved, remember);
+        Box::pin(async move {
+            Err(HostError::rejected(format!(
+                "this host cannot decide permissions; run `bcode inbox` to decide \
+                 {permission_id}"
+            )))
+        })
+    }
+
+    /// Open the inbox, however this host shows it.
+    fn open_inbox(&self) -> HostFuture<()> {
+        Box::pin(async {
+            Err(HostError::rejected(
+                "this host cannot open the inbox; run `bcode inbox`",
+            ))
         })
     }
 

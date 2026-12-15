@@ -246,6 +246,7 @@ async fn snapshot(engine: &Engine, run: &RunId) -> RunSnapshot {
             ended_at: record.ended_at,
             open_gates: 0,
             failed_tasks: 0,
+            blocked_on_person: 0,
             session: record.session.clone(),
             parent: None,
             working_directory: record.working_directory,

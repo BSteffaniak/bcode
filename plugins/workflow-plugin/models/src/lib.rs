@@ -25,6 +25,11 @@
 //! Payload types come from `bcode_workflow_models` (durable records and definitions) and
 //! `bcode_workflow_ui_models` (snapshots and control targets), re-exported as [`workflow`] and
 //! [`ui`].
+//!
+//! [`person`] converts a blocked agent step's pending permissions and questions into the
+//! [`ui::PersonRequest`]s that clients show, named as the inbox names them.
+
+pub mod person;
 
 use std::path::PathBuf;
 

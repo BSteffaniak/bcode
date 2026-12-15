@@ -134,6 +134,7 @@ const fn hint_label(action: Action) -> &'static str {
         Action::Launch => "run…",
         Action::Edit | Action::EditStep => "edit",
         Action::Approve => "approve",
+        Action::OpenInbox => "inbox",
         Action::Deny => "deny",
         Action::AbortRun => "abort run",
         Action::AddStep => "add",
@@ -165,7 +166,20 @@ fn hinted(ui: &WorkflowUi) -> Vec<Action> {
     }
     actions.extend(match ui.area {
         Area::Discover => vec![Action::Launch, Action::Edit],
-        Area::Runs => vec![Action::Approve, Action::Deny, Action::AbortRun],
+        Area::Runs => {
+            let blocked = ui
+                .runs
+                .open
+                .as_ref()
+                .and_then(|open| open.live.snapshot())
+                .is_some_and(|snapshot| snapshot.summary.blocked_on_person > 0);
+            let mut actions = vec![Action::Approve, Action::Deny];
+            if blocked {
+                actions.push(Action::OpenInbox);
+            }
+            actions.push(Action::AbortRun);
+            actions
+        }
         Area::Author => vec![
             Action::AddStep,
             Action::RemoveStep,
@@ -391,6 +405,12 @@ fn run_item(ui: &WorkflowUi, index: usize, run: &RunSummary, now: Timestamp) -> 
     if run.open_gates > 0 {
         spans.push(Span::styled(
             format!(" ◐{}", run.open_gates),
+            styles.warning(),
+        ));
+    }
+    if run.blocked_on_person > 0 {
+        spans.push(Span::styled(
+            format!(" ⚠{}", run.blocked_on_person),
             styles.warning(),
         ));
     }

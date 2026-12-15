@@ -96,6 +96,13 @@ impl Styles {
         style.fg.or(self.theme.text.fg).unwrap_or(Color::Default)
     }
 
+    /// The ink of a step blocked on a person: the warning colour at full strength, so it
+    /// stands out from a sleeping step's dimmer warning.
+    #[must_use]
+    pub fn blocked_ink(&self) -> Color {
+        self.fg(self.theme.warning)
+    }
+
     /// The ink of a node status: running in the info colour, waiting and sleeping in the
     /// warning colour (sleeping dimmer), failures in the error colour (aborted and orphaned
     /// dimmer), completed in the success colour, and what has not run yet muted.

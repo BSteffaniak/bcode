@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_workflow_ui_cli::{Outcome, WorkflowCliHost, WorkflowsArgs, WorkflowsCommand};
+use bcode_workflow_ui_client::person::DaemonPersonRequests;
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
 use clap::{CommandFactory, FromArgMatches};
 
@@ -30,6 +31,7 @@ fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
             WorkflowClient::daemon(),
             ServiceHostOptions {
                 keymap_overrides: crate::config::ui_keymap_overrides(),
+                person_requests: Some(Arc::new(DaemonPersonRequests::default_endpoint())),
                 ..ServiceHostOptions::current_directory()
             },
             tokio::runtime::Handle::current(),

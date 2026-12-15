@@ -13,7 +13,7 @@ use bcode_workflow_plugin_models::{
     ValidateRequest, WatchRunRequest,
 };
 use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
-use bcode_workflow_ui_models::{AbortTarget, RunSnapshot, SignalTarget, TaskTarget};
+use bcode_workflow_ui_models::{AbortTarget, PersonWait, RunSnapshot, SignalTarget, TaskTarget};
 use serde_json::{Value, json};
 
 use crate::agent::sessions::{
@@ -158,6 +158,8 @@ struct FakeSessions {
     elsewhere: AtomicBool,
     /// How the first turn ends instead of completing: `(reason, message)`.
     first_turn_fails: Mutex<Option<(String, String)>>,
+    /// The sessions wait on a person for this.
+    waiting_on: Mutex<Option<PersonWait>>,
     state: Mutex<FakeState>,
 }
 
@@ -291,6 +293,13 @@ impl AgentSessions for FakeSessions {
     }
 
     async fn activity(&self, _session: &str) -> Result<Activity, SessionError> {
+        let waiting = *self
+            .waiting_on
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(wait) = waiting {
+            return Ok(Activity::WaitingOnPerson(wait));
+        }
         Ok(if self.unscheduled.load(Ordering::SeqCst) {
             Activity::Unknown
         } else if self.lose_first_turn.load(Ordering::SeqCst) {
@@ -1399,3 +1408,72 @@ mod completion;
 #[cfg(feature = "tui")]
 mod surface;
 mod tools;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_step_waiting_on_a_person_is_reported_until_the_wait_ends() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    *fixture.sessions.waiting_on.lock().unwrap() = Some(PersonWait::Permission);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let run = client
+        .start(&fixture.start("review"))
+        .await
+        .expect("start")
+        .run_id;
+    let blocked = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.blocked_on_person == 1
+    })
+    .await;
+    let task = blocked
+        .tasks
+        .iter()
+        .find(|task| {
+            task.record
+                .step_key
+                .as_ref()
+                .is_some_and(|key| key.as_str() == "review")
+        })
+        .expect("the agent task");
+    assert_eq!(task.waiting_on, Some(PersonWait::Permission));
+    assert_eq!(
+        task.record.status(),
+        bcode_workflow::models::TaskStatus::Sleeping,
+        "the task's status is unchanged: it polls as for any running turn"
+    );
+    assert_eq!(blocked.summary.status, RunStatus::Active);
+    let listed = client
+        .list_runs(&bcode_workflow_plugin_models::ListRunsRequest::default())
+        .await
+        .expect("list");
+    assert_eq!(
+        listed
+            .list
+            .runs
+            .iter()
+            .find(|summary| summary.run_id == run)
+            .map(|summary| summary.blocked_on_person),
+        Some(1),
+        "the run list counts it"
+    );
+
+    // The wait ends: the annotation clears at the next poll, then the turn finishes.
+    *fixture.sessions.waiting_on.lock().unwrap() = None;
+    let cleared = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.blocked_on_person == 0
+    })
+    .await;
+    assert!(cleared.tasks.iter().all(|task| task.waiting_on.is_none()));
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let done = watch_until(&client, &run, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        done.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        done.error
+    );
+    assert_eq!(done.summary.blocked_on_person, 0);
+}

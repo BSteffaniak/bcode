@@ -9,7 +9,10 @@ use bcode_workflow_ui::models::{
     TriggerHealth, has_errors,
 };
 use bcode_workflow_ui::ui_models::FeedState;
-use bcode_workflow_ui::ui_models::{AbortTarget, RunSnapshot, SignalTarget, StartRun, TaskTarget};
+use bcode_workflow_ui::ui_models::{
+    AbortTarget, BlockedChange, BlockedSteps, RunSnapshot, SignalTarget, StartRun, TaskTarget,
+    blocked_lines, unblocked_line,
+};
 use bcode_workflow_ui::{Feed, FeedEvent, HostError, RunOptions, UiOptions, WorkflowUiHost};
 use serde_json::Value;
 
@@ -144,14 +147,58 @@ fn print_snapshot(out: &mut (dyn Write + Send), snapshot: &RunSnapshot) -> Resul
             ),
         )?;
     }
+    for (task, wait) in snapshot.blocked_tasks() {
+        line(
+            out,
+            &format!(
+                "  blocked {} {} (run `bcode inbox`)",
+                task.record
+                    .step_key
+                    .as_ref()
+                    .map_or_else(|| task.record.id.to_string(), ToString::to_string),
+                wait.needs()
+            ),
+        )?;
+    }
     if let Some(error) = &snapshot.error {
         line(out, &format!("  error {}: {}", error.code, error.message))?;
     }
     Ok(())
 }
 
+/// Report steps that became blocked on a person (with the exact commands that resolve what
+/// they wait on, read through `host`) and steps that no longer are, to `err`.
+async fn report_blocked(
+    host: &dyn WorkflowUiHost,
+    blocked: &mut BlockedSteps,
+    snapshot: &RunSnapshot,
+    err: &mut (dyn Write + Send),
+) -> Result<()> {
+    for change in blocked.update(snapshot) {
+        match change {
+            BlockedChange::Blocked {
+                step,
+                wait,
+                session,
+                ..
+            } => {
+                let requests = match session {
+                    Some(session) => host.person_requests(session).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                for text in blocked_lines(&step, wait, &requests) {
+                    line(err, &text)?;
+                }
+            }
+            BlockedChange::Unblocked { step, .. } => line(err, &unblocked_line(&step))?,
+        }
+    }
+    Ok(())
+}
+
 /// Follow `run` until it ends: print node status changes to `err` (unless `quiet`), and the
-/// final state to `out`.
+/// final state to `out`. A step blocked on a person is reported with the commands that
+/// resolve it, and again when it continues.
 async fn follow(
     host: &dyn WorkflowUiHost,
     run: RunId,
@@ -165,6 +212,7 @@ async fn follow(
         .subscribe_run(run.clone())
         .map_err(|error| host_failure("watch", &error))?;
     let mut seen: BTreeMap<StepKey, NodeStatus> = BTreeMap::new();
+    let mut blocked = BlockedSteps::default();
     loop {
         let snapshot = next_snapshot(&mut feed, &format!("run {run}")).await?;
         if stream_json {
@@ -175,6 +223,7 @@ async fn follow(
                     line(err, &format!("{} {}", node.step_key, node.status.as_str()))?;
                 }
             }
+            report_blocked(host, &mut blocked, &snapshot, err).await?;
         }
         if let Some(outcome) = run_outcome(snapshot.summary.status) {
             if !stream_json {

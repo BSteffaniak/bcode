@@ -155,3 +155,60 @@ fn memos_are_read_per_attempt() {
     record.attempt = 1;
     assert_eq!(memoed_session(&record), None);
 }
+
+#[test]
+fn the_blocked_annotation_is_read_only_from_live_agent_checkpoints() {
+    use bcode_workflow::models::TaskRecord;
+    use bcode_workflow_ui_models::PersonWait;
+
+    let record = |kind: &str, state: serde_json::Value| -> TaskRecord {
+        serde_json::from_value(serde_json::json!({
+            "run_id": "run-1",
+            "id": 2,
+            "kind": kind,
+            "version": 1,
+            "input": null,
+            "state": state,
+            "created_at": 0,
+            "revision": 1,
+        }))
+        .expect("a record")
+    };
+    let sleeping = |checkpoint: serde_json::Value| serde_json::json!({ "status": "sleeping", "checkpoint": checkpoint });
+    let agent = bcode_workflow::steps::AGENT_KIND;
+    assert_eq!(
+        super::waiting_on(&record(
+            agent,
+            sleeping(serde_json::json!({ "waiting_on": "permission" }))
+        )),
+        Some(PersonWait::Permission)
+    );
+    assert_eq!(
+        super::waiting_on(&record(agent, sleeping(serde_json::json!({ "polls": 2 })))),
+        None,
+        "checkpoints written before the annotation existed"
+    );
+    assert_eq!(
+        super::waiting_on(&record(
+            agent,
+            sleeping(serde_json::json!({ "waiting_on": "a_future_kind" }))
+        )),
+        None,
+        "an unknown value is not guessed"
+    );
+    assert_eq!(
+        super::waiting_on(&record(
+            "wait",
+            sleeping(serde_json::json!({ "waiting_on": "input" }))
+        )),
+        None,
+        "only agent steps report it"
+    );
+    assert_eq!(
+        super::sessions::activity_of(&[
+            bcode_session_models::SessionActivityState::Running,
+            bcode_session_models::SessionActivityState::InputWait,
+        ]),
+        super::sessions::Activity::WaitingOnPerson(PersonWait::Input)
+    );
+}

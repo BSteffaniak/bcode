@@ -5,15 +5,15 @@
 
 use bcode_workflow_models::{RunId, RunStatus, Schema, StepKey, TaskOutcome, TaskState, Timestamp};
 use bcode_workflow_ui_models::{
-    AbortTarget, GateKind, RetryTarget, RunSnapshot, SessionRole, SignalTarget, TaskDetail,
-    TaskTarget,
+    AbortTarget, GateKind, PersonRequestKind, RetryTarget, RunSnapshot, SessionRole, SignalTarget,
+    TaskDetail, TaskTarget,
 };
 use bmux_tui::style::{Modifier, Style};
 use bmux_tui::text::{Line, Span};
 use serde_json::Value;
 
 use crate::graph::Selection;
-use crate::state::{Area, Author, Catalog, Glance, Runs};
+use crate::state::{Area, Author, Catalog, Glance, Requests, Runs};
 use crate::styles::{Styles, readiness_glyph, run_glyph, status_glyph};
 
 /// Rows of a JSON value shown at most, so a huge value cannot stall a frame.
@@ -36,6 +36,19 @@ pub enum RowAction {
     Detach(RunId),
     /// Open a child session.
     OpenSession(String),
+    /// Decide a blocked step's pending permission through its owner.
+    Decide {
+        /// The permission.
+        permission_id: String,
+        /// What it asks, for the message.
+        summary: String,
+        /// Approve (or deny).
+        approved: bool,
+        /// Ask the owner to remember the approval.
+        remember: bool,
+    },
+    /// Open the inbox.
+    OpenInbox,
     /// Copy text.
     Copy(String),
     /// Open the launch form for the selected catalog entry.
@@ -353,6 +366,9 @@ fn runs(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
         3 => signals(snapshot, selection.as_ref().map(Selection::key), b),
         SESSION_TAB => match task.and_then(|task| task.child_session.clone()) {
             Some(session) => {
+                if let Some(task) = task {
+                    person_rows(&context.runs.requests, task, &session, b);
+                }
                 b.field("session", session.clone());
                 b.action("Open the session", RowAction::OpenSession(session.clone()));
                 b.action("Copy the session id", RowAction::Copy(session.clone()));
@@ -363,6 +379,61 @@ fn runs(context: &InspectorContext<'_>, b: &mut Builder<'_>) {
         },
         _ => lineage(open, snapshot, node.map(|n| &n.step_key), b),
     }
+}
+
+/// What a blocked agent step waits on a person for and how to act on it: its pending
+/// permissions (approve, approve and remember, deny), its questions (answered in the session)
+/// and the inbox. Nothing when the step is not blocked.
+fn person_rows(requests: &Requests, task: &TaskDetail, session: &str, b: &mut Builder<'_>) {
+    let Some(wait) = task.waiting_on.filter(|_| task.record.is_live()) else {
+        return;
+    };
+    b.line(Line::from_spans(vec![Span::styled(
+        format!("⚠ {} · blocked on a person", wait.needs()),
+        b.styles.warning().add_modifier(Modifier::BOLD),
+    )]));
+    let latest = requests
+        .latest
+        .as_ref()
+        .filter(|_| requests.session.as_deref() == Some(session));
+    match latest {
+        None => b.muted("Reading what it waits for…"),
+        Some(Err(error)) => b.muted(format!(
+            "Its requests cannot be read here ({error}); open its session or the inbox."
+        )),
+        Some(Ok(list)) if list.is_empty() => {
+            b.muted("Nothing is pending any more; the step continues at its next poll.");
+        }
+        Some(Ok(list)) => {
+            for request in list {
+                b.line(Line::from_spans(vec![
+                    Span::styled(format!("{} ", request.id), b.styles.muted()),
+                    Span::styled(request.summary.clone(), b.styles.text()),
+                ]));
+                match request.kind {
+                    PersonRequestKind::Permission => {
+                        let decide = |approved, remember| RowAction::Decide {
+                            permission_id: request.source_id.clone(),
+                            summary: request.summary.clone(),
+                            approved,
+                            remember,
+                        };
+                        b.action("Approve", decide(true, false));
+                        if request.can_remember {
+                            b.action("Approve and remember", decide(true, true));
+                        }
+                        b.action("Deny", decide(false, false));
+                    }
+                    PersonRequestKind::Question => b.action(
+                        "Answer in its session",
+                        RowAction::OpenSession(request.session_id.clone()),
+                    ),
+                }
+            }
+        }
+    }
+    b.action("Open the inbox", RowAction::OpenInbox);
+    b.blank();
 }
 
 /// The latest glance at `session`: its activity and latest messages, oldest first.
@@ -468,6 +539,27 @@ fn run_overview(context: &InspectorContext<'_>, snapshot: &RunSnapshot, b: &mut 
         b.field("session", session.clone());
     }
     b.field("open gates", summary.open_gates.to_string());
+    if summary.blocked_on_person > 0 {
+        b.line(Line::from_spans(vec![
+            Span::styled("blocked on a person: ", b.styles.muted()),
+            Span::styled(
+                format!("⚠ {}", summary.blocked_on_person),
+                b.styles.warning(),
+            ),
+        ]));
+        for (task, wait) in snapshot.blocked_tasks() {
+            let step = task
+                .record
+                .step_key
+                .as_ref()
+                .map_or_else(|| task.record.id.to_string(), ToString::to_string);
+            b.line(Line::from_spans(vec![
+                Span::styled(format!("  {step} "), b.styles.text()),
+                Span::styled(wait.needs(), b.styles.warning()),
+            ]));
+        }
+        b.action("Open the inbox", RowAction::OpenInbox);
+    }
     b.blank();
     if summary.status == RunStatus::Active {
         b.action(
@@ -525,6 +617,11 @@ fn node_overview(
         b.field("open gates", gates.to_string());
     }
     b.blank();
+    if let Some((task, session)) =
+        task.and_then(|task| Some((task, task.child_session.as_deref()?)))
+    {
+        person_rows(&context.runs.requests, task, session, b);
+    }
     if let Some(task) = task.filter(|task| task.record.is_live()) {
         b.action(
             "Abort this task",

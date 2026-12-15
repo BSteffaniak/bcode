@@ -846,3 +846,102 @@ async fn the_session_tab_glances_at_the_agent_session_while_it_shows() {
     }
     assert_eq!(glances(&host), 2);
 }
+
+#[tokio::test]
+async fn a_step_blocked_on_a_person_is_marked_and_its_permission_decided_from_the_ui() {
+    use bcode_workflow_ui::ui_models::{PersonRequest, PersonRequestKind, PersonWait};
+
+    let host = EngineHost::new(vec![release()]);
+    host.sessions
+        .lock()
+        .unwrap()
+        .insert("build".into(), "session-1".into());
+    host.blocked
+        .lock()
+        .unwrap()
+        .insert("build".into(), PersonWait::Permission);
+    let permission = |id: &str, summary: &str| PersonRequest {
+        id: format!("perm:{id}"),
+        source_id: id.into(),
+        kind: PersonRequestKind::Permission,
+        session_id: "session-1".into(),
+        summary: summary.into(),
+        can_remember: true,
+        commands: Vec::new(),
+    };
+    *host.requests.lock().unwrap() = vec![
+        permission("perm-1", "workflow.spawn: review"),
+        permission("perm-2", "shell: cargo test"),
+    ];
+    let mut ui = ui(&host);
+    host.submit("release", json!([1])).await;
+    host.settle().await;
+    ui.set_area(Area::Runs, Instant::now());
+    settle_ui(&mut ui, Instant::now()).await;
+    host.publish().await;
+    settle_ui(&mut ui, Instant::now()).await;
+
+    // The run list counts it beside the gates, and the node says what it needs.
+    render(&mut ui, WIDE);
+    let (buffer, _) = render(&mut ui, WIDE);
+    let screen = text(&buffer);
+    assert!(screen.contains("release ⚠1"), "{screen}");
+    assert!(screen.contains("⚠ build"), "{screen}");
+
+    // Selecting it reads its requests and offers their decisions.
+    let build = item_of(&ui, "build");
+    let (_, hits) = render(&mut ui, WIDE);
+    click(
+        &mut ui,
+        center(item_regions(&hits, "workflows.run")[&build]),
+    );
+    for _ in 0..3 {
+        settle_ui(&mut ui, Instant::now()).await;
+    }
+    assert!(host.calls().contains(&Call::Requests("session-1".into())));
+    let (buffer, _) = render(&mut ui, WIDE);
+    let screen = text(&buffer);
+    assert!(screen.contains("blocked on a person"), "{screen}");
+    assert!(screen.contains("workflow.spawn: review"), "{screen}");
+    assert!(screen.contains("▸ Approve and remember"), "{screen}");
+    assert!(screen.contains("▸ Open the inbox"), "{screen}");
+
+    // `a` approves the first pending permission through the host, `m` remembers, `d` denies.
+    key(&mut ui, "a");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(
+        host.calls().contains(&Call::Decide {
+            permission_id: "perm-1".into(),
+            approved: true,
+            remember: false,
+        }),
+        "{:?}",
+        host.calls()
+    );
+    for _ in 0..3 {
+        settle_ui(&mut ui, Instant::now()).await;
+    }
+    key(&mut ui, "d");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(
+        host.calls().contains(&Call::Decide {
+            permission_id: "perm-2".into(),
+            approved: false,
+            remember: false,
+        }),
+        "{:?}",
+        host.calls()
+    );
+    key(&mut ui, "shift+i");
+    settle_ui(&mut ui, Instant::now()).await;
+    assert!(host.calls().contains(&Call::OpenInbox));
+
+    // When the wait ends, the marker and the count go.
+    host.blocked.lock().unwrap().clear();
+    host.publish().await;
+    settle_ui(&mut ui, Instant::now()).await;
+    let (buffer, _) = render(&mut ui, WIDE);
+    let screen = text(&buffer);
+    assert!(!screen.contains("⚠ build"), "{screen}");
+    assert!(!screen.contains("⚠1"), "{screen}");
+}

@@ -328,7 +328,12 @@ impl WorkflowUi {
                 && let Some(snapshot) = open.live.snapshot()
             {
                 let graph = snapshot.graph.clone();
+                let blocked = snapshot
+                    .blocked_tasks()
+                    .filter_map(|(task, wait)| Some((task.record.step_key.clone()?, wait)))
+                    .collect();
                 open.graph.set_graph(graph, now);
+                open.graph.set_blocked(blocked);
             }
         }
         while let Ok(completion) = self.completions.1.try_recv() {
@@ -336,6 +341,7 @@ impl WorkflowUi {
             changed = true;
         }
         self.refresh_glance();
+        self.refresh_requests();
         if self.host.theme_generation() != self.theme_generation {
             self.theme_generation = self.host.theme_generation();
             self.styles = Styles::new(self.host.theme());

@@ -15,12 +15,15 @@
 //! * the targets of control actions ([`AbortTarget`], [`SignalTarget`], [`RetryTarget`],
 //!   [`StartRun`]);
 //! * the state of a live feed ([`FeedState`]);
-//! * a glance at an agent step's session ([`SessionGlance`]).
+//! * a glance at an agent step's session ([`SessionGlance`]);
+//! * agent steps blocked on a person and the requests they wait on ([`PersonWait`],
+//!   [`PersonRequest`]).
 //!
 //! Durable records, definitions, catalog entries, readiness, diagnostics and graph projections
 //! (including a definition's [`outline`](workflow::outline())) come from
 //! `bcode_workflow_models`, re-exported as [`workflow`]; this crate does not redefine them.
 
+mod attention;
 mod catalog;
 mod feed;
 mod runs;
@@ -29,6 +32,10 @@ mod targets;
 
 pub use bcode_workflow_models as workflow;
 
+pub use attention::{
+    BlockedChange, BlockedSteps, PersonRequest, PersonRequestKind, PersonWait, blocked_lines,
+    unblocked_line,
+};
 pub use catalog::CatalogSnapshot;
 pub use feed::FeedState;
 pub use runs::{

@@ -65,8 +65,12 @@ impl Scene<'_> {
         self.trace && self.selected.is_some() && self.role(id) == ItemRole::Other
     }
 
-    /// The node's status ink; running nodes pulse toward the canvas.
+    /// The node's status ink (a step blocked on a person in the warning ink); running nodes
+    /// pulse toward the canvas.
     fn ink(&self, key: &StepKey, status: NodeStatus) -> Color {
+        if self.model.blocked(key).is_some() {
+            return self.styles.blocked_ink();
+        }
         let base = self.styles.status_ink(status);
         self.running.get(key).copied().map_or(base, |since| {
             self.activity
@@ -79,7 +83,14 @@ impl PlaneItems for Scene<'_> {
     fn item(&self, id: ItemId) -> Option<PlaneItem<'_>> {
         let placed = self.plane.placement(id)?;
         let node = self.model.node(&placed.id)?;
-        let mut item = PlaneItem::new(id, placed.rect, Cow::Borrowed(node.label.as_str()));
+        // A step blocked on a person carries the marker in its label, so it shows at every
+        // zoom, including the compact one that draws no status row.
+        let label = if self.model.blocked(&node.step_key).is_some() {
+            Cow::Owned(format!("⚠ {}", node.label))
+        } else {
+            Cow::Borrowed(node.label.as_str())
+        };
+        let mut item = PlaneItem::new(id, placed.rect, label);
         item.expanded_label = Some(Cow::Borrowed(node.step_key.as_str()));
         item.tone = self.ink(&node.step_key, node.status);
         item.degree = placed.degree;
@@ -89,13 +100,14 @@ impl PlaneItems for Scene<'_> {
             hovered,
             faded: self.faded(id),
             folded: placed.folded,
-            tone_border: matches!(
-                node.status,
-                NodeStatus::Running
-                    | NodeStatus::Waiting
-                    | NodeStatus::Failed
-                    | NodeStatus::Faulted
-            ),
+            tone_border: self.model.blocked(&node.step_key).is_some()
+                || matches!(
+                    node.status,
+                    NodeStatus::Running
+                        | NodeStatus::Waiting
+                        | NodeStatus::Failed
+                        | NodeStatus::Faulted
+                ),
         };
         Some(item)
     }
@@ -129,13 +141,29 @@ impl PlaneItems for Scene<'_> {
         if node.abort_requested {
             detail.push_str(" · aborting");
         }
+        let blocked = self.model.blocked(&node.step_key);
+        let mut first = Vec::new();
+        if blocked.is_some() {
+            first.push(Span::styled(
+                "⚠ ",
+                on_card(
+                    Style::new()
+                        .fg(self.styles.blocked_ink())
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ));
+        }
+        first.push(Span::styled(
+            name.to_owned(),
+            on_card(self.styles.text().add_modifier(Modifier::BOLD)),
+        ));
         vec![
+            Line::from_spans(first),
             Line::from_spans(vec![Span::styled(
-                name.to_owned(),
-                on_card(self.styles.text().add_modifier(Modifier::BOLD)),
-            )]),
-            Line::from_spans(vec![Span::styled(
-                format!("{} {}", status_glyph(node.status), node.status.as_str()),
+                blocked.map_or_else(
+                    || format!("{} {}", status_glyph(node.status), node.status.as_str()),
+                    |wait| format!("⚠ {}", wait.needs()),
+                ),
                 on_card(Style::new().fg(self.ink(&node.step_key, node.status))),
             )]),
             Line::from_spans(vec![Span::styled(detail, on_card(self.styles.muted()))]),
@@ -148,9 +176,13 @@ impl PlaneItems for Scene<'_> {
 
     fn overview_tone(&self, id: ItemId) -> Option<Color> {
         let placed = self.plane.placement(id)?;
-        self.model
-            .node(&placed.id)
-            .map(|node| self.styles.status_ink(node.status))
+        self.model.node(&placed.id).map(|node| {
+            if self.model.blocked(&node.step_key).is_some() {
+                self.styles.blocked_ink()
+            } else {
+                self.styles.status_ink(node.status)
+            }
+        })
     }
 }
 

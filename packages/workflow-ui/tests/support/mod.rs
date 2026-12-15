@@ -17,8 +17,9 @@ use bcode_workflow_ui::models::{
     StepKind, TaskOutcome, TaskState, TimeoutBehavior, Timestamp, WaitStep, Workflow,
 };
 use bcode_workflow_ui::ui_models::{
-    AbortTarget, CatalogSnapshot, FeedState, Gate, GateKind, RetryTarget, RunList, RunSnapshot,
-    RunSummary, SessionGlance, SignalTarget, StartRun, TaskDetail, TaskTarget,
+    AbortTarget, CatalogSnapshot, FeedState, Gate, GateKind, PersonRequest, PersonWait,
+    RetryTarget, RunList, RunSnapshot, RunSummary, SessionGlance, SignalTarget, StartRun,
+    TaskDetail, TaskTarget,
 };
 use bcode_workflow_ui::{
     ComponentTheme, Feed, FeedEvent, HostError, HostFuture, HostTask, UiOptions, WorkflowUi,
@@ -40,6 +41,13 @@ pub enum Call {
     Detach(RunId),
     OpenSession(String),
     Glance(String),
+    Requests(String),
+    Decide {
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+    },
+    OpenInbox,
     Save(Option<PathBuf>, Box<Workflow>),
     Copy(String),
 }
@@ -64,6 +72,10 @@ pub struct EngineHost {
     pub sessions: Mutex<BTreeMap<String, String>>,
     /// What a glance at any session answers.
     pub glance: Mutex<SessionGlance>,
+    /// Steps shown as blocked on a person, by step key, as if their agents waited.
+    pub blocked: Mutex<BTreeMap<String, PersonWait>>,
+    /// What any session's requests are.
+    pub requests: Mutex<Vec<PersonRequest>>,
     subscribers: Mutex<Subscribers>,
 }
 
@@ -84,6 +96,8 @@ impl EngineHost {
             reject_input: Mutex::new(None),
             sessions: Mutex::new(BTreeMap::new()),
             glance: Mutex::new(SessionGlance::default()),
+            blocked: Mutex::new(BTreeMap::new()),
+            requests: Mutex::new(Vec::new()),
             subscribers: Mutex::new(Subscribers::default()),
         })
     }
@@ -156,16 +170,18 @@ impl EngineHost {
     pub async fn snapshot(&self, run: &RunId) -> Result<RunSnapshot, String> {
         let mut snapshot = snapshot(&self.engine, run).await?;
         let sessions = self.sessions.lock().unwrap().clone();
+        let blocked = self.blocked.lock().unwrap().clone();
         for task in &mut snapshot.tasks {
-            if let Some(session) = task
-                .record
-                .step_key
-                .as_ref()
-                .and_then(|key| sessions.get(key.as_str()))
-            {
+            let key = task.record.step_key.as_ref().map(|key| key.as_str());
+            if let Some(session) = key.and_then(|key| sessions.get(key)) {
                 task.child_session = Some(session.clone());
             }
+            task.waiting_on = key
+                .and_then(|key| blocked.get(key).copied())
+                .filter(|_| task.record.is_live());
         }
+        snapshot.summary.blocked_on_person =
+            u32::try_from(snapshot.blocked_tasks().count()).unwrap_or(u32::MAX);
         Ok(snapshot)
     }
 
@@ -281,6 +297,7 @@ pub async fn snapshot(engine: &Engine, run: &RunId) -> Result<RunSnapshot, Strin
             ended_at: record.ended_at,
             open_gates: u32::try_from(gates.len()).unwrap_or(u32::MAX),
             failed_tasks: u32::try_from(failed).unwrap_or(u32::MAX),
+            blocked_on_person: 0,
             session: record.session.clone(),
             parent: record.parent.as_ref().map(|p| p.run_id.clone()),
             working_directory: None,
@@ -412,6 +429,46 @@ impl WorkflowUiHost for EngineHost {
         let mut glance = self.glance.lock().unwrap().clone();
         glance.session = session_id;
         Box::pin(async move { Ok(glance) })
+    }
+
+    fn person_requests(&self, session_id: String) -> HostFuture<Vec<PersonRequest>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(Call::Requests(session_id.clone()));
+        let requests: Vec<PersonRequest> = self
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.session_id == session_id)
+            .cloned()
+            .collect();
+        Box::pin(async move { Ok(requests) })
+    }
+
+    fn resolve_permission(
+        &self,
+        permission_id: String,
+        approved: bool,
+        remember: bool,
+    ) -> HostFuture<bool> {
+        self.calls.lock().unwrap().push(Call::Decide {
+            permission_id: permission_id.clone(),
+            approved,
+            remember,
+        });
+        let mut requests = self.requests.lock().unwrap();
+        let before = requests.len();
+        requests.retain(|request| request.source_id != permission_id);
+        let resolved = requests.len() < before;
+        drop(requests);
+        Box::pin(async move { Ok(resolved) })
+    }
+
+    fn open_inbox(&self) -> HostFuture<()> {
+        self.calls.lock().unwrap().push(Call::OpenInbox);
+        Box::pin(async { Ok(()) })
     }
 
     fn save_definition(&self, path: Option<PathBuf>, workflow: Workflow) -> HostFuture<PathBuf> {

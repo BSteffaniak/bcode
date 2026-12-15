@@ -310,6 +310,8 @@ impl WorkflowUi {
             Action::Launch => self.open_launch(),
             Action::Edit => self.edit_selected_entry(now),
             Action::Approve
+            | Action::ApproveRemember
+            | Action::OpenInbox
             | Action::Deny
             | Action::ProvideInput
             | Action::AbortTask

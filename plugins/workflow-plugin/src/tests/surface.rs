@@ -360,3 +360,75 @@ fn a_run_card_lists_its_steps_with_their_statuses() {
     assert!(joined.contains("3 more steps"), "{joined}");
     assert!(joined.contains("step review failed"), "{joined}");
 }
+
+#[test]
+fn a_run_card_says_which_steps_are_blocked_on_a_person_and_where_to_act() {
+    let style = bcode_tui_components::tool_card::ToolCardStyle::from_component_theme(None);
+    let card_text = |payload: &Value| -> String {
+        card::rows(payload, 80, &style)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| -> &str { span.content.as_ref() })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let joined = card_text(&json!({
+        "run": "run-1",
+        "workflow": "work",
+        "status": "active",
+        "blocked": [{ "step": "work/implement", "waiting_on": "permission" }],
+        "steps": [
+            { "step": "work/implement", "label": "implement", "kind": "agent", "status": "sleeping", "depth": 1, "waiting_on": "permission" },
+        ],
+    }));
+    assert!(
+        joined.contains("⚠ work/implement needs approval · /inbox"),
+        "{joined}"
+    );
+    assert!(joined.contains("    ⚠ implement"), "{joined}");
+    // Cards written before steps could be blocked have no such rows.
+    let joined = card_text(&json!({
+        "run": "run-1",
+        "workflow": "work",
+        "status": "active",
+        "steps": [{ "step": "build", "label": "build", "kind": "agent", "status": "sleeping", "depth": 0 }],
+    }));
+    assert!(!joined.contains('⚠'), "{joined}");
+}
+
+#[tokio::test]
+async fn opening_the_inbox_from_the_surface_runs_the_inbox_command() {
+    use bcode_workflow_ui::WorkflowUiHost as _;
+
+    let surface_host = SurfaceHost::new(ServiceHost::new(
+        bcode_workflow_ui_client::WorkflowClient::new(Arc::new(NoService)),
+        ServiceHostOptions::default(),
+        tokio::runtime::Handle::current(),
+    ));
+    surface_host.open_inbox().await.expect("asked for");
+    let bcode = FakeBcode::default();
+    let mut view = WorkflowSurface::new(Arc::new(surface_host), None);
+    assert_eq!(
+        view.poll(&bcode),
+        crate::tui::open_inbox_action(),
+        "the surface asks bcode to run the inbox's own open command"
+    );
+}
+
+/// A workflow service that answers nothing.
+struct NoService;
+
+#[async_trait::async_trait]
+impl bcode_workflow_ui_client::WorkflowService for NoService {
+    async fn call(
+        &self,
+        _operation: &str,
+        _payload: Vec<u8>,
+    ) -> Result<Vec<u8>, bcode_workflow_ui::HostError> {
+        Err(bcode_workflow_ui::HostError::failed("no service"))
+    }
+}
