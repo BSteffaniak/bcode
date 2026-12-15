@@ -16,7 +16,6 @@ crate-type = ["rlib"]
 [dependencies]
 bcode_command              = { workspace = true }
 bcode_config               = { workspace = true }
-bcode_plugin               = { workspace = true }
 bcode_plugin_sdk           = { workspace = true, features = ["tui"] }
 bcode_provider_auth_models = { workspace = true }
 bcode_tool                 = { workspace = true }
