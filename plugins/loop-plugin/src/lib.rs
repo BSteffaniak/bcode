@@ -12,7 +12,9 @@
 //! * [`commands`]: `/loop` and `/goal`, which start those templates through the workflow
 //!   service, and `bcode goal` on the command line;
 //! * [`continuation`]: continuing a finished run and answering a goal's clarification;
-//! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions.
+//! * [`session_progress`] and [`tool_result_triage`]: advisory services for ordinary sessions;
+//! * [`continuation_gate`]: a settled-turn observer that keeps coordinator sessions from ending
+//!   a turn while requested work remains actionable.
 
 use bcode_plugin_sdk::prelude::*;
 use bcode_workflow_models::contract::{STEP_INTERFACE_ID, TEMPLATE_INTERFACE_ID};
@@ -21,6 +23,7 @@ use serde::Serialize;
 mod cli;
 pub mod commands;
 pub mod continuation;
+pub mod continuation_gate;
 pub mod judge;
 pub mod runs;
 /// Typed advisory progress service for ordinary sessions.
@@ -71,6 +74,7 @@ impl ConcurrentRustPlugin for LoopPlugin {
             {
                 tool_result_triage::invoke(&context)
             }
+            bcode_plugin_sdk::settled_turn::INTERFACE_ID => continuation_gate::invoke(&context),
             STEP_INTERFACE_ID => judge::invoke(&context),
             TEMPLATE_INTERFACE_ID => templates::invoke(&context),
             bcode_command::COMMAND_INTERFACE_ID

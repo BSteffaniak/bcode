@@ -4,11 +4,21 @@ use super::{
     ServerState, WorkId, finish_registered_runtime_work, process_cancel_turn_command,
     process_steering_message_command, resolve_session_plugin_application_request,
 };
-use bcode_plugin::PluginInvocationScope;
-use bcode_plugin_sdk::settled_turn::{INTERFACE_ID, OP_OBSERVE, ObserverResponse, SettledTurn};
-use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceCancellation};
-use bcode_session_models::{ModelTurnOutcome, SessionEvent, SessionEventKind};
+use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
+use bcode_plugin_sdk::settled_turn::{
+    FollowUp, HOST_INTERFACE_ID, HostRequest, INTERFACE_ID, MAX_REVIEW_FINAL_RESPONSE_BYTES,
+    MAX_REVIEW_INPUT_BYTES, MAX_REVIEW_INPUTS, MAX_REVIEW_NAMES, OP_OBSERVE, OP_REVIEW,
+    ObserverResponse, ReviewInput, ReviewRequest, ReviewResponse, SettledTurn, TurnReviewContext,
+};
+use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse, ServiceCancellation};
+use bcode_session_models::{ClientId, ModelTurnOutcome, SessionEvent, SessionEventKind, SessionId};
+use bcode_tool::ToolInvocationServiceResolution;
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
+
+/// Overall deadline for one observer review, including its optional judgement.
+const REVIEW_DEADLINE: Duration = Duration::from_secs(45);
 
 /// Normalize both canonical conversational admission representations without product policy.
 #[must_use]
@@ -168,24 +178,14 @@ async fn dispatch_one(
         bcode_xray::CaptureContext::current(),
         "turn.settled_observer_callback",
     );
-    let operation = observe(state, provider, facts, &cancellation);
-    tokio::pin!(operation);
-    let result = loop {
-        tokio::select! {
-            biased;
-            Some(command) = commands.cancel_commands.recv() => {
-                cancellation.cancel();
-                process_cancel_turn_command(state, facts.session_id, commands.followup_commands,
-                    commands.queued_followups, command).await;
-            }
-            result = &mut operation => break result,
-            () = tokio::time::sleep(Duration::from_millis(50)) => {
-                while let Ok(command) = commands.steering_commands.try_recv() {
-                    process_steering_message_command(state, facts.session_id, command).await;
-                }
-            }
-        }
-    };
+    let result = Box::pin(drive_observer(
+        state,
+        facts,
+        commands,
+        provider,
+        &cancellation,
+    ))
+    .await;
     let callback_outcome = if cancellation.is_cancelled() {
         "cancellation_observed"
     } else if result.is_ok() {
@@ -201,18 +201,70 @@ async fn dispatch_one(
     } else {
         RuntimeWorkStatus::Failed
     };
-    let diagnostic = result.as_ref().err().cloned();
+    // Failures carry their diagnostic; a review's bounded audit summary is kept otherwise.
+    let diagnostic = result.clone().unwrap_or_else(Some);
     finish_registered_runtime_work(state, facts.session_id, work_id, status, diagnostic).await;
     boundary.finish(callback_outcome);
     !cancellation.is_cancelled()
 }
 
+/// Run one observer while servicing cancel and steering commands. Waiting follow-up input
+/// preempts a review without cancelling the observer itself.
+async fn drive_observer(
+    state: &ServerState,
+    facts: &SettledTurn,
+    commands: &mut RuntimeCommandContext<'_>,
+    provider: &str,
+    cancellation: &ServiceCancellation,
+) -> Result<Option<String>, String> {
+    let preempt = ServiceCancellation::default();
+    let operation = observe_with_preemption(state, provider, facts, cancellation, &preempt);
+    tokio::pin!(operation);
+    loop {
+        if commands.queued_followups.load(Ordering::Acquire) > 0 {
+            preempt.cancel();
+        }
+        tokio::select! {
+            biased;
+            Some(command) = commands.cancel_commands.recv() => {
+                cancellation.cancel();
+                process_cancel_turn_command(state, facts.session_id, commands.followup_commands,
+                    commands.queued_followups, command).await;
+            }
+            result = &mut operation => break result,
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                while let Ok(command) = commands.steering_commands.try_recv() {
+                    process_steering_message_command(state, facts.session_id, command).await;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 async fn observe(
     state: &ServerState,
     provider: &str,
     facts: &SettledTurn,
     cancellation: &ServiceCancellation,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    observe_with_preemption(
+        state,
+        provider,
+        facts,
+        cancellation,
+        &ServiceCancellation::default(),
+    )
+    .await
+}
+
+async fn observe_with_preemption(
+    state: &ServerState,
+    provider: &str,
+    facts: &SettledTurn,
+    cancellation: &ServiceCancellation,
+    preempt: &ServiceCancellation,
+) -> Result<Option<String>, String> {
     let response: ObserverResponse = state
         .plugins
         .invoke_service_json_scoped_cancellable(
@@ -234,6 +286,17 @@ async fn observe(
         if cancellation.is_cancelled() {
             return Err("settled observer cancelled".into());
         }
+        if request.interface_id == HOST_INTERFACE_ID {
+            return Box::pin(review(
+                state,
+                provider,
+                facts,
+                request.payload,
+                cancellation,
+                preempt,
+            ))
+            .await;
+        }
         // Session authority comes from this host-created dispatch, never from the response.
         let result = resolve_session_plugin_application_request(
             state,
@@ -250,6 +313,508 @@ async fn observe(
             )
         ) {
             return Err("settled observer application unavailable".into());
+        }
+    }
+    Ok(None)
+}
+
+/// Authorize one observer review of the dispatched turn: gather bounded context, invoke the
+/// same observer's review, then apply its note and follow-up unless newer input or
+/// cancellation arrived first. Policy (whether and what to follow up) stays plugin-owned.
+async fn review(
+    state: &ServerState,
+    provider: &str,
+    facts: &SettledTurn,
+    payload: serde_json::Value,
+    cancellation: &ServiceCancellation,
+    preempt: &ServiceCancellation,
+) -> Result<Option<String>, String> {
+    let HostRequest::Review {
+        session_id,
+        turn_id,
+    } = serde_json::from_value(payload).map_err(|_| "invalid settled review request")?;
+    // Session authority comes from this host-created dispatch, never from the response.
+    if session_id != facts.session_id || turn_id != facts.turn_id {
+        return Err("settled review must target the dispatched turn".into());
+    }
+    let interrupted = || cancellation.is_cancelled() || preempt.is_cancelled();
+    if interrupted() || input_waiting(state, session_id).await {
+        return Ok(Some("review skipped: newer input or cancellation".into()));
+    }
+    let Some(gathered) = review_context(state, facts).await else {
+        return Ok(Some("review skipped: turn context unavailable".into()));
+    };
+    if gathered.context.pending_input {
+        return Ok(Some("review skipped: newer input".into()));
+    }
+    let request = ReviewRequest {
+        facts: facts.clone(),
+        context: gathered.context,
+    };
+    let Some(response) = Box::pin(invoke_review(
+        state,
+        provider,
+        &request,
+        cancellation,
+        preempt,
+    ))
+    .await?
+    else {
+        return Ok(Some("review interrupted".into()));
+    };
+    if !response.is_bounded() {
+        return Err("settled review response exceeds its bounds".into());
+    }
+    if interrupted() {
+        return Ok(Some("review interrupted".into()));
+    }
+    if let Some(note) = response.note {
+        super::session_operations::append_presentation_note(
+            state,
+            session_id,
+            provider.to_owned(),
+            note.note_id,
+            note.text,
+            bcode_command::CommandTextFormat::PlainText,
+        )
+        .await
+        .map_err(|_| "settled review note was not recorded")?;
+    }
+    if let Some(follow_up) = response.follow_up {
+        // The user acting first always wins over an automatic follow-up.
+        if interrupted() || input_waiting(state, session_id).await {
+            return Ok(Some(
+                "follow-up dropped: newer input or cancellation".into(),
+            ));
+        }
+        submit_follow_up(state, session_id, provider, follow_up, &gathered.trigger).await?;
+    }
+    Ok(response.summary)
+}
+
+async fn input_waiting(state: &ServerState, session_id: SessionId) -> bool {
+    state
+        .sessions
+        .pending_submissions(session_id, None, 1)
+        .await
+        .map_or(true, |pending| !pending.is_empty())
+}
+
+/// The trigger input's routing, reused so a follow-up runs like the turn it follows.
+struct TriggerInput {
+    client_id: ClientId,
+    execution: bcode_session_models::TurnExecutionOptions,
+    submission_id: Option<bcode_session_models::SubmissionId>,
+}
+
+struct GatheredContext {
+    context: TurnReviewContext,
+    trigger: TriggerInput,
+}
+
+fn bounded_head(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    (text[..text.floor_char_boundary(limit)].to_owned(), true)
+}
+
+fn bounded_tail(text: &str, limit: usize) -> (String, bool) {
+    if text.len() <= limit {
+        return (text.to_owned(), false);
+    }
+    (
+        text[text.ceil_char_boundary(text.len() - limit)..].to_owned(),
+        true,
+    )
+}
+
+fn insert_bounded(names: &mut BTreeSet<String>, name: &str) {
+    if names.len() < MAX_REVIEW_NAMES && name.len() <= 256 {
+        names.insert(name.to_owned());
+    }
+}
+
+/// Gather review context from the model-visible context, never by replaying full history.
+async fn review_context(state: &ServerState, facts: &SettledTurn) -> Option<GatheredContext> {
+    let events = state
+        .sessions
+        .model_context_events(facts.session_id)
+        .await
+        .ok()?;
+    let has_parent = state
+        .sessions
+        .session_summary(facts.session_id)
+        .await
+        .ok()?
+        .parent_id
+        .is_some();
+    summarize_context(&events, facts, has_parent)
+}
+
+fn summarize_context(
+    events: &[SessionEvent],
+    facts: &SettledTurn,
+    has_parent: bool,
+) -> Option<GatheredContext> {
+    let mut inputs: Vec<ReviewInput> = Vec::new();
+    let mut truncated = false;
+    let mut trigger = None;
+    let mut trigger_index = None;
+    let mut final_parts: Vec<&str> = Vec::new();
+    for event in events {
+        match &event.kind {
+            SessionEventKind::UserMessage {
+                client_id,
+                text,
+                admission,
+            }
+            | SessionEventKind::SubmissionActivated {
+                client_id,
+                text,
+                admission,
+                ..
+            } => {
+                let (text, cut) = bounded_head(text, MAX_REVIEW_INPUT_BYTES);
+                truncated |= cut;
+                let mut skills = BTreeSet::new();
+                for skill in &admission.execution.skill_contexts {
+                    insert_bounded(&mut skills, &skill.skill_id.0);
+                }
+                inputs.push(ReviewInput {
+                    sequence: event.sequence,
+                    text,
+                    origin: admission.origin.clone(),
+                    tool_calls: 0,
+                    tool_names: BTreeSet::new(),
+                    skills,
+                });
+                if event.sequence == facts.trigger_sequence {
+                    trigger_index = Some(inputs.len() - 1);
+                    trigger = Some(TriggerInput {
+                        client_id: *client_id,
+                        execution: admission.execution.clone(),
+                        submission_id: match &event.kind {
+                            SessionEventKind::SubmissionActivated { submission_id, .. } => {
+                                Some(submission_id.clone())
+                            }
+                            _ => None,
+                        },
+                    });
+                    final_parts.clear();
+                }
+            }
+            SessionEventKind::ToolCallRequested { tool_name, .. }
+            | SessionEventKind::PositionedToolCallRequested { tool_name, .. } => {
+                if let Some(input) = inputs.last_mut() {
+                    input.tool_calls = input.tool_calls.saturating_add(1);
+                    insert_bounded(&mut input.tool_names, tool_name);
+                }
+                final_parts.clear();
+            }
+            SessionEventKind::AssistantMessage { text }
+            | SessionEventKind::AssistantResponseSegment { text, .. }
+            | SessionEventKind::PositionedAssistantResponseSegment { text, .. }
+                if trigger_index.is_some() && trigger_index == inputs.len().checked_sub(1) =>
+            {
+                final_parts.push(text);
+            }
+            _ => {}
+        }
+    }
+    let trigger_index = trigger_index?;
+    let pending_input = inputs.len() > trigger_index + 1;
+    inputs.truncate(trigger_index + 1);
+    if inputs.len() > MAX_REVIEW_INPUTS {
+        inputs.drain(..inputs.len() - MAX_REVIEW_INPUTS);
+        truncated = true;
+    }
+    let final_text = final_parts.join("\n");
+    let final_response = (!final_text.trim().is_empty()).then(|| {
+        let (tail, cut) = bounded_tail(&final_text, MAX_REVIEW_FINAL_RESPONSE_BYTES);
+        truncated |= cut;
+        tail
+    });
+    Some(GatheredContext {
+        context: TurnReviewContext {
+            inputs,
+            final_response,
+            has_parent,
+            pending_input,
+            truncated,
+        },
+        trigger: trigger?,
+    })
+}
+
+/// Invoke the observer's review with a bridge that offers only optional judgement.
+/// `Ok(None)` means cancellation, preemption or the deadline ended the review.
+async fn invoke_review(
+    state: &ServerState,
+    provider: &str,
+    request: &ReviewRequest,
+    cancellation: &ServiceCancellation,
+    preempt: &ServiceCancellation,
+) -> Result<Option<ReviewResponse>, String> {
+    let session_id = request.facts.session_id;
+    let config = state.session_config(session_id).await;
+    let payload =
+        serde_json::to_vec(request).map_err(|_| "settled review request encoding failed")?;
+    let (bridge, mut calls) = super::server_plugin_bridge();
+    let mut invocation = state
+        .plugins
+        .invoke_service_with_events_and_bridge_scoped(
+            provider,
+            INTERFACE_ID,
+            OP_REVIEW,
+            payload,
+            PluginInvocationScope::session(session_id.to_string()),
+            Some(bridge),
+        )
+        .await
+        .map_err(|_| "settled review unavailable")?;
+    let interrupted = || cancellation.is_cancelled() || preempt.is_cancelled();
+    let deadline = tokio::time::sleep(REVIEW_DEADLINE);
+    tokio::pin!(deadline);
+    let mut bridge_open = true;
+    loop {
+        if interrupted() {
+            invocation.cancel.cancel();
+            return Ok(None);
+        }
+        tokio::select! {
+            biased;
+            () = &mut deadline => { invocation.cancel.cancel(); return Ok(None); }
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            call = calls.recv(), if bridge_open => {
+                let Some(call) = call else {
+                    bridge_open = false;
+                    continue;
+                };
+                let Some(response) = answer_judgement_call(
+                    state, &config, call.request, &call.cancellation, &mut deadline, [cancellation, preempt],
+                ).await else {
+                    invocation.cancel.cancel();
+                    return Ok(None);
+                };
+                let _ = call.response.send(response);
+            }
+            event = invocation.next_event() => {
+                match event.map_err(|_| "settled review failed")? {
+                    StreamingServiceInvocationEvent::Event(_) => {}
+                    StreamingServiceInvocationEvent::Response(response) => {
+                        drop(invocation);
+                        let response = response.map_err(|_| "settled review failed")?;
+                        if response.error.is_some()
+                            || response.payload.len() > bcode_model::judgement::MAX_RESPONSE_BYTES
+                        {
+                            return Err("settled review failed".into());
+                        }
+                        return serde_json::from_slice(&response.payload)
+                            .map(Some)
+                            .map_err(|_| "invalid settled review response".into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answer one review bridge call; only optional judgement is offered. `None` means the review
+/// deadline passed or the review was interrupted while judging.
+async fn answer_judgement_call(
+    state: &ServerState,
+    config: &bcode_config::BcodeConfig,
+    request: ServiceBridgeRequest,
+    cancellation: &ServiceCancellation,
+    deadline: &mut std::pin::Pin<&mut tokio::time::Sleep>,
+    interrupts: [&ServiceCancellation; 2],
+) -> Option<Result<ServiceBridgeResponse, String>> {
+    let interrupted = || interrupts.iter().any(|signal| signal.is_cancelled());
+    let ServiceBridgeRequest::InvokeService(request) = request else {
+        return Some(Err("review capability is unavailable".into()));
+    };
+    let judgement = bcode_model::judgement::JUDGEMENT_APPLICATION_INTERFACE_ID;
+    if request.interface_id != judgement
+        || request.route_id.as_deref() != Some(judgement)
+        || request.operation != bcode_model::judgement::OP_OPTIONAL_JUDGE
+    {
+        return Some(Err("review capability is unavailable".into()));
+    }
+    if cancellation.is_cancelled() {
+        return Some(Ok(ServiceBridgeResponse::Service(
+            ToolInvocationServiceResolution::Cancelled,
+        )));
+    }
+    let Ok(input) =
+        serde_json::from_value::<bcode_model::judgement::OptionalRequest>(request.payload)
+    else {
+        return Some(Ok(ServiceBridgeResponse::Service(
+            ToolInvocationServiceResolution::Unsupported,
+        )));
+    };
+    let judged = super::plugin_operations::judge_correlated_optional(state, config, input, None);
+    tokio::pin!(judged);
+    let result = loop {
+        tokio::select! {
+            biased;
+            () = &mut *deadline => return None,
+            result = &mut judged => break result,
+            () = tokio::time::sleep(Duration::from_millis(50)) => {
+                if interrupted() {
+                    return None;
+                }
+            }
+        }
+    };
+    Some(Ok(ServiceBridgeResponse::Service(
+        serde_json::to_value(result)
+            .map_or(ToolInvocationServiceResolution::Unsupported, |payload| {
+                ToolInvocationServiceResolution::Responded { payload }
+            }),
+    )))
+}
+
+/// The trigger submission's accepted execution recipe, when it has a replayable one.
+async fn inherited_descriptor(
+    state: &ServerState,
+    session_id: SessionId,
+    trigger: &TriggerInput,
+) -> Option<bcode_session_models::SubmissionExecutionDescriptor> {
+    let submission_id = trigger.submission_id.clone()?;
+    state
+        .sessions
+        .submission(session_id, submission_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|record| record.effective_execution_descriptor().cloned())
+        .filter(|descriptor| descriptor.version == 2)
+}
+
+/// Capture a recipe the way ordinary submission does when none can be inherited.
+async fn captured_descriptor(
+    state: &ServerState,
+    session_id: SessionId,
+    admission: &bcode_session_models::TurnAdmissionMetadata,
+    runtime_context: Option<&super::ClientRuntimeContext>,
+) -> Option<bcode_session_models::SubmissionExecutionDescriptor> {
+    let mut selection = super::session_model_selection_with_runtime_context(
+        state,
+        session_id,
+        runtime_context.cloned(),
+    )
+    .await;
+    super::apply_turn_model_selection(&mut selection, &admission.execution);
+    let config = super::submission_admission_config(state, runtime_context).ok()?;
+    super::capture_submission_execution_descriptor(
+        state,
+        session_id,
+        &selection,
+        &config,
+        &admission.execution,
+        runtime_context.and_then(|context| context.config_launch.as_deref()),
+    )
+    .await
+}
+
+/// Admit one observer follow-up through ordinary submission, attributed to the observer.
+async fn submit_follow_up(
+    state: &ServerState,
+    session_id: SessionId,
+    provider: &str,
+    follow_up: FollowUp,
+    trigger: &TriggerInput,
+) -> Result<(), String> {
+    let source = &trigger.execution;
+    let mut admission = bcode_session_models::TurnAdmissionMetadata {
+        origin: Some(bcode_session_models::TurnOrigin {
+            // Attribution is the dispatched observer's identity, never response-supplied.
+            producer: provider.to_owned(),
+            correlation_id: Some(follow_up.correlation_id),
+            display_label: Some(follow_up.display_label),
+        }),
+        ..bcode_session_models::TurnAdmissionMetadata::default()
+    };
+    // Same agent, tools and model as the turn it follows; permission mode is stamped afresh.
+    admission.execution.allow_user_questions = source.allow_user_questions;
+    admission.execution.tools = source.tools;
+    admission
+        .execution
+        .tool_allowlist
+        .clone_from(&source.tool_allowlist);
+    admission
+        .execution
+        .agent_profile
+        .clone_from(&source.agent_profile);
+    admission
+        .execution
+        .provider_plugin_id
+        .clone_from(&source.provider_plugin_id);
+    admission.execution.model_id.clone_from(&source.model_id);
+    admission.execution.reasoning.clone_from(&source.reasoning);
+    super::prepare_submission_admission(state, session_id, &mut admission)
+        .await
+        .map_err(|_| "follow-up admission rejected")?;
+    let ownership = state
+        .sessions
+        .acquire_session_ownership(
+            session_id,
+            bcode_session::SessionOwnershipKind::QueuedCommand,
+        )
+        .await
+        .map_err(|_| "follow-up session ownership unavailable")?;
+    let runtime_context = state.client_runtime_context(trigger.client_id).await;
+    let inherited = inherited_descriptor(state, session_id, trigger).await;
+    let execution_descriptor = if let Some(descriptor) = inherited {
+        Some(descriptor)
+    } else {
+        captured_descriptor(state, session_id, &admission, runtime_context.as_ref()).await
+    };
+    let submission_id =
+        bcode_session_models::SubmissionId(format!("follow-up:{}", uuid::Uuid::new_v4()));
+    let lock = super::turn_admission_lock(state, session_id).await;
+    let guard = lock.lock().await;
+    let record = state
+        .sessions
+        .accept_submission(
+            session_id,
+            bcode_session_models::PromptSubmission {
+                id: submission_id.clone(),
+                client_id: trigger.client_id,
+                text: follow_up.text,
+                admission,
+                requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
+                target: bcode_session_models::SubmissionTarget::OwnTurn {
+                    turn_id: bcode_session_models::TurnId(format!(
+                        "{session_id}-submission-{}",
+                        submission_id.0
+                    )),
+                },
+                execution_descriptor,
+            },
+        )
+        .await
+        .map_err(|_| "follow-up was not accepted")?;
+    drop(guard);
+    super::publish_submission_acceptance(state, session_id, &record.receipt)
+        .await
+        .map_err(|_| "follow-up acceptance was not published")?;
+    // Durable acceptance decides execution; a live hint only avoids waiting for discovery.
+    if matches!(
+        record.status,
+        bcode_session_models::SubmissionStatus::Pending
+    ) && runtime_context.is_some()
+    {
+        let handle = state
+            .session_runtimes
+            .lock_for(session_id)
+            .await
+            .get(&session_id)
+            .cloned();
+        if let Some(handle) = handle {
+            super::wake_pending_submission(&handle, submission_id, runtime_context, ownership)
+                .await;
         }
     }
     Ok(())
@@ -493,12 +1058,12 @@ mod tests {
             current,
         );
         let before = CALLS.load(Ordering::SeqCst);
-        dispatch(
+        Box::pin(dispatch(
             state,
             facts,
             &bcode_session_models::WorkId::new("parent"),
             &mut commands,
-        )
+        ))
         .await;
         assert_eq!(
             CALLS.load(Ordering::SeqCst),
@@ -577,6 +1142,348 @@ mod tests {
         drop(state);
         drop(guard);
     }
+    const REVIEW_MANIFEST: &str = "id='test.reviewer'\nname='Reviewer'\nversion='0.0.1'\n[[services]]\ninterface_id='bcode.settled-turn-observer/v1'\nname='Reviewer'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    static REVIEWS: AtomicUsize = AtomicUsize::new(0);
+    /// Asks for review of every turn and follows up with a summary of the context it was given.
+    #[derive(Default)]
+    struct FakeReviewer;
+    impl bcode_plugin_sdk::RustPlugin for FakeReviewer {
+        fn invoke_service(
+            &mut self,
+            context: bcode_plugin_sdk::NativeServiceContext,
+        ) -> bcode_plugin_sdk::ServiceResponse {
+            use bcode_plugin_sdk::settled_turn::{
+                FollowUp, HostRequest, ObserverResponse, ReviewNote, ReviewRequest, ReviewResponse,
+            };
+            if context.request.operation == bcode_plugin_sdk::settled_turn::OP_REVIEW {
+                REVIEWS.fetch_add(1, Ordering::SeqCst);
+                let review: ReviewRequest = context.request.payload_json().unwrap();
+                let trigger = review.context.inputs.last().unwrap();
+                let text = format!(
+                    "inputs={} tools={} names={:?} final={}",
+                    review.context.inputs.len(),
+                    trigger.tool_calls,
+                    trigger.tool_names,
+                    review.context.final_response.unwrap_or_default()
+                );
+                return bcode_plugin_sdk::ServiceResponse::json(&ReviewResponse {
+                    summary: Some("reviewed".into()),
+                    note: Some(ReviewNote {
+                        note_id: "review-note".into(),
+                        text: "reviewer decided".into(),
+                    }),
+                    follow_up: Some(FollowUp {
+                        text,
+                        correlation_id: "review:1".into(),
+                        display_label: "Reviewer".into(),
+                    }),
+                })
+                .unwrap();
+            }
+            let facts: SettledTurn = context.request.payload_json().unwrap();
+            let target = if facts.turn_id == "foreign" {
+                "another-turn".to_owned()
+            } else {
+                facts.turn_id.clone()
+            };
+            bcode_plugin_sdk::ServiceResponse::json(&ObserverResponse::Application {
+                request: bcode_tool::ToolInvocationServiceRequest {
+                    invocation_id: "review".into(),
+                    request_id: "review".into(),
+                    route_id: None,
+                    interface_id: bcode_plugin_sdk::settled_turn::HOST_INTERFACE_ID.into(),
+                    operation: bcode_plugin_sdk::settled_turn::HOST_OP_REQUEST.into(),
+                    payload: serde_json::to_value(HostRequest::Review {
+                        session_id: facts.session_id,
+                        turn_id: target,
+                    })
+                    .unwrap(),
+                },
+            })
+            .unwrap()
+        }
+    }
+
+    fn reviewer_state(sessions: bcode_session::SessionManager) -> crate::ServerState {
+        let mut state = crate::tests::test_server_state(sessions);
+        state.plugins = crate::tests::load_test_plugins(
+            &bcode_plugin::PluginSelection {
+                mode: bcode_plugin::PluginSelectionMode::Explicit,
+                enabled: BTreeSet::from(["test.reviewer".into()]),
+                disabled: BTreeSet::new(),
+            },
+            &[bcode_plugin::StaticBundledPlugin::from_definition(
+                REVIEW_MANIFEST,
+                || {
+                    bcode_plugin_sdk::definition::rust_plugin_definition_from_manifest::<
+                        FakeReviewer,
+                    >(
+                        REVIEW_MANIFEST,
+                        <FakeReviewer as bcode_plugin_sdk::RustPlugin>::component_registrations(),
+                    )
+                    .expect("fixture definition")
+                },
+            )],
+        )
+        .unwrap();
+        state
+    }
+
+    /// Settle one activated turn with a tool call and a final answer; returns its facts.
+    async fn settled_turn(state: &crate::ServerState, session_id: SessionId) -> SettledTurn {
+        use bcode_session_models::{
+            PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget, TurnId,
+            TurnOutputPosition,
+        };
+        let turn_id = TurnId("reviewed".into());
+        let submission_id = SubmissionId::for_queued_turn(&turn_id);
+        state
+            .sessions
+            .accept_submission(
+                session_id,
+                PromptSubmission {
+                    id: submission_id.clone(),
+                    client_id: ClientId::new(),
+                    text: "Coordinate every lane".into(),
+                    admission: TurnAdmissionMetadata::default(),
+                    requested_placement: SubmissionPlacement::FollowUp,
+                    target: SubmissionTarget::OwnTurn {
+                        turn_id: turn_id.clone(),
+                    },
+                    execution_descriptor: None,
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .sessions
+            .activate_submission(session_id, submission_id)
+            .await
+            .unwrap();
+        for kind in [
+            SessionEventKind::PositionedAssistantResponseSegment {
+                turn_id: turn_id.0.clone(),
+                output_position: TurnOutputPosition::new(0),
+                segment_id: "plan".into(),
+                segment_order: 0,
+                text: "Delegating.".into(),
+            },
+            SessionEventKind::PositionedToolCallRequested {
+                turn_id: turn_id.0.clone(),
+                output_position: TurnOutputPosition::new(1),
+                tool_call_id: "call-1".into(),
+                producer_plugin_id: None,
+                tool_name: "harness.delegate".into(),
+                arguments_json: "{}".into(),
+                working_directory: None,
+            },
+            SessionEventKind::PositionedAssistantResponseSegment {
+                turn_id: turn_id.0.clone(),
+                output_position: TurnOutputPosition::new(2),
+                segment_id: "final".into(),
+                segment_order: 1,
+                text: "Remaining: lane two".into(),
+            },
+        ] {
+            state.sessions.append_event(session_id, kind).await.unwrap();
+        }
+        let history = state
+            .sessions
+            .session_history_around(
+                session_id,
+                bcode_session_models::SessionHistoryAroundQuery {
+                    sequence: 1,
+                    before: 0,
+                    after: 40,
+                },
+            )
+            .await
+            .unwrap();
+        let trigger = history
+            .events
+            .iter()
+            .find(|event| matches!(event.kind, SessionEventKind::SubmissionActivated { .. }))
+            .unwrap();
+        facts(trigger, ModelTurnOutcome::Completed, false).unwrap()
+    }
+
+    async fn pending_follow_ups(
+        state: &crate::ServerState,
+        session_id: SessionId,
+    ) -> Vec<bcode_session_models::SubmissionRecord> {
+        state
+            .sessions
+            .pending_submissions(session_id, None, 8)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_admits_an_attributed_follow_up_with_bounded_context_and_a_note() {
+        let guard = OBSERVER_TEST_LOCK.lock().await;
+        let sessions = bcode_session::SessionManager::default();
+        let session = sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap();
+        let state = reviewer_state(sessions);
+        let facts = settled_turn(&state, session.id).await;
+        let reviews = REVIEWS.load(Ordering::SeqCst);
+        let summary = observe(
+            &state,
+            "test.reviewer",
+            &facts,
+            &ServiceCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(summary.as_deref(), Some("reviewed"));
+        assert_eq!(REVIEWS.load(Ordering::SeqCst), reviews + 1);
+        let pending = pending_follow_ups(&state, session.id).await;
+        assert_eq!(pending.len(), 1, "one follow-up is accepted");
+        let submission = &pending[0].submission;
+        assert_eq!(
+            submission.text,
+            "inputs=1 tools=1 names={\"harness.delegate\"} final=Remaining: lane two"
+        );
+        let origin = submission.admission.origin.as_ref().unwrap();
+        assert_eq!(origin.producer, "test.reviewer", "host-attributed producer");
+        assert_eq!(origin.correlation_id.as_deref(), Some("review:1"));
+        assert_eq!(origin.display_label.as_deref(), Some("Reviewer"));
+        let history = state
+            .sessions
+            .session_history_around(
+                session.id,
+                bcode_session_models::SessionHistoryAroundQuery {
+                    sequence: 1,
+                    before: 0,
+                    after: 40,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(history.events.iter().any(|event| matches!(&event.kind,
+            SessionEventKind::PluginStatusNote { plugin_id, text, .. }
+                if plugin_id == "test.reviewer" && text == "reviewer decided")));
+
+        // Waiting input preempts any further review or follow-up.
+        let reviews = REVIEWS.load(Ordering::SeqCst);
+        let summary = observe(
+            &state,
+            "test.reviewer",
+            &facts,
+            &ServiceCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert!(summary.unwrap().contains("newer input"));
+        assert_eq!(REVIEWS.load(Ordering::SeqCst), reviews);
+        assert_eq!(pending_follow_ups(&state, session.id).await.len(), 1);
+        drop(state);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn review_rejects_other_turns_and_preemption_drops_the_follow_up() {
+        let guard = OBSERVER_TEST_LOCK.lock().await;
+        let sessions = bcode_session::SessionManager::default();
+        let session = sessions
+            .create_session(None, std::env::temp_dir())
+            .await
+            .unwrap();
+        let state = reviewer_state(sessions);
+        let mut facts = settled_turn(&state, session.id).await;
+        let reviewed = facts.clone();
+        facts.turn_id = "foreign".into();
+        assert!(
+            observe(
+                &state,
+                "test.reviewer",
+                &facts,
+                &ServiceCancellation::default()
+            )
+            .await
+            .is_err()
+        );
+        let preempt = ServiceCancellation::default();
+        preempt.cancel();
+        let summary = super::observe_with_preemption(
+            &state,
+            "test.reviewer",
+            &reviewed,
+            &ServiceCancellation::default(),
+            &preempt,
+        )
+        .await
+        .unwrap();
+        assert!(summary.unwrap().contains("newer input or cancellation"));
+        assert_eq!(pending_follow_ups(&state, session.id).await.len(), 0);
+        drop(state);
+        drop(guard);
+    }
+
+    #[test]
+    fn review_context_keeps_the_final_response_after_the_last_tool_call_and_flags_later_input() {
+        let session_id = SessionId::new();
+        let event = |sequence, kind| SessionEvent {
+            schema_version: bcode_session_models::CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            session_id,
+            sequence,
+            timestamp_ms: 0,
+            provenance: None,
+            kind,
+        };
+        let user = |text: &str| SessionEventKind::UserMessage {
+            client_id: ClientId::new(),
+            text: text.into(),
+            admission: TurnAdmissionMetadata::default(),
+        };
+        let tool = |name: &str| SessionEventKind::ToolCallRequested {
+            tool_call_id: name.into(),
+            producer_plugin_id: None,
+            tool_name: name.into(),
+            arguments_json: "{}".into(),
+            working_directory: None,
+        };
+        let say = |text: &str| SessionEventKind::AssistantMessage { text: text.into() };
+        let long = "é".repeat(super::MAX_REVIEW_INPUT_BYTES);
+        let events = vec![
+            event(1, user("earlier objective")),
+            event(2, tool("filesystem.read")),
+            event(3, user(&long)),
+            event(4, say("working")),
+            event(5, tool("harness.delegate")),
+            event(6, tool("harness.delegate")),
+            event(7, say("final part one")),
+            event(8, say("final part two")),
+        ];
+        let mut trigger = events[2].clone();
+        trigger.sequence = 3;
+        let facts = facts(&trigger, ModelTurnOutcome::Completed, false).unwrap();
+        let gathered = super::summarize_context(&events, &facts, true).unwrap();
+        let context = gathered.context;
+        assert_eq!(context.inputs.len(), 2);
+        assert_eq!(context.inputs[0].tool_calls, 1);
+        assert_eq!(context.inputs[1].tool_calls, 2);
+        assert_eq!(
+            context.inputs[1].tool_names,
+            BTreeSet::from(["harness.delegate".to_owned()])
+        );
+        assert!(context.inputs[1].text.len() <= super::MAX_REVIEW_INPUT_BYTES);
+        assert!(context.truncated);
+        assert_eq!(
+            context.final_response.as_deref(),
+            Some("final part one\nfinal part two")
+        );
+        assert!(context.has_parent);
+        assert!(!context.pending_input);
+        let mut later = events;
+        later.push(event(9, user("why did you stop?")));
+        let gathered = super::summarize_context(&later, &facts, false).unwrap();
+        assert!(gathered.context.pending_input);
+        assert_eq!(gathered.context.inputs.len(), 2);
+    }
+
     #[tokio::test]
     async fn observer_application_cannot_target_another_session_or_impersonate_command() {
         let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
