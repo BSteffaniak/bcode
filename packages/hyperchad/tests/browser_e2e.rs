@@ -80,7 +80,8 @@ fn production_actix_child() -> TestResult<()> {
         },
         &bcode_config::ConfigEnvironmentSnapshot::new(BTreeMap::new(), root.clone()),
     )?;
-    let client = BcodeClient::for_state_location(endpoint, locations.primary());
+    let client = BcodeClient::for_state_location(endpoint, locations.primary())
+        .with_runtime_context(Some(runtime_context(&root)?));
     let policy = tokio::runtime::Runtime::new()?.block_on(
         bcode_tui::browser_presentation::export_with_plugins(
             &config(),
@@ -197,18 +198,11 @@ fn plugin_ids() -> Vec<String> {
     ]
 }
 
+/// The daemon selects the plugins the configuration it starts with derives, so the
+/// configuration its clients present (see [`runtime_context`]) is compatible with it.
 fn plugins() -> TestResult<bcode_plugin::PluginRuntimeHost> {
     Ok(bcode_server::load_embedded_plugins(
-        &bcode_plugin::PluginSelection {
-            mode: bcode_plugin::PluginSelectionMode::Explicit,
-            enabled: BTreeSet::from([
-                "bcode.fake-provider".into(),
-                "bcode.question".into(),
-                "bcode.filesystem".into(),
-                "bcode.shell".into(),
-            ]),
-            disabled: BTreeSet::new(),
-        },
+        &bcode_config::plugin_selection_with_default_plugin_ids(&config(), plugin_ids()),
         &static_plugins(),
     )?)
 }
@@ -274,18 +268,42 @@ fn config() -> bcode_config::BcodeConfig {
     config
 }
 
-async fn ready(client: &BcodeClient) -> TestResult<()> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            // Verifies the exact integration-test executable and isolated state location.
-            if client.verified_server_status().await.is_ok() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+/// The caller context a launcher of this isolated backend presents: no ambient user
+/// configuration, exactly the daemon's startup configuration and the provider request
+/// context (model settings included) it resolves. The server binds model changes and
+/// turn dispatch to it.
+fn runtime_context(working_directory: &Path) -> TestResult<bcode_ipc::ClientRuntimeContext> {
+    let config = config();
+    let selection = config.resolved_model_selection();
+    let provider_context = bcode_provider_auth::resolve_provider_request_context(
+        bcode_provider_auth::ProviderRequestContextResolution {
+            config: &config,
+            selection: selection.clone(),
+        },
+    );
+    Ok(bcode_ipc::ClientRuntimeContext {
+        working_directory: Some(working_directory.to_path_buf()),
+        effective_config_toml: Some(Box::new(bcode_config::encode_effective_config(&config)?)),
+        selected_provider_plugin_id: selection.provider_plugin_id,
+        selected_model_id: selection.model_id,
+        requested_model_id: selection.selected_model_id,
+        provider_context,
+        ..bcode_ipc::ClientRuntimeContext::default()
     })
-    .await?;
-    Ok(())
+}
+
+async fn ready(client: &BcodeClient) -> TestResult<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        // Verifies the exact integration-test executable and isolated state location.
+        match client.verified_server_status().await {
+            Ok(_) => return Ok(()),
+            Err(error) if tokio::time::Instant::now() >= deadline => {
+                return Err(format!("isolated backend never became ready: {error}").into());
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+        }
+    }
 }
 
 async fn history(client: &BcodeClient, session: SessionId) -> TestResult<Vec<SessionEvent>> {
@@ -600,7 +618,8 @@ async fn real_wasm_registered_router_durable_retry_and_restart() -> TestResult<(
         std::fs::set_permissions(&ipc_directory, std::fs::Permissions::from_mode(0o700))?;
     }
     let endpoint = bcode_ipc::IpcEndpoint::unix_socket(ipc_directory.join("test.sock"));
-    let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary());
+    let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary())
+        .with_runtime_context(Some(runtime_context(directory.path())?));
     let test_config = config();
     let selection = test_config.resolved_model_selection();
     require(

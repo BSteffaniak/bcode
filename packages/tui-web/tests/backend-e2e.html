@@ -88,7 +88,7 @@ try {
   assert((await api('/api/session-view/submit-message', unauthorized, 'wrong-token')).error === 'unauthorized', 'write auth rejection');
   mounted = await mount();
   checkpoints.push(await committedCheckpoint('initial', canvas, semanticRegions,
-    {label:'Session composer', cellWidth, cellHeight}));
+    {id:'bcode-web/editor', cellWidth, cellHeight}));
   const editor = document.querySelector('[data-bmux-input]');
   assert(editor && document.activeElement === editor, 'committed composer geometry did not focus real BMUX input');
   editor.value = text;
@@ -147,7 +147,12 @@ try {
     const response = await api('/api/session-view/control', operation);
     assert(response.error === expected, `negative control expected ${expected}: ${JSON.stringify(response)}`);
   }
-  const missing = await api('/api/session-view/control', {...guard, action:missingPermission});
+  // The turn keeps committing events after its reply text appears: observe the
+  // current revision so only the unknown identity can reject this control.
+  const current = await api(snapshotPath);
+  const missing = await api('/api/session-view/control', {
+    session_id: configuration.session, epoch: current.epoch, revision: current.revision, action: missingPermission,
+  });
   assert(missing.error === 'stale_control', `unknown permission identity: ${JSON.stringify(missing)}`);
   for (const action of [
     {type:'permission_batch', batch_id:'never-issued-batch-e2e', approved:true},

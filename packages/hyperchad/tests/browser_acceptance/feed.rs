@@ -502,15 +502,8 @@ async fn feed_routes_round_trip_against_a_real_backend() -> TestResult<()> {
     // client's configuration is compatible by construction.
     let selection =
         bcode_config::plugin_selection_with_default_plugin_ids(&config, super::plugin_ids());
-    let context = bcode_ipc::ClientRuntimeContext {
-        working_directory: Some(directory.path().to_path_buf()),
-        effective_config_toml: Some(Box::new(bcode_config::encode_effective_config(&config)?)),
-        selected_provider_plugin_id: Some("bcode.fake-provider".into()),
-        selected_model_id: Some("fake-echo".into()),
-        ..bcode_ipc::ClientRuntimeContext::default()
-    };
     let client = BcodeClient::for_state_location(endpoint.clone(), locations.primary())
-        .with_runtime_context(Some(context));
+        .with_runtime_context(Some(super::runtime_context(directory.path())?));
     let shutdown = bcode_agent_runtime::CancellationToken::new();
     let server = bcode_server::run_embedded_with_locations_and_shutdown(
         endpoint,

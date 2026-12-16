@@ -62,7 +62,8 @@ jobs:
         run: |
           nix develop --command bash -euc '
             export BCODE_E2E_PYTHON="$(command -v python3)"
-            cargo test --locked -p bcode_hyperchad --features renderer-html-actix \
+            cargo test --locked -p bcode_hyperchad \
+              --features renderer-html-actix,static-bundled-question-plugin \
               --test browser_e2e real_wasm_registered_router_durable_retry_and_restart \
               -- --ignored --exact --nocapture
           '

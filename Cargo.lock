@@ -2760,6 +2760,7 @@ dependencies = [
  "bcode_model_catalog",
  "bcode_plugin",
  "bcode_plugin_sdk",
+ "bcode_provider_auth",
  "bcode_question_plugin",
  "bcode_server",
  "bcode_session_models",
