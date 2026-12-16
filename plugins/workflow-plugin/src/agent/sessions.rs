@@ -89,6 +89,9 @@ pub struct AgentExecution {
     pub structured_output: Option<(Value, u32)>,
     /// Exact tools the person who launched the run pre-approved for its agent turns.
     pub pre_approved_tools: Vec<String>,
+    /// The model selection of the client that launched the run, resolved by the session
+    /// application for every turn; the daemon's configuration when absent.
+    pub recipe: Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>,
 }
 
 /// One agent turn to admit.
@@ -344,6 +347,7 @@ fn admission(request: &AgentTurnRequest) -> Result<TurnAdmissionMetadata, Sessio
         }),
         idempotency_key: Some(request.idempotency_key.clone()),
         execution,
+        execution_recipe: request.execution.recipe.clone(),
         ..TurnAdmissionMetadata::default()
     })
 }

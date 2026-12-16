@@ -11908,50 +11908,139 @@ fn submission_execution_descriptor_with_recipe(
     launch: Option<&bcode_config::ConfigLaunchContext>,
 ) -> Option<bcode_session_models::SubmissionExecutionDescriptor> {
     // Request-only context has no durable source and is never persisted implicitly.
-    // V2 recipes cannot encode an exact account or external approval. Do not silently
-    // reconstruct either as a model profile on replay.
-    if execution.request_context_id.is_some()
-        || selection.provider_context.account_reference.is_some()
-        || selection.provider_context.external_auth_binding.is_some()
-    {
+    if execution.request_context_id.is_some() {
         return None;
     }
-    let reference = match bcode_config::recovery::capture(config, launch) {
-        Ok(reference) => reference,
-        Err(error) => {
+    match execution_descriptor_with_recipe(selection, config, launch) {
+        Ok(descriptor) => Some(descriptor),
+        Err(
+            RecipeUnavailable::Account | RecipeUnavailable::External | RecipeUnavailable::NoModel,
+        ) => None,
+        Err(RecipeUnavailable::ConfigSource(error)) => {
             tracing::warn!(reason = %error, "submission recovery configuration provenance unavailable; no substitute configuration captured");
-            return None;
+            None
         }
-    };
-    if let Err(reason) =
-        bcode_provider_auth::recovery::capture_policy(config, &selection.provider_context)
-    {
-        tracing::warn!(
-            reason,
-            "submission recovery provider provenance unavailable; request-only policy was not captured"
-        );
-        return None;
+        Err(RecipeUnavailable::ProviderPolicy(reason)) => {
+            tracing::warn!(
+                reason,
+                "submission recovery provider provenance unavailable; request-only policy was not captured"
+            );
+            None
+        }
     }
+}
+
+/// Why a selection has no recipe.
+#[derive(Debug)]
+enum RecipeUnavailable {
+    Account,
+    External,
+    NoModel,
+    ConfigSource(bcode_config::recovery::ConfigRecoveryError),
+    ProviderPolicy(&'static str),
+}
+
+impl RecipeUnavailable {
+    /// What the person who chose the selection can do about it.
+    fn reason(&self) -> String {
+        match self {
+            Self::Account => "the model uses an account chosen with account routing, which work that outlives this request cannot reuse yet; select an auth profile or pool for the model instead".to_owned(),
+            Self::External => "the model uses an external connection, such as another coding agent's sign-in, which work that outlives this request cannot reuse yet; select an auth profile or pool for the model instead".to_owned(),
+            Self::NoModel => "no model is selected".to_owned(),
+            Self::ConfigSource(error) => format!(
+                "the client's configuration cannot be read again later ({error}); launch from configuration files rather than inline overrides"
+            ),
+            Self::ProviderPolicy(reason) => format!(
+                "the model's credentials cannot be reproduced from configuration ({reason}); if its key comes from an environment variable, save it to your vault with `bcode auth import --selected`"
+            ),
+        }
+    }
+}
+
+/// Capture `selection` as a secret-free recipe its credentials can be resolved again from.
+///
+/// V2 recipes cannot encode an exact account or external approval; neither is silently
+/// reconstructed as a model profile on replay.
+fn execution_descriptor_with_recipe(
+    selection: &SessionModelSelection,
+    config: &bcode_config::BcodeConfig,
+    launch: Option<&bcode_config::ConfigLaunchContext>,
+) -> Result<bcode_session_models::SubmissionExecutionDescriptor, RecipeUnavailable> {
     let context = &selection.provider_context;
-    Some(bcode_session_models::SubmissionExecutionDescriptor {
+    if context.account_reference.is_some() {
+        return Err(RecipeUnavailable::Account);
+    }
+    if context.external_auth_binding.is_some() {
+        return Err(RecipeUnavailable::External);
+    }
+    let (Some(provider), Some(model)) = (
+        selection.provider_plugin_id.clone(),
+        selection.model_id.clone(),
+    ) else {
+        return Err(RecipeUnavailable::NoModel);
+    };
+    let reference =
+        bcode_config::recovery::capture(config, launch).map_err(RecipeUnavailable::ConfigSource)?;
+    bcode_provider_auth::recovery::capture_policy(config, context)
+        .map_err(RecipeUnavailable::ProviderPolicy)?;
+    let names = bcode_provider_auth::recovery::recipe_names(config, context);
+    let config_source = serde_json::to_value(&reference)
+        .and_then(serde_json::from_value)
+        .map_err(|_| RecipeUnavailable::ProviderPolicy("the recovery reference is not portable"))?;
+    Ok(bcode_session_models::SubmissionExecutionDescriptor {
         version: 2,
-        provider: selection.provider_plugin_id.clone()?,
-        model: selection.model_id.clone()?,
+        provider,
+        model,
         reasoning: Some(bcode_session_models::TurnReasoningOptions {
             effort: selection.reasoning_effort.clone(),
             summary: selection.reasoning_summary.clone(),
         }),
-        model_profile: context.model_profile.clone(),
-        auth_profile: context.auth_profile.clone(),
-        config_identity: reference.execution_digest.clone(),
+        model_profile: names.model_profile.clone(),
+        auth_profile: names.auth_profile.clone(),
+        config_identity: reference.execution_digest,
         recovery_recipe: Some(Box::new(bcode_session_models::SubmissionRecoveryRecipe {
             version: 1,
-            config_source: serde_json::from_value(serde_json::to_value(reference).ok()?).ok()?,
-            model_profile: context.model_profile.clone(),
-            auth_profile: context.auth_profile.clone(),
-            auth_pool: context.auth_pool.clone(),
+            config_source,
+            model_profile: names.model_profile,
+            auth_profile: names.auth_profile,
+            auth_pool: names.auth_pool,
         })),
     })
+}
+
+/// The model selection `client_id` acts with, in `session_id` when given, for work that
+/// outlives the request, such as a workflow run a command starts. `None` when the client sent
+/// no runtime context, so it has no selection of its own to record.
+pub(crate) async fn caller_execution(
+    state: &ServerState,
+    client_id: ClientId,
+    session_id: Option<SessionId>,
+) -> Option<bcode_command::CallerExecution> {
+    let runtime = state.client_runtime_context(client_id).await?;
+    let selection = match session_id {
+        Some(session) => {
+            session_model_selection_with_runtime_context(state, session, Some(runtime.clone()))
+                .await
+        }
+        None => default_model_selection_with_runtime_context(state, Some(runtime.clone())),
+    };
+    let unavailable = |reason: String| Some(bcode_command::CallerExecution::Unavailable { reason });
+    let config = match submission_admission_config(state, Some(&runtime)) {
+        Ok(config) => config,
+        Err(error) => return unavailable(error.to_string()),
+    };
+    let launch = runtime.config_launch.clone();
+    let captured = tokio::task::spawn_blocking(move || {
+        execution_descriptor_with_recipe(&selection, &config, launch.as_deref())
+    })
+    .await;
+    match captured {
+        Ok(Ok(recipe)) => Some(bcode_command::CallerExecution::Recipe {
+            recipe: Box::new(recipe),
+        }),
+        Ok(Err(error)) => unavailable(error.reason()),
+        Err(_) => unavailable("the model selection could not be recorded".to_owned()),
+    }
 }
 
 fn submission_admission_config(
@@ -12972,9 +13061,36 @@ async fn verify_submission_model_target(
     Ok(())
 }
 
+/// The runtime context a request-only execution recipe stands for, verified against the
+/// configuration sources it names, with credentials resolved again from its profile names.
+///
+/// # Errors
+/// Returns a turn-admission error when the recipe's sources or credentials are unavailable, or
+/// its configuration changed since it was captured.
+pub(crate) fn execution_recipe_runtime_context(
+    recipe: &bcode_session_models::SubmissionExecutionDescriptor,
+    working_directory: &Path,
+    reads: &bcode_config::ConfigRecoveryConfig,
+) -> Result<ClientRuntimeContext, bcode_session::SessionError> {
+    use bcode_session_models::{SubmissionContextIssue, TurnAdmissionMetadataError};
+    verified_submission_runtime_context(recipe, working_directory, reads).map_err(|issue| {
+        bcode_session::SessionError::TurnAdmission(match issue {
+            SubmissionContextIssue::Unavailable => {
+                TurnAdmissionMetadataError::ExecutionRecipeUnavailable
+            }
+            SubmissionContextIssue::Incompatible => {
+                TurnAdmissionMetadataError::ExecutionRecipeIncompatible
+            }
+        })
+    })
+}
+
+/// `reads` is the daemon's own `[config_recovery]` policy: what a stored reference may make
+/// it read is never decided by the reference.
 fn verified_submission_runtime_context(
     descriptor: &bcode_session_models::SubmissionExecutionDescriptor,
     working_directory: &Path,
+    reads: &bcode_config::ConfigRecoveryConfig,
 ) -> Result<ClientRuntimeContext, bcode_session_models::SubmissionContextIssue> {
     use bcode_session_models::SubmissionContextIssue;
     if descriptor.version != 2 {
@@ -13002,17 +13118,18 @@ fn verified_submission_runtime_context(
     if reference.execution_digest != descriptor.config_identity {
         return Err(SubmissionContextIssue::Incompatible);
     }
-    let roots = bcode_config::recovery::default_allowed_recovery_roots(working_directory)
+    let roots = bcode_config::recovery::RecoveryRoots::for_policy(reads, working_directory)
         .map_err(|_| SubmissionContextIssue::Unavailable)?;
-    let config = bcode_config::recovery::resolve_with_roots(&reference, &roots).map_err(
-        |error| match error {
-            bcode_config::recovery::ConfigRecoveryError::Changed
-            | bcode_config::recovery::ConfigRecoveryError::UnsupportedVersion => {
-                SubmissionContextIssue::Incompatible
-            }
-            _ => SubmissionContextIssue::Unavailable,
-        },
-    )?;
+    let config =
+        bcode_config::recovery::resolve_within(&reference, &roots).map_err(
+            |error| match error {
+                bcode_config::recovery::ConfigRecoveryError::Changed
+                | bcode_config::recovery::ConfigRecoveryError::UnsupportedVersion => {
+                    SubmissionContextIssue::Incompatible
+                }
+                _ => SubmissionContextIssue::Unavailable,
+            },
+        )?;
     let original_selection = if let Some(profile) = recipe.model_profile.as_deref() {
         config
             .resolved_model_profile(profile)
@@ -13075,8 +13192,9 @@ async fn resolve_submission_context_inner(
         .await
         .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?;
     let descriptor = descriptor.clone();
+    let reads = state.startup_config.config_recovery.clone();
     tokio::task::spawn_blocking(move || {
-        verified_submission_runtime_context(&descriptor, &session.working_directory)
+        verified_submission_runtime_context(&descriptor, &session.working_directory, &reads)
     })
     .await
     .map_err(|_| bcode_session_models::SubmissionContextIssue::Unavailable)?
@@ -56240,7 +56358,7 @@ library = "libbcode_shell_plugin.dylib"
     }
 
     #[tokio::test]
-    async fn admission_captures_only_reproducible_confined_file_provenance() {
+    async fn admission_captures_only_reproducible_file_provenance_within_the_read_policy() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("repo");
         std::fs::create_dir(&root).unwrap();
@@ -56256,15 +56374,35 @@ library = "libbcode_shell_plugin.dylib"
             .effective_execution_descriptor()
             .expect("ordinary admission retains provenance");
         assert_eq!(descriptor.version, 2);
-        let recovered = verified_submission_runtime_context(descriptor, &root).unwrap();
+        let recovered = verified_submission_runtime_context(
+            descriptor,
+            &root,
+            &bcode_config::ConfigRecoveryConfig::default(),
+        )
+        .unwrap();
         assert_eq!(recovered.selected_model_id.as_deref(), Some("fake-echo"));
         assert_eq!(recovered.provider_context, context.provider_context);
+        // By default recovery reads every file the launch loaded, wherever it lives.
         let outside = directory.path().join("outside.toml");
         std::fs::write(&outside, source).unwrap();
-        let rejected = Box::pin(admit_recovery_context(
+        let accepted = Box::pin(admit_recovery_context(
             &state,
             session.id,
             admission_recovery_context(&root, outside),
+        ))
+        .await;
+        assert!(accepted.effective_execution_descriptor().is_some());
+        // Confined reads keep files outside the working and configuration directories out.
+        let confined = directory.path().join("confined.toml");
+        std::fs::write(
+            &confined,
+            format!("{source}[config_recovery]\nreads = 'confined'\n"),
+        )
+        .unwrap();
+        let rejected = Box::pin(admit_recovery_context(
+            &state,
+            session.id,
+            admission_recovery_context(&root, confined),
         ))
         .await;
         assert!(rejected.effective_execution_descriptor().is_none());
@@ -56281,7 +56419,14 @@ library = "libbcode_shell_plugin.dylib"
                 .contains("request-only-secret")
         );
         std::fs::write(path, source.replace("original", "changed")).unwrap();
-        assert!(verified_submission_runtime_context(descriptor, &root).is_err());
+        assert!(
+            verified_submission_runtime_context(
+                descriptor,
+                &root,
+                &bcode_config::ConfigRecoveryConfig::default()
+            )
+            .is_err()
+        );
         drop(state);
     }
 

@@ -15,11 +15,11 @@ use bcode_workflow_plugin_models::{
     AbortRequest, CatalogRequest, CatalogResponse, DetachRequest, Done, EditPlanRequest,
     EmitTriggerEventRequest, EmitTriggerEventResponse, EmittedTriggerEvent, InspectRunRequest,
     ListRunsRequest, MAX_RUN_LIST, MAX_WATCH_COMMITS, MAX_WATCH_WAIT_MS, RetryRequest,
-    RetryResponse, RunListCursor, RunListResponse, SaveDefinitionRequest, SaveDefinitionResponse,
-    SignalRequest, SignalResponse, StartRunRequest, StartRunResponse, TriggerStatusRequest,
-    TriggerStatusResponse, ValidateRequest, ValidateResponse, WatchCatalogRequest,
-    WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest, WatchRunsResponse,
-    error, op,
+    RetryResponse, RunLaunchContext, RunListCursor, RunListResponse, SaveDefinitionRequest,
+    SaveDefinitionResponse, SignalRequest, SignalResponse, StartRunRequest, StartRunResponse,
+    TriggerStatusRequest, TriggerStatusResponse, ValidateRequest, ValidateResponse,
+    WatchCatalogRequest, WatchCatalogResponse, WatchRunRequest, WatchRunResponse, WatchRunsRequest,
+    WatchRunsResponse, error, op,
 };
 use bcode_workflow_ui_models::{
     AbortTarget, CatalogSnapshot, RetryTarget, RunList, RunSnapshot, TaskTarget,
@@ -393,6 +393,11 @@ async fn start(hosted: &Hosted, request: StartRunRequest) -> Result<StartRunResp
         session: request.session,
         working_directory: workspace,
         pre_approved_tools: request.pre_approved_tools,
+        launch_context: request
+            .execution_recipe
+            .map(|recipe| serde_json::to_value(RunLaunchContext::new(Some(recipe))))
+            .transpose()
+            .map_err(|error| rejected(format!("invalid launch context: {error}")))?,
     };
     let submitted = hosted
         .engine
@@ -597,6 +602,7 @@ async fn retry(hosted: &Hosted, request: RetryRequest) -> Result<RetryResponse> 
         working_directory: inspection.run.working_directory.clone(),
         // A retry is a new run: its pre-approvals are chosen again when it is launched.
         pre_approved_tools: Vec::new(),
+        launch_context: inspection.run.launch_context.clone(),
     };
     let submitted = hosted
         .engine

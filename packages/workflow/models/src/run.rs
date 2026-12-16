@@ -223,6 +223,11 @@ pub struct RunRecord {
     /// not know it ignores it, so its agents ask as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_approved_tools: Vec<String>,
+    /// Who the run acts for, as the submitter's plugin recorded it: an opaque, secret-free
+    /// value that plugin interprets, such as the launching client's model selection. Child
+    /// runs inherit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_context: Option<Value>,
     /// The current execution authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease: Option<LeaseState>,
@@ -281,6 +286,9 @@ pub struct Submission {
     /// [`RunRecord::pre_approved_tools`]. Set only from an explicit choice by a person.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_approved_tools: Vec<String>,
+    /// Who the run acts for; see [`RunRecord::launch_context`]. Must be secret-free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_context: Option<Value>,
 }
 
 impl Submission {
@@ -299,6 +307,7 @@ impl Submission {
             session: None,
             working_directory: None,
             pre_approved_tools: Vec::new(),
+            launch_context: None,
         }
     }
 

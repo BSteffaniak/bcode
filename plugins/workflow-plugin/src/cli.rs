@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bcode_plugin_sdk::{StaticCliFuture, StaticCliOutcome, StaticCliRegistration};
 use bcode_workflow_ui_cli::{Outcome, WorkflowCliHost, WorkflowsArgs, WorkflowsCommand};
 use bcode_workflow_ui_client::person::DaemonPersonRequests;
-use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
+use bcode_workflow_ui_client::{LaunchSelection, ServiceHost, ServiceHostOptions, WorkflowClient};
 use clap::{CommandFactory, FromArgMatches};
 
 /// The command's name under `bcode`.
@@ -27,9 +27,16 @@ pub fn registration() -> StaticCliRegistration {
 fn invoke(matches: clap::ArgMatches) -> StaticCliFuture {
     Box::pin(async move {
         let args = WorkflowsArgs::from_arg_matches(&matches).map_err(|error| error.to_string())?;
+        // The full-screen UI owns the terminal, so only a plain `run` may ask on it.
+        let launch_selection = if matches!(args.command, Some(WorkflowsCommand::Run { .. })) {
+            LaunchSelection::ClientOnTerminal
+        } else {
+            LaunchSelection::Client
+        };
         let mut host = ServiceHost::new(
             WorkflowClient::daemon(),
             ServiceHostOptions {
+                launch_selection,
                 keymap_overrides: crate::config::ui_keymap_overrides(),
                 person_requests: Some(Arc::new(DaemonPersonRequests::default_endpoint())),
                 ..ServiceHostOptions::current_directory()

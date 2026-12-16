@@ -7010,6 +7010,7 @@ library = "libcommands.dylib"
                     plugin_id: "bcode.commands".to_string(),
                     command_id: "example.run".to_string(),
                 },
+                caller_execution: false,
             };
             registry.register(contribution);
             0
@@ -7924,6 +7925,7 @@ library = "libexample_plugin.dylib"
                     plugin_id: "example.hello".to_string(),
                     command_id: "hello.fixture".to_string(),
                 },
+                caller_execution: false,
             });
             0
         }

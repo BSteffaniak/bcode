@@ -266,6 +266,10 @@ pub async fn submit_child(
         .working_directory
         .clone()
         .or_else(|| parent_run.working_directory.clone());
+    let launch_context = submission
+        .launch_context
+        .clone()
+        .or_else(|| parent_run.launch_context.clone());
     let mut admission = admission::prepare(core, submission).await?;
     let retry = admission
         .workflow
@@ -280,6 +284,7 @@ pub async fn submit_child(
     admission.run.policy = parent_run.policy.clone();
     admission.run.policy.retry = retry;
     admission.run.working_directory = working_directory;
+    admission.run.launch_context = launch_context;
     admission.max_descendants = parent_run.policy.limits.max_descendants;
     match admission::store(core, admission).await? {
         AdmitOutcome::Admitted(child) => {

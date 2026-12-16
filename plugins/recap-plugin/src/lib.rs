@@ -71,6 +71,7 @@ pub fn commands() -> Vec<CommandContribution> {
                     plugin_id: PLUGIN_ID.into(),
                     command_id: id,
                 },
+                caller_execution: false,
             }
         })
         .collect()

@@ -75,6 +75,7 @@ fn command() -> CommandContribution {
             plugin_id: PLUGIN_ID.into(),
             command_id: COMMAND_ID.into(),
         },
+        caller_execution: false,
     }
 }
 

@@ -330,7 +330,39 @@ pub async fn spawn(
             "delegated children are created only by the host's delegation operation",
         );
     }
-    let runtime = state.client_runtime_context(client_id).await;
+    let mut request = request;
+    // A recipe stands in for the runtime context of the client the caller acts for; it is
+    // resolved for the child's working directory and never retained with the request.
+    let runtime = if let Some(recipe) = request.admission.execution_recipe.take() {
+        match crate::execution_recipe_runtime_context(
+            &recipe,
+            &request.creation.working_directory,
+            &state.startup_config.config_recovery,
+        ) {
+            Ok(runtime) => Some(runtime),
+            Err(bcode_session::SessionError::TurnAdmission(error)) => {
+                return failed(
+                    SessionSpawnStage::Preparation,
+                    match error {
+                        bcode_session_models::TurnAdmissionMetadataError::ExecutionRecipeIncompatible => {
+                            "execution_recipe_incompatible"
+                        }
+                        _ => "execution_recipe_unavailable",
+                    },
+                    &error.to_string(),
+                );
+            }
+            Err(error) => {
+                return failed(
+                    SessionSpawnStage::Preparation,
+                    "execution_recipe_unavailable",
+                    &error.to_string(),
+                );
+            }
+        }
+    } else {
+        state.client_runtime_context(client_id).await
+    };
     Box::pin(spawn_with_runtime(state, client_id, runtime, request)).await
 }
 
@@ -360,6 +392,9 @@ async fn spawn_with_runtime(
     runtime: Option<crate::ClientRuntimeContext>,
     request: SessionSpawnRequest,
 ) -> SessionSpawnResult {
+    let mut request = request;
+    // The runtime context is already chosen; a recipe is never retained with the request.
+    request.admission.execution_recipe = None;
     if request.version != 1 {
         return failed(
             SessionSpawnStage::Preparation,

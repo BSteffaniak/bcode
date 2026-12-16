@@ -131,6 +131,7 @@ fn skills_command(id: &str, title: &str, description: &str) -> CommandContributi
             plugin_id: "bcode.skills".to_string(),
             command_id: id.to_string(),
         },
+        caller_execution: false,
     }
 }
 

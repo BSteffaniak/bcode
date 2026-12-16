@@ -138,6 +138,7 @@ fn diff_toggle_command() -> CommandContribution {
             plugin_id: "bcode.code_review".to_string(),
             command_id: "diff.toggle".to_string(),
         },
+        caller_execution: false,
     }
 }
 

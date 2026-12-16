@@ -96,6 +96,12 @@ requires interactive review of the selected source, vault, and owned profile bef
 reading the selected value or unlocking storage. Existing credentials are never
 replaced by import. OAuth tokens are not portable static keys and are not copied.
 
+`bcode auth import --selected` copies the key the remembered model selection reads from a
+launch environment variable (one the provider declares for the credential) into an owned
+sshenv profile, with the same review, then points the remembered selection at that profile
+instead of the variable. Work that outlives the launching shell, such as a workflow run, can
+then resolve the credential from the vault.
+
 Automatic discovery respects `--no-credential-discovery`,
 `BCODE_NO_CREDENTIAL_DISCOVERY=1`, and `[onboarding] credential_discovery = false`.
 Any opt-out wins; explicitly selecting one source for import is independent of automatic

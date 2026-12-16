@@ -14,7 +14,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Map, Value};
 
 use crate::continuation;
-use crate::runs::{self, Launch, PreApproval, Workflows};
+use crate::runs::{self, Launch, LaunchExecution, PreApproval, Workflows};
 use crate::templates;
 
 /// How the working agent may delegate.
@@ -226,12 +226,19 @@ async fn subcommand(command: GoalCommand) -> Result<i32, String> {
             follow: options,
         } => {
             let workspace = std::env::current_dir().map_err(|error| error.to_string())?;
+            let launch = Launch {
+                workspace: Some(workspace),
+                session: None,
+                // A continuation does not inherit pre-approvals: they are chosen per launch.
+                pre_approved_tools: Vec::new(),
+                execution: client_execution().await?,
+            };
             let started = workflows
                 .continue_run(
                     templates::GOAL,
                     &RunId::new(run.clone()),
                     max_iterations,
-                    Some(workspace),
+                    &launch,
                 )
                 .await?;
             if !options.json && !options.detach {
@@ -260,6 +267,7 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
         workspace: Some(workspace),
         session: args.session.clone(),
         pre_approved_tools: Vec::new(),
+        execution: client_execution().await?,
     };
     let workflows = Workflows::default_endpoint();
     let choice = PreApproval::from_flags(&args.pre_approve, args.pre_approve_listed);
@@ -273,7 +281,7 @@ async fn run(args: GoalArgs) -> Result<i32, String> {
     }
     launch.pre_approved_tools = tools;
     let started = workflows
-        .start(&launch.request(templates::GOAL, args.params()))
+        .start(&launch.request(templates::GOAL, args.params())?)
         .await?;
     if !args.follow.json && !args.follow.detach {
         eprintln!("goal run {} started", started.run_id);
@@ -300,6 +308,14 @@ fn pre_approval_lines(
         }
         _ => Vec::new(),
     }
+}
+
+/// This process's model selection, read off the async runtime: it reads configuration
+/// files and the selected credential's metadata.
+async fn client_execution() -> Result<LaunchExecution, String> {
+    tokio::task::spawn_blocking(LaunchExecution::current)
+        .await
+        .map_err(|error| format!("the model selection was not read: {error}"))
 }
 
 /// The questions in `snapshot` not yet printed, as lines telling how to answer them.

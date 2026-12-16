@@ -122,9 +122,12 @@ can retry. Normal bounded reads do not replay history or repair this projection.
 Automatic compaction also uses a version-2 provider-retry checkpoint, separate from the version-1
 synthesis envelope. It retains the original activation and execution counters, selected compaction
 plan and protected phase. Recovery verifies canonical activation evidence, the exact original
-execution descriptor and session ownership. Config-recovery sources remain confined to
-verified allowed roots; private restart fixtures retain their config inside the session root rather
-than relaxing confinement. Recovery does not select replacement-daemon defaults. FIFO dispatch
+execution descriptor and session ownership. Config-recovery sources are replayed under the
+daemon's own `[config_recovery]` policy, never one a stored reference names: by default any file
+the launch loaded, wherever it or a symlink to it points (`..` resolved first); with
+`reads = "confined"`, only the session root, the configuration directory and `allowed_roots`.
+Either way a file whose content changed since capture is refused. Recovery does not select
+replacement-daemon defaults. FIFO dispatch
 requires the same session, activation sequence, submission ID and turn target as the oldest
 activated record. It neither reactivates input nor skips unresolved work.
 

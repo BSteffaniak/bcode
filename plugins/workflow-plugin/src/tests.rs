@@ -214,6 +214,8 @@ struct FakeState {
     routes: BTreeMap<String, Option<String>>,
     /// Each admitted turn's pre-approved tools, by idempotency key.
     pre_approved: BTreeMap<String, Vec<String>>,
+    /// The model selection each admitted turn acts with, by idempotency key.
+    recipes: BTreeMap<String, Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>>,
 }
 
 impl FakeSessions {
@@ -228,6 +230,10 @@ impl FakeSessions {
 
     fn admit(&self, session: &str, request: &AgentTurnRequest) -> String {
         let mut state = self.state();
+        state.recipes.insert(
+            request.idempotency_key.clone(),
+            request.execution.recipe.clone(),
+        );
         let count = state.turns.len();
         state
             .routes
@@ -588,6 +594,61 @@ input = "{'stdout': steps.build.output.stdout}"
     assert_eq!(state.turns.len(), 1);
     let (_, _, prompt) = state.turns.values().next().expect("a turn");
     assert!(prompt.contains("\"stdout\": \"built\""), "{prompt}");
+}
+
+/// A secret-free model selection, as a launching client records it.
+fn recipe(model: &str) -> Box<bcode_session_models::SubmissionExecutionDescriptor> {
+    Box::new(bcode_session_models::SubmissionExecutionDescriptor {
+        version: 2,
+        provider: "bcode.openai-compatible".into(),
+        model: model.into(),
+        reasoning: None,
+        model_profile: Some("astra".into()),
+        auth_profile: Some("openai".into()),
+        config_identity: "0".repeat(64),
+        recovery_recipe: None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_turns_act_with_the_selection_the_run_was_started_with() {
+    let fixture = Fixture::new();
+    fixture.definition("review", REVIEW);
+    fixture.sessions.finish.store(true, Ordering::SeqCst);
+    let host = fixture.host("daemon-a");
+    let client = client(&host);
+    let mut with_selection = fixture.start("review");
+    with_selection.execution_recipe = Some(recipe("gpt-6.3-astra"));
+    let started = client.start(&with_selection).await.expect("start");
+    let snapshot = watch_until(&client, &started.run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    assert_eq!(
+        snapshot.summary.status,
+        RunStatus::Completed,
+        "{:?}",
+        snapshot.error
+    );
+    let without = client.start(&fixture.start("review")).await.expect("start");
+    watch_until(&client, &without.run_id, |snapshot| {
+        snapshot.summary.status.is_terminal()
+    })
+    .await;
+    let recipes = fixture.sessions.recorded().recipes;
+    let of = |run: &RunId| {
+        recipes
+            .iter()
+            .find(|(key, _)| key.starts_with(&format!("workflow/{run}/")))
+            .map(|(_, recipe)| recipe.clone())
+            .expect("the run admitted a turn")
+    };
+    assert_eq!(of(&started.run_id), Some(recipe("gpt-6.3-astra")));
+    assert_eq!(
+        of(&without.run_id),
+        None,
+        "without a selection the daemon's applies"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

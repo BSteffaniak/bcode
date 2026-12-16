@@ -32,7 +32,7 @@ use bcode_workflow_ui::{
     ComponentTheme, Feed, HostError, HostFuture, HostTask, UiOptions, WorkflowUi, WorkflowUiHost,
 };
 use bcode_workflow_ui_client::person::DaemonPersonRequests;
-use bcode_workflow_ui_client::{ServiceHost, ServiceHostOptions, WorkflowClient};
+use bcode_workflow_ui_client::{LaunchSelection, ServiceHost, ServiceHostOptions, WorkflowClient};
 use bmux_tui::event::{Event, EventOutcome};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
@@ -74,6 +74,7 @@ impl PluginTuiSurfaceFactory for Factory {
                     session: request.session_id.map(|session| session.to_string()),
                     keymap_overrides: crate::config::ui_keymap_overrides(),
                     person_requests: Some(Arc::new(DaemonPersonRequests::default_endpoint())),
+                    launch_selection: LaunchSelection::Client,
                     ..ServiceHostOptions::default()
                 },
                 runtime,

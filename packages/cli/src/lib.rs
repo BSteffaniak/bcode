@@ -4756,7 +4756,8 @@ enum AuthCommand {
     /// Review and copy one provider-declared external API key into an owned sshenv profile.
     Import {
         /// Registered provider ID.
-        provider: String,
+        #[arg(required_unless_present = "selected")]
+        provider: Option<String>,
         /// Registered secret-field authentication method.
         #[arg(long, default_value = "api_key")]
         method: String,
@@ -4764,8 +4765,13 @@ enum AuthCommand {
         #[arg(long, default_value = "api_key")]
         credential: String,
         /// Source index shown by `auth discover` (explicit import works with discovery disabled).
-        #[arg(long)]
-        source: usize,
+        #[arg(long, required_unless_present = "selected")]
+        source: Option<usize>,
+        /// Copy the key your saved model selection reads from an environment variable, then
+        /// switch that selection to the saved profile, so delegated work such as workflow runs
+        /// can use it after this shell exits.
+        #[arg(long, conflicts_with_all = ["provider", "source", "method", "credential"])]
+        selected: bool,
         /// Destination profile; defaults to the provider's selected profile.
         #[arg(long)]
         profile: Option<String>,
@@ -19511,6 +19517,7 @@ async fn send_message_observed_inner(
                         idempotency_key,
                         activity: None,
                         execution: launch_options.turn_execution_options(),
+                        execution_recipe: None,
                         context: bcode_session_models::TurnContext::default(),
                     },
                 )

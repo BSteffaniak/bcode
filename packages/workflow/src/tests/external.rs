@@ -253,8 +253,38 @@ async fn child_runs_inherit_the_parents_limits(backend: Backend) {
     );
 }
 
+async fn the_launch_context_is_stored_and_inherited_by_child_runs(backend: Backend) {
+    let store = Store::new(backend).await;
+    let (clock, world) = setup();
+    let engine = engine(&store, "a", &clock, &world);
+    let launch = json!({ "version": 1, "execution_recipe": { "model": "m" } });
+    let mut submission = Submission::new(holding(), Value::Null);
+    submission.launch_context = Some(launch.clone());
+    let run = engine.submit(submission).await.expect("submit").run;
+    assert_eq!(run.launch_context.as_ref(), Some(&launch));
+    engine.run_until_idle().await.expect("park");
+    let stored = engine
+        .reader()
+        .run(&run.id)
+        .await
+        .expect("read")
+        .expect("the run");
+    assert_eq!(stored.launch_context.as_ref(), Some(&launch));
+    let hold = task_by_step(&engine, &run.id, "hold").await;
+    let echo = Workflow::new(
+        "echo",
+        vec![plugin("say", "echo", Value::Null).with_input("input")],
+    );
+    let child = engine
+        .submit_child(&run.id, hold.id, Submission::new(echo, json!("hi")))
+        .await
+        .expect("a child run");
+    assert_eq!(child.run.launch_context.as_ref(), Some(&launch));
+}
+
 both_backends!(
     spawned_tasks_run_under_their_parent_and_hold_its_end,
     aborting_the_parent_aborts_spawned_tasks,
     child_runs_inherit_the_parents_limits,
+    the_launch_context_is_stored_and_inherited_by_child_runs,
 );

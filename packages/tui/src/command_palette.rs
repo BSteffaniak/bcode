@@ -212,6 +212,7 @@ mod tests {
                 plugin_id: "bcode.example".to_string(),
                 command_id: "example.dynamic".to_string(),
             },
+            caller_execution: false,
         });
         let palette = BmuxCommandPalette::with_command_contributions(
             registry.commands_for_surface(&CommandSurface::Palette),
@@ -265,6 +266,7 @@ mod tests {
                 plugin_id: "bcode.example".to_string(),
                 command_id: "example.hidden".to_string(),
             },
+            caller_execution: false,
         }]);
 
         assert!(

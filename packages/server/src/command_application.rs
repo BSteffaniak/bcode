@@ -84,6 +84,8 @@ impl<'a> CommandApplicationHandle<'a> {
             )
         })?;
         let canonical_launch_root = session_id.is_none().then(|| directory.clone());
+        // The plugin-context gate attaches the caller's model selection from the
+        // authenticated client; the payload never carries one.
         request.command.context = Some(bcode_command::CommandInvocationContext::new(
             session_id, &directory,
         ));
@@ -159,6 +161,23 @@ fn decode<E: bmux_plugin_sdk::TypedServiceEndpoint>(
             "invalid_command_response",
             "command owner returned an invalid typed response",
         )
+    })
+}
+
+/// Whether the command declared that it acts with its caller's model selection; capturing
+/// that selection reads configuration and credential metadata, so only such commands pay.
+pub fn wants_caller_execution(state: &ServerState, plugin: &str, command_id: &str) -> bool {
+    [
+        bcode_command::CommandSurface::Palette,
+        bcode_command::CommandSurface::Slash,
+    ]
+    .iter()
+    .flat_map(|surface| state.plugins.registered_command_contributions(surface))
+    .any(|contribution| {
+        contribution.caller_execution
+            && matches!(&contribution.action,
+                bcode_command::CommandAction::Plugin { plugin_id, command_id: id }
+                if plugin_id == plugin && id == command_id)
     })
 }
 

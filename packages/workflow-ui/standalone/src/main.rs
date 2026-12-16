@@ -18,7 +18,9 @@ use std::sync::Arc;
 use bcode_client::{BcodeClient, InstalledDaemonStart};
 use bcode_workflow_ui_cli::{Outcome, WorkflowCliHost, WorkflowsArgs};
 use bcode_workflow_ui_client::person::DaemonPersonRequests;
-use bcode_workflow_ui_client::{DaemonService, ServiceHost, ServiceHostOptions, WorkflowClient};
+use bcode_workflow_ui_client::{
+    DaemonService, LaunchSelection, ServiceHost, ServiceHostOptions, WorkflowClient,
+};
 use clap::Parser;
 
 /// Durable workflows: discover, start, watch and edit them.
@@ -91,6 +93,7 @@ async fn main() -> ExitCode {
     let host = ServiceHost::new(
         WorkflowClient::new(Arc::new(DaemonService::new(client.clone()))),
         ServiceHostOptions {
+            launch_selection: LaunchSelection::Client,
             keymap_overrides: keymap_overrides(),
             person_requests: Some(Arc::new(DaemonPersonRequests::new(client))),
             ..ServiceHostOptions::current_directory()

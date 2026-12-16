@@ -84,6 +84,7 @@ fn open_picker_command() -> CommandContribution {
             plugin_id: PLUGIN_ID.to_string(),
             command_id: COMMAND_OPEN_PICKER.to_string(),
         },
+        caller_execution: false,
     }
 }
 
@@ -105,6 +106,7 @@ fn open_latest_command() -> CommandContribution {
             plugin_id: PLUGIN_ID.to_string(),
             command_id: COMMAND_OPEN_LATEST.to_string(),
         },
+        caller_execution: false,
     }
 }
 

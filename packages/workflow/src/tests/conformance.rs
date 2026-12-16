@@ -73,6 +73,7 @@ pub(super) fn run_record(id: &str, owner: &str, parent: Option<(&RunId, &RunId)>
         session: None,
         working_directory: None,
         pre_approved_tools: Vec::new(),
+        launch_context: None,
         lease: Some(LeaseState {
             owner: OwnerId::new(owner),
             epoch: 1,

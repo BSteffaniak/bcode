@@ -755,6 +755,7 @@ mod tests {
                 plugin_id: "bcode.loop".to_owned(),
                 command_id: id.to_owned(),
             },
+            caller_execution: false,
         }
     }
 

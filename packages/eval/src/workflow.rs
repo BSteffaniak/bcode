@@ -404,6 +404,8 @@ async fn execute_async(
         idempotency_key: None,
         // Eval runs keep the evaluated permission behavior: nothing is pre-approved.
         pre_approved_tools: Vec::new(),
+        // Evaluation runs act with the isolated daemon's configuration.
+        execution_recipe: None,
     };
     let _daemon_env = prepare_agent_daemon_isolation(variant, rep_dir)?;
     let client = bcode_client::BcodeClient::default_endpoint()

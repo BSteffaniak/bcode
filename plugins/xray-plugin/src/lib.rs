@@ -55,6 +55,7 @@ fn open_command() -> CommandContribution {
         arguments: Vec::new(),
         session: bcode_command::CommandSessionRequirement::Required,
         execution: bcode_command::CommandExecution::Normal,
+        caller_execution: false,
     }
 }
 
@@ -133,6 +134,7 @@ mod tests {
             context: Some(CommandInvocationContext {
                 session_id: Some("00000000-0000-0000-0000-000000000001".parse().unwrap()),
                 working_directory: "/not-a-target".into(),
+                caller_execution: None,
             }),
         }
     }
@@ -164,6 +166,7 @@ mod tests {
         request.context = Some(CommandInvocationContext {
             session_id: None,
             working_directory: "/not-a-target".into(),
+            caller_execution: None,
         });
         assert!(!invoke(&request).success);
         request = self::request();

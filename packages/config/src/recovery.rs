@@ -256,7 +256,7 @@ impl ConfigSourceAuthority {
         if self.read_only {
             let (replayed, source_presence) = replay_inner(
                 sources,
-                &self.roots,
+                &RecoveryRoots::Within(self.roots.clone()),
                 Some(targets),
                 Some(&PinnedPools {
                     targets: &self.pool_targets,
@@ -701,7 +701,23 @@ pub fn capture_with_sources(
     sources: &ConfigRecoverySources,
     allowed_roots: &[PathBuf],
 ) -> Result<ConfigRecoveryReference, ConfigRecoveryError> {
-    let (replayed, source_presence) = replay(sources, allowed_roots)?;
+    capture_within(
+        effective,
+        sources,
+        &RecoveryRoots::Within(allowed_roots.to_vec()),
+    )
+}
+
+/// [`capture_with_sources`] reading only what `roots` allows.
+///
+/// # Errors
+/// As [`capture_with_sources`].
+pub fn capture_within(
+    effective: &BcodeConfig,
+    sources: &ConfigRecoverySources,
+    roots: &RecoveryRoots,
+) -> Result<ConfigRecoveryReference, ConfigRecoveryError> {
+    let (replayed, source_presence) = replay(sources, roots)?;
     let execution_digest = execution_fingerprint(effective)?;
     if execution_digest != execution_fingerprint(&replayed)? {
         return Err(ConfigRecoveryError::Changed);
@@ -724,10 +740,21 @@ pub fn resolve_with_roots(
     reference: &ConfigRecoveryReference,
     allowed_roots: &[PathBuf],
 ) -> Result<BcodeConfig, ConfigRecoveryError> {
+    resolve_within(reference, &RecoveryRoots::Within(allowed_roots.to_vec()))
+}
+
+/// [`resolve_with_roots`] reading only what `roots` allows.
+///
+/// # Errors
+/// As [`resolve_with_roots`].
+pub fn resolve_within(
+    reference: &ConfigRecoveryReference,
+    roots: &RecoveryRoots,
+) -> Result<BcodeConfig, ConfigRecoveryError> {
     if reference.schema_version != CONFIG_RECOVERY_VERSION {
         return Err(ConfigRecoveryError::UnsupportedVersion);
     }
-    let (config, presence) = replay(&reference.sources, allowed_roots)?;
+    let (config, presence) = replay(&reference.sources, roots)?;
     if presence != reference.source_presence
         || execution_fingerprint(&config)? != reference.execution_digest
     {
@@ -736,20 +763,20 @@ pub fn resolve_with_roots(
     Ok(config)
 }
 
-fn confined(path: &Path, cwd: &Path, roots: &[PathBuf]) -> Result<PathBuf, ConfigRecoveryError> {
+fn confined(
+    path: &Path,
+    cwd: &Path,
+    roots: &RecoveryRoots,
+) -> Result<PathBuf, ConfigRecoveryError> {
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
         cwd.join(path)
     };
-    // For absent optional layers, canonicalize the nearest existing ancestor.
-    // This also rejects traversal and symlink escapes, including missing tails.
-    if path
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
-    {
-        return Err(ConfigRecoveryError::SourceBounds);
-    }
+    // `..` is resolved lexically, as the loader read the path; what it names is then
+    // confined like any other path. For absent optional layers, canonicalize the nearest
+    // existing ancestor. Confined roots also reject symlink escapes, including missing tails.
+    let path = lexically_normal(&path)?;
     let mut ancestor = path.as_path();
     while !ancestor.exists() {
         ancestor = ancestor.parent().ok_or(ConfigRecoveryError::SourceBounds)?;
@@ -757,7 +784,9 @@ fn confined(path: &Path, cwd: &Path, roots: &[PathBuf]) -> Result<PathBuf, Confi
     let canonical = ancestor
         .canonicalize()
         .map_err(|_| ConfigRecoveryError::InvalidSource)?;
-    if !roots.iter().any(|root| canonical.starts_with(root)) {
+    if let RecoveryRoots::Within(roots) = roots
+        && !roots.iter().any(|root| canonical.starts_with(root))
+    {
         return Err(ConfigRecoveryError::SourceBounds);
     }
     if ancestor == path {
@@ -769,33 +798,24 @@ fn confined(path: &Path, cwd: &Path, roots: &[PathBuf]) -> Result<PathBuf, Confi
 
 fn replay(
     sources: &ConfigRecoverySources,
-    allowed_roots: &[PathBuf],
+    roots: &RecoveryRoots,
 ) -> Result<(BcodeConfig, Vec<bool>), ConfigRecoveryError> {
-    replay_inner(sources, allowed_roots, None, None)
+    replay_inner(sources, roots, None, None)
 }
 
 fn replay_inner(
     sources: &ConfigRecoverySources,
-    allowed_roots: &[PathBuf],
+    roots: &RecoveryRoots,
     exact_targets: Option<&[PathBuf]>,
     pool_targets: Option<&PinnedPools<'_>>,
 ) -> Result<(BcodeConfig, Vec<bool>), ConfigRecoveryError> {
     if sources.inline_overrides || !sources.cwd.is_absolute() {
         return Err(ConfigRecoveryError::Unavailable);
     }
-    if sources.discovered_paths.len() > MAX_LAYERS || allowed_roots.len() > MAX_LAYERS {
+    if sources.discovered_paths.len() > MAX_LAYERS {
         return Err(ConfigRecoveryError::SourceBounds);
     }
-    let roots = allowed_roots
-        .iter()
-        .map(|root| {
-            if !root.is_absolute() {
-                return Err(ConfigRecoveryError::SourceBounds);
-            }
-            root.canonicalize()
-                .map_err(|_| ConfigRecoveryError::SourceBounds)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let roots = roots.canonical()?;
     let paths = sources.exclusive_config_path.as_ref().map_or_else(
         || {
             sources
@@ -872,7 +892,7 @@ fn replay_layer(
     raw: &str,
     logical: &Path,
     sources: &ConfigRecoverySources,
-    roots: &[PathBuf],
+    roots: &RecoveryRoots,
     pool_targets: Option<&PinnedPools<'_>>,
     remaining: &mut u64,
 ) -> Result<toml::Value, ConfigRecoveryError> {
@@ -1073,6 +1093,80 @@ pub fn sources_from_overrides(
     sources
 }
 
+/// Which files replaying a launch's configuration may read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryRoots {
+    /// Any file the launch loaded, wherever it lives or a symlink to it points.
+    Any,
+    /// Only files that resolve inside these absolute directories.
+    Within(Vec<PathBuf>),
+}
+
+impl RecoveryRoots {
+    /// The roots `config`'s `[config_recovery]` policy allows, for a launch in `cwd`.
+    ///
+    /// # Errors
+    /// Rejects a relative `cwd`, or a working or configured root that cannot be resolved.
+    pub fn for_config(config: &BcodeConfig, cwd: &Path) -> Result<Self, ConfigRecoveryError> {
+        Self::for_policy(&config.config_recovery, cwd)
+    }
+
+    /// The roots `policy` allows, for a launch in `cwd`.
+    ///
+    /// # Errors
+    /// As [`RecoveryRoots::for_config`].
+    pub fn for_policy(
+        policy: &crate::ConfigRecoveryConfig,
+        cwd: &Path,
+    ) -> Result<Self, ConfigRecoveryError> {
+        match policy.reads {
+            crate::ConfigRecoveryReads::Any => Ok(Self::Any),
+            crate::ConfigRecoveryReads::Confined => {
+                let mut roots = default_allowed_recovery_roots(cwd)?;
+                roots.extend(policy.allowed_roots.iter().cloned());
+                Ok(Self::Within(roots))
+            }
+        }
+    }
+
+    fn canonical(&self) -> Result<Self, ConfigRecoveryError> {
+        let Self::Within(roots) = self else {
+            return Ok(Self::Any);
+        };
+        if roots.len() > MAX_LAYERS {
+            return Err(ConfigRecoveryError::SourceBounds);
+        }
+        roots
+            .iter()
+            .map(|root| {
+                if !root.is_absolute() {
+                    return Err(ConfigRecoveryError::SourceBounds);
+                }
+                root.canonicalize()
+                    .map_err(|_| ConfigRecoveryError::SourceBounds)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self::Within)
+    }
+}
+
+/// `path` with `.` and `..` components resolved lexically; `..` above the root is rejected.
+fn lexically_normal(path: &Path) -> Result<PathBuf, ConfigRecoveryError> {
+    let mut normal = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !normal.pop() || normal.as_os_str().is_empty() {
+                    return Err(ConfigRecoveryError::SourceBounds);
+                }
+            }
+            other => normal.push(other),
+        }
+    }
+    Ok(normal)
+}
+
 /// Default independently authorized recovery roots: session working directory
 /// and this process's user configuration directory, never recipe-provided roots.
 ///
@@ -1110,10 +1204,10 @@ pub fn capture(
     let sources = launch
         .and_then(|launch| launch.recovery_sources.as_ref())
         .ok_or(ConfigRecoveryError::Unavailable)?;
-    capture_with_sources(
+    capture_within(
         effective,
         sources,
-        &default_allowed_recovery_roots(&sources.cwd)?,
+        &RecoveryRoots::for_config(effective, &sources.cwd)?,
     )
 }
 
@@ -1192,7 +1286,92 @@ mod tests {
         symlink(&replacement, &pool).unwrap();
         assert!(authority.verify(&effective, &source).is_err());
         // Durable maintenance replay does not gain the read-only Nix target authority.
-        assert!(replay(&source, &[dir.path().to_owned()]).is_err());
+        assert!(replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()])).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_reads_follow_symlinks_and_parent_components_that_confined_reads_refuse() {
+        use std::os::unix::fs::symlink;
+        // A Home Manager layout: every file is a symlink into an immutable store, and a
+        // provider preset names its pool file relative to itself with `..`.
+        let dir = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("providers")).unwrap();
+        std::fs::write(
+            store.path().join("astra.toml"),
+            "auth_pool_config='../pools.toml'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store.path().join("pools.toml"),
+            "schema_version=1\n[auth.pools.accounts]\nprofiles=['one']\n",
+        )
+        .unwrap();
+        symlink(
+            store.path().join("astra.toml"),
+            dir.path().join("providers/astra.toml"),
+        )
+        .unwrap();
+        symlink(
+            store.path().join("pools.toml"),
+            dir.path().join("pools.toml"),
+        )
+        .unwrap();
+        let source = ConfigRecoverySources {
+            cwd: dir.path().to_owned(),
+            exclusive_config_path: Some(dir.path().join("providers/astra.toml")),
+            ..Default::default()
+        };
+        let default =
+            RecoveryRoots::for_policy(&crate::ConfigRecoveryConfig::default(), dir.path()).unwrap();
+        assert_eq!(default, RecoveryRoots::Any);
+        let effective = replay(&source, &default).unwrap().0;
+        assert_eq!(effective.auth.pools["accounts"].profiles, vec!["one"]);
+        let confined = |allowed_roots: Vec<PathBuf>| {
+            RecoveryRoots::for_policy(
+                &crate::ConfigRecoveryConfig {
+                    reads: crate::ConfigRecoveryReads::Confined,
+                    allowed_roots,
+                },
+                dir.path(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            replay(&source, &confined(Vec::new())).unwrap_err(),
+            ConfigRecoveryError::SourceBounds,
+            "confined reads refuse symlinks out of their roots"
+        );
+        let with_store = confined(vec![store.path().to_owned()]);
+        assert_eq!(replay(&source, &with_store).unwrap().0, effective);
+        // `..` is resolved before confinement, so it cannot climb out of the roots either.
+        let climbing = ConfigRecoverySources {
+            cwd: dir.path().join("providers"),
+            exclusive_config_path: Some(dir.path().join("providers/../providers/astra.toml")),
+            ..Default::default()
+        };
+        assert_eq!(replay(&climbing, &with_store).unwrap().0, effective);
+        let outside = dir.path().parent().unwrap().join(format!(
+            "{}-outside",
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("other.toml"), "").unwrap();
+        let escaping = ConfigRecoverySources {
+            cwd: dir.path().to_owned(),
+            exclusive_config_path: Some(
+                dir.path()
+                    .join("..")
+                    .join(outside.file_name().unwrap())
+                    .join("other.toml"),
+            ),
+            ..Default::default()
+        };
+        let refused = replay(&escaping, &with_store).unwrap_err();
+        assert!(replay(&escaping, &RecoveryRoots::Any).is_ok());
+        std::fs::remove_dir_all(&outside).unwrap();
+        assert_eq!(refused, ConfigRecoveryError::SourceBounds);
     }
 
     #[test]
@@ -1209,7 +1388,9 @@ mod tests {
         )
         .unwrap();
         let source = sources(dir.path(), &["sol.toml"]);
-        let effective = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert_eq!(effective.auth.pools["accounts"].profiles, vec!["one"]);
         let authority = ConfigSourceAuthority::capture_read_only(&source).unwrap();
         assert!(authority.verify(&effective, &source).is_ok());
@@ -1233,9 +1414,12 @@ mod tests {
         let link = dir.path().join("config.toml");
         std::os::unix::fs::symlink(&first, &link).unwrap();
         let sources = sources(dir.path(), &["config.toml"]);
-        let effective = replay(&sources, &[immutable.path().to_path_buf()])
-            .unwrap()
-            .0;
+        let effective = replay(
+            &sources,
+            &RecoveryRoots::Within(vec![immutable.path().to_path_buf()]),
+        )
+        .unwrap()
+        .0;
         let authority = ConfigSourceAuthority::capture_read_only(&sources).unwrap();
         assert!(authority.verify(&effective, &sources).is_ok());
         assert!(ConfigSourceAuthority::capture(&sources).is_err());
@@ -1252,13 +1436,17 @@ mod tests {
         std::fs::write(&target, "[model]\nprofile='before'\n").unwrap();
         let sources = sources(dir.path(), &["config.toml"]);
         let roots = vec![dir.path().to_owned()];
-        let before = replay(&sources, &roots).unwrap().0;
+        let before = replay(&sources, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         let authority = ConfigSourceAuthority::capture(&sources).unwrap();
         let original = authority.verify(&before, &sources).unwrap();
         let replacement = dir.path().join("replacement.toml");
         std::fs::write(&replacement, "[model]\nprofile='after'\n").unwrap();
         std::fs::rename(&replacement, &target).unwrap();
-        let after = replay(&sources, &roots).unwrap().0;
+        let after = replay(&sources, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         assert_eq!(
             authority.verify(&before, &sources),
             Err(ConfigRecoveryError::Changed)
@@ -1280,7 +1468,12 @@ mod tests {
         }
         let original = sources(dir.path(), &["first.toml", "second.toml"]);
         let authority = ConfigSourceAuthority::capture(&original).unwrap();
-        let effective = replay(&original, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(
+            &original,
+            &RecoveryRoots::Within(vec![dir.path().to_owned()]),
+        )
+        .unwrap()
+        .0;
         for index in 0..10 {
             let mut changed = original.clone();
             match index {
@@ -1394,7 +1587,9 @@ mod tests {
             ..Default::default()
         };
         let authority = ConfigSourceAuthority::capture_read_only(&source).unwrap();
-        let effective = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         let mut changed = source.clone();
         changed.cwd = second.clone();
         changed.discovered_paths =
@@ -1432,7 +1627,9 @@ mod tests {
         };
         std::fs::write(&source.discovered_paths[0], "").unwrap();
         let authority = ConfigSourceAuthority::capture_read_only(&source).unwrap();
-        let daemon_effective = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let daemon_effective = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         let client = ConfigRecoverySources {
             cwd: second.clone(),
             discovered_paths: vec![second.join("bcode.toml"), second.join(".bcode/bcode.toml")],
@@ -1443,7 +1640,9 @@ mod tests {
             "[worktree]\nroot = \"../client-worktrees\"\n",
         )
         .unwrap();
-        let client_effective = replay(&client, &[dir.path().to_owned()]).unwrap().0;
+        let client_effective = replay(&client, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert_ne!(
             execution_fingerprint(&client_effective).unwrap(),
             execution_fingerprint(&daemon_effective).unwrap()
@@ -1485,7 +1684,9 @@ mod tests {
         };
         std::fs::write(&source.discovered_paths[0], "").unwrap();
         let authority = ConfigSourceAuthority::capture_read_only(&source).unwrap();
-        let effective = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         let client = ConfigRecoverySources {
             cwd: second.clone(),
             discovered_paths: vec![second.join("bcode.toml"), second.join(".bcode/bcode.toml")],
@@ -1527,7 +1728,9 @@ mod tests {
             ..Default::default()
         };
         std::fs::write(&client.discovered_paths[0], "").unwrap();
-        let effective = replay(&client, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(&client, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert_eq!(authority.verify_workspace(&effective, &client), Ok(()));
         let substituted = second.join("base.toml");
         std::fs::write(&substituted, "").unwrap();
@@ -1594,7 +1797,12 @@ mod tests {
             ..Default::default()
         };
         let pinned = ConfigSourceAuthority::capture_read_only(&startup).unwrap();
-        let daemon_effective = replay(&startup, &[dir.path().to_owned()]).unwrap().0;
+        let daemon_effective = replay(
+            &startup,
+            &RecoveryRoots::Within(vec![dir.path().to_owned()]),
+        )
+        .unwrap()
+        .0;
         let client = ConfigRecoverySources {
             cwd: client_workspace.clone(),
             discovered_paths: vec![
@@ -1605,7 +1813,9 @@ mod tests {
             env_config_path: Some(client_file),
             ..Default::default()
         };
-        let client_effective = replay(&client, &[dir.path().to_owned()]).unwrap().0;
+        let client_effective = replay(&client, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         ExplicitRootFixture {
             dir,
             pinned,
@@ -1776,7 +1986,9 @@ mod tests {
             ..Default::default()
         };
         let authority = ConfigSourceAuthority::capture(&source).unwrap();
-        let effective = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert!(authority.verify(&effective, &source).is_ok());
         let mut substituted = source;
         substituted.discovered_paths[0] = dir.path().join("config.toml");
@@ -1793,7 +2005,7 @@ mod tests {
         let mut sources = sources(dir.path(), &["config.toml", "missing/nested/optional.toml"]);
         let authority = ConfigSourceAuthority::capture(&sources).unwrap();
         let roots = vec![dir.path().to_owned()];
-        let effective = replay(&sources, &roots).unwrap().0;
+        let effective = replay(&sources, &RecoveryRoots::Within(roots)).unwrap().0;
         assert_eq!(
             authority
                 .verify(&effective, &sources)
@@ -1846,7 +2058,12 @@ mod tests {
             &["selected/config.toml", "optional/config.toml"],
         );
         let authority = ConfigSourceAuthority::capture(&sources).unwrap();
-        let effective = replay(&sources, &[dir.path().to_owned()]).unwrap().0;
+        let effective = replay(
+            &sources,
+            &RecoveryRoots::Within(vec![dir.path().to_owned()]),
+        )
+        .unwrap()
+        .0;
         std::fs::remove_file(&target).unwrap();
         symlink(outside.path().join("config.toml"), &target).unwrap();
         assert_eq!(
@@ -1880,7 +2097,9 @@ mod tests {
         std::fs::write(dir.path().join("last.toml"), "[model]\nprofile='last'\n").unwrap();
         let sources = sources(dir.path(), &["base.toml", "last.toml", "optional.toml"]);
         let roots = vec![dir.path().to_owned()];
-        let effective = replay(&sources, &roots).unwrap().0;
+        let effective = replay(&sources, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         let reference = capture(&effective, &sources, &roots).unwrap();
         assert_eq!(resolve(&reference, &roots).unwrap(), effective);
         let mut future = reference.clone();
@@ -1914,7 +2133,9 @@ mod tests {
         let mut source = sources(dir.path(), &["ignored.toml"]);
         source.exclusive_config_path = Some(path.clone());
         let roots = vec![dir.path().to_owned()];
-        let effective = replay(&source, &roots).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         let reference = capture(&effective, &source, &roots).unwrap();
         std::fs::write(dir.path().join("ignored.toml"), "not TOML secret-marker").unwrap();
         assert_eq!(resolve(&reference, &roots).unwrap(), effective);
@@ -1924,7 +2145,10 @@ mod tests {
             Err(ConfigRecoveryError::Unavailable)
         );
         assert_eq!(
-            replay(&sources(dir.path(), &[]), &roots),
+            replay(
+                &sources(dir.path(), &[]),
+                &RecoveryRoots::Within(roots.clone())
+            ),
             Err(ConfigRecoveryError::Unavailable)
         );
         std::fs::write(&path, "secret-marker not TOML").unwrap();
@@ -1951,14 +2175,14 @@ mod tests {
                 _ => source.cli_config_path = missing,
             }
             assert_eq!(
-                replay(&source, &roots),
+                replay(&source, &RecoveryRoots::Within(roots.clone())),
                 Err(ConfigRecoveryError::InvalidSource)
             );
         }
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut source = sources(dir.path(), &["../outside.toml"]);
         assert_eq!(
-            replay(&source, &roots),
+            replay(&source, &RecoveryRoots::Within(roots.clone())),
             Err(ConfigRecoveryError::SourceBounds)
         );
         #[cfg(unix)]
@@ -1969,7 +2193,7 @@ mod tests {
             std::os::unix::fs::symlink(target, dir.path().join("link.toml")).unwrap();
             source.discovered_paths = vec![dir.path().join("link.toml")];
             assert_eq!(
-                replay(&source, &roots),
+                replay(&source, &RecoveryRoots::Within(roots.clone())),
                 Err(ConfigRecoveryError::SourceBounds)
             );
             std::os::unix::fs::symlink(
@@ -1978,7 +2202,7 @@ mod tests {
             )
             .unwrap();
             source.discovered_paths = vec![dir.path().join("inside.toml")];
-            assert!(replay(&source, &roots).is_ok());
+            assert!(replay(&source, &RecoveryRoots::Within(roots)).is_ok());
         }
     }
 
@@ -2062,7 +2286,9 @@ mod tests {
         };
         let source = sources_from_overrides(dir.path(), &[path], &overrides);
         assert!(!source.inline_overrides);
-        let config = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let config = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert_eq!(config.active_context.as_deref(), Some("work"));
         assert_eq!(config.model.profile.as_deref(), Some("fast"));
         let expected = crate::load_config_from_paths_with_overrides_and_environment(
@@ -2102,7 +2328,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(loaded.client.request_timeout_secs, 600);
-        let replayed = replay(&source, &[dir.path().to_owned()]).unwrap().0;
+        let replayed = replay(&source, &RecoveryRoots::Within(vec![dir.path().to_owned()]))
+            .unwrap()
+            .0;
         assert_eq!(
             execution_fingerprint(&replayed).unwrap(),
             execution_fingerprint(&loaded).unwrap()
@@ -2193,7 +2421,9 @@ mod tests {
         std::fs::write(&path, "[auth.pools.allowed]\nprofiles=['one']\n").unwrap();
         let source = sources(dir.path(), &["config.toml"]);
         let roots = vec![dir.path().to_owned()];
-        let config = replay(&source, &roots).unwrap().0;
+        let config = replay(&source, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         let reference = capture(&config, &source, &roots).unwrap();
         std::fs::write(&path, "[auth.pools.allowed]\nprofiles=['one','two']\n").unwrap();
         assert_eq!(
@@ -2213,7 +2443,9 @@ mod tests {
         std::fs::write(dir.path().join("config.toml"), "[model]\nprofile='named'\n").unwrap();
         let source = sources(dir.path(), &["config.toml"]);
         let roots = vec![dir.path().to_owned()];
-        let effective = replay(&source, &roots).unwrap().0;
+        let effective = replay(&source, &RecoveryRoots::Within(roots.clone()))
+            .unwrap()
+            .0;
         assert_eq!(
             capture(&BcodeConfig::default(), &source, &roots),
             Err(ConfigRecoveryError::Changed)

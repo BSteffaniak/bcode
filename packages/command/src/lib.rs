@@ -43,7 +43,28 @@ impl CommandInvocationContext {
         Self {
             session_id: session_id.map(|id| id.0.into()),
             working_directory: working_directory.to_string_lossy().into_owned(),
+            caller_execution: None,
         }
+    }
+
+    /// The context with the invoking client's model selection attached.
+    #[must_use]
+    pub fn with_caller_execution(mut self, caller_execution: Option<&CallerExecution>) -> Self {
+        self.caller_execution =
+            caller_execution.and_then(|caller| serde_json::to_value(caller).ok());
+        self
+    }
+
+    /// The invoking client's model selection the host attached, if any. A value this build
+    /// cannot read is reported as unavailable rather than dropped.
+    #[must_use]
+    pub fn caller_execution(&self) -> Option<CallerExecution> {
+        self.caller_execution.as_ref().map(|value| {
+            serde_json::from_value(value.clone()).unwrap_or_else(|_| CallerExecution::Unavailable {
+                reason: "the caller's model selection was recorded in an unreadable form"
+                    .to_owned(),
+            })
+        })
     }
 
     /// The active canonical session, when invoked from one.
@@ -78,6 +99,22 @@ impl InvokeCommandResponse {
     pub fn thinking(&self) -> Option<ReasoningEffort> {
         self.updated_thinking.map(Into::into)
     }
+}
+
+/// The model selection a command's caller acts with, for work that outlives the command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CallerExecution {
+    /// A secret-free recipe the session application resolves again for each turn.
+    Recipe {
+        /// The recipe.
+        recipe: Box<bcode_session_models::SubmissionExecutionDescriptor>,
+    },
+    /// The selection cannot be recorded in a form work started now could reuse later.
+    Unavailable {
+        /// Why, in terms a person can act on. Never contains credentials.
+        reason: String,
+    },
 }
 
 impl CommandEffect {
@@ -336,6 +373,12 @@ pub struct CommandContribution {
     /// Host scheduling class.
     #[serde(default)]
     pub execution: CommandExecution,
+    /// Whether the command starts work that outlives it, such as a workflow run, acting with
+    /// the invoking client's model selection. The host then attaches that selection to the
+    /// invocation as [`CommandInvocationContext::caller_execution`]; other commands do not pay
+    /// for capturing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub caller_execution: bool,
     /// Command owner.
     pub owner: CommandOwner,
     /// Command action.
@@ -360,6 +403,7 @@ impl CommandContribution {
             action: CommandAction::Host {
                 route: id.to_owned(),
             },
+            caller_execution: false,
         }
     }
 
@@ -723,6 +767,7 @@ mod tests {
             action: CommandAction::Host {
                 route: "example".to_owned(),
             },
+            caller_execution: false,
         };
 
         assert_eq!(contribution.slash_name(), Some("example"));
@@ -793,6 +838,7 @@ mod tests {
             action: CommandAction::Host {
                 route: "example.palette".to_owned(),
             },
+            caller_execution: false,
         });
         registry.register(CommandContribution {
             id: "example.slash".to_owned(),
@@ -811,6 +857,7 @@ mod tests {
             action: CommandAction::Host {
                 route: "example.slash".to_owned(),
             },
+            caller_execution: false,
         });
 
         let palette = registry.commands_for_surface(&CommandSurface::Palette);

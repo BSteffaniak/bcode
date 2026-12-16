@@ -100,6 +100,7 @@ pub fn open_command() -> CommandContribution {
             plugin_id: INBOX_PLUGIN_ID.to_owned(),
             command_id: OPEN_COMMAND.to_owned(),
         },
+        caller_execution: false,
     }
 }
 

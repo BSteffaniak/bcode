@@ -119,6 +119,7 @@ fn command(id: &str, slash_name: &str, title: &str, description: &str) -> Comman
             plugin_id: PLUGIN_ID.to_owned(),
             command_id: id.to_owned(),
         },
+        caller_execution: false,
     }
 }
 

@@ -257,9 +257,9 @@ selected compaction plan to a protected phase. Manual compaction does not acquir
 turn-recovery authority.
 
 Recovery verifies the original execution descriptor and session ownership; it does not
-substitute the replacement daemon's configuration. Config-recovery sources remain confined to
-verified allowed roots; private restart fixtures keep their config inside the session root rather
-than relaxing confinement. A recovery dispatch matches the activated FIFO record by session ID,
+substitute the replacement daemon's configuration. Config-recovery sources are replayed under the
+daemon's `[config_recovery]` read policy (any loaded file by default, or confined roots), and a
+source whose content changed since capture is refused. A recovery dispatch matches the activated FIFO record by session ID,
 activation sequence, submission ID and turn target. It cannot skip the oldest unresolved
 submission, activate input twice, or replay tool work. Terminal turn evidence stays terminal.
 

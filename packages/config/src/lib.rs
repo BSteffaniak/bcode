@@ -270,6 +270,8 @@ pub struct BcodeConfig {
     #[serde(default)]
     pub invariants: InvariantsConfig,
     #[serde(default)]
+    pub config_recovery: ConfigRecoveryConfig,
+    #[serde(default)]
     pub system_prompt: SystemPromptConfig,
     /// Model-scoped prompt and tool-description profile configuration.
     #[serde(default)]
@@ -332,6 +334,7 @@ impl Default for BcodeConfig {
             metrics: MetricsConfig::default(),
             skills: SkillsConfig::default(),
             invariants: InvariantsConfig::default(),
+            config_recovery: ConfigRecoveryConfig::default(),
             system_prompt: SystemPromptConfig::default(),
             prompt_profile: PromptProfileConfig::default(),
             presentation: PresentationConfig::default(),
@@ -1269,6 +1272,32 @@ impl OnboardingConfig {
                 .var_os("BCODE_NO_CREDENTIAL_DISCOVERY")
                 .is_none_or(|value| value == "0" || value == "false")
     }
+}
+
+/// Which configuration files Bcode may read again to restore a launch's model selection, such
+/// as for a workflow run's agent turns or a queued turn after a daemon restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "config_recovery")]
+pub struct ConfigRecoveryConfig {
+    /// `any` reads every file the launch loaded, wherever it lives or a symlink to it points;
+    /// `confined` reads only the working directory, the configuration directory and
+    /// `allowed_roots`. Either way, a file that changed since launch is refused.
+    #[serde(default)]
+    pub reads: ConfigRecoveryReads,
+    /// Further absolute directories `confined` reads may use.
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+/// How far restoring a launch's configuration may read; see [`ConfigRecoveryConfig::reads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDocEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigRecoveryReads {
+    /// Any file the launch loaded.
+    #[default]
+    Any,
+    /// Only the working directory, the configuration directory and the allowed roots.
+    Confined,
 }
 
 /// Repository invariant guidance configuration.

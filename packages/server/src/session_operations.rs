@@ -406,7 +406,26 @@ pub async fn submit_turn(
     admission: bcode_session_models::TurnAdmissionMetadata,
     ownership: &mut Option<bcode_session::SessionOwnershipGuard>,
 ) -> Result<bcode_session_models::TurnAdmission, SubmitTurnError> {
-    let runtime_context = state.client_runtime_context(client_id).await;
+    let mut admission = admission;
+    // A recipe stands in for the runtime context of the client the caller acts for. It is
+    // resolved again for every turn, so it survives daemon restarts, and is never persisted.
+    let runtime_context = if let Some(recipe) = admission.execution_recipe.take() {
+        let working_directory = state
+            .sessions
+            .session_working_directory(session_id)
+            .await
+            .map_err(SubmitTurnError::Admission)?;
+        Some(
+            super::execution_recipe_runtime_context(
+                &recipe,
+                &working_directory,
+                &state.startup_config.config_recovery,
+            )
+            .map_err(SubmitTurnError::Admission)?,
+        )
+    } else {
+        state.client_runtime_context(client_id).await
+    };
     Box::pin(submit_turn_with_runtime_context(
         state,
         session_id,
@@ -438,6 +457,8 @@ pub async fn submit_turn_with_runtime_context(
     let mut admission = admission;
     // Public callers cannot supply host-associated activity display metadata.
     admission.activity = None;
+    // The runtime context is already chosen; a recipe never reaches durable admission.
+    admission.execution_recipe = None;
     *ownership = Some(
         state
             .sessions

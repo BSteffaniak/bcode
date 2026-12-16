@@ -88,12 +88,19 @@ pub fn handle_command(command: super::AuthCommand) -> Result<(), CliError> {
     match command {
         super::AuthCommand::Discover => discover_auth_credentials(),
         super::AuthCommand::Import {
-            provider,
-            method,
-            credential,
-            source,
+            selected: true,
             profile,
             vault,
+            ..
+        } => import_selected_environment_credential(profile.as_deref(), vault),
+        super::AuthCommand::Import {
+            provider: Some(provider),
+            method,
+            credential,
+            source: Some(source),
+            profile,
+            vault,
+            ..
         } => import_auth_credential(
             &provider,
             &method,
@@ -186,23 +193,139 @@ pub fn import_auth_credential(
         provider_id,
         method_id,
         credential_id,
-        source,
+        &ImportSource::Discovery(source),
         profile,
         vault,
     );
     let cleanup = host.deactivate_all().map_err(CliError::from);
+    result.and(cleanup).map(|_imported| ())
+}
+
+/// Copy the credential the remembered startup selection reads from a launch environment
+/// variable into an owned sshenv profile, then switch that selection to the profile.
+///
+/// Work that outlives the launching shell, such as a workflow run, can then resolve the
+/// credential again from the vault.
+///
+/// # Errors
+///
+/// * The selection does not read a credential from an environment variable, or the variable
+///   is not set in this shell.
+/// * The import is not interactive, or any import error of [`import_auth_credential`].
+/// * The remembered selection cannot be rewritten after the copy.
+pub fn import_selected_environment_credential(
+    profile: Option<&str>,
+    vault: Option<PathBuf>,
+) -> Result<(), CliError> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(CliError::LoginProfile(
+            "Credential import requires an interactive review.".to_owned(),
+        ));
+    }
+    let config = bcode_config::load_config()?;
+    let mut host = load_cli_plugin_host()?;
+    let result = (|| {
+        super::startup::register_enabled(&host)?;
+        let source = bcode_provider_auth::startup::selected_environment_for_selection(
+            &config,
+            &config.resolved_model_selection(),
+        )?
+        .ok_or_else(|| {
+            CliError::LoginProfile(
+                "Your model selection does not read a credential from an environment variable; there is nothing to import."
+                    .to_owned(),
+            )
+        })?;
+        let imported = import_with_host(
+            &host,
+            &source.auth_provider_id,
+            &source.method_id,
+            &source.credential_id,
+            &ImportSource::Environment(source.name.clone()),
+            profile,
+            vault,
+        )?;
+        let Some(profile) = imported else {
+            return Ok(());
+        };
+        switch_startup_selection_to_profile(&profile)?;
+        println!(
+            "Your model selection now uses profile `{profile}` instead of `{}`; you no longer need to export it for Bcode.",
+            source.name
+        );
+        Ok(())
+    })();
+    let cleanup = host.deactivate_all().map_err(CliError::from);
     result.and(cleanup)
 }
 
+/// Point the remembered startup selection at `profile` in place of its environment source.
+fn switch_startup_selection_to_profile(profile: &str) -> Result<(), CliError> {
+    let failed = || {
+        CliError::LoginProfile(format!(
+            "The credential was saved to profile `{profile}`, but your remembered model selection could not be switched to it; select the profile with `bcode model`."
+        ))
+    };
+    let mut selection = bcode_config::startup::load()
+        .map_err(|_| failed())?
+        .ok_or_else(failed)?;
+    selection.auth_profile = Some(profile.to_owned());
+    selection.environment_variable = None;
+    selection.environment_auth_provider = None;
+    selection.environment_method = None;
+    selection.environment_credential = None;
+    bcode_config::startup::save(&selection).map_err(|_| failed())?;
+    Ok(())
+}
+
+/// Where an imported credential is read from.
+enum ImportSource {
+    /// A provider-declared discovery source, by index.
+    Discovery(usize),
+    /// A launch environment variable the provider declares for the credential.
+    Environment(String),
+}
+
+/// The credential `source` holds, read only after the person confirmed the import.
+fn read_import_value(
+    source: &ImportSource,
+    field: &bcode_provider_auth_models::AuthSecretField,
+) -> Result<zeroize::Zeroizing<String>, CliError> {
+    match source {
+        ImportSource::Discovery(index) => {
+            bcode_provider_auth::discovery::read_selected(&authorized_home()?, field, *index)
+                .map_err(|_| {
+                    CliError::LoginProfile(
+                        "Selected credential source is unavailable or incompatible.".to_owned(),
+                    )
+                })?
+                .ok_or_else(|| {
+                    CliError::LoginProfile("Selected credential is no longer present.".to_owned())
+                })
+        }
+        ImportSource::Environment(name) => std::env::var(name)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(zeroize::Zeroizing::new)
+            .ok_or_else(|| {
+                CliError::LoginProfile(format!(
+                    "{name} is not set in this shell; run the import from a shell where it is."
+                ))
+            }),
+    }
+}
+
+/// Review and copy one credential; the destination profile's name, or `None` when the person
+/// declined.
 fn import_with_host(
     host: &bcode_plugin::PluginHost,
     provider_id: &str,
     method_id: &str,
     credential_id: &str,
-    source: usize,
+    source: &ImportSource,
     profile: Option<&str>,
     vault: Option<PathBuf>,
-) -> Result<(), CliError> {
+) -> Result<Option<String>, CliError> {
     let provider = registered_auth_provider(host, provider_id)?;
     let method = selected_auth_method(&provider, Some(method_id))?;
     let AuthMethodContribution::SecretFields { fields, .. } = method else {
@@ -216,9 +339,21 @@ fn import_with_host(
         .ok_or_else(|| {
             CliError::LoginProfile("Credential is not declared by this provider.".to_owned())
         })?;
-    let declaration = field.discovery_sources.get(source).ok_or_else(|| {
-        CliError::LoginProfile("Source is not declared by this provider.".to_owned())
-    })?;
+    let source_label = match source {
+        ImportSource::Discovery(index) => {
+            source_label(field.discovery_sources.get(*index).ok_or_else(|| {
+                CliError::LoginProfile("Source is not declared by this provider.".to_owned())
+            })?)
+        }
+        ImportSource::Environment(name) => {
+            if !field.invocation_env.iter().any(|declared| declared == name) {
+                return Err(CliError::LoginProfile(
+                    "Environment variable is not declared by this provider.".to_owned(),
+                ));
+            }
+            format!("environment variable {name}")
+        }
+    };
     let config = bcode_config::load_config()?;
     let runtime = bcode_config::try_load_runtime_auth_subscriptions()?;
     let plan = bcode_provider_auth::enrollment::plan(
@@ -248,7 +383,7 @@ fn import_with_host(
             "Destination profile ownership or method is inconsistent.".to_owned(),
         )
     })?;
-    println!("Copy from: {}", source_label(declaration));
+    println!("Copy from: {source_label}");
     println!(
         "Provider: {provider_id}\nProfile: {}\nVault: {}",
         resolved.profile_name,
@@ -264,17 +399,9 @@ fn import_with_host(
     let mut answer = String::new();
     std::io::stdin().read_line(&mut answer)?;
     if answer.trim() != "import" {
-        return Ok(());
+        return Ok(None);
     }
-    let value = bcode_provider_auth::discovery::read_selected(&authorized_home()?, field, source)
-        .map_err(|_| {
-            CliError::LoginProfile(
-                "Selected credential source is unavailable or incompatible.".to_owned(),
-            )
-        })?
-        .ok_or_else(|| {
-            CliError::LoginProfile("Selected credential is no longer present.".to_owned())
-        })?;
+    let value = read_import_value(source, field)?;
     lifecycle
         .import_new(BTreeMap::from([(
             credential_id.to_owned(),
@@ -294,5 +421,5 @@ fn import_with_host(
     println!(
         "Credential copied into the owned sshenv profile. Connection has not been remotely verified."
     );
-    Ok(())
+    Ok(Some(resolved.profile_name.clone()))
 }

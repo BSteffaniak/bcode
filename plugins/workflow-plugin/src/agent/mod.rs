@@ -488,6 +488,7 @@ impl AgentKind {
                         .map(|schema| &schema.0),
                 ),
                 pre_approved_tools: runtime.run().pre_approved_tools.clone(),
+                recipe: launch_recipe(runtime)?,
             },
             idempotency_key: key,
             interaction_destination: None,
@@ -500,6 +501,32 @@ impl AgentKind {
             TaskError::ambiguous("memo_lost", "the agent session memo was not committed")
         })?)
     }
+}
+
+/// The launching client's model selection the run recorded, if any.
+///
+/// A launch context this build cannot read fails the step rather than running it with the
+/// daemon's configuration in place of the selection it names.
+fn launch_recipe(
+    runtime: &TaskRuntime,
+) -> Result<Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>, TaskError> {
+    let Some(value) = runtime.run().launch_context.as_ref() else {
+        return Ok(None);
+    };
+    let unsupported = || {
+        TaskError::terminal(
+            "launch_context_unsupported",
+            "this run was started by a newer bcode that recorded its model selection in a form \
+             this build cannot read; let a daemon of that version run it",
+        )
+    };
+    let context =
+        serde_json::from_value::<bcode_workflow_plugin_models::RunLaunchContext>(value.clone())
+            .map_err(|_| unsupported())?;
+    if context.version != bcode_workflow_plugin_models::RunLaunchContext::VERSION {
+        return Err(unsupported());
+    }
+    Ok(context.execution_recipe)
 }
 
 /// Why a step with a tool deny list is refused.
@@ -573,6 +600,7 @@ impl AgentKind {
                         .map(|schema| &schema.0),
                 ),
                 pre_approved_tools: runtime.run().pre_approved_tools.clone(),
+                recipe: launch_recipe(runtime)?,
             },
             idempotency_key: format!(
                 "workflow/{}/{}/{attempt}/resume-{resume}",

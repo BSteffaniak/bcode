@@ -315,12 +315,21 @@ fn decode_command_payload(
     {
         return Err(rejected());
     }
+    // Only the gate attaches the caller's model selection; a payload cannot supply one.
+    if command
+        .context
+        .as_ref()
+        .is_some_and(|context| context.caller_execution.is_some())
+    {
+        return Err(rejected());
+    }
     Ok(command)
 }
 
 fn canonical_command_payload(
     mut command: bcode_command::InvokeCommandRequest,
     bound: &BoundContext,
+    caller_execution: Option<&bcode_command::CallerExecution>,
 ) -> Result<Vec<u8>, PublicPluginError> {
     if command
         .context
@@ -330,10 +339,10 @@ fn canonical_command_payload(
     {
         return Err(rejected());
     }
-    command.context = Some(bcode_command::CommandInvocationContext::new(
-        bound.session,
-        &bound.root,
-    ));
+    command.context = Some(
+        bcode_command::CommandInvocationContext::new(bound.session, &bound.root)
+            .with_caller_execution(caller_execution),
+    );
     let payload = bcode_plugin_sdk::endpoint_request_payload::<
         bcode_command::contract::client::InvokeEndpoint,
     >(&bcode_command::contract::client::InvokeRequest { request: command })
@@ -467,7 +476,18 @@ pub async fn invoke(
             return Err(rejected());
         }
         let payload = if let Some(command) = command {
-            canonical_command_payload(command, &bound)?
+            // Only commands that declared they act with their caller's model selection pay
+            // for capturing it, and only the authenticated caller's own selection is used.
+            let caller_execution = if crate::command_application::wants_caller_execution(
+                state,
+                &plugin,
+                &command.command_id,
+            ) {
+                Box::pin(crate::caller_execution(state, client, bound.session)).await
+            } else {
+                None
+            };
+            canonical_command_payload(command, &bound, caller_execution.as_ref())?
         } else {
             payload
         };
@@ -1013,6 +1033,49 @@ mod tests {
     }
 
     #[test]
+    fn only_the_gate_attaches_the_callers_model_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let bound = bound_fixture(temp.path().canonicalize().unwrap());
+        let sent = bcode_command::InvokeCommandRequest {
+            command_id: "goal".to_owned(),
+            args: BTreeMap::new(),
+            context: Some(bcode_command::CommandInvocationContext::new(
+                bound.session,
+                &bound.root,
+            )),
+        };
+        // What the command application sends passes the gate.
+        let decoded = decode_command_payload(
+            &bcode_plugin_sdk::command_service::invoke_payload(sent.clone()).unwrap(),
+        )
+        .unwrap();
+        let caller = bcode_command::CallerExecution::Unavailable {
+            reason: "recorded by the gate".to_owned(),
+        };
+        let canonical =
+            bcode_plugin_sdk::decode_endpoint_request_payload::<
+                bcode_command::contract::client::InvokeEndpoint,
+            >(&canonical_command_payload(decoded, &bound, Some(&caller)).unwrap())
+            .unwrap()
+            .request;
+        assert_eq!(
+            canonical.context.unwrap().caller_execution(),
+            Some(caller.clone())
+        );
+        // A caller cannot supply a selection of its own.
+        let mut forged = sent;
+        forged.context = forged
+            .context
+            .map(|context| context.with_caller_execution(Some(&caller)));
+        assert!(
+            decode_command_payload(
+                &bcode_plugin_sdk::command_service::invoke_payload(forged).unwrap()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn command_context_uses_verified_workspace_and_rejects_session_substitution() {
         let temp = tempfile::tempdir().unwrap();
         let bound = bound_fixture(temp.path().canonicalize().unwrap());
@@ -1024,16 +1087,17 @@ mod tests {
                 Path::new("/untrusted/private"),
             )),
         };
-        let canonical =
-            decode_command_payload(&canonical_command_payload(request.clone(), &bound).unwrap())
-                .unwrap();
+        let canonical = decode_command_payload(
+            &canonical_command_payload(request.clone(), &bound, None).unwrap(),
+        )
+        .unwrap();
         assert_eq!(canonical.context.unwrap().working_directory(), bound.root);
         let mut foreign = request;
         foreign.context = Some(bcode_command::CommandInvocationContext::new(
             Some(SessionId::new()),
             &bound.root,
         ));
-        assert!(canonical_command_payload(foreign, &bound).is_err());
+        assert!(canonical_command_payload(foreign, &bound, None).is_err());
         let mut denied_bound = bound;
         denied_bound
             .config

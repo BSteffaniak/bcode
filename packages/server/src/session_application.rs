@@ -1667,6 +1667,8 @@ fn turn_admission_failure(
         TurnAdmissionMetadataError::RequestOnlyContextUnavailable => {
             "request_only_context_unavailable"
         }
+        TurnAdmissionMetadataError::ExecutionRecipeUnavailable => "execution_recipe_unavailable",
+        TurnAdmissionMetadataError::ExecutionRecipeIncompatible => "execution_recipe_incompatible",
         _ => return None,
     };
     Some(failure(code, &admission.to_string()))

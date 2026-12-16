@@ -48,6 +48,7 @@ impl RustPlugin for UsagePlugin {
                     plugin_id: "bcode.usage".into(),
                     command_id: "usage.open".into(),
                 },
+                caller_execution: false,
             })
             .map_err(|error| PluginError::failed(error.to_string()))
     }

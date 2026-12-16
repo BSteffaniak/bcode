@@ -3136,6 +3136,15 @@ pub struct TurnAdmissionMetadata {
     /// Context blocks supplied with the submission; omitted from durable JSON when empty.
     #[serde(default, skip_serializing_if = "TurnContext::is_empty")]
     pub context: TurnContext,
+    /// Request-only execution recipe for a caller without its own runtime context, such as a
+    /// workflow step acting for the client that launched its run.
+    ///
+    /// The application rebuilds the model selection and credentials from the recipe's
+    /// verified configuration references and profile names for this turn only, and consumes
+    /// it before anything is persisted; the turn's own execution descriptor records what ran.
+    /// Secret-free: it names configuration sources and profiles, never credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_recipe: Option<Box<SubmissionExecutionDescriptor>>,
 }
 
 const MAX_TURN_PRODUCER_BYTES: usize = 256;
@@ -3246,6 +3255,10 @@ pub enum TurnAdmissionMetadataError {
     /// A pre-approved tool entry is empty, too long, duplicated or a pattern rather than an
     /// exact tool name, or there are too many.
     InvalidPreApprovedTools,
+    /// The execution recipe's configuration sources or named credentials cannot be read now.
+    ExecutionRecipeUnavailable,
+    /// The execution recipe's configuration changed, or it is a version this build cannot use.
+    ExecutionRecipeIncompatible,
 }
 
 impl Display for TurnAdmissionMetadataError {
@@ -3317,6 +3330,12 @@ impl Display for TurnAdmissionMetadataError {
             }
             Self::InvalidPreApprovedTools => {
                 "turn pre-approved tools must be at most 256 distinct exact tool names"
+            }
+            Self::ExecutionRecipeUnavailable => {
+                "the launching client's model selection cannot be restored: a configuration file it loaded is missing or unreadable, or its auth profile or pool has no usable credential; check `bcode auth status`"
+            }
+            Self::ExecutionRecipeIncompatible => {
+                "the launching client's model selection cannot be restored: a configuration file it loaded has changed since launch, or this build does not support the recorded selection; start the work again"
             }
         })
     }

@@ -100,6 +100,31 @@ pub fn service_error(code: &str, message: impl Into<String>) -> HostError {
     }
 }
 
+/// This process's model selection as a recipe a run can act with after this process exits;
+/// with `offer_on_terminal`, first offering to save an environment-variable credential.
+///
+/// # Errors
+///
+/// * [`HostError`] (rejected) naming why the selection cannot be recorded and how to fix it.
+pub async fn client_execution_recipe(
+    offer_on_terminal: bool,
+) -> Result<bcode_session_models::SubmissionExecutionDescriptor, HostError> {
+    let captured = tokio::task::spawn_blocking(move || {
+        if offer_on_terminal {
+            bcode_client::execution_recipe::current_offering_to_save()
+        } else {
+            bcode_client::execution_recipe::current()
+        }
+    })
+    .await
+    .map_err(|error| HostError::rejected(format!("the model selection was not read: {error}")))?;
+    captured.map_err(|error| {
+        HostError::rejected(format!(
+            "runs act with this client's model selection, but {error}"
+        ))
+    })
+}
+
 /// [`WorkflowService`] through the daemon's plugin service routing.
 #[derive(Debug, Clone)]
 pub struct DaemonService {
@@ -407,6 +432,23 @@ pub struct ServiceHostOptions {
     pub person_requests: Option<Arc<dyn person::PersonRequests>>,
     /// How to open the inbox; rejected when absent.
     pub open_inbox: Option<OpenInbox>,
+    /// Which model selection runs started here act with.
+    pub launch_selection: LaunchSelection,
+}
+
+/// Which model selection the runs a [`ServiceHost`] starts act with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LaunchSelection {
+    /// The daemon's configuration.
+    #[default]
+    Daemon,
+    /// This client process's selection, captured when a run starts. A selection that cannot
+    /// be recorded refuses the start instead of falling back to the daemon's configuration.
+    Client,
+    /// As [`LaunchSelection::Client`], first offering on the terminal to save a credential the
+    /// selection reads from an environment variable. Only for hosts that do not draw on the
+    /// terminal.
+    ClientOnTerminal,
 }
 
 impl std::fmt::Debug for ServiceHostOptions {
@@ -767,7 +809,8 @@ impl WorkflowUiHost for ServiceHost {
 
     fn start_run(&self, request: StartRun) -> HostFuture<RunId> {
         let client = self.client.clone();
-        let request = StartRunRequest {
+        let launch_selection = self.options.launch_selection;
+        let mut request = StartRunRequest {
             definition: request.definition,
             input: request.input,
             params: serde_json::Value::Null,
@@ -775,8 +818,17 @@ impl WorkflowUiHost for ServiceHost {
             session: self.options.session.clone(),
             idempotency_key: None,
             pre_approved_tools: request.pre_approved_tools,
+            execution_recipe: None,
         };
-        Box::pin(async move { Ok(client.start(&request).await?.run_id) })
+        Box::pin(async move {
+            if launch_selection != LaunchSelection::Daemon {
+                request.execution_recipe = Some(Box::new(
+                    client_execution_recipe(launch_selection == LaunchSelection::ClientOnTerminal)
+                        .await?,
+                ));
+            }
+            Ok(client.start(&request).await?.run_id)
+        })
     }
 
     fn abort(&self, target: AbortTarget, reason: Option<String>) -> HostFuture<()> {

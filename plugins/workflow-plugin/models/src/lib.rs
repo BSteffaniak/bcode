@@ -250,6 +250,37 @@ pub struct StartRunRequest {
     /// continuations do not inherit it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_approved_tools: Vec<String>,
+    /// The launching client's model selection, as a secret-free recipe. The run's agent
+    /// steps act with it, resolving credentials again for every turn; without it they use the
+    /// daemon's configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_recipe: Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>,
+}
+
+/// Who a run acts for, stored as the run's opaque launch context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunLaunchContext {
+    /// The representation's version; this build reads [`RunLaunchContext::VERSION`].
+    pub version: u32,
+    /// The launching client's model selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_recipe: Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>,
+}
+
+impl RunLaunchContext {
+    /// The version this build writes and reads.
+    pub const VERSION: u32 = 1;
+
+    /// A launch context acting with `recipe`.
+    #[must_use]
+    pub const fn new(
+        recipe: Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>,
+    ) -> Self {
+        Self {
+            version: Self::VERSION,
+            execution_recipe: recipe,
+        }
+    }
 }
 
 impl StartRunRequest {
@@ -264,6 +295,7 @@ impl StartRunRequest {
             session: None,
             idempotency_key: None,
             pre_approved_tools: Vec::new(),
+            execution_recipe: None,
         }
     }
 }

@@ -523,6 +523,10 @@ impl Context<'_> {
             // An agent starting a run never pre-approves anything: only a person launching a
             // run can, from a client.
             pre_approved_tools: Vec::new(),
+            launch_context: self
+                .caller
+                .as_ref()
+                .and_then(|caller| caller.run.launch_context.clone()),
         };
         let submitted = match &self.caller {
             Some(caller) => {

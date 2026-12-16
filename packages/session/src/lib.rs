@@ -9578,6 +9578,7 @@ mod tests {
                 ..bcode_session_models::TurnExecutionOptions::default()
             },
             context: bcode_session_models::TurnContext::default(),
+            execution_recipe: None,
         };
 
         let first = manager

@@ -311,6 +311,43 @@ person launching the run chooses them, and only for that run:
   your rules do not deny. See [Turn pre-approvals](permissions.md#turn-pre-approvals).
 * **Compatibility.** The field is additive. Runs recorded before it have none, and a build that
   does not know it ignores it, so its agents ask as before.
+#### Which model agent steps use
+
+Agent steps act with the model selection of whoever started the run, not the daemon's
+configuration. When `bcode goal`, `bcode workflows run`, the workflows UI, `/goal` or
+`/loop` starts a run, the client records its selection as a secret-free recipe: the
+configuration files it loaded and the model profile, auth profile and auth pool it chose.
+The run stores the recipe, child runs inherit it, and every turn of every agent step resolves
+it again in the daemon, reading credentials fresh from the vault. A run therefore keeps
+using the launching client's model after that client exits and after a daemon restart, and
+no credential is ever stored with the run. `/goal` and `/loop` use the selection of the
+session they are typed in; the others use the launching process's selection. A step's own
+`model` still overrides the model the recipe names.
+
+A turn fails rather than falling back to another model when its recipe cannot be resolved:
+`execution_recipe_incompatible` when a configuration file the client loaded has changed
+since the run started, `execution_recipe_unavailable` when one is missing or the named
+profile or pool has no usable credential.
+
+Some selections cannot be recorded, and starting a run with them fails with the reason
+instead of silently using the daemon's configuration:
+
+* A key read from an environment variable, such as `XAI_API_KEY`, exists only in the
+  launching shell. `bcode auth import --selected` saves it to your vault as an auth profile
+  and switches your model selection to it; `bcode goal` and `bcode workflows run` offer to
+  do this when they run in a terminal.
+* An account chosen with account routing, or an external connection such as another coding
+  agent's sign-in, cannot be recorded yet; select an auth profile or pool for the model.
+* Configuration given as inline overrides has no file to read again.
+
+Restoring a recipe reads the configuration files the client loaded again, verified by content
+digest. By default any such file is read, including symlinks into a store such as Nix's;
+`[config_recovery] reads = "confined"` limits reads to the working directory, the
+configuration directory and `allowed_roots`.
+
+Runs started without a launching client, such as trigger-started runs and evaluation runs,
+use the daemon's configuration. A daemon older than this behavior ignores a recorded
+selection and uses its own configuration.
 
 ### `script` (provided by plugins)
 

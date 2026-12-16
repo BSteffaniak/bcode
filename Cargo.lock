@@ -4583,6 +4583,7 @@ dependencies = [
  "async-trait",
  "bcode_client",
  "bcode_config_layers",
+ "bcode_session_models",
  "bcode_tui_theme",
  "bcode_workflow_plugin_models",
  "bcode_workflow_ui",

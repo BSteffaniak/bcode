@@ -314,6 +314,7 @@ pub fn open_command() -> bcode_command::CommandContribution {
             plugin_id: bcode_workflow_plugin_models::WORKFLOW_PLUGIN_ID.into(),
             command_id: OPEN_COMMAND.into(),
         },
+        caller_execution: false,
     }
 }
 

@@ -153,7 +153,12 @@ fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
     )
     .unwrap();
     assert_eq!(descriptor.version, 2);
-    let restored = verified_submission_runtime_context(&descriptor, directory.path()).unwrap();
+    let restored = verified_submission_runtime_context(
+        &descriptor,
+        directory.path(),
+        &bcode_config::ConfigRecoveryConfig::default(),
+    )
+    .unwrap();
     assert_eq!(restored.selected_model_id.as_deref(), Some("fake-echo"));
     assert_eq!(
         bcode_config::decode_effective_config(restored.effective_config_toml.as_deref().unwrap())
@@ -165,10 +170,24 @@ fn verified_recipe_reconstructs_original_config_not_daemon_defaults() {
         "[model]\nprovider_plugin_id='different'\nmodel_id='changed'\n",
     )
     .unwrap();
-    assert!(verified_submission_runtime_context(&descriptor, directory.path()).is_err());
+    assert!(
+        verified_submission_runtime_context(
+            &descriptor,
+            directory.path(),
+            &bcode_config::ConfigRecoveryConfig::default()
+        )
+        .is_err()
+    );
     let mut future = descriptor;
     future.version += 1;
-    assert!(verified_submission_runtime_context(&future, directory.path()).is_err());
+    assert!(
+        verified_submission_runtime_context(
+            &future,
+            directory.path(),
+            &bcode_config::ConfigRecoveryConfig::default()
+        )
+        .is_err()
+    );
 }
 
 fn recovery_fixture(
@@ -178,7 +197,24 @@ fn recovery_fixture(
     ClientRuntimeContext,
     bcode_session_models::SubmissionExecutionDescriptor,
 ) {
+    recovery_fixture_with(directory, &[])
+}
+
+fn recovery_fixture_with(
+    directory: &Path,
+    settings: &[(&str, &str)],
+) -> (
+    bcode_config::BcodeConfig,
+    ClientRuntimeContext,
+    bcode_session_models::SubmissionExecutionDescriptor,
+) {
     let mut config = bcode_config::BcodeConfig::default();
+    for (key, value) in settings {
+        config
+            .model
+            .settings
+            .insert((*key).to_owned(), (*value).to_owned());
+    }
     config.model.provider_plugin_id = Some("bcode.fake-provider".into());
     config.model.model_id = Some("fake-echo".into());
     // fake-echo has no cache protocol; this fixture exercises queue recovery.
@@ -1009,4 +1045,179 @@ async fn activated_crash_is_a_blocker_not_permission_to_replay_or_run_later_inpu
             .any(|event| matches!(event.kind, SessionEventKind::ModelTurnStarted { .. }))
     );
     drop(state);
+}
+
+#[test]
+fn a_recipe_gives_a_caller_without_runtime_context_the_launching_clients_model() {
+    run_runtime_test(
+        a_recipe_gives_a_caller_without_runtime_context_the_launching_clients_model_inner(),
+    );
+}
+
+async fn a_recipe_gives_a_caller_without_runtime_context_the_launching_clients_model_inner() {
+    use crate::session_operations::{SubmitTurnError, submit_turn};
+    let directory = tempfile::tempdir().unwrap();
+    // Only the recipe's configuration makes the fake provider expect a credential it never
+    // gets, so a turn failing that way ran with the recipe and not the daemon's defaults.
+    let (_config, _runtime, recipe) = recovery_fixture_with(
+        directory.path(),
+        &[("fake_expected_access_token", "only-in-the-recipe")],
+    );
+    let sessions = SessionManager::default();
+    let session = sessions
+        .create_session(None, directory.path().to_owned())
+        .await
+        .unwrap();
+    // The daemon has no model configured: only the recipe can make the turn run.
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(sessions));
+    let submit = |recipe: Option<bcode_session_models::SubmissionExecutionDescriptor>,
+                  key: &str| {
+        let state = Arc::clone(&state);
+        let admission = bcode_session_models::TurnAdmissionMetadata {
+            origin: Some(bcode_session_models::TurnOrigin {
+                producer: "bcode.workflow".into(),
+                correlation_id: None,
+                display_label: None,
+            }),
+            idempotency_key: Some(key.to_owned()),
+            execution_recipe: recipe.map(Box::new),
+            ..Default::default()
+        };
+        async move {
+            let mut ownership = None;
+            let admitted = submit_turn(
+                &state,
+                session.id,
+                ClientId::new(),
+                "hello".into(),
+                admission,
+                &mut ownership,
+            )
+            .await;
+            drop(ownership);
+            admitted
+        }
+    };
+    assert!(submit(Some(recipe.clone()), "with-recipe").await.is_ok());
+    let history = wait_for_terminals(&state, session.id, 1).await;
+    let outcomes = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            SessionEventKind::ModelTurnFinished {
+                outcome, message, ..
+            } => Some((*outcome, message.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [(outcome, Some(message))]
+                if outcome != &crate::ModelTurnOutcome::Completed
+                    && message.contains("unexpected credentials")
+        ),
+        "the recipe's configuration ran the turn: {outcomes:?}"
+    );
+    let persisted = serde_json::to_string(&history).unwrap();
+    assert!(
+        !persisted.contains("execution_recipe"),
+        "the recipe is request-only and never persisted"
+    );
+
+    assert_daemon_configuration_runs_turns_without_a_recipe(&state, directory.path()).await;
+
+    let mut changed = recipe;
+    changed.version += 1;
+    let refused = submit(Some(changed), "unsupported").await;
+    assert!(
+        matches!(
+            refused,
+            Err(SubmitTurnError::Admission(
+                bcode_session::SessionError::TurnAdmission(
+                    bcode_session_models::TurnAdmissionMetadataError::ExecutionRecipeIncompatible
+                )
+            ))
+        ),
+        "a recipe this build cannot use refuses the turn"
+    );
+    state.request_shutdown();
+}
+
+#[test]
+fn commands_get_their_callers_selection_or_why_it_cannot_be_recorded() {
+    run_runtime_test(commands_get_their_callers_selection_or_why_it_cannot_be_recorded_inner());
+}
+
+async fn commands_get_their_callers_selection_or_why_it_cannot_be_recorded_inner() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_config, runtime, recipe) = recovery_fixture(directory.path());
+    let state = Arc::new(crate::tests::test_server_state_with_fake_provider(
+        SessionManager::default(),
+    ));
+    let recorded = ClientId::new();
+    state
+        .set_client_runtime_context(recorded, Some(runtime.clone()))
+        .await;
+    assert_eq!(
+        crate::caller_execution(&state, recorded, None).await,
+        Some(bcode_command::CallerExecution::Recipe {
+            recipe: Box::new(recipe)
+        })
+    );
+    let account = ClientId::new();
+    let mut with_account = runtime;
+    with_account.provider_context.account_reference = Some("openai-2".into());
+    state
+        .set_client_runtime_context(account, Some(with_account))
+        .await;
+    assert!(
+        matches!(
+            crate::caller_execution(&state, account, None).await,
+            Some(bcode_command::CallerExecution::Unavailable { reason })
+                if reason.contains("account")
+        ),
+        "an account selection is reported, never replaced by the daemon's configuration"
+    );
+    assert_eq!(
+        crate::caller_execution(&state, ClientId::new(), None).await,
+        None,
+        "a client without its own configuration has no selection to record"
+    );
+    state.request_shutdown();
+}
+
+/// Without a recipe, a caller without runtime context gets the daemon's configuration.
+async fn assert_daemon_configuration_runs_turns_without_a_recipe(
+    state: &Arc<ServerState>,
+    directory: &Path,
+) {
+    use crate::session_operations::submit_turn;
+    let baseline = state
+        .sessions
+        .create_session(None, directory.to_owned())
+        .await
+        .unwrap();
+    let mut ownership = None;
+    let admitted = submit_turn(
+        state,
+        baseline.id,
+        ClientId::new(),
+        "hello".into(),
+        bcode_session_models::TurnAdmissionMetadata::default(),
+        &mut ownership,
+    )
+    .await;
+    drop(ownership);
+    assert!(admitted.is_ok());
+    let history = wait_for_terminals(state, baseline.id, 1).await;
+    assert!(
+        history.iter().any(|event| matches!(
+            event.kind,
+            SessionEventKind::ModelTurnFinished {
+                outcome: crate::ModelTurnOutcome::Completed,
+                ..
+            }
+        )),
+        "without the recipe the daemon's own configuration runs the turn"
+    );
 }

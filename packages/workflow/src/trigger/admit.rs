@@ -172,6 +172,7 @@ pub async fn admit_event(
                     working_directory,
                     // A trigger is not a person choosing: its runs never carry pre-approvals.
                     pre_approved_tools: Vec::new(),
+                    launch_context: None,
                 };
                 match admission::prepare(core, submission).await {
                     Ok(admission) => Ok(admission),

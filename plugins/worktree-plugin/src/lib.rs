@@ -107,6 +107,7 @@ fn worktree_command(id: &str, title: &str, description: &str) -> CommandContribu
             plugin_id: "bcode.worktree".to_string(),
             command_id: id.to_string(),
         },
+        caller_execution: false,
     }
 }
 

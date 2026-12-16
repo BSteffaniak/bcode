@@ -279,7 +279,7 @@ impl<A: PluginApplication> Workflows<A> {
         template: &str,
         run: &RunId,
         max_iterations: Option<u64>,
-        workspace: Option<PathBuf>,
+        launch: &Launch,
     ) -> Result<StartRunResponse, String> {
         let snapshot = self.inspect(run).await?;
         let name = &snapshot.summary.definition.name;
@@ -288,8 +288,10 @@ impl<A: PluginApplication> Workflows<A> {
         }
         let mut request = continuation::continuation(&snapshot, max_iterations)?;
         if request.workspace.is_none() {
-            request.workspace = workspace;
+            request.workspace.clone_from(&launch.workspace);
         }
+        // The continuation acts with the selection of whoever continues it.
+        request.execution_recipe = launch.execution.recipe()?;
         self.start(&request).await
     }
 
@@ -330,19 +332,79 @@ pub struct Launch {
     pub session: Option<String>,
     /// Exact tools the person pre-approved for the run's agent turns.
     pub pre_approved_tools: Vec<String>,
+    /// The model selection the run's agents act with.
+    pub execution: LaunchExecution,
+}
+
+/// The model selection a loop or goal run acts with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum LaunchExecution {
+    /// The daemon's configuration: the launcher has no selection of its own.
+    #[default]
+    Daemon,
+    /// The launcher's selection, as a recipe resolved again for every turn.
+    Recipe(Box<bcode_session_models::SubmissionExecutionDescriptor>),
+    /// The launcher's selection cannot be recorded; why.
+    Unavailable(String),
+}
+
+impl From<Option<bcode_command::CallerExecution>> for LaunchExecution {
+    fn from(caller: Option<bcode_command::CallerExecution>) -> Self {
+        match caller {
+            None => Self::Daemon,
+            Some(bcode_command::CallerExecution::Recipe { recipe }) => Self::Recipe(recipe),
+            Some(bcode_command::CallerExecution::Unavailable { reason }) => {
+                Self::Unavailable(reason)
+            }
+        }
+    }
+}
+
+impl LaunchExecution {
+    /// This process's own model selection, offering on an interactive terminal to save an
+    /// environment-variable credential to the vault first.
+    #[must_use]
+    pub fn current() -> Self {
+        match bcode_client::execution_recipe::current_offering_to_save() {
+            Ok(recipe) => Self::Recipe(Box::new(recipe)),
+            Err(error) => Self::Unavailable(error.to_string()),
+        }
+    }
+
+    /// The recipe to start a run with.
+    ///
+    /// # Errors
+    ///
+    /// * The selection cannot be recorded: starting would silently use the daemon's
+    ///   configuration instead.
+    pub fn recipe(
+        &self,
+    ) -> Result<Option<Box<bcode_session_models::SubmissionExecutionDescriptor>>, String> {
+        match self {
+            Self::Daemon => Ok(None),
+            Self::Recipe(recipe) => Ok(Some(recipe.clone())),
+            Self::Unavailable(reason) => Err(format!(
+                "the run would act with your model selection, but {reason}"
+            )),
+        }
+    }
 }
 
 impl Launch {
     /// The start request for `template` with `params`.
-    #[must_use]
-    pub fn request(&self, template: &str, params: Value) -> StartRunRequest {
-        StartRunRequest {
+    ///
+    /// # Errors
+    ///
+    /// * The launcher's model selection cannot be recorded; see [`LaunchExecution::recipe`].
+    pub fn request(&self, template: &str, params: Value) -> Result<StartRunRequest, String> {
+        Ok(StartRunRequest {
             params,
             workspace: self.workspace.clone(),
             session: self.session.clone(),
             pre_approved_tools: self.pre_approved_tools.clone(),
+            execution_recipe: self.execution.recipe()?,
             ..StartRunRequest::new(template, Value::Null)
-        }
+        })
     }
 }
 

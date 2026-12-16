@@ -56,13 +56,58 @@ pub fn capture_policy(
     verified: &BcodeConfig,
     original: &ProviderRequestContext,
 ) -> Result<(), &'static str> {
+    let names = recipe_names(verified, original);
     let recovered = resolve(
         verified,
-        original.model_profile.as_deref(),
-        original.auth_profile.as_deref(),
-        original.auth_pool.as_deref(),
+        names.model_profile.as_deref(),
+        names.auth_profile.as_deref(),
+        names.auth_pool.as_deref(),
     )?;
     compare_policy(original, &recovered)
+}
+
+/// The configuration names that reproduce a request context.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecipeNames {
+    /// The model profile.
+    pub model_profile: Option<String>,
+    /// The auth profile the configuration declares.
+    pub auth_profile: Option<String>,
+    /// The auth pool.
+    pub auth_pool: Option<String>,
+}
+
+/// The names to record so [`resolve`] reproduces `original`.
+///
+/// Pool routing replaces a context's auth profile with the member it prefers, which the
+/// configuration does not name; for a pool the configuration declares, the declared names are
+/// recorded instead, and routing picks the member again when they are resolved.
+#[must_use]
+pub fn recipe_names(verified: &BcodeConfig, original: &ProviderRequestContext) -> RecipeNames {
+    let recorded = RecipeNames {
+        model_profile: original.model_profile.clone(),
+        auth_profile: original.auth_profile.clone(),
+        auth_pool: original.auth_pool.clone(),
+    };
+    if original.auth_pool.is_none() {
+        return recorded;
+    }
+    let declared = original.model_profile.as_deref().map_or_else(
+        || {
+            Some(verified.resolved_model_selection_with_environment(
+                &ConfigEnvironmentSnapshot::new(BTreeMap::new(), PathBuf::from(".")),
+            ))
+        },
+        |profile| verified.resolved_model_profile(profile),
+    );
+    match declared {
+        Some(declared) if declared.auth_pool == original.auth_pool => RecipeNames {
+            model_profile: declared.model_profile,
+            auth_profile: declared.auth_profile,
+            auth_pool: declared.auth_pool,
+        },
+        _ => recorded,
+    }
 }
 
 fn compare_policy(
@@ -178,6 +223,43 @@ mod tests {
             },
         );
         config
+    }
+
+    #[test]
+    fn a_pool_routed_member_is_recorded_as_the_declared_profile() {
+        let config = config();
+        let routed = ProviderRequestContext {
+            auth_profile: Some("preferred-member".to_owned()),
+            auth_pool: Some("allowed".to_owned()),
+            ..Default::default()
+        };
+        let names = recipe_names(&config, &routed);
+        assert_eq!(
+            names,
+            RecipeNames {
+                model_profile: None,
+                auth_profile: Some("account".to_owned()),
+                auth_pool: Some("allowed".to_owned()),
+            }
+        );
+        assert!(
+            selection(
+                &config,
+                names.model_profile.as_deref(),
+                names.auth_profile.as_deref(),
+                names.auth_pool.as_deref()
+            )
+            .is_ok()
+        );
+        let other_pool = ProviderRequestContext {
+            auth_pool: Some("undeclared".to_owned()),
+            ..routed
+        };
+        assert_eq!(
+            recipe_names(&config, &other_pool).auth_profile.as_deref(),
+            Some("preferred-member"),
+            "a pool the configuration does not declare keeps the context's own names"
+        );
     }
 
     #[test]

@@ -219,6 +219,7 @@ fn build(
         session: submission.session,
         working_directory: submission.working_directory,
         pre_approved_tools: submission.pre_approved_tools,
+        launch_context: submission.launch_context,
         lease: Some(lease_for(core, now)),
         head_seq: 0,
         created_at: now,
@@ -350,6 +351,7 @@ pub async fn admit_child(
         working_directory: parent.run.working_directory.clone(),
         // A pre-approval covers the run the person launched, not runs it calls.
         pre_approved_tools: Vec::new(),
+        launch_context: parent.run.launch_context.clone(),
         lease: Some(lease_for(core, now)),
         head_seq: 0,
         created_at: now,

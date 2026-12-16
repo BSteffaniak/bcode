@@ -33,6 +33,10 @@ interface commands {
         @default session_id: uuid?,
         /// Canonical session or launch working directory selected by the host.
         working_directory: string,
+        /// The invoking client's model selection (a `CallerExecution`), for work that
+        /// outlives the invocation, such as a workflow run. Supplied by the host only;
+        /// never taken from a plugin or caller payload.
+        @default caller_execution: json?,
     }
 
     /// Run one command.

@@ -69,6 +69,7 @@ fn open_dashboard_command() -> CommandContribution {
             plugin_id: PLUGIN_ID.to_owned(),
             command_id: COMMAND_OPEN_DASHBOARD.to_owned(),
         },
+        caller_execution: false,
     }
 }
 

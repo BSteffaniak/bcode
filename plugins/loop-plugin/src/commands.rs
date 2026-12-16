@@ -107,6 +107,8 @@ fn command(id: &str, title: &str, description: &str) -> CommandContribution {
             plugin_id: PLUGIN_ID.to_owned(),
             command_id: id.to_owned(),
         },
+        // Runs started here act with the invoking session's model selection.
+        caller_execution: true,
     }
 }
 
@@ -356,7 +358,7 @@ async fn act<A: PluginApplication>(
             let mut launch = launch;
             let (tools, preview) = workflows.pre_approvals(template, &launch, choice).await?;
             launch.pre_approved_tools.clone_from(&tools);
-            let started = workflows.start(&launch.request(template, params)).await?;
+            let started = workflows.start(&launch.request(template, params)?).await?;
             let mut text = format!(
                 "Started {template} run {run}. Its agents work in child sessions of this \
                  one.\nFollow it with `/workflows {run}` or `bcode workflows watch {run}`; \
@@ -448,9 +450,7 @@ async fn continue_run<A: PluginApplication>(
     max: Option<u64>,
     launch: Launch,
 ) -> Result<Reply, String> {
-    let started = workflows
-        .continue_run(template, run, max, launch.workspace)
-        .await?;
+    let started = workflows.continue_run(template, run, max, &launch).await?;
     Ok(Reply {
         text: format!(
             "Started {template} run {new}, continuing run {run}.\nFollow it with `/workflows \
@@ -486,6 +486,11 @@ pub fn respond(request: &InvokeCommandRequest) -> InvokeCommandResponse {
             .and_then(|context| context.session_id)
             .map(|session| session.to_string()),
         pre_approved_tools: Vec::new(),
+        execution: request
+            .context
+            .as_ref()
+            .and_then(bcode_command::CommandInvocationContext::caller_execution)
+            .into(),
     };
     let answered = runs::block_on(async move {
         act(&Workflows::default_endpoint(), template, action, launch).await
@@ -673,6 +678,7 @@ mod tests {
             workspace: Some(std::path::PathBuf::from("/work")),
             session: Some("session-1".to_owned()),
             pre_approved_tools: Vec::new(),
+            execution: crate::runs::LaunchExecution::Daemon,
         }
     }
 
@@ -811,6 +817,52 @@ mod tests {
             error,
             "the workflow service is unreachable: plugin operation failed (plugin_error)"
         );
+    }
+
+    fn recipe() -> Box<bcode_session_models::SubmissionExecutionDescriptor> {
+        Box::new(bcode_session_models::SubmissionExecutionDescriptor {
+            version: 2,
+            provider: "bcode.openai-compatible".into(),
+            model: "gpt-6.3-astra".into(),
+            reasoning: None,
+            model_profile: Some("astra".into()),
+            auth_profile: Some("openai".into()),
+            config_identity: "0".repeat(64),
+            recovery_recipe: None,
+        })
+    }
+
+    #[test]
+    fn loops_and_goals_ask_the_host_for_the_callers_model_selection() {
+        assert!(
+            contributions()
+                .iter()
+                .all(|command| command.caller_execution)
+        );
+    }
+
+    #[test]
+    fn runs_act_with_the_callers_selection_or_refuse_to_start_without_it() {
+        let launch = |caller| Launch {
+            execution: runs::LaunchExecution::from(caller),
+            ..launch()
+        };
+        let request = launch(Some(bcode_command::CallerExecution::Recipe {
+            recipe: recipe(),
+        }))
+        .request(templates::GOAL, json!({ "objective": "ship it" }))
+        .expect("a recorded selection starts");
+        assert_eq!(request.execution_recipe, Some(recipe()));
+        let error = launch(Some(bcode_command::CallerExecution::Unavailable {
+            reason: "it reads XAI_API_KEY from the shell".into(),
+        }))
+        .request(templates::GOAL, json!({ "objective": "ship it" }))
+        .expect_err("an unrecordable selection never falls back to the daemon's");
+        assert!(error.contains("XAI_API_KEY"), "{error}");
+        let request = launch(None)
+            .request(templates::GOAL, json!({ "objective": "ship it" }))
+            .expect("a host without its own selection uses the daemon's");
+        assert_eq!(request.execution_recipe, None);
     }
 
     #[test]
