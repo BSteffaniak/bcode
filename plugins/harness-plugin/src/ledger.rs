@@ -89,14 +89,28 @@ pub fn ledger(app: &dyn ManagedApplication, input: &LedgerInput) -> Outcome {
         NATIVE_DELEGATION_LEDGER_OPERATION,
         &request,
     ) {
-        Ok(response) if response.items.is_empty() => Outcome::ok(json!({
-            "items": [],
-            "note": "This session's outcome ledger is empty. Record each outcome the user asked for with an add change.",
-        })),
-        Ok(response) => Outcome::ok(present(&response)),
+        Ok(response) => {
+            let mut output = if response.items.is_empty() {
+                json!({
+                    "items": [],
+                    "note": "This session's outcome ledger is empty. Record each outcome the user asked for with an add change.",
+                })
+            } else {
+                present(&response)
+            };
+            if response.delegated_worker {
+                output["note"] = Value::String(WORKER_NOTE.to_owned());
+            }
+            Outcome::ok(output)
+        }
         Err(failure) => crate::native::native_failure(None, "ledger", &failure),
     }
 }
+
+/// Shown when a delegated worker (a child with no children or queue of its own) uses the
+/// ledger. The call still applies: refusing would break a child that records outcomes just
+/// before it delegates, and the note steers an ordinary worker back to its handoff.
+const WORKER_NOTE: &str = "This session is a delegated worker: it has a parent and no delegated children or queued tasks of its own. The outcome ledger records the user's requested outcomes for the coordinating session, and Bcode does not continue a worker's turns for its ledger. Report your outcome, its evidence and anything unfinished or blocked in your final response, which is your handoff to the coordinator. Use the ledger only if you delegate or queue work of your own.";
 
 fn summary_item(item: &NativeLedgerItemView) -> Value {
     let mut value = json!({
@@ -183,7 +197,7 @@ pub fn definition() -> bcode_tool::ToolDefinition {
     bcode_tool::ToolDefinition {
         name: LEDGER_TOOL.into(),
         description: format!(
-            "Record and track the outcomes the user asked for in this session's outcome ledger. Call it with no changes to read the ledger. Changes (applied in order, all or none): add (id, text: one requested outcome in the user's terms; optional state), update (id; state, evidence to attach, or new text; blocked requires a reason), link (id; queue task IDs or keys and/or child session_ids working on it), remove (id; for items recorded by mistake). States: not_started, in_progress, delivered (attach evidence of how you verified it), blocked (with the concrete reason only the user or an external party can resolve). Queue tasks can also name items in harness.enqueue's ledger_refs. While actionable items remain and nothing is running or queued, Bcode continues your turn automatically, so keep states current. At most {MAX_LEDGER_ITEMS} items, {MAX_LEDGER_EVIDENCE} evidence entries per item (oldest dropped first)."
+            "Record and track the outcomes the user asked for in this coordinating session's outcome ledger. For coordinators only: a delegated worker reports its outcome, evidence and anything unfinished through its final response (its handoff) instead of a ledger of its own. Call it with no changes to read the ledger. Changes (applied in order, all or none): add (id, text: one requested outcome in the user's terms; optional state), update (id; state, evidence to attach, or new text; blocked requires a reason), link (id; queue task IDs or keys and/or child session_ids working on it), remove (id; for items recorded by mistake). States: not_started, in_progress, delivered (attach evidence of how you verified it), blocked (with the concrete reason only the user or an external party can resolve). Queue tasks can also name items in harness.enqueue's ledger_refs. While actionable items remain and nothing is running or queued, Bcode continues your turn automatically, so keep states current. At most {MAX_LEDGER_ITEMS} items, {MAX_LEDGER_EVIDENCE} evidence entries per item (oldest dropped first)."
         ),
         input_schema: json!({"type":"object", "additionalProperties":false, "properties": {
             "changes": {"type":"array", "maxItems": MAX_LEDGER_CHANGES, "items": {
@@ -256,6 +270,32 @@ mod tests {
         let calls = recorder.calls.borrow();
         assert_eq!(calls[0].0, NATIVE_DELEGATION_LEDGER_OPERATION);
         assert_eq!(calls[0].1, json!({}));
+    }
+
+    #[test]
+    fn delegated_workers_are_pointed_at_their_handoff() {
+        let mut reply = ledger_reply();
+        reply["delegated_worker"] = json!(true);
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply,
+        };
+        let outcome = ledger(&recorder, &LedgerInput::default());
+        assert!(!outcome.is_error);
+        let note = outcome.output["note"].as_str().unwrap();
+        assert!(note.contains("delegated worker") && note.contains("final response"));
+        // The ledger is still shown.
+        assert_eq!(outcome.output["counts"]["blocked"], 1);
+        let coordinator = Recorder {
+            calls: RefCell::default(),
+            reply: ledger_reply(),
+        };
+        assert!(
+            ledger(&coordinator, &LedgerInput::default())
+                .output
+                .get("note")
+                .is_none()
+        );
     }
 
     #[test]

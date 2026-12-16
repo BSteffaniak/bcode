@@ -760,6 +760,48 @@ fn ledger_sessions_are_coordinators_even_without_coordinator_tools() {
 }
 
 #[test]
+fn a_delegated_childs_own_ledger_does_not_make_it_a_coordinator() {
+    let judge = FakeJudge::verdict("continue", 0.99, 0.99);
+    let worker = |running, queued| {
+        let mut turn = with_ledger(
+            request(
+                vec![user(10, "Implement the parser lane", &["filesystem.read"])],
+                "Parser lane done.",
+            ),
+            vec![ledger_item("parser", OutcomeState::InProgress, &[])],
+            running,
+            queued,
+        );
+        turn.context.has_parent = true;
+        turn
+    };
+    // A worker with only a ledger is out of scope: neither continued nor judged.
+    let response = decide(&worker(0, 0), &judge);
+    assert!(response.follow_up.is_none());
+    assert_eq!(judge.calls(), 0);
+    assert!(
+        response
+            .summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("out of scope"),
+        "{response:?}"
+    );
+    // A child with delegated work of its own coordinates, so its ledger counts.
+    for (running, queued) in [(1, 0), (0, 1)] {
+        let response = decide(&worker(running, queued), &judge);
+        assert!(
+            !response
+                .summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains("out of scope"),
+            "{response:?}"
+        );
+    }
+}
+
+#[test]
 fn running_children_or_queued_tasks_make_the_ledger_inconclusive() {
     for (running, queued) in [(1, 0), (0, 2)] {
         let judge = FakeJudge::verdict("complete", 0.95, 0.0);

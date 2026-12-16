@@ -309,3 +309,45 @@ fn review_requests_that_do_not_ask_for_orchestration_are_unchanged() {
         }
     ));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delegated_workers_are_told_the_ledger_belongs_to_their_coordinator() {
+    let fixture = Fixture::new().await;
+    // The coordinator is a delegated child of the root session with no work of its own yet.
+    let worker = fixture.coordinator().await;
+    let recorded = ledger(
+        &fixture,
+        worker,
+        serde_json::json!([{"action":"add","id":"lane","text":"Parser lane"}]),
+    )
+    .await;
+    assert!(recorded.delegated_worker, "{recorded:?}");
+    // The call still applies: a child may record outcomes just before it delegates.
+    assert_eq!(state_of(&recorded, "lane"), OutcomeState::NotStarted);
+    // Once it queues work of its own, it is a coordinator.
+    fixture
+        .dispatch(
+            worker,
+            serde_json::json!({"paused": true, "target_concurrency": 1, "limits": limits()}),
+        )
+        .await;
+    fixture
+        .enqueue(worker, vec![task("echo-all sub", "sub", 0, &[])])
+        .await;
+    assert!(
+        !ledger(&fixture, worker, serde_json::json!([]))
+            .await
+            .delegated_worker
+    );
+    // A top-level session is never a worker.
+    assert!(
+        !ledger(
+            &fixture,
+            fixture.root_session,
+            serde_json::json!([{"action":"add","id":"goal","text":"Ship it"}]),
+        )
+        .await
+        .delegated_worker
+    );
+    drop(fixture);
+}

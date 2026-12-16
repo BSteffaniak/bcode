@@ -347,6 +347,16 @@ whole bounded ledger, read as the latest such event (storage feature `outcome_le
 The [continuation gate](continuation-gate.md#outcome-ledger) receives a bounded summary and
 continues a coordinator that ends its turn with actionable items while nothing runs or is queued.
 
+**Coordinators only.** The ledger records the user's requested outcomes for the coordinating
+session. A delegated worker reports its outcome, evidence and anything unfinished through its
+final response, which is its handoff; the tool description and the default delegation guidance
+say so. The continuation gate does not treat a child as a coordinator for its ledger alone (see
+[continuation gate](continuation-gate.md)). When the caller is a delegated child with no active
+children and no queue tasks, the call still applies but the response sets `delegated_worker` and
+the harness plugin adds a note pointing at the handoff. It warns rather than refuses because a
+child that coordinates may record outcomes just before it delegates or queues its first task, and
+a refusal would fail that call while a note costs an ordinary worker nothing.
+
 **Bounds.** At most 64 items of 512 bytes, 4 evidence entries of 256 bytes per item, a 256-byte
 reason, 16 linked children per item, and 32 changes per call. Sessions that never record outcomes
 write no ledger state.

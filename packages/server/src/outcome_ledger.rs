@@ -266,7 +266,27 @@ pub async fn ledger(
     drop(held);
     let mut response = view(state, session, &ledger).await;
     response.skipped = skipped;
+    response.delegated_worker = delegated_worker(state, session).await;
     Ok(response)
+}
+
+/// Whether `session` is a delegated child without delegated work of its own: no active children
+/// and no tasks in its queue. Unreadable state is not reported as a worker.
+async fn delegated_worker(state: &ServerState, session: SessionId) -> bool {
+    if !matches!(
+        native_delegation::delegation_intent(state, session).await,
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    let queued = match crate::delegation_queue::load(state, session).await {
+        Ok(queue) => queue.is_some_and(|queue| !queue.tasks.is_empty()),
+        Err(_) => return false,
+    };
+    !queued
+        && native_delegation::active_children(state, session, session, 1)
+            .await
+            .is_ok_and(|active| active == 0)
 }
 
 /// The ledger as the tools present it, with each item's linked queue tasks.
@@ -306,6 +326,7 @@ async fn view(
         items,
         counts: ledger.summary().counts,
         skipped: Vec::new(),
+        delegated_worker: false,
     }
 }
 

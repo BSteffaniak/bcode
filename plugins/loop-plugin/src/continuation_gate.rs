@@ -39,6 +39,11 @@
 //! * anything else (no ledger, children still running or tasks still queued, blocked items,
 //!   delivered items without evidence) is inconclusive and goes to the judges as before.
 //!
+//! A ledger makes a session a coordinator only when the session has no parent or has delegated
+//! work of its own (running children or queued tasks). A delegated worker that records a ledger
+//! of its own is not continued for it: it reports through its final handoff, and a child that
+//! coordinates is still recognized by its coordinator tools.
+//!
 //! The chain checks run first, so ledger continuations count toward `max_consecutive`, stop
 //! after a continuation that made no tool calls, and stop when the same actionable items (by
 //! identity and state) remain after one.
@@ -411,6 +416,19 @@ fn ledger(request: &ReviewRequest) -> Option<&LedgerSummary> {
         .filter(|ledger| ledger.counts.total() > 0)
 }
 
+/// Whether the session's ledger can mark it as a coordinator: it has no parent, or it has
+/// delegated work of its own (running children, or tasks in its queue, paused or not).
+fn owns_delegated_work(request: &ReviewRequest) -> bool {
+    !request.context.has_parent
+        || request
+            .context
+            .orchestration
+            .as_ref()
+            .is_some_and(|orchestration| {
+                orchestration.running_children > 0 || orchestration.queued_tasks > 0
+            })
+}
+
 /// Whether delegated work is still in flight: a child runs, or a queued task can start. Either
 /// will wake the coordinator with a notification when it settles or starts.
 const fn in_flight(orchestration: &OrchestrationReview) -> bool {
@@ -602,8 +620,11 @@ fn eligibility<'a>(
         .inputs
         .iter()
         .any(|input| is_coordinating(config, input));
-    // Recording requested outcomes in the ledger is coordination too.
-    let coordinating = coordinating || ledger(request).is_some();
+    // Recording requested outcomes in the ledger is coordination too, for a top-level session
+    // or a child that has delegated work of its own. A delegated worker that records its own
+    // ledger is still a worker: its outcome reaches its coordinator through its final handoff,
+    // and continuing it automatically would keep the lane from handing back.
+    let coordinating = coordinating || (ledger(request).is_some() && owns_delegated_work(request));
     let in_scope = match config.scope {
         GateScope::Coordinators => coordinating,
         GateScope::All => coordinating || !context.has_parent,

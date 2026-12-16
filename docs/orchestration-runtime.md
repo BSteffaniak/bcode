@@ -184,7 +184,11 @@ task's `ledger_refs`) or delegated children. The ledger is durable session
 state with bounded item text and counts: canonical `outcome_ledger_changed`
 events, each holding the whole ledger, read as the latest such event (storage
 feature `outcome_ledger`, `compat`). `harness.queue` shows the items its tasks
-reference and `harness.context` the ledger's counts and open items. See
+reference and `harness.context` the ledger's counts and open items. The ledger
+is for coordinators: delegated workers report through their final handoff, a
+worker's ledger does not make it a coordinator for the continuation gate, and
+`harness.ledger` called from a delegated child with no children or queue of its
+own answers with a note saying so. See
 [native delegation](native-delegation.md#outcome-ledger).
 
 The continuation gate asks the host for orchestration context and receives a

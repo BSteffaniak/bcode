@@ -547,6 +547,11 @@ pub struct NativeLedgerResponse {
     /// Task links the request could not make.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<NativeLedgerSkipped>,
+    /// The calling session is a delegated child with no delegated work of its own (no active
+    /// children and no queue tasks): a worker, whose ledger the continuation gate does not act
+    /// on and whose outcome reaches its coordinator through its final response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated_worker: bool,
 }
 
 #[cfg(test)]

@@ -32,12 +32,17 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    [work queue](native-delegation.md#work-queue), and the shell plugin's
    background-command exits, see [background commands](background-commands.md)) are reviewed
    like user turns, since they continue the user's objective.
+   A session whose ledger records outcomes also counts as a coordinator when it has no parent,
+   or when it has delegated work of its own in the orchestration context (running children or
+   queued tasks, paused or not). A delegated worker that records a ledger on its own session is
+   not a coordinator for it: its outcome reaches the coordinator through its final handoff, and
+   continuing it automatically would keep the lane from handing back. A child that coordinates
+   is still in scope through its coordinator tools or skills, whatever its ledger holds.
 4. **Checks the chain.** The gate's own turns carry the origin producer `bcode.loop` and a
    correlation `continuation-gate:<n>:<digest>`. The trailing run of such turns is the current
    chain; a real user message or a notification turn ends it, so either resets the allowance. The gate stops,
    with a presentation note, when the chain reached `max_consecutive`, when the last automatic
    turn made no tool calls, or when the same outstanding items are reported twice in a row.
-   A session whose ledger records outcomes also counts as a coordinator.
 5. **Consults the outcome ledger** (see [below](#outcome-ledger)). When it settles the question
    no judge is asked.
 6. **Asks the configured judges in order** (`judges`, default `judgement`, `session_model`,
