@@ -447,6 +447,79 @@ async fn monitor_slash_outcome_opens_refocuses_and_refreshes_children() {
 }
 
 #[tokio::test]
+async fn monitor_panel_wheel_navigates_and_outside_press_consumes_the_gesture() {
+    use bmux_tui::event::{MouseButton, MouseEvent, MouseEventKind};
+    use bmux_tui::geometry::{Point, Rect};
+
+    let root = SessionId::new();
+    let mut model = root_test_model_with_history(root, &[]);
+    model.chat.app.apply_monitor_children(
+        root,
+        &bcode_session_models::SessionChildPage {
+            children: (0..3)
+                .map(|_| child_summary(SessionId::new(), Some(root)))
+                .collect(),
+            next_after: None,
+            complete: true,
+            issues: vec![],
+        },
+    );
+    model.chat.app.open_child_panel();
+    let area = Rect::new(0, 0, 80, 24);
+    let mut buffer = bmux_tui::buffer::Buffer::empty(area);
+    let mut frame = bmux_tui::frame::Frame::new(&mut buffer);
+    crate::render::render(
+        &mut model.chat.app,
+        &mut bmux_tui::paint::PaintCx::new(&mut frame),
+    );
+    model.committed_hits = frame.hits().clone();
+    let panel = frame
+        .hits()
+        .regions()
+        .iter()
+        .find(|hit| hit.id.as_str() == "child-monitor-panel")
+        .expect("monitor viewport")
+        .area;
+    let inside = Point::new(panel.x, panel.y);
+    let first = model.chat.app.selected_monitor_session();
+    model.route_terminal_event(Event::Mouse(MouseEvent::new(
+        MouseEventKind::ScrollDown,
+        inside,
+    )));
+    assert_ne!(model.chat.app.selected_monitor_session(), first);
+    model.route_terminal_event(Event::Mouse(MouseEvent::new(
+        MouseEventKind::ScrollUp,
+        inside,
+    )));
+    assert_eq!(model.chat.app.selected_monitor_session(), first);
+    let outside = Point::new(panel.x, panel.bottom());
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        assert!(
+            model
+                .route_monitor_mouse(MouseEvent::new(kind, outside))
+                .is_some()
+        );
+    }
+    assert!(!model.chat.app.child_panel_focused());
+    assert_eq!(
+        model.chat.app.child_panel_open(),
+        model.chat.app.monitor_pinned()
+    );
+    assert!(
+        model
+            .route_monitor_mouse(MouseEvent::new(
+                MouseEventKind::Down(MouseButton::Left),
+                outside
+            ))
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session() {
     let root = SessionId::new();
     let child = SessionId::new();
@@ -505,13 +578,14 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
     let point = bmux_tui::geometry::Point::new(row.right() - 1, row.y);
     assert!(!chevron.contains(point));
     model.committed_hits = frame.hits().clone();
-    model.chat.app.release_child_panel_focus();
+    model.focused_visual = Some("previous visual".into());
     model.route_terminal_event(Event::Mouse(bmux_tui::event::MouseEvent::new(
         bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
         point,
     )));
     assert_eq!(model.chat.app.selected_monitor_session(), Some(child));
     assert!(model.chat.app.child_panel_focused());
+    assert!(model.focused_visual.is_none());
     assert_eq!(
         model.chat.app.expanded_monitor_sessions(),
         [] as [bcode_session_models::SessionId; 0]

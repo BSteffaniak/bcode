@@ -275,6 +275,8 @@ pub struct BcodeRuntimeModel {
     composer_damage: ComposerDamage,
     /// Last successfully committed terminal hit map used for pointer routing.
     pub committed_hits: bmux_tui::hit::HitMap,
+    /// Consume the matching drag/release even if dismissal has reflowed the shell.
+    monitor_press: Option<bmux_tui::event::MouseButton>,
     /// Last successfully committed logical content-selection scene.
     pub committed_selection: bmux_tui::selection::SelectionScene,
     committed_visual_targets: Vec<(bmux_tui::geometry::Rect, String)>,
@@ -1206,6 +1208,7 @@ impl BcodeRuntimeModel {
             invalidation: super::invalidation::UiInvalidation::Full,
             presentation_damage: bmux_tui::damage::Damage::Full,
             committed_hits: bmux_tui::hit::HitMap::default(),
+            monitor_press: None,
             committed_selection: bmux_tui::selection::SelectionScene::new(),
             committed_visual_targets: Vec::new(),
             selected_plain_text: None,
@@ -1838,6 +1841,101 @@ impl BcodeRuntimeModel {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn route_monitor_mouse(
+        &mut self,
+        mouse: bmux_tui::event::MouseEvent,
+    ) -> Option<super::invalidation::UiInvalidation> {
+        use super::invalidation::UiInvalidation;
+        use super::monitor_presentation::MonitorAction;
+        use bmux_tui::event::{MouseButton, MouseEventKind};
+
+        match mouse.kind {
+            MouseEventKind::Down(_) => self.monitor_press = None,
+            MouseEventKind::Up(button) if self.monitor_press == Some(button) => {
+                self.monitor_press = None;
+                return Some(UiInvalidation::None);
+            }
+            MouseEventKind::Drag(button) if self.monitor_press == Some(button) => {
+                return Some(UiInvalidation::None);
+            }
+            _ => {}
+        }
+        if self.loop_state.modal_foreground() || !self.chat.app.child_panel_open() {
+            return None;
+        }
+        let hit = self.committed_hits.hit_mouse(mouse);
+        let key = hit.as_ref().map(|hit| hit.id().as_str());
+        let action = key.and_then(MonitorAction::from_key);
+        if key != Some("child-monitor-panel") && action.is_none() {
+            if let MouseEventKind::Down(button) = mouse.kind
+                && self.chat.app.child_panel_focused()
+            {
+                self.monitor_press = Some(button);
+                self.chat.app.release_child_panel_focus();
+                return Some(UiInvalidation::Structural);
+            }
+            return None;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.chat
+                    .app
+                    .move_monitor_selection(mouse.kind == MouseEventKind::ScrollDown);
+            }
+            MouseEventKind::Down(button) => {
+                self.monitor_press = Some(button);
+                if button != MouseButton::Left {
+                    return Some(UiInvalidation::None);
+                }
+                self.transcript_host.release_focus();
+                self.focused_visual = None;
+                self.loop_state.composer_interaction.dismiss();
+                self.chat.app.composer_submit.dismiss();
+                self.chat.app.open_child_panel();
+                if let Some(action) = action {
+                    self.activate_monitor_hit(action);
+                }
+            }
+            _ => return Some(UiInvalidation::None),
+        }
+        Some(UiInvalidation::Structural)
+    }
+
+    fn activate_monitor_hit(&mut self, action: super::monitor_presentation::MonitorAction) {
+        use super::monitor_presentation::MonitorAction;
+        let request = match action {
+            MonitorAction::Select(id) => {
+                self.chat.app.select_monitor_session(id);
+                None
+            }
+            MonitorAction::ToggleExpansion(id) => {
+                self.chat.app.select_monitor_session(id);
+                // A row may have vanished since the committed frame.
+                if self.chat.app.selected_monitor_session() != Some(id) {
+                    return;
+                }
+                self.chat.app.expand_monitor_selected().map(|id| (id, None))
+            }
+            MonitorAction::Group(index) => {
+                self.chat.app.monitor_toggle_group(index);
+                None
+            }
+            MonitorAction::LoadMore => self
+                .chat
+                .app
+                .monitor_next_page()
+                .map(|(id, after)| (id, Some(after))),
+        };
+        if let Some((parent_id, after)) = request {
+            self.chat
+                .start_effect(super::effects::TuiEffect::LoadSessionChildren {
+                    parent_id,
+                    after,
+                    generation: 0,
+                });
         }
     }
 
@@ -2538,6 +2636,9 @@ impl BcodeRuntimeModel {
                 }
             }
             Event::Mouse(mouse) => {
+                if let Some(damage) = self.route_monitor_mouse(mouse) {
+                    return damage;
+                }
                 if !self.loop_state.modal_foreground()
                     && !self.loop_state.has_command_palette()
                     && !self.loop_state.has_slash_palette()
@@ -2564,49 +2665,6 @@ impl BcodeRuntimeModel {
                             super::invalidation::UiInvalidation::None
                         };
                     }
-                }
-                if !self.loop_state.modal_foreground()
-                    && self.chat.app.child_panel_open()
-                    && matches!(
-                        mouse.kind,
-                        bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left)
-                    )
-                    && super::mouse_flow::mouse_hit_id(&self.committed_hits, mouse).as_deref()
-                        == Some("child-monitor-more")
-                    && let Some((parent_id, after)) = self.chat.app.monitor_next_page()
-                {
-                    self.chat
-                        .start_effect(super::effects::TuiEffect::LoadSessionChildren {
-                            parent_id,
-                            after: Some(after),
-                            generation: 0,
-                        });
-                    return super::invalidation::UiInvalidation::Structural;
-                }
-                if !self.loop_state.modal_foreground()
-                    && self.chat.app.child_panel_open()
-                    && matches!(
-                        mouse.kind,
-                        bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left)
-                    )
-                    && let Some(hit) = super::mouse_flow::mouse_hit_id(&self.committed_hits, mouse)
-                    && let Some(id) = hit
-                        .strip_prefix("child-monitor:")
-                        .or_else(|| hit.strip_prefix("child-monitor-expand:"))
-                    && let Ok(session_id) = id.parse()
-                {
-                    self.chat.app.select_monitor_session(session_id);
-                    if hit.starts_with("child-monitor-expand:")
-                        && let Some(parent_id) = self.chat.app.expand_monitor_selected()
-                    {
-                        self.chat
-                            .start_effect(super::effects::TuiEffect::LoadSessionChildren {
-                                parent_id,
-                                after: None,
-                                generation: 0,
-                            });
-                    }
-                    return super::invalidation::UiInvalidation::Structural;
                 }
                 if !self.loop_state.modal_foreground()
                     && matches!(
@@ -4620,6 +4678,13 @@ impl bmux_tui_runtime::Program for BcodeRuntimeModel {
                     format!("reading terminal input: {error}"),
                 )
                 .into());
+            }
+            // Capture monitor gestures before completion, inline tools and transcript scrolling.
+            bmux_tui_runtime::RuntimeEvent::Terminal(Event::Mouse(mouse))
+            | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(
+                Event::Mouse(mouse),
+            )) if let Some(damage) = self.route_monitor_mouse(mouse) => {
+                self.finish_terminal_route_update(damage)
             }
             bmux_tui_runtime::RuntimeEvent::Terminal(event)
             | bmux_tui_runtime::RuntimeEvent::Message(BcodeRuntimeMessage::Terminal(event)) => {

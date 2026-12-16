@@ -204,8 +204,25 @@ pub enum MonitorAction {
     Select(SessionId),
     /// Select a row and toggle its branch.
     ToggleExpansion(SessionId),
+    /// Toggle a group by its ordinal in the monitor projection.
+    Group(usize),
     /// Fetch the selected branch/root continuation.
     LoadMore,
+}
+
+impl MonitorAction {
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        if key == "child-monitor-more" {
+            return Some(Self::LoadMore);
+        }
+        let (kind, value) = key.split_once(':')?;
+        match kind {
+            "child-monitor" => value.parse().ok().map(Self::Select),
+            "child-monitor-expand" => value.parse().ok().map(Self::ToggleExpansion),
+            "child-monitor-group" => value.parse().ok().map(Self::Group),
+            _ => None,
+        }
+    }
 }
 
 /// An actually painted visible action rectangle from BMUX's resolved layout.
@@ -224,6 +241,7 @@ impl MonitorHit {
         match self.action {
             MonitorAction::Select(id) => format!("child-monitor:{id}"),
             MonitorAction::ToggleExpansion(id) => format!("child-monitor-expand:{id}"),
+            MonitorAction::Group(index) => format!("child-monitor-group:{index}"),
             MonitorAction::LoadMore => "child-monitor-more".to_owned(),
         }
     }

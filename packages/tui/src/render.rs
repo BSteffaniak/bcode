@@ -531,6 +531,13 @@ fn paint_child_monitor(
         warning: theme.warning,
         error: theme.error,
     };
+    // Borders, empty rows and footer belong to the panel too, below its actions.
+    frame.push_hit(
+        HitRegion::new("child-monitor-panel", area)
+            .role(HitRole::Scroll)
+            .hoverable(true)
+            .layer(1),
+    );
     for hit in super::monitor_presentation::paint_with_context(
         &app.monitor_presentation(),
         &app.monitor_context(),
