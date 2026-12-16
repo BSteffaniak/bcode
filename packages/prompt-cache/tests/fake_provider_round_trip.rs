@@ -6,10 +6,7 @@ use bcode_fake_provider_plugin::prompt_cache::{
     FAKE_CACHE_EXPLICIT_MODEL_ID, FAKE_CACHE_PREFIX_MODEL_ID,
 };
 use bcode_model_provider_runtime::{BlockingModelProviderInvoker, run_turn_in_process};
-use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest,
-};
+use bcode_plugin_sdk::{ConcurrentRustPlugin, ServiceCancellation};
 use bcode_prompt_cache::scenarios::{
     PromptCacheScenarioOptions, run_prompt_cache_scenarios, scenario,
 };
@@ -37,38 +34,16 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         )
     }
 
-    fn invoke_json<Q, R>(
+    fn invoke(
         &mut self,
         _provider_plugin_id: Option<&str>,
-        operation: &'static str,
-        request: &Q,
-    ) -> Result<R, String>
-    where
-        Q: serde::Serialize,
-        R: serde::de::DeserializeOwned,
-    {
-        assert_ne!(
-            operation,
-            bcode_model::OP_RUN_TURN,
-            "every scenario turn must stream through run_turn"
-        );
-        let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
-            plugin_id: "bcode.fake-provider".to_string(),
-            request: ServiceRequest {
-                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                operation: operation.to_string(),
-                payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        });
-        if let Some(error) = response.error {
-            return Err(format!("{}: {}", error.code, error.message));
-        }
-        serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+        request: bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
+        Ok(bcode_model_provider_runtime::invoke_in_process(
+            "bcode.fake-provider",
+            request,
+            |context| self.plugin.invoke_service_concurrent(context),
+        ))
     }
 }
 

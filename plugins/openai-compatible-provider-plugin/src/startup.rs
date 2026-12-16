@@ -3,14 +3,14 @@
 use std::collections::BTreeMap;
 
 use bcode_model::{
-    ModelCapability, StartupModelReadiness, StartupReadinessRequest, StartupReadinessResponse,
-    StartupRecommendation, StartupRecommendationRequest, StartupRecommendationResponse,
+    ModelCapability, StartupModelChoicesResponse, StartupModelReadiness, StartupReadinessRequest,
+    StartupReadinessResponse, StartupRecommendation, StartupRecommendationRequest,
+    StartupRecommendationResponse,
 };
 use bcode_model_catalog::ModelCatalog;
 use bcode_model_catalog_models::{BcodeSupportStatus, CatalogModelStatus, ModelSupportTarget};
-use bcode_plugin_sdk::{ServiceRequest, ServiceResponse};
 
-use super::{DEFAULT_BASE_URL, DEFAULT_XAI_BASE_URL, PROVIDER_ID, invalid_request, json_response};
+use super::{DEFAULT_BASE_URL, DEFAULT_XAI_BASE_URL, PROVIDER_ID};
 
 /// Every setting key, including namespaced aliases, this provider reads to choose a destination,
 /// dialect, or credential source. Namespaced aliases take precedence over plain keys.
@@ -71,26 +71,18 @@ fn routing(request: &StartupRecommendationRequest) -> Option<Routing> {
     }
 }
 
-pub fn response(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<StartupRecommendationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let recommendation = routing(&request).and_then(|routing| {
-        offline_catalog().and_then(|catalog| recommend(&catalog, &request, &routing))
+pub fn response(request: &StartupRecommendationRequest) -> StartupRecommendationResponse {
+    let recommendation = routing(request).and_then(|routing| {
+        offline_catalog().and_then(|catalog| recommend(&catalog, request, &routing))
     });
-    json_response(&StartupRecommendationResponse { recommendation })
+    StartupRecommendationResponse { recommendation }
 }
 
-pub fn choices_response(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<StartupRecommendationRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    let choices = routing(&request)
+pub fn choices_response(request: &StartupRecommendationRequest) -> StartupModelChoicesResponse {
+    let choices = routing(request)
         .and_then(|routing| {
             let catalog = offline_catalog()?;
-            let recommendation = recommend(&catalog, &request, &routing)?;
+            let recommendation = recommend(&catalog, request, &routing)?;
             let target = ModelSupportTarget::new(
                 request.auth_provider_id.as_str(),
                 routing.support_auth_mode,
@@ -115,13 +107,13 @@ pub fn choices_response(request: &ServiceRequest) -> ServiceResponse {
             Some(choices)
         })
         .unwrap_or_default();
-    json_response(&bcode_model::StartupModelChoicesResponse {
+    StartupModelChoicesResponse {
         choices,
         routing_settings: ROUTING_SETTINGS
             .iter()
             .map(|key| (*key).to_owned())
             .collect(),
-    })
+    }
 }
 
 pub fn offline_catalog() -> Option<ModelCatalog> {
@@ -132,15 +124,11 @@ pub fn offline_catalog() -> Option<ModelCatalog> {
         .or_else(|| ModelCatalog::load_bundled().ok())
 }
 
-pub fn readiness_response(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<StartupReadinessRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
+pub fn readiness_response(request: &StartupReadinessRequest) -> StartupReadinessResponse {
     let model = offline_catalog().map_or(StartupModelReadiness::Unknown, |catalog| {
-        readiness(&catalog, &request)
+        readiness(&catalog, request)
     });
-    json_response(&StartupReadinessResponse { model })
+    StartupReadinessResponse { model }
 }
 
 fn readiness(catalog: &ModelCatalog, request: &StartupReadinessRequest) -> StartupModelReadiness {
@@ -330,18 +318,8 @@ mod tests {
             ("openai", "api_key"),
             ("openai", "device"),
         ] {
-            let payload = serde_json::to_vec(&request(provider, method)).unwrap();
-            let service = ServiceRequest {
-                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.into(),
-                operation: bcode_model::OP_STARTUP_MODEL_CHOICES.into(),
-                payload,
-            };
-            let response = choices_response(&service);
-            assert!(response.error.is_none());
-            let decoded: bcode_model::StartupModelChoicesResponse =
-                serde_json::from_slice(&response.payload).unwrap();
-            let recommendation: StartupRecommendationResponse =
-                serde_json::from_slice(&super::response(&service).payload).unwrap();
+            let decoded = choices_response(&request(provider, method));
+            let recommendation = super::response(&request(provider, method));
             assert_eq!(
                 decoded.choices.first(),
                 recommendation.recommendation.as_ref()
@@ -364,24 +342,10 @@ mod tests {
                 );
             }
         }
-        let unsupported = ServiceRequest {
-            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.into(),
-            operation: bcode_model::OP_STARTUP_MODEL_CHOICES.into(),
-            payload: serde_json::to_vec(&request("unknown", "api_key")).unwrap(),
-        };
-        let decoded: bcode_model::StartupModelChoicesResponse =
-            serde_json::from_slice(&choices_response(&unsupported).payload).unwrap();
+        let decoded = choices_response(&request("unknown", "api_key"));
         assert_eq!(
             decoded.choices,
             [] as [bcode_model::StartupRecommendation; 0]
-        );
-        assert!(
-            choices_response(&ServiceRequest {
-                payload: b"{}".to_vec(),
-                ..unsupported
-            })
-            .error
-            .is_some()
         );
     }
 
@@ -429,35 +393,21 @@ mod tests {
     }
 
     #[test]
-    fn typed_service_is_credential_free_and_rejects_malformed_requests() {
-        let service_request = ServiceRequest {
-            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: bcode_model::OP_STARTUP_RECOMMENDATION.to_owned(),
-            payload: serde_json::to_vec(&request("openai", "device")).unwrap(),
-        };
-        let result = response(&service_request);
-        assert!(result.error.is_none());
-        let decoded: StartupRecommendationResponse =
-            serde_json::from_slice(&result.payload).unwrap();
-        assert!(decoded.recommendation.is_some());
-        let malformed = ServiceRequest {
-            payload: b"{}".to_vec(),
-            ..service_request
-        };
-        assert!(response(&malformed).error.is_some());
+    fn recommendation_is_credential_free() {
+        assert!(
+            response(&request("openai", "device"))
+                .recommendation
+                .is_some()
+        );
     }
 
     #[test]
-    fn unsupported_service_request_serializes_none() {
-        let result = response(&ServiceRequest {
-            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: bcode_model::OP_STARTUP_RECOMMENDATION.to_owned(),
-            payload: serde_json::to_vec(&request("unsupported", "api_key")).unwrap(),
-        });
-        assert!(result.error.is_none());
-        let decoded: StartupRecommendationResponse =
-            serde_json::from_slice(&result.payload).unwrap();
-        assert!(decoded.recommendation.is_none());
+    fn unsupported_registration_recommends_nothing() {
+        assert!(
+            response(&request("unsupported", "api_key"))
+                .recommendation
+                .is_none()
+        );
     }
 
     fn selected(catalog: &ModelCatalog, method: &str) -> StartupReadinessRequest {
@@ -566,25 +516,10 @@ mod tests {
     }
 
     #[test]
-    fn readiness_service_serializes_without_credentials_or_configuration() {
+    fn readiness_service_answers_without_credentials_or_configuration() {
         let catalog = ModelCatalog::load_bundled().unwrap();
-        let request = ServiceRequest {
-            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: bcode_model::OP_STARTUP_READINESS.to_owned(),
-            payload: serde_json::to_vec(&selected(&catalog, "device")).unwrap(),
-        };
-        let response = readiness_response(&request);
-        assert!(response.error.is_none());
-        let result: StartupReadinessResponse = serde_json::from_slice(&response.payload).unwrap();
+        let result = readiness_response(&selected(&catalog, "device"));
         assert_eq!(result.model, StartupModelReadiness::Available);
-        assert!(
-            readiness_response(&ServiceRequest {
-                payload: b"{}".to_vec(),
-                ..request
-            })
-            .error
-            .is_some()
-        );
     }
 
     #[test]

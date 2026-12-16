@@ -441,12 +441,12 @@ impl bcode_plugin_sdk::RustPlugin for CountedProvider {
         &mut self,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
-        if context.request.operation == bcode_model::OP_RUN_TURN
-            && let Ok(request) = context
-                .request
-                .payload_json::<bcode_model::ModelTurnRequest>()
+        if context.request.operation == bcode_model::contract::OP_RUN_TURN.as_str()
+            && let Ok(request) = bcode_plugin_sdk::decode_endpoint_request::<
+                bcode_model::contract::client::RunTurnEndpoint,
+            >(&context.request)
         {
-            REQUESTS.lock().unwrap().push(request);
+            REQUESTS.lock().unwrap().push(request.request);
         }
         if context.request.interface_id == judgement::INTERFACE_ID
             || context.request.interface_id == judgement::VERIFICATION_INTERFACE_ID

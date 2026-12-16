@@ -1,6 +1,7 @@
 use crate::{ServerState, external_context_for_dispatch, invoke_model_provider_run_turn_at_home};
-use bcode_model::{ModelTurnRequest, OP_RUN_TURN};
+use bcode_model::ModelTurnRequest;
 use bcode_plugin::PluginInvocationScope;
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::{
     AuthRegistrar, NativeServiceContext, PluginError, RustPlugin, ServiceResponse,
 };
@@ -89,38 +90,69 @@ impl RustPlugin for SyntheticProvider {
     }
 
     fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-        match context.request.operation.as_str() {
-            bcode_model::OP_STARTUP_MODEL_CHOICES => {
-                ServiceResponse::json(&bcode_model::StartupModelChoicesResponse {
-                    choices: vec![bcode_model::StartupRecommendation {
-                        provider_plugin_id: PLUGIN.into(),
-                        model_id: "synthetic-model".into(),
-                        settings: BTreeMap::from([("transport".into(), "synthetic".into())]),
-                    }],
-                    routing_settings: ["transport", "base_url", "endpoint", "api_key"]
-                        .map(Into::into)
-                        .to_vec(),
-                })
-                .unwrap()
-            }
-            OP_RUN_TURN => {
-                let request: ModelTurnRequest = context.request.payload_json().unwrap();
-                assert_eq!(request.provider_context.settings["transport"], "synthetic");
-                let auth = request.provider_context.auth.unwrap();
-                // Emit the synthetic key as evidence of the exact bytes received by the provider.
-                context.events.emit(
-                    &serde_json::to_vec(&bcode_model::ProviderTurnEvent::TextDelta {
-                        text: auth.credentials["api_key"].value.clone(),
-                    })
-                    .unwrap(),
-                );
-                ServiceResponse::json(&bcode_model::RunTurnResponse {
-                    stop_reason: Some(bcode_model::StopReason::EndTurn),
-                })
-                .unwrap()
-            }
-            _ => ServiceResponse::error("unsupported", "unsupported"),
-        }
+        model_provider_service::serve(self, &context)
+    }
+}
+
+impl ModelProvider for SyntheticProvider {
+    fn capabilities(
+        &self,
+        _: &NativeServiceContext,
+        _: bcode_model::ProviderCapabilitiesRequest,
+    ) -> Answer<bcode_model::ProviderCapabilities> {
+        Err(model_provider_service::unsupported())
+    }
+
+    fn models(
+        &self,
+        _: &NativeServiceContext,
+        _: bcode_model::ModelListRequest,
+    ) -> Answer<bcode_model::ModelList> {
+        Err(model_provider_service::unsupported())
+    }
+
+    fn validate_config(
+        &self,
+        _: &NativeServiceContext,
+        _: bcode_model::ValidateConfigRequest,
+    ) -> Answer<bcode_model::ValidateConfigResponse> {
+        Err(model_provider_service::unsupported())
+    }
+
+    fn startup_model_choices(
+        &self,
+        _: &NativeServiceContext,
+        _: bcode_model::StartupRecommendationRequest,
+    ) -> Answer<bcode_model::StartupModelChoicesResponse> {
+        Ok(bcode_model::StartupModelChoicesResponse {
+            choices: vec![bcode_model::StartupRecommendation {
+                provider_plugin_id: PLUGIN.into(),
+                model_id: "synthetic-model".into(),
+                settings: BTreeMap::from([("transport".into(), "synthetic".into())]),
+            }],
+            routing_settings: ["transport", "base_url", "endpoint", "api_key"]
+                .map(Into::into)
+                .to_vec(),
+        })
+    }
+
+    fn run_turn(
+        &self,
+        _: &NativeServiceContext,
+        request: ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<bcode_model::RunTurnResponse> {
+        assert_eq!(request.provider_context.settings["transport"], "synthetic");
+        let auth = request.provider_context.auth.unwrap();
+        // Emit the synthetic key as evidence of the exact bytes received by the provider.
+        events
+            .emit(&bcode_model::ProviderTurnEvent::TextDelta {
+                text: auth.credentials["api_key"].value.clone(),
+            })
+            .unwrap();
+        Ok(bcode_model::RunTurnResponse {
+            stop_reason: Some(bcode_model::StopReason::EndTurn),
+        })
     }
 }
 

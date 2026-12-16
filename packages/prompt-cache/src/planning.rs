@@ -214,11 +214,11 @@ mod tests {
 
     fn explicit_cache(min_prefix_tokens: Option<u64>) -> ModelCacheInfo {
         ModelCacheInfo {
-            capabilities: BTreeSet::from([
+            capabilities: bcode_model::sorted_set([
                 ModelCacheCapability::ExplicitCachePoints,
                 ModelCacheCapability::PromptCacheKey,
             ]),
-            ttl_seconds: BTreeSet::from([30 * 60]),
+            ttl_seconds: bcode_model::sorted_set([30 * 60]),
             min_prefix_tokens,
         }
     }
@@ -401,7 +401,7 @@ mod tests {
     #[test]
     fn auto_mode_does_not_add_points_without_explicit_support() {
         let cache = ModelCacheInfo {
-            capabilities: BTreeSet::from([ModelCacheCapability::AutomaticPrefixCache]),
+            capabilities: bcode_model::sorted_set([ModelCacheCapability::AutomaticPrefixCache]),
             ..ModelCacheInfo::default()
         };
         let mut messages = user_messages(6);

@@ -238,7 +238,7 @@ impl<'a> UsageRecorder<'a> {
         let normalized = self.normalized().ok();
         if self.capture_enabled {
             emit(ProviderTurnEvent::OriginalUsage {
-                original: Box::new(self.original.clone()),
+                original: self.original.clone(),
             });
         }
         if let Some(usage) = &normalized {
@@ -338,11 +338,9 @@ fn apply_finality(usage: &mut TokenUsage, complete: bool) {
         usage.output_tokens = None;
         usage.total_tokens = None;
         usage.details = std::mem::take(&mut usage.details)
-            .into_vec()
             .into_iter()
             .filter(|detail| detail.bucket != bcode_model::ModelPricingBucket::Output)
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
+            .collect::<Vec<_>>();
     }
 }
 

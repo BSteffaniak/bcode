@@ -1,1 +1,4 @@
-
+# `bcode_model::ProviderError` is generated from the model-provider BPDL contract, which has no
+# field indirection, so the error every provider returns is about 290 bytes. Error paths are cold;
+# the default 128-byte threshold would otherwise demand boxing every provider function's result.
+large-error-threshold = 320

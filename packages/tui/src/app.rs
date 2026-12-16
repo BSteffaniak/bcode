@@ -2820,7 +2820,7 @@ impl BmuxApp {
                 context_window: Some(context_window),
                 max_output_tokens: status.max_output_tokens,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: status.reasoning.clone(),
                 cache: bcode_model::ModelCacheInfo::default(),

@@ -172,7 +172,7 @@ fn check_request(
         .or(context.api_surface);
     ModelTurnRequest {
         context_lineage: None,
-        session_id: SessionId::new(),
+        session_id: SessionId::new().into(),
         turn_id: uuid::Uuid::new_v4().to_string(),
         model_id: id.to_owned(),
         provider_context: context,
@@ -221,7 +221,7 @@ async fn check_one(
         &request.turn_id,
         &provider_id,
     );
-    let Ok(payload) = serde_json::to_vec(&request) else {
+    let Ok(payload) = bcode_model::run_turn_payload(&request) else {
         return result(
             &request.model_id,
             Status::Inconclusive,
@@ -232,8 +232,8 @@ async fn check_one(
         deadline,
         state.plugins.invoke_service_with_events_and_bridge_scoped(
             &provider_id,
-            MODEL_PROVIDER_INTERFACE_ID,
-            OP_RUN_TURN,
+            bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+            bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
             payload,
             PluginInvocationScope::Global,
             Some(bridge),
@@ -277,7 +277,7 @@ async fn check_one(
         let Ok(StreamingServiceInvocationEvent::Event(payload)) = next else {
             break;
         };
-        match serde_json::from_slice::<ProviderTurnEvent>(&payload) {
+        match bcode_model::decode_turn_event(&payload) {
             Ok(ProviderTurnEvent::ModelAvailability { observation }) => {
                 report.evidence_persisted = model_evidence::persist(state, &observation);
                 report.status = observation.status;

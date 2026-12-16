@@ -1779,8 +1779,8 @@ async fn returned_provider_failure_aborts_cache_miss_once() {
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: Default::default(),
+            sources: Default::default(),
             retry: None,
         };
         let turn = if started {

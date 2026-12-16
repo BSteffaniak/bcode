@@ -4728,8 +4728,120 @@ const fn default_remote_catalog_retry_rules_enabled() -> bool {
     true
 }
 
-pub type ModelRetryRuleConfig = bcode_model::ProviderRetryRule;
-pub type ModelRetryRuleMatchConfig = bcode_model::ProviderRetryRuleMatch;
+/// User-configured provider error retry rule.
+///
+/// The configuration form of the model-provider contract's `ProviderRetryRule`; rules from
+/// configuration and from providers merge as that contract type.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "retry_rule")]
+pub struct ModelRetryRuleConfig {
+    /// Stable retry rule identifier.
+    pub id: String,
+    /// Enable this retry rule. `None` inherits from provider defaults or final defaults.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Exact provider plugin id scope.
+    #[serde(default)]
+    pub provider_plugin_id: Option<String>,
+    /// Provider plugin id substring scope.
+    #[serde(default)]
+    pub provider_plugin_id_contains: Option<String>,
+    /// Exact model id scope.
+    #[serde(default)]
+    pub model_id: Option<String>,
+    /// Model id substring scope.
+    #[serde(default)]
+    pub model_id_contains: Option<String>,
+    /// Retry indefinitely when this rule matches. Defaults to true when no finite limit is set.
+    #[serde(default)]
+    pub retry_forever: Option<bool>,
+    /// Maximum retry attempts when this rule matches. Omit for the indefinite default.
+    #[serde(default)]
+    pub max_retries: Option<u64>,
+    /// Initial retry delay in milliseconds.
+    #[serde(default)]
+    pub initial_delay_ms: Option<u64>,
+    /// Maximum retry delay in milliseconds.
+    #[serde(default)]
+    pub max_delay_ms: Option<u64>,
+    /// Use provider retry hints when present.
+    #[serde(default)]
+    pub use_provider_retry_hint: Option<bool>,
+    /// Error match conditions.
+    #[config_doc(nested)]
+    #[serde(default)]
+    pub r#match: ModelRetryRuleMatchConfig,
+}
+
+/// Provider error retry rule match conditions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ConfigDoc)]
+#[config_doc(section = "retry_rule_match")]
+pub struct ModelRetryRuleMatchConfig {
+    /// Provider error category to match.
+    #[config_doc(values(
+        "config",
+        "auth",
+        "rate_limit",
+        "network",
+        "timeout",
+        "model_not_found",
+        "context_length",
+        "invalid_request",
+        "unsupported_feature",
+        "provider_internal",
+        "overloaded",
+        "cancelled"
+    ))]
+    #[serde(default)]
+    pub category: Option<bcode_model::ProviderErrorCategory>,
+    /// Provider error code to match exactly.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Provider error message to match exactly.
+    #[serde(default)]
+    pub message_equals: Option<String>,
+    /// Provider error message substring to match.
+    #[serde(default)]
+    pub message_contains: Option<String>,
+    /// Provider-native error message to match exactly.
+    #[serde(default)]
+    pub provider_message_equals: Option<String>,
+    /// Provider-native error message substring to match.
+    #[serde(default)]
+    pub provider_message_contains: Option<String>,
+}
+
+impl From<ModelRetryRuleConfig> for bcode_model::ProviderRetryRule {
+    fn from(rule: ModelRetryRuleConfig) -> Self {
+        Self {
+            id: rule.id,
+            enabled: rule.enabled,
+            provider_plugin_id: rule.provider_plugin_id,
+            provider_plugin_id_contains: rule.provider_plugin_id_contains,
+            model_id: rule.model_id,
+            model_id_contains: rule.model_id_contains,
+            retry_forever: rule.retry_forever,
+            max_retries: rule.max_retries,
+            initial_delay_ms: rule.initial_delay_ms,
+            max_delay_ms: rule.max_delay_ms,
+            use_provider_retry_hint: rule.use_provider_retry_hint,
+            r#match: rule.r#match.into(),
+        }
+    }
+}
+
+impl From<ModelRetryRuleMatchConfig> for bcode_model::ProviderRetryRuleMatch {
+    fn from(conditions: ModelRetryRuleMatchConfig) -> Self {
+        Self {
+            category: conditions.category,
+            code: conditions.code,
+            message_equals: conditions.message_equals,
+            message_contains: conditions.message_contains,
+            provider_message_equals: conditions.provider_message_equals,
+            provider_message_contains: conditions.provider_message_contains,
+        }
+    }
+}
 
 impl Default for ModelRetryConfig {
     fn default() -> Self {

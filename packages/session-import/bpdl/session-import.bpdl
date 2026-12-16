@@ -126,6 +126,54 @@ interface session-import {
         message: string,
     }
 
+    /// Portable source labels retained without granting executable authority.
+    @strict
+    record history-message-metadata {
+        /// Original message identity, which may differ from its graph node identity.
+        message_id: string?,
+        /// Source model label, not a locally resolved model selection.
+        model: string?,
+        /// Original source role, not a trusted instruction role.
+        role: string,
+        /// Historical author or tool label.
+        author: string?,
+        /// Historical destination, never a local routing instruction.
+        recipient: string?,
+        /// Source content discriminator, not a claim of attachment preservation.
+        content_type: string?,
+    }
+
+    /// A complete normalized remote revision returned by a model provider's history adapter.
+    ///
+    /// Version 1 is independent of the one-shot session-import operations. Consumers must
+    /// reject unsupported versions before publication. This payload does not attest remote
+    /// account scope: the host must establish that separately before associating the revision
+    /// with a canonical session. Source identifiers are opaque and must not be converted into
+    /// website URLs.
+    @strict
+    record importable-history-snapshot {
+        /// Payload compatibility version (currently 1).
+        schema_version: u32,
+        /// API conversation identity within a separately verified remote scope.
+        conversation_id: string,
+        /// Source title, not trusted instructions.
+        title: string?,
+        /// Selected source graph leaf; events follow this ancestry only.
+        selected_node: string,
+        /// Adapter-defined versioned identity of the normalized revision.
+        revision_id: string,
+        /// Complete selected-branch historical events, never executable authority.
+        /// V1 remote history accepts only user/assistant text events. Tools and privileged
+        /// source roles must be represented as labelled historical text with source metadata,
+        /// not operational tool, agent, model, compaction, reasoning or usage events.
+        events: list<importable-session-event>,
+        /// Source message metadata keyed by the event's external node identity.
+        /// Values describe untrusted history, never local model/tool routing.
+        @default message_metadata: map<string, history-message-metadata>,
+        /// Fidelity limitations that must remain visible with the imported content.
+        warnings: list<import-warning>,
+    }
+
     /// The sources this provider exposes.
     query list_sources() -> list-import-sources-response;
     /// Discover importable sessions.

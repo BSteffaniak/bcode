@@ -133,7 +133,7 @@ pub struct HistorySource<'a> {
 /// Credential-free discovery result; coverage does not imply authorization.
 pub struct HistoryProfileDiscovery {
     /// Provider-owned scope coverage, retained for truthful source status.
-    pub capabilities: bcode_model::history::HistoryCapabilities,
+    pub capabilities: bcode_model::HistoryCapabilities,
     /// Compatible profiles and unresolved candidates requiring attention.
     pub profiles: std::collections::BTreeMap<
         String,
@@ -145,33 +145,59 @@ pub struct HistoryProfileDiscovery {
 }
 
 impl ServerState {
+    /// Call one history operation of the model-provider contract with its checked frames,
+    /// under the caller's deadline and cancellation.
+    async fn history_call<E>(
+        &self,
+        provider_plugin_id: &str,
+        request: &E::Request,
+        timeout: std::time::Duration,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    ) -> Result<E::Response, HistoryRetrievalError>
+    where
+        E: bmux_plugin_sdk::TypedServiceEndpoint,
+        E::Response: bcode_model::ValidateContract,
+    {
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<E>(request)
+            .map_err(|_| HistoryRetrievalError::from("history request could not be encoded"))?;
+        let response = self
+            .plugins
+            .invoke_service_response_with_bridge_scoped_cancellable(
+                provider_plugin_id,
+                E::INTERFACE_ID.as_str(),
+                E::OPERATION.as_str(),
+                payload,
+                bcode_plugin::PluginInvocationScope::default(),
+                None,
+                timeout,
+                cancellation,
+            )
+            .await
+            .map_err(|error| history_retrieval_error(&error))?;
+        decode_history_response::<E>(response)
+    }
+
     async fn history_capabilities(
         &self,
         provider_plugin_id: &str,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<bcode_model::history::HistoryCapabilities, HistoryRetrievalError> {
+    ) -> Result<bcode_model::HistoryCapabilities, HistoryRetrievalError> {
         if cancellation.is_cancelled() {
             return Err("history retrieval cancelled".into());
         }
         if !crate::serves_model_provider(self, provider_plugin_id) {
             return Err("history provider is unavailable".into());
         }
-        let interface = bcode_model::MODEL_PROVIDER_INTERFACE_ID;
-        let response = self
-            .plugins
-            .invoke_service_json_response_scoped_cancellable(
+        let capabilities = self
+            .history_call::<bcode_model::contract::client::HistoryCapabilitiesEndpoint>(
                 provider_plugin_id,
-                interface,
-                bcode_model::history::OP_HISTORY_CAPABILITIES,
-                &bcode_model::history::HistoryCapabilitiesRequest { schema_version: 1 },
-                bcode_plugin::PluginInvocationScope::default(),
+                &bcode_model::contract::client::HistoryCapabilitiesRequest {
+                    request: bcode_model::HistoryCapabilitiesRequest { schema_version: 1 },
+                },
                 std::time::Duration::from_secs(10),
                 cancellation,
             )
-            .await
-            .map_err(|error| history_retrieval_error(&error))?;
-        let capabilities: bcode_model::history::HistoryCapabilities =
-            decode_history_response(response)?;
+            .await?;
         if capabilities.schema_version != 1 {
             return Err("history provider response is incompatible".into());
         }
@@ -270,14 +296,13 @@ impl ServerState {
         profile: &str,
         working_directory: &Path,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<(&'static str, bcode_model::ProviderRequestContext), HistoryRetrievalError> {
+    ) -> Result<bcode_model::ProviderRequestContext, HistoryRetrievalError> {
         if cancellation.is_cancelled() {
             return Err("history retrieval cancelled".into());
         }
         if !crate::serves_model_provider(self, provider_plugin_id) {
             return Err("history provider is unavailable".into());
         }
-        let interface = bcode_model::MODEL_PROVIDER_INTERFACE_ID;
         let config_paths = bcode_config::default_config_paths_from(working_directory);
         let provider = provider_plugin_id.to_owned();
         let profile = profile.to_owned();
@@ -304,9 +329,7 @@ impl ServerState {
             bcode_provider_auth::resolve_explicit_profile_context(&config, &provider, &profile)
                 .map_err(HistoryRetrievalError::from)
         });
-        let context =
-            await_history_auth(context, cancellation, std::time::Duration::from_secs(30)).await?;
-        Ok((interface, context))
+        await_history_auth(context, cancellation, std::time::Duration::from_secs(30)).await
     }
 
     /// Discover one bounded metadata-only page for an explicit history profile.
@@ -323,38 +346,32 @@ impl ServerState {
         offset: u64,
         archived: bool,
         cancellation: &bcode_plugin_sdk::ServiceCancellation,
-    ) -> Result<bcode_model::history::ListHistoryPageResponse, HistoryRetrievalError> {
+    ) -> Result<bcode_model::ListHistoryPageResponse, HistoryRetrievalError> {
         let HistorySource {
             provider_plugin_id,
             profile,
             working_directory,
         } = source;
-        let (interface, provider_context) = self
+        let provider_context = self
             .history_profile_context(provider_plugin_id, profile, working_directory, cancellation)
             .await?;
-        let request = bcode_model::history::ListHistoryPageRequest {
+        let request = bcode_model::ListHistoryPageRequest {
             schema_version: 1,
             provider_context,
             offset,
             limit: 50,
             archived,
         };
-        let response = self
-            .plugins
-            .invoke_service_json_response_scoped_cancellable(
+        let limit = request.limit;
+        let page = self
+            .history_call::<bcode_model::contract::client::ListHistoryPageEndpoint>(
                 provider_plugin_id,
-                interface,
-                bcode_model::history::OP_LIST_HISTORY_PAGE,
-                &request,
-                bcode_plugin::PluginInvocationScope::default(),
+                &bcode_model::contract::client::ListHistoryPageRequest { request },
                 std::time::Duration::from_mins(1),
                 cancellation,
             )
-            .await
-            .map_err(|error| history_retrieval_error(&error))?;
-        let page: bcode_model::history::ListHistoryPageResponse =
-            decode_history_response(response)?;
-        validate_history_page(&page, offset, request.limit)?;
+            .await?;
+        validate_history_page(&page, offset, limit)?;
         finish_history_retrieval(page, cancellation)
     }
 
@@ -379,29 +396,23 @@ impl ServerState {
             profile,
             working_directory,
         } = source;
-        let (interface, provider_context) = self
+        let provider_context = self
             .history_profile_context(provider_plugin_id, profile, working_directory, cancellation)
             .await?;
-        let request = bcode_model::history::LoadHistorySnapshotRequest {
+        let request = bcode_model::LoadHistorySnapshotRequest {
             schema_version: 1,
             provider_context,
             conversation_id: conversation_id.to_owned(),
             selected_node: selected_node.map(str::to_owned),
         };
-        let response = self
-            .plugins
-            .invoke_service_json_response_scoped_cancellable(
+        let snapshot = self
+            .history_call::<bcode_model::contract::client::LoadHistorySnapshotEndpoint>(
                 provider_plugin_id,
-                interface,
-                bcode_model::history::OP_LOAD_HISTORY_SNAPSHOT,
-                &request,
-                bcode_plugin::PluginInvocationScope::default(),
+                &bcode_model::contract::client::LoadHistorySnapshotRequest { request },
                 std::time::Duration::from_mins(1),
                 cancellation,
             )
-            .await
-            .map_err(|error| history_retrieval_error(&error))?;
-        let snapshot = decode_history_response(response)?;
+            .await?;
         validate_history_snapshot(&snapshot, conversation_id, selected_node)?;
         finish_history_retrieval(snapshot, cancellation)
     }
@@ -426,11 +437,15 @@ fn retain_history_policy_profiles<T>(
 }
 
 fn history_scheme_supported(
-    capabilities: &bcode_model::history::HistoryCapabilities,
+    capabilities: &bcode_model::HistoryCapabilities,
     scheme: Option<&str>,
 ) -> bool {
     scheme.is_some_and(|scheme| {
-        !scheme.trim().is_empty() && capabilities.auth_schemes.contains(scheme)
+        !scheme.trim().is_empty()
+            && capabilities
+                .auth_schemes
+                .iter()
+                .any(|accepted| accepted == scheme)
     })
 }
 
@@ -489,7 +504,7 @@ fn history_enabled_config(
 }
 
 fn validate_history_page(
-    page: &bcode_model::history::ListHistoryPageResponse,
+    page: &bcode_model::ListHistoryPageResponse,
     offset: u64,
     limit: u16,
 ) -> Result<(), HistoryRetrievalError> {
@@ -512,17 +527,19 @@ fn validate_history_page(
     Ok(())
 }
 
-fn decode_history_response<R: serde::de::DeserializeOwned>(
+fn decode_history_response<E>(
     response: bcode_plugin_sdk::ServiceResponse,
-) -> Result<R, HistoryRetrievalError> {
+) -> Result<E::Response, HistoryRetrievalError>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Response: bcode_model::ValidateContract,
+{
     if let Some(error) = response.error {
         let retry_after_seconds = if error.code == "history_rate_limited" {
-            serde_json::from_slice::<bcode_model::history::HistoryRateLimitDetails>(
-                &response.payload,
-            )
-            .ok()
-            .filter(|details| details.schema_version == 1)
-            .and_then(|details| details.retry_after_seconds)
+            serde_json::from_slice::<bcode_model::HistoryRateLimitDetails>(&response.payload)
+                .ok()
+                .filter(|details| details.schema_version == 1)
+                .and_then(|details| details.retry_after_seconds)
         } else {
             None
         };
@@ -534,8 +551,11 @@ fn decode_history_response<R: serde::de::DeserializeOwned>(
             retry_after_seconds,
         });
     }
-    serde_json::from_slice(&response.payload)
-        .map_err(|_| HistoryRetrievalError::from("history provider response is incompatible"))
+    let response = bcode_plugin_sdk::decode_endpoint_response_payload::<E>(&response.payload)
+        .map_err(|_| HistoryRetrievalError::from("history provider response is incompatible"))?;
+    bcode_model::ValidateContract::validate_contract(&response)
+        .map_err(|_| HistoryRetrievalError::from("history provider response is incompatible"))?;
+    Ok(response)
 }
 
 fn history_retrieval_error(error: &bcode_plugin::PluginServiceCallError) -> &'static str {
@@ -2137,7 +2157,7 @@ mod tests {
 
     #[test]
     fn history_scheme_selection_requires_explicit_provider_support() {
-        use bcode_model::history::{HistoryCapabilities, HistoryScopeSupport};
+        use bcode_model::{HistoryCapabilities, HistoryScopeSupport};
         let capabilities = HistoryCapabilities {
             schema_version: 1,
             auth_schemes: ["chatgpt".to_owned()].into(),
@@ -2153,7 +2173,7 @@ mod tests {
             assert!(!super::history_scheme_supported(&capabilities, scheme));
         }
         let unsupported = HistoryCapabilities {
-            auth_schemes: std::collections::BTreeSet::default(),
+            auth_schemes: Vec::new(),
             ..capabilities
         };
         assert!(!super::history_scheme_supported(
@@ -2291,7 +2311,7 @@ mod tests {
 
     #[test]
     fn history_pages_reject_invalid_boundaries_without_exposing_content() {
-        use bcode_model::history::{HistoryPageEntry, ListHistoryPageResponse};
+        use bcode_model::{HistoryPageEntry, ListHistoryPageResponse};
         let entry = HistoryPageEntry {
             conversation_id: "private-id".into(),
             title: Some("private-title".into()),
@@ -2358,7 +2378,10 @@ mod tests {
                 "private-provider-message",
             );
             response.payload = payload.as_bytes().to_vec();
-            let error = decode_history_response::<serde_json::Value>(response).unwrap_err();
+            let error = decode_history_response::<
+                bcode_model::contract::client::ListHistoryPageEndpoint,
+            >(response)
+            .unwrap_err();
             assert_eq!(error.retry_after_seconds, expected);
             assert_eq!(error.message, "history rate limited; retry later");
             assert!(!format!("{error:?}").contains("private"));
@@ -2367,9 +2390,11 @@ mod tests {
             bcode_plugin_sdk::ServiceResponse::error("history_auth_required", "private");
         response.payload = br#"{"schema_version":1,"retry_after_seconds":37}"#.to_vec();
         assert_eq!(
-            decode_history_response::<serde_json::Value>(response)
-                .unwrap_err()
-                .retry_after_seconds,
+            decode_history_response::<bcode_model::contract::client::ListHistoryPageEndpoint>(
+                response
+            )
+            .unwrap_err()
+            .retry_after_seconds,
             None
         );
     }

@@ -780,9 +780,9 @@ mod tests {
             .provider_capabilities(bcode_model::ProviderCapabilities {
                 provider_id: "test".into(),
                 display_name: "Offline test provider".into(),
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: features.clone(),
-                auth_schemes: std::collections::BTreeSet::new(),
+                auth_schemes: Vec::new(),
                 retry_rules: Vec::new(),
                 metadata: std::collections::BTreeMap::new(),
             })
@@ -797,7 +797,7 @@ mod tests {
                         max_output_tokens: None,
                         max_image_input_base64_bytes: None,
                         api_surface: None,
-                        capabilities: std::collections::BTreeSet::new(),
+                        capabilities: Vec::new(),
                         feature_support: features,
                         reasoning: None,
                         cache: bcode_model::ModelCacheInfo::default(),

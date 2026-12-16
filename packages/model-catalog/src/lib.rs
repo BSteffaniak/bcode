@@ -618,7 +618,7 @@ impl ModelCatalogResolver {
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -1190,7 +1190,7 @@ fn model_info_from_catalog_entry_for_target(
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -1299,7 +1299,7 @@ fn model_info_from_catalog_entry(entry: &ModelCatalogEntry) -> ModelInfo {
         context_window: entry.context_window,
         max_output_tokens: entry.max_output_tokens,
         max_image_input_base64_bytes: entry.max_image_input_base64_bytes,
-        capabilities: capabilities_from_catalog(&entry.capabilities),
+        capabilities: bcode_model::sorted_set(capabilities_from_catalog(&entry.capabilities)),
         feature_support: feature_support_from_catalog(
             &entry.capabilities,
             if entry_is_remote(entry) {
@@ -1456,14 +1456,14 @@ fn apply_catalog_feature_support(
     model
         .feature_support
         .structured_output
-        .extend(claims.structured_output);
-    model.feature_support.tool_schema.extend(claims.tool_schema);
-    model.feature_support.tool_choice.extend(claims.tool_choice);
+        .merge(claims.structured_output);
+    model.feature_support.tool_schema.merge(claims.tool_schema);
+    model.feature_support.tool_choice.merge(claims.tool_choice);
     model
         .feature_support
         .prompt_cache
-        .extend(claims.prompt_cache);
-    model.feature_support.media_input.extend(claims.media_input);
+        .merge(claims.prompt_cache);
+    model.feature_support.media_input.merge(claims.media_input);
 }
 
 fn capabilities_from_catalog(
@@ -1496,8 +1496,12 @@ fn capabilities_from_catalog(
 
 fn merge_model_cache(cache: &mut ModelCacheInfo, capabilities: &CatalogCapabilities) {
     let catalog = cache_info_from_catalog(capabilities);
-    cache.capabilities.extend(catalog.capabilities);
-    cache.ttl_seconds.extend(catalog.ttl_seconds);
+    for capability in catalog.capabilities {
+        bcode_model::insert_sorted_unique(&mut cache.capabilities, capability);
+    }
+    for ttl in catalog.ttl_seconds {
+        bcode_model::insert_sorted_unique(&mut cache.ttl_seconds, ttl);
+    }
     if let Some(min_prefix) = catalog.min_prefix_tokens {
         cache.min_prefix_tokens = Some(
             cache
@@ -1509,22 +1513,24 @@ fn merge_model_cache(cache: &mut ModelCacheInfo, capabilities: &CatalogCapabilit
 
 fn cache_info_from_catalog(capabilities: &CatalogCapabilities) -> ModelCacheInfo {
     let mut cache = ModelCacheInfo {
-        ttl_seconds: capabilities.prompt_cache_ttl_seconds.clone(),
+        ttl_seconds: capabilities
+            .prompt_cache_ttl_seconds
+            .iter()
+            .copied()
+            .collect(),
         min_prefix_tokens: capabilities.prompt_cache_min_prefix_tokens,
         ..ModelCacheInfo::default()
     };
     if capabilities.prompt_cache {
-        cache.capabilities.extend([
+        cache.capabilities = bcode_model::sorted_set([
             ModelCacheCapability::PromptCacheKey,
             ModelCacheCapability::CacheUsageReporting,
-        ]);
-        cache
-            .capabilities
-            .insert(if capabilities.explicit_prompt_cache {
+            if capabilities.explicit_prompt_cache {
                 ModelCacheCapability::ExplicitCachePoints
             } else {
                 ModelCacheCapability::AutomaticPrefixCache
-            });
+            },
+        ]);
     }
     cache
 }
@@ -2861,7 +2867,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -2910,11 +2916,11 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo {
-                capabilities: BTreeSet::from([ModelCacheCapability::CacheUsageReporting]),
+                capabilities: bcode_model::sorted_set([ModelCacheCapability::CacheUsageReporting]),
                 ..ModelCacheInfo::default()
             },
             metadata_source: None,
@@ -2984,7 +2990,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -3045,15 +3051,14 @@ mod tests {
                             tokens: 1_000,
                             cache_ttl_seconds: None,
                         },
-                    ]
-                    .into_boxed_slice(),
-                    pricing_context: Box::new(bcode_model::ModelPricingContext {
+                    ],
+                    pricing_context: bcode_model::ModelPricingContext {
                         invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                         billing_scope: Some(billing_scope.to_string()),
                         request_input_tokens: Some(11_000),
                         cache_ttl_seconds: Some(ttl),
                         ..bcode_model::ModelPricingContext::default()
-                    }),
+                    },
                     ..bcode_model::TokenUsage::default()
                 };
                 let estimate = pricing.estimate_cost(&usage).expect("priced usage");
@@ -3102,7 +3107,7 @@ mod tests {
                     context_window: None,
                     max_output_tokens: None,
                     max_image_input_base64_bytes: None,
-                    capabilities: std::collections::BTreeSet::new(),
+                    capabilities: Vec::new(),
                     feature_support: bcode_model::ModelFeatureSupport::default(),
                     reasoning: None,
                     cache: bcode_model::ModelCacheInfo::default(),
@@ -3170,7 +3175,7 @@ mod tests {
             is_default: true,
             context_window: None,
             max_output_tokens: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -3276,7 +3281,7 @@ mod tests {
                             context_window: None,
                             max_output_tokens: None,
                             max_image_input_base64_bytes: None,
-                            capabilities: std::collections::BTreeSet::new(),
+                            capabilities: Vec::new(),
                             feature_support: bcode_model::ModelFeatureSupport::default(),
                             reasoning: None,
                             cache: ModelCacheInfo::default(),
@@ -3482,7 +3487,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::default(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -3518,10 +3523,8 @@ mod tests {
             enriched
                 .feature_support
                 .tool_choice
-                .get(&ToolChoiceMode::Parallel),
-            Some(&CapabilitySupport::supported(
-                CapabilitySource::BundledCatalog
-            ))
+                .get(ToolChoiceMode::Parallel),
+            &CapabilitySupport::supported(CapabilitySource::BundledCatalog)
         );
     }
 
@@ -3535,7 +3538,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::from([ModelCapability::ToolCalls]),
+            capabilities: bcode_model::sorted_set([ModelCapability::ToolCalls]),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -3555,8 +3558,8 @@ mod tests {
             enriched
                 .feature_support
                 .tool_choice
-                .get(&ToolChoiceMode::Parallel),
-            None
+                .get(ToolChoiceMode::Parallel),
+            &CapabilitySupport::Unknown
         );
     }
 
@@ -3633,12 +3636,12 @@ mod tests {
                     output_tokens: Some(10_000),
                     cached_input_tokens: Some(1_000),
                     cache_write_input_tokens: Some(1_000),
-                    pricing_context: Box::new(bcode_model::ModelPricingContext {
+                    pricing_context: bcode_model::ModelPricingContext {
                         request_input_tokens: Some(u64::from(input)),
                         invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                         service_tier: Some("standard".to_string()),
                         ..bcode_model::ModelPricingContext::default()
-                    }),
+                    },
                     ..bcode_model::TokenUsage::default()
                 };
                 let standard = pricing.estimate_cost(&usage).expect("standard pricing");
@@ -3677,12 +3680,12 @@ mod tests {
             output_tokens: Some(10_000),
             cached_input_tokens: Some(0),
             cache_write_input_tokens: Some(0),
-            pricing_context: Box::new(bcode_model::ModelPricingContext {
+            pricing_context: bcode_model::ModelPricingContext {
                 request_input_tokens: Some(300_000),
                 service_tier: Some("standard".to_string()),
                 invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                 ..bcode_model::ModelPricingContext::default()
-            }),
+            },
             ..bcode_model::TokenUsage::default()
         };
         let estimate = pricing
@@ -3706,12 +3709,12 @@ mod tests {
             output_tokens: Some(10_000),
             cached_input_tokens: Some(0),
             cache_write_input_tokens: Some(0),
-            pricing_context: Box::new(bcode_model::ModelPricingContext {
+            pricing_context: bcode_model::ModelPricingContext {
                 request_input_tokens: Some(300_000),
                 service_tier: Some("standard".to_string()),
                 invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                 ..bcode_model::ModelPricingContext::default()
-            }),
+            },
             ..bcode_model::TokenUsage::default()
         };
         let estimate = pricing
@@ -3966,7 +3969,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -3991,7 +3994,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4024,7 +4027,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4050,7 +4053,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4086,7 +4089,7 @@ status = "stable"
             let reasoning = enriched.reasoning.expect("reasoning metadata");
             assert!(reasoning.effort_values.iter().any(|value| value == "max"));
             assert_eq!(reasoning.default_effort.as_deref(), Some("high"));
-            assert_eq!(enriched.cache.ttl_seconds, BTreeSet::from([300, 3_600]));
+            assert_eq!(enriched.cache.ttl_seconds, [300, 3_600]);
             assert!(matches!(
                 enriched
                     .feature_support
@@ -4141,7 +4144,7 @@ status = "stable"
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -4179,7 +4182,7 @@ status = "stable"
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -4276,7 +4279,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4332,7 +4335,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4371,7 +4374,7 @@ status = "stable"
             context_window: Some(1_000_000),
             max_output_tokens: Some(128_000),
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::from([ModelCapability::ImageInput]),
+            capabilities: bcode_model::sorted_set([ModelCapability::ImageInput]),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4447,7 +4450,7 @@ status = "stable"
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -4504,7 +4507,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -4618,7 +4621,7 @@ status = "stable"
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: ModelCacheInfo::default(),
@@ -4767,7 +4770,7 @@ status = "stable"
             context_window: Some(360_000),
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: ModelCacheInfo::default(),
@@ -5133,7 +5136,7 @@ status = "stable"
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),

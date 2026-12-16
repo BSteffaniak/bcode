@@ -538,7 +538,7 @@ mod tests {
         Admission, ServerState, ServiceCancellation, SessionEventKind, SessionId, generate,
         latest_attempt_timestamp,
     };
-    use bcode_model::{ModelTurnRequest, OP_RUN_TURN, ProviderTurnEvent};
+    use bcode_model::{ModelTurnRequest, ProviderTurnEvent};
     use bcode_session::SessionManager;
     use bcode_session_models::ClientId;
     use std::collections::BTreeMap;
@@ -553,20 +553,24 @@ mod tests {
     static PROVIDER_WAITING: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     static PROVIDER_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Milestone fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture streaming'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture model discovery'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
+    const PROVIDER_MANIFEST: &str = "id='bcode.fake-provider'\nname='Milestone fixture'\nversion='0.0.1'\n[[services]]\ninterface_id='model-provider/v1'\nname='Fixture streaming'\n[runtime]\ntype='native'\nabi_version=5\nlibrary='unused.dylib'\n";
 
     impl bcode_plugin_sdk::RustPlugin for FixtureProvider {
         fn invoke_service(
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.operation != OP_RUN_TURN {
+            if context.request.operation != bcode_model::contract::OP_RUN_TURN.as_str() {
                 return bcode_plugin_sdk::RustPlugin::invoke_service(
                     &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
                     context,
                 );
             }
-            let request: ModelTurnRequest = context.request.payload_json().unwrap();
+            let request: ModelTurnRequest = bcode_plugin_sdk::decode_endpoint_request::<
+                bcode_model::contract::client::RunTurnEndpoint,
+            >(&context.request)
+            .unwrap()
+            .request;
             if !request.turn_id.contains("-auxiliary-") {
                 return bcode_plugin_sdk::RustPlugin::invoke_service(
                     &mut bcode_fake_provider_plugin::FakeProviderPlugin::default(),
@@ -594,7 +598,7 @@ mod tests {
                 .unwrap();
             if text == "wait_for_cancel" {
                 context.events.emit(
-                    &serde_json::to_vec(&ProviderTurnEvent::Usage {
+                    &bcode_model::encode_turn_event(&ProviderTurnEvent::Usage {
                         usage: bcode_model::TokenUsage {
                             input_tokens: Some(12),
                             output_tokens: Some(3),
@@ -612,10 +616,11 @@ mod tests {
                     context.cancellation.is_cancelled(),
                     std::sync::atomic::Ordering::SeqCst,
                 );
-                return bcode_plugin_sdk::ServiceResponse::json(&bcode_model::RunTurnResponse {
+                return bcode_plugin_sdk::endpoint_response::<
+                    bcode_model::contract::client::RunTurnEndpoint,
+                >(&bcode_model::RunTurnResponse {
                     stop_reason: Some(bcode_model::StopReason::EndTurn),
-                })
-                .unwrap();
+                });
             }
             for event in [
                 ProviderTurnEvent::Usage {
@@ -630,12 +635,15 @@ mod tests {
                     stop_reason: bcode_model::StopReason::EndTurn,
                 },
             ] {
-                context.events.emit(&serde_json::to_vec(&event).unwrap());
+                context
+                    .events
+                    .emit(&bcode_model::encode_turn_event(&event).unwrap());
             }
-            bcode_plugin_sdk::ServiceResponse::json(&bcode_model::RunTurnResponse {
-                stop_reason: Some(bcode_model::StopReason::EndTurn),
-            })
-            .unwrap()
+            bcode_plugin_sdk::endpoint_response::<bcode_model::contract::client::RunTurnEndpoint>(
+                &bcode_model::RunTurnResponse {
+                    stop_reason: Some(bcode_model::StopReason::EndTurn),
+                },
+            )
         }
     }
 

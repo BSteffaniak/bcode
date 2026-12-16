@@ -9,112 +9,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Maximum entries in each independently bounded lineage/receipt envelope.
+use crate::{RequestContextLineage, RequestContextRepresentation};
+
+/// Maximum entries in each independently bounded lineage/receipt envelope. Decoding accepts
+/// any length; `validate` (and the contract's `ValidateContract`) enforce the bound.
 pub const MAX_CONTEXT_LINEAGE_ENTRIES: usize = 256;
-
-/// Host-issued identities scoped to this exact request representation.
-/// Numeric identities must not be derived from content, paths or authored candidate IDs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestContextLineage {
-    /// Supported compatibility boundary is version 1. Future versions fail validation.
-    pub version: u32,
-    /// Host-issued request ordinal; allocate anew after any representation change or retry.
-    pub request_ordinal: u64,
-    /// Entries whose presence in the normalized request was actually observed by the host.
-    #[serde(deserialize_with = "bounded_entries")]
-    pub entries: Vec<ContextLineageEntry>,
-    /// Number of entries omitted by the observation bound; not evidence of content omission.
-    pub omitted: u64,
-}
-
-/// One host-observed source associated with an actual normalized content block.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContextLineageEntry {
-    /// Unique host-issued source ordinal within this request.
-    pub source_ordinal: u64,
-    /// Host-issued consumer operation ordinal, not an authored identifier.
-    pub operation_ordinal: u64,
-    /// Whether the host requires this source to survive conversion.
-    pub mandatory: bool,
-    /// Zero-based normalized message index.
-    pub message_index: usize,
-    /// Zero-based content block index within that message.
-    pub block_index: usize,
-}
-
-/// Provider observation of the actual conversion, never an inference from selection counts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RequestContextRepresentation {
-    /// Supported compatibility boundary is version 1.
-    pub version: u32,
-    /// Must equal the host lineage's exact request ordinal.
-    pub request_ordinal: u64,
-    /// At most one observation per source; missing observations remain unknown.
-    #[serde(deserialize_with = "bounded_entries")]
-    pub entries: Vec<ContextRepresentationEntry>,
-    /// Number of lineage entries omitted from this bounded observation.
-    pub omitted: u64,
-}
-
-/// One source conversion outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContextRepresentationEntry {
-    /// Refers only to a source in the matching host lineage.
-    pub source_ordinal: u64,
-    /// Actual conversion observation.
-    pub disposition: ContextRepresentationDisposition,
-}
-
-/// Unknown must be used when source mapping cannot establish complete representation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContextRepresentationDisposition {
-    /// The entire source contribution survives in the converted request.
-    Represented,
-    /// The source contribution is absent or only partially represented.
-    Dropped,
-    /// Conversion cannot establish the source contribution's representation.
-    Unknown,
-}
-
-fn bounded_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Entries<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Entries<T> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a bounded context observation array")
-        }
-
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(
-            self,
-            mut sequence: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut entries = Vec::new();
-            while entries.len() < MAX_CONTEXT_LINEAGE_ENTRIES {
-                let Some(entry) = sequence.next_element()? else {
-                    return Ok(entries);
-                };
-                entries.push(entry);
-            }
-            // Probe one excess element without constructing another domain entry or
-            // allocating from the untrusted sequence size hint.
-            if sequence.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(serde::de::Error::custom("oversized context observation"));
-            }
-            Ok(entries)
-        }
-    }
-    deserializer.deserialize_seq(Entries(std::marker::PhantomData))
-}
 
 impl RequestContextLineage {
     /// Validate compatibility, bounds, uniqueness and actual normalized block references.
@@ -130,8 +29,12 @@ impl RequestContextLineage {
         for entry in &self.entries {
             if !sources.insert(entry.source_ordinal)
                 || messages
-                    .get(entry.message_index)
-                    .and_then(|message| message.content.get(entry.block_index))
+                    .get(usize::try_from(entry.message_index).unwrap_or(usize::MAX))
+                    .and_then(|message| {
+                        message
+                            .content
+                            .get(usize::try_from(entry.block_index).unwrap_or(usize::MAX))
+                    })
                     .is_none()
             {
                 return Err("duplicate source or invalid context reference");
@@ -249,7 +152,7 @@ impl ContextRepresentationObservation {
             |id: &str| !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control);
         if self.version != 1
             || session.to_string() != self.session_id
-            || session != request.session_id
+            || session != bcode_session_models::SessionId::from(request.session_id)
             || !valid_id(&self.canonical_turn_id)
             || !valid_id(&self.provider_request_id)
             || self.canonical_turn_id != canonical_turn_id
@@ -305,6 +208,9 @@ impl ContextRepresentationObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        ContextLineageEntry, ContextRepresentationDisposition, ContextRepresentationEntry,
+    };
 
     fn lineage() -> RequestContextLineage {
         RequestContextLineage {
@@ -322,7 +228,12 @@ mod tests {
     }
 
     #[test]
-    fn wire_entry_limits_apply_during_deserialization() {
+    fn entry_limits_are_validated_after_decode() {
+        use crate::ValidateContract;
+        let messages = vec![crate::ModelMessage {
+            role: crate::MessageRole::User,
+            content: vec![crate::ContentBlock::Text { text: "x".into() }],
+        }];
         let mut request = lineage();
         request.entries = (0..MAX_CONTEXT_LINEAGE_ENTRIES)
             .map(|index| {
@@ -331,40 +242,29 @@ mod tests {
                 entry
             })
             .collect();
-        let encoded = serde_json::to_string(&request).unwrap();
-        assert!(serde_json::from_str::<RequestContextLineage>(&encoded).is_ok());
+        assert!(request.validate(&messages).is_ok());
         request.entries.push(request.entries[0].clone());
-        assert!(
-            serde_json::from_str::<RequestContextLineage>(
-                &serde_json::to_string(&request).unwrap()
-            )
-            .is_err()
-        );
-        let mut receipt = RequestContextRepresentation {
-            version: 1,
-            request_ordinal: 7,
-            entries: vec![
-                ContextRepresentationEntry {
-                    source_ordinal: 1,
-                    disposition: ContextRepresentationDisposition::Unknown
-                };
-                MAX_CONTEXT_LINEAGE_ENTRIES
-            ],
-            omitted: 0,
+        let decoded: RequestContextLineage =
+            serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
+        assert!(decoded.validate(&messages).is_err());
+        let event = crate::ProviderTurnEvent::RequestProjection {
+            projection: crate::ProviderRequestProjection {
+                context_representation: Some(RequestContextRepresentation {
+                    version: 1,
+                    request_ordinal: 7,
+                    entries: vec![
+                        ContextRepresentationEntry {
+                            source_ordinal: 1,
+                            disposition: ContextRepresentationDisposition::Unknown
+                        };
+                        MAX_CONTEXT_LINEAGE_ENTRIES + 1
+                    ],
+                    omitted: 0,
+                }),
+                ..crate::ProviderRequestProjection::default()
+            },
         };
-        assert!(
-            serde_json::from_str::<RequestContextRepresentation>(
-                &serde_json::to_string(&receipt).unwrap()
-            )
-            .is_ok()
-        );
-        receipt.entries.push(receipt.entries[0].clone());
-        assert!(
-            serde_json::from_str::<RequestContextRepresentation>(
-                &serde_json::to_string(&receipt).unwrap()
-            )
-            .is_err()
-        );
+        assert!(event.validate_contract().is_err());
     }
 
     #[test]

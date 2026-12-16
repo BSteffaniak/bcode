@@ -222,7 +222,7 @@ impl Drop for InProcessTurnGuard {
 enum InProcessTurnWake {
     Cancelled,
     Queued,
-    Provider(std::thread::Result<Result<InProcessProviderOutcome, ProviderError>>),
+    Provider(Box<std::thread::Result<Result<InProcessProviderOutcome, ProviderError>>>),
 }
 
 impl<P> ModelProviderInvoker for InProcessModelProviderAdapter<P>
@@ -313,7 +313,7 @@ where
                     biased;
                     () = cancellation.cancelled() => InProcessTurnWake::Cancelled,
                     () = state.queued.notified() => InProcessTurnWake::Queued,
-                    result = running => InProcessTurnWake::Provider(result),
+                    result = running => InProcessTurnWake::Provider(Box::new(result)),
                 };
                 match wake {
                     InProcessTurnWake::Cancelled => {
@@ -323,7 +323,7 @@ where
                     InProcessTurnWake::Queued => {}
                     InProcessTurnWake::Provider(result) => {
                         execution = None;
-                        state.finish_outcome(result);
+                        state.finish_outcome(*result);
                     }
                 }
             }
@@ -740,8 +740,8 @@ pub fn in_process_provider_error(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: std::collections::BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -1172,7 +1172,7 @@ mod tests {
             "failure",
         );
         error.retryable = true;
-        error.provider_message = Some("private payload".repeat(100).into());
+        error.provider_message = Some("private payload".repeat(100));
         let event = ProviderTurnEvent::Error {
             error: error.clone(),
         };
@@ -1463,7 +1463,7 @@ mod tests {
     fn model_request(turn_id: &str) -> ModelTurnRequest {
         ModelTurnRequest {
             context_lineage: None,
-            session_id: bcode_session_models::SessionId::new(),
+            session_id: bcode_session_models::SessionId::new().into(),
             turn_id: turn_id.to_string(),
             model_id: "model".to_string(),
             provider_context: bcode_model::ProviderRequestContext::default(),

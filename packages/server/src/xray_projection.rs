@@ -825,8 +825,10 @@ mod tests {
         provider_projection(
             &context,
             &ProviderTurnEvent::ProviderMetadata {
-                key: "auth".into(),
-                value: "credential-never-emit".into(),
+                metadata: bcode_model::ProviderMetadata {
+                    key: "auth".into(),
+                    value: "credential-never-emit".into(),
+                },
             },
         );
         let emitted = observation.recv().await.expect("omission").event;

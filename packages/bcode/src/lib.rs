@@ -19,10 +19,7 @@ use bcode_agent_runtime::{
     PermissionPolicyAuthorization, ToolBatchExecutionOutput, TurnGeneration, TurnScope,
 };
 #[cfg(feature = "embedded-plugins")]
-use bcode_model::{
-    MODEL_PROVIDER_INTERFACE_ID, OP_CAPABILITIES, OP_MODELS, OP_RUN_TURN,
-    ProviderCapabilitiesRequest,
-};
+use bcode_model::ProviderCapabilitiesRequest;
 use bcode_plugin_sdk::path::display_from_current_dir;
 #[cfg(feature = "embedded-plugins")]
 use bcode_plugin_sdk::{ServiceBridgeRequest, ServiceBridgeResponse};
@@ -387,7 +384,7 @@ impl ConfiguredModelOptions {
                     context_window: None,
                     max_output_tokens: None,
                     max_image_input_base64_bytes: None,
-                    capabilities: BTreeSet::new(),
+                    capabilities: Vec::new(),
                     feature_support: bcode_model::ModelFeatureSupport::default(),
                     reasoning: None,
                     cache: bcode_model::ModelCacheInfo::default(),
@@ -623,7 +620,7 @@ fn provider_retry_delay(failure: Option<&RuntimeError>) -> Option<Duration> {
     let RuntimeError::Provider { error, .. } = failure? else {
         return None;
     };
-    let hint = error.retry.as_deref()?;
+    let hint = error.retry.as_ref()?;
     let relative = hint.retry_after_ms.map(Duration::from_millis);
     let absolute = hint.retry_at_unix.map(|retry_at| {
         let now = switchy::time::now()
@@ -4936,7 +4933,7 @@ impl PluginModelProviderInvoker {
                 self.plugins
                     .registry()
                     .service_registry()
-                    .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
+                    .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
                     .map(str::to_string)
                     .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
             },
@@ -5061,12 +5058,8 @@ fn plugin_run_turn_response(
             error.code, error.message
         )));
     }
-    if response.payload.is_empty() {
-        return Ok(RunTurnResponse::default());
-    }
-    response
-        .payload_json()
-        .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))
+    bcode_model::decode_run_turn_response(&response.payload)
+        .map_err(RuntimeError::ProviderInvocation)
 }
 
 #[cfg(feature = "embedded-plugins")]
@@ -5101,8 +5094,8 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
             };
             #[cfg(feature = "config")]
             let request = materialized_request.as_ref().unwrap_or(request);
-            let payload = serde_json::to_vec(request)
-                .map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))?;
+            let payload =
+                bcode_model::run_turn_payload(request).map_err(RuntimeError::ProviderInvocation)?;
             let bridge = provider_invocation_bridge(
                 self.plugins.clone(),
                 provider_plugin_id.clone(),
@@ -5121,8 +5114,8 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                 .plugins
                 .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
-                    MODEL_PROVIDER_INTERFACE_ID,
-                    OP_RUN_TURN,
+                    bcode_model::contract::INTERFACE_ID.as_str(),
+                    bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     bcode_plugin::PluginInvocationScope::Global,
                     Some(bridge),
@@ -5148,13 +5141,11 @@ impl ModelProviderInvoker for PluginModelProviderInvoker {
                 };
                 match event.map_err(|error| RuntimeError::ProviderInvocation(error.to_string()))? {
                     bcode_plugin::StreamingServiceInvocationEvent::Event(payload) => {
-                        let event = serde_json::from_slice::<ProviderTurnEvent>(&payload).map_err(
-                            |error| {
-                                RuntimeError::ProviderInvocation(format!(
-                                    "invalid provider turn event: {error}"
-                                ))
-                            },
-                        )?;
+                        let event = bcode_model::decode_turn_event(&payload).map_err(|error| {
+                            RuntimeError::ProviderInvocation(format!(
+                                "invalid provider turn event: {error}"
+                            ))
+                        })?;
                         if !events.emit(event) {
                             // The runtime stopped consuming this turn; dropping the invocation
                             // cancels the plugin's work.
@@ -5458,26 +5449,26 @@ impl ProviderRegistry {
     ) -> Result<Self> {
         let provider_plugin_id = provider_plugin_id.into();
         let capabilities = plugins
-            .invoke_service_json_scoped::<ProviderCapabilitiesRequest, ProviderCapabilities>(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::CapabilitiesEndpoint>(
                 &provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_CAPABILITIES,
-                &ProviderCapabilitiesRequest {
-                    provider_context: provider_context.clone(),
-                    selected_model_id: selected_model_id.clone(),
+                &bcode_model::contract::client::CapabilitiesRequest {
+                    request: ProviderCapabilitiesRequest {
+                        provider_context: provider_context.clone(),
+                        selected_model_id: selected_model_id.clone(),
+                    },
                 },
                 bcode_plugin::PluginInvocationScope::Global,
             )
             .await
             .map_err(|error| BcodeError::ProviderConfiguration(error.to_string()))?;
         let models = plugins
-            .invoke_service_json_scoped::<bcode_model::ModelListRequest, ModelList>(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::ModelsEndpoint>(
                 &provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_MODELS,
-                &bcode_model::ModelListRequest {
-                    provider_context,
-                    selected_model_id: selected_model_id.clone(),
+                &bcode_model::contract::client::ModelsRequest {
+                    request: bcode_model::ModelListRequest {
+                        provider_context,
+                        selected_model_id: selected_model_id.clone(),
+                    },
                 },
                 bcode_plugin::PluginInvocationScope::Global,
             )
@@ -6273,11 +6264,11 @@ impl Bcode {
             .as_ref()
             .ok_or(BcodeError::MissingPluginRuntime)?;
         plugins
-            .invoke_service_json_scoped(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::CapabilitiesEndpoint>(
                 provider_plugin_id.as_ref(),
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_CAPABILITIES,
-                &ProviderCapabilitiesRequest::default(),
+                &bcode_model::contract::client::CapabilitiesRequest {
+                    request: ProviderCapabilitiesRequest::default(),
+                },
                 bcode_plugin::PluginInvocationScope::Global,
             )
             .await
@@ -6445,11 +6436,11 @@ impl Bcode {
         self.plugins
             .as_ref()
             .ok_or(BcodeError::MissingPluginRuntime)?
-            .invoke_service_json_scoped(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::AuthUsageEndpoint>(
                 provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                bcode_model::OP_AUTH_USAGE,
-                &request,
+                &bcode_model::contract::client::AuthUsageRequest {
+                    request: request.clone(),
+                },
                 bcode_plugin::PluginInvocationScope::Global,
             )
             .await
@@ -6486,11 +6477,11 @@ impl Bcode {
             .plugins
             .as_ref()
             .ok_or(BcodeError::MissingPluginRuntime)?
-            .invoke_service_json_scoped(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::ModelsEndpoint>(
                 provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_MODELS,
-                &request,
+                &bcode_model::contract::client::ModelsRequest {
+                    request: request.clone(),
+                },
                 bcode_plugin::PluginInvocationScope::Global,
             )
             .await
@@ -7139,9 +7130,9 @@ impl FrontendEvent {
             AgentEvent::ToolCallFinished(call) => Some(Self::ToolCallFinished(call.clone())),
             AgentEvent::ToolResult(result) => Some(Self::ToolResult(result.clone())),
             AgentEvent::Usage(usage) => Some(Self::Usage(usage.clone())),
-            AgentEvent::ExactRequestInputTokens(tokens) => Some(Self::ExactRequestInputTokens {
-                tokens: tokens.get(),
-            }),
+            AgentEvent::ExactRequestInputTokens(tokens) => {
+                Some(Self::ExactRequestInputTokens { tokens: *tokens })
+            }
             AgentEvent::ContextCompacted => Some(Self::ContextCompacted),
             AgentEvent::RetryScheduled {
                 message,
@@ -9197,15 +9188,14 @@ impl Agent {
         let mut current_prompt = structured_prompt(&prompt, &options);
         let mut last_error = None;
         for attempt in 0..=options.max_repairs {
-            let response = self
-                .generate_text_with_provider_with_options(
-                    provider,
-                    current_prompt.clone(),
-                    Some(structured_output.clone()),
-                    messages.clone(),
-                    cancellation.clone(),
-                )
-                .await?;
+            let response = Box::pin(self.generate_text_with_provider_with_options(
+                provider,
+                current_prompt.clone(),
+                Some(structured_output.clone()),
+                messages.clone(),
+                cancellation.clone(),
+            ))
+            .await?;
             match decode_structured_output(&schema, &response.text) {
                 Ok(value) => return Ok(value),
                 Err(error) if attempt < options.max_repairs => {
@@ -9807,13 +9797,13 @@ impl Agent {
         let provider = self
             .plugins
             .as_ref()?
-            .invoke_service_json_scoped::<ProviderCapabilitiesRequest, ProviderCapabilities>(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::CapabilitiesEndpoint>(
                 provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                bcode_model::OP_CAPABILITIES,
-                &ProviderCapabilitiesRequest {
-                    provider_context: request.provider_context.clone(),
-                    selected_model_id: Some(request.model_id.clone()),
+                &bcode_model::contract::client::CapabilitiesRequest {
+                    request: ProviderCapabilitiesRequest {
+                        provider_context: request.provider_context.clone(),
+                        selected_model_id: Some(request.model_id.clone()),
+                    },
                 },
                 bcode_plugin::PluginInvocationScope::Global,
             )
@@ -9822,13 +9812,13 @@ impl Agent {
         let model = self
             .plugins
             .as_ref()?
-            .invoke_service_json_scoped::<bcode_model::ModelListRequest, ModelList>(
+            .invoke_endpoint_scoped::<bcode_model::contract::client::ModelsEndpoint>(
                 provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_MODELS,
-                &bcode_model::ModelListRequest {
-                    provider_context: request.provider_context.clone(),
-                    selected_model_id: Some(request.model_id.clone()),
+                &bcode_model::contract::client::ModelsRequest {
+                    request: bcode_model::ModelListRequest {
+                        provider_context: request.provider_context.clone(),
+                        selected_model_id: Some(request.model_id.clone()),
+                    },
                 },
                 bcode_plugin::PluginInvocationScope::Global,
             )

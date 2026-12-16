@@ -712,7 +712,7 @@ mod tests {
         let response = view
             .invoke_service_with_bridge_scoped(
                 "bcode.fake-provider",
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
+                bcode_model::contract::INTERFACE_ID.as_str(),
                 "unsupported-baseline-probe",
                 Vec::new(),
                 bcode_plugin::PluginInvocationScope::Global,

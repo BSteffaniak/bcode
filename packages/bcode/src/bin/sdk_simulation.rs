@@ -1579,8 +1579,8 @@ async fn run_response_cache_failure_case(started: bool) -> bcode::Result<()> {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: Default::default(),
+        sources: Default::default(),
         retry: None,
     };
     let failed_turn = if started {
@@ -1736,8 +1736,8 @@ async fn run_retry_scenarios() -> bcode::Result<()> {
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: Default::default(),
+            sources: Default::default(),
             retry: hint_ms.map(|delay| {
                 Box::new(bcode::ProviderRetryHint {
                     retry_after_ms: Some(delay),
@@ -1859,8 +1859,8 @@ async fn run_provider_error(operation: ProviderFailure, partial_output: bool) ->
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: Default::default(),
+        sources: Default::default(),
         retry: None,
     };
     let deltas = partial_output.then(|| ProviderTurnEvent::TextDelta {
@@ -2199,8 +2199,8 @@ async fn run_tool_scenarios(retry: bool) -> bcode::Result<()> {
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: Default::default(),
+                sources: Default::default(),
                 retry: None,
             }));
         }

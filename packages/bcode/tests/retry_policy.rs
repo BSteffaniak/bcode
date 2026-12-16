@@ -214,13 +214,13 @@ impl ModelProviderInvoker for StructuredFailureProvider {
                     provider_message: None,
                     failure: None,
                     request_id: None,
-                    diagnostic_context: Box::default(),
-                    sources: Box::default(),
-                    retry: Some(Box::new(ProviderRetryHint {
+                    diagnostic_context: Default::default(),
+                    sources: Default::default(),
+                    retry: Some(ProviderRetryHint {
                         retry_after_ms: Some(1),
                         retry_at_unix: None,
                         source: Some("provider".to_string()),
-                    })),
+                    }),
                 }),
             })
         })

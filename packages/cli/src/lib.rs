@@ -8167,12 +8167,13 @@ fn auth_resets_status(
         let request = bcode_model::AuthResetCreditsRequest {
             provider_context: provider_context_for_prime_target(&plan, target),
         };
-        let response = host.invoke_service_json::<_, bcode_model::AuthResetCreditsResponse>(
-            &plan.provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_AUTH_RESET_CREDITS,
-            &request,
-        );
+        let response = host
+            .invoke_endpoint::<bcode_model::contract::client::AuthResetCreditsEndpoint>(
+                &plan.provider_plugin_id,
+                &bcode_model::contract::client::AuthResetCreditsRequest {
+                    request: request.clone(),
+                },
+            );
         profiles.push(auth_resets_profile_report(target, response));
     }
     host.deactivate_all()?;
@@ -8248,12 +8249,11 @@ fn auth_resets_use(
         credit_id: credit_id.map(str::to_string),
     };
     let mut host = load_cli_plugin_host()?;
-    let response = host.invoke_service_json::<_, bcode_model::AuthResetCreditConsumeResponse>(
-        &plan.provider_plugin_id,
-        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-        bcode_model::OP_AUTH_RESET_CREDIT_CONSUME,
-        &request,
-    );
+    let response = host
+        .invoke_endpoint::<bcode_model::contract::client::AuthResetCreditConsumeEndpoint>(
+            &plan.provider_plugin_id,
+            &bcode_model::contract::client::AuthResetCreditConsumeRequest { request },
+        );
     let deactivation = host.deactivate_all();
     let mut response = response?;
     deactivation?;
@@ -8568,11 +8568,9 @@ fn send_auth_prime_request(
         timeout_seconds: Some(options.timeout_seconds),
         force: options.force,
     };
-    host.invoke_service_json(
+    host.invoke_endpoint::<bcode_model::contract::client::AuthPrimeEndpoint>(
         &plan.provider_plugin_id,
-        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-        bcode_model::OP_AUTH_PRIME,
-        &request,
+        &bcode_model::contract::client::AuthPrimeRequest { request },
     )
     .map_err(plugin_service_call_error)
 }
@@ -8796,11 +8794,11 @@ fn refresh_prime_usage_windows(
             provider_context: provider_context_for_prime_target(plan, target),
             meter_ids: plan.required_windows.keys().cloned().collect(),
         };
-        let response = host.invoke_service_json::<_, bcode_model::AuthUsageResponse>(
+        let response = host.invoke_endpoint::<bcode_model::contract::client::AuthUsageEndpoint>(
             &plan.provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_AUTH_USAGE,
-            &request,
+            &bcode_model::contract::client::AuthUsageRequest {
+                request: request.clone(),
+            },
         );
         match response {
             Ok(response) => {
@@ -11083,10 +11081,10 @@ const fn format_auth_device_seal_selection(
 fn format_provider_request_value(value: &bcode_model::ProviderRequestValue) -> String {
     match value {
         bcode_model::ProviderRequestValue::Null => "null".to_string(),
-        bcode_model::ProviderRequestValue::Bool(value) => value.to_string(),
-        bcode_model::ProviderRequestValue::Number(value)
-        | bcode_model::ProviderRequestValue::String(value) => value.clone(),
-        bcode_model::ProviderRequestValue::Array(values) => format!(
+        bcode_model::ProviderRequestValue::Bool { value } => value.to_string(),
+        bcode_model::ProviderRequestValue::Number { value }
+        | bcode_model::ProviderRequestValue::String { value } => value.clone(),
+        bcode_model::ProviderRequestValue::Array { value: values } => format!(
             "[{}]",
             values
                 .iter()
@@ -11094,7 +11092,7 @@ fn format_provider_request_value(value: &bcode_model::ProviderRequestValue) -> S
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        bcode_model::ProviderRequestValue::Object(values) => format!(
+        bcode_model::ProviderRequestValue::Object { value: values } => format!(
             "{{{}}}",
             values
                 .iter()
@@ -12436,8 +12434,14 @@ async fn model_capabilities(json: bool) -> Result<(), CliError> {
         selected_model_id: selection.selected_model_id,
     };
     let response = call_model_provider_service_payload(
-        bcode_model::OP_CAPABILITIES,
-        serde_json::to_vec(&request)?,
+        bcode_model::contract::OP_CAPABILITIES.as_str(),
+        bcode_plugin_sdk::endpoint_request_payload::<
+            bcode_model::contract::client::CapabilitiesEndpoint,
+        >(&bcode_model::contract::client::CapabilitiesRequest { request })
+        .map_err(|error| CliError::PluginService {
+            code: "invalid_request".to_owned(),
+            message: error.to_string(),
+        })?,
     )
     .await?;
     write_model_capabilities(&mut std::io::stdout().lock(), response, json)
@@ -12454,8 +12458,9 @@ fn write_model_capabilities(
             message: error.message,
         });
     }
-    let capabilities: bcode_model::ProviderCapabilities =
-        serde_json::from_slice(&response.payload)?;
+    let capabilities = decode_provider_payload::<
+        bcode_model::contract::client::CapabilitiesEndpoint,
+    >(&response.payload)?;
     if json {
         return write_json_result(output, &capabilities);
     }
@@ -12612,13 +12617,13 @@ async fn verify_cache_candidates(
     )
     .map_err(CliError::PluginCli)?;
     let models: bcode_model::ModelList = host
-        .invoke_service_json(
+        .invoke_endpoint::<bcode_model::contract::client::ModelsEndpoint>(
             provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_MODELS,
-            &bcode_model::ModelListRequest {
-                provider_context: resolved_context.unwrap_or_else(|| context.clone()),
-                selected_model_id: selected_model_id.map(ToOwned::to_owned),
+            &bcode_model::contract::client::ModelsRequest {
+                request: bcode_model::ModelListRequest {
+                    provider_context: resolved_context.unwrap_or_else(|| context.clone()),
+                    selected_model_id: selected_model_id.map(ToOwned::to_owned),
+                },
             },
         )
         .map_err(plugin_service_call_error)?;
@@ -12771,7 +12776,7 @@ fn verify_image_upload(args: &VerifyImageUploadArgs) -> Result<(), CliError> {
         .map_err(CliError::PluginCli)?;
     bcode_provider_auth::auth_pool_routing::apply_auth_pool_selection(&mut context);
     let visual_probe = if verify_reference {
-        Some(bcode_model::image_upload::UploadedImageVisualProbe {
+        Some(bcode_model::UploadedImageVisualProbe {
             model_id: config.resolved_model_selection().selected_model_id
                 .filter(|id| !id.trim().is_empty())
                 .ok_or_else(|| CliError::PluginCli("reference verification requires a configured model".to_string()))?,
@@ -12781,7 +12786,7 @@ fn verify_image_upload(args: &VerifyImageUploadArgs) -> Result<(), CliError> {
     } else {
         None
     };
-    let request = bcode_model::image_upload::VerifyImageUploadRequest {
+    let request = bcode_model::VerifyImageUploadRequest {
         schema_version: 1,
         provider_context: context,
         image: fixture
@@ -12794,11 +12799,9 @@ fn verify_image_upload(args: &VerifyImageUploadArgs) -> Result<(), CliError> {
     };
     let mut host = load_cli_plugin_host()?;
     let response = host
-        .invoke_service_json::<_, bcode_model::image_upload::VerifyImageUploadResponse>(
+        .invoke_endpoint::<bcode_model::contract::client::VerifyImageUploadEndpoint>(
             &provider,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::image_upload::OP_VERIFY_IMAGE_UPLOAD,
-            &request,
+            &bcode_model::contract::client::VerifyImageUploadRequest { request },
         );
     host.deactivate_all()?;
     let response = response.map_err(|_| {
@@ -13112,10 +13115,15 @@ impl CliPluginTurnInvoker<'_> {
         )
         .map_err(str::to_owned)?;
         for usage_request in prepare_auth_pool_usage(&mut request.provider_context) {
-            if let Ok(response) = self.invoke_json::<_, bcode_model::AuthUsageResponse>(
+            if let Ok(response) = bcode_model_provider_runtime::invoke_endpoint::<
+                bcode_model::contract::client::AuthUsageEndpoint,
+                _,
+            >(
+                self,
                 provider_plugin_id,
-                bcode_model::OP_AUTH_USAGE,
-                &usage_request,
+                &bcode_model::contract::client::AuthUsageRequest {
+                    request: usage_request.clone(),
+                },
             ) {
                 record_auth_pool_usage(&usage_request, &response);
             }
@@ -13142,14 +13150,14 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
             .iter()
             .find(|plugin| plugin.manifest().id == plugin_id)
             .ok_or_else(|| format!("plugin '{plugin_id}' is not loaded"))?;
-        let payload = serde_json::to_vec(&request).map_err(|error| error.to_string())?;
+        let payload = bcode_model::run_turn_payload(&request)?;
         let response = plugin
             .invoke_service_with_bridge(
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                bcode_model::OP_RUN_TURN,
+                bcode_model::contract::INTERFACE_ID.as_str(),
+                bcode_model::contract::OP_RUN_TURN.as_str(),
                 payload,
                 |payload| {
-                    if let Ok(event) = serde_json::from_slice(&payload) {
+                    if let Ok(event) = bcode_model::decode_turn_event(&payload) {
                         on_event(event);
                     }
                 },
@@ -13157,27 +13165,25 @@ impl BlockingModelProviderInvoker for CliPluginTurnInvoker<'_> {
                 cancellation,
             )
             .map_err(|error| error.to_string())?;
-        bcode_plugin::decode_service_response(response).map_err(|error| error.to_string())
+        if let Some(error) = response.error {
+            return Err(format!("{}: {}", error.code, error.message));
+        }
+        bcode_model::decode_run_turn_response(&response.payload)
     }
 
-    fn invoke_json<Q, R>(
+    fn invoke(
         &mut self,
         provider_plugin_id: Option<&str>,
-        operation: &'static str,
-        request: &Q,
-    ) -> Result<R, String>
-    where
-        Q: serde::Serialize,
-        R: serde::de::DeserializeOwned,
-    {
+        request: bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
         let plugin_id =
             provider_plugin_id.ok_or_else(|| "missing provider plugin id".to_string())?;
         self.host
-            .invoke_service_json(
+            .invoke_service(
                 plugin_id,
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                operation,
-                request,
+                request.interface_id,
+                request.operation,
+                request.payload,
             )
             .map_err(|error| error.to_string())
     }
@@ -13246,9 +13252,22 @@ fn write_model_validation(
             message: error.message,
         });
     }
-    let validation: bcode_model::ValidateConfigResponse =
-        serde_json::from_slice(&response.payload)?;
+    let validation = decode_provider_payload::<
+        bcode_model::contract::client::ValidateConfigEndpoint,
+    >(&response.payload)?;
     write_typed_model_validation(output, &validation, json)
+}
+
+/// Decode a provider's checked response frame for model-provider operation `E`.
+fn decode_provider_payload<E: bmux_plugin_sdk::TypedServiceEndpoint>(
+    payload: &[u8],
+) -> Result<E::Response, CliError> {
+    bcode_plugin_sdk::decode_endpoint_response_payload::<E>(payload).map_err(|error| {
+        CliError::PluginService {
+            code: "invalid_response".to_owned(),
+            message: error.to_string(),
+        }
+    })
 }
 
 fn write_typed_model_validation(
@@ -13370,7 +13389,7 @@ async fn call_model_provider_service_payload(
         client
             .invoke_plugin_service(
                 provider_plugin_id,
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
+                bcode_model::contract::INTERFACE_ID.as_str().to_string(),
                 operation.to_string(),
                 payload,
             )
@@ -13379,7 +13398,7 @@ async fn call_model_provider_service_payload(
     } else {
         client
             .call_plugin_service(
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
+                bcode_model::contract::INTERFACE_ID.as_str().to_string(),
                 operation.to_string(),
                 payload,
             )
@@ -27082,7 +27101,10 @@ mod json_stream_output_tests {
         for json in [false, true] {
             let mut output = Output::default();
             let response = bcode_ipc::PluginServiceResponse {
-                payload: serde_json::to_vec(&validation).unwrap(),
+                payload: bcode_plugin_sdk::endpoint_response::<
+                    bcode_model::contract::client::ValidateConfigEndpoint,
+                >(&validation)
+                .payload,
                 error: None,
             };
             let error = super::write_model_validation(&mut output, response, json).unwrap_err();
@@ -27102,11 +27124,20 @@ mod json_stream_output_tests {
     fn model_validation_preserves_results_but_rejects_invalid_configuration() {
         for json in [false, true] {
             for valid in [false, true] {
-                let response = || {
-                    bcode_ipc::PluginServiceResponse {
-                    payload: serde_json::to_vec(&serde_json::json!({"valid": valid, "message": "details", "metadata": {"key": "value"}})).unwrap(),
+                let response = || bcode_ipc::PluginServiceResponse {
+                    payload: bcode_plugin_sdk::endpoint_response::<
+                        bcode_model::contract::client::ValidateConfigEndpoint,
+                    >(&bcode_model::ValidateConfigResponse {
+                        valid,
+                        message: Some("details".to_owned()),
+                        failures: Vec::new(),
+                        metadata: std::collections::BTreeMap::from([(
+                            "key".to_owned(),
+                            "value".to_owned(),
+                        )]),
+                    })
+                    .payload,
                     error: None,
-                }
                 };
                 let mut output = Output::default();
                 let result = super::write_model_validation(&mut output, response(), json);
@@ -27160,10 +27191,18 @@ mod json_stream_output_tests {
 
     #[test]
     fn model_capabilities_separate_failures_and_support_machine_results() {
-        let payload = serde_json::to_vec(&serde_json::json!({
-            "provider_id": "provider", "display_name": "Provider", "metadata": {"key": "value"}
-        }))
-        .unwrap();
+        let payload = bcode_plugin_sdk::endpoint_response::<
+            bcode_model::contract::client::CapabilitiesEndpoint,
+        >(&bcode_model::ProviderCapabilities {
+            provider_id: "provider".to_owned(),
+            display_name: "Provider".to_owned(),
+            capabilities: Vec::new(),
+            feature_support: bcode_model::ModelFeatureSupport::default(),
+            auth_schemes: Vec::new(),
+            retry_rules: Vec::new(),
+            metadata: std::collections::BTreeMap::from([("key".to_owned(), "value".to_owned())]),
+        })
+        .payload;
         for json in [false, true] {
             let response = || bcode_ipc::PluginServiceResponse {
                 payload: payload.clone(),

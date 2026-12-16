@@ -2930,12 +2930,14 @@ dependencies = [
 name = "bcode_model"
 version = "0.0.1-alpha.0"
 dependencies = [
+ "bcode_session_import",
  "bcode_session_models",
- "hyperchad_docs_config",
- "hyperchad_docs_config_derive",
+ "bmux_ipc",
+ "bmux_plugin_schema",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
- "toml 1.2.2+spec-1.1.0",
+ "switchy_uuid",
 ]
 
 [[package]]
@@ -3007,6 +3009,7 @@ dependencies = [
  "bcode_session_models",
  "bcode_xray",
  "bcode_xray_models",
+ "bmux_plugin_sdk",
  "httpdate",
  "image",
  "serde",
@@ -3296,6 +3299,7 @@ dependencies = [
  "bcode_plugin_models",
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
+ "bcode_session_import",
  "bcode_session_models",
  "bcode_session_view_models",
  "bcode_tool",
@@ -3358,6 +3362,7 @@ dependencies = [
  "bcode_plugin_sdk",
  "bcode_prompt_cache_models",
  "bcode_session_models",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
 ]
@@ -3848,8 +3853,12 @@ dependencies = [
  "bcode_page_models",
  "bcode_skill_models",
  "bcode_tool_models",
+ "bmux_ipc",
+ "bmux_plugin_schema",
+ "bmux_plugin_sdk",
  "serde",
  "serde_json",
+ "switchy_uuid",
  "thiserror 2.0.21",
  "uuid",
 ]

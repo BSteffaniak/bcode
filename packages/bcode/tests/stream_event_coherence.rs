@@ -3,9 +3,8 @@ use bcode::{
     StopReason, TextStreamItem, generate_text_builder, stream_text_builder,
 };
 use bcode_model::{
-    ExactRequestInputTokens, ModelTurnRequest, ProviderError, ProviderErrorCategory,
-    ProviderErrorSource, ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent,
-    TokenUsage,
+    ModelTurnRequest, ProviderError, ProviderErrorCategory, ProviderErrorSource,
+    ProviderRequestProjection, ProviderRetryHint, ProviderTurnEvent, TokenUsage,
 };
 use std::collections::VecDeque;
 
@@ -42,20 +41,21 @@ impl EventProvider {
                         provider_message: Some("raw safe detail".into()),
                         failure: None,
                         request_id: Some("req_test".into()),
-                        diagnostic_context: Box::new(
-                            std::iter::once(("http_status".to_string(), "500".to_string()))
-                                .collect(),
-                        ),
-                        sources: Box::new(vec![ProviderErrorSource {
+                        diagnostic_context: std::iter::once((
+                            "http_status".to_string(),
+                            "500".to_string(),
+                        ))
+                        .collect(),
+                        sources: vec![ProviderErrorSource {
                             source: "test_provider".to_string(),
                             code: Some("upstream_failure".to_string()),
                             message: Some("raw safe detail".to_string()),
-                        }]),
-                        retry: Some(Box::new(ProviderRetryHint {
+                        }],
+                        retry: Some(ProviderRetryHint {
                             retry_after_ms: Some(100),
                             retry_at_unix: None,
                             source: Some("retry-after".to_string()),
-                        })),
+                        }),
                     },
                 },
             ]),
@@ -118,9 +118,7 @@ fn success_events() -> Vec<ProviderTurnEvent> {
             text: "reason".to_string(),
         },
         ProviderTurnEvent::Usage { usage: usage() },
-        ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: ExactRequestInputTokens::new(10),
-        },
+        ProviderTurnEvent::ExactRequestInputTokens { tokens: 10 },
         ProviderTurnEvent::RequestProjection {
             projection: ProviderRequestProjection {
                 context_representation: None,
@@ -132,8 +130,10 @@ fn success_events() -> Vec<ProviderTurnEvent> {
             },
         },
         ProviderTurnEvent::ProviderMetadata {
-            key: "conversation_id".to_string(),
-            value: "conversation-1".to_string(),
+            metadata: bcode_model::ProviderMetadata {
+                key: "conversation_id".to_string(),
+                value: "conversation-1".to_string(),
+            },
         },
         ProviderTurnEvent::Warning {
             message: "provider warning".to_string(),
@@ -158,7 +158,7 @@ fn assert_success_metadata(events: &[AgentEvent]) {
             .any(|event| matches!(event, AgentEvent::Usage(value) if value == &usage()))
     );
     assert!(events.iter().any(
-        |event| matches!(event, AgentEvent::ExactRequestInputTokens(tokens) if tokens.get() == 10)
+        |event| matches!(event, AgentEvent::ExactRequestInputTokens(tokens) if *tokens == 10)
     ));
     assert!(events.iter().any(|event| matches!(
         event,

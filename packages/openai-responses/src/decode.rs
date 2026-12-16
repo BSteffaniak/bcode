@@ -537,8 +537,8 @@ fn decode_error_template(message: String) -> bcode_model::ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -587,8 +587,8 @@ fn stream_decode_failed(message: &str) -> bcode_model::ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }

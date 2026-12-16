@@ -223,9 +223,9 @@ mod tests {
             .find(|model| model.model_id == "fixture-unknown")
             .unwrap();
         assert!(unknown.is_default);
-        assert!(unknown.capabilities.is_empty());
+        assert_eq!(unknown.capabilities, Vec::new());
         assert!(unknown.context_window.is_none());
-        assert!(unknown.cache.capabilities.is_empty());
+        assert_eq!(unknown.cache.capabilities, Vec::new());
         settings.model_ids_are_explicit = true;
         settings.model_ids = vec!["kimi-k2.7-code".into()];
         let explicit =
@@ -285,9 +285,9 @@ mod tests {
             .iter()
             .find(|model| model.model_id == "fixture-new-model")
             .unwrap();
-        assert!(unknown.capabilities.is_empty());
+        assert_eq!(unknown.capabilities, Vec::new());
         assert!(unknown.context_window.is_none());
-        assert!(unknown.cache.capabilities.is_empty());
+        assert_eq!(unknown.cache.capabilities, Vec::new());
         assert!(!unknown.is_default);
         let known = models
             .iter()
@@ -526,7 +526,7 @@ mod tests {
         assert!(remembered.is_default);
         assert!(remembered.pricing.is_none());
         assert!(remembered.context_window.is_none());
-        assert!(remembered.capabilities.is_empty());
+        assert_eq!(remembered.capabilities, Vec::new());
         let recommended =
             recommended_xai_model(&startup::offline_catalog().unwrap(), settings.dialect).unwrap();
         assert!(models.iter().any(|model| model.model_id == recommended));
@@ -594,7 +594,7 @@ mod tests {
         assert_eq!(new.len(), 1);
         assert!(new[0].pricing.is_none());
         assert!(new[0].context_window.is_none());
-        assert!(new[0].capabilities.is_empty());
+        assert_eq!(new[0].capabilities, Vec::new());
         assert_eq!(worker.join().unwrap(), 1);
     }
 

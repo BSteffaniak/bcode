@@ -485,10 +485,15 @@ impl ProductRegistrations {
         self
     }
 
-    /// Every served generated contract, the SDK-served tool and command
-    /// contracts included (a manifest declares which of them it serves).
+    /// Every served generated contract, the SDK-served tool, command and
+    /// model-provider contracts included (a manifest declares which of them it
+    /// serves).
     fn served_contracts(&self) -> Vec<ProductServiceContract> {
         let mut contracts = self.service_contracts.clone();
+        contracts.push(ProductServiceContract::new(
+            bcode_model::contract::INTERFACE_ID,
+            bcode_model::contract::SERVICE_CONTRACT,
+        ));
         contracts.push(ProductServiceContract::new(
             bcode_tool::contract::INTERFACE_ID,
             bcode_tool::contract::SERVICE_CONTRACT,

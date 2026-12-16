@@ -1339,19 +1339,20 @@ pub async fn provider_context_management_capabilities(
     selection: &SessionModelSelection,
 ) -> Option<bcode_model::ContextManagementCapabilities> {
     let provider_plugin_id = selection.provider_plugin_id.as_deref()?;
-    state
-        .plugins
-        .invoke_service_json::<_, bcode_model::ContextManagementCapabilities>(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_CONTEXT_MANAGEMENT_CAPABILITIES,
-            &bcode_model::ContextManagementCapabilitiesRequest {
+    crate::invoke_model_provider::<
+        bcode_model::contract::client::ContextManagementCapabilitiesEndpoint,
+    >(
+        state,
+        Some(provider_plugin_id.to_owned()),
+        bcode_model::contract::client::ContextManagementCapabilitiesRequest {
+            request: bcode_model::ContextManagementCapabilitiesRequest {
                 provider_context: selection.provider_context.clone(),
                 model_id: selection.model_id.clone(),
             },
-        )
-        .await
-        .ok()
+        },
+    )
+    .await
+    .ok()
 }
 
 #[derive(Debug, Clone)]
@@ -1388,18 +1389,19 @@ pub async fn automatic_compaction_policy(
             capability_reason: "no provider plugin is selected".to_string(),
         };
     };
-    let result = state
-        .plugins
-        .invoke_service_json::<_, bcode_model::ContextManagementCapabilities>(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_CONTEXT_MANAGEMENT_CAPABILITIES,
-            &bcode_model::ContextManagementCapabilitiesRequest {
+    let result = crate::invoke_model_provider::<
+        bcode_model::contract::client::ContextManagementCapabilitiesEndpoint,
+    >(
+        state,
+        Some(provider_plugin_id.to_owned()),
+        bcode_model::contract::client::ContextManagementCapabilitiesRequest {
+            request: bcode_model::ContextManagementCapabilitiesRequest {
                 provider_context: selection.provider_context.clone(),
                 model_id: selection.model_id.clone(),
             },
-        )
-        .await;
+        },
+    )
+    .await;
     let (capabilities, capability_reason) = match result {
         Ok(capabilities) => {
             let reason = if capabilities.provider_managed {
@@ -1508,7 +1510,7 @@ pub async fn compact_context_with_selected_backend(
         context_format.map(|format| format.compatibility_key.as_str()),
     );
     let mut request = bcode_model::CompactContextRequest {
-        session_id,
+        session_id: session_id.into(),
         provider_context: selection.provider_context.clone(),
         model_id: model_id.clone(),
         system_prompt: None,
@@ -1580,12 +1582,7 @@ pub async fn compact_context_with_selected_backend(
     }
     let response = tokio::select! {
         () = cancel_state.cancelled() => return Err(CompactionError::Cancelled),
-        response = state.plugins.invoke_service_json::<_, bcode_model::CompactContextResponse>(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_COMPACT_CONTEXT,
-            &request,
-        ) => response,
+        response = crate::invoke_model_provider::<bcode_model::contract::client::CompactContextEndpoint>(state, Some(provider_plugin_id.to_owned()), bcode_model::contract::client::CompactContextRequest { request: request.clone() }) => response,
     };
     if let Some(context) = &xray {
         context.emit(
@@ -3712,8 +3709,7 @@ async fn dispatch_synthesis_request_inner(
 ) -> Result<String, CompactionError> {
     let provider_plugin_id = model_provider_route(state, selection.provider_plugin_id.as_deref())
         .map_err(CompactionError::Provider)?;
-    let payload = serde_json::to_vec(&request)
-        .map_err(|error| CompactionError::Provider(error.to_string()))?;
+    let payload = bcode_model::run_turn_payload(&request).map_err(CompactionError::Provider)?;
     Box::pin(stream_compaction_summary(
         state,
         session_id,
@@ -3722,8 +3718,8 @@ async fn dispatch_synthesis_request_inner(
             .plugins
             .invoke_service_with_events(
                 &provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                OP_RUN_TURN,
+                bcode_model::contract::INTERFACE_ID.as_str(),
+                bcode_model::contract::OP_RUN_TURN.as_str(),
                 payload,
             )
             .await
@@ -3743,7 +3739,7 @@ pub fn build_compaction_request(
 ) -> ModelTurnRequest {
     ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id,
         model_id,
         provider_context,
@@ -3977,7 +3973,7 @@ async fn stream_compaction_summary_inner(
 
         match event {
             Ok(StreamingServiceInvocationEvent::Event(payload)) => {
-                let Ok(event) = serde_json::from_slice::<ProviderTurnEvent>(&payload) else {
+                let Ok(event) = bcode_model::decode_turn_event(&payload) else {
                     continue;
                 };
                 if let Some(progress) = compaction_progress_at(&event) {
@@ -4102,7 +4098,7 @@ pub async fn handle_compaction_events(
                 if bcode_model_provider_runtime::receive_original_usage(
                     &attempt.identity.provider_plugin_id,
                     &mut attempt.original_usage,
-                    *original,
+                    original,
                 )
                 .is_err()
                 {

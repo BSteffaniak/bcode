@@ -3,7 +3,7 @@
 use crate::{CatalogProviderKind, ModelCatalog};
 use bcode_model::{ModelInfo, ModelVisibility};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -219,7 +219,7 @@ impl InventoryCache {
                     pricing: None,
                     api_surface: None,
                     metadata_source: None,
-                    capabilities: BTreeSet::default(),
+                    capabilities: Vec::new(),
                     feature_support: bcode_model::ModelFeatureSupport::default(),
                     cache: bcode_model::ModelCacheInfo::default(),
                     visibility: ModelVisibility::Visible,
@@ -265,7 +265,7 @@ mod tests {
         cache.save(dir.path()).unwrap();
         let restored = InventoryCache::load(dir.path()).with_bundled();
         assert_eq!(restored["custom"][0].display_name, "custom/v1");
-        assert!(restored["custom"][0].capabilities.is_empty());
+        assert_eq!(restored["custom"][0].capabilities, Vec::new());
         assert!(
             InventoryCache::read(dir.path(), now() + TTL + 1)
                 .unwrap()

@@ -79,7 +79,7 @@ fn model_info_from_item(item: &ModelResponseItem) -> ModelInfo {
         context_window: u32_at(&item.metadata, &["limit", "context"]),
         max_output_tokens: u32_at(&item.metadata, &["limit", "output"]),
         max_image_input_base64_bytes: None,
-        capabilities: go_capabilities(&item.metadata),
+        capabilities: bcode_model::sorted_set(go_capabilities(&item.metadata)),
         feature_support: ModelFeatureSupport::default(),
         reasoning: go_reasoning(&item.metadata),
         cache: go_cache_info(&item.metadata),
@@ -160,14 +160,16 @@ fn go_declares_cache(metadata: &BTreeMap<String, serde_json::Value>) -> bool {
 fn go_cache_info(metadata: &BTreeMap<String, serde_json::Value>) -> ModelCacheInfo {
     let mut cache = ModelCacheInfo::default();
     if bool_at(metadata, &["capabilities", "cache", "implicit"]) {
-        cache
-            .capabilities
-            .insert(ModelCacheCapability::AutomaticPrefixCache);
+        bcode_model::insert_sorted_unique(
+            &mut cache.capabilities,
+            ModelCacheCapability::AutomaticPrefixCache,
+        );
     }
     if value_at(metadata, &["capabilities", "cache", "explicit"]).is_some() {
-        cache
-            .capabilities
-            .insert(ModelCacheCapability::ExplicitCachePoints);
+        bcode_model::insert_sorted_unique(
+            &mut cache.capabilities,
+            ModelCacheCapability::ExplicitCachePoints,
+        );
     }
     // Per-retention explicit write prices declare the cache windows the provider supports.
     if let Some(writes) = value_at(metadata, &["cost", "text", "input", "cache", "write"])
@@ -175,7 +177,7 @@ fn go_cache_info(metadata: &BTreeMap<String, serde_json::Value>) -> ModelCacheIn
     {
         for retention in writes.keys() {
             if let Some(ttl) = retention_seconds(retention) {
-                cache.ttl_seconds.insert(ttl);
+                bcode_model::insert_sorted_unique(&mut cache.ttl_seconds, ttl);
             }
         }
     }
@@ -393,7 +395,7 @@ mod tests {
                 .capabilities
                 .contains(&bcode_model::ModelCacheCapability::ExplicitCachePoints)
         );
-        assert_eq!(cache.ttl_seconds, BTreeSet::from([300, 3600]));
+        assert_eq!(cache.ttl_seconds, [300, 3600]);
     }
 
     #[test]
@@ -592,7 +594,7 @@ mod tests {
             concat!("bcode/", env!("CARGO_PKG_VERSION"))
         );
         let mut another = request.clone();
-        another.session_id = bcode_session_models::SessionId::new();
+        another.session_id = bcode_session_models::SessionId::new().into();
         assert_ne!(
             first.headers()["x-opencode-session"],
             build(&settings, &another).headers()["x-opencode-session"]

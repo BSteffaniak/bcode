@@ -40,12 +40,17 @@ fn redact(value: &mut Value) {
                 return;
             }
             // Normalized provider extensions and metadata carry replay/optimization
-            // state, not diagnostic content. Preserve the discriminator, not the value.
-            if matches!(
-                fields.get("type").and_then(Value::as_str),
-                Some("provider_extension" | "provider_metadata")
-            ) && let Some(value) = fields.get_mut("value")
-            {
+            // state, not diagnostic content. Preserve the discriminator (and the
+            // metadata key), not the value.
+            let opaque = match fields.get("type").and_then(Value::as_str) {
+                Some("provider_extension") => fields.get_mut("value"),
+                Some("provider_metadata") => fields
+                    .get_mut("metadata")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|metadata| metadata.get_mut("value")),
+                _ => None,
+            };
+            if let Some(value) = opaque {
                 *value = Value::String("[REDACTED]".into());
             }
             for (key, value) in fields {
@@ -326,8 +331,10 @@ mod tests {
                 },
             },
             ProviderTurnEvent::ProviderMetadata {
-                key: "optimization".into(),
-                value: "protected-fixture".into(),
+                metadata: bcode_model::ProviderMetadata {
+                    key: "optimization".into(),
+                    value: "protected-fixture".into(),
+                },
             },
             ProviderTurnEvent::Cancelled,
             ProviderTurnEvent::TurnFinished {
@@ -349,7 +356,7 @@ mod tests {
             assert_eq!(captured.event.data["wire_equivalent"], false);
             let mut expected = serde_json::to_value(event).unwrap();
             if expected["type"] == "provider_metadata" {
-                expected["value"] = json!("[REDACTED]");
+                expected["metadata"]["value"] = json!("[REDACTED]");
             }
             assert_eq!(captured.event.data["value"], expected);
             assert!(
@@ -424,7 +431,7 @@ mod tests {
         let mut value = json!({
             "items": [
                 {"type":"reasoning", "text":"reason", "signature":"private", "encrypted_content":"private"},
-                {"type":"provider_metadata", "key":"optimization", "value":"private"},
+                {"type":"provider_metadata", "metadata":{"key":"optimization", "value":"private"}},
                 {"type":"provider_extension", "value":{"arbitrary":"private"}},
                 {"type":"tool_call", "value":{"answer":42}},
                 {"redactedContent":"private", "thought_signature":"private"}
@@ -435,6 +442,7 @@ mod tests {
         assert!(!value.to_string().contains("private"));
         assert_eq!(value["items"][0]["text"], "reason");
         assert_eq!(value["items"][1]["type"], "provider_metadata");
+        assert_eq!(value["items"][1]["metadata"]["key"], "optimization");
         assert_eq!(value["items"][3]["value"]["answer"], 42);
         assert_eq!(value["usage"]["input_tokens"], 7);
     }

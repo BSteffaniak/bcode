@@ -272,6 +272,26 @@ pub use storage_features::*;
 mod storage;
 pub use storage::{SessionStorageBytes, SessionStorageUsage, StorageMaintenanceStatus};
 
+/// Provider output types generated from `bpdl/provider-output.bpdl`, shared with the
+/// model-provider contract.
+// BPDL emits `service_contract_for(interface_id)` without using the argument when the package
+// declares no services, as this types-only package does.
+#[allow(
+    clippy::all,
+    clippy::pedantic,
+    clippy::nursery,
+    clippy::cargo,
+    missing_docs,
+    unreachable_pub,
+    unused_variables
+)]
+pub mod bpdl {
+    include!(concat!(env!("OUT_DIR"), "/provider_output.rs"));
+}
+pub use bpdl::provider_output::{
+    ReasoningActivityEvent, ReasoningActivityStatus, ReasoningContentKind, ReasoningContentRole,
+};
+
 mod original_usage;
 pub use original_usage::{
     MAX_ORIGINAL_USAGE_BYTES, MAX_ORIGINAL_USAGE_REPORTS, OriginalUsage, OriginalUsageReport,
@@ -1925,6 +1945,18 @@ impl Serialize for SessionId {
         } else {
             serializer.serialize_str(&self.0.to_string())
         }
+    }
+}
+
+impl From<SessionId> for switchy_uuid::Uuid {
+    fn from(id: SessionId) -> Self {
+        id.0.into()
+    }
+}
+
+impl From<switchy_uuid::Uuid> for SessionId {
+    fn from(id: switchy_uuid::Uuid) -> Self {
+        Self(id.into())
     }
 }
 
@@ -3774,43 +3806,6 @@ pub struct SessionLiveEvent {
     pub kind: SessionLiveEventKind,
 }
 
-/// Provider-neutral representation of readable reasoning content.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningContentKind {
-    /// Provider-generated summary or milestone content.
-    Summary,
-    /// Provider-exposed raw or detailed reasoning content.
-    Raw,
-    /// Untyped reasoning retained for compatibility with legacy producers.
-    Legacy,
-}
-
-/// Provider-neutral semantic role of one readable reasoning part.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningContentRole {
-    /// A provider-defined reasoning milestone or summary section.
-    Milestone,
-    /// Detailed reasoning content.
-    Detail,
-    /// The provider did not classify the part further.
-    #[default]
-    Unknown,
-}
-
-/// Terminal state of a provider-reported reasoning activity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningActivityStatus {
-    /// The provider completed the reasoning activity normally.
-    Completed,
-    /// The activity was interrupted before normal completion.
-    Interrupted,
-    /// The activity failed.
-    Failed,
-}
-
 /// One complete readable part of a provider-reported reasoning activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningPart {
@@ -3845,71 +3840,6 @@ pub struct ReasoningActivity {
     /// into this model.
     #[serde(default)]
     pub opaque: bool,
-}
-
-/// Incremental provider-neutral reasoning operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ReasoningActivityEvent {
-    /// A provider supplied evidence that a reasoning activity started.
-    Started {
-        /// Stable activity identifier scoped to the model turn.
-        activity_id: String,
-        /// Provider order within the model turn.
-        order: u32,
-    },
-    /// Append readable text to one reasoning part.
-    PartDelta {
-        /// Stable activity identifier scoped to the model turn.
-        activity_id: String,
-        /// Provider order within the model turn.
-        activity_order: u32,
-        /// Stable part identifier within the activity.
-        part_id: String,
-        /// Whether this is summary, raw, or legacy untyped reasoning.
-        kind: ReasoningContentKind,
-        /// Provider-supplied semantic role when known.
-        #[serde(default)]
-        role: ReasoningContentRole,
-        /// Stable provider order within the activity.
-        part_order: u32,
-        /// Nonempty incremental readable text.
-        text: String,
-    },
-    /// Set authoritative complete text for one reasoning part.
-    PartCompleted {
-        /// Stable activity identifier scoped to the model turn.
-        activity_id: String,
-        /// Provider order within the model turn.
-        activity_order: u32,
-        /// Stable part identifier within the activity.
-        part_id: String,
-        /// Whether this is summary, raw, or legacy untyped reasoning.
-        kind: ReasoningContentKind,
-        /// Provider-supplied semantic role when known.
-        #[serde(default)]
-        role: ReasoningContentRole,
-        /// Stable provider order within the activity.
-        part_order: u32,
-        /// Complete readable text. Empty text is valid when the provider completes an empty part.
-        text: String,
-    },
-    /// Record opaque evidence without exposing provider-owned bytes.
-    OpaqueObserved {
-        /// Stable activity identifier scoped to the model turn.
-        activity_id: String,
-        /// Provider order within the model turn.
-        activity_order: u32,
-    },
-    /// Finish a reasoning activity.
-    Finished {
-        /// Stable activity identifier scoped to the model turn.
-        activity_id: String,
-        /// Provider order within the model turn.
-        activity_order: u32,
-        /// Terminal activity state.
-        status: ReasoningActivityStatus,
-    },
 }
 
 impl ReasoningActivityEvent {

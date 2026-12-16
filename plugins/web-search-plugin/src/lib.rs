@@ -8,10 +8,7 @@ mod web_search_tui;
 #[path = "providers/exa.rs"]
 pub(crate) mod exa;
 
-use bcode_model::{
-    MODEL_PROVIDER_INTERFACE_ID, NativeWebSearchRequest, NativeWebSearchResponse,
-    OP_NATIVE_WEB_SEARCH,
-};
+use bcode_model::{NativeWebSearchRequest, NativeWebSearchResponse};
 use bcode_model_provider_runtime::ProviderRuntime;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth_models::{
@@ -1001,11 +998,10 @@ fn prepare_web_tool(
             })
             .and_then(|routes| {
                 routes.into_iter().find(|route| {
-                    route.interface_id == MODEL_PROVIDER_INTERFACE_ID
-                        && route
-                            .operations
-                            .iter()
-                            .any(|operation| operation == OP_NATIVE_WEB_SEARCH)
+                    route.interface_id == bcode_model::contract::INTERFACE_ID.as_str()
+                        && route.operations.iter().any(|operation| {
+                            operation == bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str()
+                        })
                 })
             })
             .map(|route| route.route_id);
@@ -1038,11 +1034,13 @@ fn search_model_native(
                 invocation_id: invocation_id.to_string(),
                 request_id: format!("{invocation_id}-model-native-search"),
                 route_id: Some(route_id),
-                interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                operation: OP_NATIVE_WEB_SEARCH.to_string(),
+                interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
+                    .as_str()
+                    .to_string(),
                 payload: serde_json::to_value(NativeWebSearchRequest {
                     query: request.query.clone(),
-                    max_results: request.max_results,
+                    max_results: request.max_results.and_then(|max| u64::try_from(max).ok()),
                     site: request.site.clone(),
                     freshness: request.freshness.clone(),
                     region: request.region.clone(),
@@ -3878,8 +3876,14 @@ mod tests {
         };
         assert_eq!(request.invocation_id, "call-native");
         assert_eq!(request.route_id.as_deref(), Some("test-provider-route"));
-        assert_eq!(request.interface_id, MODEL_PROVIDER_INTERFACE_ID);
-        assert_eq!(request.operation, OP_NATIVE_WEB_SEARCH);
+        assert_eq!(
+            request.interface_id,
+            bcode_model::contract::INTERFACE_ID.as_str()
+        );
+        assert_eq!(
+            request.operation,
+            bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str()
+        );
         let payload: NativeWebSearchRequest =
             serde_json::from_value(request.payload).expect("provider contract request decodes");
         assert_eq!(payload.query, "rust");

@@ -1,7 +1,7 @@
 //! Explicit, bounded upload verification; only deletes the ID created by this invocation.
 use super::{AuthSettings, OpenAiCompatibleDialect, settings_for_context};
 use base64::Engine as _;
-use bcode_model::image_upload::{VerifyImageUploadRequest, VerifyImageUploadResponse};
+use bcode_model::{VerifyImageUploadRequest, VerifyImageUploadResponse};
 use std::time::Duration;
 
 pub fn failure_report(code: &'static str) -> VerifyImageUploadResponse {
@@ -190,7 +190,7 @@ async fn verify_reference(
     base: &str,
     key: &str,
     id: &str,
-    probe: &bcode_model::image_upload::UploadedImageVisualProbe,
+    probe: &bcode_model::UploadedImageVisualProbe,
     cancellation: &bcode_plugin_sdk::ServiceCancellation,
 ) -> bool {
     for _ in 0..2 {
@@ -645,7 +645,7 @@ mod tests {
         );
         settings.base_url = url;
         let mut request = fixture();
-        request.visual_probe = Some(bcode_model::image_upload::UploadedImageVisualProbe {
+        request.visual_probe = Some(bcode_model::UploadedImageVisualProbe {
             model_id: "model".to_string(),
             question: "Name the colors.".to_string(),
             expected_answer: "red blue".to_string(),
@@ -680,7 +680,7 @@ mod tests {
             let mut settings = super::super::tests::test_settings(AuthSettings::ApiKey("test".to_string()), OpenAiCompatibleDialect::ResponsesApi);
             settings.base_url = url;
             let mut request = fixture();
-            request.visual_probe = Some(bcode_model::image_upload::UploadedImageVisualProbe {
+            request.visual_probe = Some(bcode_model::UploadedImageVisualProbe {
                 model_id: "model".to_string(), question: "Name the colors.".to_string(), expected_answer: "red blue".to_string(),
             });
             let report = verify_with_settings(request, &settings, &bcode_plugin_sdk::ServiceCancellation::default()).await.expect("report");
@@ -721,7 +721,7 @@ mod tests {
             );
             settings.base_url = url;
             let mut request = fixture();
-            request.visual_probe = Some(bcode_model::image_upload::UploadedImageVisualProbe {
+            request.visual_probe = Some(bcode_model::UploadedImageVisualProbe {
                 model_id: "model".to_string(),
                 question: "Name the colors.".to_string(),
                 expected_answer: "red blue".to_string(),

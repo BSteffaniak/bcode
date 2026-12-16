@@ -188,10 +188,9 @@ use bcode_ipc::{
 };
 use bcode_metrics::{MetricLabels, MetricsContext, MetricsEventLogConfig, MetricsRegistry};
 use bcode_model::{
-    ContentBlock, ImageMetadata as ModelImageMetadata, ImageRefContent,
-    MODEL_PROVIDER_INTERFACE_ID, MessageRole, ModelList, ModelMessage, ModelParameters,
-    ModelTurnRequest, OP_AUTH_USAGE, OP_MODELS, OP_RUN_TURN, ProviderTurnEvent, ReasoningEffort,
-    RunTurnResponse, TokenUsage, ToolCallRequestPolicy, ToolChoice,
+    ContentBlock, ImageMetadata as ModelImageMetadata, ImageRefContent, MessageRole, ModelList,
+    ModelMessage, ModelParameters, ModelTurnRequest, ProviderTurnEvent, ReasoningEffort,
+    TokenUsage, ToolCallRequestPolicy, ToolChoice,
 };
 use bcode_plugin::{
     PluginInvocationBridge, PluginInvocationScope, StreamingServiceInvocationEvent,
@@ -3313,7 +3312,7 @@ async fn run_invariant_selector(
     };
     let request = ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id: format!("invariant-selector-{session_id}-{source_sequence}"),
         model_id: runtime.model.model_id.clone(),
         provider_context: runtime.model.provider_context.clone(),
@@ -3380,7 +3379,7 @@ async fn collect_invariant_selector_output(
             .plugins
             .registry()
             .service_registry()
-            .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
+            .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
             .ok()
             .map(ToString::to_string)
     });
@@ -3402,10 +3401,15 @@ async fn collect_invariant_selector_output_streamed(
     provider: &str,
     request: &ModelTurnRequest,
 ) -> Result<String, String> {
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let payload = bcode_model::run_turn_payload(request)?;
     let mut invocation = runtime
         .plugins
-        .invoke_service_with_events(provider, MODEL_PROVIDER_INTERFACE_ID, OP_RUN_TURN, payload)
+        .invoke_service_with_events(
+            provider,
+            bcode_model::contract::INTERFACE_ID.as_str(),
+            bcode_model::contract::OP_RUN_TURN.as_str(),
+            payload,
+        )
         .await
         .map_err(|error| error.to_string())?;
     let mut output = String::new();
@@ -3416,7 +3420,7 @@ async fn collect_invariant_selector_output_streamed(
             .map_err(|error| error.to_string())?
         {
             StreamingServiceInvocationEvent::Event(payload) => {
-                let Ok(event) = serde_json::from_slice::<ProviderTurnEvent>(&payload) else {
+                let Ok(event) = bcode_model::decode_turn_event(&payload) else {
                     continue;
                 };
                 match event {
@@ -15071,11 +15075,10 @@ async fn provider_models(
     provider_plugin_id: Option<String>,
     request: bcode_model::ModelListRequest,
 ) -> Result<ModelList, String> {
-    invoke_model_provider_json_blocking::<_, ModelList>(
+    invoke_model_provider::<bcode_model::contract::client::ModelsEndpoint>(
         state,
         provider_plugin_id,
-        OP_MODELS,
-        request,
+        bcode_model::contract::client::ModelsRequest { request },
     )
     .await
 }
@@ -19008,12 +19011,13 @@ fn effective_provider_retry_rules(
             .or_insert_with(|| rule.clone());
     }
     for rule in user_rules {
+        let rule = bcode_model::ProviderRetryRule::from(rule.clone());
         rules
             .entry(rule.id.clone())
             .and_modify(|existing: &mut bcode_model::ProviderRetryRule| {
                 existing.merge_override(rule.clone());
             })
-            .or_insert_with(|| rule.clone());
+            .or_insert(rule);
     }
     rules.into_values().collect()
 }
@@ -19137,19 +19141,15 @@ async fn provider_retry_rules(
     let Some(provider_plugin_id) = provider_plugin_id else {
         return Vec::new();
     };
-    state
-        .plugins
-        .invoke_service_json::<
-            bcode_model::ProviderCapabilitiesRequest,
-            bcode_model::ProviderCapabilities,
-        >(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_CAPABILITIES,
-            &bcode_model::ProviderCapabilitiesRequest::default(),
-        )
-        .await
-        .map_or_else(|_| Vec::new(), |capabilities| capabilities.retry_rules)
+    invoke_model_provider::<bcode_model::contract::client::CapabilitiesEndpoint>(
+        state,
+        Some(provider_plugin_id.to_owned()),
+        bcode_model::contract::client::CapabilitiesRequest {
+            request: bcode_model::ProviderCapabilitiesRequest::default(),
+        },
+    )
+    .await
+    .map_or_else(|_| Vec::new(), |capabilities| capabilities.retry_rules)
 }
 
 async fn remote_catalog_retry_rules(
@@ -19427,7 +19427,7 @@ fn provider_retry_delay(
         .min(Duration::from_millis(policy.max_delay_ms));
     // Provider hints must not skip the configured exponential ramp-up.
     if policy.use_provider_retry_hint
-        && let Some(retry) = error.retry.as_deref()
+        && let Some(retry) = error.retry.as_ref()
     {
         if let Some(retry_after_ms) = retry.retry_after_ms {
             return Duration::from_millis(retry_after_ms).min(attempt_delay);
@@ -19684,8 +19684,8 @@ fn model_no_progress_timeout_error(message: String) -> bcode_model::ProviderErro
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -20337,7 +20337,7 @@ async fn ingest_provider_stream_event_payload_inner(
     command_context: &mut RuntimeCommandContext<'_>,
 ) -> Option<bool> {
     outcome.stream.events_received = outcome.stream.events_received.saturating_add(1);
-    let Ok(event) = serde_json::from_slice::<ProviderTurnEvent>(&payload) else {
+    let Ok(event) = bcode_model::decode_turn_event(&payload) else {
         outcome.stream.events_decode_failed = outcome.stream.events_decode_failed.saturating_add(1);
         outcome.stream.last_decode_failure = Some(plugin_stream_payload_kind(&payload));
         state.metrics.add_counter_with_labels(
@@ -20426,10 +20426,7 @@ fn apply_plugin_service_response(
         }
         return;
     }
-    if response.payload.is_empty() {
-        return;
-    }
-    if let Ok(run) = serde_json::from_slice::<RunTurnResponse>(&response.payload) {
+    if let Ok(run) = bcode_model::decode_run_turn_response(&response.payload) {
         if let Some(stop_reason) = run.stop_reason {
             outcome.stream.response_stop_reason = Some(format!("{stop_reason:?}"));
         }
@@ -20983,10 +20980,10 @@ async fn receive_final_billing_usage(
                 Ok(StreamingServiceInvocationEvent::Event(payload)) => payload,
                 Ok(StreamingServiceInvocationEvent::Response(_)) | Err(_) => break,
             };
-            match serde_json::from_slice(&payload) {
+            match bcode_model::decode_turn_event(&payload) {
                 Ok(ProviderTurnEvent::OriginalUsage { original: report }) => {
                     bcode_model_provider_runtime::receive_original_usage(
-                        provider, original, *report,
+                        provider, original, report,
                     )
                     .ok()?;
                 }
@@ -21045,11 +21042,8 @@ fn rebase_provider_output_event(
     let ProviderTurnEvent::Output { position, event } = event else {
         return event;
     };
-    let rebased = bcode_session_models::TurnOutputPosition::new(
-        output_position_base.saturating_add(position.get()),
-    );
     ProviderTurnEvent::Output {
-        position: rebased,
+        position: output_position_base.saturating_add(position),
         event,
     }
 }
@@ -21159,173 +21153,177 @@ async fn handle_provider_turn_event_inner(
         ProviderTurnEvent::ModelAvailability { observation } => {
             model_evidence::persist(state, &observation);
         }
-        ProviderTurnEvent::Output { position, event } => match event {
-            bcode_model::ProviderOutputEvent::TextDelta { text } => {
-                begin_positioned_assistant_output(
-                    state,
-                    session_id,
-                    turn_id,
-                    next_assistant_segment_order,
-                    position,
-                    stream,
-                )
-                .await;
-                if state.observability.debug_enabled() {
-                    append_provider_event_trace(state, session_id, turn_id, "text_delta", None)
-                        .await;
+        ProviderTurnEvent::Output { position, event } => {
+            let position = bcode_session_models::TurnOutputPosition::new(position);
+            match event {
+                bcode_model::ProviderOutputEvent::TextDelta { text } => {
+                    begin_positioned_assistant_output(
+                        state,
+                        session_id,
+                        turn_id,
+                        next_assistant_segment_order,
+                        position,
+                        stream,
+                    )
+                    .await;
+                    if state.observability.debug_enabled() {
+                        append_provider_event_trace(state, session_id, turn_id, "text_delta", None)
+                            .await;
+                    }
+                    state.metrics.record_histogram(
+                        "model.provider.text_delta_chars",
+                        text.chars().count() as u64,
+                    );
+                    stream.push_text(&text);
+                    stream.flush_if_ready(state).await;
                 }
-                state.metrics.record_histogram(
-                    "model.provider.text_delta_chars",
-                    text.chars().count() as u64,
-                );
-                stream.push_text(&text);
-                stream.flush_if_ready(state).await;
-            }
-            bcode_model::ProviderOutputEvent::ReasoningActivity { event } => {
-                outcome.saw_reasoning_evidence = true;
-                state
-                    .metrics
-                    .increment_counter("model.provider.reasoning_activity_events_total");
-                let activity = outcome
-                    .reasoning_activities
-                    .entry(event.activity_id().to_owned())
-                    .or_insert_with(|| {
-                        ReasoningActivityAccumulator::new(
-                            event.activity_id().to_owned(),
-                            event.activity_order(),
-                        )
-                    });
-                activity.output_position = Some(position);
-                activity.apply(&event);
-                publish_reasoning_activity_live(
-                    state,
-                    session_id,
-                    turn_id,
-                    Some(position),
-                    outcome,
-                    &event,
-                )
-                .await;
-            }
-            bcode_model::ProviderOutputEvent::ToolCallStarted { call_id, name } => {
-                outcome
-                    .tool_output_positions
-                    .insert(call_id.clone(), (turn_id.to_owned(), position));
-                let presentation =
+                bcode_model::ProviderOutputEvent::ReasoningActivity { event } => {
+                    outcome.saw_reasoning_evidence = true;
                     state
-                        .plugins
-                        .tool_presentation(&name)
-                        .map(|(plugin_id, presentation)| {
-                            (
-                                Some(plugin_id.to_owned()),
-                                presentation.request_draft_schema.clone(),
-                                presentation.request_draft_schema_version,
-                                bcode_session_models::ToolContributionPlacement::Request,
-                                presentation.request_draft_retention
-                                    == bcode_plugin::PluginRequestDraftRetention::Prefix,
+                        .metrics
+                        .increment_counter("model.provider.reasoning_activity_events_total");
+                    let activity = outcome
+                        .reasoning_activities
+                        .entry(event.activity_id().to_owned())
+                        .or_insert_with(|| {
+                            ReasoningActivityAccumulator::new(
+                                event.activity_id().to_owned(),
+                                event.activity_order(),
                             )
                         });
-                let (producer_plugin_id, schema, schema_version, placement, keep_prefix) =
-                    presentation.unwrap_or_else(|| {
-                        let producer_plugin_id = pinned_tool_producer(state, outcome, &name);
-                        (
+                    activity.output_position = Some(position);
+                    activity.apply(&event);
+                    publish_reasoning_activity_live(
+                        state,
+                        session_id,
+                        turn_id,
+                        Some(position),
+                        outcome,
+                        &event,
+                    )
+                    .await;
+                }
+                bcode_model::ProviderOutputEvent::ToolCallStarted { call_id, name } => {
+                    outcome
+                        .tool_output_positions
+                        .insert(call_id.clone(), (turn_id.to_owned(), position));
+                    let presentation =
+                        state
+                            .plugins
+                            .tool_presentation(&name)
+                            .map(|(plugin_id, presentation)| {
+                                (
+                                    Some(plugin_id.to_owned()),
+                                    presentation.request_draft_schema.clone(),
+                                    presentation.request_draft_schema_version,
+                                    bcode_session_models::ToolContributionPlacement::Request,
+                                    presentation.request_draft_retention
+                                        == bcode_plugin::PluginRequestDraftRetention::Prefix,
+                                )
+                            });
+                    let (producer_plugin_id, schema, schema_version, placement, keep_prefix) =
+                        presentation.unwrap_or_else(|| {
+                            let producer_plugin_id = pinned_tool_producer(state, outcome, &name);
+                            (
+                                producer_plugin_id,
+                                "bcode.tool.request-draft".to_owned(),
+                                0,
+                                bcode_session_models::ToolContributionPlacement::Request,
+                                false,
+                            )
+                        });
+                    stream_progress.start_tool_call_with_presentation(
+                        Some(position),
+                        call_id.clone(),
+                        name.clone(),
+                        ToolRequestDraftPresentation {
                             producer_plugin_id,
-                            "bcode.tool.request-draft".to_owned(),
-                            0,
-                            bcode_session_models::ToolContributionPlacement::Request,
-                            false,
-                        )
-                    });
-                stream_progress.start_tool_call_with_presentation(
-                    Some(position),
-                    call_id.clone(),
-                    name.clone(),
-                    ToolRequestDraftPresentation {
-                        producer_plugin_id,
-                        schema,
-                        schema_version,
-                        placement,
-                        keep_prefix,
-                    },
-                );
-                if let Some(draft) =
-                    stream_progress.tool_request_draft_start_event(turn_id, &call_id)
-                {
-                    publish_stream_tool_request_draft_live(
-                        state,
-                        session_id,
-                        stream_progress,
-                        draft,
-                    )
-                    .await;
-                }
-                publish_provider_stream_progress_live(
-                    state,
-                    session_id,
-                    turn_id,
-                    ProviderStreamEvent::ToolCallStarted {
-                        tool_call_id: call_id,
-                        tool_name: name,
-                    },
-                )
-                .await;
-            }
-            bcode_model::ProviderOutputEvent::ToolCallDelta { call_id, delta } => {
-                stream_progress.record_tool_call_delta(&call_id, &delta);
-                if let Some(draft) =
-                    stream_progress.take_tool_request_draft_event(turn_id, &call_id)
-                {
-                    publish_stream_tool_request_draft_live(
-                        state,
-                        session_id,
-                        stream_progress,
-                        draft,
-                    )
-                    .await;
-                }
-            }
-            bcode_model::ProviderOutputEvent::ToolCallFinished { call } => {
-                let call_id = call.id.clone();
-                stream_progress.record_completed_tool_call(&call);
-                if let Some(checkpoint) =
-                    stream_progress.tool_request_draft_checkpoint(turn_id, &call_id)
-                {
-                    publish_stream_tool_request_draft_live(
-                        state,
-                        session_id,
-                        stream_progress,
-                        checkpoint.clone(),
-                    )
-                    .await;
-                    if checkpoint.placement
-                        == bcode_session_models::ToolContributionPlacement::Request
+                            schema,
+                            schema_version,
+                            placement,
+                            keep_prefix,
+                        },
+                    );
+                    if let Some(draft) =
+                        stream_progress.tool_request_draft_start_event(turn_id, &call_id)
                     {
-                        remove_tool_request_draft_live(
+                        publish_stream_tool_request_draft_live(
                             state,
                             session_id,
-                            &checkpoint,
-                            bcode_session_models::ToolRequestDraftTerminalReason::Completed,
+                            stream_progress,
+                            draft,
+                        )
+                        .await;
+                    }
+                    publish_provider_stream_progress_live(
+                        state,
+                        session_id,
+                        turn_id,
+                        ProviderStreamEvent::ToolCallStarted {
+                            tool_call_id: call_id,
+                            tool_name: name,
+                        },
+                    )
+                    .await;
+                }
+                bcode_model::ProviderOutputEvent::ToolCallDelta { call_id, delta } => {
+                    stream_progress.record_tool_call_delta(&call_id, &delta);
+                    if let Some(draft) =
+                        stream_progress.take_tool_request_draft_event(turn_id, &call_id)
+                    {
+                        publish_stream_tool_request_draft_live(
+                            state,
+                            session_id,
+                            stream_progress,
+                            draft,
                         )
                         .await;
                     }
                 }
-                persist_completed_reasoning_activities(state, session_id, turn_id, outcome).await;
-                handle_provider_tool_call_finished_event(
-                    state,
-                    session_id,
-                    turn_id,
-                    next_assistant_segment_order,
-                    &call,
-                    stream,
-                )
-                .await;
-                outcome.pending_tool_calls.push(call);
-                outcome
-                    .incomplete_tool_calls
-                    .retain(|pending| *pending != call_id);
-                stream_progress.finish_tool_call(&call_id);
+                bcode_model::ProviderOutputEvent::ToolCallFinished { call } => {
+                    let call_id = call.id.clone();
+                    stream_progress.record_completed_tool_call(&call);
+                    if let Some(checkpoint) =
+                        stream_progress.tool_request_draft_checkpoint(turn_id, &call_id)
+                    {
+                        publish_stream_tool_request_draft_live(
+                            state,
+                            session_id,
+                            stream_progress,
+                            checkpoint.clone(),
+                        )
+                        .await;
+                        if checkpoint.placement
+                            == bcode_session_models::ToolContributionPlacement::Request
+                        {
+                            remove_tool_request_draft_live(
+                                state,
+                                session_id,
+                                &checkpoint,
+                                bcode_session_models::ToolRequestDraftTerminalReason::Completed,
+                            )
+                            .await;
+                        }
+                    }
+                    persist_completed_reasoning_activities(state, session_id, turn_id, outcome)
+                        .await;
+                    handle_provider_tool_call_finished_event(
+                        state,
+                        session_id,
+                        turn_id,
+                        next_assistant_segment_order,
+                        &call,
+                        stream,
+                    )
+                    .await;
+                    outcome.pending_tool_calls.push(call);
+                    outcome
+                        .incomplete_tool_calls
+                        .retain(|pending| *pending != call_id);
+                    stream_progress.finish_tool_call(&call_id);
+                }
             }
-        },
+        }
         ProviderTurnEvent::TextDelta { text } => {
             if state.observability.debug_enabled() {
                 append_provider_event_trace(state, session_id, turn_id, "text_delta", None).await;
@@ -21446,7 +21444,7 @@ async fn handle_provider_turn_event_inner(
             .await;
         }
         ProviderTurnEvent::OriginalUsage { original } => {
-            retain_original_usage(state, session_id, provider_turn_id, *original).await;
+            retain_original_usage(state, session_id, provider_turn_id, original).await;
         }
         ProviderTurnEvent::Usage { usage } => {
             handle_provider_usage_event(
@@ -21548,7 +21546,9 @@ async fn handle_provider_turn_event_inner(
             )
             .await;
         }
-        ProviderTurnEvent::ProviderMetadata { key, value } => {
+        ProviderTurnEvent::ProviderMetadata {
+            metadata: bcode_model::ProviderMetadata { key, value },
+        } => {
             handle_provider_metadata_event(state, session_id, turn_id, key, value, outcome).await;
         }
         ProviderTurnEvent::TurnStarted => {
@@ -21946,8 +21946,8 @@ async fn append_context_representation_observation(
     canonical_turn_id: &str,
     provider_request_id: &str,
     model_request_sequence: u64,
-    lineage: bcode_model::lineage::RequestContextLineage,
-    receipt: bcode_model::lineage::RequestContextRepresentation,
+    lineage: bcode_model::RequestContextLineage,
+    receipt: bcode_model::RequestContextRepresentation,
 ) {
     if !state.observability.enabled()
         || !(state.observability.persist_model_requests || state.observability.debug_enabled())
@@ -23622,7 +23622,7 @@ fn serves_model_provider(state: &ServerState, provider_plugin_id: &str) -> bool 
             manifest
                 .services
                 .iter()
-                .any(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID)
+                .any(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
         })
 }
 
@@ -23645,7 +23645,7 @@ fn model_provider_route(
         .plugins
         .registry()
         .service_registry()
-        .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
+        .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
         .map(ToOwned::to_owned)
         .map_err(|_| "no unique model provider is available".to_owned())
 }
@@ -23654,20 +23654,20 @@ fn has_model_provider(state: &ServerState, provider_plugin_id: Option<&str>) -> 
     model_provider_route(state, provider_plugin_id).is_ok()
 }
 
-async fn invoke_model_provider_json_blocking<Q, R>(
+/// Call one request/response operation of the model-provider contract on its global scope.
+async fn invoke_model_provider<E>(
     state: &ServerState,
     provider_plugin_id: Option<String>,
-    operation: &'static str,
-    request: Q,
-) -> Result<R, String>
+    request: E::Request,
+) -> Result<E::Response, String>
 where
-    Q: serde::Serialize + Send + Sync + 'static,
-    R: serde::de::DeserializeOwned + Send + 'static,
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Request: Send + Sync,
+    E::Response: bcode_model::ValidateContract,
 {
-    invoke_model_provider_json_blocking_scoped(
+    invoke_model_provider_scoped::<E>(
         state,
         provider_plugin_id,
-        operation,
         request,
         PluginInvocationScope::Global,
     )
@@ -23749,7 +23749,7 @@ async fn invoke_model_provider_run_turn_at_home(
         dispatch_request.provider_context = context;
     }
     let request = &dispatch_request;
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let payload = bcode_model::run_turn_payload(request)?;
     // External connections are read-only: no credential custody bridge, so no writeback.
     let bridge = if request.provider_context.external_auth_binding.is_some() {
         None
@@ -23765,7 +23765,10 @@ async fn invoke_model_provider_run_turn_at_home(
     };
     let mut labels = MetricLabels::new();
     labels.insert("provider_plugin_id".to_owned(), provider_plugin_id.clone());
-    labels.insert("operation".to_owned(), OP_RUN_TURN.to_owned());
+    labels.insert(
+        "operation".to_owned(),
+        bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
+    );
     labels.insert("scope".to_owned(), plugin_scope_kind(&scope).to_owned());
     state
         .metrics
@@ -23774,8 +23777,8 @@ async fn invoke_model_provider_run_turn_at_home(
                 .plugins
                 .invoke_service_with_events_and_bridge_scoped(
                     &provider_plugin_id,
-                    MODEL_PROVIDER_INTERFACE_ID,
-                    OP_RUN_TURN,
+                    bcode_model::contract::INTERFACE_ID.as_str(),
+                    bcode_model::contract::OP_RUN_TURN.as_str(),
                     payload,
                     scope,
                     bridge,
@@ -23786,37 +23789,38 @@ async fn invoke_model_provider_run_turn_at_home(
         .await
 }
 
-async fn invoke_model_provider_json_blocking_scoped<Q, R>(
+/// Call one request/response operation of the model-provider contract and validate the
+/// decoded response against the contract's invariants.
+async fn invoke_model_provider_scoped<E>(
     state: &ServerState,
     provider_plugin_id: Option<String>,
-    operation: &'static str,
-    request: Q,
+    request: E::Request,
     scope: PluginInvocationScope,
-) -> Result<R, String>
+) -> Result<E::Response, String>
 where
-    Q: serde::Serialize + Send + Sync + 'static,
-    R: serde::de::DeserializeOwned + Send + 'static,
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Request: Send + Sync,
+    E::Response: bcode_model::ValidateContract,
 {
     let provider_plugin_id = model_provider_route(state, provider_plugin_id.as_deref())?;
     let mut labels = MetricLabels::new();
     labels.insert("provider_plugin_id".to_owned(), provider_plugin_id.clone());
-    labels.insert("operation".to_owned(), operation.to_owned());
+    labels.insert("operation".to_owned(), E::OPERATION.as_str().to_owned());
     labels.insert("scope".to_owned(), plugin_scope_kind(&scope).to_owned());
-    state
+    let response = state
         .metrics
         .time_result_async(
             "model.provider.service",
             labels,
-            state.plugins.invoke_service_json_scoped::<_, R>(
-                &provider_plugin_id,
-                MODEL_PROVIDER_INTERFACE_ID,
-                operation,
-                &request,
-                scope,
-            ),
+            state
+                .plugins
+                .invoke_endpoint_scoped::<E>(&provider_plugin_id, &request, scope),
         )
         .await
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    bcode_model::ValidateContract::validate_contract(&response)
+        .map_err(|violation| violation.to_string())?;
+    Ok(response)
 }
 
 const fn plugin_scope_kind(scope: &PluginInvocationScope) -> &'static str {
@@ -25115,7 +25119,7 @@ async fn assemble_model_turn_request(
     };
     let mut request = ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id: format!("{}-{round}", execution_turn_id(trigger_event)),
         model_id,
         provider_context,
@@ -25412,11 +25416,12 @@ async fn select_host_auth_pool_candidate(
     }
     for request in prepare_auth_pool_usage(context) {
         if let Ok(response) =
-            invoke_model_provider_json_blocking::<_, bcode_model::AuthUsageResponse>(
+            invoke_model_provider::<bcode_model::contract::client::AuthUsageEndpoint>(
                 state,
                 provider_plugin_id.map(str::to_owned),
-                OP_AUTH_USAGE,
-                request.clone(),
+                bcode_model::contract::client::AuthUsageRequest {
+                    request: request.clone(),
+                },
             )
             .await
         {
@@ -25680,19 +25685,18 @@ async fn resolve_model_feature_negotiation(
     provider_context: &bcode_model::ProviderRequestContext,
 ) -> Option<ModelFeatureNegotiation> {
     let provider_plugin_id = provider_plugin_id?;
-    let provider = state
-        .plugins
-        .invoke_service_json::<bcode_model::ProviderCapabilitiesRequest, bcode_model::ProviderCapabilities>(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_CAPABILITIES,
-            &bcode_model::ProviderCapabilitiesRequest {
+    let provider = invoke_model_provider::<bcode_model::contract::client::CapabilitiesEndpoint>(
+        state,
+        Some(provider_plugin_id.to_owned()),
+        bcode_model::contract::client::CapabilitiesRequest {
+            request: bcode_model::ProviderCapabilitiesRequest {
                 provider_context: provider_context.clone(),
                 selected_model_id: Some(selected_model_id.to_owned()),
             },
-        )
-        .await
-        .ok()?;
+        },
+    )
+    .await
+    .ok()?;
     let model = resolved_provider_models(
         state,
         Some(provider_plugin_id.to_owned()),
@@ -26065,10 +26069,11 @@ fn sent_message_count(request: &ModelTurnRequest) -> usize {
                 .is_some()
         })
         .map_or(request.messages.len(), |start| {
-            request
-                .messages
-                .len()
-                .saturating_sub(start.min(request.messages.len()))
+            request.messages.len().saturating_sub(
+                usize::try_from(start).map_or(request.messages.len(), |start| {
+                    start.min(request.messages.len())
+                }),
+            )
         })
 }
 
@@ -26228,7 +26233,7 @@ async fn plan_conversation_reuse(
             .map(|continuation| continuation.provider_response_id.clone()),
         new_messages_start_index: previous
             .as_ref()
-            .map(|continuation| continuation.reusable_message_count),
+            .and_then(|continuation| u64::try_from(continuation.reusable_message_count).ok()),
         provider_state: record.and_then(|record| record.provider_state),
     }
 }
@@ -27423,7 +27428,7 @@ fn provider_invocation_service_routes(
             .plugins
             .registry()
             .service_registry()
-            .unique_provider(MODEL_PROVIDER_INTERFACE_ID)
+            .unique_provider(bcode_model::contract::INTERFACE_ID.as_str())
             .ok()
             .map(str::to_owned)
     });
@@ -27436,10 +27441,9 @@ fn provider_invocation_service_routes(
         .manifests()
         .get(&target_plugin_id)
         .and_then(|manifest| {
-            manifest
-                .services
-                .iter()
-                .find(|service| service.interface_id == MODEL_PROVIDER_INTERFACE_ID)
+            manifest.services.iter().find(|service| {
+                service.interface_id == bcode_model::contract::INTERFACE_ID.as_str()
+            })
         })
         .map(|service| service.invocation_operations.clone())
         .unwrap_or_default();
@@ -27454,8 +27458,11 @@ fn provider_invocation_service_routes(
     }
     vec![ServerInvocationServiceRoute {
         advertised: bcode_tool::ToolInvocationServiceRoute {
-            route_id: format!("service-route:{target_plugin_id}:{MODEL_PROVIDER_INTERFACE_ID}"),
-            interface_id: MODEL_PROVIDER_INTERFACE_ID.to_owned(),
+            route_id: format!(
+                "service-route:{target_plugin_id}:{}",
+                bcode_model::contract::INTERFACE_ID.as_str()
+            ),
+            interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
             operations,
         },
         target_plugin_id: Some(target_plugin_id),
@@ -30875,17 +30882,16 @@ impl InvocationServiceRouter for ServerServiceRouter<'_> {
                 },
             };
             let routed_payload = serde_json::Value::Object(payload);
-            let service = self
-                .state
-                .plugins
-                .invoke_service_json_scoped::<_, serde_json::Value>(
-                    &target_plugin_id,
-                    &request.interface_id,
-                    &request.operation,
-                    &routed_payload,
-                    active_plugin_scope_for_tool_call(self.state, self.session_id, &self.call.id)
-                        .await,
-                );
+            let scope =
+                active_plugin_scope_for_tool_call(self.state, self.session_id, &self.call.id).await;
+            let service = routed_service_call(
+                self.state,
+                target_plugin_id,
+                request.interface_id,
+                request.operation,
+                routed_payload,
+                scope,
+            );
             let response = tokio::select! {
                 biased;
                 () = self.cancel_state.cancelled() => {
@@ -30900,11 +30906,55 @@ impl InvocationServiceRouter for ServerServiceRouter<'_> {
                 Ok(payload) => ToolInvocationServiceResolution::Responded { payload },
                 Err(message) => ToolInvocationServiceResolution::Failed {
                     code: "service_failed".to_string(),
-                    message: message.to_string(),
+                    message,
                 },
             }
         })
     }
+}
+
+/// Forward one routed nested service request to its provider.
+///
+/// Routed requests carry JSON payloads. A provider of a BPDL-generated contract takes its
+/// checked frames instead, so a routed model-provider operation is decoded into its typed
+/// request, sent as the generated frame, and its typed response returned as JSON.
+async fn routed_service_call(
+    state: &ServerState,
+    target_plugin_id: String,
+    interface_id: String,
+    operation: String,
+    payload: serde_json::Value,
+    scope: PluginInvocationScope,
+) -> Result<serde_json::Value, String> {
+    if interface_id != bcode_model::contract::INTERFACE_ID.as_str() {
+        return state
+            .plugins
+            .invoke_service_json_scoped::<_, serde_json::Value>(
+                &target_plugin_id,
+                interface_id,
+                operation,
+                &payload,
+                scope,
+            )
+            .await
+            .map_err(|error| error.to_string());
+    }
+    if operation != bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str() {
+        return Err(format!(
+            "model-provider operation {operation} is not routable to tools"
+        ));
+    }
+    let request: bcode_model::NativeWebSearchRequest =
+        serde_json::from_value(payload).map_err(|error| error.to_string())?;
+    let response =
+        invoke_model_provider_scoped::<bcode_model::contract::client::NativeWebSearchEndpoint>(
+            state,
+            Some(target_plugin_id),
+            bcode_model::contract::client::NativeWebSearchRequest { request },
+            scope,
+        )
+        .await?;
+    serde_json::to_value(response).map_err(|error| error.to_string())
 }
 
 struct ServerExchangeBroker<'a> {
@@ -34630,7 +34680,7 @@ async fn append_model_turn_finished_event(
 async fn append_exact_request_context_observation(
     state: &ServerState,
     session_id: SessionId,
-    tokens: bcode_model::ExactRequestInputTokens,
+    tokens: u64,
     attempt: Option<&ModelRequestAttempt>,
     provider_turn_id: &str,
 ) {
@@ -34638,7 +34688,7 @@ async fn append_exact_request_context_observation(
         tracing::warn!(
             %session_id,
             provider_turn_id,
-            exact_request_input_tokens = tokens.get(),
+            exact_request_input_tokens = tokens,
             "provider usage was not associated with the active request"
         );
         return;
@@ -34658,7 +34708,7 @@ async fn append_exact_request_context_observation(
             context_epoch: attempt.identity.context_epoch,
         },
         context_through_sequence: attempt.context_through_sequence,
-        context_tokens: bcode_session_models::RequestContextTokenCount::ProviderExact(tokens.get()),
+        context_tokens: bcode_session_models::RequestContextTokenCount::ProviderExact(tokens),
         local_estimate: bcode_session_models::LocalContextEstimate {
             tokens: attempt.local_estimate.tokens,
             algorithm_version: LOCAL_CONTEXT_ESTIMATOR_VERSION,
@@ -40355,17 +40405,20 @@ abi_version = 5
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
         ) -> bcode_plugin_sdk::ServiceResponse {
-            if context.request.operation == bcode_model::OP_NATIVE_WEB_SEARCH {
+            if context.request.operation == bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str() {
                 NON_RETURNING_SEARCH_STARTED.store(true, Ordering::SeqCst);
                 while !NON_RETURNING_SEARCH_RELEASED.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 NON_RETURNING_SEARCH_FINISHED.store(true, Ordering::SeqCst);
-                return bcode_plugin_sdk::ServiceResponse::json(&serde_json::json!({
-                    "provider": "test",
-                    "results": []
-                }))
-                .expect("search response should encode");
+                return bcode_plugin_sdk::endpoint_response::<
+                    bcode_model::contract::client::NativeWebSearchEndpoint,
+                >(&bcode_model::NativeWebSearchResponse {
+                    provider: "test".to_owned(),
+                    results: Vec::new(),
+                    partial: false,
+                    message: None,
+                });
             }
             bcode_plugin_sdk::ServiceResponse::error(
                 "unsupported_operation",
@@ -40438,8 +40491,10 @@ library = "test"
                         "service-route:test.non-returning-search-provider:model-provider/v1"
                             .to_owned(),
                     ),
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                    operation: bcode_model::OP_NATIVE_WEB_SEARCH.to_string(),
+                    interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                    operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
+                        .as_str()
+                        .to_string(),
                     payload: serde_json::json!({"query": "rust"}),
                 })
                 .await
@@ -43335,8 +43390,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
         };
 
         assert!(should_compact_after_max_tokens(decision, false));
@@ -43356,7 +43411,7 @@ library = "test"
     fn request_for_accounting_tests() -> ModelTurnRequest {
         ModelTurnRequest {
             context_lineage: None,
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             turn_id: "turn".to_string(),
             model_id: "model".to_string(),
             provider_context: bcode_model::ProviderRequestContext::default(),
@@ -43841,11 +43896,15 @@ library = "test"
     fn provider_conversation_reuse_requires_declared_native_continuation_support() {
         let unsupported = bcode_model::ModelCacheInfo::default();
         let previous_response_supported = bcode_model::ModelCacheInfo {
-            capabilities: BTreeSet::from([bcode_model::ModelCacheCapability::PreviousResponseId]),
+            capabilities: bcode_model::sorted_set([
+                bcode_model::ModelCacheCapability::PreviousResponseId,
+            ]),
             ..bcode_model::ModelCacheInfo::default()
         };
         let provider_state_supported = bcode_model::ModelCacheInfo {
-            capabilities: BTreeSet::from([bcode_model::ModelCacheCapability::ProviderState]),
+            capabilities: bcode_model::sorted_set([
+                bcode_model::ModelCacheCapability::ProviderState,
+            ]),
             ..bcode_model::ModelCacheInfo::default()
         };
 
@@ -44004,7 +44063,7 @@ library = "test"
         append_exact_request_context_observation(
             &state,
             session_id,
-            bcode_model::ExactRequestInputTokens::new(84),
+            84,
             Some(&attempt),
             "provider-turn",
         )
@@ -44062,12 +44121,12 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
-            retry: Some(Box::new(bcode_model::ProviderRetryHint {
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
+            retry: Some(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(2345),
                 ..Default::default()
-            })),
+            }),
         };
         for output in [
             None,
@@ -44334,7 +44393,7 @@ library = "test"
     fn test_model_turn_request(messages: Vec<ModelMessage>) -> ModelTurnRequest {
         ModelTurnRequest {
             context_lineage: None,
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             turn_id: "turn-test".to_string(),
             model_id: "model-test".to_string(),
             provider_context: bcode_model::ProviderRequestContext::default(),
@@ -44364,7 +44423,7 @@ library = "test"
                 },
             }],
         }]);
-        request.session_id = session;
+        request.session_id = session.into();
         request.context_lineage = context_lineage::final_lineage(
             &request.messages,
             &context_lineage::Incorporated::default(),
@@ -44373,18 +44432,17 @@ library = "test"
     }
 
     fn context_observation_fixture_receipt(
-        lineage: &bcode_model::lineage::RequestContextLineage,
-    ) -> bcode_model::lineage::RequestContextRepresentation {
-        bcode_model::lineage::RequestContextRepresentation {
+        lineage: &bcode_model::RequestContextLineage,
+    ) -> bcode_model::RequestContextRepresentation {
+        bcode_model::RequestContextRepresentation {
             version: 1,
             request_ordinal: lineage.request_ordinal,
             entries: lineage
                 .entries
                 .iter()
-                .map(|entry| bcode_model::lineage::ContextRepresentationEntry {
+                .map(|entry| bcode_model::ContextRepresentationEntry {
                     source_ordinal: entry.source_ordinal,
-                    disposition:
-                        bcode_model::lineage::ContextRepresentationDisposition::Represented,
+                    disposition: bcode_model::ContextRepresentationDisposition::Represented,
                 })
                 .collect(),
             omitted: lineage.omitted,
@@ -44443,7 +44501,7 @@ library = "test"
         state: &ServerState,
         session: SessionId,
         request: &ModelTurnRequest,
-        receipt: &bcode_model::lineage::RequestContextRepresentation,
+        receipt: &bcode_model::RequestContextRepresentation,
         sequence: u64,
     ) {
         let mut captures = state.context_lineage_captures.lock().unwrap();
@@ -44504,7 +44562,7 @@ library = "test"
         }
         let mut conflict = projection;
         conflict.context_representation.as_mut().unwrap().entries[0].disposition =
-            bcode_model::lineage::ContextRepresentationDisposition::Dropped;
+            bcode_model::ContextRepresentationDisposition::Dropped;
         let mut conflict_observed = false;
         handle_provider_request_projection_event(
             &state,
@@ -44657,7 +44715,7 @@ library = "test"
                 "canonical",
                 &mut order,
                 0,
-                serde_json::to_vec(&event).unwrap(),
+                bcode_model::encode_turn_event(&event).unwrap(),
                 &mut stream,
                 &mut outcome,
                 &mut progress,
@@ -44698,7 +44756,7 @@ library = "test"
         insert_model_cache_metadata(
             &mut request.metadata,
             &bcode_model::ModelCacheInfo {
-                capabilities: BTreeSet::from([
+                capabilities: bcode_model::sorted_set([
                     bcode_model::ModelCacheCapability::PromptCacheKey,
                     bcode_model::ModelCacheCapability::ExplicitCachePoints,
                     bcode_model::ModelCacheCapability::CacheUsageReporting,
@@ -46465,8 +46523,10 @@ library = "test"
         }));
         assert!(!model_event_is_progress(
             &ProviderTurnEvent::ProviderMetadata {
-                key: "response_id".to_string(),
-                value: "resp-test".to_string(),
+                metadata: bcode_model::ProviderMetadata {
+                    key: "response_id".to_string(),
+                    value: "resp-test".to_string(),
+                }
             }
         ));
         assert!(!model_event_is_progress(&ProviderTurnEvent::Warning {
@@ -48109,8 +48169,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
 
@@ -48127,8 +48187,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
 
@@ -48155,8 +48215,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let mut state = test_server_state(SessionManager::default());
@@ -48277,8 +48337,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection {
@@ -48323,8 +48383,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection {
@@ -48386,8 +48446,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection {
@@ -48445,8 +48505,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
 
@@ -48473,8 +48533,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let policy = ProviderRetryPolicy {
@@ -48516,18 +48576,18 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: Some("req_123".into()),
-            diagnostic_context: Box::new(BTreeMap::from([
+            diagnostic_context: BTreeMap::from([
                 (
                     "io_error_kind".to_string(),
                     "connection_refused".to_string(),
                 ),
                 ("transport_kind".to_string(), "connect".to_string()),
-            ])),
-            sources: Box::new(vec![bcode_model::ProviderErrorSource {
+            ]),
+            sources: vec![bcode_model::ProviderErrorSource {
                 source: "reqwest".to_string(),
                 code: Some("connect".to_string()),
                 message: None,
-            }]),
+            }],
             retry: None,
         };
         let policy = ProviderRetryPolicy {
@@ -48556,8 +48616,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
 
@@ -48599,8 +48659,8 @@ library = "test"
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             };
 
@@ -48622,8 +48682,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         assert_eq!(
@@ -48654,8 +48714,8 @@ library = "test"
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
             bcode_model::ProviderError {
@@ -48666,8 +48726,8 @@ library = "test"
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
             bcode_model::ProviderError {
@@ -48678,8 +48738,8 @@ library = "test"
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
         ];
@@ -48751,8 +48811,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection::default();
@@ -48788,18 +48848,18 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::new(BTreeMap::from([
+            diagnostic_context: BTreeMap::from([
                 (
                     "html_response_kind".to_string(),
                     "cloudflare_challenge".to_string(),
                 ),
                 ("body_fingerprint".to_string(), "1234abcd".to_string()),
-            ])),
-            sources: Box::new(vec![bcode_model::ProviderErrorSource {
+            ]),
+            sources: vec![bcode_model::ProviderErrorSource {
                 source: "openai_api".to_string(),
                 code: Some("unexpected_stream_response".to_string()),
                 message: None,
-            }]),
+            }],
             retry: None,
         };
 
@@ -48897,8 +48957,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection {
@@ -48942,8 +49002,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let selection = SessionModelSelection {
@@ -48969,13 +49029,13 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
-            retry: Some(Box::new(bcode_model::ProviderRetryHint {
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
+            retry: Some(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(60_000),
                 retry_at_unix: None,
                 source: Some("header".to_string()),
-            })),
+            }),
         };
         let policy = ProviderRetryPolicy {
             id: "custom.unsupported-content-type".to_string(),
@@ -49003,13 +49063,13 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
-            retry: Some(Box::new(bcode_model::ProviderRetryHint {
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
+            retry: Some(bcode_model::ProviderRetryHint {
                 retry_after_ms: Some(60_000),
                 retry_at_unix: None,
                 source: Some("header".to_string()),
-            })),
+            }),
         };
         let config = bcode_config::ModelRetryConfig {
             max_overload_retries: Some(5),
@@ -49031,7 +49091,7 @@ library = "test"
             },
         ] {
             let mut error = error.clone();
-            error.retry = Some(Box::new(retry));
+            error.retry = Some(retry);
             for (attempt, seconds) in [(1, 1), (2, 2), (3, 4), (4, 8), (5, 10), (u64::MAX, 10)] {
                 assert_eq!(
                     overload_retry_delay(&config, &error, attempt),
@@ -49051,8 +49111,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let config = bcode_config::ModelRetryConfig {
@@ -49086,8 +49146,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         let invalid_request_error = bcode_model::ProviderError {
@@ -49098,8 +49158,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
 
@@ -49117,8 +49177,8 @@ library = "test"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         };
         assert!(should_defer_visible_provider_error(
@@ -49233,7 +49293,7 @@ library = "test"
                 context_window: Some(8_000),
                 max_output_tokens: Some(1_000),
                 max_image_input_base64_bytes: None,
-                capabilities: BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -49249,7 +49309,7 @@ library = "test"
                 context_window: Some(16_000),
                 max_output_tokens: Some(2_000),
                 max_image_input_base64_bytes: None,
-                capabilities: BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
@@ -56328,8 +56388,10 @@ library = "libbcode_shell_plugin.dylib"
                 invocation_id: call.id.clone(),
                 request_id: "native-search".to_string(),
                 route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                operation: bcode_model::OP_NATIVE_WEB_SEARCH.to_string(),
+                interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH
+                    .as_str()
+                    .to_string(),
                 payload: serde_json::json!({"query": "rust"}),
             })
             .await;
@@ -56345,8 +56407,8 @@ library = "libbcode_shell_plugin.dylib"
                     invocation_id: "wrong-call".to_string(),
                     request_id: "wrong".to_string(),
                     route_id: Some("service-route:bcode.fake-provider:model-provider/v1".to_owned()),
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                    operation: bcode_model::OP_NATIVE_WEB_SEARCH.to_string(),
+                    interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_string(),
+                    operation: bcode_model::contract::OP_NATIVE_WEB_SEARCH.as_str().to_string(),
                     payload: serde_json::json!({"query": "rust"}),
                 })
                 .await,
@@ -64401,7 +64463,7 @@ library = "libbcode_shell_plugin.dylib"
     fn provider_round_positions_rebase_without_colliding() {
         let text = rebase_provider_output_event(
             ProviderTurnEvent::Output {
-                position: bcode_session_models::TurnOutputPosition::new(0),
+                position: 0,
                 event: bcode_model::ProviderOutputEvent::TextDelta {
                     text: "answer".to_owned(),
                 },
@@ -64414,7 +64476,7 @@ library = "libbcode_shell_plugin.dylib"
         );
         let tool = rebase_provider_output_event(
             ProviderTurnEvent::Output {
-                position: bcode_session_models::TurnOutputPosition::new(2),
+                position: 2,
                 event: bcode_model::ProviderOutputEvent::ToolCallStarted {
                     call_id: "call-1".to_owned(),
                     name: "filesystem.read".to_owned(),
@@ -64433,7 +64495,7 @@ library = "libbcode_shell_plugin.dylib"
         let state = test_server_state_with_fake_provider(SessionManager::default());
         let request = ModelTurnRequest {
             context_lineage: None,
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             turn_id: "turn-positioned".to_owned(),
             model_id: "fake-model".to_owned(),
             provider_context: bcode_model::ProviderRequestContext::default(),
@@ -64508,8 +64570,9 @@ library = "libbcode_shell_plugin.dylib"
                 .expect("run_turn should progress")
                 .expect("run_turn stream")
             {
-                StreamingServiceInvocationEvent::Event(payload) => events
-                    .push(serde_json::from_slice(&payload).expect("provider turn event decodes")),
+                StreamingServiceInvocationEvent::Event(payload) => events.push(
+                    bcode_model::decode_turn_event(&payload).expect("provider turn event decodes"),
+                ),
                 StreamingServiceInvocationEvent::Response(response) => {
                     let response = response.expect("run_turn response");
                     assert!(
@@ -66376,7 +66439,7 @@ library = "libbcode_shell_plugin.dylib"
 
         let request = ModelTurnRequest {
             context_lineage: None,
-            session_id: SessionId::new(),
+            session_id: SessionId::new().into(),
             turn_id: "invariant-selector-test".to_owned(),
             model_id: "fake-echo".to_owned(),
             provider_context: bcode_model::ProviderRequestContext::default(),
@@ -70200,8 +70263,8 @@ library = "libbcode_shell_plugin.dylib"
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
         };
         let _fake_compaction_guard = bcode_fake_provider_plugin::fake_compaction_test_guard().await;
         bcode_fake_provider_plugin::reset_fake_compaction_started();

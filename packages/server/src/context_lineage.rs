@@ -1,10 +1,7 @@
 //! Request-local, content-free lineage bookkeeping. Never canonical session state.
 use bcode_model::{
-    ContentBlock, ModelMessage,
-    lineage::{
-        ContextLineageEntry, MAX_CONTEXT_LINEAGE_ENTRIES, RequestContextLineage,
-        RequestContextRepresentation,
-    },
+    ContentBlock, ContextLineageEntry, ModelMessage, RequestContextLineage,
+    RequestContextRepresentation, lineage::MAX_CONTEXT_LINEAGE_ENTRIES,
 };
 use bcode_session_models::SessionId;
 use sha2::{Digest as _, Sha256};
@@ -69,7 +66,7 @@ impl Incorporated {
                 source_ordinal,
                 operation_ordinal,
                 mandatory: false,
-                message_index,
+                message_index: u64::try_from(message_index).unwrap_or(u64::MAX),
                 block_index: 0,
             },
             fingerprint,
@@ -148,8 +145,13 @@ pub fn final_lineage(
     for block in &optional.whole_blocks {
         let unchanged = messages.len() == block.message_count
             && messages
-                .get(block.entry.message_index)
-                .and_then(|message| user_text_fingerprint(message, block.entry.block_index))
+                .get(usize::try_from(block.entry.message_index).unwrap_or(usize::MAX))
+                .and_then(|message| {
+                    user_text_fingerprint(
+                        message,
+                        usize::try_from(block.entry.block_index).unwrap_or(usize::MAX),
+                    )
+                })
                 == Some(block.fingerprint);
         if unchanged && lineage.entries.len() < MAX_CONTEXT_LINEAGE_ENTRIES {
             lineage.entries.push(block.entry.clone());
@@ -175,8 +177,8 @@ fn append_entry(
             source_ordinal: ordinal()?,
             operation_ordinal,
             mandatory,
-            message_index,
-            block_index,
+            message_index: u64::try_from(message_index).ok()?,
+            block_index: u64::try_from(block_index).ok()?,
         });
     }
     Some(())
@@ -205,7 +207,7 @@ const MAX_REQUEST_CAPTURE_BYTES: usize = MAX_TURN_BYTES
     + std::mem::size_of::<Option<u64>>()
     + MAX_CONTEXT_LINEAGE_ENTRIES
         * (std::mem::size_of::<ContextLineageEntry>()
-            + std::mem::size_of::<bcode_model::lineage::ContextRepresentationEntry>());
+            + std::mem::size_of::<bcode_model::ContextRepresentationEntry>());
 const MAX_CAPTURE_BYTES: usize = MAX_CAPTURED_REQUESTS * MAX_REQUEST_CAPTURE_BYTES;
 
 pub struct CaptureLease<'a> {
@@ -462,9 +464,9 @@ mod tests {
         conflicting.omitted = 0;
         conflicting
             .entries
-            .push(bcode_model::lineage::ContextRepresentationEntry {
+            .push(bcode_model::ContextRepresentationEntry {
                 source_ordinal: lineage.entries[0].source_ordinal,
-                disposition: bcode_model::lineage::ContextRepresentationDisposition::Unknown,
+                disposition: bcode_model::ContextRepresentationDisposition::Unknown,
             });
         assert!(conflicting.validate(&lineage).is_ok());
         assert!(!captures.observe(session, "round", &conflicting));
@@ -590,9 +592,9 @@ mod tests {
         conflicting.omitted = 0;
         conflicting
             .entries
-            .push(bcode_model::lineage::ContextRepresentationEntry {
+            .push(bcode_model::ContextRepresentationEntry {
                 source_ordinal: lineage.entries[0].source_ordinal,
-                disposition: bcode_model::lineage::ContextRepresentationDisposition::Unknown,
+                disposition: bcode_model::ContextRepresentationDisposition::Unknown,
             });
         assert!(conflicting.validate(&lineage).is_ok());
         assert!(

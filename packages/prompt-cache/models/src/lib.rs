@@ -179,11 +179,15 @@ impl CacheRoundObservation {
                 })
                 .collect(),
             detailed_cache_read_tokens,
-            requested_cache_points: projection.and_then(|projection| projection.cache_point_count),
+            requested_cache_points: projection
+                .and_then(|projection| projection.cache_point_count)
+                .and_then(|count| usize::try_from(count).ok()),
             emitted_cache_points: projection
-                .and_then(|projection| projection.emitted_cache_point_count),
+                .and_then(|projection| projection.emitted_cache_point_count)
+                .and_then(|count| usize::try_from(count).ok()),
             dropped_cache_points: projection
-                .and_then(|projection| projection.dropped_cache_point_count),
+                .and_then(|projection| projection.dropped_cache_point_count)
+                .and_then(|count| usize::try_from(count).ok()),
             tool_round: false,
         }
     }
@@ -234,12 +238,12 @@ impl CacheRoundObservation {
             total_tokens: usage.total_tokens,
             cached_input_tokens: usage.cached_input_tokens,
             cache_write_input_tokens: usage.cache_write_input_tokens,
-            details: details.into_boxed_slice(),
-            pricing_context: Box::new(bcode_model::ModelPricingContext {
+            details,
+            pricing_context: bcode_model::ModelPricingContext {
                 request_input_tokens: usage.pricing_context.request_input_tokens,
                 cache_ttl_seconds: usage.pricing_context.cache_ttl_seconds,
                 ..bcode_model::ModelPricingContext::default()
-            }),
+            },
             reasoning_tokens: usage.reasoning_tokens,
         };
         Self::from_provider_usage(round, &normalized, None)
@@ -389,7 +393,7 @@ mod tests {
             total_tokens: Some(1_010),
             cached_input_tokens: Some(600),
             cache_write_input_tokens: Some(300),
-            details: Box::new([
+            details: vec![
                 ModelTokenUsageDetail {
                     bucket: ModelPricingBucket::CacheWriteInput,
                     modality: ModelTokenModality::Text,
@@ -402,11 +406,11 @@ mod tests {
                     tokens: 600,
                     cache_ttl_seconds: None,
                 },
-            ]),
-            pricing_context: Box::new(ModelPricingContext {
+            ],
+            pricing_context: ModelPricingContext {
                 cache_ttl_seconds: Some(3_600),
                 ..ModelPricingContext::default()
-            }),
+            },
             reasoning_tokens: None,
         };
         let projection = ProviderRequestProjection {

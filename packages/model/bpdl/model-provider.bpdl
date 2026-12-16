@@ -1,0 +1,2146 @@
+/// Model providers: capability and catalog discovery, configuration and
+/// auth checks, and model turns. The host routes, authenticates and records;
+/// a provider owns one model API surface. Normative lifecycle semantics are
+/// in docs/model-provider-contract.md.
+plugin bcode.model_provider version 1;
+
+import session = bcode.session_models;
+import history = bcode.session_import;
+
+capability MODEL_PROVIDER = bcode.model.provider;
+
+/// Every model provider serves this interface. Operations share one
+/// interface, and so one scheduling class in the provider's manifest, so
+/// each is a `command`. A provider answers an optional operation it does not
+/// implement with an `unsupported_operation` error, which callers tolerate.
+@capability(MODEL_PROVIDER)
+@interface-version(1)
+interface model-provider {
+    /// Request for provider-native compaction of model-visible context.
+    @strict
+    record compact-context-request {
+        /// Session whose model-visible context is being compacted.
+        session_id: uuid,
+        /// Active provider configuration and request surface.
+        @default provider_context: provider-request-context,
+        /// Model that must own and understand the compacted context.
+        model_id: string,
+        /// Optional system prompt included in the context being compacted.
+        @default system_prompt: string?,
+        /// Structurally complete model messages selected for compaction.
+        messages: list<model-message>,
+        /// Tool definitions needed to interpret tool-call content in `messages`.
+        @default tools: list<tool-definition>,
+    }
+
+    /// Provider-native compacted replacement context.
+    @strict
+    record compact-context-response {
+        /// Lossless opaque replacement messages.
+        ///
+        /// These messages must not be normalized or replayed on an incompatible provider surface.
+        messages: list<model-message>,
+        /// Provider-owned format required to replay `messages`.
+        context_format: provider-context-format,
+    }
+
+    /// Context-management capabilities for one active provider/model surface.
+    @strict
+    record context-management-capabilities {
+        /// Provider autonomously manages context during normal model requests.
+        @default provider_managed: bool,
+        /// Provider supports the explicit compact-context operation for this surface.
+        @default native_compaction: bool,
+        /// Opaque context format produced by the supported compaction mechanisms.
+        ///
+        /// This must be present and valid before provider-managed opaque context can be requested or
+        /// replayed.
+        @default context_format: provider-context-format?,
+    }
+
+    /// Request for context-management capability discovery.
+    @strict
+    record context-management-capabilities-request {
+        /// Active provider configuration and request surface.
+        @default provider_context: provider-request-context,
+        /// Selected model, or `None` when the provider should evaluate its configured default.
+        @default model_id: string?,
+    }
+
+    /// Provider context-management request for a normal model turn.
+    @strict
+    record context-management-request {
+        /// Token threshold at which a supporting provider should compact context.
+        ///
+        /// `None` disables provider-managed compaction instructions for this request.
+        @default compact_threshold: u64?,
+    }
+
+    /// Provider-owned identity for an opaque replacement-context format.
+    @strict
+    record provider-context-format {
+        /// Provider format version understood by the emitting plugin.
+        @default(1) version: u16,
+        /// Stable, non-secret provider-surface compatibility key.
+        compatibility_key: string,
+    }
+
+    /// Static adapter capabilities, not account authorization or sync completion.
+    @strict
+    record history-capabilities {
+        /// Wire compatibility version (1).
+        schema_version: u32,
+        /// Auth schemes accepted by this history adapter. Sorted and unique.
+        auth_schemes: list<string>,
+        /// Ordinary conversation coverage.
+        ordinary: history-scope-support,
+        /// Archived conversation coverage.
+        archived: history-scope-support,
+        /// Project conversation coverage.
+        projects: history-scope-support,
+    }
+
+    /// One bounded history page request.
+    ///
+    /// The request context can carry credentials and environment secrets, so diagnostics
+    /// never print it.
+    @strict
+    record list-history-page-request {
+        /// Wire compatibility version. Unsupported versions must fail before retrieval.
+        schema_version: u32,
+        /// Canonically resolved provider and explicit profile selection.
+        @secret provider_context: provider-request-context,
+        /// Zero-based source offset.
+        offset: u64,
+        /// Per-operation item budget, validated by the adapter.
+        limit: u16,
+        /// Request archived rather than ordinary conversations.
+        archived: bool,
+    }
+
+    /// Metadata-only discovery result; not imported or searchable content.
+    @strict
+    record history-page-entry {
+        /// Opaque API identity within a separately verified remote account scope.
+        conversation_id: string,
+        /// Source title, not trusted instructions.
+        title: string?,
+        /// Source update timestamp in seconds, not an exclusive incremental cursor.
+        updated_at: f64?,
+    }
+
+    /// One bounded page. Exhaustion does not establish archive/project coverage.
+    @strict
+    record list-history-page-response {
+        /// Wire compatibility version (1).
+        schema_version: u32,
+        /// Metadata-only entries in source order.
+        entries: list<history-page-entry>,
+        /// Continuation offset; absence only indicates this scan returned a short page.
+        next_offset: u64?,
+    }
+
+    /// Request one complete selected-branch snapshot without publishing it.
+    ///
+    /// Version 1 requires one explicitly resolved auth profile, without an auth pool
+    /// or fallback candidates. Credentials remain request-scoped and must not be
+    /// persisted with imported content. This operation neither verifies durable
+    /// remote account identity nor authorizes canonical publication by itself.
+    /// Diagnostics never print the context or the source identities.
+    @strict
+    record load-history-snapshot-request {
+        /// Wire compatibility version. Unsupported versions must fail before retrieval.
+        schema_version: u32,
+        /// Canonically resolved provider and explicit profile selection.
+        @secret provider_context: provider-request-context,
+        /// Opaque API conversation identifier, not a website URL or converted web ID.
+        @secret conversation_id: string,
+        /// Optional source graph leaf. Missing nodes fail rather than selecting another branch.
+        @secret selected_node: string?,
+    }
+
+    /// Optional metadata a `history_rate_limited` service error carries as its JSON message.
+    ///
+    /// The service error remains authoritative: this payload is never a successful page or
+    /// snapshot. Consumers ignore unsupported metadata versions and use their normal backoff
+    /// when the delay is absent; absence does not mean zero.
+    record history-rate-limit-details {
+        /// Metadata compatibility version (1).
+        schema_version: u32,
+        /// Provider-requested minimum delay in seconds, when available.
+        retry_after_seconds: u64?,
+    }
+
+    /// Request static history support without resolving credentials.
+    @strict
+    record history-capabilities-request {
+        /// Wire compatibility version (1).
+        schema_version: u32,
+    }
+
+    /// Truthful scope coverage; unknown future values must never imply support.
+    enum history-scope-support {
+        /// Adapter implements retrieval, but upstream coverage remains unverified.
+        unverified,
+        /// No retrieval implementation exists for this scope.
+        unsupported,
+        /// Retrieval and upstream scope coverage have been verified.
+        verified,
+    }
+
+    /// Explicitly requested visual verification; expected answer never enters generation requests.
+    @strict
+    record uploaded-image-visual-probe {
+        /// Catalog-resolved target model.
+        model_id: string,
+        /// Question about the single uploaded image.
+        question: string,
+        /// Withheld exact answer, trimmed and ASCII-case-insensitive.
+        expected_answer: string,
+    }
+
+    /// An explicit authorization for one bounded image upload/download/delete probe.
+    @strict
+    record verify-image-upload-request {
+        /// Representation version. Only version 1 is supported.
+        schema_version: u32,
+        /// Provider/account selection, resolved normally by the caller.
+        provider_context: provider-request-context,
+        /// Request-only nonsensitive fixture; never persisted by this operation.
+        image: image-content,
+        /// Explicit authorization to create and delete a remote file for this probe.
+        allow_remote_storage: bool,
+        /// Optional bounded visual generation check using the uploaded reference twice.
+        @default visual_probe: uploaded-image-visual-probe?,
+    }
+
+    /// Secret-safe lifecycle observation. No file ID or URL leaves provider ownership.
+    @strict
+    record verify-image-upload-response {
+        /// Report representation version (1).
+        schema_version: u32,
+        /// Whether retrieved bytes exactly matched the authorized fixture.
+        bytes_verified: bool,
+        /// Whether the provider confirmed deletion of the created file.
+        deletion_confirmed: bool,
+        /// Raw image payload bytes, excluding multipart and transport overhead.
+        image_bytes: u64,
+        /// Normalized diagnostic code, never upstream response text.
+        diagnostic: string?,
+        /// Whether upload dispatch began; absent in older reports or when unknown.
+        @default upload_attempted: bool?,
+        /// Whether the receipt confirmed a positive lifetime no longer than the requested hour.
+        /// Absent means unverified, including reports from older implementations.
+        @default expiry_confirmed: bool?,
+        /// Two correct visual responses using the same file ID; absent means not requested.
+        @default reference_reuse_verified: bool?,
+    }
+
+    /// Request for explicitly priming provider auth usage windows.
+    @strict
+    record auth-prime-request {
+        /// Provider context identifying the auth profile to prime.
+        @default provider_context: provider-request-context,
+        /// Required usage windows grouped by provider meter id.
+        @default required_windows: map<string, list<string>>,
+        /// Optional model id to use for providers that prime by sending a small model request.
+        @default model_id: string?,
+        /// Request timeout in seconds.
+        @default timeout_seconds: u64?,
+        /// Prime even when provider usage appears already active.
+        @default force: bool,
+    }
+
+    /// Result of explicitly priming provider auth usage windows.
+    @strict
+    record auth-prime-response {
+        /// Prime operation status.
+        status: auth-prime-status,
+        /// Usage snapshot before priming, when available.
+        @default before: auth-usage-response?,
+        /// Usage snapshot after priming, when available.
+        @default after: auth-usage-response?,
+        /// Windows touched by the priming request.
+        @default touched: list<auth-usage-window-ref>,
+        /// Optional human-readable detail.
+        @default message: string?,
+    }
+
+    /// Prime operation status.
+    enum auth-prime-status {
+        @default unsupported,
+        already_primed,
+        primed,
+        failed,
+    }
+
+    /// Request for consuming one provider auth rate-limit reset credit.
+    @strict
+    record auth-reset-credit-consume-request {
+        /// Provider context identifying the auth profile to mutate.
+        @default provider_context: provider-request-context,
+        /// Idempotency key for one logical reset attempt.
+        redeem_request_id: string,
+        /// Optional opaque provider credit id to consume.
+        @default credit_id: string?,
+    }
+
+    /// Result of consuming one provider auth rate-limit reset credit.
+    @strict
+    record auth-reset-credit-consume-response {
+        /// Consume operation status.
+        status: auth-reset-credit-consume-status,
+        /// Provider code returned by the consume endpoint.
+        @default provider_code: string?,
+        /// Number of rate-limit windows reset by the provider.
+        @default windows_reset: u32?,
+        /// Optional human-readable detail.
+        @default message: string?,
+        /// Optional reset credits after consuming one, when refresh succeeds.
+        @default after: auth-reset-credits-response?,
+        /// Optional usage snapshot after consuming one, when refresh succeeds.
+        @default usage_after: auth-usage-response?,
+        /// Optional debug metadata useful for provider integration diagnostics.
+        @default debug: map<string, string>,
+    }
+
+    /// Consume operation status.
+    enum auth-reset-credit-consume-status {
+        /// Provider/auth mode does not support reset credits.
+        @default unsupported,
+        /// A reset credit was consumed and one or more windows were reset.
+        reset,
+        /// No current rate-limit window is eligible for reset.
+        nothing_to_reset,
+        /// No earned reset credits are available.
+        no_credit,
+        /// The idempotency key already completed a reset successfully.
+        already_redeemed,
+        /// Provider returned an unknown result.
+        failed,
+    }
+
+    /// One banked rate-limit reset credit.
+    @strict
+    record auth-reset-credit-snapshot {
+        /// Opaque provider credit id.
+        credit_id: string,
+        /// Provider reset type, for example `codex_rate_limits`.
+        reset_type: string,
+        /// Provider status, for example `available`, `redeeming`, or `redeemed`.
+        status: string,
+        /// Provider-granted timestamp, usually RFC 3339.
+        granted_at: string,
+        /// Provider expiration timestamp, usually RFC 3339.
+        @default expires_at: string?,
+        /// Provider display title.
+        @default title: string?,
+        /// Provider display description.
+        @default description: string?,
+    }
+
+    /// Request for listing provider auth rate-limit reset credits.
+    @strict
+    record auth-reset-credits-request {
+        /// Provider context identifying the auth profile to inspect.
+        @default provider_context: provider-request-context,
+    }
+
+    /// Provider auth rate-limit reset credit listing response.
+    @strict
+    record auth-reset-credits-response {
+        /// Whether this provider/auth mode supports reset credits.
+        @default supported: bool,
+        /// Optional degraded-state explanation when discovery could not produce complete data.
+        @default degraded_reason: string?,
+        /// Number of reset credits currently available.
+        @default available_count: u32,
+        /// Detailed reset credit rows when available.
+        @default credits: list<auth-reset-credit-snapshot>,
+        /// Optional debug metadata useful for provider integration diagnostics.
+        @default debug: map<string, string>,
+    }
+
+    /// Summary of banked rate-limit reset credits.
+    @strict
+    record auth-reset-credits-summary {
+        /// Number of reset credits currently available.
+        @default available_count: u32,
+    }
+
+    /// Provider capability metadata for auth usage discovery.
+    @strict
+    record auth-usage-capabilities {
+        /// Provider-supported usage capability flags. Sorted and unique.
+        @default features: list<auth-usage-capability>,
+    }
+
+    /// Individual provider capability for auth usage discovery.
+    enum auth-usage-capability {
+        /// The provider can fetch fresh usage from an upstream service.
+        refresh,
+        /// Returned windows may include reset timestamps.
+        window_reset,
+        /// Returned windows may include percent usage.
+        used_percent,
+        /// Returned windows may include absolute usage/limit amounts.
+        absolute_amounts,
+        /// The provider also supports explicit auth priming.
+        priming,
+        /// The provider can report banked rate-limit reset credits.
+        reset_credits,
+    }
+
+    /// Provider usage meter containing one or more windows.
+    @strict
+    record auth-usage-meter-snapshot {
+        /// Stable provider meter id, for example `codex` or `tokens`.
+        meter_id: string,
+        /// Human-readable meter name.
+        @default meter_name: string?,
+        /// Provider windows for this meter.
+        @default windows: list<auth-usage-window-snapshot>,
+    }
+
+    /// Request for provider-confirmed auth usage window discovery.
+    @strict
+    record auth-usage-request {
+        /// Provider context identifying the auth profile to inspect.
+        @default provider_context: provider-request-context,
+        /// Optional usage meter ids the caller is interested in.
+        @default meter_ids: list<string>,
+    }
+
+    /// Provider-confirmed auth usage window discovery response.
+    @strict
+    record auth-usage-response {
+        /// Whether this provider/auth mode supports usage window discovery.
+        @default supported: bool,
+        /// Optional degraded-state explanation when discovery could not produce complete data.
+        @default degraded_reason: string?,
+        /// Optional debug metadata useful for provider integration diagnostics.
+        @default debug: map<string, string>,
+        /// Optional provider capability metadata for this usage response.
+        @default capabilities: auth-usage-capabilities,
+        /// Usage meters returned by the provider.
+        @default meters: list<auth-usage-meter-snapshot>,
+        /// Provider-selected windows applicable to automatic priming. Absent means unknown.
+        @default priming_windows: map<string, list<string>>?,
+        /// Summary of banked rate-limit reset credits returned with usage, when available.
+        @default reset_credits: auth-reset-credits-summary?,
+    }
+
+    /// Reference to one provider usage window.
+    @strict
+    record auth-usage-window-ref {
+        /// Provider meter id.
+        meter_id: string,
+        /// Provider window id.
+        window_id: string,
+    }
+
+    /// Provider-confirmed usage state for one metering window.
+    @strict
+    record auth-usage-window-snapshot {
+        /// Stable window id within the meter, for example `primary`, `secondary`, `5h`, or `7d`.
+        window_id: string,
+        /// Window length in seconds when known.
+        @default window_duration_secs: u64?,
+        /// Provider reset timestamp in Unix seconds when known.
+        @default resets_at_unix: u64?,
+        /// Usage percentage when known. Integer to preserve provider-rounded values exactly.
+        @default used_percent: u32?,
+        /// Absolute usage amount when known.
+        @default used_amount: u64?,
+        /// Absolute limit amount when known.
+        @default limit_amount: u64?,
+        /// Local observation timestamp in Unix seconds.
+        @default observed_at_unix: u64,
+        /// Provider/source identifier for this observation.
+        @default source: string?,
+    }
+
+    /// Execution shape required to supply a supported capability.
+    enum capability-execution {
+        /// The capability can be applied directly to the caller's provider round.
+        @default direct,
+        /// The capability requires a provider round with no host tools.
+        tool_free_provider_round,
+    }
+
+    /// Fidelity of a supported capability relative to its portable contract.
+    enum capability-fidelity {
+        /// The implementation satisfies the complete portable contract.
+        @default exact,
+        /// The implementation is usable but has declared limitations relative to the portable contract.
+        reduced,
+    }
+
+    /// Mechanism used to provide a supported capability.
+    enum capability-mechanism {
+        /// The selected provider surface implements the capability directly.
+        @default native,
+        /// The provider adapter implements the capability by translating or composing native features.
+        adapter_mediated,
+    }
+
+    /// Provenance for a granular provider/model capability claim.
+    enum capability-source {
+        /// Reported directly by the provider API for the selected model/surface.
+        provider_api,
+        /// Maintained in Bcode's bundled compatibility catalog.
+        bundled_catalog,
+        /// Explicit application or user configuration.
+        configuration,
+        /// Learned from a bounded compatibility probe or persisted incompatibility observation.
+        probe,
+        /// Deterministic local test provider contract.
+        test_contract,
+    }
+
+    /// One truthful support claim with its provenance, mechanism, fidelity, and execution shape.
+    @strict
+    @tag("status")
+    variant capability-support {
+        /// No trustworthy claim is available. This must never be presented as guaranteed support.
+        @default unknown,
+        /// The feature is supported according to the stated source.
+        supported {
+            source: capability-source,
+            /// How the selected provider surface supplies the capability.
+            @default mechanism: capability-mechanism,
+            /// How completely the implementation satisfies the portable contract.
+            @default fidelity: capability-fidelity,
+            /// Provider-round shape required to supply the capability.
+            @default execution: capability-execution,
+        },
+        /// The feature is unsupported according to the stated source.
+        unsupported {
+            source: capability-source,
+            reason: string,
+        },
+    }
+
+    /// Provider-neutral content block.
+    @strict
+    @tag("type")
+    variant content-block {
+        text {
+            text: string,
+        },
+        image {
+            image: image-content,
+        },
+        tool_call {
+            call: tool-call,
+        },
+        tool_result {
+            result: tool-result,
+        },
+        /// Provider-neutral cache point hint. Providers that do not support explicit prompt caching should ignore it.
+        cache_point {
+            hint: prompt-cache-point,
+        },
+        provider_extension {
+            value: json,
+        },
+    }
+
+    /// Provider-neutral conversation reuse hints for provider-native continuation.
+    @strict
+    record conversation-reuse-hints {
+        /// Provider-native conversation reuse mode selected by the host.
+        @default mode: conversation-reuse-mode,
+        /// Stable key for the reusable provider conversation state.
+        @default key: string?,
+        /// Provider response/turn ID to continue from, when available.
+        @default previous_provider_response_id: string?,
+        /// First message index not covered by `previous_provider_response_id`.
+        @default new_messages_start_index: u64?,
+        /// Provider-private state from prior turns, such as encrypted reasoning continuation payloads.
+        @default provider_state: json?,
+    }
+
+    /// Provider-native conversation reuse policy level.
+    enum conversation-reuse-mode {
+        @default off,
+        auto,
+    }
+
+    /// Provider-neutral image content.
+    @strict
+    record image-content {
+        mime_type: string,
+        data_base64: string,
+        @default metadata: image-metadata,
+    }
+
+    /// Image metadata useful for diagnostics and transcript display.
+    @strict
+    record image-metadata {
+        @default width: u32?,
+        @default height: u32?,
+        @default byte_len: u64?,
+        @default source_path: string?,
+    }
+
+    /// Provider-neutral image reference content.
+    @strict
+    record image-ref-content {
+        path: string,
+        mime_type: string,
+        @default artifact_id: string?,
+        @default reference_key: string?,
+        @default metadata: image-metadata,
+    }
+
+    /// Message role.
+    enum message-role {
+        system,
+        user,
+        assistant,
+        tool,
+    }
+
+    /// Provider API surface a model must be invoked through.
+    ///
+    /// This is the provider-neutral semantic the host carries so a provider adapter can select the
+    /// correct native transport without reimplementing model identity matching.
+    enum model-api-surface {
+        /// Amazon Bedrock Converse / `ConverseStream` API.
+        converse,
+        /// Amazon Bedrock `InvokeModel` API.
+        invoke_model,
+        /// Anthropic Messages API surface (`/anthropic/v1/messages`).
+        messages,
+        /// `OpenAI` Responses API surface (for example `/openai/v1/responses`).
+        responses,
+    }
+
+    /// Normalized scoped availability, independent of optional capability declarations.
+    @strict
+    record model-availability {
+        /// Objective support or account-local denial state.
+        status: model-availability-status,
+        /// Serving deployment to which this decision applies.
+        target: model-catalog-support-hint,
+        /// Secret-safe reason, never a provider error string.
+        reason: model-availability-reason,
+        /// Observation time for evidence-derived decisions.
+        @default observed_at_ms: u64?,
+        /// Exclusive expiry for evidence-derived decisions.
+        @default expires_at_ms: u64?,
+    }
+
+    /// Provider-owned normalized observation of an actual admitted model attempt.
+    /// Inconclusive statuses are diagnostic only and must not become durable support facts.
+    @strict
+    record model-availability-observation {
+        /// Actual provider-native model id.
+        model_id: string,
+        /// Normalized definitive or inconclusive outcome.
+        status: model-check-status,
+        /// Fixed diagnostic reason, never a raw provider error.
+        reason: model-check-reason,
+        /// Actual auth candidate and serving identity.
+        scope: model-check-scope,
+        /// Request admission timestamp, before provider I/O.
+        attempt_started_at_ms: u64,
+        /// Admission ordinal, not completion sequence.
+        attempt_ordinal: u64,
+        /// Observation completion time.
+        observed_at_ms: u64,
+    }
+
+    /// Fixed normalized explanations for availability decisions.
+    enum model-availability-reason {
+        /// Completed text generation on the active scope.
+        observed_success,
+        /// Definitive provider-surface unsupported response.
+        provider_surface_unsupported,
+        /// Current account is not entitled.
+        account_denied,
+        /// Explicit deployment declaration in catalog.
+        catalog_declaration,
+        /// Support has not been verified.
+        no_evidence,
+    }
+
+    /// Availability provenance/status. Absence of declarations means unverified.
+    enum model-availability-status {
+        /// Actual completed request verified this deployment.
+        verified,
+        /// Catalog explicitly declares this deployment.
+        catalog_declared,
+        /// Neither a declaration nor current evidence establishes support.
+        unverified,
+        /// Definitive serving-surface rejection.
+        unsupported,
+        /// Account-local entitlement denial, not a global support claim.
+        account_denied,
+    }
+
+    /// Provider cache/continuation capability.
+    enum model-cache-capability {
+        prompt_cache_key,
+        automatic_prefix_cache,
+        explicit_cache_points,
+        cache_usage_reporting,
+        /// Provider-private continuation state, such as encrypted reasoning items.
+        provider_state,
+        previous_response_id,
+    }
+
+    /// Per-model/provider cache and continuation capabilities.
+    @strict
+    record model-cache-info {
+        /// Cache and continuation capabilities. Sorted and unique.
+        @default capabilities: list<model-cache-capability>,
+        /// Provider/model-supported explicit prompt-cache TTLs in seconds. Sorted and unique.
+        @default ttl_seconds: list<u64>,
+        /// Minimum stable prefix length, in tokens, before the provider caches a prefix.
+        ///
+        /// `None` means the minimum is unknown; hosts should then apply their own conservative
+        /// default rather than assuming every prefix is cacheable.
+        @default min_prefix_tokens: u64?,
+    }
+
+    /// Per-model capability.
+    enum model-capability {
+        streaming_text,
+        tool_calls,
+        parallel_tool_calls,
+        json_mode,
+        reasoning,
+        image_input,
+        prompt_caching,
+        native_web_search,
+        code_search,
+    }
+
+    /// Provider hints consumed by the host catalog resolver.
+    @strict
+    record model-catalog-hints {
+        @default policy: model-catalog-policy,
+        /// Central catalog/evidence availability decisions keyed by exact model id.
+        /// Missing entries are unverified, not unsupported.
+        @default availability: map<string, model-availability>,
+        /// Provider-resolved discovery identity; actual attempts may use another candidate.
+        @default availability_scope: model-check-scope?,
+    }
+
+    /// Provider-neutral catalog resolution policy.
+    @strict
+    @tag("kind")
+    variant model-catalog-policy {
+        /// Provider has no catalog mapping.
+        @default unmapped,
+        /// Enrich existing models without expanding membership.
+        enrich_only {
+            provider_id: string,
+            target: model-catalog-support-hint?,
+            authority: model-list-authority,
+        },
+        /// Expand with models matching a support target.
+        expand_supported {
+            provider_id: string,
+            target: model-catalog-support-hint,
+            authority: model-list-authority,
+        },
+        /// Expand with every model in the provider catalog.
+        expand_all {
+            provider_id: string,
+        },
+    }
+
+    /// Provider-neutral catalog support target.
+    @strict
+    record model-catalog-support-hint {
+        provider: string,
+        auth_mode: string,
+        api_surface: string,
+        @default integration: string?,
+    }
+
+    /// Normalized diagnostic reason without arbitrary provider error text.
+    enum model-check-reason {
+        /// Generation succeeded.
+        observed_success,
+        /// Provider classifier established unsupported surface.
+        provider_surface_unsupported,
+        /// Provider classifier established account denial.
+        account_denied,
+        /// Failure could not be classified definitively.
+        inconclusive_provider_failure,
+        /// Provider emitted no definitive observation.
+        no_definitive_observation,
+        /// Deadline elapsed.
+        timeout,
+        /// Operation cancelled.
+        cancelled,
+        /// Provider spending was not explicitly enabled.
+        requests_not_allowed,
+        /// Local check admission rejected the request.
+        invalid_request,
+        /// Optional evidence store unavailable; other application domains remain usable.
+        evidence_store_unavailable,
+    }
+
+    /// Secret-safe identity actually exercised, not merely the initially selected profile.
+    @strict
+    record model-check-scope {
+        /// Effective provider deployment.
+        target: model-catalog-support-hint,
+        /// Selected provider profile reference, never an authentication secret.
+        profile: string?,
+        /// Domain-separated digest of serving endpoint/configuration.
+        endpoint_fingerprint: string,
+        /// Domain-separated account-isolation digest, not an account id or token.
+        account_fingerprint: string,
+    }
+
+    /// Fixed check outcome; inconclusive failures never become support removals.
+    enum model-check-status {
+        /// Completed generation.
+        working,
+        /// Definitively unsupported serving surface.
+        unsupported,
+        /// Account entitlement denial.
+        account_denied,
+        /// No definitive result.
+        inconclusive,
+        /// Admission deadline elapsed.
+        timeout,
+        /// Cancelled without a definitive result.
+        cancelled,
+    }
+
+    /// Granular provider/model feature claims, one per negotiable feature.
+    ///
+    /// An unclaimed feature is `unknown`. Callers must require affirmative claims from both the
+    /// provider surface and the selected model before presenting behavior as guaranteed.
+    @strict
+    record model-feature-support {
+        @default parameters: model-parameter-support,
+        @default structured_output: structured-output-support,
+        @default tool_choice: tool-choice-support,
+        @default tool_schema: tool-schema-support,
+        @default prompt_cache: prompt-cache-support,
+        @default media_input: media-input-support,
+    }
+
+    /// Claims for provider-neutral model parameters.
+    @strict
+    record model-parameter-support {
+        @default temperature: capability-support,
+        @default max_output_tokens: capability-support,
+        @default top_p: capability-support,
+        @default stop_sequences: capability-support,
+        @default reasoning_budget_tokens: capability-support,
+        @default reasoning_effort: capability-support,
+        @default reasoning_effort_value: capability-support,
+        @default reasoning_summary: capability-support,
+    }
+
+    /// Claims for structured-output modes, independent of broad JSON capability flags.
+    @strict
+    record structured-output-support {
+        @default json_schema: capability-support,
+        @default strict_json_schema: capability-support,
+    }
+
+    /// Claims for tool selection modes, independent of basic tool transport.
+    @strict
+    record tool-choice-support {
+        @default auto: capability-support,
+        @default none: capability-support,
+        @default required: capability-support,
+        @default named: capability-support,
+        @default parallel: capability-support,
+    }
+
+    /// Claims for tool-schema enforcement modes, independent of tool selection.
+    @strict
+    record tool-schema-support {
+        @default permissive: capability-support,
+        @default strict: capability-support,
+    }
+
+    /// Claims for prompt-cache hint families.
+    @strict
+    record prompt-cache-support {
+        @default conversation_prefix: capability-support,
+        @default explicit_system: capability-support,
+        @default explicit_tools: capability-support,
+        @default explicit_message: capability-support,
+        @default ttl: capability-support,
+    }
+
+    /// Claims for media-input families, independent of text input.
+    @strict
+    record media-input-support {
+        @default user_image: capability-support,
+        @default system_image: capability-support,
+        @default assistant_image: capability-support,
+        @default tool_message_image: capability-support,
+        @default image_reference: capability-support,
+        @default tool_result_image: capability-support,
+    }
+
+    /// Model metadata exposed by a provider.
+    @strict
+    record model-info {
+        model_id: string,
+        display_name: string,
+        @default is_default: bool,
+        @default context_window: u32?,
+        @default max_output_tokens: u32?,
+        /// Maximum base64-encoded bytes accepted for one image input.
+        @default max_image_input_base64_bytes: u64?,
+        /// Per-model capabilities. Sorted and unique.
+        @default capabilities: list<model-capability>,
+        /// Granular model claims. Missing claims are unknown and never guaranteed.
+        @default feature_support: model-feature-support,
+        @default reasoning: model-reasoning-info?,
+        @default cache: model-cache-info,
+        @default metadata_source: model-metadata-source?,
+        @default pricing: model-pricing-info?,
+        /// Provider API surface required to invoke this model, when known.
+        ///
+        /// Lets the host route a turn to the correct provider adapter (for example Bedrock Converse
+        /// vs the Anthropic Messages surface) instead of guessing from the model id.
+        @default api_surface: model-api-surface?,
+        /// Host-assigned picker visibility. Providers leave it `visible`; the host applies
+        /// configured and persisted visibility rules after listing.
+        @default visibility: model-visibility,
+    }
+
+    /// Invocation class affecting usage-based pricing.
+    enum model-invocation-class {
+        on_demand,
+        batch,
+    }
+
+    /// Model listing response.
+    @strict
+    record model-list {
+        models: list<model-info>,
+        @default catalog: model-catalog-hints,
+    }
+
+    /// Authority represented by a provider model listing.
+    enum model-list-authority {
+        /// User configuration explicitly controls membership.
+        explicit,
+        /// Provider discovery authoritatively controls membership.
+        authoritative,
+        /// Provider discovery may be supplemented by catalog data.
+        partial,
+        /// Provider returned fallback candidates only.
+        @default fallback,
+    }
+
+    /// Model listing request.
+    @strict
+    record model-list-request {
+        @default provider_context: provider-request-context,
+        @default selected_model_id: string?,
+    }
+
+    /// Model message.
+    @strict
+    record model-message {
+        role: message-role,
+        content: list<content-block>,
+    }
+
+    /// Source used by a provider to resolve model metadata such as token limits.
+    enum model-metadata-source {
+        config_override,
+        provider_api,
+        /// Remote model catalog.
+        remote_catalog,
+        /// Catalog embedded in the Bcode binary.
+        bundled_catalog,
+        pattern_match,
+        provider_default,
+        provider_live,
+        unknown,
+    }
+
+    /// Model parameters.
+    @strict
+    record model-parameters {
+        @default temperature: f32?,
+        @default max_output_tokens: u32?,
+        @default top_p: f32?,
+        @default stop_sequences: list<string>,
+        @default reasoning_budget_tokens: u32?,
+        /// Normalized reasoning-control shape resolved for the selected model.
+        ///
+        /// Providers use this to choose the native thinking request shape instead of inferring it
+        /// from model identity.
+        @default reasoning_control: reasoning-control?,
+        @default reasoning_effort: reasoning-effort?,
+        @default reasoning_effort_value: string?,
+        @default reasoning_summary: string?,
+    }
+
+    /// Normalized billed token category.
+    enum model-pricing-bucket {
+        input,
+        cache_read_input,
+        cache_write_input,
+        output,
+    }
+
+    /// Pricing context confirmed or derived for one provider round.
+    @strict
+    record model-pricing-context {
+        @default service_tier: string?,
+        @default invocation_class: model-invocation-class?,
+        @default billing_scope: string?,
+        @default request_input_tokens: u64?,
+        @default cache_ttl_seconds: u64?,
+    }
+
+    /// Model token pricing metadata.
+    @strict
+    record model-pricing-info {
+        /// ISO 4217 currency code, for example `USD`.
+        currency: string,
+        /// Pricing unit for each token bucket.
+        unit: model-pricing-unit,
+        /// Price for uncached input tokens.
+        @default input: model-token-price?,
+        /// Price for cached input tokens.
+        @default cached_input: model-token-price?,
+        /// Price for input tokens written to an explicit prompt cache.
+        @default cache_write_input: model-token-price?,
+        /// Price for generated output tokens.
+        @default output: model-token-price?,
+        /// Conditional token-pricing rules. Empty means the legacy flat buckets above are authoritative.
+        @default rules: list<model-pricing-rule>,
+        /// Provider/catalog publication or effective revision used for these prices.
+        @default revision: string?,
+        /// Request-input threshold separating short and long context pricing classes.
+        @default context_threshold_tokens: u64?,
+        /// Price source.
+        source: model-pricing-source,
+    }
+
+    /// One normalized conditional token-pricing rule.
+    @strict
+    record model-pricing-rule {
+        /// Billed token category.
+        bucket: model-pricing-bucket,
+        /// Optional modality restriction. `None` applies only when no modality split is required.
+        @default modality: model-token-modality?,
+        /// Optional effective service tier.
+        @default service_tier: string?,
+        /// Optional invocation class.
+        @default invocation_class: model-invocation-class?,
+        /// Optional cache retention required by this rule.
+        @default cache_ttl_seconds: u64?,
+        /// Inclusive minimum complete request-input size selecting this rule.
+        @default min_request_input_tokens: u64?,
+        /// Inclusive maximum complete request-input size selecting this rule.
+        @default max_request_input_tokens: u64?,
+        /// Optional billing scope, such as in-region, geo, or global routing.
+        @default billing_scope: string?,
+        /// Token price for this condition.
+        price: model-token-price,
+    }
+
+    /// Source used by a provider to resolve model pricing.
+    enum model-pricing-source {
+        user_override,
+        provider_api,
+        remote_catalog,
+        bundled_catalog,
+        pattern_match,
+        unknown,
+    }
+
+    /// Model pricing unit.
+    enum model-pricing-unit {
+        /// Prices are expressed per one million tokens.
+        per_million_tokens,
+    }
+
+    /// Source of model reasoning capability metadata.
+    enum model-reasoning-capability-source {
+        /// No source was provided.
+        @default unknown,
+        /// User or administrator configuration override.
+        config_override,
+        /// Provider model metadata explicitly declared the values.
+        provider_metadata,
+        /// Bcode inferred values from a maintained provider/model compatibility table.
+        known_model_table,
+        /// Generic compatibility fallback; the provider may reject unsupported values.
+        generic_fallback,
+    }
+
+    /// Per-model reasoning/thinking controls exposed by a provider.
+    @strict
+    record model-reasoning-info {
+        /// Normalized reasoning-control shape, when known.
+        ///
+        /// `None` means the control shape was not declared; providers keep their historical default.
+        @default control: reasoning-control?,
+        /// Provider-native effort values accepted by the model.
+        @default effort_values: list<string>,
+        /// Provider-native default effort value, when known.
+        @default default_effort: string?,
+        /// Whether provider-visible reasoning summaries can be requested.
+        @default visible_summary_supported: bool,
+        /// Provider-native summary/detail values accepted by the model.
+        @default summary_values: list<string>,
+        /// Provider-native default summary/detail value, when known.
+        @default default_summary: string?,
+        /// Whether raw provider reasoning text can be requested.
+        @default raw_reasoning_supported: bool,
+        /// Source of this capability metadata.
+        @default source: model-reasoning-capability-source,
+    }
+
+    /// Provider-neutral token modality.
+    enum model-token-modality {
+        text,
+        image,
+        audio,
+        video,
+    }
+
+    /// Price for a token bucket.
+    @strict
+    record model-token-price {
+        /// Price in micros of the pricing currency.
+        micros: u64,
+    }
+
+    /// Detailed provider-reported token usage for one independently priced category.
+    @strict
+    record model-token-usage-detail {
+        bucket: model-pricing-bucket,
+        modality: model-token-modality,
+        tokens: u32,
+        @default cache_ttl_seconds: u64?,
+    }
+
+    /// Start a provider model turn.
+    @strict
+    record model-turn-request {
+        /// Optional content-free host lineage. Absence means representation evidence is unavailable.
+        /// Validate against `messages` before use; never serialize this metadata into provider input.
+        @default context_lineage: request-context-lineage?,
+        session_id: uuid,
+        turn_id: string,
+        /// Selected model ID. Empty means the provider should use its configured default.
+        model_id: string,
+        @default provider_context: provider-request-context,
+        @default system_prompt: string?,
+        messages: list<model-message>,
+        @default tools: list<tool-definition>,
+        /// Host-resolved policy for provider-generated tool calls.
+        @default tool_call_policy: tool-call-request-policy,
+        /// Provider-native schema enforcement requested uniformly for exposed tools.
+        @default tool_schema_mode: tool-schema-mode?,
+        @default parameters: model-parameters,
+        @default structured_output: structured-output-request?,
+        @default context_management: context-management-request,
+        @default prompt_cache: prompt-cache-hints,
+        @default conversation_reuse: conversation-reuse-hints,
+        @default metadata: map<string, string>,
+    }
+
+    /// Model picker/list visibility metadata.
+    @strict
+    variant model-visibility {
+        @default visible,
+        ignored {
+            source: model-visibility-source,
+            rule: string,
+        },
+        unsupported {
+            reason: string,
+        },
+    }
+
+    /// Source of a model visibility decision.
+    enum model-visibility-source {
+        config,
+        state,
+        both,
+    }
+
+    /// Provider-native web search request.
+    @strict
+    record native-web-search-request {
+        query: string,
+        @default max_results: u64?,
+        @default site: string?,
+        @default freshness: string?,
+        @default region: string?,
+        @default safe_search: string?,
+        @default provider_context: provider-request-context,
+        @default metadata: map<string, string>,
+    }
+
+    /// Provider-native web search response.
+    @strict
+    record native-web-search-response {
+        provider: string,
+        @default results: list<native-web-search-result>,
+        @default partial: bool,
+        @default message: string?,
+    }
+
+    /// Provider-native web search result.
+    @strict
+    record native-web-search-result {
+        title: string,
+        url: string,
+        @default snippet: string,
+        @default published: string?,
+        @default source: string?,
+    }
+
+    /// Provider-neutral prompt cache hints for a model turn.
+    @strict
+    record prompt-cache-hints {
+        /// Prompt cache mode selected by the host.
+        @default mode: prompt-cache-mode,
+        /// Stable provider cache partition key for this conversation.
+        @default key: string?,
+        /// Requested minimum cache lifetime in seconds.
+        @default ttl_seconds: u64?,
+        /// Model-supported explicit cache lifetimes resolved by the host. Sorted and unique.
+        @default supported_ttl_seconds: list<u64>,
+        /// Whether the stable system prompt prefix should end with a provider cache point.
+        @default cache_system_prompt: bool,
+        /// Whether provider tool definitions should end with a provider cache point.
+        @default cache_tools: bool,
+    }
+
+    /// Prompt caching policy level.
+    enum prompt-cache-mode {
+        off,
+        @default auto,
+        aggressive,
+    }
+
+    /// Provider-neutral prompt cache point.
+    @strict
+    record prompt-cache-point {
+        /// Optional provider-neutral label for diagnostics.
+        @default label: string?,
+        /// Optional provider-neutral TTL in seconds.
+        @default ttl_seconds: u64?,
+    }
+
+    /// Terminal classification for provider attempt timing.
+    enum provider-attempt-outcome {
+        /// The adapter completed the stream.
+        completed,
+        /// Cancellation interrupted the attempt.
+        cancelled,
+        /// The attempt failed.
+        failed,
+    }
+
+    /// Secret-free terminal snapshot for one adapter attempt. Times are monotonic offsets
+    /// from attempt entry, not remote queue measurements. `None` means not observed.
+    @strict
+    record provider-attempt-timing {
+        /// One-based attempt ordinal within the provider invocation. An interrupted retry
+        /// wait also receives an ordinal, with absent authentication/HTTP milestones.
+        attempt: u64,
+        /// Measured local retry waiting preceding this attempt (zero when none).
+        retry_wait_before_ms: u64,
+        /// Authentication/settings resolution finished.
+        auth_ready_ms: u64?,
+        /// HTTP send future started; not proof of socket transmission.
+        http_send_ms: u64?,
+        /// HTTP response headers received.
+        response_headers_ms: u64?,
+        /// First normalized semantic activity, excluding usage and metadata.
+        first_semantic_ms: u64?,
+        /// First normalized text/tool output, excluding reasoning activity.
+        first_output_ms: u64?,
+        /// Last normalized text/tool lifecycle event, including empty deltas.
+        @default last_output_ms: u64?,
+        /// First nonempty text or tool-argument delta (not a tokenizer measurement).
+        @default first_output_bytes_ms: u64?,
+        /// Last nonempty text or tool-argument delta.
+        @default last_output_bytes_ms: u64?,
+        /// Normalized text/tool lifecycle events observed; excludes reasoning and metadata.
+        @default output_event_count: u64?,
+        /// UTF-8 bytes in text/tool-argument deltas; excludes tool names and final-call copies.
+        @default output_delta_bytes: u64?,
+        /// HTTP body chunk arrivals observed by the adapter, including nonsemantic chunks.
+        @default stream_chunk_count: u64?,
+        /// HTTP body bytes delivered to the adapter; not socket/upload bytes.
+        @default stream_body_bytes: u64?,
+        /// Maximum interval between consecutive HTTP chunk arrivals. Absent before two chunks.
+        @default max_inter_chunk_gap_ms: u64?,
+        /// Successful provider-terminal stream observation, before attempt finalization.
+        /// Absent for interrupted/failed streams; not the host's canonical terminal state.
+        @default stream_terminal_ms: u64?,
+        /// Terminal elapsed time, including interrupted attempts.
+        terminal_ms: u64,
+        /// Terminal classification without provider error text.
+        outcome: provider-attempt-outcome,
+    }
+
+    @strict
+    record provider-auth-candidate {
+        /// Auth profile name for this candidate.
+        @default profile: string?,
+        /// Semantic auth material for this candidate.
+        @default auth: provider-auth-context,
+        /// Compatibility environment values scoped to this candidate.
+        @default env: map<string, string>,
+    }
+
+    /// Provider-neutral authentication material resolved by the client from the selected auth profile.
+    @strict
+    record provider-auth-context {
+        /// Auth profile ID selected by model/profile resolution.
+        @default profile: string?,
+        /// Auth backend used to materialize the credentials, for example `sshenv`.
+        @default backend: string?,
+        /// Provider/plugin-specific auth scheme, for example `api_key` or `chatgpt`.
+        @default scheme: string?,
+        /// Canonical secret names to secret values, for example `api_key`.
+        @default credentials: map<string, provider-auth-credential>,
+        /// Non-secret auth attributes, for example region/profile/base URL hints.
+        @default attributes: map<string, string>,
+        /// Optional persistence references for credentials that can be refreshed/updated.
+        @default storage: map<string, provider-auth-storage-ref>,
+        /// Non-secret diagnostics produced while materializing auth.
+        @default diagnostics: list<provider-auth-diagnostic>,
+    }
+
+    /// Secret credential value supplied to a provider plugin.
+    @strict
+    record provider-auth-credential {
+        value: string,
+        @default source: string?,
+    }
+
+    /// Auth/security diagnostic surfaced while resolving provider credentials.
+    @strict
+    record provider-auth-diagnostic {
+        /// Severity level, for example `info`, `warning`, or `error`.
+        severity: string,
+        /// Stable diagnostic code.
+        code: string,
+        /// Human-readable diagnostic message.
+        message: string,
+        /// Optional remediation guidance.
+        @default remediation: string?,
+    }
+
+    /// Auth pool routing settings resolved from declarative configuration.
+    @strict
+    record provider-auth-pool-routing {
+        /// Strategy used after pre-routing modifiers such as priming are satisfied.
+        @default strategy: string?,
+        /// Whether to route once to unprimed profiles before normal strategy selection.
+        @default priming_enabled: bool,
+        /// Whether priming should include the primary selected auth profile.
+        @default priming_include_primary: bool,
+        /// Optional duration after which local fallback priming should be attempted again.
+        @default priming_reprime_after: string?,
+        /// Whether provider-confirmed usage windows should drive priming when available.
+        @default priming_provider_windows: bool,
+        /// Local fallback duration used when provider usage windows are unavailable.
+        @default priming_fallback_reprime_after: string?,
+        /// Required provider usage windows grouped by meter id.
+        @default priming_required_windows: map<string, list<string>>,
+    }
+
+    /// Location where a credential can be updated after refresh/login.
+    @strict
+    record provider-auth-storage-ref {
+        backend: string,
+        profile: string,
+        key: string,
+        @default vault: string?,
+    }
+
+    /// Provider-level capability report.
+    @strict
+    record provider-capabilities {
+        provider_id: string,
+        display_name: string,
+        /// Provider-level capabilities. Sorted and unique.
+        @default capabilities: list<provider-capability>,
+        /// Granular provider-surface claims. Missing claims are unknown and never guaranteed.
+        @default feature_support: model-feature-support,
+        /// Provider-supported auth scheme identifiers, for example `api_key` or `chatgpt`. Sorted and
+        /// unique.
+        @default auth_schemes: list<string>,
+        /// Provider-supplied default retry rules for known ephemeral errors.
+        @default retry_rules: list<provider-retry-rule>,
+        @default metadata: map<string, string>,
+    }
+
+    /// Capability discovery request for the active provider surface.
+    @strict
+    record provider-capabilities-request {
+        @default provider_context: provider-request-context,
+        @default selected_model_id: string?,
+    }
+
+    /// Provider-level capability.
+    enum provider-capability {
+        streaming,
+        tools,
+        /// Provider transport can request multiple tool calls in one model response.
+        parallel_tool_calls,
+        cancellation,
+        json_mode,
+        prompt_caching,
+        conversation_reuse,
+        /// Provider can manage context compaction without a host-authored summary.
+        provider_managed_context,
+        /// Provider exposes an explicit native context-compaction operation.
+        native_context_compaction,
+        native_web_search,
+        code_search,
+    }
+
+    /// Structured provider error.
+    @strict
+    record provider-error {
+        code: string,
+        category: provider-error-category,
+        message: string,
+        @default retryable: bool,
+        @default provider_message: string?,
+        /// Structured provider/auth/config failure context when applicable.
+        @default failure: provider-failure-context?,
+        /// Provider-assigned request/correlation ID when available.
+        @default request_id: string?,
+        /// Allowlisted non-secret diagnostic fields such as HTTP status or upstream error type.
+        @default diagnostic_context: map<string, string>,
+        /// Ordered original error sources, from the provider API toward inner transports.
+        @default sources: list<provider-error-source>,
+        @default retry: provider-retry-hint?,
+    }
+
+    /// Provider error category.
+    enum provider-error-category {
+        config,
+        auth,
+        rate_limit,
+        network,
+        timeout,
+        model_not_found,
+        context_length,
+        invalid_request,
+        unsupported_feature,
+        provider_internal,
+        overloaded,
+        cancelled,
+    }
+
+    /// Safe preserved source information for a normalized provider error.
+    @strict
+    record provider-error-source {
+        /// Source subsystem, protocol, or upstream provider API.
+        source: string,
+        /// Source-native error code when available.
+        @default code: string?,
+        /// Source-native message only when the adapter has determined it is safe to expose.
+        @default message: string?,
+    }
+
+    /// Provider capability or operation affected by an auth/config failure.
+    enum provider-failure-capability {
+        authentication,
+        configuration,
+        model_discovery,
+        model_invocation,
+        model_verification,
+        token_refresh,
+        credential_storage,
+    }
+
+    /// Structured, actionable, secret-safe provider auth/config failure context.
+    @strict
+    record provider-failure-context {
+        /// Provider/plugin ID responsible for remediation.
+        provider_id: string,
+        /// Kind of source that is missing or invalid.
+        source_kind: provider-failure-source-kind,
+        /// Non-secret source identifier such as an environment variable, profile, or config key.
+        source: string,
+        /// Capability or operation blocked by the failure.
+        capability: provider-failure-capability,
+        /// Concrete remediation without secret values.
+        remediation: string,
+    }
+
+    /// Non-secret source kind for an auth/config failure.
+    enum provider-failure-source-kind {
+        environment,
+        auth_profile,
+        model_profile,
+        config_key,
+        credential,
+        credential_store,
+        provider_response,
+        runtime,
+    }
+
+    /// Provider-specific metadata the host may use for invisible optimization state.
+    /// The value can carry provider continuation state, so diagnostics never print it.
+    @strict
+    record provider-metadata {
+        key: string,
+        @secret value: string,
+    }
+
+    /// Positioned semantic output emitted by a v2 model-provider service.
+    @strict
+    @tag("type")
+    variant provider-output-event {
+        /// Visible assistant text belonging to one positioned response segment.
+        text_delta {
+            text: string,
+        },
+        /// Provider-neutral structured reasoning activity operation.
+        reasoning_activity {
+            event: session.reasoning-activity-event,
+        },
+        /// Provider began one positioned tool call.
+        tool_call_started {
+            call_id: string,
+            name: string,
+        },
+        /// Provider appended arguments to one positioned tool call.
+        tool_call_delta {
+            call_id: string,
+            delta: string,
+        },
+        /// Provider completed one positioned tool call.
+        tool_call_finished {
+            call: tool-call,
+        },
+    }
+
+    /// Provider-neutral request context resolved by the host from model/provider profiles.
+    @strict
+    record provider-request-context {
+        /// Explicit session account; host revalidates and materializes it at dispatch.
+        @default account_reference: string?,
+        @default model_profile: string?,
+        @default auth_profile: string?,
+        @default auth_pool: string?,
+        /// Auth pool routing settings resolved from declarative configuration.
+        @default auth_pool_routing: provider-auth-pool-routing,
+        /// Reason the host selected the active auth-pool candidate.
+        @default auth_pool_selection_reason: string?,
+        /// Host has frozen account eligibility/order for the running turn. No ambient preference reads.
+        @default account_routing_frozen: bool,
+        @default settings: map<string, string>,
+        /// Semantic auth material resolved from the selected auth profile.
+        @default auth: provider-auth-context?,
+        /// Ordered semantic auth candidates resolved from the selected auth pool.
+        @default auth_candidates: list<provider-auth-candidate>,
+        /// Provider-native request fields merged into the outbound provider request.
+        ///
+        /// This is an advanced untyped escape hatch for provider fields that do not yet have a typed
+        /// extension. Prefer [`Self::set_extension`] for stable application code.
+        ///
+        /// These values are non-secret provider-specific request options resolved from model profiles
+        /// and aliases. Providers should validate/reserve core fields before merging.
+        @default request: map<string, provider-request-value>,
+        /// Transient client-supplied environment values for provider authentication/configuration.
+        ///
+        /// These values are carried in-memory from the initiating client connection to the provider
+        /// plugin. They must not be persisted to session history or unredacted traces.
+        @default env: map<string, string>,
+        /// Provider API surface the host resolved for the selected model.
+        ///
+        /// Providers that serve models through more than one transport (for example Bedrock Converse
+        /// vs the Anthropic Messages surface) use this to route the turn without reimplementing model
+        /// identity matching. `None` means the host did not resolve a surface; providers keep their
+        /// historical default.
+        @default api_surface: model-api-surface?,
+        /// Approved external credential connection selected for this request, never its credential.
+        ///
+        /// The serving daemon acquires the credential in place at dispatch. Contexts carrying a
+        /// binding never fall back to profile, pool, or ambient authentication.
+        @default external_auth_binding: string?,
+    }
+
+    /// Provider-reported request projection metadata.
+    @strict
+    record provider-request-projection {
+        /// Optional observation of actual source representation during conversion, not delivery.
+        /// Validate against the exact request lineage; absence or missing entries remain unknown.
+        @default context_representation: request-context-representation?,
+        @default provider: string?,
+        @default api_shape: string?,
+        @default input_item_count: u64?,
+        @default message_count: u64?,
+        @default original_message_count: u64?,
+        @default sent_message_count: u64?,
+        @default omitted_message_count: u64?,
+        @default cache_point_count: u64?,
+        @default emitted_cache_point_count: u64?,
+        @default dropped_cache_point_count: u64?,
+        /// Serialized, uncompressed JSON request-body bytes at preparation time.
+        ///
+        /// This is not a measurement of socket traffic, upload bytes, or provider fetches.
+        /// Absent means the adapter did not measure it; zero is a measured empty body.
+        @default serialized_body_bytes: u64?,
+        /// Prepared HTTP body bytes after content encoding, excluding headers and socket overhead.
+        @default encoded_body_bytes: u64?,
+        @default used_previous_response_id: bool,
+        @default detail: string?,
+    }
+
+    /// Binary-codec-safe provider-native request option value.
+    @strict
+    variant provider-request-value {
+        null,
+        bool { value: bool },
+        number { value: string },
+        string { value: string },
+        array { value: list<provider-request-value> },
+        object { value: map<string, provider-request-value> },
+    }
+
+    /// Provider-reported retry timing metadata.
+    @strict
+    record provider-retry-hint {
+        @default retry_after_ms: u64?,
+        @default retry_at_unix: u64?,
+        @default source: string?,
+    }
+
+    /// Provider-supplied or user-configured provider error retry rule.
+    @strict
+    record provider-retry-rule {
+        /// Stable retry rule identifier.
+        id: string,
+        /// Enable this retry rule. `None` inherits from provider defaults or final defaults.
+        @default enabled: bool?,
+        /// Exact provider plugin id scope.
+        @default provider_plugin_id: string?,
+        /// Provider plugin id substring scope.
+        @default provider_plugin_id_contains: string?,
+        /// Exact model id scope.
+        @default model_id: string?,
+        /// Model id substring scope.
+        @default model_id_contains: string?,
+        /// Retry indefinitely when this rule matches. Defaults to true when no finite limit is set.
+        @default retry_forever: bool?,
+        /// Maximum retry attempts when this rule matches. Omit for the indefinite default.
+        @default max_retries: u64?,
+        /// Initial retry delay in milliseconds.
+        @default initial_delay_ms: u64?,
+        /// Maximum retry delay in milliseconds.
+        @default max_delay_ms: u64?,
+        /// Use provider retry hints when present.
+        @default use_provider_retry_hint: bool?,
+        /// Error match conditions.
+        @default match: provider-retry-rule-match,
+    }
+
+    /// Provider error retry rule match conditions.
+    @strict
+    record provider-retry-rule-match {
+        /// Provider error category to match.
+        @default category: provider-error-category?,
+        /// Provider error code to match exactly.
+        @default code: string?,
+        /// Provider error message to match exactly.
+        @default message_equals: string?,
+        /// Provider error message substring to match.
+        @default message_contains: string?,
+        /// Provider-native error message to match exactly.
+        @default provider_message_equals: string?,
+        /// Provider-native error message substring to match.
+        @default provider_message_contains: string?,
+    }
+
+    /// Normalized provider stream event.
+    @strict
+    @tag("type")
+    variant provider-turn-event {
+        /// Secret-safe provider classification for an actual model/auth attempt.
+        model_availability {
+            /// Normalized attempted scope and result; no raw provider error payload.
+            observation: model-availability-observation,
+        },
+        /// Opt-in version-1 adapter timing. Emit only after explicit host acceptance.
+        attempt_timing {
+            /// Bounded secret-free terminal attempt snapshot.
+            timing: provider-attempt-timing,
+        },
+        turn_started,
+        /// Positioned semantic output from a v2 provider.
+        output {
+            position: u64,
+            event: provider-output-event,
+        },
+        /// Legacy v1 assistant text delta without cross-type position.
+        text_delta {
+            text: string,
+        },
+        reasoning_delta {
+            /// Legacy untyped reasoning text. This compatibility variant loses representation kind,
+            /// part identity, ordering, and lifecycle; new producers use [`Self::ReasoningActivity`].
+            text: string,
+        },
+        /// Provider-neutral reasoning activity operation.
+        reasoning_activity {
+            event: session.reasoning-activity-event,
+        },
+        tool_call_started {
+            call_id: string,
+            name: string,
+        },
+        tool_call_delta {
+            call_id: string,
+            delta: string,
+        },
+        tool_call_finished {
+            call: tool-call,
+        },
+        usage {
+            usage: token-usage,
+        },
+        /// Provider-confirmed complete input context for this exact request.
+        exact_request_input_tokens {
+            /// Provider-confirmed token count of the complete request input.
+            tokens: u64,
+        },
+        /// Provider reported actual request projection/sending metadata.
+        request_projection {
+            projection: provider-request-projection,
+        },
+        /// Provider compacted the active conversation while serving this turn.
+        context_compacted {
+            /// Lossless provider-native replacement output items.
+            messages: list<model-message>,
+            /// Provider-owned format required to replay the opaque messages.
+            context_format: provider-context-format,
+        },
+        /// Provider-specific metadata that the host may use for invisible optimization state.
+        provider_metadata {
+            metadata: provider-metadata,
+        },
+        warning {
+            message: string,
+        },
+        retry_scheduled {
+            message: string,
+            retry_at_unix: u64,
+        },
+        error {
+            error: provider-error,
+        },
+        turn_finished {
+            stop_reason: stop-reason,
+        },
+        cancelled,
+        /// Private billing data, consumed by the session host rather than frontend/model events.
+        original_usage {
+            original: session.original-usage,
+        },
+    }
+
+    /// Normalized shape a model uses to control reasoning/thinking work.
+    ///
+    /// Providers express extended thinking in different ways. This is the provider-neutral semantic
+    /// the rest of Bcode carries so provider adapters can emit the correct native request shape
+    /// without reimplementing model identity matching.
+    enum reasoning-control {
+        /// Reasoning depth is requested as an explicit token budget.
+        budget,
+        /// The model allocates reasoning depth itself, guided by a named effort level.
+        adaptive,
+    }
+
+    /// User-facing thinking / reasoning effort level for models that support it.
+    /// Maps to provider-specific parameters (e.g. `reasoning_effort` or budget).
+    enum reasoning-effort {
+        low,
+        medium,
+        high,
+    }
+
+    /// Terminal result of one push-streamed provider turn.
+    ///
+    /// `run_turn` returns it when the turn-long streaming call completes. Every turn event is
+    /// emitted before it, so this carries only the terminal outcome.
+    @strict
+    record run-turn-response {
+        /// Provider-reported stop reason, when the turn reached one.
+        @default stop_reason: stop-reason?,
+    }
+
+    /// Optional local model-choice extension response.
+    ///
+    /// Uses [`StartupRecommendationRequest`]. Choices carry provider-owned routing and
+    /// local coding support, not proof of authentication or account availability.
+    /// Unsupported methods return an empty list. Providers order their recommendation first.
+    @strict
+    record startup-model-choices-response {
+        /// Offline catalog choices, with the recommended choice first when available.
+        choices: list<startup-recommendation>,
+        /// Setting keys, including aliases, that decide where requests go or how they
+        /// authenticate. A request using a choice must match it on these keys; other settings are
+        /// free. Empty means every setting must match the choice exactly.
+        @default routing_settings: list<string>,
+    }
+
+    /// Local catalog knowledge, not proof of provider availability or account access.
+    enum startup-model-readiness {
+        /// The exact model supports coding tools on this surface.
+        available,
+        /// This catalog authoritatively excludes the model or required coding capability.
+        unavailable,
+        /// No authoritative local catalog exists; callers must not invent a replacement.
+        unknown,
+    }
+
+    /// Exact normalized selection to check against a provider's local catalog.
+    @strict
+    record startup-readiness-request {
+        /// Exact model, not an alias or suggested replacement.
+        model_id: string,
+        /// Nonsecret routing settings of the selected provider surface.
+        settings: map<string, string>,
+    }
+
+    /// Typed optional local readiness response.
+    @strict
+    record startup-readiness-response {
+        /// Local knowledge for the exact selected model.
+        model: startup-model-readiness,
+    }
+
+    /// Nonsecret normalized selection proposed by the provider and its local catalog.
+    @strict
+    record startup-recommendation {
+        /// Owning model-provider plugin identifier.
+        provider_plugin_id: string,
+        /// Catalog-recognized provider-native coding model identifier.
+        model_id: string,
+        /// Nonsecret routing settings; never credentials or opaque authentication data.
+        settings: map<string, string>,
+    }
+
+    /// Request a coding model recommendation without authenticating or discovering remotely.
+    @strict
+    record startup-recommendation-request {
+        /// Provider-owned authentication contribution identifier.
+        auth_provider_id: string,
+        /// Authentication method identifier from that contribution.
+        method_id: string,
+    }
+
+    /// Optional extension response. Absence means the method has no offline recommendation.
+    @strict
+    record startup-recommendation-response {
+        /// Available recommendation; unsupported providers or methods return `None`.
+        recommendation: startup-recommendation?,
+    }
+
+    /// Provider turn stop reason.
+    enum stop-reason {
+        end_turn,
+        tool_call,
+        max_tokens,
+        stop_sequence,
+        /// The provider declined the request as a normal, billed-or-unbilled model outcome.
+        refusal,
+        cancelled,
+        error,
+    }
+
+    /// Provider-neutral structured output request.
+    @strict
+    record structured-output-request {
+        /// Provider-portable output object name containing only ASCII letters, digits, underscores,
+        /// and hyphens.
+        name: string,
+        /// JSON schema the provider should satisfy.
+        schema: json,
+        /// Whether provider-native strict schema validation should be requested where supported.
+        @default strict: bool,
+    }
+
+    /// Provider-neutral token usage metadata.
+    ///
+    /// A [`ProviderTurnEvent::Usage`] carries one final cumulative usage snapshot for a single
+    /// provider request. Provider integrations that receive intermediate or repeated usage reports
+    /// must merge them before emission; hosts must not infer delta-versus-cumulative behavior from a
+    /// provider identity.
+    @strict
+    record token-usage {
+        /// Tokens supplied to the model for this turn or provider round.
+        @default input_tokens: u32?,
+        /// Tokens generated by the model for this turn or provider round.
+        @default output_tokens: u32?,
+        /// Provider-reported total tokens, when available.
+        @default total_tokens: u32?,
+        /// Input tokens served from a provider cache, when available.
+        @default cached_input_tokens: u32?,
+        /// Input tokens written to a provider prompt cache, when available.
+        @default cache_write_input_tokens: u32?,
+        /// Detailed independently priced token buckets, when reported.
+        @default details: list<model-token-usage-detail>,
+        /// Pricing context confirmed by the provider for this round.
+        @default pricing_context: model-pricing-context,
+        /// Reasoning tokens reported separately by a provider, when available.
+        @default reasoning_tokens: u32?,
+    }
+
+    /// Tool call emitted by a provider.
+    @strict
+    record tool-call {
+        id: string,
+        name: string,
+        arguments: json,
+    }
+
+    /// Provider-neutral policy for model-generated tool calls in one request.
+    @strict
+    record tool-call-request-policy {
+        /// Permit the provider to generate multiple independent tool calls in one response.
+        @default parallel: bool?,
+        /// Control whether or which tool the provider should call when supported.
+        @default choice: tool-choice,
+    }
+
+    /// Provider-neutral model tool-choice control.
+    @strict
+    @tag("mode")
+    variant tool-choice {
+        /// Let the provider decide whether to call a tool.
+        @default auto,
+        /// Prevent tool calls for this request.
+        none,
+        /// Require at least one tool call.
+        required,
+        /// Require a specific registered tool.
+        tool {
+            /// Exact model-callable tool name.
+            name: string,
+        },
+    }
+
+    /// Tool definition supplied to a provider.
+    @strict
+    record tool-definition {
+        name: string,
+        description: string,
+        input_schema: json,
+    }
+
+    /// Tool result supplied back to a provider.
+    @strict
+    record tool-result {
+        call_id: string,
+        output: string,
+        @default is_error: bool,
+        @default content: list<tool-result-content>,
+    }
+
+    /// Structured model-visible tool result content.
+    @strict
+    @tag("type")
+    variant tool-result-content {
+        text {
+            text: string,
+        },
+        image {
+            image: image-content,
+        },
+        image_ref {
+            image: image-ref-content,
+        },
+    }
+
+    /// Tool-schema enforcement modes negotiated independently from tool selection.
+    enum tool-schema-mode {
+        permissive,
+        strict,
+    }
+
+    /// Provider configuration validation request.
+    @strict
+    record validate-config-request {
+        @default profile: string?,
+        @default config: map<string, string>,
+        /// Provider context to validate, including transient auth and endpoint settings.
+        @default provider_context: provider-request-context,
+    }
+
+    /// Provider configuration validation response.
+    @strict
+    record validate-config-response {
+        valid: bool,
+        @default message: string?,
+        /// Structured auth/config failures. Empty when validation succeeded.
+        @default failures: list<provider-failure-context>,
+        @default metadata: map<string, string>,
+    }
+
+    /// Verify that a provider can answer a tiny request with one model.
+    @strict
+    record verify-model-request {
+        /// Selected model ID to verify.
+        model_id: string,
+        /// Prompt sent to the model.
+        prompt: string,
+        /// Request timeout in seconds.
+        @default timeout_seconds: u64?,
+        @default provider_context: provider-request-context,
+        @default metadata: map<string, string>,
+    }
+
+    /// Model verification response.
+    @strict
+    record verify-model-response {
+        status: verify-model-status,
+        @default latency_ms: u64?,
+        @default error_code: string?,
+        @default message: string?,
+    }
+
+    /// Verification status for one model.
+    enum verify-model-status {
+        working,
+        unauthorized,
+        not_found,
+        rate_limited,
+        timeout,
+        provider_error,
+        network_error,
+    }
+
+    /// One host-observed source associated with an actual normalized content block.
+    @strict
+    record context-lineage-entry {
+        /// Unique host-issued source ordinal within this request.
+        source_ordinal: u64,
+        /// Host-issued consumer operation ordinal, not an authored identifier.
+        operation_ordinal: u64,
+        /// Whether the host requires this source to survive conversion.
+        mandatory: bool,
+        /// Zero-based normalized message index.
+        message_index: u64,
+        /// Zero-based content block index within that message.
+        block_index: u64,
+    }
+
+    /// Unknown must be used when source mapping cannot establish complete representation.
+    enum context-representation-disposition {
+        /// The entire source contribution survives in the converted request.
+        represented,
+        /// The source contribution is absent or only partially represented.
+        dropped,
+        /// Conversion cannot establish the source contribution's representation.
+        unknown,
+    }
+
+    /// One source conversion outcome.
+    @strict
+    record context-representation-entry {
+        /// Refers only to a source in the matching host lineage.
+        source_ordinal: u64,
+        /// Actual conversion observation.
+        disposition: context-representation-disposition,
+    }
+
+    /// Host-issued identities scoped to this exact request representation.
+    /// Numeric identities must not be derived from content, paths or authored candidate IDs.
+    @strict
+    record request-context-lineage {
+        /// Supported compatibility boundary is version 1. Future versions fail validation.
+        version: u32,
+        /// Host-issued request ordinal; allocate anew after any representation change or retry.
+        request_ordinal: u64,
+        /// Entries whose presence in the normalized request was actually observed by the host.
+        /// At most `MAX_CONTEXT_LINEAGE_ENTRIES`; `validate` enforces the bound after decode.
+        entries: list<context-lineage-entry>,
+        /// Number of entries omitted by the observation bound; not evidence of content omission.
+        omitted: u64,
+    }
+
+    /// Provider observation of the actual conversion, never an inference from selection counts.
+    @strict
+    record request-context-representation {
+        /// Supported compatibility boundary is version 1.
+        version: u32,
+        /// Must equal the host lineage's exact request ordinal.
+        request_ordinal: u64,
+        /// At most one observation per source; missing observations remain unknown. At most
+        /// `MAX_CONTEXT_LINEAGE_ENTRIES`; `validate` enforces the bound after decode.
+        entries: list<context-representation-entry>,
+        /// Number of lineage entries omitted from this bounded observation.
+        omitted: u64,
+    }
+
+    /// Required. Stable provider identity and truthful capability declarations.
+    command capabilities(request: provider-capabilities-request) -> provider-capabilities;
+    /// Required. Unique model ids and truthful per-model capabilities.
+    command models(request: model-list-request) -> model-list;
+    /// Required. Report invalid configuration as typed validation data, never by panicking.
+    command validate_config(request: validate-config-request) -> validate-config-response;
+    /// Required. Serve one model turn: emit ordered normalized events, starting with
+    /// `turn_started` and ending at a terminal event, then return the terminal outcome.
+    /// Cancelling the call cancels the turn; the provider stops promptly and cleans up as the
+    /// call unwinds. Events flow at the consumer's pace: emitting waits for its credit.
+    command run_turn(request: model-turn-request) -> run-turn-response emits provider-turn-event;
+    /// Optional. Check the exact model against the provider's authoritative local catalog
+    /// without credentials or network; unknown surfaces stay unknown and never select a
+    /// replacement.
+    command startup_readiness(request: startup-readiness-request) -> startup-readiness-response;
+    /// Optional. Recommend a catalog-recognized coding model and nonsecret routing settings
+    /// without credentials or network; unsupported methods return no recommendation.
+    command startup_recommendation(request: startup-recommendation-request) -> startup-recommendation-response;
+    /// Optional. List local catalog coding choices with nonsecret routing, recommendation
+    /// first, without credentials or network; unsupported methods return no choices.
+    command startup_model_choices(request: startup-recommendation-request) -> startup-model-choices-response;
+    /// Optional. Declare history auth schemes and scope coverage without credentials or network.
+    command history_capabilities(request: history-capabilities-request) -> history-capabilities;
+    /// Optional. List one bounded page of the account's remote conversation history.
+    command list_history_page(request: list-history-page-request) -> list-history-page-response;
+    /// Optional. Load one complete selected-branch history snapshot without publishing it.
+    command load_history_snapshot(request: load-history-snapshot-request) -> history.importable-history-snapshot;
+    /// Optional. Describe context behavior for the active provider surface.
+    command context_management_capabilities(request: context-management-capabilities-request) -> context-management-capabilities;
+    /// Required when the provider advertises `native_context_compaction`. Return lossless,
+    /// replayable replacement context in its declared format.
+    command compact_context(request: compact-context-request) -> compact-context-response;
+    /// Optional. Explicitly authorized, bounded image upload verification and cleanup.
+    command verify_image_upload(request: verify-image-upload-request) -> verify-image-upload-response;
+    /// Optional. Perform a bounded model probe and normalize the outcome.
+    command verify_model(request: verify-model-request) -> verify-model-response;
+    /// Required when the provider advertises `native_web_search`. Return normalized results or
+    /// a typed partial result.
+    command native_web_search(request: native-web-search-request) -> native-web-search-response;
+    /// Optional. Normalized auth-backed usage snapshots.
+    command auth_usage(request: auth-usage-request) -> auth-usage-response;
+    /// Optional. Prime provider auth state without starting a model turn.
+    command auth_prime(request: auth-prime-request) -> auth-prime-response;
+    /// Optional. List normalized auth reset-credit state.
+    command auth_reset_credits(request: auth-reset-credits-request) -> auth-reset-credits-response;
+    /// Optional. Consume one reset credit, reporting the outcome as typed data.
+    command auth_reset_credit_consume(request: auth-reset-credit-consume-request) -> auth-reset-credit-consume-response;
+    /// Optional. Normalize retained provider billing evidence offline, without credentials or
+    /// network.
+    command normalize_usage(original: session.original-usage) -> token-usage;
+}

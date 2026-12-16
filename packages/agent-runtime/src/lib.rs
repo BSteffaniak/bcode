@@ -445,7 +445,7 @@ pub enum AgentRuntimeEvent {
     /// Token usage snapshot.
     Usage(TokenUsage),
     /// Provider confirmed complete request-input context usage.
-    ExactRequestInputTokens(bcode_model::ExactRequestInputTokens),
+    ExactRequestInputTokens(u64),
     /// Provider reported actual request projection metadata.
     RequestProjection(ProviderRequestProjection),
     /// Provider compacted the active context while serving the turn.
@@ -3526,7 +3526,7 @@ fn aggregate_finished_usage(events: &[AgentRuntimeEvent]) -> Option<TokenUsage> 
             .iter()
             .flat_map(|usage| usage.details.iter().cloned())
             .collect(),
-        pricing_context: Box::default(),
+        pricing_context: bcode_model::ModelPricingContext::default(),
         reasoning_tokens: aggregate_complete_bucket(&usages, |usage| usage.reasoning_tokens),
     })
 }
@@ -4529,7 +4529,7 @@ fn model_turn_request(
     }
     Ok(ModelTurnRequest {
         context_lineage: None,
-        session_id: identity.session_id,
+        session_id: identity.session_id.into(),
         turn_id: identity.turn_id,
         model_id: request.model_id.clone(),
         provider_context: request.provider_context.clone(),
@@ -4575,7 +4575,7 @@ fn normalize_provider_event(
                 text_buffer.push_str(text);
             }
             Ok(EventDisposition::Continue(AgentRuntimeEvent::Output {
-                position,
+                position: bcode_session_models::TurnOutputPosition::new(position),
                 event,
             }))
         }
@@ -4616,7 +4616,9 @@ fn normalize_provider_event(
         ProviderTurnEvent::ContextCompacted { .. } => Ok(EventDisposition::Continue(
             AgentRuntimeEvent::ContextCompacted,
         )),
-        ProviderTurnEvent::ProviderMetadata { key, value } => {
+        ProviderTurnEvent::ProviderMetadata {
+            metadata: bcode_model::ProviderMetadata { key, value },
+        } => {
             if key == "provider_state" {
                 Ok(EventDisposition::PrivateMetadata)
             } else {
@@ -5583,8 +5585,8 @@ mod tests {
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
         }]);
@@ -6319,8 +6321,8 @@ mod tests {
                         provider_message: None,
                         failure: None,
                         request_id: None,
-                        diagnostic_context: Box::default(),
-                        sources: Box::default(),
+                        diagnostic_context: BTreeMap::new(),
+                        sources: Vec::new(),
                         retry: None,
                     },
                 }],
@@ -6443,8 +6445,8 @@ mod tests {
                         provider_message: None,
                         failure: None,
                         request_id: None,
-                        diagnostic_context: Box::default(),
-                        sources: Box::default(),
+                        diagnostic_context: BTreeMap::new(),
+                        sources: Vec::new(),
                         retry: None,
                     },
                 }],
@@ -8747,7 +8749,7 @@ mod tests {
         let sentinel = "encrypted-sentinel-do-not-expose";
         let provider = FakeProvider::new([
             ProviderTurnEvent::OriginalUsage {
-                original: Box::new(bcode_session_models::OriginalUsage {
+                original: bcode_session_models::OriginalUsage {
                     provider_id: "provider".into(),
                     api_shape: "responses".into(),
                     reports: vec![bcode_session_models::OriginalUsageReport {
@@ -8756,11 +8758,13 @@ mod tests {
                         confirmed: std::collections::BTreeMap::new(),
                     }],
                     ..Default::default()
-                }),
+                },
             },
             ProviderTurnEvent::ProviderMetadata {
-                key: "provider_state".to_owned(),
-                value: sentinel.to_owned(),
+                metadata: bcode_model::ProviderMetadata {
+                    key: "provider_state".to_owned(),
+                    value: sentinel.to_owned(),
+                },
             },
             ProviderTurnEvent::TurnFinished {
                 stop_reason: StopReason::EndTurn,
@@ -8825,8 +8829,10 @@ mod tests {
                 },
             },
             ProviderTurnEvent::ProviderMetadata {
-                key: "conversation".to_string(),
-                value: "reused".to_string(),
+                metadata: bcode_model::ProviderMetadata {
+                    key: "conversation".to_string(),
+                    value: "reused".to_string(),
+                },
             },
             ProviderTurnEvent::RetryScheduled {
                 message: "retrying".to_string(),
@@ -9065,8 +9071,8 @@ mod tests {
                                 provider_message: None,
                                 failure: None,
                                 request_id: None,
-                                diagnostic_context: Box::default(),
-                                sources: Box::default(),
+                                diagnostic_context: BTreeMap::new(),
+                                sources: Vec::new(),
                                 retry: None,
                             },
                         });

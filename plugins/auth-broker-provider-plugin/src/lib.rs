@@ -10,11 +10,12 @@ pub mod setup;
 
 use bcode_model::{self as model, host_operation as wire};
 use bcode_model_provider_runtime::ProviderRuntime;
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::{ServiceCancellation, prelude::*};
 use reqwest::{Client, Url};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     future::Future,
     sync::Mutex,
     task::Poll,
@@ -328,12 +329,6 @@ async fn unless_cancelled<F: Future>(
     })
     .await
 }
-/// Emit one provider turn event as an incremental service event.
-fn emit(context: &NativeServiceContext, event: &model::ProviderTurnEvent) {
-    if let Ok(payload) = serde_json::to_vec(event) {
-        context.events.emit(&payload);
-    }
-}
 fn tool_support() -> model::ModelFeatureSupport {
     let claim = || model::CapabilitySupport::supported(model::CapabilitySource::Configuration);
     model::ModelFeatureSupport {
@@ -361,16 +356,14 @@ fn capabilities() -> model::ProviderCapabilities {
     model::ProviderCapabilities {
         provider_id: PROVIDER.to_owned(),
         display_name: "Scoped normalized broker".to_owned(),
-        capabilities: [
+        capabilities: model::sorted_set([
             model::ProviderCapability::Streaming,
             model::ProviderCapability::Cancellation,
             model::ProviderCapability::Tools,
             model::ProviderCapability::ParallelToolCalls,
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         feature_support: tool_support(),
-        auth_schemes: BTreeSet::new(),
+        auth_schemes: Vec::new(),
         retry_rules: Vec::new(),
         metadata: BTreeMap::from([("scope".to_owned(), "broker_admitted_tools".to_owned())]),
     }
@@ -457,36 +450,7 @@ impl AuthBrokerProviderPlugin {
                 )
                 .map_err(|_| "broker_runtime_unavailable")?;
         }
-        if request.interface_id != model::MODEL_PROVIDER_INTERFACE_ID {
-            return Err("unsupported_interface");
-        }
-        match request.operation.as_str() {
-            model::OP_CAPABILITIES => Ok(json(&capabilities())),
-            model::OP_MODELS => {
-                let _: model::ModelListRequest =
-                    request.payload_json().map_err(|_| "invalid_request")?;
-                Ok(json(
-                    &serde_json::json!({"models": [{"model_id": "broker-scoped",
-                    "display_name": "Broker-admitted model", "is_default": true,
-                    "capabilities": ["streaming_text", "tool_calls", "parallel_tool_calls"],
-                    "feature_support": tool_support()}]}),
-                ))
-            }
-            model::OP_VALIDATE_CONFIG => {
-                let value: model::ValidateConfigRequest =
-                    request.payload_json().map_err(|_| "invalid_request")?;
-                Ok(json(&model::ValidateConfigResponse {
-                    valid: Broker::from_context(&value.provider_context).is_ok(),
-                    message: Some(
-                        "HTTPS scoped normalized broker; no subscription credentials".to_owned(),
-                    ),
-                    failures: Vec::new(),
-                    metadata: BTreeMap::new(),
-                }))
-            }
-            model::OP_RUN_TURN => self.run_turn(context),
-            _ => Err("unsupported_operation"),
-        }
+        Ok(model_provider_service::serve(self, context))
     }
 
     fn remote<T: DeserializeOwned + Send + 'static>(
@@ -524,38 +488,40 @@ impl AuthBrokerProviderPlugin {
     }
 
     /// Serve one complete turn over the invocation's push event stream.
-    fn run_turn(&self, context: &NativeServiceContext) -> Result<ServiceResponse, Failure> {
-        let value: model::ModelTurnRequest = context
-            .request
-            .payload_json()
-            .map_err(|_| "invalid_request")?;
+    fn broker_turn(
+        &self,
+        context: &NativeServiceContext,
+        value: &model::ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Result<model::RunTurnResponse, Failure> {
         if value.model_id != "broker-scoped" {
             return Err("broker_model_must_be_scoped");
         }
         let broker = Broker::from_context(&value.provider_context)?;
-        let body = serde_json::to_vec(&start_body(&value)?).map_err(|_| "invalid_request")?;
-        self.serve_turn(context, &value.turn_id, body, broker)
+        let body = serde_json::to_vec(&start_body(value)?).map_err(|_| "invalid_request")?;
+        self.serve_turn(context, events, &value.turn_id, body, broker)
     }
 
     /// Start a validated broker turn, stream its events, and release it as the call unwinds.
     fn serve_turn(
         &self,
         context: &NativeServiceContext,
+        events: TurnEvents<'_>,
         request_id: &str,
         body: Vec<u8>,
         broker: Broker,
-    ) -> Result<ServiceResponse, Failure> {
+    ) -> Result<model::RunTurnResponse, Failure> {
         let started = self.start(&context.cancellation, request_id, body, &broker);
         diagnostics::operation(diagnostics::Stage::Start, &started);
         let turn_id = started?;
-        let streamed = self.stream(context, &turn_id, &broker);
+        let streamed = self.stream(&context.cancellation, events, &turn_id, &broker);
         diagnostics::operation(diagnostics::Stage::Stream, &streamed);
         // Always release the broker turn, whatever ended the stream.
         let released = self.release(&turn_id, broker);
         match (streamed, released) {
-            (Ok(stop_reason), _) => Ok(json(&model::RunTurnResponse {
+            (Ok(stop_reason), _) => Ok(model::RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            })),
+            }),
             (Err(_), Err(cleanup)) => Err(cleanup),
             (Err(error), Ok(())) => Err(error),
         }
@@ -593,15 +559,16 @@ impl AuthBrokerProviderPlugin {
     /// event or invocation cancellation.
     fn stream(
         &self,
-        context: &NativeServiceContext,
+        cancellation: &ServiceCancellation,
+        events: TurnEvents<'_>,
         turn_id: &str,
         broker: &Broker,
     ) -> Result<model::StopReason, Failure> {
         let path = turn_path(turn_id, "poll")?;
         let mut cursor = 0;
         loop {
-            if context.cancellation.is_cancelled() {
-                return Ok(self.cancel(context, turn_id, broker));
+            if cancellation.is_cancelled() {
+                return Ok(self.cancel(events, turn_id, broker));
             }
             let body = serde_json::to_vec(&serde_json::json!({"after_sequence": cursor}))
                 .map_err(|_| "invalid_request")?;
@@ -609,23 +576,26 @@ impl AuthBrokerProviderPlugin {
                 broker.clone(),
                 path.clone(),
                 Some(body),
-                &context.cancellation,
+                cancellation,
             )?
             else {
-                return Ok(self.cancel(context, turn_id, broker));
+                return Ok(self.cancel(events, turn_id, broker));
             };
             let terminal = page.terminal;
-            let (next, events) = page_events(page, cursor)?;
+            let (next, page_events) = page_events(page, cursor)?;
             cursor = next;
-            if events.is_empty() {
+            if page_events.is_empty() {
                 if terminal {
                     return Err("broker_turn_incomplete");
                 }
-                let _cancelled = context.cancellation.wait_cancelled(POLL_INTERVAL);
+                let _cancelled = cancellation.wait_cancelled(POLL_INTERVAL);
                 continue;
             }
-            for event in events {
-                emit(context, &event);
+            for event in page_events {
+                // A stream the host ended is a cancelled invocation.
+                if events.emit(&event).is_err() {
+                    return Ok(self.cancel(events, turn_id, broker));
+                }
                 match event {
                     model::ProviderTurnEvent::TurnFinished { stop_reason } => {
                         return Ok(stop_reason);
@@ -640,16 +610,12 @@ impl AuthBrokerProviderPlugin {
     /// Ask the broker to cancel a turn the invocation abandoned, and end the stream cancelled.
     ///
     /// The acknowledgement is best effort: the caller's release still finishes the turn.
-    fn cancel(
-        &self,
-        context: &NativeServiceContext,
-        turn_id: &str,
-        broker: &Broker,
-    ) -> model::StopReason {
+    fn cancel(&self, events: TurnEvents<'_>, turn_id: &str, broker: &Broker) -> model::StopReason {
         let acknowledged = turn_path(turn_id, "cancel")
             .and_then(|path| self.remote::<model::AckResponse>(broker.clone(), path, None));
         diagnostics::operation(diagnostics::Stage::Cancel, &acknowledged);
-        emit(context, &model::ProviderTurnEvent::Cancelled);
+        // The stream may already have ended; the turn ends cancelled either way.
+        let _ended = events.emit(&model::ProviderTurnEvent::Cancelled);
         model::StopReason::Cancelled
     }
 
@@ -665,6 +631,68 @@ impl AuthBrokerProviderPlugin {
         state.turns.remove(turn_id);
         drop(state);
         Ok(())
+    }
+}
+
+impl ModelProvider for AuthBrokerProviderPlugin {
+    fn capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        _request: model::ProviderCapabilitiesRequest,
+    ) -> Answer<model::ProviderCapabilities> {
+        Ok(capabilities())
+    }
+
+    fn models(
+        &self,
+        _context: &NativeServiceContext,
+        _request: model::ModelListRequest,
+    ) -> Answer<model::ModelList> {
+        Ok(model::ModelList {
+            models: vec![model::ModelInfo {
+                model_id: "broker-scoped".to_owned(),
+                display_name: "Broker-admitted model".to_owned(),
+                is_default: true,
+                context_window: None,
+                max_output_tokens: None,
+                max_image_input_base64_bytes: None,
+                capabilities: model::sorted_set([
+                    model::ModelCapability::StreamingText,
+                    model::ModelCapability::ToolCalls,
+                    model::ModelCapability::ParallelToolCalls,
+                ]),
+                feature_support: tool_support(),
+                reasoning: None,
+                cache: model::ModelCacheInfo::default(),
+                metadata_source: None,
+                pricing: None,
+                api_surface: None,
+                visibility: model::ModelVisibility::Visible,
+            }],
+            catalog: model::ModelCatalogHints::default(),
+        })
+    }
+
+    fn validate_config(
+        &self,
+        _context: &NativeServiceContext,
+        request: model::ValidateConfigRequest,
+    ) -> Answer<model::ValidateConfigResponse> {
+        Ok(model::ValidateConfigResponse {
+            valid: Broker::from_context(&request.provider_context).is_ok(),
+            message: Some("HTTPS scoped normalized broker; no subscription credentials".to_owned()),
+            failures: Vec::new(),
+            metadata: BTreeMap::new(),
+        })
+    }
+
+    fn run_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: model::ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<model::RunTurnResponse> {
+        self.broker_turn(context, &request, events).map_err(failed)
     }
 }
 
@@ -948,8 +976,10 @@ mod tests {
             events: vec![wire::SequencedEvent {
                 sequence: 1,
                 event: model::ProviderTurnEvent::ProviderMetadata {
-                    key: "private".into(),
-                    value: "untrusted".into(),
+                    metadata: bcode_model::ProviderMetadata {
+                        key: "private".into(),
+                        value: "untrusted".into(),
+                    },
                 },
             }],
             next_sequence: 1,
@@ -1046,9 +1076,9 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "plugin_id": PROVIDER,
             "request": {
-                "interface_id": model::MODEL_PROVIDER_INTERFACE_ID,
-                "operation": model::OP_RUN_TURN,
-                "payload": serde_json::to_vec(request).expect("payload"),
+                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
+                "payload": bcode_model::run_turn_payload(request).expect("payload"),
             },
         }))
         .expect("context")
@@ -1074,7 +1104,7 @@ mod tests {
         let mut legacy = run_turn_context(&request);
         legacy.request.interface_id = "bcode.model-provider/v1".into();
         assert_eq!(error(&legacy), "unsupported_interface");
-        legacy.request.interface_id = model::MODEL_PROVIDER_INTERFACE_ID.into();
+        legacy.request.interface_id = bcode_model::contract::INTERFACE_ID.as_str().into();
         legacy.request.operation = "start_turn".into();
         assert_eq!(error(&legacy), "unsupported_operation");
         let state = plugin.state.lock().expect("state");

@@ -1,8 +1,12 @@
 # Model provider contract
 
 This document is the normative behavioral contract for the `model-provider/v1` plugin service.
-The Rust payload types and operation inventory live in `bcode_model`; the reusable deterministic
-harness lives in `bcode_model_provider_runtime`.
+The contract itself (operations, payload types, turn events and requirement levels) is declared in
+BPDL at `packages/model/bpdl/model-provider.bpdl` and generated into `bcode_model::contract`; the
+types the session also records (reasoning activity, original usage) are declared in
+`packages/session/models/bpdl/provider-output.bpdl`. Providers serve it through
+`bcode_plugin_sdk::model_provider_service`; the reusable deterministic harness lives in
+`bcode_model_provider_runtime`.
 
 A provider serves each turn as one push-streamed `run_turn` call. Semantic provider-round output
 uses `ProviderTurnEvent::Output` with stable `TurnOutputPosition` values across assistant text,
@@ -34,12 +38,20 @@ are not delivery, remote acceptance, mandatory-source compliance or quality evid
 
 ## Version and compatibility
 
-`model-provider/v1` (`bcode_model::MODEL_PROVIDER_INTERFACE_ID`) publishes the operation names,
-payload types, and requirement levels in `bcode_model::MODEL_PROVIDER_OPERATIONS`.
+`model-provider/v1` (`bcode_model::contract::INTERFACE_ID`) is identified by its generated contract
+identity: requests, responses and `run_turn` events cross as the generated checked typed-stable
+frames, and a peer built from another contract is refused before dispatch. Records and variants are
+`@strict`, so an unknown field or a missing required field is refused rather than ignored. Each
+operation's documentation in the BPDL states whether it is required, capability-gated or optional.
+
+Sets (capabilities, auth schemes, cache TTLs) cross as lists that must be sorted and unique, and
+request lineage and representation observations are bounded to `MAX_CONTEXT_LINEAGE_ENTRIES`
+entries. Decoding cannot express either, so both sides check decoded values with
+`bcode_model::ValidateContract` and refuse violations. A provider's model list leaves every model's
+`visibility` as `visible`: visibility is assigned by the host.
 
 Within the version:
 
-* providers must ignore unknown additive JSON fields when deserializing host requests;
 * hosts must tolerate unknown provider metadata keys and provider extension content;
 * a semantic or wire change that invalidates an existing conforming implementation requires a new
   interface version;
@@ -47,8 +59,8 @@ Within the version:
   `unsupported_operation` as a plugin service error;
 * optional operations may return `unsupported_operation`; required operations may not.
 
-A plugin service error means the operation could not enter its typed protocol, such as malformed
-JSON, unavailable routing, or an unsupported operation. A model/provider failure after
+A plugin service error means the operation could not enter its typed protocol, such as a malformed
+frame, unavailable routing, or an unsupported operation. A model/provider failure after
 `run_turn` starts is represented by normalized `ProviderTurnEvent::Error` followed by
 `TurnFinished(Error)`, not by failing the call with an opaque service error.
 
@@ -79,14 +91,14 @@ completion. The OpenAI adapter reports ordinary and archived coverage as
 unverified and project coverage as unsupported until evidence supports stronger
 claims.
 
-`list_history_page` accepts `bcode_model::history::ListHistoryPageRequest` and
+`list_history_page` accepts `bcode_model::ListHistoryPageRequest` and
 returns `ListHistoryPageResponse`. It applies the same version, explicit-profile,
 and cancellation rules. Entries are metadata-only, not imported/searchable
 content. Offsets require overlap and reconciliation; a short page does not prove
 complete ordinary/archive/project coverage. No lifetime history limit is implied
 by the per-request page budget.
 
-`load_history_snapshot` accepts `bcode_model::history::LoadHistorySnapshotRequest`
+`load_history_snapshot` accepts `bcode_model::LoadHistorySnapshotRequest`
 and returns `bcode_session_import::ImportableHistorySnapshot`. This optional
 operation is independent of generation turns and the one-shot import v1 interface.
 Providers without history support return `unsupported_operation`.
@@ -106,7 +118,7 @@ callers must establish account identity and use the owning session boundary.
 
 The current adapter returns safe `history_*` service errors for retrieval failures.
 A `history_rate_limited` error may carry a JSON
-`bcode_model::history::HistoryRateLimitDetails` payload (version 1), preserving
+`bcode_model::HistoryRateLimitDetails` payload (version 1), preserving
 `retry_after_seconds` without parsing error messages. The service error remains
 authoritative; its payload must never be interpreted as successful content.
 Missing delay or unsupported metadata version requires normal scheduler backoff,
@@ -130,8 +142,8 @@ completion race.
 
 Context compaction and native web search are required only when their corresponding provider
 capability is advertised. Verification and provider-auth usage/reset operations are optional
-extensions. The complete machine-readable classification is
-`bcode_model::MODEL_PROVIDER_OPERATIONS`.
+extensions, as is remote history retrieval. The requirement level of every operation is stated
+with it in `packages/model/bpdl/model-provider.bpdl`.
 
 ## Model request target resolution
 
@@ -191,9 +203,10 @@ migrated. New provider implementations should emit structured reasoning activiti
 
 ## Turn lifecycle
 
-`run_turn` serves one turn inside a single streaming call. The provider pushes each event as it
-produces it and returns `RunTurnResponse` when the turn reaches its terminal state; the turn's state
-lives only as long as the call.
+`run_turn` serves one turn inside a single streaming call (`emits provider-turn-event` in the
+BPDL). The provider pushes each event as it produces it and returns `RunTurnResponse` when the turn
+reaches its terminal state; the turn's state lives only as long as the call. An emit that fails
+means the stream ended (cancellation, or a consumer that went away), so the provider stops the turn.
 
 The event protocol is ordered:
 

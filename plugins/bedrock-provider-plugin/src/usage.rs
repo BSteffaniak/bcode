@@ -97,8 +97,7 @@ impl MessagesTotals {
             cached_input_tokens,
             cache_write_input_tokens,
             cache_ttl_seconds,
-        )
-        .into_vec();
+        );
         // A single request can write both short- and long-lived cache entries.
         let writes = if let Some(creation) = usage.get("cache_creation") {
             [
@@ -138,14 +137,14 @@ impl MessagesTotals {
             output_tokens,
             cached_input_tokens,
             cache_write_input_tokens,
-            details: details.into_boxed_slice(),
-            pricing_context: Box::new(bcode_model::ModelPricingContext {
+            details,
+            pricing_context: bcode_model::ModelPricingContext {
                 service_tier: Some("standard".to_string()),
                 invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                 request_input_tokens: input_tokens.map(u64::from),
                 billing_scope: self.billing_scope.clone(),
                 cache_ttl_seconds,
-            }),
+            },
             ..TokenUsage::default()
         });
     }
@@ -218,12 +217,12 @@ impl UsageDecoder for ConverseUsage {
             cached_input_tokens: cached,
             cache_write_input_tokens: written,
             details: converse_pricing_details(ordinary, output, cached, written),
-            pricing_context: Box::new(bcode_model::ModelPricingContext {
+            pricing_context: bcode_model::ModelPricingContext {
                 service_tier: Some("standard".into()),
                 invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
                 request_input_tokens: input.map(u64::from),
                 ..Default::default()
-            }),
+            },
             ..Default::default()
         })
     }

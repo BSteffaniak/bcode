@@ -57,8 +57,8 @@ impl PromptCacheSimulatorProfile {
             PromptCacheMechanism::AutomaticPrefix => ModelCacheCapability::AutomaticPrefixCache,
         });
         ModelCacheInfo {
-            capabilities,
-            ttl_seconds: self.ttl_seconds.clone(),
+            capabilities: bcode_model::sorted_set(capabilities),
+            ttl_seconds: bcode_model::sorted_set(self.ttl_seconds.iter().copied()),
             min_prefix_tokens: Some(self.min_prefix_tokens),
         }
     }
@@ -164,13 +164,13 @@ impl PromptCacheSimulator {
             context_representation: None,
             provider: Some(profile.provider_id.clone()),
             api_shape: Some(profile.api_shape.clone()),
-            message_count: Some(request.messages.len()),
-            original_message_count: Some(request.messages.len()),
-            sent_message_count: Some(request.messages.len()),
+            message_count: u64::try_from(request.messages.len()).ok(),
+            original_message_count: u64::try_from(request.messages.len()).ok(),
+            sent_message_count: u64::try_from(request.messages.len()).ok(),
             omitted_message_count: Some(0),
-            cache_point_count: Some(points.requested),
-            emitted_cache_point_count: Some(points.emitted),
-            dropped_cache_point_count: Some(points.dropped),
+            cache_point_count: u64::try_from(points.requested).ok(),
+            emitted_cache_point_count: u64::try_from(points.emitted).ok(),
+            dropped_cache_point_count: u64::try_from(points.dropped).ok(),
             ..ProviderRequestProjection::default()
         };
         SimulatedCacheRound { usage, projection }
@@ -303,14 +303,14 @@ fn simulated_usage(profile: &PromptCacheSimulatorProfile, tokens: &SimulatedToke
         total_tokens: Some(input_tokens.saturating_add(tokens.output)),
         cached_input_tokens: Some(cached_input_tokens),
         cache_write_input_tokens,
-        details: details.into_boxed_slice(),
-        pricing_context: Box::new(ModelPricingContext {
+        details,
+        pricing_context: ModelPricingContext {
             request_input_tokens: Some(tokens.total_input),
             cache_ttl_seconds: tokens
                 .ttl
                 .filter(|_| reported_writes || cached_input_tokens > 0),
             ..ModelPricingContext::default()
-        }),
+        },
         reasoning_tokens: None,
     }
 }
@@ -423,8 +423,8 @@ fn unsupported(code: &str, message: &str) -> ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -453,7 +453,7 @@ mod tests {
         let session_id = bcode_session_models::SessionId::new();
         ModelTurnRequest {
             context_lineage: None,
-            session_id,
+            session_id: session_id.into(),
             turn_id: "t".into(),
             model_id: "sim".into(),
             provider_context: bcode_model::ProviderRequestContext::default(),
@@ -476,7 +476,7 @@ mod tests {
             mode: PromptCacheMode::Auto,
             key: Some("k".into()),
             ttl_seconds: Some(3_600),
-            supported_ttl_seconds: BTreeSet::from([300, 3_600]),
+            supported_ttl_seconds: bcode_model::sorted_set([300, 3_600]),
             cache_system_prompt: true,
             cache_tools: true,
         }

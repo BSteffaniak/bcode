@@ -11,7 +11,6 @@ use bcode_model::{
     ModelList, ModelTurnRequest, ProviderCapabilities, ProviderCapability, StructuredOutputMode,
     ToolChoiceMode,
 };
-use std::collections::BTreeSet;
 
 // Exercises real SSH recipients, which the deterministic custody backend rejects.
 #[cfg(all(unix, not(feature = "custody-simulation")))]
@@ -522,12 +521,12 @@ fn provider_registry_negotiates_parallel_only_when_provider_and_model_support_it
     let capabilities = ProviderCapabilities {
         provider_id: "example.provider".to_owned(),
         display_name: "Example".to_owned(),
-        capabilities: BTreeSet::from([
+        capabilities: bcode_model::sorted_set([
             ProviderCapability::Tools,
             ProviderCapability::ParallelToolCalls,
         ]),
         feature_support: feature_support.clone(),
-        auth_schemes: BTreeSet::new(),
+        auth_schemes: Vec::new(),
         retry_rules: Vec::new(),
         metadata: Default::default(),
     };
@@ -539,7 +538,7 @@ fn provider_registry_negotiates_parallel_only_when_provider_and_model_support_it
         max_output_tokens: None,
         max_image_input_base64_bytes: None,
         api_surface: None,
-        capabilities: BTreeSet::from([
+        capabilities: bcode_model::sorted_set([
             ModelCapability::ToolCalls,
             ModelCapability::ParallelToolCalls,
         ]),
@@ -622,7 +621,7 @@ fn selection_report_combines_registration_and_model_discovery_provenance() {
                     max_output_tokens: None,
                     max_image_input_base64_bytes: None,
                     api_surface: None,
-                    capabilities: BTreeSet::new(),
+                    capabilities: Vec::new(),
                     feature_support: ModelFeatureSupport::default(),
                     reasoning: None,
                     cache: Default::default(),
@@ -689,9 +688,9 @@ async fn registry_agents_fail_closed_for_untrusted_structured_output_capabilitie
     let provider_capabilities = |feature_support| ProviderCapabilities {
         provider_id: "example.provider".to_string(),
         display_name: "Example".to_string(),
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         feature_support,
-        auth_schemes: BTreeSet::new(),
+        auth_schemes: Vec::new(),
         retry_rules: Vec::new(),
         metadata: Default::default(),
     };
@@ -703,7 +702,7 @@ async fn registry_agents_fail_closed_for_untrusted_structured_output_capabilitie
         max_output_tokens: None,
         max_image_input_base64_bytes: None,
         api_surface: None,
-        capabilities: BTreeSet::new(),
+        capabilities: Vec::new(),
         feature_support,
         reasoning: None,
         cache: Default::default(),

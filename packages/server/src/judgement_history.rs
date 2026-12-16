@@ -280,7 +280,7 @@ mod tests {
             super::super::context_lineage::final_lineage(&shifted, &lineage).unwrap();
         assert_eq!(
             final_lineage.entries,
-            [] as [bcode_model::lineage::ContextLineageEntry; 0]
+            [] as [bcode_model::ContextLineageEntry; 0]
         );
         assert_eq!(final_lineage.omitted, 1);
         messages[0].content = vec![ContentBlock::Text {
@@ -290,7 +290,7 @@ mod tests {
             super::super::context_lineage::final_lineage(&messages, &lineage).unwrap();
         assert_eq!(
             final_lineage.entries,
-            [] as [bcode_model::lineage::ContextLineageEntry; 0]
+            [] as [bcode_model::ContextLineageEntry; 0]
         );
         assert_eq!(final_lineage.omitted, 1);
     }

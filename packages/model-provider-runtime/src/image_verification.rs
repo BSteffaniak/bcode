@@ -267,7 +267,7 @@ pub fn run_image_verification<I: BlockingModelProviderInvoker>(
     request.conversation_reuse = ConversationReuseHints {
         mode: ConversationReuseMode::Auto,
         previous_provider_response_id: Some(response_id),
-        new_messages_start_index: Some(request.messages.len() - 1),
+        new_messages_start_index: u64::try_from(request.messages.len() - 1).ok(),
         ..ConversationReuseHints::default()
     };
     let continuation = execute(
@@ -290,7 +290,7 @@ pub fn run_image_verification<I: BlockingModelProviderInvoker>(
     Ok(report)
 }
 
-fn image_source_supported(
+const fn image_source_supported(
     provider: &ProviderCapabilities,
     options: &ImageVerificationOptions,
 ) -> bool {
@@ -409,16 +409,17 @@ fn discover_image_provider<I: BlockingModelProviderInvoker>(
     invoker: &mut I,
     options: &ImageVerificationOptions,
 ) -> Result<ProviderCapabilities, String> {
-    invoker
-        .invoke_json(
-            options.provider_plugin_id.as_deref(),
-            bcode_model::OP_CAPABILITIES,
-            &ProviderCapabilitiesRequest {
+    crate::invoke_endpoint::<bcode_model::contract::client::CapabilitiesEndpoint, I>(
+        invoker,
+        options.provider_plugin_id.as_deref(),
+        &bcode_model::contract::client::CapabilitiesRequest {
+            request: ProviderCapabilitiesRequest {
                 provider_context: options.provider_context.clone(),
                 selected_model_id: Some(options.model.model_id.clone()),
             },
-        )
-        .map_err(|_| "image verification capability discovery failed".to_string())
+        },
+    )
+    .map_err(|_| "image verification capability discovery failed".to_string())
 }
 
 fn validate_options(options: &ImageVerificationOptions) -> Result<(), String> {
@@ -519,7 +520,7 @@ fn base_request(options: &ImageVerificationOptions) -> ModelTurnRequest {
     let session_id = bcode_session_models::SessionId::new();
     ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id: format!("verify-images-{session_id}"),
         model_id: options.model.model_id.clone(),
         provider_context: options.provider_context.clone(),
@@ -646,7 +647,9 @@ impl Collector {
             ProviderTurnEvent::RequestProjection { projection } => {
                 self.projections.push(projection.clone());
             }
-            ProviderTurnEvent::ProviderMetadata { key, value } if key == "provider_response_id" => {
+            ProviderTurnEvent::ProviderMetadata {
+                metadata: bcode_model::ProviderMetadata { key, value },
+            } if key == "provider_response_id" => {
                 if value.len() > MAX_TEXT_BYTES {
                     return Err("image verification metadata limit exceeded");
                 }
@@ -833,17 +836,19 @@ mod tests {
                         context_representation: None,
                         serialized_body_bytes: Some(if continued { 100 } else { 1000 }),
                         used_previous_response_id: continued,
-                        original_message_count: Some(request.messages.len()),
-                        sent_message_count: Some(if continued {
+                        original_message_count: u64::try_from(request.messages.len()).ok(),
+                        sent_message_count: u64::try_from(if continued {
                             1
                         } else {
                             request.messages.len()
-                        }),
-                        omitted_message_count: Some(if continued {
+                        })
+                        .ok(),
+                        omitted_message_count: u64::try_from(if continued {
                             request.messages.len() - 1
                         } else {
                             0
-                        }),
+                        })
+                        .ok(),
                         ..Default::default()
                     },
                 },
@@ -858,8 +863,10 @@ mod tests {
                     },
                 },
                 ProviderTurnEvent::ProviderMetadata {
-                    key: "provider_response_id".to_string(),
-                    value: "private-response".to_string(),
+                    metadata: bcode_model::ProviderMetadata {
+                        key: "provider_response_id".to_string(),
+                        value: "private-response".to_string(),
+                    },
                 },
                 ProviderTurnEvent::TurnFinished {
                     stop_reason: StopReason::EndTurn,
@@ -894,23 +901,31 @@ mod tests {
             Ok(bcode_model::RunTurnResponse { stop_reason: None })
         }
 
-        fn invoke_json<Q: Serialize, R: serde::de::DeserializeOwned>(
+        fn invoke(
             &mut self,
             _: Option<&str>,
-            operation: &'static str,
-            _: &Q,
-        ) -> Result<R, String> {
-            let value = match operation {
-                bcode_model::OP_CAPABILITIES => serde_json::json!({
-                    "provider_id": "probe", "display_name": "Probe", "capabilities": [],
-                    "feature_support": {"media_input": {
-                        "user_image": bcode_model::CapabilitySupport::supported(bcode_model::CapabilitySource::BundledCatalog),
-                        "tool_result_image": self.tool_images
-                    }}
-                }),
-                _ => return Err("unexpected operation".to_string()),
-            };
-            serde_json::from_value(value).map_err(|error| error.to_string())
+            request: bcode_plugin_sdk::ServiceRequest,
+        ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
+            use bcode_model::contract::client::CapabilitiesEndpoint;
+            if request.operation != bcode_model::contract::OP_CAPABILITIES.as_str() {
+                return Err("unexpected operation".to_string());
+            }
+            let mut feature_support = bcode_model::ModelFeatureSupport::default();
+            feature_support.media_input.user_image = bcode_model::CapabilitySupport::supported(
+                bcode_model::CapabilitySource::BundledCatalog,
+            );
+            feature_support.media_input.tool_result_image = self.tool_images.clone();
+            Ok(bcode_plugin_sdk::endpoint_response::<CapabilitiesEndpoint>(
+                &ProviderCapabilities {
+                    provider_id: "probe".to_string(),
+                    display_name: "Probe".to_string(),
+                    capabilities: Vec::new(),
+                    feature_support,
+                    auth_schemes: Vec::new(),
+                    retry_rules: Vec::new(),
+                    metadata: std::collections::BTreeMap::new(),
+                },
+            ))
         }
     }
 

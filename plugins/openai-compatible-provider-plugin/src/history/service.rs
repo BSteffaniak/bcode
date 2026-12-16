@@ -1,49 +1,54 @@
 //! Provider-owned bounded history operation; no persistence or profile fallback.
-use bcode_model::history::LoadHistorySnapshotRequest;
-use bcode_plugin_sdk::{NativeServiceContext, ServiceResponse};
+use bcode_model::{
+    HistoryCapabilities, HistoryCapabilitiesRequest, HistoryPageEntry, HistoryScopeSupport,
+    ListHistoryPageRequest, ListHistoryPageResponse, LoadHistorySnapshotRequest,
+};
+use bcode_plugin_sdk::model_provider_service::Answer;
+use bcode_plugin_sdk::{ServiceCancellation, ServiceResponse};
+use bcode_session_import::ImportableHistorySnapshot;
 
-pub fn capabilities(context: &NativeServiceContext) -> ServiceResponse {
-    use bcode_model::history::{
-        HistoryCapabilities, HistoryCapabilitiesRequest, HistoryScopeSupport,
-    };
-    let Ok(request) = context.request.payload_json::<HistoryCapabilitiesRequest>() else {
-        return ServiceResponse::error("history_invalid_request", "invalid history request");
-    };
+fn unsupported_version() -> ServiceResponse {
+    ServiceResponse::error(
+        "history_unsupported_version",
+        "unsupported history request version",
+    )
+}
+
+pub fn capabilities(
+    request: &HistoryCapabilitiesRequest,
+    cancellation: &ServiceCancellation,
+) -> Answer<HistoryCapabilities> {
     if request.schema_version != 1 {
-        return ServiceResponse::error(
-            "history_unsupported_version",
-            "unsupported history request version",
-        );
+        return Err(unsupported_version());
     }
-    if context.cancellation.is_cancelled() {
-        return ServiceResponse::error("history_cancelled", "history retrieval cancelled");
+    if cancellation.is_cancelled() {
+        return Err(ServiceResponse::error(
+            "history_cancelled",
+            "history retrieval cancelled",
+        ));
     }
-    crate::json_response(&HistoryCapabilities {
+    Ok(HistoryCapabilities {
         schema_version: 1,
-        auth_schemes: ["chatgpt".to_owned()].into(),
+        auth_schemes: vec!["chatgpt".to_owned()],
         ordinary: HistoryScopeSupport::Unverified,
         archived: HistoryScopeSupport::Unverified,
         projects: HistoryScopeSupport::Unsupported,
     })
 }
 
-pub async fn list(context: NativeServiceContext) -> ServiceResponse {
-    use bcode_model::history::{HistoryPageEntry, ListHistoryPageRequest, ListHistoryPageResponse};
-    let Ok(request) = context.request.payload_json::<ListHistoryPageRequest>() else {
-        return ServiceResponse::error("history_invalid_request", "invalid history request");
-    };
+pub async fn list(
+    request: ListHistoryPageRequest,
+    cancellation: ServiceCancellation,
+) -> Answer<ListHistoryPageResponse> {
     if request.schema_version != 1 {
-        return ServiceResponse::error(
-            "history_unsupported_version",
-            "unsupported history request version",
-        );
+        return Err(unsupported_version());
     }
-    let auth = match explicit_auth(&request.provider_context) {
-        Ok(auth) => auth,
-        Err(response) => return response,
-    };
+    let auth = explicit_auth(&request.provider_context)?;
     let Ok(client) = super::client::HistoryClient::new(16 * 1024 * 1024) else {
-        return ServiceResponse::error("history_client_unavailable", "history client unavailable");
+        return Err(ServiceResponse::error(
+            "history_client_unavailable",
+            "history client unavailable",
+        ));
     };
     match client
         .list_for_auth(
@@ -51,11 +56,11 @@ pub async fn list(context: NativeServiceContext) -> ServiceResponse {
             request.offset,
             request.limit,
             request.archived,
-            &context.cancellation,
+            &cancellation,
         )
         .await
     {
-        Ok(page) => crate::json_response(&ListHistoryPageResponse {
+        Ok(page) => Ok(ListHistoryPageResponse {
             schema_version: 1,
             entries: page
                 .items
@@ -68,7 +73,7 @@ pub async fn list(context: NativeServiceContext) -> ServiceResponse {
                 .collect(),
             next_offset: page.next_offset,
         }),
-        Err(error) => access_error(error),
+        Err(error) => Err(access_error(error)),
     }
 }
 
@@ -97,42 +102,39 @@ fn explicit_auth(
     Ok(auth)
 }
 
-pub async fn load(context: NativeServiceContext) -> ServiceResponse {
-    let Ok(request) = context.request.payload_json::<LoadHistorySnapshotRequest>() else {
-        return ServiceResponse::error("history_invalid_request", "invalid history request");
-    };
+pub async fn load(
+    request: LoadHistorySnapshotRequest,
+    cancellation: ServiceCancellation,
+) -> Answer<ImportableHistorySnapshot> {
     if request.schema_version != 1 {
-        return ServiceResponse::error(
-            "history_unsupported_version",
-            "unsupported history request version",
-        );
+        return Err(unsupported_version());
     }
-    let auth = match explicit_auth(&request.provider_context) {
-        Ok(auth) => auth,
-        Err(response) => return response,
-    };
+    let auth = explicit_auth(&request.provider_context)?;
     let Ok(client) = super::client::HistoryClient::new(16 * 1024 * 1024) else {
-        return ServiceResponse::error("history_client_unavailable", "history client unavailable");
+        return Err(ServiceResponse::error(
+            "history_client_unavailable",
+            "history client unavailable",
+        ));
     };
     match client
         .conversation_branch_for_auth(
             auth,
             &request.conversation_id,
             request.selected_node.as_deref(),
-            &context.cancellation,
+            &cancellation,
         )
         .await
     {
         Ok(snapshot) => {
             let Ok(revision_id) = snapshot.revision_id() else {
-                return ServiceResponse::error(
+                return Err(ServiceResponse::error(
                     "history_revision_failed",
                     "history revision could not be encoded",
-                );
+                ));
             };
-            crate::json_response(&snapshot.import_snapshot(revision_id))
+            Ok(snapshot.import_snapshot(revision_id))
         }
-        Err(error) => access_error(error),
+        Err(error) => Err(access_error(error)),
     }
 }
 
@@ -194,7 +196,7 @@ fn access_error(error: super::client::HistoryAccessError) -> ServiceResponse {
         retry_after_seconds,
     } = error
     {
-        let details = bcode_model::history::HistoryRateLimitDetails {
+        let details = bcode_model::HistoryRateLimitDetails {
             schema_version: 1,
             retry_after_seconds,
         };
@@ -316,7 +318,7 @@ mod tests {
                 retry_after_seconds,
             } = failure
             {
-                let details: bcode_model::history::HistoryRateLimitDetails =
+                let details: bcode_model::HistoryRateLimitDetails =
                     serde_json::from_slice(&response.payload).unwrap();
                 assert_eq!(details.schema_version, 1);
                 assert_eq!(details.retry_after_seconds, retry_after_seconds);

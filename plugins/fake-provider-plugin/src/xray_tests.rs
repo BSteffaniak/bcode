@@ -3,21 +3,26 @@ use super::*;
 use bcode_xray::{XRAY_SCHEMA_VERSION, XrayCorrelation, XrayHub, XrayObserveRequest};
 
 fn fixture_context() -> NativeServiceContext {
+    extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
     let request: ModelTurnRequest = serde_json::from_value(serde_json::json!({
         "session_id": "00000000-0000-0000-0000-000000000000",
         "turn_id": "xray-fixture-turn", "model_id": "fake-echo",
         "messages": [{"role":"user", "content":[{"type":"text", "text":"xray deterministic fixture"}]}],
         "provider_context": {"settings":{"api_key":"fixture-credential-never-capture"}}
     })).unwrap();
-    serde_json::from_value(serde_json::json!({
+    let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
         "plugin_id": "bcode.fake-provider",
         "request": {
-            "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-            "operation": OP_RUN_TURN,
-            "payload": serde_json::to_vec(&request).unwrap()
+            "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+            "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
+            "payload": bcode_model::run_turn_payload(&request).unwrap()
         }
     }))
-    .unwrap()
+    .unwrap();
+    // The turn streams its events; a context without a consumer ends the turn at its first event.
+    context.events =
+        bcode_plugin_sdk::ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
+    context
 }
 
 fn observe(hub: &XrayHub, session: &str, deep: bool) -> bcode_xray::XrayObservation {
@@ -157,10 +162,8 @@ async fn shallow_outcomes_exclude_arbitrary_error_and_protected_metadata() {
             let mut error = fake_persist_error("private-message");
             error.category = ProviderErrorCategory::Network;
             error.provider_message = Some("private-provider-message".into());
-            error.diagnostic_context = Box::new(BTreeMap::from([(
-                "private-key".into(),
-                "private-value".into(),
-            )]));
+            error.diagnostic_context =
+                BTreeMap::from([("private-key".into(), "private-value".into())]);
             diagnostics::event(&ProviderTurnEvent::Error { error });
             diagnostics::event(&ProviderTurnEvent::Cancelled);
             diagnostics::event(&ProviderTurnEvent::Usage {

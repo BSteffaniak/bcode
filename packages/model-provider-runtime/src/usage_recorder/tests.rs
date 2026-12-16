@@ -59,12 +59,12 @@ fn exact_evidence_and_normalized_usage_publish_once_in_order() {
     assert!(normalize_registered_usage("foreign", &[&Decoder], original).is_err());
     let mut received = None;
     assert!(
-        super::super::receive_original_usage("foreign", &mut received, (**original).clone())
+        super::super::receive_original_usage("foreign", &mut received, (*original).clone())
             .is_err()
     );
     assert!(received.is_none());
-    super::super::receive_original_usage("provider", &mut received, (**original).clone()).unwrap();
-    assert_eq!(received.as_ref(), Some(original.as_ref()));
+    super::super::receive_original_usage("provider", &mut received, (*original).clone()).unwrap();
+    assert_eq!(received.as_ref(), Some(original));
 }
 
 #[test]

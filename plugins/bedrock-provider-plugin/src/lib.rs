@@ -34,9 +34,8 @@ use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::{Document, Number};
 use base64::Engine as _;
 use bcode_model::{
-    ContentBlock, MODEL_PROVIDER_INTERFACE_ID, MessageRole, ModelCapability, ModelCatalogHints,
-    ModelInfo, ModelList, ModelListRequest, ModelMessage, ModelTurnRequest, OP_CAPABILITIES,
-    OP_MODELS, OP_RUN_TURN, OP_VALIDATE_CONFIG, ProviderCapabilities, ProviderCapability,
+    ContentBlock, MessageRole, ModelCapability, ModelCatalogHints, ModelInfo, ModelList,
+    ModelListRequest, ModelMessage, ModelTurnRequest, ProviderCapabilities, ProviderCapability,
     ProviderError, ProviderErrorCategory, ProviderErrorSource, ProviderRequestContext,
     ProviderRequestProjection, ProviderTurnEvent, RunTurnResponse, StopReason, ToolCall,
     ToolChoice, ToolDefinition, ValidateConfigResponse,
@@ -46,6 +45,8 @@ use bcode_model_provider_runtime::{
     StreamOutcome, StructuredOutputWireEncoding, SyntheticStructuredOutput, TurnState, TurnStore,
     provider_error, retry_hint_from_body, sanitize_provider_diagnostic,
 };
+use bcode_plugin_sdk::ServiceCancellation;
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -255,41 +256,7 @@ impl BedrockProviderPlugin {
     }
 
     fn invoke_provider_service(&self, context: &NativeServiceContext) -> ServiceResponse {
-        if context.request.interface_id != MODEL_PROVIDER_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported model provider service interface",
-            );
-        }
-        match context.request.operation.as_str() {
-            OP_CAPABILITIES => Self::capabilities_response(&context.request),
-            bcode_model::OP_NORMALIZE_USAGE => {
-                bcode_model_provider_runtime::normalize_usage_service(
-                    PROVIDER_ID,
-                    usage_decoders(),
-                    &context.request,
-                )
-            }
-            OP_MODELS => self.models_response(&context.request),
-            OP_VALIDATE_CONFIG => self.validate_config_response(&context.request),
-            OP_RUN_TURN => self.run_turn(context),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported model provider operation",
-            ),
-        }
-    }
-
-    fn capabilities_response(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::ProviderCapabilitiesRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        json_response(&capabilities_for_context(&request.provider_context))
-    }
-
-    fn models_response(&self, request: &ServiceRequest) -> ServiceResponse {
-        json_response(&self.models(&model_list_request(request)))
+        model_provider_service::serve(self, context)
     }
 
     /// Serve one complete turn over a push event stream.
@@ -297,11 +264,12 @@ impl BedrockProviderPlugin {
     /// Starts the turn executor, then forwards produced events to the host emitter until the turn
     /// reaches a terminal event. Host cancellation is observed through `context.cancellation`, and
     /// the turn is finished as this call unwinds.
-    fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = match context.request.payload_json::<ModelTurnRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
+    fn serve_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> RunTurnResponse {
         let (provider_turn_id, turn) = self
             .turns
             .lock()
@@ -326,10 +294,57 @@ impl BedrockProviderPlugin {
         }
         self.start_turn_executor(request, &turn);
 
-        let outcome = stream_turn_events(&turn, context);
+        let outcome = stream_turn_events(&turn, &context.cancellation, events);
 
         drop(cleanup);
         outcome
+    }
+}
+
+impl ModelProvider for BedrockProviderPlugin {
+    fn capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::ProviderCapabilitiesRequest,
+    ) -> Answer<ProviderCapabilities> {
+        Ok(capabilities_for_context(&request.provider_context))
+    }
+
+    fn models(
+        &self,
+        _context: &NativeServiceContext,
+        request: ModelListRequest,
+    ) -> Answer<ModelList> {
+        Ok(Self::models(self, &request))
+    }
+
+    fn validate_config(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::ValidateConfigRequest,
+    ) -> Answer<ValidateConfigResponse> {
+        Ok(Self::validate_config(self, &request.provider_context))
+    }
+
+    fn run_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<RunTurnResponse> {
+        Ok(self.serve_turn(context, request, events))
+    }
+
+    fn normalize_usage(
+        &self,
+        _context: &NativeServiceContext,
+        original: bcode_model::OriginalUsage,
+    ) -> Answer<bcode_model::TokenUsage> {
+        bcode_model_provider_runtime::normalize_usage_service(
+            PROVIDER_ID,
+            usage_decoders(),
+            &original,
+        )
     }
 }
 
@@ -361,28 +376,36 @@ const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 ///
 /// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
 /// cancellation handle rather than a separate cancel operation.
-fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> ServiceResponse {
+fn stream_turn_events(
+    turn: &TurnState,
+    cancellation: &ServiceCancellation,
+    events: TurnEvents<'_>,
+) -> RunTurnResponse {
     let mut positions = ProviderOutputPositionAllocator::default();
     loop {
-        if context.cancellation.is_cancelled() {
+        if cancellation.is_cancelled() {
             turn.cancel();
             let stop_reason = forward_turn_events(turn, &mut positions, |event| {
-                emit_provider_turn_event(context, event);
+                emit_provider_turn_event(events, event)
             })
             .unwrap_or(StopReason::Cancelled);
-            return json_response(&RunTurnResponse {
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
         let terminal = forward_turn_events(turn, &mut positions, |event| {
-            emit_provider_turn_event(context, event);
+            emit_provider_turn_event(events, event)
         });
         if let Some(stop_reason) = terminal {
-            return json_response(&RunTurnResponse {
+            if stop_reason == StopReason::Cancelled {
+                // A stream the host ended stops the request too.
+                turn.cancel();
+            }
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
-        let _cancelled = context.cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
+        let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
     }
 }
 
@@ -390,12 +413,15 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
 fn forward_turn_events(
     turn: &TurnState,
     positions: &mut ProviderOutputPositionAllocator,
-    mut emit: impl FnMut(&ProviderTurnEvent),
+    mut emit: impl FnMut(&ProviderTurnEvent) -> Result<(), String>,
 ) -> Option<StopReason> {
     let mut terminal = None;
     for event in turn.drain() {
         let event = positions.position(event);
-        emit(&event);
+        // A stream the host ended (cancellation or a consumer that went away) ends the turn.
+        if emit(&event).is_err() {
+            return Some(StopReason::Cancelled);
+        }
         match event {
             ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
             ProviderTurnEvent::Cancelled => terminal = Some(StopReason::Cancelled),
@@ -406,13 +432,14 @@ fn forward_turn_events(
 }
 
 /// Emit one provider turn event as an incremental service event.
-fn emit_provider_turn_event(context: &NativeServiceContext, event: &ProviderTurnEvent) {
+fn emit_provider_turn_event(
+    events: TurnEvents<'_>,
+    event: &ProviderTurnEvent,
+) -> Result<(), String> {
     if matches!(event, ProviderTurnEvent::Usage { .. }) {
         diagnostics::event(event);
     }
-    if let Ok(payload) = serde_json::to_vec(event) {
-        context.events.emit(&payload);
-    }
+    events.emit(event)
 }
 
 async fn stream_bedrock_turn(
@@ -611,7 +638,10 @@ fn validate_bedrock_cache_ttl(
     if ttl_values.is_empty() {
         return Ok(());
     }
-    if !ttl_values.is_subset(&request.prompt_cache.supported_ttl_seconds) {
+    if !ttl_values
+        .iter()
+        .all(|ttl| request.prompt_cache.supported_ttl_seconds.contains(ttl))
+    {
         return Err(provider_error(
             "bedrock_cache_ttl_unsupported",
             ProviderErrorCategory::UnsupportedFeature,
@@ -1450,7 +1480,7 @@ fn process_mantle_openai_line<'a>(
         && let Some(tokens) = usage.input_tokens
     {
         sink.push(ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
+            tokens: u64::from(tokens),
         });
     }
     let event = match responses::classify_responses_stream_line(line)? {
@@ -1784,8 +1814,8 @@ async fn mantle_status_error(response: reqwest::Response) -> ProviderError {
         _ => ProviderErrorCategory::ProviderInternal,
     };
     let mut error = provider_error("bedrock_mantle_http_error", category, message);
-    error.request_id = request_id.map(String::into_boxed_str);
-    error.retry = retry_hint_from_body(&body).map(Box::new);
+    error.request_id = request_id;
+    error.retry = retry_hint_from_body(&body);
     error
 }
 
@@ -2705,9 +2735,7 @@ impl AnthropicMessagesAccumulator {
             .ok()
             .and_then(|usage| usage.pricing_context.request_input_tokens)
         {
-            turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-                tokens: bcode_model::ExactRequestInputTokens::new(tokens),
-            });
+            turn.push(ProviderTurnEvent::ExactRequestInputTokens { tokens });
             self.exact_input_emitted = true;
         }
     }
@@ -2798,7 +2826,7 @@ fn capture_converse_sdk_usage(
     let mut original = None;
     recorder.finish(true, |event| {
         if let ProviderTurnEvent::OriginalUsage { original: value } = event {
-            original = Some(*value);
+            original = Some(value);
         }
     });
     original.unwrap()
@@ -2914,9 +2942,7 @@ impl StreamAccumulator {
                         .and_then(|usage| usage.input_tokens);
                     if let Some(input_tokens) = input_tokens {
                         turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-                            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(
-                                input_tokens,
-                            )),
+                            tokens: u64::from(input_tokens),
                         });
                     }
                 }
@@ -3606,13 +3632,14 @@ fn bedrock_request_projection(
             }
             .to_string(),
         ),
-        message_count: Some(sent_messages),
-        original_message_count: Some(request.messages.len()),
-        sent_message_count: Some(sent_messages),
-        omitted_message_count: Some(request.messages.len().saturating_sub(sent_messages)),
-        cache_point_count: Some(prompt_cache_point_count(request)),
-        emitted_cache_point_count: Some(emitted_cache_points),
-        dropped_cache_point_count: Some(dropped_cache_points),
+        message_count: u64::try_from(sent_messages).ok(),
+        original_message_count: u64::try_from(request.messages.len()).ok(),
+        sent_message_count: u64::try_from(sent_messages).ok(),
+        omitted_message_count: u64::try_from(request.messages.len().saturating_sub(sent_messages))
+            .ok(),
+        cache_point_count: u64::try_from(prompt_cache_point_count(request)).ok(),
+        emitted_cache_point_count: u64::try_from(emitted_cache_points).ok(),
+        dropped_cache_point_count: u64::try_from(dropped_cache_points).ok(),
         used_previous_response_id: false,
         ..ProviderRequestProjection::default()
     }
@@ -4561,7 +4588,7 @@ fn bedrock_strict_tool_schema_support(
 fn bedrock_prompt_cache_support(
     responses_surface: bool,
     supported: impl Fn() -> bcode_model::CapabilitySupport,
-) -> std::collections::BTreeMap<bcode_model::PromptCacheFeature, bcode_model::CapabilitySupport> {
+) -> bcode_model::PromptCacheSupport {
     use bcode_model::{CapabilitySource, CapabilitySupport, PromptCacheFeature};
     [
         PromptCacheFeature::ConversationPrefix,
@@ -4692,26 +4719,22 @@ fn capabilities_for_context(context: &bcode_model::ProviderRequestContext) -> Pr
     ProviderCapabilities {
         provider_id: PROVIDER_ID.to_string(),
         display_name: "Amazon Bedrock".to_string(),
-        capabilities: [
+        capabilities: bcode_model::sorted_set([
             ProviderCapability::Streaming,
             ProviderCapability::Cancellation,
             ProviderCapability::Tools,
             ProviderCapability::ParallelToolCalls,
             ProviderCapability::PromptCaching,
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         feature_support: bedrock_feature_support_for_surface(
             responses_surface,
             messages_surface,
             structured_output_unsupported,
         ),
-        auth_schemes: [
+        auth_schemes: bcode_model::sorted_set([
             "aws_default_chain".to_string(),
             "aws_credentials".to_string(),
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         retry_rules: Vec::new(),
         metadata: diagnostics_metadata(&settings),
     }
@@ -4816,14 +4839,6 @@ impl BedrockProviderPlugin {
                 ..ModelCatalogHints::default()
             },
         }
-    }
-
-    fn validate_config_response(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::ValidateConfigRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        json_response(&self.validate_config(&request.provider_context))
     }
 
     /// Explain why the interactive picker received no live Bedrock models.
@@ -4937,7 +4952,7 @@ impl BedrockProviderPlugin {
         let failures = validation
             .as_ref()
             .err()
-            .and_then(|error| error.failure.as_deref())
+            .and_then(|error| error.failure.as_ref())
             .cloned()
             .into_iter()
             .collect();
@@ -4959,12 +4974,6 @@ impl BedrockProviderPlugin {
             metadata,
         }
     }
-}
-
-fn model_list_request(request: &ServiceRequest) -> ModelListRequest {
-    request
-        .payload_json::<ModelListRequest>()
-        .unwrap_or_default()
 }
 
 fn bedrock_model_capabilities() -> BTreeSet<ModelCapability> {
@@ -5016,7 +5025,7 @@ fn model_infos_from_ids(model_ids: &[String], default_model: Option<&str>) -> Ve
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: bedrock_model_capabilities(),
+            capabilities: bcode_model::sorted_set(bedrock_model_capabilities()),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -5510,7 +5519,9 @@ fn filtered_discovery(
         .cloned()
         .map(|mut model| {
             if unsupported_prompt_cache_models.contains(&model.model_id) {
-                model.capabilities.remove(&ModelCapability::PromptCaching);
+                model
+                    .capabilities
+                    .retain(|capability| *capability != ModelCapability::PromptCaching);
                 model.cache.capabilities.clear();
                 for feature in [
                     bcode_model::PromptCacheFeature::ConversationPrefix,
@@ -5953,7 +5964,7 @@ async fn discover_models(settings: &Settings) -> Result<ModelDiscovery, Provider
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: bedrock_model_capabilities(),
+            capabilities: bcode_model::sorted_set(bedrock_model_capabilities()),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -6319,7 +6330,7 @@ fn converse_pricing_details(
     output: Option<u32>,
     cache_read: Option<u32>,
     cache_write: Option<u32>,
-) -> Box<[bcode_model::ModelTokenUsageDetail]> {
+) -> Vec<bcode_model::ModelTokenUsageDetail> {
     use bcode_model::{ModelPricingBucket, ModelTokenModality, ModelTokenUsageDetail};
     [
         (ModelPricingBucket::Input, ordinary_input),
@@ -6339,7 +6350,6 @@ fn converse_pricing_details(
             })
     })
     .collect::<Vec<_>>()
-    .into_boxed_slice()
 }
 
 /// Combine Bedrock input-token fields into the complete request input context.
@@ -6355,9 +6365,9 @@ fn anthropic_messages_pricing_details(
     cached: Option<u32>,
     cache_write: Option<u32>,
     cache_ttl_seconds: Option<u64>,
-) -> Box<[bcode_model::ModelTokenUsageDetail]> {
+) -> Vec<bcode_model::ModelTokenUsageDetail> {
     let Some(input) = input else {
-        return Box::default();
+        return Vec::new();
     };
     let cached = cached.unwrap_or_default();
     let cache_write = cache_write.unwrap_or_default();
@@ -6390,7 +6400,6 @@ fn anthropic_messages_pricing_details(
         })
     })
     .collect::<Vec<_>>()
-    .into_boxed_slice()
 }
 
 fn complete_request_input_tokens(
@@ -6466,11 +6475,8 @@ fn bedrock_messages_sdk_error(
             .as_deref()
             .unwrap_or("Bedrock Messages request failed"),
     );
-    normalized.request_id = metadata
-        .request_id()
-        .map(str::to_string)
-        .map(String::into_boxed_str);
-    normalized.provider_message = provider_message.clone().map(String::into_boxed_str);
+    normalized.request_id = metadata.request_id().map(str::to_string);
+    normalized.provider_message.clone_from(&provider_message);
     normalized.sources.push(ProviderErrorSource {
         source: "aws_bedrock_messages".to_string(),
         code: metadata.code().map(str::to_string),
@@ -6518,7 +6524,7 @@ fn bedrock_sdk_error(
             .unwrap_or("Bedrock runtime service request failed"),
     );
     if matches!(category, ProviderErrorCategory::Auth) {
-        normalized.failure = Some(Box::new(bedrock_failure_context(
+        normalized.failure = Some(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::ProviderResponse,
             service_error
                 .meta()
@@ -6526,14 +6532,10 @@ fn bedrock_sdk_error(
                 .unwrap_or("aws_bedrock_runtime_auth"),
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        )));
+        ));
     }
-    normalized.request_id = service_error
-        .meta()
-        .request_id()
-        .map(str::to_string)
-        .map(String::into_boxed_str);
-    normalized.provider_message = provider_message.clone().map(String::into_boxed_str);
+    normalized.request_id = service_error.meta().request_id().map(str::to_string);
+    normalized.provider_message.clone_from(&provider_message);
     normalized.sources.push(ProviderErrorSource {
         source: "aws_bedrock_runtime".to_string(),
         code: service_error.meta().code().map(str::to_string),
@@ -6541,10 +6543,7 @@ fn bedrock_sdk_error(
     });
     if category == ProviderErrorCategory::RateLimit || category == ProviderErrorCategory::Overloaded
     {
-        normalized.retry = provider_message
-            .as_deref()
-            .and_then(retry_hint_from_body)
-            .map(Box::new);
+        normalized.retry = provider_message.as_deref().and_then(retry_hint_from_body);
     }
     normalized
 }
@@ -6704,7 +6703,7 @@ fn bedrock_dispatch_error(
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(Box::new(bedrock_failure_context(
+        normalized.failure = Some(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             if credential_chain_failure {
                 "aws_sdk_credential_chain"
@@ -6717,7 +6716,7 @@ fn bedrock_dispatch_error(
             } else {
                 "verify the AWS region, endpoint, credentials, proxy, TLS trust roots, and network policy"
             },
-        )));
+        ));
     }
     normalized
 }
@@ -6914,12 +6913,12 @@ fn bedrock_runtime_transport_error(kind: &str, category: ProviderErrorCategory) 
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(Box::new(bedrock_failure_context(
+        normalized.failure = Some(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             "aws_sdk_credential_and_region_chain",
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        )));
+        ));
     }
     normalized
 }
@@ -6991,23 +6990,20 @@ where
                     .as_deref()
                     .unwrap_or("Bedrock model discovery service request failed"),
             );
-            normalized.request_id = metadata
-                .request_id()
-                .map(str::to_string)
-                .map(String::into_boxed_str);
-            normalized.provider_message = provider_message.clone().map(String::into_boxed_str);
+            normalized.request_id = metadata.request_id().map(str::to_string);
+            normalized.provider_message.clone_from(&provider_message);
             normalized.sources.push(ProviderErrorSource {
                 source: "aws_bedrock_control".to_string(),
                 code: metadata.code().map(str::to_string),
                 message: provider_message,
             });
             if matches!(category, ProviderErrorCategory::Auth) {
-                normalized.failure = Some(Box::new(bedrock_failure_context(
+                normalized.failure = Some(bedrock_failure_context(
                     bcode_model::ProviderFailureSourceKind::ProviderResponse,
                     metadata.code().unwrap_or("aws_bedrock_control_auth"),
                     bcode_model::ProviderFailureCapability::ModelDiscovery,
                     "verify the AWS credential/profile source, region, and Bedrock model access",
-                )));
+                ));
             }
             normalized
         }
@@ -7048,12 +7044,12 @@ fn bedrock_transport_error(kind: &str, category: ProviderErrorCategory) -> Provi
         category,
         ProviderErrorCategory::Auth | ProviderErrorCategory::Config
     ) {
-        normalized.failure = Some(Box::new(bedrock_failure_context(
+        normalized.failure = Some(bedrock_failure_context(
             bcode_model::ProviderFailureSourceKind::Runtime,
             "aws_sdk_credential_and_region_chain",
             bcode_model::ProviderFailureCapability::ModelDiscovery,
             "verify the AWS credential/profile source, region, and Bedrock model access",
-        )));
+        ));
     }
     normalized
 }
@@ -7096,11 +7092,8 @@ fn bedrock_messages_stream_error<R>(
             .as_deref()
             .unwrap_or("Bedrock Messages response stream failed"),
     );
-    normalized.request_id = metadata
-        .request_id()
-        .map(str::to_string)
-        .map(String::into_boxed_str);
-    normalized.provider_message = provider_message.clone().map(String::into_boxed_str);
+    normalized.request_id = metadata.request_id().map(str::to_string);
+    normalized.provider_message.clone_from(&provider_message);
     normalized.sources.push(ProviderErrorSource {
         source: "aws_bedrock_messages_stream".to_string(),
         code: metadata.code().map(str::to_string),
@@ -7174,11 +7167,8 @@ fn bedrock_stream_error<R>(
             .as_deref()
             .unwrap_or("Bedrock response stream failed"),
     );
-    normalized.request_id = metadata
-        .request_id()
-        .map(str::to_string)
-        .map(String::into_boxed_str);
-    normalized.provider_message = provider_message.clone().map(String::into_boxed_str);
+    normalized.request_id = metadata.request_id().map(str::to_string);
+    normalized.provider_message.clone_from(&provider_message);
     normalized.sources.push(ProviderErrorSource {
         source: "aws_bedrock_stream".to_string(),
         code: metadata.code().map(str::to_string),
@@ -7214,17 +7204,6 @@ fn is_context_length_error(message: &str) -> bool {
             && (message.contains("exceed")
                 || message.contains("too long")
                 || message.contains("overflow")))
-}
-
-fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
-    match serde_json::to_vec(value) {
-        Ok(payload) => ServiceResponse::ok(payload),
-        Err(error) => ServiceResponse::error("serialization_failed", error.to_string()),
-    }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
 }
 
 #[cfg(test)]
@@ -7426,6 +7405,7 @@ mod tests {
 
     #[test]
     fn push_response_preserves_terminal_outcome_under_late_host_cancellation() {
+        extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
         for queued in [
             None,
             Some(StopReason::EndTurn),
@@ -7436,23 +7416,10 @@ mod tests {
             if let Some(stop_reason) = queued {
                 turn.push(ProviderTurnEvent::TurnFinished { stop_reason });
             }
-            let context = NativeServiceContext {
-                plugin_id: PROVIDER_ID.to_string(),
-                request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                    operation: OP_RUN_TURN.to_string(),
-                    payload: Vec::new(),
-                },
-                config: PluginConfigContext::default(),
-                events: ServiceEventEmitter::default(),
-                cancellation: ServiceCancellation::default(),
-                bridge: ServiceBridge::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            };
-            context.cancellation.cancel();
-            let response = stream_turn_events(&turn, &context);
-            assert!(response.error.is_none());
-            let response: RunTurnResponse = serde_json::from_slice(&response.payload).unwrap();
+            let events = ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
+            let cancellation = ServiceCancellation::default();
+            cancellation.cancel();
+            let response = stream_turn_events(&turn, &cancellation, TurnEvents::new(&events));
             assert_eq!(
                 response.stop_reason,
                 Some(queued.unwrap_or(StopReason::Cancelled))
@@ -7475,7 +7442,10 @@ mod tests {
                 forward_turn_events(
                     &turn,
                     &mut ProviderOutputPositionAllocator::default(),
-                    |event| emitted.push(event.clone())
+                    |event| {
+                        emitted.push(event.clone());
+                        Ok(())
+                    }
                 ),
                 Some(reason)
             );
@@ -7566,7 +7536,7 @@ mod tests {
         BlockingModelProviderInvoker, ProviderConformanceOptions, ProviderConformanceOutcome,
         run_provider_conformance_suite,
     };
-    use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+    use bcode_plugin_sdk::ServiceCancellation;
 
     fn optional_reason_structured_request() -> ModelTurnRequest {
         let mut request = test_model_turn_request();
@@ -7832,20 +7802,14 @@ mod tests {
             ProviderErrorCategory::InvalidRequest,
             "output_config.format: Extra inputs are not permitted",
         );
-        error.provider_message = Some(
-            "output_config.format: Extra inputs are not permitted"
-                .to_string()
-                .into_boxed_str(),
-        );
+        error.provider_message =
+            Some("output_config.format: Extra inputs are not permitted".to_string());
         assert!(bedrock_messages_native_structured_output_rejected(&error));
-        error.provider_message = Some("invalid max_tokens".to_string().into_boxed_str());
+        error.provider_message = Some("invalid max_tokens".to_string());
         assert!(!bedrock_messages_native_structured_output_rejected(&error));
         error.category = ProviderErrorCategory::Network;
-        error.provider_message = Some(
-            "output_config.format: Extra inputs are not permitted"
-                .to_string()
-                .into_boxed_str(),
-        );
+        error.provider_message =
+            Some("output_config.format: Extra inputs are not permitted".to_string());
         assert!(!bedrock_messages_native_structured_output_rejected(&error));
     }
 
@@ -7861,7 +7825,7 @@ mod tests {
             ProviderErrorCategory::InvalidRequest,
             &sanitized,
         );
-        error.provider_message = Some(sanitized.clone().into_boxed_str());
+        error.provider_message = Some(sanitized.clone());
         error.sources.push(ProviderErrorSource {
             source: "aws_bedrock_messages".to_string(),
             code: Some("ValidationException".to_string()),
@@ -8061,7 +8025,8 @@ mod tests {
     fn enable_explicit_prompt_cache(request: &mut ModelTurnRequest) {
         request.prompt_cache.mode = bcode_model::PromptCacheMode::Aggressive;
         request.prompt_cache.ttl_seconds = Some(30 * 60);
-        request.prompt_cache.supported_ttl_seconds = BTreeSet::from([30 * 60]);
+        request.prompt_cache.supported_ttl_seconds =
+            BTreeSet::from([30 * 60]).into_iter().collect();
         request.metadata.insert(
             "model_cache_capabilities".to_string(),
             "prompt_cache_key,explicit_cache_points,cache_usage_reporting".to_string(),
@@ -8791,7 +8756,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 11
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 11
         )));
     }
 
@@ -8820,7 +8785,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
         )));
     }
 
@@ -8894,7 +8859,7 @@ mod tests {
         });
         let usage = mantle_openai_usage(&malformed, None, None).expect("usage decodes");
         assert!(!usage.has_valid_input_breakdown());
-        assert!(usage.details.is_empty());
+        assert_eq!(usage.details, Vec::new());
         assert_eq!(usage.pricing_context.request_input_tokens, None);
     }
 
@@ -9459,7 +9424,7 @@ mod tests {
             |event| matches!(event, ProviderTurnEvent::TextDelta { text } if text == "hello")
         ));
         assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ToolCallFinished { call } if call.name == "shell.run" && call.arguments["command"] == "pwd")));
-        assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 12)));
+        assert!(events.iter().any(|event| matches!(event, ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 12)));
     }
 
     #[test]
@@ -9528,7 +9493,7 @@ mod tests {
         // 12 + 400 + 80.
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
         )));
         // Normalized input is the complete request total; cache read/write are mutually exclusive
         // subsets, so shared accounting derives 12 ordinary input tokens.
@@ -9767,7 +9732,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 47
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 47
         )));
     }
 
@@ -10103,7 +10068,7 @@ mod tests {
         );
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 31
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 31
         )));
     }
 
@@ -10147,7 +10112,7 @@ mod tests {
         // Bedrock reports non-cached input in `inputTokens`, so complete context is 12 + 400 + 80.
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 492
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 492
         )));
         // Normalized usage exposes complete model-visible input while pricing details preserve
         // Bedrock's native disjoint ordinary/cache buckets.
@@ -10290,33 +10255,16 @@ mod tests {
             )
         }
 
-        fn invoke_json<Q, R>(
+        fn invoke(
             &mut self,
             _provider_plugin_id: Option<&str>,
-            operation: &'static str,
-            request: &Q,
-        ) -> Result<R, String>
-        where
-            Q: serde::Serialize,
-            R: serde::de::DeserializeOwned,
-        {
-            let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
-                plugin_id: PROVIDER_ID.to_string(),
-                request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                    operation: operation.to_string(),
-                    payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
-                },
-                config: PluginConfigContext::default(),
-                events: ServiceEventEmitter::default(),
-                cancellation: ServiceCancellation::default(),
-                bridge: ServiceBridge::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            });
-            if let Some(error) = response.error {
-                return Err(format!("{}: {}", error.code, error.message));
-            }
-            serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+            request: bcode_plugin_sdk::ServiceRequest,
+        ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
+            Ok(bcode_model_provider_runtime::invoke_in_process(
+                PROVIDER_ID,
+                request,
+                |context| self.plugin.invoke_service_concurrent(context),
+            ))
         }
     }
 
@@ -10859,7 +10807,7 @@ mod tests {
                 mode: bcode_model::PromptCacheMode::Auto,
                 key: None,
                 ttl_seconds: None,
-                supported_ttl_seconds: BTreeSet::new(),
+                supported_ttl_seconds: Vec::new(),
                 cache_system_prompt: true,
                 cache_tools: true,
             },
@@ -11502,7 +11450,7 @@ mod tests {
         request.model_id = "global.anthropic.claude-fable-5-1".to_string();
         request.prompt_cache.cache_system_prompt = true;
         request.prompt_cache.ttl_seconds = Some(3_600);
-        request.prompt_cache.supported_ttl_seconds = BTreeSet::from([300, 3_600]);
+        request.prompt_cache.supported_ttl_seconds = vec![300, 3_600];
         request.system_prompt = Some("stable system".to_string());
         validate_bedrock_request(&request, false).expect("one-hour TTL is supported");
         let body =
@@ -11519,13 +11467,13 @@ mod tests {
             .expect_err("TTL without host-resolved support must fail closed");
         assert_eq!(error.code, "bedrock_cache_ttl_unsupported");
 
-        request.prompt_cache.supported_ttl_seconds = BTreeSet::from([300, 3_600]);
+        request.prompt_cache.supported_ttl_seconds = vec![300, 3_600];
         request.prompt_cache.ttl_seconds = Some(600);
         let error = validate_bedrock_request(&request, false)
             .expect_err("unadvertised TTL must fail closed");
         assert_eq!(error.code, "bedrock_cache_ttl_unsupported");
 
-        request.prompt_cache.supported_ttl_seconds = BTreeSet::from([600]);
+        request.prompt_cache.supported_ttl_seconds = BTreeSet::from([600]).into_iter().collect();
         let error = validate_bedrock_request(&request, false)
             .expect_err("unsupported wire TTL must fail closed");
         assert_eq!(error.code, "bedrock_cache_ttl_unsupported");
@@ -11536,7 +11484,7 @@ mod tests {
         let mut request = test_model_turn_request();
         request.provider_context.request.insert(
             "unsupported".to_string(),
-            bcode_model::ProviderRequestValue::Bool(true),
+            bcode_model::ProviderRequestValue::Bool { value: true },
         );
         let error =
             validate_bedrock_request(&request, false).expect_err("provider option must fail");
@@ -12221,7 +12169,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: bedrock_model_capabilities(),
+            capabilities: bcode_model::sorted_set(bedrock_model_capabilities()),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),
@@ -12456,7 +12404,7 @@ mod tests {
                 .capabilities
                 .contains(&ModelCapability::PromptCaching)
         );
-        assert!(filtered.models[0].cache.capabilities.is_empty());
+        assert_eq!(filtered.models[0].cache.capabilities, Vec::new());
         assert!(
             filtered.models[1]
                 .capabilities

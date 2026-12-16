@@ -11,20 +11,20 @@ fn structured_provider_cause_survives_collection_and_response_decoding() {
         provider_message: Some("private provider body".into()),
         failure: None,
         request_id: Some("request-17".into()),
-        diagnostic_context: Box::new(std::collections::BTreeMap::from([(
+        diagnostic_context: std::collections::BTreeMap::from([(
             "http_status".into(),
             "401".into(),
-        )])),
-        sources: Box::new(vec![ProviderErrorSource {
+        )]),
+        sources: vec![ProviderErrorSource {
             source: "auth-host".into(),
             code: Some("custody_unavailable".into()),
             message: Some("host denied refresh".into()),
-        }]),
-        retry: Some(Box::new(bcode_model::ProviderRetryHint {
+        }],
+        retry: Some(bcode_model::ProviderRetryHint {
             retry_after_ms: Some(1200),
             retry_at_unix: None,
             source: Some("retry-after".into()),
-        })),
+        }),
     };
     let event = bcode_model::ProviderTurnEvent::Error {
         error: error.clone(),

@@ -4,9 +4,8 @@ use sha2::{Digest as _, Sha256};
 
 #[test]
 fn normalized_receipt_validation_is_exact_and_never_delivery() {
-    use bcode_model::lineage::{
-        ContextRepresentationObservation, RequestContextLineage, RequestContextRepresentation,
-    };
+    use bcode_model::lineage::ContextRepresentationObservation;
+    use bcode_model::{RequestContextLineage, RequestContextRepresentation};
     use bcode_session_models::RequestContextObservationReference;
     let mut request: bcode_model::ModelTurnRequest = serde_json::from_value(json!({
         "session_id":"00000000-0000-0000-0000-000000000001","turn_id":"round","model_id":"test","messages":[]
@@ -47,7 +46,7 @@ fn normalized_receipt_validation_is_exact_and_never_delivery() {
     let request_bytes = serde_json::to_vec(&request).unwrap();
     let report = context_report(
         &reference,
-        request.session_id,
+        request.session_id.into(),
         "turn",
         &request_bytes,
         &bytes,
@@ -60,7 +59,7 @@ fn normalized_receipt_validation_is_exact_and_never_delivery() {
     assert!(
         context_report(
             &reference,
-            request.session_id,
+            request.session_id.into(),
             "other",
             &request_bytes,
             &bytes
@@ -70,7 +69,7 @@ fn normalized_receipt_validation_is_exact_and_never_delivery() {
     assert!(
         context_report(
             &reference,
-            request.session_id,
+            request.session_id.into(),
             "turn",
             &request_bytes,
             &bytes[..bytes.len() - 1]
@@ -79,7 +78,16 @@ fn normalized_receipt_validation_is_exact_and_never_delivery() {
     );
     let mut foreign = reference;
     foreign.model_request_sequence = 4;
-    assert!(context_report(&foreign, request.session_id, "turn", &request_bytes, &bytes).is_err());
+    assert!(
+        context_report(
+            &foreign,
+            request.session_id.into(),
+            "turn",
+            &request_bytes,
+            &bytes
+        )
+        .is_err()
+    );
 }
 
 struct ObservationFixture {
@@ -96,9 +104,8 @@ struct ObservationFixture {
 }
 
 fn observation_fixture() -> ObservationFixture {
-    use bcode_model::lineage::{
-        ContextRepresentationObservation, RequestContextLineage, RequestContextRepresentation,
-    };
+    use bcode_model::lineage::ContextRepresentationObservation;
+    use bcode_model::{RequestContextLineage, RequestContextRepresentation};
     use bcode_session_models::{
         CURRENT_SESSION_EVENT_SCHEMA_VERSION, REQUEST_CONTEXT_OBSERVATION_EVENT_TYPE,
         RequestContextObservationReference, SessionEventKind, SessionTraceEvent,
@@ -278,9 +285,11 @@ fn retained_export_files_validate_origin_and_reject_conflicting_observations() {
 
 #[test]
 fn optional_certification_requires_nonempty_complete_explicit_representation() {
-    use bcode_model::lineage::{
-        ContextLineageEntry, ContextRepresentationDisposition as D, ContextRepresentationEntry,
-        ContextRepresentationObservation, RequestContextLineage, RequestContextRepresentation,
+    use bcode_model::ContextRepresentationDisposition as D;
+    use bcode_model::lineage::ContextRepresentationObservation;
+    use bcode_model::{
+        ContextLineageEntry, ContextRepresentationEntry, RequestContextLineage,
+        RequestContextRepresentation,
     };
     use bcode_session_models::RequestContextObservationReference;
     let mut request: bcode_model::ModelTurnRequest = serde_json::from_value(json!({
@@ -344,7 +353,7 @@ fn optional_certification_requires_nonempty_complete_explicit_representation() {
         .unwrap();
         context_report(
             &reference,
-            request.session_id,
+            request.session_id.into(),
             "turn",
             &serde_json::to_vec(request).unwrap(),
             &bytes,

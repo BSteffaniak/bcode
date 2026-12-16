@@ -1232,7 +1232,7 @@ impl ReviewHost for StandaloneHost {
                 .map_err(|error| bcode.failure(&error))?;
             let mut providers: Vec<(String, String)> = Vec::new();
             for service in services {
-                if service.interface_id != bcode_model::MODEL_PROVIDER_INTERFACE_ID
+                if service.interface_id != bcode_model::contract::INTERFACE_ID.as_str()
                     || providers.iter().any(|(id, _)| *id == service.plugin_id)
                 {
                     continue;

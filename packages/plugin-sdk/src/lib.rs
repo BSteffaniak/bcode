@@ -17,6 +17,7 @@ pub mod host_failure;
 pub mod interaction;
 pub mod interaction_application;
 pub mod milestones;
+pub mod model_provider_service;
 pub mod prompt_contribution;
 pub mod settled_turn;
 pub mod tool_service;

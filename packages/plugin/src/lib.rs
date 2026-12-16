@@ -4957,7 +4957,7 @@ impl PluginRuntimeHost {
     /// # Errors
     /// Returns encoding, admission, invocation, cancellation or deadline failures,
     /// including bridge kinds unsupported by the selected runtime.
-    #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn invoke_service_json_response_with_bridge_scoped_cancellable<Q>(
         &self,
         plugin_id: &str,
@@ -4973,6 +4973,39 @@ impl PluginRuntimeHost {
         Q: Serialize + Sync,
     {
         let payload = serde_json::to_vec(request).map_err(PluginServiceCallError::RequestEncode)?;
+        self.invoke_service_response_with_bridge_scoped_cancellable(
+            plugin_id,
+            interface_id,
+            operation,
+            payload,
+            scope,
+            bridge,
+            timeout,
+            cancellation,
+        )
+        .await
+    }
+
+    /// Invoke a cancellable service with an encoded payload, such as the checked request frame
+    /// of a BPDL-generated contract, under the same deadline, cancellation and bridge
+    /// lifecycle as [`Self::invoke_service_json_response_with_bridge_scoped_cancellable`].
+    /// Service errors remain in the envelope and require domain normalization.
+    ///
+    /// # Errors
+    /// Returns admission, invocation, cancellation or deadline failures, including bridge kinds
+    /// unsupported by the selected runtime.
+    #[allow(clippy::too_many_arguments, clippy::significant_drop_tightening)]
+    pub async fn invoke_service_response_with_bridge_scoped_cancellable(
+        &self,
+        plugin_id: &str,
+        interface_id: impl Into<String>,
+        operation: impl Into<String>,
+        payload: Vec<u8>,
+        scope: PluginInvocationScope,
+        bridge: Option<PluginInvocationBridge>,
+        timeout: std::time::Duration,
+        cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    ) -> Result<ServiceResponse, PluginServiceCallError> {
         let response = tokio::select! {
             biased;
             () = async {

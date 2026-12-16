@@ -249,7 +249,7 @@ extern "C" fn record_event(payload: *const u8, length: usize, user_data: *mut st
     };
     recorder
         .events
-        .push(serde_json::from_slice(payload).expect("provider turn event"));
+        .push(bcode_model::decode_turn_event(payload).expect("provider turn event"));
     if recorder.cancel_after == Some(recorder.events.len()) {
         recorder.cancellation.cancel();
     }
@@ -261,15 +261,15 @@ fn serve(
     broker: Broker,
     cancel_after: Option<usize>,
 ) -> (
-    Result<ServiceResponse, Failure>,
+    Result<model::RunTurnResponse, Failure>,
     Vec<model::ProviderTurnEvent>,
 ) {
     let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
         "plugin_id": PROVIDER,
         "request": {
-            "interface_id": model::MODEL_PROVIDER_INTERFACE_ID,
-            "operation": model::OP_RUN_TURN,
-            "payload": serde_json::to_vec(request).expect("payload"),
+            "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+            "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
+            "payload": bcode_model::run_turn_payload(request).expect("payload"),
         },
     }))
     .expect("context");
@@ -281,19 +281,18 @@ fn serve(
     context.events =
         ServiceEventEmitter::new(Some(record_event), std::ptr::from_mut(&mut recorder).cast());
     let body = serde_json::to_vec(&start_body(request).expect("start body")).expect("encode");
-    let result = plugin.serve_turn(&context, &request.turn_id, body, broker);
+    let result = plugin.serve_turn(
+        &context,
+        TurnEvents::new(&context.events),
+        &request.turn_id,
+        body,
+        broker,
+    );
     drop(context);
     (result, recorder.events)
 }
-fn stop_reason(response: &ServiceResponse) -> Option<model::StopReason> {
-    assert!(
-        response.error.is_none(),
-        "turn failed: {:?}",
-        response.error
-    );
-    serde_json::from_slice::<model::RunTurnResponse>(&response.payload)
-        .expect("run turn response")
-        .stop_reason
+const fn stop_reason(response: &model::RunTurnResponse) -> Option<model::StopReason> {
+    response.stop_reason
 }
 fn retained(plugin: &AuthBrokerProviderPlugin) -> Vec<String> {
     plugin

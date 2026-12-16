@@ -138,18 +138,15 @@ async fn resolve_image_input_support(
     model_id: &str,
     provider_context: &bcode_model::ProviderRequestContext,
 ) -> Option<(bool, u64)> {
-    let provider = state
-        .plugins
-        .invoke_service_json::<
-            bcode_model::ProviderCapabilitiesRequest,
-            bcode_model::ProviderCapabilities,
-        >(
-            provider_plugin_id?,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_CAPABILITIES,
-            &bcode_model::ProviderCapabilitiesRequest {
-                provider_context: provider_context.clone(),
-                selected_model_id: Some(model_id.to_owned()),
+    let provider =
+        crate::invoke_model_provider::<bcode_model::contract::client::CapabilitiesEndpoint>(
+            state,
+            Some(provider_plugin_id?.to_owned()),
+            bcode_model::contract::client::CapabilitiesRequest {
+                request: bcode_model::ProviderCapabilitiesRequest {
+                    provider_context: provider_context.clone(),
+                    selected_model_id: Some(model_id.to_owned()),
+                },
             },
         )
         .await
@@ -321,9 +318,9 @@ mod tests {
         bcode_model::ProviderCapabilities {
             provider_id: "provider".to_owned(),
             display_name: "Provider".to_owned(),
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support,
-            auth_schemes: std::collections::BTreeSet::new(),
+            auth_schemes: Vec::new(),
             retry_rules: Vec::new(),
             metadata: std::collections::BTreeMap::new(),
         }
@@ -344,7 +341,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: Some(5_242_880),
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support,
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),

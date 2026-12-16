@@ -149,7 +149,7 @@ pub fn normalize_usage(usage: OpenAiUsage, context: OpenAiUsageContext) -> Token
         cached_input_tokens,
         cache_write_input_tokens,
         details,
-        pricing_context: Box::new(bcode_model::ModelPricingContext {
+        pricing_context: bcode_model::ModelPricingContext {
             service_tier: service_tier.map(|tier| bcode_model::normalize_model_service_tier(&tier)),
             invocation_class: Some(bcode_model::ModelInvocationClass::OnDemand),
             billing_scope: context
@@ -164,20 +164,20 @@ pub fn normalize_usage(usage: OpenAiUsage, context: OpenAiUsageContext) -> Token
                     "24h" => Some(24 * 60 * 60),
                     _ => None,
                 }),
-        }),
+        },
         reasoning_tokens,
     }
 }
 
 /// Return text billing components for a complete inclusive-input report.
-pub(crate) fn text_usage_details(usage: &TokenUsage) -> Box<[bcode_model::ModelTokenUsageDetail]> {
+pub(crate) fn text_usage_details(usage: &TokenUsage) -> Vec<bcode_model::ModelTokenUsageDetail> {
     let Some(input) = usage.input_tokens else {
-        return Box::default();
+        return Vec::new();
     };
     let cached = usage.cached_input_tokens.unwrap_or_default();
     let written = usage.cache_write_input_tokens.unwrap_or_default();
     if u64::from(cached) + u64::from(written) > u64::from(input) {
-        return Box::default();
+        return Vec::new();
     }
     [
         (
@@ -212,7 +212,6 @@ pub(crate) fn text_usage_details(usage: &TokenUsage) -> Box<[bcode_model::ModelT
         },
     )
     .collect::<Vec<_>>()
-    .into_boxed_slice()
 }
 
 fn openai_modality_usage_details(
@@ -222,7 +221,7 @@ fn openai_modality_usage_details(
     cache_write_input_tokens: Option<u32>,
     input_audio_tokens: Option<u32>,
     output_audio_tokens: Option<u32>,
-) -> Box<[bcode_model::ModelTokenUsageDetail]> {
+) -> Vec<bcode_model::ModelTokenUsageDetail> {
     let ambiguous_modality = input_audio_tokens.is_some_and(|audio| {
         audio > input_tokens.unwrap_or_default()
             || (audio > 0
@@ -247,11 +246,10 @@ fn openai_modality_usage_details(
                     cache_ttl_seconds: None,
                 })
         })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+        .collect::<Vec<_>>();
     }
     if input_audio_tokens.is_none() && output_audio_tokens.is_none() {
-        return Box::default();
+        return Vec::new();
     }
     let cached = cached_input_tokens.unwrap_or_default();
     let written = cache_write_input_tokens.unwrap_or_default();
@@ -305,5 +303,5 @@ fn openai_modality_usage_details(
             });
         }
     }
-    details.into_boxed_slice()
+    details
 }

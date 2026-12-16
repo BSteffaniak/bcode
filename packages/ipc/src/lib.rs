@@ -5207,7 +5207,7 @@ mod tests {
                     context_window: Some(128_000),
                     max_output_tokens: Some(16_000),
                     max_image_input_base64_bytes: None,
-                    capabilities: BTreeSet::new(),
+                    capabilities: Vec::new(),
                     feature_support: bcode_model::ModelFeatureSupport::default(),
                     reasoning: None,
                     cache: bcode_model::ModelCacheInfo::default(),
@@ -5285,7 +5285,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
-            tool_schema: std::collections::BTreeMap::new(),
+            tool_schema: bcode_model::ToolSchemaSupport::default(),
             prompt_cache: std::iter::once((PromptCacheFeature::ConversationPrefix, supported()))
                 .collect(),
             media_input: std::iter::once((MediaInputFeature::UserImage, supported())).collect(),
@@ -5301,7 +5301,7 @@ mod tests {
                     context_window: Some(200_000),
                     max_output_tokens: Some(64_000),
                     max_image_input_base64_bytes: None,
-                    capabilities: BTreeSet::new(),
+                    capabilities: Vec::new(),
                     feature_support,
                     reasoning: None,
                     cache: bcode_model::ModelCacheInfo::default(),

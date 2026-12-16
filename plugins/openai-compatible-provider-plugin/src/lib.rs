@@ -27,18 +27,15 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bcode_config::AuthMode;
 use bcode_model::{
     CompactContextRequest, CompactContextResponse, ContentBlock, ContextManagementCapabilities,
-    ContextManagementCapabilitiesRequest, MODEL_PROVIDER_INTERFACE_ID, MessageRole,
-    ModelCapability, ModelCatalogHints, ModelCatalogPolicy, ModelCatalogSupportHint, ModelInfo,
-    ModelList, ModelListAuthority, ModelListRequest, ModelMessage, ModelMetadataSource,
-    ModelPricingInfo, ModelPricingSource, ModelPricingUnit, ModelReasoningCapabilitySource,
-    ModelTokenPrice, ModelTurnRequest, NativeWebSearchRequest, NativeWebSearchResponse,
-    NativeWebSearchResult, OP_AUTH_PRIME, OP_AUTH_RESET_CREDIT_CONSUME, OP_AUTH_RESET_CREDITS,
-    OP_AUTH_USAGE, OP_CAPABILITIES, OP_COMPACT_CONTEXT, OP_CONTEXT_MANAGEMENT_CAPABILITIES,
-    OP_MODELS, OP_NATIVE_WEB_SEARCH, OP_RUN_TURN, OP_VALIDATE_CONFIG, OP_VERIFY_MODEL,
-    ProviderAuthCandidate, ProviderCapabilities, ProviderCapability, ProviderContextFormat,
-    ProviderError, ProviderErrorCategory, ProviderErrorSource, ProviderRequestContext,
-    ProviderRequestProjection, ProviderRetryRule, ProviderRetryRuleMatch, ProviderTurnEvent,
-    RunTurnResponse, StopReason, TokenUsage, ToolCall, ValidateConfigResponse,
+    ContextManagementCapabilitiesRequest, MessageRole, ModelCapability, ModelCatalogHints,
+    ModelCatalogPolicy, ModelCatalogSupportHint, ModelInfo, ModelList, ModelListAuthority,
+    ModelListRequest, ModelMessage, ModelMetadataSource, ModelPricingInfo, ModelPricingSource,
+    ModelPricingUnit, ModelReasoningCapabilitySource, ModelTokenPrice, ModelTurnRequest,
+    NativeWebSearchRequest, NativeWebSearchResponse, NativeWebSearchResult, ProviderAuthCandidate,
+    ProviderCapabilities, ProviderCapability, ProviderContextFormat, ProviderError,
+    ProviderErrorCategory, ProviderErrorSource, ProviderRequestContext, ProviderRequestProjection,
+    ProviderRetryRule, ProviderRetryRuleMatch, ProviderTurnEvent, RunTurnResponse, StopReason,
+    TokenUsage, ToolCall, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::{
     ProviderOutputPositionAllocator, ProviderRuntime, retry_hint_from_json_value,
@@ -60,6 +57,8 @@ use bcode_openai_responses::{
     reasoning_output_index, response_instruction_bundle, responses_event_type,
     responses_incomplete_reason, responses_output_item_text, responses_text_delta,
 };
+use bcode_plugin_sdk::ServiceCancellation;
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::path::display_from_current_dir;
 use bcode_plugin_sdk::prelude::*;
 use bcode_provider_auth::auth_pool_state;
@@ -448,6 +447,234 @@ impl TurnState {
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+impl ModelProvider for OpenAiCompatibleProviderPlugin {
+    fn capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::ProviderCapabilitiesRequest,
+    ) -> Answer<bcode_model::ProviderCapabilities> {
+        Ok(capabilities_for_settings(&settings_for_context(
+            &request.provider_context,
+        )))
+    }
+
+    fn models(
+        &self,
+        _context: &NativeServiceContext,
+        request: ModelListRequest,
+    ) -> Answer<ModelList> {
+        Ok(Self::models(self, &request))
+    }
+
+    fn validate_config(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::ValidateConfigRequest,
+    ) -> Answer<ValidateConfigResponse> {
+        Ok(Self::validate_provider_context(&request.provider_context))
+    }
+
+    fn run_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<RunTurnResponse> {
+        self.serve_turn(context, &request, events)
+    }
+
+    fn startup_readiness(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::StartupReadinessRequest,
+    ) -> Answer<bcode_model::StartupReadinessResponse> {
+        Ok(startup::readiness_response(&request))
+    }
+
+    fn startup_recommendation(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::StartupRecommendationRequest,
+    ) -> Answer<bcode_model::StartupRecommendationResponse> {
+        Ok(startup::response(&request))
+    }
+
+    fn startup_model_choices(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::StartupRecommendationRequest,
+    ) -> Answer<bcode_model::StartupModelChoicesResponse> {
+        Ok(startup::choices_response(&request))
+    }
+
+    fn history_capabilities(
+        &self,
+        context: &NativeServiceContext,
+        request: bcode_model::HistoryCapabilitiesRequest,
+    ) -> Answer<bcode_model::HistoryCapabilities> {
+        history::service::capabilities(&request, &context.cancellation)
+    }
+
+    fn list_history_page(
+        &self,
+        context: &NativeServiceContext,
+        request: bcode_model::ListHistoryPageRequest,
+    ) -> Answer<bcode_model::ListHistoryPageResponse> {
+        let runtime = self.runtime.as_ref().map_err(|_| {
+            ServiceResponse::error("history_runtime_unavailable", "history runtime unavailable")
+        })?;
+        runtime
+            .block_on(history::service::list(
+                request,
+                context.cancellation.clone(),
+            ))
+            .unwrap_or_else(|_| {
+                Err(ServiceResponse::error(
+                    "history_runtime_failed",
+                    "history runtime failed",
+                ))
+            })
+    }
+
+    fn load_history_snapshot(
+        &self,
+        context: &NativeServiceContext,
+        request: bcode_model::LoadHistorySnapshotRequest,
+    ) -> Answer<bcode_session_import::ImportableHistorySnapshot> {
+        let runtime = self.runtime.as_ref().map_err(|_| {
+            ServiceResponse::error("history_runtime_unavailable", "history runtime unavailable")
+        })?;
+        runtime
+            .block_on(history::service::load(
+                request,
+                context.cancellation.clone(),
+            ))
+            .unwrap_or_else(|_| {
+                Err(ServiceResponse::error(
+                    "history_runtime_failed",
+                    "history runtime failed",
+                ))
+            })
+    }
+
+    fn context_management_capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        request: ContextManagementCapabilitiesRequest,
+    ) -> Answer<ContextManagementCapabilities> {
+        let settings = settings_for_context(&request.provider_context);
+        let opted_in =
+            context_compaction::openai_context_compaction_opted_in(&request.provider_context);
+        let supported = context_compaction::supports_openai_context_compaction(
+            settings.dialect,
+            &settings.base_url,
+            opted_in,
+        );
+        Ok(ContextManagementCapabilities {
+            provider_managed: supported,
+            native_compaction: supported,
+            context_format: supported.then(|| context_compaction::openai_context_format(&settings)),
+        })
+    }
+
+    fn compact_context(
+        &self,
+        _context: &NativeServiceContext,
+        request: CompactContextRequest,
+    ) -> Answer<bcode_model::CompactContextResponse> {
+        self.block_on_provider(context_compaction::compact_context_inner(request))
+    }
+
+    fn verify_image_upload(
+        &self,
+        context: &NativeServiceContext,
+        request: bcode_model::VerifyImageUploadRequest,
+    ) -> Answer<bcode_model::VerifyImageUploadResponse> {
+        let Ok(runtime) = &self.runtime else {
+            return Err(ServiceResponse::error(
+                "image_upload_runtime_unavailable",
+                "image upload verification runtime unavailable",
+            ));
+        };
+        match runtime.block_on(image_upload::verify(request, context.cancellation.clone())) {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(code)) => Ok(image_upload::failure_report(code)),
+            Err(_) => Err(ServiceResponse::error(
+                "image_upload_runtime_failed",
+                "image upload verification runtime failed",
+            )),
+        }
+    }
+
+    fn verify_model(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::VerifyModelRequest,
+    ) -> Answer<bcode_model::VerifyModelResponse> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .map_err(|error| ServiceResponse::error("runtime_error", error))?;
+        match runtime.block_on(verify_model_inner(request)) {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Ok(verify_response_from_provider_error(&error)),
+            Err(error) => Err(ServiceResponse::error("runtime_error", error.to_string())),
+        }
+    }
+
+    fn native_web_search(
+        &self,
+        _context: &NativeServiceContext,
+        request: NativeWebSearchRequest,
+    ) -> Answer<NativeWebSearchResponse> {
+        self.block_on_provider(native_web_search_inner(request))
+    }
+
+    fn auth_usage(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::AuthUsageRequest,
+    ) -> Answer<bcode_model::AuthUsageResponse> {
+        self.block_on_provider(auth_usage_inner(request))
+    }
+
+    fn auth_prime(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::AuthPrimeRequest,
+    ) -> Answer<bcode_model::AuthPrimeResponse> {
+        self.block_on_provider(auth_prime_inner(request))
+    }
+
+    fn auth_reset_credits(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::AuthResetCreditsRequest,
+    ) -> Answer<bcode_model::AuthResetCreditsResponse> {
+        self.block_on_provider(auth_reset_credits_inner(request))
+    }
+
+    fn auth_reset_credit_consume(
+        &self,
+        _context: &NativeServiceContext,
+        request: bcode_model::AuthResetCreditConsumeRequest,
+    ) -> Answer<bcode_model::AuthResetCreditConsumeResponse> {
+        self.block_on_provider(auth_reset_credit_consume_inner(request))
+    }
+
+    fn normalize_usage(
+        &self,
+        _context: &NativeServiceContext,
+        original: bcode_model::OriginalUsage,
+    ) -> Answer<TokenUsage> {
+        bcode_model_provider_runtime::normalize_usage_service(
+            PROVIDER_ID,
+            usage_decoders(),
+            &original,
+        )
     }
 }
 
@@ -1075,13 +1302,13 @@ fn openai_request_projection(
             provider: Some("bcode.openai-compatible".to_string()),
             serialized_body_bytes,
             api_shape: Some("chat_completions".to_string()),
-            message_count: Some(item_count),
-            original_message_count: Some(request.messages.len()),
-            sent_message_count: Some(request.messages.len()),
+            message_count: u64::try_from(item_count).ok(),
+            original_message_count: u64::try_from(request.messages.len()).ok(),
+            sent_message_count: u64::try_from(request.messages.len()).ok(),
             omitted_message_count: Some(0),
-            cache_point_count: Some(prompt_cache_point_count(request)),
+            cache_point_count: u64::try_from(prompt_cache_point_count(request)).ok(),
             emitted_cache_point_count: Some(0),
-            dropped_cache_point_count: Some(prompt_cache_point_count(request)),
+            dropped_cache_point_count: u64::try_from(prompt_cache_point_count(request)).ok(),
             detail: Some("explicit cache points are not supported by this API shape".to_string()),
             ..ProviderRequestProjection::default()
         },
@@ -1096,13 +1323,14 @@ fn openai_request_projection(
                 provider: Some("bcode.openai-compatible".to_string()),
                 serialized_body_bytes,
                 api_shape: Some("responses".to_string()),
-                input_item_count: Some(item_count),
-                original_message_count: Some(request.messages.len()),
-                sent_message_count: Some(sent),
-                omitted_message_count: Some(request.messages.len().saturating_sub(sent)),
-                cache_point_count: Some(prompt_cache_point_count(request)),
+                input_item_count: u64::try_from(item_count).ok(),
+                original_message_count: u64::try_from(request.messages.len()).ok(),
+                sent_message_count: u64::try_from(sent).ok(),
+                omitted_message_count: u64::try_from(request.messages.len().saturating_sub(sent))
+                    .ok(),
+                cache_point_count: u64::try_from(prompt_cache_point_count(request)).ok(),
                 emitted_cache_point_count: Some(0),
-                dropped_cache_point_count: Some(prompt_cache_point_count(request)),
+                dropped_cache_point_count: u64::try_from(prompt_cache_point_count(request)).ok(),
                 used_previous_response_id: previous_response_id.is_some(),
                 detail: Some(format!(
                     "explicit cache points are not supported by this API shape; prompt_cache_key={}; reasoning_context={}; provider_reasoning_state={}",
@@ -1137,7 +1365,7 @@ fn responses_projected_message_count(
                 .conversation_reuse
                 .previous_provider_response_id
                 .as_ref()
-                .and(request.conversation_reuse.new_messages_start_index)
+                .and_then(|_| new_messages_start(request))
         })
         .flatten()
         .unwrap_or_default();
@@ -1145,6 +1373,14 @@ fn responses_projected_message_count(
         .messages
         .len()
         .saturating_sub(start.min(request.messages.len()))
+}
+
+/// The first message index the provider's previous response does not cover, when known.
+fn new_messages_start(request: &ModelTurnRequest) -> Option<usize> {
+    request
+        .conversation_reuse
+        .new_messages_start_index
+        .and_then(|start| usize::try_from(start).ok())
 }
 
 fn prompt_cache_point_count(request: &ModelTurnRequest) -> usize {
@@ -1554,237 +1790,22 @@ impl OpenAiCompatibleProviderPlugin {
         if context.request.interface_id == AUTH_INTERFACE_ID {
             return self.invoke_auth_service(&context.request);
         }
-        if context.request.interface_id != MODEL_PROVIDER_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported model provider service interface",
-            );
-        }
-
-        match context.request.operation.as_str() {
-            bcode_model::history::OP_HISTORY_CAPABILITIES => {
-                history::service::capabilities(context)
-            }
-            bcode_model::history::OP_LIST_HISTORY_PAGE => {
-                let Ok(runtime) = &self.runtime else {
-                    return ServiceResponse::error(
-                        "history_runtime_unavailable",
-                        "history runtime unavailable",
-                    );
-                };
-                runtime
-                    .block_on(history::service::list(context.clone()))
-                    .unwrap_or_else(|_| {
-                        ServiceResponse::error("history_runtime_failed", "history runtime failed")
-                    })
-            }
-            bcode_model::history::OP_LOAD_HISTORY_SNAPSHOT => {
-                let Ok(runtime) = &self.runtime else {
-                    return ServiceResponse::error(
-                        "history_runtime_unavailable",
-                        "history runtime unavailable",
-                    );
-                };
-                runtime
-                    .block_on(history::service::load(context.clone()))
-                    .unwrap_or_else(|_| {
-                        ServiceResponse::error("history_runtime_failed", "history runtime failed")
-                    })
-            }
-            OP_CAPABILITIES => Self::capabilities_response(&context.request),
-            OP_CONTEXT_MANAGEMENT_CAPABILITIES => {
-                Self::context_management_capabilities(&context.request)
-            }
-            OP_COMPACT_CONTEXT => self.compact_context(&context.request),
-            bcode_model::OP_NORMALIZE_USAGE => {
-                bcode_model_provider_runtime::normalize_usage_service(
-                    PROVIDER_ID,
-                    usage_decoders(),
-                    &context.request,
-                )
-            }
-            OP_MODELS => self.models_response(&context.request),
-            bcode_model::OP_STARTUP_RECOMMENDATION => startup::response(&context.request),
-            bcode_model::OP_STARTUP_MODEL_CHOICES => startup::choices_response(&context.request),
-            bcode_model::OP_STARTUP_READINESS => startup::readiness_response(&context.request),
-            OP_VALIDATE_CONFIG => Self::validate_config(&context.request),
-            bcode_model::image_upload::OP_VERIFY_IMAGE_UPLOAD => self.verify_image_upload(context),
-            OP_VERIFY_MODEL => self.verify_model(&context.request),
-            OP_AUTH_USAGE => self.auth_usage(&context.request),
-            OP_AUTH_PRIME => self.auth_prime(&context.request),
-            OP_AUTH_RESET_CREDITS => self.auth_reset_credits(&context.request),
-            OP_AUTH_RESET_CREDIT_CONSUME => self.auth_reset_credit_consume(&context.request),
-            OP_NATIVE_WEB_SEARCH => self.native_web_search(&context.request),
-            OP_RUN_TURN => self.run_turn(context),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported model provider operation",
-            ),
-        }
+        model_provider_service::serve(self, context)
     }
 
-    fn capabilities_response(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::ProviderCapabilitiesRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        json_response(&capabilities_for_settings(&settings_for_context(
-            &request.provider_context,
-        )))
-    }
-
-    fn models_response(&self, request: &ServiceRequest) -> ServiceResponse {
-        json_response(&self.models(&model_list_request(request)))
-    }
-
-    fn verify_image_upload(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = match context
-            .request
-            .payload_json::<bcode_model::image_upload::VerifyImageUploadRequest>()
-        {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let Ok(runtime) = &self.runtime else {
-            return ServiceResponse::error(
-                "image_upload_runtime_unavailable",
-                "image upload verification runtime unavailable",
-            );
-        };
-        match runtime.block_on(image_upload::verify(request, context.cancellation.clone())) {
-            Ok(Ok(response)) => json_response(&response),
-            Ok(Err(code)) => json_response(&image_upload::failure_report(code)),
-            Err(_) => ServiceResponse::error(
-                "image_upload_runtime_failed",
-                "image upload verification runtime failed",
-            ),
-        }
-    }
-
-    fn verify_model(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::VerifyModelRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(verify_model_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => json_response(&verify_response_from_provider_error(&error)),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn context_management_capabilities(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<ContextManagementCapabilitiesRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let settings = settings_for_context(&request.provider_context);
-        let opted_in =
-            context_compaction::openai_context_compaction_opted_in(&request.provider_context);
-        let supported = context_compaction::supports_openai_context_compaction(
-            settings.dialect,
-            &settings.base_url,
-            opted_in,
-        );
-        json_response(&ContextManagementCapabilities {
-            provider_managed: supported,
-            native_compaction: supported,
-            context_format: supported.then(|| context_compaction::openai_context_format(&settings)),
-        })
-    }
-
-    fn compact_context(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<CompactContextRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => {
-                match runtime.block_on(context_compaction::compact_context_inner(request)) {
-                    Ok(Ok(response)) => json_response(&response),
-                    Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                    Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-                }
-            }
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn auth_usage(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::AuthUsageRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(auth_usage_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn auth_prime(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::AuthPrimeRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(auth_prime_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn auth_reset_credits(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::AuthResetCreditsRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(auth_reset_credits_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn auth_reset_credit_consume(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::AuthResetCreditConsumeRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(auth_reset_credit_consume_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
-        }
-    }
-
-    fn native_web_search(&self, request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<NativeWebSearchRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        match &self.runtime {
-            Ok(runtime) => match runtime.block_on(native_web_search_inner(request)) {
-                Ok(Ok(response)) => json_response(&response),
-                Ok(Err(error)) => ServiceResponse::error(error.code, error.message),
-                Err(error) => ServiceResponse::error("runtime_error", error.to_string()),
-            },
-            Err(error) => ServiceResponse::error("runtime_error", error),
+    /// Run one async provider operation on this instance's runtime.
+    fn block_on_provider<T: Send + 'static>(
+        &self,
+        operation: impl std::future::Future<Output = Result<T, ProviderError>> + Send + 'static,
+    ) -> Answer<T> {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .map_err(|error| ServiceResponse::error("runtime_error", error))?;
+        match runtime.block_on(operation) {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) => Err(ServiceResponse::error(error.code, error.message)),
+            Err(error) => Err(ServiceResponse::error("runtime_error", error.to_string())),
         }
     }
 
@@ -1793,20 +1814,21 @@ impl OpenAiCompatibleProviderPlugin {
     /// Prepares credentials, starts the provider request, then forwards produced events to the
     /// host emitter until the turn reaches a terminal event. Host cancellation is observed through
     /// `context.cancellation`, and turn state is released as this call unwinds.
-    fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let request = match context.request.payload_json::<ModelTurnRequest>() {
+    fn serve_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: &ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<RunTurnResponse> {
+        let mut request = match prepare_session_request(request) {
             Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        let mut request = match prepare_session_request(&request) {
-            Ok(request) => request,
-            Err(error) => return startup_error_response(context, error),
+            Err(error) => return Err(startup_error_response(events, error)),
         };
         let mut settings = settings_for_context(&request.provider_context);
         if !context.bridge.is_available()
             && let Err(error) = Self::validate_chatgpt_refresh(&settings)
         {
-            return startup_error_response(context, error);
+            return Err(startup_error_response(events, error));
         }
         let refresh = match &self.runtime {
             Ok(runtime) => {
@@ -1833,7 +1855,7 @@ impl OpenAiCompatibleProviderPlugin {
                     ).await
                 })
             }
-            Err(error) => return ServiceResponse::error("runtime_error", error),
+            Err(error) => return Err(ServiceResponse::error("runtime_error", error)),
         };
         match refresh {
             Ok(Ok((refreshed_settings, Some(credentials)))) => {
@@ -1856,11 +1878,14 @@ impl OpenAiCompatibleProviderPlugin {
                 }
             }
             Ok(Ok((_, None))) => {}
-            Ok(Err(error)) => return startup_error_response(context, error),
-            Err(error) => return ServiceResponse::error("runtime_error", error.to_string()),
+            Ok(Err(error)) => return Err(startup_error_response(events, error)),
+            Err(error) => return Err(ServiceResponse::error("runtime_error", error.to_string())),
         }
         if context.cancellation.is_cancelled() {
-            return ServiceResponse::error("token_refresh_cancelled", "turn startup was cancelled");
+            return Err(ServiceResponse::error(
+                "token_refresh_cancelled",
+                "turn startup was cancelled",
+            ));
         }
         let mut state = self
             .state
@@ -1884,9 +1909,9 @@ impl OpenAiCompatibleProviderPlugin {
             Ok(runtime) => start_chat_completion(runtime, request, &turn),
             Err(error) => push_runtime_error(&turn, error),
         }
-        let outcome = stream_turn_events(&turn, context);
+        let outcome = stream_turn_events(&turn, &context.cancellation, events);
         drop(cleanup);
-        outcome
+        Ok(outcome)
     }
 }
 
@@ -2144,7 +2169,7 @@ fn sha256_prefix(bytes: &[u8], len: usize) -> String {
 #[derive(Debug, Serialize)]
 struct ChatCompletionRequest {
     #[serde(skip)]
-    context_representation: Option<bcode_model::lineage::RequestContextRepresentation>,
+    context_representation: Option<bcode_model::RequestContextRepresentation>,
     model: String,
     messages: Vec<ChatMessage>,
     stream: bool,
@@ -2354,10 +2379,14 @@ const TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 ///
 /// Returns the terminal [`RunTurnResponse`]. Cancellation is observed through the host-provided
 /// cancellation handle rather than a separate cancel operation.
-fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> ServiceResponse {
+fn stream_turn_events(
+    turn: &TurnState,
+    cancellation: &ServiceCancellation,
+    events: TurnEvents<'_>,
+) -> RunTurnResponse {
     let mut positions = ProviderOutputPositionAllocator::default();
     loop {
-        if context.cancellation.is_cancelled() {
+        if cancellation.is_cancelled() {
             turn.cancel();
             if let Some(recorder) = turn
                 .usage_recorder
@@ -2367,48 +2396,57 @@ fn stream_turn_events(turn: &TurnState, context: &NativeServiceContext) -> Servi
             {
                 recorder.finish(false, |event| turn.push(event));
             }
-            let mut events = turn.drain();
+            let mut produced = turn.drain();
             // The request task may not observe cancellation before this call returns, so end the
             // stream with the terminal events it would have published.
-            if !events
+            if !produced
                 .iter()
                 .any(|event| matches!(event, ProviderTurnEvent::TurnFinished { .. }))
             {
-                if !events
+                if !produced
                     .iter()
                     .any(|event| matches!(event, ProviderTurnEvent::Cancelled))
                 {
-                    events.push(ProviderTurnEvent::Cancelled);
+                    produced.push(ProviderTurnEvent::Cancelled);
                 }
-                events.push(ProviderTurnEvent::TurnFinished {
+                produced.push(ProviderTurnEvent::TurnFinished {
                     stop_reason: StopReason::Cancelled,
                 });
             }
             let stop_reason =
-                forward_events(events, &mut positions, context).unwrap_or(StopReason::Cancelled);
-            return json_response(&RunTurnResponse {
+                forward_events(produced, &mut positions, events).unwrap_or(StopReason::Cancelled);
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
-        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, context) {
-            return json_response(&RunTurnResponse {
+        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
+            if stop_reason == StopReason::Cancelled {
+                // A stream the host ended stops the request too.
+                turn.cancel();
+            }
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
-        let _cancelled = context.cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
+        let _cancelled = cancellation.wait_cancelled(TURN_DRAIN_INTERVAL);
     }
 }
 
 /// Position and emit `events` in order, returning the stop reason of a terminal event among them.
+///
+/// A stream the host ended (cancellation or a consumer that went away) ends the turn as
+/// cancelled.
 fn forward_events(
-    events: Vec<ProviderTurnEvent>,
+    produced: Vec<ProviderTurnEvent>,
     positions: &mut ProviderOutputPositionAllocator,
-    context: &NativeServiceContext,
+    events: TurnEvents<'_>,
 ) -> Option<StopReason> {
     let mut terminal = None;
-    for event in events {
+    for event in produced {
         let event = positions.position(event);
-        emit_provider_turn_event(context, &event);
+        if events.emit(&event).is_err() {
+            return Some(StopReason::Cancelled);
+        }
         match event {
             ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
             ProviderTurnEvent::Cancelled => terminal = terminal.or(Some(StopReason::Cancelled)),
@@ -2419,23 +2457,17 @@ fn forward_events(
 }
 
 /// Report a turn startup failure as a typed error event and a service error.
-fn startup_error_response(context: &NativeServiceContext, error: ProviderError) -> ServiceResponse {
+fn startup_error_response(events: TurnEvents<'_>, error: ProviderError) -> ServiceResponse {
     let mut response = ServiceResponse::error(error.code.clone(), error.message.clone());
     let event = ProviderTurnEvent::Error { error };
-    emit_provider_turn_event(context, &event);
+    // The stream may already have ended; the error response carries the failure either way.
+    let _ended = events.emit(&event);
     // Startup failed before a turn existed. Carry the normalized event in the error payload too,
     // so a caller that reads only the terminal response still sees the typed failure.
-    if let Ok(payload) = serde_json::to_vec(&event) {
+    if let Ok(payload) = bcode_model::encode_turn_event(&event) {
         response.payload = payload;
     }
     response
-}
-
-/// Emit one provider turn event as an incremental service event.
-fn emit_provider_turn_event(context: &NativeServiceContext, event: &ProviderTurnEvent) {
-    if let Ok(payload) = serde_json::to_vec(event) {
-        context.events.emit(&payload);
-    }
 }
 
 async fn native_web_search_inner(
@@ -2780,7 +2812,7 @@ async fn auth_usage_inner(
             ("response_body_json".to_string(), body),
         ]),
         capabilities: bcode_model::AuthUsageCapabilities {
-            features: BTreeSet::from([
+            features: bcode_model::sorted_set([
                 bcode_model::AuthUsageCapability::Refresh,
                 bcode_model::AuthUsageCapability::WindowReset,
                 bcode_model::AuthUsageCapability::UsedPercent,
@@ -3512,11 +3544,11 @@ async fn stream_chat_completion_with_failover(
                 retry_at_unix,
             } => {
                 let Some(retry_at_unix) = retry_at_unix else {
-                    return Err(error);
+                    return Err(*error);
                 };
                 let now = unix_timestamp();
                 if retry_at_unix <= now {
-                    return Err(error);
+                    return Err(*error);
                 }
                 let wait_seconds = retry_at_unix.saturating_sub(now);
                 turn.push(ProviderTurnEvent::RetryScheduled {
@@ -3587,7 +3619,7 @@ async fn try_auth_candidates_after_selected_failure(
     });
     match try_auth_candidates_once(&fallback_request, turn).await? {
         CandidateAttemptOutcome::Finished(outcome) => Ok(outcome),
-        CandidateAttemptOutcome::Exhausted { error, .. } => Err(error),
+        CandidateAttemptOutcome::Exhausted { error, .. } => Err(*error),
     }
 }
 
@@ -3678,7 +3710,7 @@ fn record_selected_auth_profile_quota_error(
 enum CandidateAttemptOutcome {
     Finished(StreamOutcome),
     Exhausted {
-        error: ProviderError,
+        error: Box<ProviderError>,
         retry_at_unix: Option<u64>,
     },
 }
@@ -3732,7 +3764,7 @@ async fn try_auth_candidates_once(
                 error,
                 retry_at_unix,
             } => {
-                attempt_state.last_error = Some(error);
+                attempt_state.last_error = Some(*error);
                 attempt_state.earliest_retry_at_unix = attempt_state
                     .earliest_retry_at_unix
                     .into_iter()
@@ -3749,7 +3781,7 @@ async fn try_auth_candidates_once(
         )
     });
     Ok(CandidateAttemptOutcome::Exhausted {
-        error,
+        error: Box::new(error),
         retry_at_unix: attempt_state.earliest_retry_at_unix,
     })
 }
@@ -3765,7 +3797,7 @@ struct CandidateAttemptState {
 enum CandidateTryOutcome {
     Finished(StreamOutcome),
     Unavailable {
-        error: ProviderError,
+        error: Box<ProviderError>,
         retry_at_unix: Option<u64>,
     },
 }
@@ -3808,7 +3840,7 @@ async fn try_auth_candidate(
         Err(error) if is_subscription_quota_error(&error) => {
             let retry_at_unix = record_auth_candidate_quota_error(request, turn, candidate, &error);
             Ok(CandidateTryOutcome::Unavailable {
-                error,
+                error: Box::new(error),
                 retry_at_unix,
             })
         }
@@ -3819,7 +3851,7 @@ async fn try_auth_candidate(
             );
             warn_auth_profile_failure(turn, candidate.profile.as_deref());
             Ok(CandidateTryOutcome::Unavailable {
-                error,
+                error: Box::new(error),
                 retry_at_unix: None,
             })
         }
@@ -4302,11 +4334,11 @@ async fn verify_model_inner(
                 settings.auth_diagnostics.detail
             ),
         );
-        error.failure = Some(Box::new(openai_failure_context(
+        error.failure = Some(openai_failure_context(
             &settings,
             bcode_model::ProviderFailureCapability::ModelVerification,
             "run `bcode auth login openai`/`bcode auth login xai` or configure the documented API-key environment variable",
-        )));
+        ));
         return Err(error);
     }
     let client = model_stream_client(settings.request_timeout).map_err(|error| {
@@ -4371,7 +4403,7 @@ async fn verify_model_inner(
     verify_stream_completion(response, &turn_request, settings.dialect).await?;
     Ok(bcode_model::VerifyModelResponse {
         status: bcode_model::VerifyModelStatus::Working,
-        latency_ms: Some(start.elapsed().as_millis()),
+        latency_ms: u64::try_from(start.elapsed().as_millis()).ok(),
         error_code: None,
         message: None,
     })
@@ -4402,7 +4434,7 @@ async fn verify_stream_completion(
 fn verification_turn_request(request: &bcode_model::VerifyModelRequest) -> ModelTurnRequest {
     ModelTurnRequest {
         context_lineage: None,
-        session_id: bcode_session_models::SessionId::new(),
+        session_id: bcode_session_models::SessionId::new().into(),
         turn_id: format!("model-verify-{}", request.model_id),
         model_id: request.model_id.clone(),
         provider_context: request.provider_context.clone(),
@@ -4795,8 +4827,10 @@ async fn stream_chat_completion_attempt(
     // Trace auth resolution before validation so a dialect/auth-gated rejection still leaves a
     // record of how this request resolved.
     turn.push(ProviderTurnEvent::ProviderMetadata {
-        key: "diagnostic.auth".to_string(),
-        value: auth_trace_metadata(&settings, &request.provider_context),
+        metadata: bcode_model::ProviderMetadata {
+            key: "diagnostic.auth".to_string(),
+            value: auth_trace_metadata(&settings, &request.provider_context),
+        },
     });
     // Missing auth is checked before dialect validation: with no credentials the dialect is only
     // a default, so a dialect-gated rejection would misattribute what is really an auth failure.
@@ -4809,11 +4843,11 @@ async fn stream_chat_completion_attempt(
                 settings.auth_diagnostics.source, settings.auth_diagnostics.detail,
             ),
         );
-        error.failure = Some(Box::new(openai_failure_context(
+        error.failure = Some(openai_failure_context(
             &settings,
             bcode_model::ProviderFailureCapability::ModelInvocation,
             "run `bcode auth login openai`/`bcode auth login xai` or configure the documented API-key environment variable",
-        )));
+        ));
         return Err(annotate_request_resolution(error, &settings, request));
     }
     validate_openai_request(&settings, request)?;
@@ -5317,7 +5351,7 @@ fn validate_stream_response_headers(
         },
     );
     error.retryable = false;
-    error.diagnostic_context = Box::new(BTreeMap::from([
+    error.diagnostic_context = BTreeMap::from([
         ("http_status".to_string(), status.to_string()),
         (
             "content_type".to_string(),
@@ -5327,8 +5361,8 @@ fn validate_stream_response_headers(
                 sanitize_provider_diagnostic(content_type)
             },
         ),
-    ]));
-    error.request_id = openai_request_id(headers).map(String::into_boxed_str);
+    ]);
+    error.request_id = openai_request_id(headers);
     error.sources.push(ProviderErrorSource {
         source: "openai_api".to_string(),
         code: Some("unexpected_stream_response".to_string()),
@@ -5343,7 +5377,7 @@ fn incomplete_provider_stream_error(response: &reqwest::Response, buffer: &str) 
         ProviderErrorCategory::Network,
         "provider response stream ended before a terminal event",
     );
-    error.diagnostic_context = Box::new(BTreeMap::from([
+    error.diagnostic_context = BTreeMap::from([
         ("buffered_bytes".to_string(), buffer.len().to_string()),
         (
             "content_type".to_string(),
@@ -5357,8 +5391,8 @@ fn incomplete_provider_stream_error(response: &reqwest::Response, buffer: &str) 
             "http_status".to_string(),
             response.status().as_u16().to_string(),
         ),
-    ]));
-    error.request_id = openai_request_id(response.headers()).map(String::into_boxed_str);
+    ]);
+    error.request_id = openai_request_id(response.headers());
     error.sources.push(ProviderErrorSource {
         source: "openai_stream".to_string(),
         code: Some("unexpected_eof".to_string()),
@@ -5504,10 +5538,8 @@ fn empty_provider_response_error(terminal_event: &str) -> ProviderError {
         "provider reported successful completion without assistant output or a tool call",
     );
     error.retryable = false;
-    error.diagnostic_context = Box::new(BTreeMap::from([(
-        "terminal_event".to_string(),
-        terminal_event.to_string(),
-    )]));
+    error.diagnostic_context =
+        BTreeMap::from([("terminal_event".to_string(), terminal_event.to_string())]);
     error.sources.push(ProviderErrorSource {
         source: "openai_stream".to_string(),
         code: Some("empty_completion".to_string()),
@@ -5554,7 +5586,7 @@ fn process_responses_stream_line(
         processor
             .sink
             .push(ProviderTurnEvent::ExactRequestInputTokens {
-                tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
+                tokens: u64::from(tokens),
             });
     }
     match event_type {
@@ -5693,8 +5725,10 @@ fn process_responses_stream_line(
                     .and_then(serde_json::Value::as_str)
             {
                 processor.sink.push(ProviderTurnEvent::ProviderMetadata {
-                    key: "provider_response_id".to_string(),
-                    value: response_id.to_string(),
+                    metadata: bcode_model::ProviderMetadata {
+                        key: "provider_response_id".to_string(),
+                        value: response_id.to_string(),
+                    },
                 });
             }
             if !processor.suppress_provider_reuse_state {
@@ -5712,8 +5746,10 @@ fn process_responses_stream_line(
                         .and_then(serde_json::Value::as_str)
                 {
                     processor.sink.push(ProviderTurnEvent::ProviderMetadata {
-                        key: "provider_response_id".to_string(),
-                        value: response_id.to_string(),
+                        metadata: bcode_model::ProviderMetadata {
+                            key: "provider_response_id".to_string(),
+                            value: response_id.to_string(),
+                        },
                     });
                 }
                 if !processor.suppress_provider_reuse_state {
@@ -5763,8 +5799,7 @@ fn responses_failed_error(event: &serde_json::Value) -> ProviderError {
         .and_then(|response| response.get("id"))
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .map(String::into_boxed_str);
+        .map(str::to_string);
     error
         .diagnostic_context
         .insert("terminal_status".to_string(), "failed".to_string());
@@ -5781,7 +5816,7 @@ fn responses_failed_error(event: &serde_json::Value) -> ProviderError {
     if error.category == ProviderErrorCategory::RateLimit
         || error.category == ProviderErrorCategory::Overloaded
     {
-        error.retry = retry_hint_from_json_value(event).map(Box::new);
+        error.retry = retry_hint_from_json_value(event);
     }
     error
 }
@@ -5800,8 +5835,7 @@ fn responses_incomplete_error(event: &serde_json::Value) -> ProviderError {
         .get("id")
         .and_then(serde_json::Value::as_str)
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .map(String::into_boxed_str);
+        .map(str::to_string);
     error
         .diagnostic_context
         .insert("terminal_status".to_string(), "incomplete".to_string());
@@ -5856,8 +5890,10 @@ fn push_responses_provider_state(
     }
     if let Ok(value) = serde_json::to_string(&state) {
         processor.sink.push(ProviderTurnEvent::ProviderMetadata {
-            key: "provider_state".to_string(),
-            value,
+            metadata: bcode_model::ProviderMetadata {
+                key: "provider_state".to_string(),
+                value,
+            },
         });
     }
 }
@@ -5928,7 +5964,7 @@ fn process_stream_line(
         && let Some(tokens) = usage.input_tokens
     {
         turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-            tokens: bcode_model::ExactRequestInputTokens::new(u64::from(tokens)),
+            tokens: u64::from(tokens),
         });
     }
     for choice in chunk.choices {
@@ -6179,7 +6215,7 @@ enum ResponsesInstructionStrategy {
 struct ResponsesProjection {
     instructions: Option<String>,
     input: Vec<ResponsesInputItem>,
-    context_representation: Option<bcode_model::lineage::RequestContextRepresentation>,
+    context_representation: Option<bcode_model::RequestContextRepresentation>,
 }
 
 #[cfg(test)]
@@ -6198,7 +6234,7 @@ fn build_responses_request_with_representation(
 ) -> Result<
     (
         serde_json::Value,
-        Option<bcode_model::lineage::RequestContextRepresentation>,
+        Option<bcode_model::RequestContextRepresentation>,
     ),
     ProviderError,
 > {
@@ -6518,7 +6554,9 @@ fn responses_previous_response_id(
         || request
             .conversation_reuse
             .new_messages_start_index
-            .is_none_or(|start| start > request.messages.len())
+            .is_none_or(|start| {
+                usize::try_from(start).map_or(true, |start| start > request.messages.len())
+            })
     {
         return None;
     }
@@ -6767,16 +6805,16 @@ fn responses_input_with_representation(
     dialect: OpenAiCompatibleDialect,
 ) -> (
     Vec<ResponsesInputItem>,
-    Option<bcode_model::lineage::RequestContextRepresentation>,
+    Option<bcode_model::RequestContextRepresentation>,
 ) {
-    use bcode_model::lineage::ContextRepresentationDisposition as D;
+    use bcode_model::ContextRepresentationDisposition as D;
     let mut receipt = unknown_context_representation(request);
     let start = if project_reused_history {
         request
             .conversation_reuse
             .previous_provider_response_id
             .as_ref()
-            .and(request.conversation_reuse.new_messages_start_index)
+            .and_then(|_| new_messages_start(request))
             .unwrap_or_default()
     } else {
         0
@@ -6833,7 +6871,8 @@ fn responses_input_with_representation(
                     _ => None,
                 };
                 for (entry_index, _) in lineage.entries.iter().enumerate().filter(|(_, entry)| {
-                    entry.message_index == message_index && entry.block_index == block_index
+                    usize::try_from(entry.message_index) == Ok(message_index)
+                        && usize::try_from(entry.block_index) == Ok(block_index)
                 }) {
                     if let Some(slot) = slot.filter(|slot| *slot < items.len()) {
                         mappings.push((slot, entry_index));
@@ -6883,8 +6922,8 @@ fn validate_context_lineage(request: &ModelTurnRequest) -> Result<(), ProviderEr
 
 fn unknown_context_representation(
     request: &ModelTurnRequest,
-) -> Option<bcode_model::lineage::RequestContextRepresentation> {
-    use bcode_model::lineage::{
+) -> Option<bcode_model::RequestContextRepresentation> {
+    use bcode_model::{
         ContextRepresentationDisposition, ContextRepresentationEntry, RequestContextRepresentation,
     };
     request
@@ -6911,9 +6950,9 @@ fn chat_messages_with_representation(
     request: &ModelTurnRequest,
 ) -> (
     Vec<ChatMessage>,
-    Option<bcode_model::lineage::RequestContextRepresentation>,
+    Option<bcode_model::RequestContextRepresentation>,
 ) {
-    use bcode_model::lineage::ContextRepresentationDisposition as Disposition;
+    use bcode_model::ContextRepresentationDisposition as Disposition;
     let mut receipt = unknown_context_representation(request);
     let mut mappings = Vec::new();
     let mut messages = Vec::new();
@@ -6932,9 +6971,14 @@ fn chat_messages_with_representation(
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| entry.message_index == message_index)
+                .filter(|(_, entry)| usize::try_from(entry.message_index) == Ok(message_index))
             {
-                let block = &message.content[entry.block_index];
+                let Some(block) = usize::try_from(entry.block_index)
+                    .ok()
+                    .and_then(|index| message.content.get(index))
+                else {
+                    continue;
+                };
                 let disposition = match (message.role, block) {
                     (
                         MessageRole::System | MessageRole::User | MessageRole::Assistant,
@@ -6947,6 +6991,7 @@ fn chat_messages_with_representation(
                             .content
                             .iter()
                             .position(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                            .and_then(|position| u64::try_from(position).ok())
                             == Some(entry.block_index)
                         {
                             Disposition::Represented
@@ -7329,7 +7374,7 @@ fn openai_tool_name(name: &str) -> String {
 
 fn openai_parameter_support(
     dialect: OpenAiCompatibleDialect,
-) -> BTreeMap<bcode_model::ModelParameterKey, bcode_model::CapabilitySupport> {
+) -> bcode_model::ModelParameterSupport {
     use bcode_model::{CapabilitySource, CapabilitySupport, ModelParameterKey};
     let supported = || CapabilitySupport::supported(CapabilitySource::BundledCatalog);
     let unsupported = |reason: &str| CapabilitySupport::Unsupported {
@@ -7502,11 +7547,9 @@ fn capabilities_for_settings(settings: &Settings) -> ProviderCapabilities {
     ProviderCapabilities {
         provider_id: PROVIDER_ID.to_string(),
         display_name: "OpenAI-Compatible (xAI, Grok, OpenAI, Groq, ...)".to_string(),
-        capabilities,
+        capabilities: bcode_model::sorted_set(capabilities),
         feature_support: openai_feature_support(settings.dialect),
-        auth_schemes: ["api_key".to_string(), "chatgpt".to_string()]
-            .into_iter()
-            .collect(),
+        auth_schemes: bcode_model::sorted_set(["api_key".to_string(), "chatgpt".to_string()]),
         retry_rules: vec![unsupported_content_type_retry_rule()],
         metadata: {
             let mut metadata = diagnostics_metadata(settings, None);
@@ -7614,12 +7657,6 @@ fn catalog_hints(settings: &Settings) -> ModelCatalogHints {
     }
 }
 
-fn model_list_request(request: &ServiceRequest) -> ModelListRequest {
-    request
-        .payload_json::<ModelListRequest>()
-        .unwrap_or_default()
-}
-
 fn apply_provider_static_metadata(settings: &Settings, models: Vec<ModelInfo>) -> Vec<ModelInfo> {
     let provider_id = catalog_provider_id(settings);
     models
@@ -7629,11 +7666,13 @@ fn apply_provider_static_metadata(settings: &Settings, models: Vec<ModelInfo>) -
                 model.cache = openai_model_cache_info(settings.dialect);
             }
             if provider_id == Some("openai") {
-                model.capabilities.extend([
+                for capability in [
                     ModelCapability::ToolCalls,
                     ModelCapability::ParallelToolCalls,
                     ModelCapability::JsonMode,
-                ]);
+                ] {
+                    bcode_model::insert_sorted_unique(&mut model.capabilities, capability);
+                }
             }
             model
         })
@@ -7709,7 +7748,7 @@ fn model_infos_from_items_without_catalog(
             context_window: provider_api_context_window(&model.metadata),
             max_output_tokens: provider_api_max_output_tokens(&model.metadata),
             max_image_input_base64_bytes: None,
-            capabilities: model_capabilities_for(&model),
+            capabilities: bcode_model::sorted_set(model_capabilities_for(&model)),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: reasoning_info_for_model(&model, default_reasoning_request_shape()),
             cache: openai_model_cache_info(OpenAiCompatibleDialect::ChatCompletions),
@@ -7867,7 +7906,7 @@ fn openai_model_cache_info(dialect: OpenAiCompatibleDialect) -> bcode_model::Mod
         capabilities.insert(bcode_model::ModelCacheCapability::PreviousResponseId);
     }
     bcode_model::ModelCacheInfo {
-        capabilities,
+        capabilities: bcode_model::sorted_set(capabilities),
         // OpenAI automatic prefix caching applies to prompts of at least 1024 tokens.
         min_prefix_tokens: Some(1_024),
         ..bcode_model::ModelCacheInfo::default()
@@ -8189,14 +8228,6 @@ async fn fetch_provider_model_items(
 }
 
 impl OpenAiCompatibleProviderPlugin {
-    fn validate_config(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::ValidateConfigRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        json_response(&Self::validate_provider_context(&request.provider_context))
-    }
-
     fn validate_provider_context(
         provider_context: &ProviderRequestContext,
     ) -> ValidateConfigResponse {
@@ -8236,7 +8267,7 @@ fn validation_failures(
     refresh_error: Option<&ProviderError>,
 ) -> Vec<bcode_model::ProviderFailureContext> {
     if let Some(error) = refresh_error
-        && let Some(failure) = error.failure.as_deref()
+        && let Some(failure) = error.failure.as_ref()
     {
         return vec![failure.clone()];
     }
@@ -8974,11 +9005,11 @@ impl OpenAiCompatibleProviderPlugin {
                         ProviderErrorCategory::Auth,
                         "saved ChatGPT/Codex access token is expired or expiring soon and no refresh token is saved; run `bcode auth login openai --method chatgpt` again",
                     );
-                    error.failure = Some(Box::new(openai_failure_context(
+                    error.failure = Some(openai_failure_context(
                         settings,
                         bcode_model::ProviderFailureCapability::TokenRefresh,
                         "run `bcode auth login openai --method chatgpt` again to replace the expired credential",
-                    )));
+                    ));
                     return Err(error);
                 }
                 let mut error = provider_error(
@@ -8986,11 +9017,11 @@ impl OpenAiCompatibleProviderPlugin {
                     ProviderErrorCategory::Auth,
                     "saved ChatGPT/Codex credentials require refresh through an invocation with durable host credential custody",
                 );
-                error.failure = Some(Box::new(openai_failure_context(
+                error.failure = Some(openai_failure_context(
                     settings,
                     bcode_model::ProviderFailureCapability::TokenRefresh,
                     "refresh this auth profile through a custody-capable provider invocation; reconnect if refresh is unavailable",
-                )));
+                ));
                 Err(error)
             }
         }
@@ -9362,7 +9393,7 @@ fn refresh_error_from_response(status: u16, headers: &HeaderMap, body: &str) -> 
         category,
         ProviderErrorCategory::RateLimit | ProviderErrorCategory::Overloaded
     ) {
-        error.retry = retry_hint_from_response(Some(headers), "").map(Box::new);
+        error.retry = retry_hint_from_response(Some(headers), "");
     }
     error
 }
@@ -9942,24 +9973,22 @@ fn error_from_status_and_headers(
     let availability = model_availability::classify(status, &code, &message);
     let mut error = provider_error(code.clone(), category, message);
     if matches!(category, ProviderErrorCategory::Auth) {
-        error.failure = Some(Box::new(openai_failure_context_for_source(
+        error.failure = Some(openai_failure_context_for_source(
             bcode_model::ProviderFailureCapability::Authentication,
             bcode_model::ProviderFailureSourceKind::ProviderResponse,
             format!("http_status:{status}"),
             "verify the selected auth profile or API-key source, then authenticate again",
-        )));
+        ));
     }
-    error.provider_message = provider_detail.clone().map(String::into_boxed_str);
-    error.request_id = headers
-        .and_then(openai_request_id)
-        .map(String::into_boxed_str);
-    error.diagnostic_context = Box::new(BTreeMap::from([
+    error.provider_message.clone_from(&provider_detail);
+    error.request_id = headers.and_then(openai_request_id);
+    error.diagnostic_context = BTreeMap::from([
         ("http_status".to_string(), status.to_string()),
         (
             "model_availability".to_string(),
             availability.diagnostic().to_string(),
         ),
-    ]));
+    ]);
     if let Some(error_type) = error_type {
         error
             .diagnostic_context
@@ -9972,7 +10001,7 @@ fn error_from_status_and_headers(
     });
     if category == ProviderErrorCategory::RateLimit || category == ProviderErrorCategory::Overloaded
     {
-        error.retry = retry_hint_from_response(headers, body).map(Box::new);
+        error.retry = retry_hint_from_response(headers, body);
     }
     error
 }
@@ -10153,8 +10182,8 @@ fn provider_error(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -10164,10 +10193,6 @@ fn json_response<T: Serialize>(value: &T) -> ServiceResponse {
         Ok(response) => response,
         Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
     }
-}
-
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
 }
 
 #[cfg(test)]
@@ -10408,7 +10433,7 @@ mod tests {
                 attempts
             });
             let mut request = test_request(Vec::new());
-            request.session_id = bcode_session_models::SessionId::new();
+            request.session_id = bcode_session_models::SessionId::new().into();
             request.provider_context.auth_pool =
                 Some(format!("session-retry-{selected}-{fallback_succeeds}"));
             request
@@ -10850,7 +10875,7 @@ mod tests {
         run_provider_conformance_suite,
     };
     use bcode_openai_responses::{ResponsesContent, responses_tool_items};
-    use bcode_plugin_sdk::{PluginConfigContext, ServiceCancellation};
+    use bcode_plugin_sdk::ServiceCancellation;
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex as StdMutex;
@@ -12061,27 +12086,31 @@ mod tests {
 
     #[test]
     fn history_capabilities_are_credential_free_and_do_not_overclaim_coverage() {
-        use bcode_model::history::{
-            HistoryCapabilities, HistoryCapabilitiesRequest, HistoryScopeSupport,
-            OP_HISTORY_CAPABILITIES,
+        use bcode_model::contract::client::{
+            HistoryCapabilitiesEndpoint, HistoryCapabilitiesRequest as Call,
         };
+        use bcode_model::{HistoryCapabilitiesRequest, HistoryScopeSupport};
         let mut invoker = OpenAiPluginInvoker::default();
-        let result: HistoryCapabilities = invoker
-            .invoke_json(
+        let result =
+            bcode_model_provider_runtime::invoke_endpoint::<HistoryCapabilitiesEndpoint, _>(
+                &mut invoker,
                 None,
-                OP_HISTORY_CAPABILITIES,
-                &HistoryCapabilitiesRequest { schema_version: 1 },
+                &Call {
+                    request: HistoryCapabilitiesRequest { schema_version: 1 },
+                },
             )
             .unwrap();
         assert_eq!(result.schema_version, 1);
-        assert_eq!(result.auth_schemes, ["chatgpt".to_owned()].into());
+        assert_eq!(result.auth_schemes, ["chatgpt".to_owned()]);
         assert_eq!(result.ordinary, HistoryScopeSupport::Unverified);
         assert_eq!(result.archived, HistoryScopeSupport::Unverified);
         assert_eq!(result.projects, HistoryScopeSupport::Unsupported);
-        let result: Result<HistoryCapabilities, String> = invoker.invoke_json(
+        let result = bcode_model_provider_runtime::invoke_endpoint::<HistoryCapabilitiesEndpoint, _>(
+            &mut invoker,
             None,
-            OP_HISTORY_CAPABILITIES,
-            &HistoryCapabilitiesRequest { schema_version: 2 },
+            &Call {
+                request: HistoryCapabilitiesRequest { schema_version: 2 },
+            },
         );
         assert!(result.unwrap_err().contains("history_unsupported_version"));
     }
@@ -12093,15 +12122,21 @@ mod tests {
             (2, "history_unsupported_version"),
             (1, "history_auth_required"),
         ] {
-            let request = bcode_model::history::ListHistoryPageRequest {
+            let request = bcode_model::ListHistoryPageRequest {
                 schema_version,
                 provider_context: bcode_model::ProviderRequestContext::default(),
                 offset: 0,
                 limit: 20,
                 archived: false,
             };
-            let result: Result<bcode_model::history::ListHistoryPageResponse, String> =
-                invoker.invoke_json(None, bcode_model::history::OP_LIST_HISTORY_PAGE, &request);
+            let result = bcode_model_provider_runtime::invoke_endpoint::<
+                bcode_model::contract::client::ListHistoryPageEndpoint,
+                _,
+            >(
+                &mut invoker,
+                None,
+                &bcode_model::contract::client::ListHistoryPageRequest { request },
+            );
             assert!(result.unwrap_err().contains(expected));
         }
     }
@@ -12110,18 +12145,20 @@ mod tests {
     fn history_service_rejects_unknown_version_before_auth_or_network() {
         let mut invoker = OpenAiPluginInvoker::default();
         for schema_version in [2, 1] {
-            let request = bcode_model::history::LoadHistorySnapshotRequest {
+            let request = bcode_model::LoadHistorySnapshotRequest {
                 schema_version,
                 provider_context: bcode_model::ProviderRequestContext::default(),
                 conversation_id: "synthetic".into(),
                 selected_node: None,
             };
-            let result: Result<bcode_session_import::ImportableHistorySnapshot, String> = invoker
-                .invoke_json(
-                    None,
-                    bcode_model::history::OP_LOAD_HISTORY_SNAPSHOT,
-                    &request,
-                );
+            let result = bcode_model_provider_runtime::invoke_endpoint::<
+                bcode_model::contract::client::LoadHistorySnapshotEndpoint,
+                _,
+            >(
+                &mut invoker,
+                None,
+                &bcode_model::contract::client::LoadHistorySnapshotRequest { request },
+            );
             let expected = if schema_version == 1 {
                 "history_auth_required"
             } else {
@@ -12153,33 +12190,16 @@ mod tests {
             )
         }
 
-        fn invoke_json<Q, R>(
+        fn invoke(
             &mut self,
             _provider_plugin_id: Option<&str>,
-            operation: &'static str,
-            request: &Q,
-        ) -> Result<R, String>
-        where
-            Q: serde::Serialize,
-            R: serde::de::DeserializeOwned,
-        {
-            let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
-                plugin_id: PROVIDER_ID.to_string(),
-                request: ServiceRequest {
-                    interface_id: MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                    operation: operation.to_string(),
-                    payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
-                },
-                config: PluginConfigContext::default(),
-                events: ServiceEventEmitter::default(),
-                cancellation: ServiceCancellation::default(),
-                bridge: ServiceBridge::default(),
-                transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-            });
-            if let Some(error) = response.error {
-                return Err(format!("{}: {}", error.code, error.message));
-            }
-            serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+            request: bcode_plugin_sdk::ServiceRequest,
+        ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
+            Ok(bcode_model_provider_runtime::invoke_in_process(
+                PROVIDER_ID,
+                request,
+                |context| self.plugin.invoke_service_concurrent(context),
+            ))
         }
     }
 
@@ -13176,7 +13196,9 @@ mod tests {
         request.tool_call_policy.parallel = Some(false);
         request.provider_context.request.insert(
             format!("bcode.extension/{PROVIDER_ID}"),
-            bcode_model::ProviderRequestValue::String("not-an-object".to_string()),
+            bcode_model::ProviderRequestValue::String {
+                value: "not-an-object".to_string(),
+            },
         );
 
         let error = validate_openai_request(&settings, &request)
@@ -13203,7 +13225,9 @@ mod tests {
         let responses = test_settings(test_api_key_auth(), OpenAiCompatibleDialect::ResponsesApi);
         request.provider_context.request.insert(
             "bcode.extension/other.provider".to_string(),
-            bcode_model::ProviderRequestValue::Object(BTreeMap::new()),
+            bcode_model::ProviderRequestValue::Object {
+                value: BTreeMap::new(),
+            },
         );
         let error =
             validate_openai_request(&responses, &request).expect_err("foreign owner must fail");
@@ -13258,7 +13282,7 @@ mod tests {
         request.parameters = bcode_model::ModelParameters::default();
         request.provider_context.request.insert(
             "custom".to_string(),
-            bcode_model::ProviderRequestValue::Bool(true),
+            bcode_model::ProviderRequestValue::Bool { value: true },
         );
         let error = validate_openai_request(&chat, &request).expect_err("options must fail");
         assert_eq!(error.code, "chat_provider_options_unsupported");
@@ -13417,26 +13441,13 @@ mod tests {
 
     #[test]
     fn cancelled_run_turn_signals_active_adapter_state() {
+        extern "C" fn discard(_: *const u8, _: usize, _: *mut std::ffi::c_void) {}
         let turn = TurnState::default();
         turn.push(ProviderTurnEvent::TurnStarted);
-        let context = NativeServiceContext {
-            plugin_id: PROVIDER_ID.to_string(),
-            request: ServiceRequest {
-                interface_id: MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-                operation: OP_RUN_TURN.to_owned(),
-                payload: Vec::new(),
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        };
-        context.cancellation.cancel();
-        let response = stream_turn_events(&turn, &context);
-        assert!(response.error.is_none());
-        let response: RunTurnResponse =
-            serde_json::from_slice(&response.payload).expect("run response");
+        let events = ServiceEventEmitter::new(Some(discard), std::ptr::null_mut());
+        let cancellation = ServiceCancellation::default();
+        cancellation.cancel();
+        let response = stream_turn_events(&turn, &cancellation, TurnEvents::new(&events));
         assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
         assert!(turn.is_cancelled());
     }
@@ -13521,7 +13532,7 @@ mod tests {
             .iter()
             .find(|model| model.model_id == "fixture-unknown-xai")
             .unwrap();
-        assert!(unknown.capabilities.is_empty());
+        assert_eq!(unknown.capabilities, Vec::new());
         assert!(unknown.pricing.is_none());
         assert!(unknown.context_window.is_none());
     }
@@ -14107,7 +14118,7 @@ mod tests {
     }
 
     fn attach_lineage(request: &mut ModelTurnRequest, references: &[(usize, usize)]) {
-        use bcode_model::lineage::{ContextLineageEntry, RequestContextLineage};
+        use bcode_model::{ContextLineageEntry, RequestContextLineage};
         request.context_lineage = Some(RequestContextLineage {
             version: 1,
             request_ordinal: 19,
@@ -14120,8 +14131,8 @@ mod tests {
                         source_ordinal: index as u64,
                         operation_ordinal: 8,
                         mandatory: true,
-                        message_index,
-                        block_index,
+                        message_index: u64::try_from(message_index).unwrap(),
+                        block_index: u64::try_from(block_index).unwrap(),
                     },
                 )
                 .collect(),
@@ -14130,7 +14141,7 @@ mod tests {
 
     #[test]
     fn responses_receipt_tracks_wire_text_and_structured_tool_outputs() {
-        use bcode_model::lineage::ContextRepresentationDisposition as D;
+        use bcode_model::ContextRepresentationDisposition as D;
         let output = ModelMessage {
             role: MessageRole::Tool,
             content: vec![ContentBlock::ToolResult {
@@ -14193,7 +14204,7 @@ mod tests {
 
     #[test]
     fn responses_receipt_mixed_rich_tool_message_never_certifies_later_orphan() {
-        use bcode_model::lineage::ContextRepresentationDisposition as D;
+        use bcode_model::ContextRepresentationDisposition as D;
         let mut request = test_request(vec![
             ModelMessage {
                 role: MessageRole::Assistant,
@@ -14262,7 +14273,7 @@ mod tests {
 
     #[test]
     fn responses_receipt_unknown_rich_and_skipped_continuation_sources() {
-        use bcode_model::lineage::ContextRepresentationDisposition as D;
+        use bcode_model::ContextRepresentationDisposition as D;
         let mut request = test_request(vec![
             text_message(MessageRole::User, "retained history"),
             text_message(MessageRole::User, "new input"),
@@ -14322,7 +14333,7 @@ mod tests {
 
     #[test]
     fn chat_conversion_lineage_tracks_text_tool_output_and_orphan_demotion() {
-        use bcode_model::lineage::ContextRepresentationDisposition as D;
+        use bcode_model::ContextRepresentationDisposition as D;
         let tool_output = ModelMessage {
             role: MessageRole::Tool,
             content: vec![ContentBlock::ToolResult {
@@ -14378,7 +14389,7 @@ mod tests {
 
     #[test]
     fn lineage_unsupported_conversion_is_unknown_and_future_input_is_rejected() {
-        use bcode_model::lineage::ContextRepresentationDisposition as D;
+        use bcode_model::ContextRepresentationDisposition as D;
         let mut request = test_request(vec![ModelMessage {
             role: MessageRole::User,
             content: vec![ContentBlock::ProviderExtension {
@@ -15034,18 +15045,12 @@ mod tests {
     fn normalizer_service_needs_no_provider_configuration() {
         let original = bcode_session_models::OriginalUsage { provider_id:PROVIDER_ID.into(),api_shape:"responses".into(),complete:true,
             reports:vec![bcode_session_models::OriginalUsageReport {source:"response.completed".into(),usage_json:r#"{"input_tokens":100,"output_tokens":10,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":100}}"#.into(),confirmed:BTreeMap::new()}],..Default::default() };
-        let request = ServiceRequest {
-            interface_id: MODEL_PROVIDER_INTERFACE_ID.into(),
-            operation: bcode_model::OP_NORMALIZE_USAGE.into(),
-            payload: serde_json::to_vec(&original).unwrap(),
-        };
-        let response = bcode_model_provider_runtime::normalize_usage_service(
+        let normalized = bcode_model_provider_runtime::normalize_usage_service(
             PROVIDER_ID,
             usage_decoders(),
-            &request,
-        );
-        assert!(response.error.is_none());
-        let normalized: TokenUsage = serde_json::from_slice(&response.payload).unwrap();
+            &original,
+        )
+        .unwrap();
         assert_eq!(normalized.cache_write_input_tokens, Some(100));
     }
 
@@ -15102,7 +15107,7 @@ mod tests {
         let mut captured = None;
         recorder.finish(true, |event| {
             if let ProviderTurnEvent::OriginalUsage { original } = event {
-                captured = Some(*original);
+                captured = Some(original);
             }
         });
         let mut original = captured.unwrap();
@@ -15113,7 +15118,7 @@ mod tests {
         let debug = format!(
             "{:?}",
             ProviderTurnEvent::OriginalUsage {
-                original: Box::new(original.clone())
+                original: original.clone()
             }
         );
         assert!(!debug.contains("future_counter"));
@@ -15620,7 +15625,9 @@ mod tests {
             .expect("stream line should process");
         }
         turn.drain().into_iter().find_map(|event| match event {
-            ProviderTurnEvent::ProviderMetadata { key, value } if key == "provider_state" => {
+            ProviderTurnEvent::ProviderMetadata {
+                metadata: bcode_model::ProviderMetadata { key, value },
+            } if key == "provider_state" => {
                 Some(serde_json::from_str(&value).expect("provider state should be JSON"))
             }
             _ => None,
@@ -16720,7 +16727,7 @@ mod tests {
 
         assert!(turn.drain().iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ExactRequestInputTokens { tokens } if tokens.get() == 20
+            ProviderTurnEvent::ExactRequestInputTokens { tokens } if *tokens == 20
         )));
     }
 
@@ -16939,7 +16946,7 @@ mod tests {
         assert!(matches!(outcome, StreamOutcome::Finished));
         assert!(turn.drain().iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ProviderMetadata { key, value }
+            ProviderTurnEvent::ProviderMetadata { metadata: bcode_model::ProviderMetadata { key, value } }
                 if key == "provider_response_id" && value == "resp_123"
         )));
     }
@@ -16979,7 +16986,7 @@ mod tests {
         assert!(matches!(outcome, StreamOutcome::Finished));
         assert!(!turn.drain().iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ProviderMetadata { key, .. }
+            ProviderTurnEvent::ProviderMetadata { metadata: bcode_model::ProviderMetadata { key, .. } }
                 if key == "provider_response_id"
         )));
     }
@@ -17161,13 +17168,13 @@ mod tests {
                 .iter()
                 .filter(|event| !matches!(
                     event,
-                    ProviderTurnEvent::ProviderMetadata { key, .. } if key == "provider_state"
+                    ProviderTurnEvent::ProviderMetadata { metadata: bcode_model::ProviderMetadata { key, .. } } if key == "provider_state"
                 ))
                 .all(|event| !format!("{event:?}").contains("encrypted"))
         );
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ProviderMetadata { key, value }
+            ProviderTurnEvent::ProviderMetadata { metadata: bcode_model::ProviderMetadata { key, value } }
                 if key == "provider_state"
                     && value.contains("rs_1")
                     && value.contains("encrypted")
@@ -17609,7 +17616,7 @@ mod tests {
         )));
         assert!(events.iter().any(|event| matches!(
             event,
-            ProviderTurnEvent::ProviderMetadata { key, value }
+            ProviderTurnEvent::ProviderMetadata { metadata: bcode_model::ProviderMetadata { key, value } }
                 if key == "provider_response_id" && value == "resp_incomplete"
         )));
     }

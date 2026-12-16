@@ -884,7 +884,7 @@ fn build_turn_request(
     max_output_tokens: u32,
 ) -> ModelTurnRequest {
     ModelTurnRequest {
-        session_id: SessionId::new(),
+        session_id: SessionId::new().into(),
         turn_id: id.to_owned(),
         model_id,
         provider_context,
@@ -955,7 +955,7 @@ async fn stream_provider_turn(
             }
         };
         received = true;
-        let Ok(event) = serde_json::from_slice::<bcode_model::ProviderTurnEvent>(&payload) else {
+        let Ok(event) = bcode_model::decode_turn_event(&payload) else {
             stream_failed = true;
             break;
         };
@@ -1209,8 +1209,8 @@ fn project_event(event: bcode_model::ProviderTurnEvent) -> Option<bcode_model::P
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
         }),
@@ -1938,8 +1938,8 @@ mod tests {
             provider_message: Some("secret".into()),
             failure: None,
             request_id: Some("private-id".into()),
-            diagnostic_context: Box::new(BTreeMap::from([("private".into(), "secret".into())])),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::from([("private".into(), "secret".into())]),
+            sources: Vec::new(),
             retry: None,
         };
         let projected = project_event(bcode_model::ProviderTurnEvent::Error { error }).unwrap();
@@ -1962,8 +1962,10 @@ mod tests {
         assert_eq!(state.events.front().unwrap().sequence, 45);
         assert!(
             project_event(bcode_model::ProviderTurnEvent::ProviderMetadata {
-                key: "secret".into(),
-                value: "opaque".into()
+                metadata: bcode_model::ProviderMetadata {
+                    key: "secret".into(),
+                    value: "opaque".into()
+                }
             })
             .is_none()
         );

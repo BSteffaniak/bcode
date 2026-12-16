@@ -151,13 +151,13 @@ fn normalized_usage(
         cached_input_tokens: usage.cached_input_tokens,
         cache_write_input_tokens: usage.cache_write_input_tokens,
         reasoning_tokens: usage.reasoning_tokens,
-        details: details.into_boxed_slice(),
-        pricing_context: Box::new(bcode_model::ModelPricingContext {
+        details,
+        pricing_context: bcode_model::ModelPricingContext {
             service_tier: usage.pricing_context.service_tier.clone(),
             invocation_class,
             billing_scope: usage.pricing_context.billing_scope.clone(),
             request_input_tokens: usage.pricing_context.request_input_tokens,
             cache_ttl_seconds: usage.pricing_context.cache_ttl_seconds,
-        }),
+        },
     })
 }

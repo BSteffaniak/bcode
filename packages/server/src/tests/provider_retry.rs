@@ -9,8 +9,8 @@ fn transient_error(category: bcode_model::ProviderErrorCategory) -> bcode_model:
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }

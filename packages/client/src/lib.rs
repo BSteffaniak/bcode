@@ -2236,7 +2236,15 @@ mod runtime_context_auth_tests {
     #[test]
     fn provider_validation_decode_preserves_negative_result_and_redacts_errors() {
         let result = decode_provider_validation(&PluginServiceResponse {
-            payload: br#"{"valid":false}"#.to_vec(),
+            payload: bcode_plugin_sdk::endpoint_response::<
+                bcode_model::contract::client::ValidateConfigEndpoint,
+            >(&bcode_model::ValidateConfigResponse {
+                valid: false,
+                message: None,
+                failures: Vec::new(),
+                metadata: std::collections::BTreeMap::new(),
+            })
+            .payload,
             error: None,
         })
         .unwrap();
@@ -2376,7 +2384,10 @@ fn decode_provider_validation(
             "Provider configuration validation failed.".to_owned(),
         ));
     }
-    serde_json::from_slice(&response.payload).map_err(|_| {
+    bcode_plugin_sdk::decode_endpoint_response_payload::<
+        bcode_model::contract::client::ValidateConfigEndpoint,
+    >(&response.payload)
+    .map_err(|_| {
         ClientError::Protocol(
             "Provider returned an incompatible configuration validation response.".to_owned(),
         )
@@ -6844,21 +6855,28 @@ impl BcodeClient {
                 .map_or_else(Default::default, |context| context.provider_context.clone()),
             ..Default::default()
         };
-        let payload = serde_json::to_vec(&request).map_err(|_| {
+        let payload = bcode_plugin_sdk::endpoint_request_payload::<
+            bcode_model::contract::client::ValidateConfigEndpoint,
+        >(&bcode_model::contract::client::ValidateConfigRequest { request })
+        .map_err(|_| {
             ClientError::Protocol("Provider validation request could not be encoded.".to_owned())
         })?;
         let response = if let Some(provider) = provider_plugin_id {
             self.invoke_plugin_service(
                 provider,
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-                bcode_model::OP_VALIDATE_CONFIG.to_owned(),
+                bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_model::contract::OP_VALIDATE_CONFIG
+                    .as_str()
+                    .to_owned(),
                 payload,
             )
             .await?
         } else {
             self.call_plugin_service(
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-                bcode_model::OP_VALIDATE_CONFIG.to_owned(),
+                bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+                bcode_model::contract::OP_VALIDATE_CONFIG
+                    .as_str()
+                    .to_owned(),
                 payload,
             )
             .await?
@@ -8564,6 +8582,28 @@ mod client_timeout_tests {
         }
     }
 
+    /// Check a framed `validate_config` request and answer it as valid.
+    #[cfg(unix)]
+    fn answer_validate_config(
+        payload: &[u8],
+        expected_context: &bcode_model::ProviderRequestContext,
+    ) -> Vec<u8> {
+        type Endpoint = bcode_model::contract::client::ValidateConfigEndpoint;
+        let request = bcode_plugin_sdk::decode_endpoint_request_payload::<Endpoint>(payload)
+            .unwrap()
+            .request;
+        assert_eq!(&request.provider_context, expected_context);
+        assert!(request.config.is_empty());
+        assert!(request.profile.is_none());
+        bcode_plugin_sdk::endpoint_response::<Endpoint>(&bcode_model::ValidateConfigResponse {
+            valid: true,
+            message: None,
+            failures: Vec::new(),
+            metadata: std::collections::BTreeMap::new(),
+        })
+        .payload
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn provider_validation_transmits_normalized_payload_on_both_dispatch_paths() {
@@ -8631,16 +8671,14 @@ mod client_timeout_tests {
                         }
                         other => panic!("unexpected request: {other:?}"),
                     };
-                assert_eq!(interface_id, bcode_model::MODEL_PROVIDER_INTERFACE_ID);
-                assert_eq!(operation, bcode_model::OP_VALIDATE_CONFIG);
-                let request: bcode_model::ValidateConfigRequest =
-                    serde_json::from_slice(&payload).unwrap();
-                assert_eq!(request.provider_context, expected_context);
-                assert!(request.config.is_empty());
-                assert!(request.profile.is_none());
+                assert_eq!(interface_id, bcode_model::contract::INTERFACE_ID.as_str());
+                assert_eq!(
+                    operation,
+                    bcode_model::contract::OP_VALIDATE_CONFIG.as_str()
+                );
                 let response = Response::Ok(ResponsePayload::PluginServiceResult {
                     response: PluginServiceResponse {
-                        payload: br#"{"valid":true}"#.to_vec(),
+                        payload: answer_validate_config(&payload, &expected_context),
                         error: None,
                     },
                 });

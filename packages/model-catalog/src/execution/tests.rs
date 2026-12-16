@@ -9,7 +9,7 @@ fn model() -> bcode_model::ModelInfo {
         context_window: None,
         max_output_tokens: None,
         max_image_input_base64_bytes: None,
-        capabilities: std::collections::BTreeSet::default(),
+        capabilities: Vec::new(),
         feature_support: bcode_model::ModelFeatureSupport::default(),
         reasoning: None,
         cache: bcode_model::ModelCacheInfo::default(),

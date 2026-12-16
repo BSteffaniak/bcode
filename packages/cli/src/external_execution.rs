@@ -41,13 +41,13 @@ pub fn usage(
 ) -> Result<bcode_model::AuthUsageResponse, String> {
     let target = &connection.grant.target;
     let choices: bcode_model::StartupModelChoicesResponse = host
-        .invoke_service_json(
+        .invoke_endpoint::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
             &target.plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_MODEL_CHOICES,
-            &bcode_model::StartupRecommendationRequest {
-                auth_provider_id: target.provider_id.clone(),
-                method_id: target.method_id.clone(),
+            &bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: target.provider_id.clone(),
+                    method_id: target.method_id.clone(),
+                },
             },
         )
         .map_err(|_| "the provider offers no model for this connection".to_owned())?;
@@ -68,13 +68,13 @@ pub fn usage(
         location,
     )?
     .ok_or("external connection unavailable")?;
-    host.invoke_service_json(
+    host.invoke_endpoint::<bcode_model::contract::client::AuthUsageEndpoint>(
         &target.plugin_id,
-        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-        bcode_model::OP_AUTH_USAGE,
-        &bcode_model::AuthUsageRequest {
-            provider_context: context,
-            meter_ids: Vec::new(),
+        &bcode_model::contract::client::AuthUsageRequest {
+            request: bcode_model::AuthUsageRequest {
+                provider_context: context,
+                meter_ids: Vec::new(),
+            },
         },
     )
     .map_err(|error| format!("usage unavailable: {error}"))
@@ -103,13 +103,13 @@ pub fn resolve(
         .approved_target(binding)
         .map_err(|error| error.to_string())?;
     let choices: bcode_model::StartupModelChoicesResponse = host
-        .invoke_service_json(
+        .invoke_endpoint::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
             plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_MODEL_CHOICES,
-            &bcode_model::StartupRecommendationRequest {
-                auth_provider_id: target.provider_id,
-                method_id: target.method_id,
+            &bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: target.provider_id,
+                    method_id: target.method_id,
+                },
             },
         )
         .map_err(|_| {
@@ -144,6 +144,7 @@ mod tests {
     use super::*;
     use crate::{CliPluginTurnInvoker, configured_provider_context};
     use bcode_model_provider_runtime::BlockingModelProviderInvoker as _;
+    use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
     use bcode_plugin_sdk::{NativeServiceContext, RustPlugin, ServiceResponse};
     use bcode_provider_auth::external_auth::discover;
     use bcode_provider_auth_models::external::{
@@ -226,47 +227,76 @@ mod tests {
         }
 
         fn invoke_service(&mut self, context: NativeServiceContext) -> ServiceResponse {
-            match context.request.operation.as_str() {
-                bcode_model::OP_STARTUP_MODEL_CHOICES => {
-                    let request: bcode_model::StartupRecommendationRequest =
-                        context.request.payload_json().unwrap();
-                    assert_eq!(request.auth_provider_id, "cli-fixture");
-                    assert_eq!(request.method_id, "api_key");
-                    ServiceResponse::json(&bcode_model::StartupModelChoicesResponse {
-                        choices: vec![bcode_model::StartupRecommendation {
-                            provider_plugin_id: "fixture.cli".into(),
-                            model_id: "synthetic-model".into(),
-                            settings: settings(),
-                        }],
-                        routing_settings: Vec::new(),
-                    })
-                    .unwrap()
-                }
-                bcode_model::OP_RUN_TURN => {
-                    let request: bcode_model::ModelTurnRequest =
-                        context.request.payload_json().unwrap();
-                    assert_eq!(request.model_id, "synthetic-model");
-                    assert_eq!(request.provider_context.settings, settings());
-                    assert_eq!(request.provider_context.auth_candidates, []);
-                    assert!(request.provider_context.env.is_empty());
-                    // Echo the credential the provider received so the test can check custody.
-                    let key = &request.provider_context.auth.unwrap().credentials["api_key"].value;
-                    for event in [
-                        bcode_model::ProviderTurnEvent::TurnStarted,
-                        bcode_model::ProviderTurnEvent::TextDelta { text: key.clone() },
-                        bcode_model::ProviderTurnEvent::TurnFinished {
-                            stop_reason: bcode_model::StopReason::EndTurn,
-                        },
-                    ] {
-                        context.events.emit(&serde_json::to_vec(&event).unwrap());
-                    }
-                    ServiceResponse::json(&bcode_model::RunTurnResponse {
-                        stop_reason: Some(bcode_model::StopReason::EndTurn),
-                    })
-                    .unwrap()
-                }
-                _ => panic!("unexpected provider operation"),
+            model_provider_service::serve(self, &context)
+        }
+    }
+
+    impl ModelProvider for FakeProvider {
+        fn capabilities(
+            &self,
+            _: &NativeServiceContext,
+            _: bcode_model::ProviderCapabilitiesRequest,
+        ) -> Answer<bcode_model::ProviderCapabilities> {
+            Err(model_provider_service::unsupported())
+        }
+
+        fn models(
+            &self,
+            _: &NativeServiceContext,
+            _: bcode_model::ModelListRequest,
+        ) -> Answer<bcode_model::ModelList> {
+            Err(model_provider_service::unsupported())
+        }
+
+        fn validate_config(
+            &self,
+            _: &NativeServiceContext,
+            _: bcode_model::ValidateConfigRequest,
+        ) -> Answer<bcode_model::ValidateConfigResponse> {
+            Err(model_provider_service::unsupported())
+        }
+
+        fn startup_model_choices(
+            &self,
+            _: &NativeServiceContext,
+            request: bcode_model::StartupRecommendationRequest,
+        ) -> Answer<bcode_model::StartupModelChoicesResponse> {
+            assert_eq!(request.auth_provider_id, "cli-fixture");
+            assert_eq!(request.method_id, "api_key");
+            Ok(bcode_model::StartupModelChoicesResponse {
+                choices: vec![bcode_model::StartupRecommendation {
+                    provider_plugin_id: "fixture.cli".into(),
+                    model_id: "synthetic-model".into(),
+                    settings: settings(),
+                }],
+                routing_settings: Vec::new(),
+            })
+        }
+
+        fn run_turn(
+            &self,
+            _: &NativeServiceContext,
+            request: bcode_model::ModelTurnRequest,
+            events: TurnEvents<'_>,
+        ) -> Answer<bcode_model::RunTurnResponse> {
+            assert_eq!(request.model_id, "synthetic-model");
+            assert_eq!(request.provider_context.settings, settings());
+            assert_eq!(request.provider_context.auth_candidates, []);
+            assert!(request.provider_context.env.is_empty());
+            // Echo the credential the provider received so the test can check custody.
+            let key = &request.provider_context.auth.unwrap().credentials["api_key"].value;
+            for event in [
+                bcode_model::ProviderTurnEvent::TurnStarted,
+                bcode_model::ProviderTurnEvent::TextDelta { text: key.clone() },
+                bcode_model::ProviderTurnEvent::TurnFinished {
+                    stop_reason: bcode_model::StopReason::EndTurn,
+                },
+            ] {
+                events.emit(&event).unwrap();
             }
+            Ok(bcode_model::RunTurnResponse {
+                stop_reason: Some(bcode_model::StopReason::EndTurn),
+            })
         }
     }
 

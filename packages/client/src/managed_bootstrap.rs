@@ -217,7 +217,7 @@ impl ManagedSessionClient {
             .plugin_services()
             .await?
             .into_iter()
-            .filter(|service| service.interface_id == bcode_model::MODEL_PROVIDER_INTERFACE_ID)
+            .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
             .map(|service| service.plugin_id)
             .collect())
     }

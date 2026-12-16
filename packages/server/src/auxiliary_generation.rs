@@ -10,9 +10,8 @@ use super::{
     session_token_usage, stable_json_hash,
 };
 use bcode_model::{
-    ContentBlock, ContextManagementRequest, ConversationReuseHints, MODEL_PROVIDER_INTERFACE_ID,
-    MessageRole, ModelMessage, ModelParameters, ModelTurnRequest, OP_RUN_TURN, PromptCacheHints,
-    ProviderTurnEvent,
+    ContentBlock, ContextManagementRequest, ConversationReuseHints, MessageRole, ModelMessage,
+    ModelParameters, ModelTurnRequest, PromptCacheHints, ProviderTurnEvent,
 };
 use bcode_plugin::{PluginInvocationScope, StreamingServiceInvocationEvent};
 use bcode_plugin_sdk::ServiceCancellation;
@@ -152,7 +151,7 @@ fn prepare_request(
 ) -> ModelTurnRequest {
     ModelTurnRequest {
         context_lineage: None,
-        session_id: input.session_id,
+        session_id: input.session_id.into(),
         turn_id: format!("{}-auxiliary-{}", input.session_id, uuid::Uuid::new_v4()),
         model_id: target.model_id.clone(),
         provider_context: target.provider_context.clone(),
@@ -234,19 +233,23 @@ async fn stream(
     deadline: tokio::time::Instant,
     collected: &mut Collected,
 ) -> Result<(), GenerationError> {
-    let payload =
-        serde_json::to_vec(request).map_err(bcode_plugin::PluginServiceCallError::RequestEncode)?;
+    let payload = bcode_model::run_turn_payload(request).map_err(|message| {
+        bcode_plugin::PluginServiceCallError::Service {
+            code: "invalid_request".to_owned(),
+            message,
+        }
+    })?;
     let mut invocation = tokio::time::timeout_at(
         deadline,
         state.plugins.invoke_service_with_events_and_bridge_scoped(
             provider,
-            MODEL_PROVIDER_INTERFACE_ID,
-            OP_RUN_TURN,
+            bcode_model::contract::INTERFACE_ID.as_str(),
+            bcode_model::contract::OP_RUN_TURN.as_str(),
             payload,
             PluginInvocationScope::session(request.session_id.to_string()),
             Some(super::server_model_provider_bridge(
                 state.plugins.clone(),
-                state.session_config(request.session_id).await,
+                state.session_config(request.session_id.into()).await,
                 state.optional_judgement.invalidation_handle(),
                 &request.turn_id,
                 provider,
@@ -266,8 +269,12 @@ async fn stream(
             };
             match next.map_err(GenerationError::from)? {
                 StreamingServiceInvocationEvent::Event(payload) => {
-                    let event = serde_json::from_slice::<ProviderTurnEvent>(&payload)
-                        .map_err(bcode_plugin::PluginServiceCallError::ResponseDecode)?;
+                    let event = bcode_model::decode_turn_event(&payload).map_err(|message| {
+                        bcode_plugin::PluginServiceCallError::Service {
+                            code: "invalid_response".to_owned(),
+                            message,
+                        }
+                    })?;
                     if collected.apply(event)? {
                         return Ok(());
                     }

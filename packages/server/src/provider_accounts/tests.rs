@@ -1,5 +1,6 @@
 //! Offline account-routing regression tests. All credentials and state are temporary fixtures.
 
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
@@ -65,84 +66,116 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
         &mut self,
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
-        if context.request.operation == bcode_model::OP_CONTEXT_MANAGEMENT_CAPABILITIES {
-            return bcode_plugin_sdk::ServiceResponse::json(
-                &bcode_model::ContextManagementCapabilities::default(),
-            )
-            .unwrap();
-        }
-        if context.request.operation == bcode_model::OP_MODELS {
-            // Account routing requests carry routing settings only; no credentials may be
-            // required to answer them.
-            let request: bcode_model::ModelListRequest = context.request.payload_json().unwrap();
-            assert!(request.provider_context.auth.is_none());
-            let catalog_provider = request
-                .provider_context
-                .settings
-                .get("catalog_provider_id")
-                .cloned()
-                .unwrap_or_default();
-            let ids = match catalog_provider.as_str() {
-                "opencode-go" => vec!["glm-5", "grok-4.7"],
-                _ => vec!["gpt-5"],
-            };
-            return bcode_plugin_sdk::ServiceResponse::json(&bcode_model::ModelList {
-                models: ids
-                    .into_iter()
-                    .map(|id| bcode_model::ModelInfo {
-                        model_id: id.into(),
-                        display_name: id.into(),
-                        is_default: false,
-                        context_window: None,
-                        max_output_tokens: None,
-                        max_image_input_base64_bytes: None,
-                        capabilities: BTreeSet::from([bcode_model::ModelCapability::ToolCalls]),
-                        feature_support: bcode_model::ModelFeatureSupport::default(),
-                        reasoning: None,
-                        cache: bcode_model::ModelCacheInfo::default(),
-                        metadata_source: None,
-                        pricing: None,
-                        api_surface: None,
-                        visibility: bcode_model::ModelVisibility::default(),
-                    })
-                    .collect(),
-                catalog: bcode_model::ModelCatalogHints::default(),
-            })
-            .unwrap();
-        }
-        if context.request.operation == bcode_model::OP_RUN_TURN {
-            let request: bcode_model::ModelTurnRequest = context.request.payload_json().unwrap();
-            assert_eq!(
-                request.provider_context.account_reference.as_deref(),
-                Some("go")
-            );
-            assert_eq!(
-                request.provider_context.settings["base_url"],
-                "https://go.invalid/v1"
-            );
-            assert_eq!(
-                request.provider_context.request.get("fixture-extension"),
-                Some(&bcode_model::ProviderRequestValue::from(
-                    serde_json::json!({"keep": true})
-                ))
-            );
-            let auth = request.provider_context.auth.as_ref().unwrap();
-            assert_eq!(auth.profile.as_deref(), Some("go"));
-            assert_eq!(auth.credentials["api_key"].value, "fixture-go-secret");
-            return account_dispatched(&context);
-        }
+        model_provider_service::serve(self, &context)
+    }
+}
+
+impl ModelProvider for Provider {
+    fn capabilities(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        _: bcode_model::ProviderCapabilitiesRequest,
+    ) -> Answer<bcode_model::ProviderCapabilities> {
+        Err(model_provider_service::unsupported())
+    }
+
+    fn validate_config(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        _: bcode_model::ValidateConfigRequest,
+    ) -> Answer<bcode_model::ValidateConfigResponse> {
+        Err(model_provider_service::unsupported())
+    }
+
+    fn context_management_capabilities(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        _: bcode_model::ContextManagementCapabilitiesRequest,
+    ) -> Answer<bcode_model::ContextManagementCapabilities> {
+        Ok(bcode_model::ContextManagementCapabilities::default())
+    }
+
+    fn models(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        request: bcode_model::ModelListRequest,
+    ) -> Answer<bcode_model::ModelList> {
+        // Account routing requests carry routing settings only; no credentials may be
+        // required to answer them.
+        assert!(request.provider_context.auth.is_none());
+        let catalog_provider = request
+            .provider_context
+            .settings
+            .get("catalog_provider_id")
+            .cloned()
+            .unwrap_or_default();
+        let ids = match catalog_provider.as_str() {
+            "opencode-go" => vec!["glm-5", "grok-4.7"],
+            _ => vec!["gpt-5"],
+        };
+        Ok(bcode_model::ModelList {
+            models: ids
+                .into_iter()
+                .map(|id| bcode_model::ModelInfo {
+                    model_id: id.into(),
+                    display_name: id.into(),
+                    is_default: false,
+                    context_window: None,
+                    max_output_tokens: None,
+                    max_image_input_base64_bytes: None,
+                    capabilities: bcode_model::sorted_set([
+                        bcode_model::ModelCapability::ToolCalls,
+                    ]),
+                    feature_support: bcode_model::ModelFeatureSupport::default(),
+                    reasoning: None,
+                    cache: bcode_model::ModelCacheInfo::default(),
+                    metadata_source: None,
+                    pricing: None,
+                    api_surface: None,
+                    visibility: bcode_model::ModelVisibility::default(),
+                })
+                .collect(),
+            catalog: bcode_model::ModelCatalogHints::default(),
+        })
+    }
+
+    fn run_turn(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        request: bcode_model::ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<bcode_model::RunTurnResponse> {
         assert_eq!(
-            context.request.operation,
-            bcode_model::OP_STARTUP_MODEL_CHOICES
+            request.provider_context.account_reference.as_deref(),
+            Some("go")
         );
-        let request: bcode_model::StartupRecommendationRequest =
-            context.request.payload_json().unwrap();
+        assert_eq!(
+            request.provider_context.settings["base_url"],
+            "https://go.invalid/v1"
+        );
+        assert_eq!(
+            request.provider_context.request.get("fixture-extension"),
+            Some(&bcode_model::ProviderRequestValue::from(
+                serde_json::json!({"keep": true})
+            ))
+        );
+        let auth = request.provider_context.auth.as_ref().unwrap();
+        assert_eq!(auth.profile.as_deref(), Some("go"));
+        assert_eq!(auth.credentials["api_key"].value, "fixture-go-secret");
+        Ok(account_dispatched(events))
+    }
+
+    fn startup_model_choices(
+        &self,
+        _: &bcode_plugin_sdk::NativeServiceContext,
+        request: bcode_model::StartupRecommendationRequest,
+    ) -> Answer<bcode_model::StartupModelChoicesResponse> {
         let (model, endpoint) = match request.auth_provider_id.as_str() {
             "openai" => ("gpt-5", "https://sol.invalid/v1"),
             "opencode-go" => ("glm-5", "https://go.invalid/v1"),
             _ => panic!("unexpected fixture provider"),
         };
-        bcode_plugin_sdk::ServiceResponse::json(&bcode_model::StartupModelChoicesResponse {
+        Ok(bcode_model::StartupModelChoicesResponse {
             choices: vec![bcode_model::StartupRecommendation {
                 provider_plugin_id: PROVIDER.into(),
                 model_id: model.into(),
@@ -158,7 +191,6 @@ impl bcode_plugin_sdk::RustPlugin for Provider {
                 "catalog_provider_id".into(),
             ],
         })
-        .unwrap()
     }
 }
 
@@ -818,15 +850,12 @@ async fn assert_unavailable_credentials(
 mod daemon_lifecycle;
 
 /// Finish a fixture turn, emitting the evidence that it was dispatched with the account.
-fn account_dispatched(
-    context: &bcode_plugin_sdk::NativeServiceContext,
-) -> bcode_plugin_sdk::ServiceResponse {
+fn account_dispatched(events: TurnEvents<'_>) -> bcode_model::RunTurnResponse {
     let evidence = bcode_model::ProviderTurnEvent::TextDelta {
         text: "account-dispatched".into(),
     };
-    context.events.emit(&serde_json::to_vec(&evidence).unwrap());
-    bcode_plugin_sdk::ServiceResponse::json(&bcode_model::RunTurnResponse {
+    events.emit(&evidence).unwrap();
+    bcode_model::RunTurnResponse {
         stop_reason: Some(bcode_model::StopReason::EndTurn),
-    })
-    .unwrap()
+    }
 }

@@ -420,7 +420,7 @@ async fn slash_items(
         let services = client.plugin_services().await.ok()?;
         services
             .into_iter()
-            .filter(|service| service.interface_id == bcode_model::MODEL_PROVIDER_INTERFACE_ID)
+            .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
             .map(|service| {
                 item(
                     format!("/{} {}", parts[0], service.plugin_id),

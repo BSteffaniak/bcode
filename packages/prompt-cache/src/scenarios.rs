@@ -8,6 +8,9 @@
 use crate::analysis::{analyze_rounds, analyze_warm_repeat};
 use crate::expectations::{PromptCacheExpectationOverrides, expectations_from_claims};
 use crate::planning::{PromptCachePlanInput, estimated_tool_definition_tokens, plan_prompt_cache};
+use bcode_model::contract::client::{
+    CapabilitiesEndpoint, CapabilitiesRequest, ModelsEndpoint, ModelsRequest,
+};
 use bcode_model::{
     ContentBlock, MessageRole, ModelInfo, ModelList, ModelListRequest, ModelMessage,
     ModelParameters, ModelTurnRequest, PromptCacheHints, PromptCacheMode, PromptCachePoint,
@@ -268,7 +271,7 @@ where
         let session_id = bcode_session_models::SessionId::new();
         ModelTurnRequest {
             context_lineage: None,
-            session_id,
+            session_id: session_id.into(),
             turn_id: format!("prompt-cache-{session_id}"),
             model_id: self.model.model_id.clone(),
             provider_context: self.options.provider_context.clone(),
@@ -795,27 +798,29 @@ where
     I: BlockingModelProviderInvoker,
 {
     const SCENARIO: &str = "discovery";
-    let provider: ProviderCapabilities = invoke(
+    let provider: ProviderCapabilities = invoke::<CapabilitiesEndpoint, _>(
         invoker,
         options,
         SCENARIO,
-        bcode_model::OP_CAPABILITIES,
-        &ProviderCapabilitiesRequest {
-            provider_context: options.provider_context.clone(),
-            selected_model_id: options.model_id.clone(),
+        &CapabilitiesRequest {
+            request: ProviderCapabilitiesRequest {
+                provider_context: options.provider_context.clone(),
+                selected_model_id: options.model_id.clone(),
+            },
         },
     )?;
     if let Some(model) = &options.resolved_model {
         return Ok((provider, model.clone()));
     }
-    let models: ModelList = invoke(
+    let models: ModelList = invoke::<ModelsEndpoint, _>(
         invoker,
         options,
         SCENARIO,
-        bcode_model::OP_MODELS,
-        &ModelListRequest {
-            provider_context: options.provider_context.clone(),
-            selected_model_id: options.model_id.clone(),
+        &ModelsRequest {
+            request: ModelListRequest {
+                provider_context: options.provider_context.clone(),
+                selected_model_id: options.model_id.clone(),
+            },
         },
     )?;
     let model = options
@@ -916,21 +921,23 @@ where
     })
 }
 
-fn invoke<I, Q, R>(
+fn invoke<E, I>(
     invoker: &mut I,
     options: &PromptCacheScenarioOptions,
     scenario: &'static str,
-    operation: &'static str,
-    request: &Q,
-) -> Result<R, PromptCacheScenarioError>
+    request: &E::Request,
+) -> Result<E::Response, PromptCacheScenarioError>
 where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Response: bcode_model::ValidateContract,
     I: BlockingModelProviderInvoker,
-    Q: serde::Serialize,
-    R: serde::de::DeserializeOwned,
 {
-    invoker
-        .invoke_json(options.provider_plugin_id.as_deref(), operation, request)
-        .map_err(|message| PromptCacheScenarioError::Invocation { scenario, message })
+    bcode_model_provider_runtime::invoke_endpoint::<E, I>(
+        invoker,
+        options.provider_plugin_id.as_deref(),
+        request,
+    )
+    .map_err(|message| PromptCacheScenarioError::Invocation { scenario, message })
 }
 
 /// Set of TTLs the suite will exercise for a model, for callers that display a plan first.

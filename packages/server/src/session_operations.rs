@@ -332,22 +332,32 @@ pub async fn reprice(
                         if provider != original.provider_id {
                             return Err("original usage provider mismatch".into());
                         }
-                        let normalized: bcode_model::TokenUsage = plugins
-                            .invoke_service_json_scoped_with_timeout(
+                        let rejected = || {
+                            "provider usage normalizer unavailable or rejected evidence".to_owned()
+                        };
+                        let request = bcode_plugin::endpoint_service_request::<
+                            bcode_model::contract::client::NormalizeUsageEndpoint,
+                        >(&bcode_model::contract::client::NormalizeUsageRequest {
+                            original,
+                        })
+                        .map_err(|_| rejected())?;
+                        let response = plugins
+                            .invoke_service_scoped_with_timeout(
                                 &provider,
-                                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                                bcode_model::OP_NORMALIZE_USAGE,
-                                &original,
+                                request.interface_id,
+                                request.operation,
+                                request.payload,
                                 // Offline decoding must not acquire/reenter the session actor
                                 // that is coordinating this explicit maintenance operation.
                                 super::PluginInvocationScope::Global,
                                 std::time::Duration::from_secs(5),
                             )
                             .await
-                            .map_err(|_| {
-                                "provider usage normalizer unavailable or rejected evidence"
-                                    .to_owned()
-                            })?;
+                            .map_err(|_| rejected())?;
+                        let normalized = bcode_plugin::decode_endpoint_service_response::<
+                            bcode_model::contract::client::NormalizeUsageEndpoint,
+                        >(&response)
+                        .map_err(|_| rejected())?;
                         super::replace_normalized_usage(&mut facts, &normalized);
                     }
                     let cost = bcode_model_catalog::price_session_usage(&catalog, &facts);

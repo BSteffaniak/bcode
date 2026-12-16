@@ -1,73 +1,28 @@
 //! Original provider billing observations retained independently of normalization.
 
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub use crate::bpdl::provider_output::{OriginalUsage, OriginalUsageReport, UsageCaptureIssue};
 
 /// Maximum retained billing data per provider request.
 pub const MAX_ORIGINAL_USAGE_BYTES: usize = 64 * 1024;
 /// Maximum independently reported usage fragments per request.
 pub const MAX_ORIGINAL_USAGE_REPORTS: usize = 64;
 
-/// Billing-only provider evidence. Never include this in frontend snapshots or model context.
-/// The enclosing provider/session contracts define compatibility; this data has no own version.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OriginalUsage {
-    /// Provider plugin responsible for interpreting the reports.
-    pub provider_id: String,
-    /// Provider API shape, such as `responses`, `messages`, or `converse_sdk`.
-    pub api_shape: String,
-    /// Request billing settings, kept distinct from confirmed response fields.
-    #[serde(default)]
-    pub requested: BTreeMap<String, String>,
-    /// Original reports in provider order, not a merged interpretation.
-    #[serde(default)]
-    pub reports: Vec<OriginalUsageReport>,
-    /// Whether the provider completed its usage reporting.
-    #[serde(default)]
-    pub complete: bool,
-    /// Capture was incomplete; missing bytes must not be guessed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture_issue: Option<UsageCaptureIssue>,
-}
-
-/// An upstream usage object captured before typed token deserialization.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OriginalUsageReport {
-    /// Source event type, distinguishing initial and terminal observations.
-    pub source: String,
-    /// Original JSON usage subtree, retaining numeric spellings and unknown fields.
-    pub usage_json: String,
-    /// Confirmed billing labels outside the upstream usage object.
-    #[serde(default)]
-    pub confirmed: BTreeMap<String, String>,
-}
-
-/// Why complete original billing evidence is unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UsageCaptureIssue {
-    /// The report exceeded the per-request byte, depth, or fragment budget.
-    LimitExceeded,
-    /// Billing data could not be isolated or decoded safely.
-    UnsafeOrMalformed,
-    /// An upstream SDK exposes typed fields only; unknown wire fields may have been lost.
-    SdkFieldsOnly,
-}
-
-impl std::fmt::Debug for OriginalUsage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OriginalUsage")
-            .field("reports", &self.reports.len())
-            .field("complete", &self.complete)
-            .field("capture_issue", &self.capture_issue)
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Debug for OriginalUsageReport {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OriginalUsageReport")
-            .field("bytes", &self.usage_json.len())
-            .finish_non_exhaustive()
+// Every field of the generated record has an empty form; it derives no `Default` because the
+// provider identity and API shape are required on the wire. The record is generated, so the
+// derive clippy suggests cannot be written here.
+#[allow(clippy::derivable_impls)]
+impl Default for OriginalUsage {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            api_shape: String::new(),
+            requested: BTreeMap::new(),
+            reports: Vec::new(),
+            complete: false,
+            capture_issue: None,
+        }
     }
 }
 

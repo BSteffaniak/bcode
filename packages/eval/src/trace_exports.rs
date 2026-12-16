@@ -85,12 +85,11 @@ fn context_report(
     request_bytes: &[u8],
     observation_bytes: &[u8],
 ) -> Result<serde_json::Value, &'static str> {
-    use bcode_model::lineage::{
-        ContextRepresentationDisposition as D, ContextRepresentationObservation,
-    };
+    use bcode_model::ContextRepresentationDisposition as D;
+    use bcode_model::lineage::ContextRepresentationObservation;
     let request: bcode_model::ModelTurnRequest =
         serde_json::from_slice(request_bytes).map_err(|_| "invalid_request_artifact")?;
-    if request.session_id != session
+    if request.session_id != session.into()
         || request.turn_id != reference.provider_request_id
         || request
             .context_lineage

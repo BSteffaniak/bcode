@@ -3,10 +3,7 @@ use bcode_model_provider_runtime::{
     BlockingModelProviderInvoker, ProviderConformanceError, ProviderConformanceOptions,
     ProviderConformanceOutcome, run_provider_conformance_suite, run_turn_in_process,
 };
-use bcode_plugin_sdk::{
-    ConcurrentRustPlugin, NativeServiceContext, PluginConfigContext, ServiceBridge,
-    ServiceCancellation, ServiceEventEmitter, ServiceRequest,
-};
+use bcode_plugin_sdk::{ConcurrentRustPlugin, ServiceCancellation};
 use std::time::Duration;
 
 #[cfg(feature = "image-fixtures")]
@@ -24,13 +21,17 @@ fn panel_model_reads_real_pngs_through_public_provider_operations() {
         ImageVerificationSource::ToolResult,
     ] {
         let mut invoker = FakePluginInvoker::default();
-        let models: bcode_model::ModelList = invoker
-            .invoke_json(
-                None,
-                bcode_model::OP_MODELS,
-                &bcode_model::ModelListRequest::default(),
-            )
-            .expect("models");
+        let models: bcode_model::ModelList = bcode_model_provider_runtime::invoke_endpoint::<
+            bcode_model::contract::client::ModelsEndpoint,
+            _,
+        >(
+            &mut invoker,
+            None,
+            &bcode_model::contract::client::ModelsRequest {
+                request: bcode_model::ModelListRequest::default(),
+            },
+        )
+        .expect("models");
         let model = models
             .models
             .into_iter()
@@ -123,33 +124,16 @@ impl BlockingModelProviderInvoker for FakePluginInvoker {
         response
     }
 
-    fn invoke_json<Q, R>(
+    fn invoke(
         &mut self,
         _provider_plugin_id: Option<&str>,
-        operation: &'static str,
-        request: &Q,
-    ) -> Result<R, String>
-    where
-        Q: serde::Serialize,
-        R: serde::de::DeserializeOwned,
-    {
-        let response = self.plugin.invoke_service_concurrent(NativeServiceContext {
-            plugin_id: "bcode.fake-provider".to_string(),
-            request: ServiceRequest {
-                interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_string(),
-                operation: operation.to_string(),
-                payload: serde_json::to_vec(request).map_err(|error| error.to_string())?,
-            },
-            config: PluginConfigContext::default(),
-            events: ServiceEventEmitter::default(),
-            cancellation: ServiceCancellation::default(),
-            bridge: ServiceBridge::default(),
-            transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
-        });
-        if let Some(error) = response.error {
-            return Err(format!("{}: {}", error.code, error.message));
-        }
-        serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+        request: bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<bcode_plugin_sdk::ServiceResponse, String> {
+        Ok(bcode_model_provider_runtime::invoke_in_process(
+            "bcode.fake-provider",
+            request,
+            |context| self.plugin.invoke_service_concurrent(context),
+        ))
     }
 }
 

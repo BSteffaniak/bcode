@@ -19,16 +19,15 @@ mod workers;
 
 use bcode_model::{
     CompactContextRequest, CompactContextResponse, ContentBlock, ContextManagementCapabilities,
-    ContextManagementCapabilitiesRequest, MODEL_PROVIDER_INTERFACE_ID, MessageRole,
-    ModelCapability, ModelInfo, ModelList, ModelListRequest, ModelMessage, ModelTurnRequest,
-    NativeWebSearchRequest, NativeWebSearchResponse, NativeWebSearchResult, OP_CAPABILITIES,
-    OP_COMPACT_CONTEXT, OP_CONTEXT_MANAGEMENT_CAPABILITIES, OP_MODELS, OP_NATIVE_WEB_SEARCH,
-    OP_RUN_TURN, OP_VALIDATE_CONFIG, ProviderCapabilities, ProviderCapability,
-    ProviderContextFormat, ProviderError, ProviderErrorCategory, ProviderTurnEvent,
-    RunTurnResponse, StopReason, TokenUsage, ToolCall, ToolChoice, ValidateConfigRequest,
-    ValidateConfigResponse,
+    ContextManagementCapabilitiesRequest, MessageRole, ModelCapability, ModelInfo, ModelList,
+    ModelListRequest, ModelMessage, ModelTurnRequest, NativeWebSearchRequest,
+    NativeWebSearchResponse, NativeWebSearchResult, ProviderCapabilities,
+    ProviderCapabilitiesRequest, ProviderCapability, ProviderContextFormat, ProviderError,
+    ProviderErrorCategory, ProviderTurnEvent, RunTurnResponse, StopReason, TokenUsage, ToolCall,
+    ToolChoice, ValidateConfigRequest, ValidateConfigResponse,
 };
 use bcode_model_provider_runtime::ProviderOutputPositionAllocator;
+use bcode_plugin_sdk::model_provider_service::{self, Answer, ModelProvider, TurnEvents};
 use bcode_plugin_sdk::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -362,8 +361,8 @@ fn fake_persist_error(message: impl Into<String>) -> ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -511,66 +510,10 @@ impl FakeProviderPlugin {
             }
             return judgement::invoke(&context.request);
         }
-        if context.request.interface_id != MODEL_PROVIDER_INTERFACE_ID {
-            return ServiceResponse::error(
-                "unsupported_interface",
-                "unsupported model provider service interface",
-            );
-        }
-
-        match context.request.operation.as_str() {
-            OP_CAPABILITIES => Self::capabilities_response(&context.request),
-            OP_MODELS => Self::models(&context.request),
-            OP_VALIDATE_CONFIG => Self::validate_config(&context.request),
-            OP_CONTEXT_MANAGEMENT_CAPABILITIES => {
-                let request = match context
-                    .request
-                    .payload_json::<ContextManagementCapabilitiesRequest>()
-                {
-                    Ok(request) => request,
-                    Err(error) => return invalid_request(&error),
-                };
-                if request
-                    .provider_context
-                    .settings
-                    .get("fake_context_capabilities_failure")
-                    .is_some_and(|value| value == "true")
-                {
-                    return ServiceResponse::error(
-                        "capability_discovery_failed",
-                        "fake context capability discovery failed",
-                    );
-                }
-                json_response(&fake_context_capabilities(&request))
-            }
-            OP_COMPACT_CONTEXT => Self::compact_context(&context.request),
-            OP_RUN_TURN => self.run_turn(context),
-            OP_NATIVE_WEB_SEARCH => native_web_search(&context.request),
-            _ => ServiceResponse::error(
-                "unsupported_operation",
-                "unsupported model provider operation",
-            ),
-        }
+        model_provider_service::serve(self, context)
     }
 
-    fn validate_config(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<ValidateConfigRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
-        json_response(&ValidateConfigResponse {
-            valid: true,
-            message: Some("fake provider is always valid".to_string()),
-            failures: Vec::new(),
-            metadata: request.provider_context.settings,
-        })
-    }
-
-    fn models(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<ModelListRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
+    fn model_list(request: &ModelListRequest) -> ModelList {
         let has_context_window = request
             .provider_context
             .settings
@@ -624,15 +567,11 @@ impl FakeProviderPlugin {
                 model.max_output_tokens = Some(16_000);
             }
         }
-        json_response(&list)
+        list
     }
 
-    fn compact_context(request: &ServiceRequest) -> ServiceResponse {
+    fn compact(request: &CompactContextRequest) -> Answer<CompactContextResponse> {
         FAKE_COMPACTION_STARTED.store(true, Ordering::Release);
-        let request = match request.payload_json::<CompactContextRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
         if let Some(delay_ms) = request
             .provider_context
             .settings
@@ -647,7 +586,10 @@ impl FakeProviderPlugin {
             .get("fake_compaction_failure")
             .is_some_and(|value| value == "true")
         {
-            return ServiceResponse::error("fake_compaction_failed", "requested fake failure");
+            return Err(ServiceResponse::error(
+                "fake_compaction_failed",
+                "requested fake failure",
+            ));
         }
         let opaque = ModelMessage {
             role: MessageRole::Assistant,
@@ -658,17 +600,13 @@ impl FakeProviderPlugin {
                 }),
             }],
         };
-        json_response(&CompactContextResponse {
+        Ok(CompactContextResponse {
             messages: vec![opaque],
             context_format: fake_context_format(),
         })
     }
 
-    fn capabilities_response(request: &ServiceRequest) -> ServiceResponse {
-        let request = match request.payload_json::<bcode_model::ProviderCapabilitiesRequest>() {
-            Ok(request) => request,
-            Err(error) => return invalid_request(&error),
-        };
+    fn provider_capabilities(request: &ProviderCapabilitiesRequest) -> ProviderCapabilities {
         let execution = configured_structured_output_execution(&request.provider_context.settings);
         let mut response = capabilities(execution);
         if request.selected_model_id.as_deref() == Some(vision::MODEL) {
@@ -677,7 +615,7 @@ impl FakeProviderPlugin {
         if request.selected_model_id.as_deref() == Some(artifact_references::MODEL) {
             artifact_references::support(&mut response.feature_support);
         }
-        json_response(&response)
+        response
     }
 
     /// Serve a cache-model turn through the deterministic prompt-cache simulator.
@@ -738,11 +676,8 @@ impl FakeProviderPlugin {
     fn begin_turn(
         &self,
         context: &NativeServiceContext,
+        request: &ModelTurnRequest,
     ) -> Result<(u64, FakeTurn), ServiceResponse> {
-        let request = context
-            .request
-            .payload_json::<ModelTurnRequest>()
-            .map_err(|error| invalid_request(&error))?;
         if bcode_xray::CaptureContext::current()
             .is_some_and(|context| context.deep_capture_active())
         {
@@ -756,20 +691,20 @@ impl FakeProviderPlugin {
                 }),
             );
         }
-        if let Err(error) = compaction_control::capture_context(&request) {
+        if let Err(error) = compaction_control::capture_context(request) {
             return Err(ServiceResponse::error(
                 "fake_context_capture_failed",
                 &error,
             ));
         }
-        if let Some(error) = validate_fake_request(&request) {
+        if let Some(error) = validate_fake_request(request) {
             return Ok(self.begin_error_turn(error));
         }
         if let Some(access_token) = request
             .provider_context
             .settings
             .get(FAKE_PERSIST_REFRESHED_TOKEN_SETTING)
-            && let Err(error) = persist_fake_refreshed_token(context, &request, access_token)
+            && let Err(error) = persist_fake_refreshed_token(context, request, access_token)
         {
             return Ok(self.begin_error_turn(error));
         }
@@ -781,21 +716,21 @@ impl FakeProviderPlugin {
         {
             return Ok(self.begin_cache_model_turn(
                 &profile,
-                &request,
+                request,
                 context.config.state_root.as_deref(),
             ));
         }
-        if let Some(error) = validate_fake_parallel_tool_policy(&request) {
+        if let Some(error) = validate_fake_parallel_tool_policy(request) {
             return Err(error);
         }
-        let event_script = fake_event_script(&request)
+        let event_script = fake_event_script(request)
             .map_err(|message| ServiceResponse::error("invalid_fake_event_script", message))?;
         let is_compaction_request = request
             .metadata
             .get("bcode_request_kind")
             .is_some_and(|kind| kind == "compaction");
         if is_compaction_request {
-            mark_fake_compaction_summary_started(&request);
+            mark_fake_compaction_summary_started(request);
         }
         let mut state = self
             .state
@@ -803,19 +738,19 @@ impl FakeProviderPlugin {
             .expect("fake provider state lock should not be poisoned");
         state.next_turn += 1;
         let turn_key = state.next_turn;
-        let request_input_tokens = fake_request_input_tokens(&request);
+        let request_input_tokens = fake_request_input_tokens(request);
         let user_text = last_user_text(&request.messages);
         let tool_result = last_tool_result(&request.messages);
-        let tool_call = repeated_fake_tool_call(&mut state, &request, is_compaction_request)
+        let tool_call = repeated_fake_tool_call(&mut state, request, is_compaction_request)
             .or_else(|| {
                 tool_result
                     .is_none()
-                    .then(|| required_fake_tool_call(&request, state.next_turn))
+                    .then(|| required_fake_tool_call(request, state.next_turn))
                     .flatten()
             })
             .or_else(|| {
                 (!matches!(request.tool_call_policy.choice, ToolChoice::None))
-                    .then(|| scripted_prompt_tool_call(&request, state.next_turn))
+                    .then(|| scripted_prompt_tool_call(request, state.next_turn))
                     .flatten()
             })
             .or_else(|| {
@@ -825,14 +760,14 @@ impl FakeProviderPlugin {
                 .flatten()
             });
         let has_tool_result = tool_result.is_some();
-        let text = echo_all_response(&request, tool_result.as_deref(), &user_text)
-            .unwrap_or_else(|| fake_response_text(&request, tool_result.as_deref(), &user_text));
+        let text = echo_all_response(request, tool_result.as_deref(), &user_text)
+            .unwrap_or_else(|| fake_response_text(request, tool_result.as_deref(), &user_text));
         let turn = FakeTurn {
             workers: Arc::clone(&state.workers),
             ..FakeTurn::default()
         };
         turn.push(ProviderTurnEvent::TurnStarted);
-        emit_fake_managed_compaction(&request, &turn);
+        emit_fake_managed_compaction(request, &turn);
         let emit_overflow = request
             .provider_context
             .settings
@@ -866,7 +801,7 @@ impl FakeProviderPlugin {
         } else {
             None
         };
-        let configured_tool_call_count = fake_tool_call_count(&request);
+        let configured_tool_call_count = fake_tool_call_count(request);
         let emit_malformed_tool_call = request
             .provider_context
             .settings
@@ -876,7 +811,7 @@ impl FakeProviderPlugin {
         drop(state);
         dispatch_fake_turn(FakeTurnDispatch {
             turn: turn.clone(),
-            request: &request,
+            request,
             event_script,
             forced_stop,
             configured_tool_call_count,
@@ -894,17 +829,19 @@ impl FakeProviderPlugin {
     /// Admits the turn, then forwards produced events to the host emitter until the turn reaches
     /// a terminal event. Host cancellation is observed through `context.cancellation`, and the
     /// turn is released as this call unwinds.
-    fn run_turn(&self, context: &NativeServiceContext) -> ServiceResponse {
-        let (turn_key, turn) = match self.begin_turn(context) {
-            Ok(turn) => turn,
-            Err(response) => return response,
-        };
-        let outcome = stream_fake_turn_events(&turn, context);
+    fn serve_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: &ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<RunTurnResponse> {
+        let (turn_key, turn) = self.begin_turn(context, request)?;
+        let outcome = stream_fake_turn_events(&turn, &context.cancellation, events);
         if let Ok(mut state) = self.state.lock() {
             state.turns.remove(&turn_key);
         }
         turn.cancel();
-        outcome
+        Ok(outcome)
     }
 }
 
@@ -948,8 +885,8 @@ fn dispatch_fake_turn(dispatch: FakeTurnDispatch<'_>) {
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
         });
@@ -1558,8 +1495,8 @@ fn fake_response_text(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         })?
     };
@@ -1572,8 +1509,8 @@ fn fake_response_text(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         })?;
     if !validator.is_valid(&value) {
@@ -1585,8 +1522,8 @@ fn fake_response_text(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         });
     }
@@ -1598,8 +1535,8 @@ fn fake_response_text(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     })
 }
@@ -1613,8 +1550,8 @@ fn fake_structured_output_error(error: &dyn std::fmt::Display) -> ProviderError 
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -1642,8 +1579,8 @@ fn configured_matching_input(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         });
     }
@@ -1655,8 +1592,8 @@ fn configured_matching_input(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     })?;
     find_matching_input_value(&input, &validator, 0).ok_or_else(|| ProviderError {
@@ -1668,8 +1605,8 @@ fn configured_matching_input(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     })
 }
@@ -1828,8 +1765,8 @@ fn configured_fake_structured_output(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         })?;
     if !validator.is_valid(&value) {
@@ -1845,8 +1782,8 @@ fn configured_fake_structured_output(
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         })
 }
@@ -2047,8 +1984,8 @@ fn unsupported_fake_error(code: &str, message: &str) -> ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -2154,8 +2091,8 @@ fn validate_fake_request(request: &ModelTurnRequest) -> Option<ProviderError> {
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         });
     }
@@ -2197,8 +2134,8 @@ fn validate_fake_feature_admission(request: &ModelTurnRequest) -> Option<Provide
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
-            sources: Box::default(),
+            diagnostic_context: BTreeMap::new(),
+            sources: Vec::new(),
             retry: None,
         })
 }
@@ -2304,7 +2241,7 @@ fn finish_fake_turn(turn: &FakeTurn, text: String, request_input_tokens: u64) {
         },
     });
     turn.push(ProviderTurnEvent::ExactRequestInputTokens {
-        tokens: bcode_model::ExactRequestInputTokens::new(request_input_tokens),
+        tokens: request_input_tokens,
     });
     turn.push(ProviderTurnEvent::TurnFinished {
         stop_reason: StopReason::EndTurn,
@@ -2360,8 +2297,8 @@ fn finish_configured_fake_tool_conformance(
                 provider_message: None,
                 failure: None,
                 request_id: None,
-                diagnostic_context: Box::default(),
-                sources: Box::default(),
+                diagnostic_context: BTreeMap::new(),
+                sources: Vec::new(),
                 retry: None,
             },
         });
@@ -2761,18 +2698,16 @@ fn capabilities(
     ProviderCapabilities {
         provider_id: "bcode.fake-provider".to_string(),
         display_name: "Bcode Fake Provider".to_string(),
-        capabilities: [
+        capabilities: bcode_model::sorted_set([
             ProviderCapability::Streaming,
             ProviderCapability::Tools,
             ProviderCapability::ParallelToolCalls,
             ProviderCapability::Cancellation,
             ProviderCapability::JsonMode,
             ProviderCapability::PromptCaching,
-        ]
-        .into_iter()
-        .collect(),
+        ]),
         feature_support,
-        auth_schemes: BTreeSet::new(),
+        auth_schemes: Vec::new(),
         retry_rules: Vec::new(),
         metadata: BTreeMap::new(),
     }
@@ -2799,15 +2734,13 @@ fn models(
             context_window: has_context_window.then_some(8_000),
             max_output_tokens: Some(1_000),
             max_image_input_base64_bytes: None,
-            capabilities: [
+            capabilities: bcode_model::sorted_set([
                 ModelCapability::StreamingText,
                 ModelCapability::ToolCalls,
                 ModelCapability::ParallelToolCalls,
                 ModelCapability::JsonMode,
                 ModelCapability::Reasoning,
-            ]
-            .into_iter()
-            .collect(),
+            ]),
             feature_support: fake_feature_support_for_execution(structured_output_execution),
             reasoning: Some(bcode_model::ModelReasoningInfo {
                 effort_values,
@@ -3240,55 +3173,57 @@ fn fake_context_capabilities(
     }
 }
 
-fn json_response<T: serde::Serialize>(value: &T) -> ServiceResponse {
-    match ServiceResponse::json(value) {
-        Ok(response) => response,
-        Err(error) => ServiceResponse::error("encode_failed", error.to_string()),
-    }
-}
-
 /// Poll interval used only to observe locally-buffered fake turn production.
 ///
 /// This is provider-internal scheduling for the deterministic test provider, not host latency: the
 /// host receives each event as soon as this loop observes it.
 const FAKE_TURN_DRAIN_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Drain a fake turn's produced events to the host emitter until the turn terminates.
+/// Drain a fake turn's produced events to the host until the turn terminates.
 ///
-/// Returns the terminal `RunTurnResponse`. Cancellation is observed through the host-provided
-/// cancellation handle rather than a separate cancel operation.
-fn stream_fake_turn_events(turn: &FakeTurn, context: &NativeServiceContext) -> ServiceResponse {
+/// Returns the terminal outcome. Cancellation is observed through the host-provided
+/// cancellation handle; a stream the host ended stops the turn like a cancellation.
+fn stream_fake_turn_events(
+    turn: &FakeTurn,
+    cancellation: &bcode_plugin_sdk::ServiceCancellation,
+    events: TurnEvents<'_>,
+) -> RunTurnResponse {
     let mut positions = ProviderOutputPositionAllocator::default();
     loop {
-        if context.cancellation.is_cancelled() {
+        if cancellation.is_cancelled() {
             turn.cancel();
-            let stop_reason = forward_events(turn.drain(), &mut positions, context)
+            let stop_reason = forward_events(turn.drain(), &mut positions, events)
                 .unwrap_or(StopReason::Cancelled);
-            return json_response(&RunTurnResponse {
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
-        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, context) {
-            return json_response(&RunTurnResponse {
+        if let Some(stop_reason) = forward_events(turn.drain(), &mut positions, events) {
+            return RunTurnResponse {
                 stop_reason: Some(stop_reason),
-            });
+            };
         }
-        let _cancelled = context
-            .cancellation
-            .wait_cancelled(FAKE_TURN_DRAIN_INTERVAL);
+        let _cancelled = cancellation.wait_cancelled(FAKE_TURN_DRAIN_INTERVAL);
     }
 }
 
 /// Position and emit `events` in order, returning the stop reason of a terminal event among them.
+///
+/// A stream the host ended (cancellation or a consumer that went away) ends the turn as
+/// cancelled.
 fn forward_events(
-    events: Vec<ProviderTurnEvent>,
+    produced: Vec<ProviderTurnEvent>,
     positions: &mut ProviderOutputPositionAllocator,
-    context: &NativeServiceContext,
+    events: TurnEvents<'_>,
 ) -> Option<StopReason> {
     let mut terminal = None;
-    for event in events {
+    for event in produced {
         let event = positions.position(event);
-        emit_provider_turn_event(context, &event);
+        diagnostics::event(&event);
+        diagnostics::record("stream_record", &event);
+        if events.emit(&event).is_err() {
+            return Some(StopReason::Cancelled);
+        }
         match event {
             ProviderTurnEvent::TurnFinished { stop_reason } => terminal = Some(stop_reason),
             ProviderTurnEvent::Cancelled => terminal = terminal.or(Some(StopReason::Cancelled)),
@@ -3298,21 +3233,8 @@ fn forward_events(
     terminal
 }
 
-/// Emit one provider turn event as an incremental service event.
-fn emit_provider_turn_event(context: &NativeServiceContext, event: &ProviderTurnEvent) {
-    diagnostics::event(event);
-    diagnostics::record("stream_record", event);
-    if let Ok(payload) = serde_json::to_vec(event) {
-        context.events.emit(&payload);
-    }
-}
-
-fn native_web_search(request: &ServiceRequest) -> ServiceResponse {
-    let request = match request.payload_json::<NativeWebSearchRequest>() {
-        Ok(request) => request,
-        Err(error) => return invalid_request(&error),
-    };
-    json_response(&NativeWebSearchResponse {
+fn native_web_search(request: &NativeWebSearchRequest) -> NativeWebSearchResponse {
+    NativeWebSearchResponse {
         provider: "fake-native".to_string(),
         results: vec![NativeWebSearchResult {
             title: format!("Result for {}", request.query),
@@ -3323,11 +3245,82 @@ fn native_web_search(request: &ServiceRequest) -> ServiceResponse {
         }],
         partial: false,
         message: None,
-    })
+    }
 }
 
-fn invalid_request(error: &serde_json::Error) -> ServiceResponse {
-    ServiceResponse::error("invalid_request", error.to_string())
+impl ModelProvider for FakeProviderPlugin {
+    fn capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        request: ProviderCapabilitiesRequest,
+    ) -> Answer<ProviderCapabilities> {
+        Ok(Self::provider_capabilities(&request))
+    }
+
+    fn models(
+        &self,
+        _context: &NativeServiceContext,
+        request: ModelListRequest,
+    ) -> Answer<ModelList> {
+        Ok(Self::model_list(&request))
+    }
+
+    fn validate_config(
+        &self,
+        _context: &NativeServiceContext,
+        request: ValidateConfigRequest,
+    ) -> Answer<ValidateConfigResponse> {
+        Ok(ValidateConfigResponse {
+            valid: true,
+            message: Some("fake provider is always valid".to_string()),
+            failures: Vec::new(),
+            metadata: request.provider_context.settings,
+        })
+    }
+
+    fn run_turn(
+        &self,
+        context: &NativeServiceContext,
+        request: ModelTurnRequest,
+        events: TurnEvents<'_>,
+    ) -> Answer<RunTurnResponse> {
+        self.serve_turn(context, &request, events)
+    }
+
+    fn context_management_capabilities(
+        &self,
+        _context: &NativeServiceContext,
+        request: ContextManagementCapabilitiesRequest,
+    ) -> Answer<ContextManagementCapabilities> {
+        if request
+            .provider_context
+            .settings
+            .get("fake_context_capabilities_failure")
+            .is_some_and(|value| value == "true")
+        {
+            return Err(ServiceResponse::error(
+                "capability_discovery_failed",
+                "fake context capability discovery failed",
+            ));
+        }
+        Ok(fake_context_capabilities(&request))
+    }
+
+    fn compact_context(
+        &self,
+        _context: &NativeServiceContext,
+        request: CompactContextRequest,
+    ) -> Answer<CompactContextResponse> {
+        Self::compact(&request)
+    }
+
+    fn native_web_search(
+        &self,
+        _context: &NativeServiceContext,
+        request: NativeWebSearchRequest,
+    ) -> Answer<NativeWebSearchResponse> {
+        Ok(native_web_search(&request))
+    }
 }
 
 bcode_plugin_sdk::define_plugin!(
@@ -3498,15 +3491,23 @@ mod tests {
         let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": "bcode.fake-provider",
             "request": {
-                "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-                "operation": OP_VALIDATE_CONFIG,
-                "payload": serde_json::to_vec(&request).unwrap(),
+                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
+                "payload": bcode_plugin_sdk::endpoint_request_payload::<
+                    bcode_model::contract::client::ValidateConfigEndpoint,
+                >(&bcode_model::contract::client::ValidateConfigRequest {
+                    request: request.clone(),
+                })
+                .unwrap(),
             },
         }))
         .unwrap();
         let response = plugin.invoke_provider_service(&context);
         assert!(response.error.is_none(), "{response:?}");
-        let validation: ValidateConfigResponse = serde_json::from_slice(&response.payload).unwrap();
+        let validation = bcode_plugin_sdk::decode_endpoint_response::<
+            bcode_model::contract::client::ValidateConfigEndpoint,
+        >(&response)
+        .unwrap();
         assert!(validation.valid);
         assert_eq!(
             validation.failures,
@@ -3522,7 +3523,7 @@ mod tests {
             "plugin_id": "bcode.fake-provider",
             "request": {
                 "interface_id": "bcode.model-provider/v3",
-                "operation": OP_VALIDATE_CONFIG,
+                "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
                 "payload": serde_json::to_vec(&ValidateConfigRequest::default()).unwrap(),
             },
         }))
@@ -3544,7 +3545,7 @@ mod tests {
                 &mut *user_data.cast::<Vec<ProviderTurnEvent>>(),
             )
         };
-        events.push(serde_json::from_slice(payload).expect("typed provider event"));
+        events.push(bcode_model::decode_turn_event(payload).expect("typed provider event"));
     }
 
     /// Drive one complete push-streamed turn and collect every event it emitted.
@@ -3555,9 +3556,9 @@ mod tests {
         let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
             "plugin_id": "bcode.fake-provider",
             "request": {
-                "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-                "operation": OP_RUN_TURN,
-                "payload": serde_json::to_vec(request).expect("payload"),
+                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
+                "payload": bcode_model::run_turn_payload(request).expect("payload"),
             },
         }))
         .expect("context");
@@ -3589,8 +3590,8 @@ mod tests {
             let context: NativeServiceContext = serde_json::from_value(serde_json::json!({
                 "plugin_id": "bcode.fake-provider",
                 "request": {
-                    "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-                    "operation": OP_VALIDATE_CONFIG,
+                    "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                    "operation": bcode_model::contract::OP_VALIDATE_CONFIG.as_str(),
                     "payload": payload,
                 },
             }))
@@ -3667,25 +3668,21 @@ mod tests {
             // SAFETY: The synchronous stream owns this vector until all callbacks return.
             let events = unsafe { &mut *user_data.cast::<Vec<ProviderTurnEvent>>() };
             let bytes = unsafe { std::slice::from_raw_parts(payload, length) };
-            events.push(serde_json::from_slice(bytes).expect("typed provider event"));
+            events.push(bcode_model::decode_turn_event(bytes).expect("typed provider event"));
         }
-        let mut context: NativeServiceContext = serde_json::from_value(serde_json::json!({
-            "plugin_id": "bcode.fake-provider",
-            "request": {
-                "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-                "operation": OP_RUN_TURN,
-                "payload": []
-            }
-        }))
-        .expect("context");
         let mut events = Vec::<ProviderTurnEvent>::new();
-        context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
+        let emitter = bcode_plugin_sdk::ServiceEventEmitter::new(
             Some(collect_event),
             std::ptr::from_mut(&mut events).cast(),
         );
-        context.cancellation.cancel();
-        let response = stream_fake_turn_events(&FakeTurn::default(), &context);
-        assert!(response.error.is_none());
+        let cancellation = bcode_plugin_sdk::ServiceCancellation::default();
+        cancellation.cancel();
+        let response = stream_fake_turn_events(
+            &FakeTurn::default(),
+            &cancellation,
+            TurnEvents::new(&emitter),
+        );
+        drop(emitter);
         assert!(
             matches!(&events[0], ProviderTurnEvent::Usage { usage } if usage.total_tokens == Some(0))
         );
@@ -3696,8 +3693,6 @@ mod tests {
                 stop_reason: StopReason::Cancelled
             }
         ));
-        let response: RunTurnResponse =
-            serde_json::from_slice(&response.payload).expect("response");
         assert_eq!(response.stop_reason, Some(StopReason::Cancelled));
     }
 
@@ -4371,9 +4366,36 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
             }
         ));
         assert!(response.error.is_none(), "{response:?}");
-        let response: RunTurnResponse =
-            serde_json::from_slice(&response.payload).expect("run response");
+        let response =
+            bcode_model::decode_run_turn_response(&response.payload).expect("run response");
         assert_eq!(response.stop_reason, Some(StopReason::EndTurn));
+    }
+
+    /// A `run_turn` service context for `fake-echo` playing `script`.
+    #[cfg(feature = "script-controls")]
+    fn scripted_run_turn_context(
+        turn_id: &str,
+        script: &FakeProviderEventScript,
+    ) -> NativeServiceContext {
+        let request = serde_json::from_value(serde_json::json!({
+            "session_id": "00000000-0000-0000-0000-000000000000",
+            "turn_id": turn_id,
+            "model_id": "fake-echo",
+            "messages": [],
+            "provider_context": {"settings": {
+                "fake_event_script": serde_json::to_string(script).expect("script")
+            }}
+        }))
+        .expect("request");
+        serde_json::from_value(serde_json::json!({
+            "plugin_id": "bcode.fake-provider",
+            "request": {
+                "interface_id": bcode_model::contract::INTERFACE_ID.as_str(),
+                "operation": bcode_model::contract::OP_RUN_TURN.as_str(),
+                "payload": bcode_model::run_turn_payload(&request).expect("request")
+            }
+        }))
+        .expect("context")
     }
 
     /// Exercise the complete fake push path, not just script queue production. A released gate
@@ -4394,7 +4416,7 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
                     &mut *user_data.cast::<Vec<ProviderTurnEvent>>(),
                 )
             };
-            if let Ok(event) = serde_json::from_slice(payload) {
+            if let Ok(event) = bcode_model::decode_turn_event(payload) {
                 events.push(event);
             }
         }
@@ -4427,31 +4449,17 @@ tool-call publish {"$fake_result":{"index":0,"pointer":"/publication_arguments"}
                     let responses = responses.clone();
                     let script = script.clone();
                     workers.push(std::thread::spawn(move || {
-                        let mut context: NativeServiceContext = serde_json::from_value(
-                            serde_json::json!({
-                                "plugin_id": "bcode.fake-provider",
-                                "request": {
-                                    "interface_id": MODEL_PROVIDER_INTERFACE_ID,
-                                    "operation": OP_RUN_TURN,
-                                    "payload": serde_json::to_vec(&serde_json::json!({
-                                        "session_id": "00000000-0000-0000-0000-000000000000",
-                                        "turn_id": format!("batch-{batch}-{index}"),
-                                        "model_id": "fake-echo",
-                                        "messages": [],
-                                        "provider_context": {"settings": {
-                                            "fake_event_script": serde_json::to_string(&script).expect("script")
-                                        }}
-                                    })).expect("request")
-                                }
-                            }),
-                        ).expect("context");
+                        let mut context =
+                            scripted_run_turn_context(&format!("batch-{batch}-{index}"), &script);
                         let mut events = Vec::<ProviderTurnEvent>::new();
                         context.events = bcode_plugin_sdk::ServiceEventEmitter::new(
                             Some(collect_event),
                             std::ptr::from_mut(&mut events).cast(),
                         );
-                        let response = plugin.run_turn(&context);
-                        responses.send((response, events)).expect("response receiver");
+                        let response = plugin.invoke_provider_service(&context);
+                        responses
+                            .send((response, events))
+                            .expect("response receiver");
                     }));
                 }
                 if batch == 0 {

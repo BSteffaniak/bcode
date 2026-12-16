@@ -32,8 +32,8 @@ fn error(code: &str, category: ProviderErrorCategory, retryable: bool) -> Provid
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: Default::default(),
+        sources: Default::default(),
         retry: None,
     }
 }

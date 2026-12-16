@@ -1186,15 +1186,16 @@ fn model_choices(
     let Some(provider) = host.auth_provider(provider_id) else {
         return Vec::new();
     };
-    let response: Result<bcode_model::StartupModelChoicesResponse, _> = host.invoke_service_json(
-        &provider.plugin_id,
-        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-        bcode_model::OP_STARTUP_MODEL_CHOICES,
-        &bcode_model::StartupRecommendationRequest {
-            auth_provider_id: provider_id.to_owned(),
-            method_id: method_id.to_owned(),
-        },
-    );
+    let response: Result<bcode_model::StartupModelChoicesResponse, _> =
+        host.invoke_endpoint::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
+            &provider.plugin_id,
+            &bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: provider_id.to_owned(),
+                    method_id: method_id.to_owned(),
+                },
+            },
+        );
     let mut selections: Vec<_> = response
         .ok()
         .into_iter()
@@ -1236,13 +1237,13 @@ fn recommendation(
 ) -> Option<bcode_config::startup::StartupSelection> {
     let provider = host.auth_provider(provider_id)?.clone();
     let response: bcode_model::StartupRecommendationResponse = host
-        .invoke_service_json(
+        .invoke_endpoint::<bcode_model::contract::client::StartupRecommendationEndpoint>(
             &provider.plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_RECOMMENDATION,
-            &bcode_model::StartupRecommendationRequest {
-                auth_provider_id: provider_id.to_owned(),
-                method_id: method_id.to_owned(),
+            &bcode_model::contract::client::StartupRecommendationRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: provider_id.to_owned(),
+                    method_id: method_id.to_owned(),
+                },
             },
         )
         .ok()?;
@@ -1461,7 +1462,7 @@ fn local_readiness_with_policy(
         .provider_plugin_id
         .as_deref()
         .ok_or("Choose a provider connection to get started.")?;
-    if !host.has_service(plugin_id, bcode_model::MODEL_PROVIDER_INTERFACE_ID) {
+    if !host.has_service(plugin_id, bcode_model::contract::INTERFACE_ID.as_str()) {
         return Err(
             "The selected model provider is disabled or unavailable. Enable that provider or choose a connection explicitly.",
         );
@@ -1474,11 +1475,9 @@ fn local_readiness_with_policy(
         settings: selection.settings.clone(),
     };
     let readiness = host
-        .invoke_service_json::<_, bcode_model::StartupReadinessResponse>(
+        .invoke_endpoint::<bcode_model::contract::client::StartupReadinessEndpoint>(
             plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_READINESS,
-            &request,
+            &bcode_model::contract::client::StartupReadinessRequest { request },
         )
         .ok();
     if headless && readiness.is_none() {

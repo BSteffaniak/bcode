@@ -18,6 +18,7 @@ bcode_plugin_sdk     = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_xray           = { workspace = true }
 bcode_xray_models    = { workspace = true }
+bmux_plugin_sdk      = { workspace = true }
 httpdate             = { workspace = true }
 image                = { workspace = true, optional = true }
 serde                = { workspace = true }

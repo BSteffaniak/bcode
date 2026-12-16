@@ -39,7 +39,7 @@ pub fn normalized_retry_delay(
         .min(max_delay);
     let hinted = error
         .retry
-        .as_deref()
+        .as_ref()
         .map_or(std::time::Duration::ZERO, |hint| {
             let relative = hint.retry_after_ms.map(std::time::Duration::from_millis);
             let absolute = hint.retry_at_unix.map(|time| {
@@ -200,8 +200,8 @@ fn simple_provider_error(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -499,7 +499,7 @@ pub enum StreamOutcome {
 /// Allocates stable monotonic positions for flat semantic provider events.
 ///
 /// A provider queues flat events internally and positions them with one allocator per
-/// [`bcode_model::OP_RUN_TURN`] stream as it forwards them to the host.
+/// [`bcode_model::contract::OP_RUN_TURN.as_str()`] stream as it forwards them to the host.
 #[derive(Debug, Clone, Default)]
 pub struct ProviderOutputPositionAllocator {
     next_position: u64,
@@ -516,8 +516,8 @@ impl ProviderOutputPositionAllocator {
     pub fn position(&mut self, event: ProviderTurnEvent) -> ProviderTurnEvent {
         match event {
             ProviderTurnEvent::Output { position, event } => {
-                self.next_position = self.next_position.max(position.get().saturating_add(1));
-                self.remember_position(position, &event);
+                self.next_position = self.next_position.max(position.saturating_add(1));
+                self.remember_position(TurnOutputPosition::new(position), &event);
                 ProviderTurnEvent::Output { position, event }
             }
             ProviderTurnEvent::TextDelta { text } => {
@@ -1171,8 +1171,8 @@ pub fn provider_error(
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -2047,7 +2047,7 @@ pub enum SingleTurnStatus {
 
 /// Blocking provider invoker used by the reusable single-turn executor and conformance suites.
 pub trait BlockingModelProviderInvoker {
-    /// Serve one complete turn through the provider's push-streamed [`bcode_model::OP_RUN_TURN`]
+    /// Serve one complete turn through the provider's push-streamed [`bcode_model::contract::OP_RUN_TURN.as_str()`]
     /// call.
     ///
     /// Implementations deliver each [`bcode_model::ProviderTurnEvent`] to `on_event` in the order
@@ -2068,27 +2068,74 @@ pub trait BlockingModelProviderInvoker {
         on_event: &mut (dyn FnMut(bcode_model::ProviderTurnEvent) + Send),
     ) -> Result<bcode_model::RunTurnResponse, String>;
 
-    /// Invoke one typed request/response model provider operation.
+    /// Invoke one request/response model-provider operation with its checked request frame.
+    ///
+    /// Callers use [`invoke_endpoint`], which frames the typed request and decodes and validates
+    /// the typed response.
     ///
     /// # Errors
     ///
-    /// Returns an error when provider routing, request encoding, service invocation, service
-    /// response status, or response decoding fails.
-    fn invoke_json<Q, R>(
+    /// Returns an error when provider routing or service invocation fails. A provider's own
+    /// error is the returned response's error.
+    fn invoke(
         &mut self,
         provider_plugin_id: Option<&str>,
-        operation: &'static str,
-        request: &Q,
-    ) -> Result<R, String>
-    where
-        Q: serde::Serialize,
-        R: serde::de::DeserializeOwned;
+        request: bcode_plugin_sdk::ServiceRequest,
+    ) -> Result<bcode_plugin_sdk::ServiceResponse, String>;
+}
+
+/// Call one request/response operation of the model-provider contract through `invoker`.
+///
+/// The request crosses as `E`'s checked frame; the response is decoded and validated against
+/// the contract's invariants.
+///
+/// # Errors
+///
+/// Returns an error when invocation fails, the provider answers with an error, or the response
+/// is not `E`'s response frame or breaks a contract invariant.
+pub fn invoke_endpoint<E, I>(
+    invoker: &mut I,
+    provider_plugin_id: Option<&str>,
+    request: &E::Request,
+) -> Result<E::Response, String>
+where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Response: bcode_model::ValidateContract,
+    I: BlockingModelProviderInvoker + ?Sized,
+{
+    let request =
+        bcode_plugin_sdk::endpoint_request::<E>(request).map_err(|error| error.to_string())?;
+    let response = invoker.invoke(provider_plugin_id, request)?;
+    let response = bcode_plugin_sdk::decode_endpoint_response::<E>(&response)
+        .map_err(|error| format!("{}: {}", error.code, error.message))?;
+    bcode_model::ValidateContract::validate_contract(&response)
+        .map_err(|violation| violation.to_string())?;
+    Ok(response)
+}
+
+/// Invoke one model-provider operation on an in-process provider's service entry point.
+///
+/// For invokers without a plugin host, such as provider unit tests and conformance harnesses.
+pub fn invoke_in_process(
+    plugin_id: &str,
+    request: bcode_plugin_sdk::ServiceRequest,
+    invoke: impl FnOnce(bcode_plugin_sdk::NativeServiceContext) -> bcode_plugin_sdk::ServiceResponse,
+) -> bcode_plugin_sdk::ServiceResponse {
+    invoke(bcode_plugin_sdk::NativeServiceContext {
+        plugin_id: plugin_id.to_owned(),
+        request,
+        config: bcode_plugin_sdk::PluginConfigContext::default(),
+        events: bcode_plugin_sdk::ServiceEventEmitter::default(),
+        cancellation: bcode_plugin_sdk::ServiceCancellation::default(),
+        bridge: bcode_plugin_sdk::ServiceBridge::default(),
+        transient_progress_limits: bcode_plugin_sdk::TransientProgressLimits::default(),
+    })
 }
 
 /// Serve [`BlockingModelProviderInvoker::run_turn`] by invoking an in-process provider directly.
 ///
 /// `invoke` receives a [`bcode_plugin_sdk::NativeServiceContext`] for
-/// [`bcode_model::OP_RUN_TURN`] on [`bcode_model::MODEL_PROVIDER_INTERFACE_ID`] whose event
+/// [`bcode_model::contract::OP_RUN_TURN.as_str()`] on [`bcode_model::contract::INTERFACE_ID.as_str()`] whose event
 /// emitter decodes each emitted event and hands it to `on_event`, and whose cancellation is
 /// `cancellation`. Use this for invokers that call a provider plugin's service entry point
 /// without a plugin host, such as provider unit tests and conformance harnesses.
@@ -2117,19 +2164,19 @@ pub fn run_turn_in_process(
                 &*user_data.cast::<EventSink<'_>>(),
             )
         };
-        if let Ok(event) = serde_json::from_slice(payload)
+        if let Ok(event) = bcode_model::decode_turn_event(payload)
             && let Ok(mut on_event) = sink.lock()
         {
             (on_event)(event);
         }
     }
-    let payload = serde_json::to_vec(request).map_err(|error| error.to_string())?;
+    let payload = bcode_model::run_turn_payload(request)?;
     let sink: EventSink<'_> = Mutex::new(on_event);
     let context = bcode_plugin_sdk::NativeServiceContext {
         plugin_id: plugin_id.to_owned(),
         request: bcode_plugin_sdk::ServiceRequest {
-            interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.to_owned(),
-            operation: bcode_model::OP_RUN_TURN.to_owned(),
+            interface_id: bcode_model::contract::INTERFACE_ID.as_str().to_owned(),
+            operation: bcode_model::contract::OP_RUN_TURN.as_str().to_owned(),
             payload,
         },
         config: bcode_plugin_sdk::PluginConfigContext::default(),
@@ -2146,7 +2193,7 @@ pub fn run_turn_in_process(
     if let Some(error) = response.error {
         return Err(format!("{}: {}", error.code, error.message));
     }
-    serde_json::from_slice(&response.payload).map_err(|error| error.to_string())
+    bcode_model::decode_run_turn_response(&response.payload)
 }
 
 /// Run `run` while a watchdog cancels `cancellation` once `timeout` elapses.
@@ -2234,7 +2281,7 @@ where
     let session_id = bcode_session_models::SessionId::new();
     let turn_request = bcode_model::ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id: format!("single-turn-{session_id}"),
         model_id: request.model_id,
         provider_context: request.provider_context,
@@ -2595,9 +2642,9 @@ mod recovery_policy_tests {
             provider_message: None,
             failure: None,
             request_id: None,
-            diagnostic_context: Box::default(),
+            diagnostic_context: BTreeMap::new(),
             retry: None,
-            sources: Box::default(),
+            sources: Vec::new(),
         };
         let delay = |error: &bcode_model::ProviderError, attempt| {
             normalized_retry_delay(
@@ -2612,11 +2659,11 @@ mod recovery_policy_tests {
         assert_eq!(delay(&error, 1), Some(Duration::from_secs(1)));
         assert_eq!(delay(&error, 3), Some(Duration::from_secs(4)));
         assert_eq!(delay(&error, 4), None);
-        error.retry = Some(Box::new(bcode_model::ProviderRetryHint {
+        error.retry = Some(bcode_model::ProviderRetryHint {
             retry_after_ms: Some(60_000),
             retry_at_unix: None,
             ..Default::default()
-        }));
+        });
         assert_eq!(delay(&error, 1), None);
         error.retry = None;
         error.retryable = false;

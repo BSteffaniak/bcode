@@ -243,11 +243,16 @@ mod tests {
             "first_semantic_ms": null, "first_output_ms": null,
             "terminal_ms": 12, "outcome": "cancelled"
         });
-        let timing: ProviderAttemptTiming = serde_json::from_value(legacy.clone()).unwrap();
+        let timing: ProviderAttemptTiming = serde_json::from_value(legacy).unwrap();
         assert_eq!(timing.output_event_count, None);
         assert_eq!(timing.stream_body_bytes, None);
         assert_eq!(timing.stream_terminal_ms, None);
-        assert_eq!(serde_json::to_value(timing).unwrap(), legacy);
+        let reencoded = serde_json::to_value(&timing).unwrap();
+        assert_eq!(reencoded["output_event_count"], serde_json::Value::Null);
+        assert_eq!(
+            serde_json::from_value::<ProviderAttemptTiming>(reencoded).unwrap(),
+            timing
+        );
     }
 
     #[test]
@@ -336,8 +341,10 @@ mod tests {
         let mut recorder = Recorder::default();
         recorder.begin(true);
         recorder.observe(&ProviderTurnEvent::ProviderMetadata {
-            key: "synthetic".into(),
-            value: "not timing".into(),
+            metadata: bcode_model::ProviderMetadata {
+                key: "synthetic".into(),
+                value: "not timing".into(),
+            },
         });
         let timing = recorder.finish(ProviderAttemptOutcome::Failed).unwrap();
         assert_eq!(timing.first_semantic_ms, None);

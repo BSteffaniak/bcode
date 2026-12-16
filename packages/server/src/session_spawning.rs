@@ -517,7 +517,14 @@ async fn spawn_with_admission(
         .session_catalog
         .upsert_native_session(session.clone())
         .await;
-    admit_spawned_session(state, client_id, request, session, runtime_context).await
+    Box::pin(admit_spawned_session(
+        state,
+        client_id,
+        request,
+        session,
+        runtime_context,
+    ))
+    .await
 }
 
 async fn creation_failed(state: &ServerState, request: &SessionSpawnRequest) -> SessionSpawnResult {

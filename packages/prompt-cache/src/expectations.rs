@@ -77,7 +77,7 @@ pub fn expectations_from_cache_info(
     };
     let ttl_seconds =
         if explicit || claim_is_supported(model_features.prompt_cache(PromptCacheFeature::Ttl)) {
-            cache.ttl_seconds.clone()
+            cache.ttl_seconds.iter().copied().collect()
         } else {
             BTreeSet::new()
         };
@@ -118,7 +118,7 @@ mod tests {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities,
+            capabilities: bcode_model::sorted_set(capabilities),
             feature_support: ModelFeatureSupport::default(),
             reasoning: None,
             cache,
@@ -137,9 +137,9 @@ mod tests {
         ProviderCapabilities {
             provider_id: "p".into(),
             display_name: "P".into(),
-            capabilities,
+            capabilities: bcode_model::sorted_set(capabilities),
             feature_support: ModelFeatureSupport::default(),
-            auth_schemes: BTreeSet::new(),
+            auth_schemes: Vec::new(),
             retry_rules: Vec::new(),
             metadata: BTreeMap::new(),
         }
@@ -169,11 +169,11 @@ mod tests {
     #[test]
     fn explicit_claims_derive_explicit_mechanism_with_ttls() {
         let cache = ModelCacheInfo {
-            capabilities: BTreeSet::from([
+            capabilities: bcode_model::sorted_set([
                 ModelCacheCapability::ExplicitCachePoints,
                 ModelCacheCapability::PromptCacheKey,
             ]),
-            ttl_seconds: BTreeSet::from([300, 3_600]),
+            ttl_seconds: bcode_model::sorted_set([300, 3_600]),
             min_prefix_tokens: Some(2_048),
         };
         let expectations = expectations_from_claims(
@@ -194,8 +194,8 @@ mod tests {
     #[test]
     fn automatic_claims_use_default_min_prefix_and_drop_ttls() {
         let cache = ModelCacheInfo {
-            capabilities: BTreeSet::from([ModelCacheCapability::AutomaticPrefixCache]),
-            ttl_seconds: BTreeSet::from([86_400]),
+            capabilities: bcode_model::sorted_set([ModelCacheCapability::AutomaticPrefixCache]),
+            ttl_seconds: bcode_model::sorted_set([86_400]),
             min_prefix_tokens: None,
         };
         let expectations = expectations_from_claims(
@@ -225,7 +225,7 @@ mod tests {
             .prompt_cache
             .insert(PromptCacheFeature::Ttl, supported);
         let cache = ModelCacheInfo {
-            ttl_seconds: BTreeSet::from([300]),
+            ttl_seconds: bcode_model::sorted_set([300]),
             ..ModelCacheInfo::default()
         };
         let expectations = expectations_from_cache_info(

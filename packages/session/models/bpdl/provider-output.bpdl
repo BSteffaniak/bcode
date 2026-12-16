@@ -1,0 +1,138 @@
+/// Provider output the session records: reasoning activity operations and
+/// original billing evidence. Model providers emit these through the
+/// model-provider contract, which imports them from here.
+plugin bcode.session_models version 1;
+
+/// Provider output types shared by the model-provider contract and session
+/// history. They are persisted, so decoding stays lenient.
+interface provider-output {
+    /// Provider-neutral representation of readable reasoning content.
+    enum reasoning-content-kind {
+        /// Provider-generated summary or milestone content.
+        summary,
+        /// Provider-exposed raw or detailed reasoning content.
+        raw,
+        /// Untyped reasoning retained for compatibility with legacy producers.
+        legacy,
+    }
+
+    /// Provider-neutral semantic role of one readable reasoning part.
+    enum reasoning-content-role {
+        /// A provider-defined reasoning milestone or summary section.
+        milestone,
+        /// Detailed reasoning content.
+        detail,
+        /// The provider did not classify the part further.
+        @default unknown,
+    }
+
+    /// Terminal state of a provider-reported reasoning activity.
+    enum reasoning-activity-status {
+        /// The provider completed the reasoning activity normally.
+        completed,
+        /// The activity was interrupted before normal completion.
+        interrupted,
+        /// The activity failed.
+        failed,
+    }
+
+    /// Incremental provider-neutral reasoning operation.
+    @tag("type")
+    variant reasoning-activity-event {
+        /// A provider supplied evidence that a reasoning activity started.
+        started {
+            /// Stable activity identifier scoped to the model turn.
+            activity_id: string,
+            /// Provider order within the model turn.
+            order: u32,
+        },
+        /// Append readable text to one reasoning part.
+        part_delta {
+            /// Stable activity identifier scoped to the model turn.
+            activity_id: string,
+            /// Provider order within the model turn.
+            activity_order: u32,
+            /// Stable part identifier within the activity.
+            part_id: string,
+            /// Whether this is summary, raw, or legacy untyped reasoning.
+            kind: reasoning-content-kind,
+            /// Provider-supplied semantic role when known.
+            @default role: reasoning-content-role,
+            /// Stable provider order within the activity.
+            part_order: u32,
+            /// Nonempty incremental readable text.
+            text: string,
+        },
+        /// Set authoritative complete text for one reasoning part.
+        part_completed {
+            /// Stable activity identifier scoped to the model turn.
+            activity_id: string,
+            /// Provider order within the model turn.
+            activity_order: u32,
+            /// Stable part identifier within the activity.
+            part_id: string,
+            /// Whether this is summary, raw, or legacy untyped reasoning.
+            kind: reasoning-content-kind,
+            /// Provider-supplied semantic role when known.
+            @default role: reasoning-content-role,
+            /// Stable provider order within the activity.
+            part_order: u32,
+            /// Complete readable text. Empty text is valid when the provider completes an empty part.
+            text: string,
+        },
+        /// Record opaque evidence without exposing provider-owned bytes.
+        opaque_observed {
+            /// Stable activity identifier scoped to the model turn.
+            activity_id: string,
+            /// Provider order within the model turn.
+            activity_order: u32,
+        },
+        /// Finish a reasoning activity.
+        finished {
+            /// Stable activity identifier scoped to the model turn.
+            activity_id: string,
+            /// Provider order within the model turn.
+            activity_order: u32,
+            /// Terminal activity state.
+            status: reasoning-activity-status,
+        },
+    }
+
+    /// Billing-only provider evidence. Never include this in frontend snapshots or model
+    /// context. The enclosing provider/session contracts define compatibility; this data has
+    /// no own version. Validate it with `OriginalUsage::validate` before retaining it.
+    record original-usage {
+        /// Provider plugin responsible for interpreting the reports.
+        provider_id: string,
+        /// Provider API shape, such as `responses`, `messages`, or `converse_sdk`.
+        api_shape: string,
+        /// Request billing settings, kept distinct from confirmed response fields.
+        @secret @default requested: map<string, string>,
+        /// Original reports in provider order, not a merged interpretation.
+        @default reports: list<original-usage-report>,
+        /// Whether the provider completed its usage reporting.
+        @default complete: bool,
+        /// Capture was incomplete; missing bytes must not be guessed.
+        @default capture_issue: usage-capture-issue?,
+    }
+
+    /// An upstream usage object captured before typed token deserialization.
+    record original-usage-report {
+        /// Source event type, distinguishing initial and terminal observations.
+        source: string,
+        /// Original JSON usage subtree, retaining numeric spellings and unknown fields.
+        @secret usage_json: string,
+        /// Confirmed billing labels outside the upstream usage object.
+        @secret @default confirmed: map<string, string>,
+    }
+
+    /// Why complete original billing evidence is unavailable.
+    enum usage-capture-issue {
+        /// The report exceeded the per-request byte, depth, or fragment budget.
+        limit_exceeded,
+        /// Billing data could not be isolated or decoded safely.
+        unsafe_or_malformed,
+        /// An upstream SDK exposes typed fields only; unknown wire fields may have been lost.
+        sdk_fields_only,
+    }
+}

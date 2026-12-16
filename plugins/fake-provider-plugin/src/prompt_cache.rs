@@ -85,13 +85,11 @@ pub fn models() -> Vec<ModelInfo> {
             context_window: Some(64_000),
             max_output_tokens: Some(1_000),
             max_image_input_base64_bytes: None,
-            capabilities: [
+            capabilities: bcode_model::sorted_set([
                 ModelCapability::StreamingText,
                 ModelCapability::ToolCalls,
                 ModelCapability::PromptCaching,
-            ]
-            .into_iter()
-            .collect(),
+            ]),
             feature_support: feature_support(&profile),
             reasoning: None,
             cache: profile.cache_info(),
@@ -274,8 +272,8 @@ fn state_error() -> ProviderError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: std::collections::BTreeMap::new(),
+        sources: Vec::new(),
         retry: None,
     }
 }
@@ -664,7 +662,7 @@ mod tests {
     fn request() -> ModelTurnRequest {
         ModelTurnRequest {
             context_lineage: None,
-            session_id: bcode_session_models::SessionId::new(),
+            session_id: bcode_session_models::SessionId::new().into(),
             turn_id: "cache-test".into(),
             model_id: FAKE_CACHE_PREFIX_MODEL_ID.into(),
             provider_context: bcode_model::ProviderRequestContext::default(),

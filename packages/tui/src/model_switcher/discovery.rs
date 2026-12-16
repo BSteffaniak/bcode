@@ -406,7 +406,7 @@ async fn provider_names(
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter(|service| service.interface_id == bcode_model::MODEL_PROVIDER_INTERFACE_ID)
+        .filter(|service| service.interface_id == bcode_model::contract::INTERFACE_ID.as_str())
         .map(|service| {
             let name = service
                 .name
@@ -626,7 +626,7 @@ fn placeholder(route: ExecutionRoute, model_id: &str) -> ExecutionModel {
             context_window: None,
             max_output_tokens: None,
             max_image_input_base64_bytes: None,
-            capabilities: std::collections::BTreeSet::new(),
+            capabilities: Vec::new(),
             feature_support: bcode_model::ModelFeatureSupport::default(),
             reasoning: None,
             cache: bcode_model::ModelCacheInfo::default(),

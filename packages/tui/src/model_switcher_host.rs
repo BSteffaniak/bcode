@@ -456,7 +456,7 @@ mod tests {
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::new(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: Some(bcode_model::ModelReasoningInfo {
                     effort_values: vec!["low".into(), "high".into()],

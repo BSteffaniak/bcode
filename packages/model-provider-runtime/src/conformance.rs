@@ -1,12 +1,16 @@
-//! Deterministic conformance checks for [`bcode_model::MODEL_PROVIDER_INTERFACE_ID`] adapters.
+//! Deterministic conformance checks for [`bcode_model::contract::INTERFACE_ID.as_str()`] adapters.
 //!
 //! The suite uses only the public typed provider operations, and serves every turn through the
-//! push-streamed [`bcode_model::OP_RUN_TURN`] call. Provider authors can therefore run
+//! push-streamed [`bcode_model::contract::OP_RUN_TURN.as_str()`] call. Provider authors can therefore run
 //! it against an in-process adapter, a loaded native plugin, or a transport proxy by implementing
 //! [`BlockingModelProviderInvoker`]. It intentionally does not depend on Bcode's TUI, daemon, or
 //! bundled provider implementations.
 
 use crate::{BlockingModelProviderInvoker, BoundedTurn, run_turn_with_timeout};
+use bcode_model::contract::client::{
+    CapabilitiesEndpoint, CapabilitiesRequest, ModelsEndpoint, ModelsRequest,
+    NativeWebSearchEndpoint, ValidateConfigEndpoint,
+};
 use bcode_model::{
     ContentBlock, MessageRole, ModelCapability, ModelInfo, ModelList, ModelListRequest,
     ModelMessage, ModelParameters, ModelTurnRequest, NativeWebSearchRequest,
@@ -269,7 +273,10 @@ impl ProviderEventValidator {
                 self.started = true;
             }
             ProviderTurnEvent::Output { position, event } => {
-                self.observe_positioned_output(*position, event)?;
+                self.observe_positioned_output(
+                    bcode_model::TurnOutputPosition::new(*position),
+                    event,
+                )?;
             }
             ProviderTurnEvent::TextDelta { text } => {
                 if text.is_empty() {
@@ -302,7 +309,9 @@ impl ProviderEventValidator {
                 }
             }
             ProviderTurnEvent::Usage { usage } => self.observe_usage(usage)?,
-            ProviderTurnEvent::ProviderMetadata { key, .. } if key.is_empty() => {
+            ProviderTurnEvent::ProviderMetadata {
+                metadata: bcode_model::ProviderMetadata { key, .. },
+            } if key.is_empty() => {
                 return violation(BASE_TURN, "provider metadata key must be non-empty");
             }
             ProviderTurnEvent::Warning { message } if message.is_empty() => {
@@ -634,7 +643,7 @@ impl ProviderEventValidator {
                 "normalized provider errors require code and message",
             );
         }
-        if let Some(retry) = error.retry.as_deref() {
+        if let Some(retry) = error.retry.as_ref() {
             if !error.retryable {
                 return violation(
                     BASE_TURN,
@@ -733,22 +742,24 @@ fn discover_provider<I>(
 where
     I: BlockingModelProviderInvoker,
 {
-    let provider: ProviderCapabilities = invoke(
+    let provider: ProviderCapabilities = invoke::<CapabilitiesEndpoint, _>(
         invoker,
         options,
         "capabilities",
-        bcode_model::OP_CAPABILITIES,
-        &bcode_model::ProviderCapabilitiesRequest::default(),
+        &CapabilitiesRequest {
+            request: bcode_model::ProviderCapabilitiesRequest::default(),
+        },
     )?;
     validate_provider_identity(&provider)?;
-    let models: ModelList = invoke(
+    let models: ModelList = invoke::<ModelsEndpoint, _>(
         invoker,
         options,
         "models",
-        bcode_model::OP_MODELS,
-        &ModelListRequest {
-            provider_context: options.provider_context.clone(),
-            selected_model_id: options.model_id.clone(),
+        &ModelsRequest {
+            request: ModelListRequest {
+                provider_context: options.provider_context.clone(),
+                selected_model_id: options.model_id.clone(),
+            },
         },
     )?;
     let model = select_and_validate_model(&provider, &models.models, options.model_id.as_deref())?;
@@ -762,15 +773,16 @@ fn validate_configuration<I>(
 where
     I: BlockingModelProviderInvoker,
 {
-    let validation: ValidateConfigResponse = invoke(
+    let validation: ValidateConfigResponse = invoke::<ValidateConfigEndpoint, _>(
         invoker,
         options,
         "validate config",
-        bcode_model::OP_VALIDATE_CONFIG,
-        &ValidateConfigRequest {
-            profile: options.validation_profile.clone(),
-            config: options.validation_config.clone(),
-            provider_context: options.provider_context.clone(),
+        &bcode_model::contract::client::ValidateConfigRequest {
+            request: ValidateConfigRequest {
+                profile: options.validation_profile.clone(),
+                config: options.validation_config.clone(),
+                provider_context: options.provider_context.clone(),
+            },
         },
     )?;
     if validation.valid {
@@ -1175,20 +1187,21 @@ where
             "provider/model do not advertise native web search",
         ));
     }
-    let response: NativeWebSearchResponse = invoke(
+    let response: NativeWebSearchResponse = invoke::<NativeWebSearchEndpoint, _>(
         invoker,
         options,
         NATIVE_WEB_SEARCH,
-        bcode_model::OP_NATIVE_WEB_SEARCH,
-        &NativeWebSearchRequest {
-            query: "Bcode provider conformance".to_string(),
-            max_results: Some(2),
-            site: None,
-            freshness: None,
-            region: None,
-            safe_search: None,
-            provider_context: options.provider_context.clone(),
-            metadata: BTreeMap::new(),
+        &bcode_model::contract::client::NativeWebSearchRequest {
+            request: NativeWebSearchRequest {
+                query: "Bcode provider conformance".to_string(),
+                max_results: Some(2),
+                site: None,
+                freshness: None,
+                region: None,
+                safe_search: None,
+                provider_context: options.provider_context.clone(),
+                metadata: BTreeMap::new(),
+            },
         },
     )?;
     if response.provider.trim().is_empty() {
@@ -1460,20 +1473,18 @@ where
     Ok((summary, text))
 }
 
-fn invoke<I, Q, R>(
+fn invoke<E, I>(
     invoker: &mut I,
     options: &ProviderConformanceOptions,
     case: &'static str,
-    operation: &'static str,
-    request: &Q,
-) -> Result<R, ProviderConformanceError>
+    request: &E::Request,
+) -> Result<E::Response, ProviderConformanceError>
 where
+    E: bmux_plugin_sdk::TypedServiceEndpoint,
+    E::Response: bcode_model::ValidateContract,
     I: BlockingModelProviderInvoker,
-    Q: serde::Serialize,
-    R: serde::de::DeserializeOwned,
 {
-    invoker
-        .invoke_json(options.provider_plugin_id.as_deref(), operation, request)
+    crate::invoke_endpoint::<E, I>(invoker, options.provider_plugin_id.as_deref(), request)
         .map_err(|message| ProviderConformanceError::Invocation { case, message })
 }
 
@@ -1706,7 +1717,7 @@ fn turn_request(
     let session_id = bcode_session_models::SessionId::new();
     ModelTurnRequest {
         context_lineage: None,
-        session_id,
+        session_id: session_id.into(),
         turn_id: format!("provider-conformance-{session_id}"),
         model_id: model_id.to_string(),
         provider_context: options.provider_context.clone(),
@@ -1784,8 +1795,10 @@ mod tests {
             .observe(&[
                 ProviderTurnEvent::TurnStarted,
                 ProviderTurnEvent::ProviderMetadata {
-                    key: "response_id".to_string(),
-                    value: "response-1".to_string(),
+                    metadata: bcode_model::ProviderMetadata {
+                        key: "response_id".to_string(),
+                        value: "response-1".to_string(),
+                    },
                 },
                 ProviderTurnEvent::Warning {
                     message: "test warning".to_string(),
@@ -1843,10 +1856,10 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: Some(20),
                         cached_input_tokens: Some(10),
-                        pricing_context: Box::new(bcode_model::ModelPricingContext {
+                        pricing_context: bcode_model::ModelPricingContext {
                             request_input_tokens: Some(19),
                             ..bcode_model::ModelPricingContext::default()
-                        }),
+                        },
                         ..TokenUsage::default()
                     },
                 },
@@ -1866,10 +1879,10 @@ mod tests {
                         input_tokens: Some(5),
                         cached_input_tokens: Some(10),
                         cache_write_input_tokens: Some(7),
-                        pricing_context: Box::new(bcode_model::ModelPricingContext {
+                        pricing_context: bcode_model::ModelPricingContext {
                             request_input_tokens: Some(22),
                             ..bcode_model::ModelPricingContext::default()
-                        }),
+                        },
                         ..TokenUsage::default()
                     },
                 },
@@ -1909,8 +1922,7 @@ mod tests {
                             modality: bcode_model::ModelTokenModality::Audio,
                             tokens: 6,
                             cache_ttl_seconds: None,
-                        }]
-                        .into_boxed_slice(),
+                        }],
                         ..TokenUsage::default()
                     },
                 },
@@ -1941,8 +1953,7 @@ mod tests {
                                 tokens: 3,
                                 cache_ttl_seconds: None,
                             },
-                        ]
-                        .into_boxed_slice(),
+                        ],
                         ..TokenUsage::default()
                     },
                 },
@@ -2267,8 +2278,8 @@ mod tests {
                         provider_message: None,
                         failure: None,
                         request_id: None,
-                        diagnostic_context: Box::default(),
-                        sources: Box::default(),
+                        diagnostic_context: std::collections::BTreeMap::new(),
+                        sources: Vec::new(),
                         retry: None,
                     },
                 },
@@ -2355,8 +2366,8 @@ mod tests {
                         provider_message: None,
                         failure: None,
                         request_id: None,
-                        diagnostic_context: Box::default(),
-                        sources: Box::default(),
+                        diagnostic_context: std::collections::BTreeMap::new(),
+                        sources: Vec::new(),
                         retry: None,
                     },
                 },
@@ -2399,13 +2410,13 @@ mod tests {
                         provider_message: None,
                         failure: None,
                         request_id: None,
-                        diagnostic_context: Box::default(),
-                        sources: Box::default(),
-                        retry: Some(Box::new(bcode_model::ProviderRetryHint {
+                        diagnostic_context: std::collections::BTreeMap::new(),
+                        sources: Vec::new(),
+                        retry: Some(bcode_model::ProviderRetryHint {
                             retry_after_ms: Some(10),
                             retry_at_unix: None,
                             source: Some("header".to_string()),
-                        })),
+                        }),
                     },
                 },
             ])

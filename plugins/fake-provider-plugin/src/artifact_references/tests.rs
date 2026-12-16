@@ -57,14 +57,10 @@ fn with_reference() -> ModelTurnRequest {
 
 #[test]
 fn listed_and_selected_capabilities_are_reference_only() {
-    let service = |operation: &str| bcode_plugin_sdk::ServiceRequest {
-        interface_id: bcode_model::MODEL_PROVIDER_INTERFACE_ID.into(),
-        operation: operation.into(),
-        payload: serde_json::to_vec(&json!({"selected_model_id":MODEL})).unwrap(),
-    };
-    let listing = crate::FakeProviderPlugin::models(&service(bcode_model::OP_MODELS));
-    assert!(listing.error.is_none());
-    let listing: bcode_model::ModelList = serde_json::from_slice(&listing.payload).unwrap();
+    let listing = crate::FakeProviderPlugin::model_list(&bcode_model::ModelListRequest {
+        selected_model_id: Some(MODEL.to_owned()),
+        ..bcode_model::ModelListRequest::default()
+    });
     let model = listing
         .models
         .iter()
@@ -80,11 +76,12 @@ fn listed_and_selected_capabilities_are_reference_only() {
         1
     );
     assert_eq!(model.max_image_input_base64_bytes, None);
-    let capability =
-        crate::FakeProviderPlugin::capabilities_response(&service(bcode_model::OP_CAPABILITIES));
-    assert!(capability.error.is_none());
-    let capability: bcode_model::ProviderCapabilities =
-        serde_json::from_slice(&capability.payload).unwrap();
+    let capability = crate::FakeProviderPlugin::provider_capabilities(
+        &bcode_model::ProviderCapabilitiesRequest {
+            selected_model_id: Some(MODEL.to_owned()),
+            ..bcode_model::ProviderCapabilitiesRequest::default()
+        },
+    );
     let mut expected = crate::fake_feature_support();
     support(&mut expected);
     assert_eq!(model.feature_support.media_input, expected.media_input);

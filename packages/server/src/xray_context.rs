@@ -24,7 +24,7 @@ pub fn current(session_id: bcode_session_models::SessionId) -> Option<CaptureCon
 /// Capture the assembled normalized host request, not a provider wire request or token estimate.
 /// The caller must invoke this after final request mutations and only for actual generation.
 pub fn assembled_request(request: &ModelTurnRequest, boundary: &'static str) {
-    let Some(context) = current(request.session_id) else {
+    let Some(context) = current(request.session_id.into()) else {
         return;
     };
     let mut correlation = context.correlation().clone();
@@ -213,7 +213,7 @@ impl Write for BoundedWriter {
 #[derive(serde::Serialize)]
 struct RequestView<'a> {
     model_id: &'a str,
-    context_lineage: &'a Option<bcode_model::lineage::RequestContextLineage>,
+    context_lineage: &'a Option<bcode_model::RequestContextLineage>,
     tool_call_policy: &'a bcode_model::ToolCallRequestPolicy,
     tool_schema_mode: &'a Option<bcode_model::ToolSchemaMode>,
     context_management: &'a bcode_model::ContextManagementRequest,

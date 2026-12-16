@@ -96,27 +96,26 @@ async fn recommended_models(
     state: &ServerState,
     target: &bcode_provider_auth_models::external::ExternalAuthTarget,
 ) -> Vec<String> {
-    state
-        .plugins
-        .invoke_service_json::<_, bcode_model::StartupModelChoicesResponse>(
-            &target.plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_MODEL_CHOICES,
-            &bcode_model::StartupRecommendationRequest {
+    crate::invoke_model_provider::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
+        state,
+        Some(target.plugin_id.clone()),
+        bcode_model::contract::client::StartupModelChoicesRequest {
+            request: bcode_model::StartupRecommendationRequest {
                 auth_provider_id: target.provider_id.clone(),
                 method_id: target.method_id.clone(),
             },
-        )
-        .await
-        .map(|response| {
-            response
-                .choices
-                .into_iter()
-                .filter(|choice| choice.provider_plugin_id == target.plugin_id)
-                .map(|choice| choice.model_id)
-                .collect()
-        })
-        .unwrap_or_default()
+        },
+    )
+    .await
+    .map(|response| {
+        response
+            .choices
+            .into_iter()
+            .filter(|choice| choice.provider_plugin_id == target.plugin_id)
+            .map(|choice| choice.model_id)
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub async fn revoke(state: &ServerState, binding_id: String) -> Result<bool, ExternalAuthError> {
@@ -150,15 +149,15 @@ pub async fn session_context(
     if target.plugin_id != provider_plugin_id {
         return Err(ExternalAuthError::DeclarationChanged);
     }
-    let choices: bcode_model::StartupModelChoicesResponse = state
-        .plugins
-        .invoke_service_json(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_MODEL_CHOICES,
-            &bcode_model::StartupRecommendationRequest {
-                auth_provider_id: target.provider_id,
-                method_id: target.method_id,
+    let choices: bcode_model::StartupModelChoicesResponse =
+        crate::invoke_model_provider::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
+            state,
+            Some(provider_plugin_id.to_owned()),
+            bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: target.provider_id,
+                    method_id: target.method_id,
+                },
             },
         )
         .await
@@ -198,15 +197,15 @@ pub async fn context_for_dispatch(
     let target = tokio::task::spawn_blocking(move || lookup.approved_target(&binding_id))
         .await
         .map_err(|_| ExternalAuthError::StateUnavailable)??;
-    let choices: bcode_model::StartupModelChoicesResponse = state
-        .plugins
-        .invoke_service_json(
-            provider_plugin_id,
-            bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-            bcode_model::OP_STARTUP_MODEL_CHOICES,
-            &bcode_model::StartupRecommendationRequest {
-                auth_provider_id: target.provider_id,
-                method_id: target.method_id,
+    let choices: bcode_model::StartupModelChoicesResponse =
+        crate::invoke_model_provider::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
+            state,
+            Some(provider_plugin_id.to_owned()),
+            bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
+                    auth_provider_id: target.provider_id,
+                    method_id: target.method_id,
+                },
             },
         )
         .await

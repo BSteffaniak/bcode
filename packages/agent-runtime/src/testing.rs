@@ -680,8 +680,8 @@ fn script_exhausted_error() -> RuntimeError {
         provider_message: None,
         failure: None,
         request_id: None,
-        diagnostic_context: Box::default(),
-        sources: Box::default(),
+        diagnostic_context: Default::default(),
+        sources: Default::default(),
         retry: None,
     })
 }

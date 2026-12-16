@@ -188,9 +188,9 @@ mod tests {
                     .plugins
                     .invoke_service_with_events(
                         "bcode.fake-provider",
-                        bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                        bcode_model::OP_RUN_TURN,
-                        serde_json::to_vec(&request).unwrap(),
+                        bcode_model::contract::INTERFACE_ID.as_str(),
+                        bcode_model::contract::OP_RUN_TURN.as_str(),
+                        bcode_model::run_turn_payload(&request).unwrap(),
                     )
                     .await
                     .unwrap(),

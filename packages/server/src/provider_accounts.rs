@@ -241,20 +241,19 @@ async fn route_inner(
     let resolved = metadata(state, config, provider, account)?;
     let choices = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        state
-            .plugins
-            .invoke_service_json::<_, bcode_model::StartupModelChoicesResponse>(
-                provider,
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                bcode_model::OP_STARTUP_MODEL_CHOICES,
-                &bcode_model::StartupRecommendationRequest {
+        crate::invoke_model_provider::<bcode_model::contract::client::StartupModelChoicesEndpoint>(
+            state,
+            Some(provider.to_owned()),
+            bcode_model::contract::client::StartupModelChoicesRequest {
+                request: bcode_model::StartupRecommendationRequest {
                     auth_provider_id: resolved.provider_id.clone(),
                     method_id: resolved
                         .profile
                         .scheme
                         .ok_or("account method is unavailable")?,
                 },
-            ),
+            },
+        ),
     )
     .await
     .map_err(|_| "account model choices timed out")?
@@ -291,17 +290,16 @@ async fn route_inner(
         .unwrap_or(resolved.provider_id);
     let live = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        state
-            .plugins
-            .invoke_service_json::<_, bcode_model::ModelList>(
-                provider,
-                bcode_model::MODEL_PROVIDER_INTERFACE_ID,
-                bcode_model::OP_MODELS,
-                &bcode_model::ModelListRequest {
+        crate::invoke_model_provider::<bcode_model::contract::client::ModelsEndpoint>(
+            state,
+            Some(provider.to_owned()),
+            bcode_model::contract::client::ModelsRequest {
+                request: bcode_model::ModelListRequest {
                     provider_context: context.clone(),
                     selected_model_id: selected_model.map(str::to_string),
                 },
-            ),
+            },
+        ),
     )
     .await
     .ok()
@@ -330,7 +328,7 @@ fn offline_choice_list(
                 context_window: None,
                 max_output_tokens: None,
                 max_image_input_base64_bytes: None,
-                capabilities: std::collections::BTreeSet::default(),
+                capabilities: Vec::new(),
                 feature_support: bcode_model::ModelFeatureSupport::default(),
                 reasoning: None,
                 cache: bcode_model::ModelCacheInfo::default(),
