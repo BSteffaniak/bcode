@@ -2424,7 +2424,7 @@ async fn observe_activity(
         let (observed, complete) = observations.states(session_id);
         (observed, complete, observations.evidence(session_id))
     };
-    let owned = runtime.is_some() || state.sessions.session_is_owned(session_id).await;
+    let owned = state.sessions.session_is_owned(session_id).await;
     // A lifecycle start alone is not live evidence after ownership has gone away.
     if !owned {
         evidence.running = 0;
@@ -2454,7 +2454,9 @@ async fn observe_activity(
     }
     // Scheduler hints and work rows overlap; counts remain lower-bound observations,
     // never a claim of complete canonical runtime inventory.
-    evidence.counts_complete = complete && work_complete && owned;
+    // A resident scheduler still grounds its own idle/queue observations, but
+    // cannot vouch for historical lifecycle starts after a lease handoff.
+    evidence.counts_complete = complete && work_complete && (owned || runtime.is_some());
     for status in observed {
         if !states.contains(&status)
             && (!matches!(status, Status::Failed | Status::Interrupted) || states.is_empty())

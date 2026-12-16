@@ -5,81 +5,109 @@ use bcode_session_models::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+// Only equality matters for lifecycle identities. Fixed-width keys keep both the
+// 64-entry reorder window and the live sets independent of payload size.
+type ActivityId = [u8; 32];
+
+#[derive(Debug, PartialEq, Eq)]
+enum ActivityFact {
+    Created,
+    Permission(ActivityId, bool),
+    Exchange(ActivityId, bool),
+    Submission(ActivityId, bool),
+    TurnStarted(ActivityId),
+    TurnFinished(ActivityId),
+    WorkStarted(ActivityId),
+    WorkFinished(ActivityId, RuntimeWorkStatus),
+    Other,
+}
+
+impl ActivityFact {
+    fn project(kind: &SessionEventKind) -> Option<Self> {
+        use sha2::Digest as _;
+        let key = |id: &str| -> Option<ActivityId> {
+            (id.len() <= 1024).then(|| sha2::Sha256::digest(id.as_bytes()).into())
+        };
+        Some(match kind {
+            SessionEventKind::SessionCreated { .. } => Self::Created,
+            SessionEventKind::PermissionRequested { permission_id, .. } => {
+                Self::Permission(key(permission_id)?, true)
+            }
+            SessionEventKind::PermissionResolved { permission_id, .. } => {
+                Self::Permission(key(permission_id)?, false)
+            }
+            SessionEventKind::ToolExchangeRequested { request } => {
+                Self::Exchange(key(&request.exchange_id)?, true)
+            }
+            SessionEventKind::ToolExchangeResolved { event } => {
+                Self::Exchange(key(&event.exchange_id)?, false)
+            }
+            SessionEventKind::SubmissionAccepted { submission } => {
+                Self::Submission(key(&submission.id.0)?, true)
+            }
+            SessionEventKind::SubmissionActivated { submission_id, .. }
+            | SessionEventKind::SubmissionCancelled { submission_id } => {
+                Self::Submission(key(&submission_id.0)?, false)
+            }
+            SessionEventKind::ModelTurnStarted { turn_id } => Self::TurnStarted(key(turn_id)?),
+            SessionEventKind::ModelTurnFinished { turn_id, .. } => {
+                Self::TurnFinished(key(turn_id)?)
+            }
+            SessionEventKind::RuntimeWorkStarted { work_id, .. } => {
+                Self::WorkStarted(key(&work_id.0)?)
+            }
+            SessionEventKind::RuntimeWorkFinished {
+                work_id, status, ..
+            } if status.is_inactive() => Self::WorkFinished(key(&work_id.0)?, *status),
+            _ => Self::Other,
+        })
+    }
+}
+
 #[derive(Debug, Default)]
 struct ActivityEvidence {
     sequence: Option<u64>,
     complete: bool,
     poisoned: bool,
-    permissions: BTreeSet<String>,
-    exchanges: BTreeSet<String>,
-    submissions: BTreeSet<String>,
-    turns: BTreeSet<String>,
-    work: BTreeSet<String>,
+    permissions: BTreeSet<ActivityId>,
+    exchanges: BTreeSet<ActivityId>,
+    submissions: BTreeSet<ActivityId>,
+    turns: BTreeSet<ActivityId>,
+    work: BTreeSet<ActivityId>,
     outcome: Option<RuntimeWorkStatus>,
-    latest_work: Option<bcode_session_models::WorkId>,
+    latest_work: Option<ActivityId>,
 }
 
 impl ActivityEvidence {
-    fn observe(&mut self, event: &SessionEvent) {
-        if let Some(sequence) = self.sequence {
-            if event.sequence <= sequence {
-                return;
-            }
-            if event.sequence != sequence.saturating_add(1) {
-                self.complete = false;
-            }
-        } else {
-            self.complete = !self.poisoned
-                && event.sequence == 0
-                && matches!(event.kind, SessionEventKind::SessionCreated { .. });
+    fn observe(&mut self, sequence: u64, fact: ActivityFact) {
+        if self.sequence.is_none() {
+            self.complete = !self.poisoned && sequence == 0 && fact == ActivityFact::Created;
         }
-        self.sequence = Some(event.sequence);
-        match &event.kind {
-            SessionEventKind::PermissionRequested { permission_id, .. } => {
-                self.permissions.insert(permission_id.clone());
-            }
-            SessionEventKind::PermissionResolved { permission_id, .. } => {
-                self.permissions.remove(permission_id);
-            }
-            SessionEventKind::ToolExchangeRequested { request } => {
-                self.exchanges.insert(request.exchange_id.clone());
-            }
-            SessionEventKind::ToolExchangeResolved { event } => {
-                self.exchanges.remove(&event.exchange_id);
-            }
-            SessionEventKind::SubmissionAccepted { submission } => {
-                self.submissions.insert(submission.id.0.clone());
-            }
-            SessionEventKind::SubmissionActivated { submission_id, .. }
-            | SessionEventKind::SubmissionCancelled { submission_id } => {
-                self.submissions.remove(&submission_id.0);
-            }
-            SessionEventKind::ModelTurnStarted { turn_id } => {
-                self.turns.insert(turn_id.clone());
+        self.sequence = Some(sequence);
+        match fact {
+            ActivityFact::Permission(id, open) => Self::update(&mut self.permissions, id, open),
+            ActivityFact::Exchange(id, open) => Self::update(&mut self.exchanges, id, open),
+            ActivityFact::Submission(id, open) => Self::update(&mut self.submissions, id, open),
+            ActivityFact::TurnStarted(id) => {
+                self.turns.insert(id);
                 self.outcome = None;
                 self.latest_work = None;
             }
-            SessionEventKind::ModelTurnFinished { turn_id, .. } => {
-                self.turns.remove(turn_id);
+            ActivityFact::TurnFinished(id) => {
+                self.turns.remove(&id);
             }
-            SessionEventKind::RuntimeWorkStarted { work_id, .. } => {
-                self.work.insert(work_id.0.clone());
+            ActivityFact::WorkStarted(id) => {
+                self.work.insert(id);
                 self.outcome = None;
-                self.latest_work = Some(work_id.clone());
+                self.latest_work = Some(id);
             }
-            SessionEventKind::RuntimeWorkFinished {
-                work_id, status, ..
-            } if status.is_inactive() => {
-                self.work.remove(&work_id.0);
-                if self
-                    .latest_work
-                    .as_ref()
-                    .is_none_or(|latest| latest == work_id)
-                {
-                    self.outcome = Some(*status);
+            ActivityFact::WorkFinished(id, status) => {
+                self.work.remove(&id);
+                if self.latest_work.is_none_or(|latest| latest == id) {
+                    self.outcome = Some(status);
                 }
             }
-            _ => {}
+            ActivityFact::Created | ActivityFact::Other => {}
         }
         // Overflow permanently degrades this disposable observation. It must never manufacture idle.
         for ids in [
@@ -89,10 +117,18 @@ impl ActivityEvidence {
             &mut self.turns,
             &mut self.work,
         ] {
-            if ids.len() > 128 || ids.iter().any(|id| id.len() > 1024) {
+            if ids.len() > 128 {
                 ids.clear();
                 self.complete = false;
             }
+        }
+    }
+
+    fn update(ids: &mut BTreeSet<ActivityId>, id: ActivityId, open: bool) {
+        if open {
+            ids.insert(id);
+        } else {
+            ids.remove(&id);
         }
     }
 
@@ -125,7 +161,7 @@ impl ActivityEvidence {
 pub struct ActivityObservations {
     sessions: BTreeMap<SessionId, ActivityEvidence>,
     receiver: Option<tokio::sync::broadcast::Receiver<bcode_session::SessionMutationCommitted>>,
-    buffered: BTreeMap<SessionId, BTreeMap<u64, SessionEvent>>,
+    buffered: BTreeMap<SessionId, BTreeMap<u64, ActivityFact>>,
     pending: bool,
     changes: Option<super::activity_changes::ActivityChanges>,
 }
@@ -229,6 +265,23 @@ impl ActivityObservations {
         }
     }
 
+    /// Drop transient state after idle lease release. Keep the contiguous checkpoint,
+    /// terminal outcome and unresolved waits; dropping a gap cannot prove coverage.
+    pub(super) fn reclaim_idle(&mut self, id: SessionId) {
+        let gap = self
+            .buffered
+            .remove(&id)
+            .is_some_and(|buffer| !buffer.is_empty());
+        if let Some(facts) = self.sessions.get_mut(&id) {
+            if gap {
+                facts.complete = false;
+                facts.poisoned = true;
+            }
+            facts.turns.clear();
+            facts.work.clear();
+        }
+    }
+
     /// Release disposable evidence when runtime observation ownership ends.
     pub fn release(&mut self, id: SessionId) {
         let removed = self.sessions.remove(&id).is_some();
@@ -271,32 +324,35 @@ impl ActivityObservations {
             facts.sequence = Some(1);
             facts.complete = true;
         }
+        let Some(fact) = ActivityFact::project(&event.kind) else {
+            facts.complete = false;
+            facts.poisoned = true;
+            buffer.clear();
+            return;
+        };
         if let Some(previous) = buffer.get(&event.sequence) {
-            if previous != event {
+            if previous != &fact {
                 facts.complete = false;
                 facts.poisoned = true;
             }
             return;
         }
-        if buffer.len() >= 64 {
-            facts.complete = false;
-            facts.poisoned = true;
-            return;
-        }
-        buffer.insert(event.sequence, event.clone());
-        loop {
-            let next = facts
-                .sequence
-                .map_or(Some(0), |sequence| sequence.checked_add(1));
-            let Some(next) = next else {
+        // Consume the missing predecessor directly even when the window is full.
+        if event.sequence != facts.sequence.map_or(0, |seq| seq.saturating_add(1)) {
+            if buffer.len() >= 64 {
                 facts.complete = false;
                 facts.poisoned = true;
-                break;
-            };
-            let Some(event) = buffer.remove(&next) else {
-                break;
-            };
-            facts.observe(&event);
+                buffer.clear();
+            } else {
+                buffer.insert(event.sequence, fact);
+            }
+            return;
+        }
+        facts.observe(event.sequence, fact);
+        while let Some(next) = facts.sequence.and_then(|seq| seq.checked_add(1))
+            && let Some(fact) = buffer.remove(&next)
+        {
+            facts.observe(next, fact);
         }
     }
 
@@ -506,6 +562,81 @@ mod tests {
         assert_eq!(observations.evidence(id).observed_event_sequence, Some(2));
         observations.release(id);
         assert!(!observations.evidence(id).counts_complete);
+    }
+
+    #[test]
+    fn reorder_retains_fixed_size_facts_and_idle_drops_gaps_without_claiming_coverage() {
+        let id = SessionId::new();
+        let mut observations = ActivityObservations::default();
+        let mut large = accepted();
+        if let SessionEventKind::SubmissionAccepted { submission } = &mut large {
+            submission.text = "x".repeat(1 << 20);
+        }
+        observations.observe(&event(id, 2, large));
+        let fact = &observations.buffered[&id][&2];
+        assert!(std::mem::size_of_val(fact) <= 40);
+        assert_eq!(Some(fact), ActivityFact::project(&accepted()).as_ref());
+        observations.reclaim_idle(id);
+        assert!(!observations.buffered.contains_key(&id));
+        observations.observe(&event(
+            id,
+            0,
+            SessionEventKind::SessionCreated {
+                origin: None,
+                name: None,
+                working_directory: "/".into(),
+            },
+        ));
+        assert!(!observations.evidence(id).counts_complete);
+    }
+
+    #[test]
+    fn full_reorder_window_accepts_the_missing_predecessor() {
+        let id = SessionId::new();
+        let mut observations = ActivityObservations::default();
+        for sequence in 1..=64 {
+            observations.observe(&event(id, sequence, accepted()));
+        }
+        observations.observe(&event(
+            id,
+            0,
+            SessionEventKind::SessionCreated {
+                origin: None,
+                name: None,
+                working_directory: "/".into(),
+            },
+        ));
+        observations.reclaim_idle(id);
+        assert_eq!(
+            observations.states(id),
+            (vec![SessionActivityState::Queued], true)
+        );
+        assert_eq!(observations.evidence(id).observed_event_sequence, Some(64));
+    }
+
+    #[test]
+    fn oversized_lifecycle_identity_degrades_without_retaining_it() {
+        let id = SessionId::new();
+        let mut observations = ActivityObservations::default();
+        observations.observe(&event(
+            id,
+            0,
+            SessionEventKind::SessionCreated {
+                origin: None,
+                name: None,
+                working_directory: "/".into(),
+            },
+        ));
+        observations.observe(&event(
+            id,
+            1,
+            SessionEventKind::ModelTurnStarted {
+                turn_id: "x".repeat(1025),
+            },
+        ));
+        assert!(!observations.evidence(id).counts_complete);
+        assert!(observations.sessions[&id].turns.is_empty());
+        assert!(observations.buffered[&id].is_empty());
     }
 
     #[test]

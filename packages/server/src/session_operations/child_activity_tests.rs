@@ -70,20 +70,29 @@ async fn observed_failure_does_not_conceal_nonresident_unknown() {
 
 #[tokio::test]
 async fn complete_empty_evidence_requires_resident_idle_scheduler() {
-    use crate::{SessionRuntimeHandle, SessionRuntimePhase};
-    use std::sync::Arc;
-    use tokio::sync::{Mutex, mpsc};
     let state = crate::tests::test_server_state(bcode_session::SessionManager::default());
     let summary = state
         .sessions
         .create_session(None, std::env::current_dir().unwrap())
         .await
         .unwrap();
+    install_idle_scheduler(&state, summary.id).await;
+    let mut issues = Vec::new();
+    let observed = observe_activity(&state, &summary, &mut issues).await;
+    drop(state);
+    assert_eq!(observed.states, vec![SessionActivityState::Idle]);
+    assert_eq!(issues, [] as [std::string::String; 0]);
+}
+
+async fn install_idle_scheduler(state: &crate::ServerState, id: bcode_session_models::SessionId) {
+    use crate::{SessionRuntimeHandle, SessionRuntimePhase};
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, mpsc};
     let followup_commands = mpsc::channel(1).0;
     let steering_commands = mpsc::channel(1).0;
     let cancel_commands = mpsc::channel(1).0;
     state.session_runtimes.lock().await.insert(
-        summary.id,
+        id,
         SessionRuntimeHandle {
             followup_commands,
             steering_commands,
@@ -96,11 +105,65 @@ async fn complete_empty_evidence_requires_resident_idle_scheduler() {
             current_turn: Arc::new(Mutex::new(None)),
         },
     );
+}
+
+#[tokio::test]
+async fn resident_idle_scheduler_cannot_keep_a_released_turn_running() {
+    let root = tempfile::tempdir().unwrap();
+    let state = crate::tests::test_server_state(
+        bcode_session::SessionManager::persistent(root.path()).unwrap(),
+    );
+    let summary = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let id = summary.id;
+    install_idle_scheduler(&state, id).await;
+    let guard = state
+        .sessions
+        .acquire_session_ownership(id, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await
+        .unwrap();
+    state
+        .sessions
+        .append_event(
+            id,
+            bcode_session_models::SessionEventKind::ModelTurnStarted {
+                turn_id: "stale".into(),
+            },
+        )
+        .await
+        .unwrap();
     let mut issues = Vec::new();
-    let observed = observe_activity(&state, &summary, &mut issues).await;
-    drop(state);
-    assert_eq!(observed.states, vec![SessionActivityState::Idle]);
-    assert_eq!(issues, [] as [std::string::String; 0]);
+    let active = observe_activity(&state, &summary, &mut issues).await;
+    assert_eq!(active.states, vec![SessionActivityState::Running]);
+    drop(guard);
+    wait_for_settled_ownership(&state, id).await;
+    state.sessions.release_session_ownership(id).await.unwrap();
+    assert!(!state.sessions.session_is_owned(id).await);
+    assert_eq!(
+        state
+            .activity_observations
+            .lock()
+            .await
+            .evidence(id)
+            .running,
+        1
+    );
+    let idle = observe_activity(&state, &summary, &mut issues).await;
+    assert_eq!(idle.states, vec![SessionActivityState::Idle]);
+    assert_eq!(idle.evidence.unwrap().running, 0);
+    state.release_session_resources_if_idle(id).await;
+    let compact = state.activity_observations.lock().await.evidence(id);
+    assert_eq!(compact.running, 0);
+    assert_eq!(compact.observed_event_sequence, Some(1));
+    assert!(compact.counts_complete);
+    assert_eq!(
+        observe_activity(&state, &summary, &mut issues).await.states,
+        vec![SessionActivityState::Idle]
+    );
+    assert!(issues.is_empty());
 }
 
 async fn owned_terminal_fixture(
@@ -110,9 +173,6 @@ async fn owned_terminal_fixture(
     bcode_session_models::SessionId,
     bcode_session::SessionOwnershipGuard,
 ) {
-    use crate::{SessionRuntimeHandle, SessionRuntimePhase};
-    use std::sync::Arc;
-    use tokio::sync::{Mutex, mpsc};
     let sessions = bcode_session::SessionManager::persistent(root).unwrap();
     let state = crate::tests::test_server_state(sessions);
     let summary = state
@@ -127,18 +187,7 @@ async fn owned_terminal_fixture(
         .await
         .unwrap();
     assert!(state.sessions.session_is_owned(id).await);
-    let runtime = SessionRuntimeHandle {
-        followup_commands: mpsc::channel(1).0,
-        steering_commands: mpsc::channel(1).0,
-        cancel_commands: mpsc::channel(1).0,
-        queued_followups: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
-        queued_steering: Arc::new(crate::activity_changes::ActivityCounter::new(0)),
-        phase: Arc::new(crate::activity_changes::ActivityMutex::new(
-            SessionRuntimePhase::Idle,
-        )),
-        current_turn: Arc::new(Mutex::new(None)),
-    };
-    state.session_runtimes.lock().await.insert(id, runtime);
+    install_idle_scheduler(&state, id).await;
     state
         .sessions
         .append_event(

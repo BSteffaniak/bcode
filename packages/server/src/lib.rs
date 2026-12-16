@@ -2099,12 +2099,26 @@ impl ServerState {
             .await
             .remove(&session_id);
         clear_session_live_state(self, session_id);
-        if let Err(error) = self
+        match self
             .sessions
             .release_idle_session_resources(session_id)
             .await
         {
-            tracing::warn!("failed to release idle session resources for {session_id}: {error}");
+            Ok(_) => {
+                // Final detach may already have released the lease. A blocked release,
+                // on the other hand, must not erase an owned turn's evidence.
+                let mut observations = self.activity_observations.lock().await;
+                observations.drain_with(32, |event| observe_substantive_stage(self, event));
+                if !self.sessions.session_is_owned(session_id).await {
+                    observations.reclaim_idle(session_id);
+                    self.activity_changes.for_session(session_id).notify();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "failed to release idle session resources for {session_id}: {error}"
+                );
+            }
         }
     }
 
