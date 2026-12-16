@@ -7011,6 +7011,7 @@ library = "libcommands.dylib"
                     command_id: "example.run".to_string(),
                 },
                 caller_execution: false,
+                workspace: bcode_command::CommandWorkspaceRequirement::Required,
             };
             registry.register(contribution);
             0
@@ -7926,6 +7927,7 @@ library = "libexample_plugin.dylib"
                     command_id: "hello.fixture".to_string(),
                 },
                 caller_execution: false,
+                workspace: bcode_command::CommandWorkspaceRequirement::Required,
             });
             0
         }

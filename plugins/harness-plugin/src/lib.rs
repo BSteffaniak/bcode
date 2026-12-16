@@ -67,6 +67,7 @@ impl ConcurrentRustPlugin for HarnessPlugin {
                 owner: CommandOwner::Plugin { plugin_id: PLUGIN_ID.into() },
                 action: CommandAction::Plugin { plugin_id: PLUGIN_ID.into(), command_id: id },
                 caller_execution: false,
+                workspace: bcode_command::CommandWorkspaceRequirement::Required,
             }).map_err(|_| PluginError::failed("harness command registration failed"))?;
         }
         Ok(())

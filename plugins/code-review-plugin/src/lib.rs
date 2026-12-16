@@ -139,6 +139,7 @@ fn diff_toggle_command() -> CommandContribution {
             command_id: "diff.toggle".to_string(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

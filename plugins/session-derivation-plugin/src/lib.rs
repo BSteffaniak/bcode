@@ -120,6 +120,7 @@ fn command(id: &str, slash_name: &str, title: &str, description: &str) -> Comman
             command_id: id.to_owned(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

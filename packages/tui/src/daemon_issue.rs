@@ -274,14 +274,14 @@ pub fn report_tui_issue(app: &mut BmuxApp, label: &str, error: &TuiError) {
         report_client_issue(app, label, error);
         return;
     }
+    if let TuiError::PluginService { code, message } = error {
+        // The owner's message is the whole explanation and the error has no source chain, so
+        // say it once and keep the code for reference.
+        app.set_status(format!("{label}: {} ({code})", message.replace('\n', "; ")));
+        app.push_ephemeral_system_plain(format!("{label}: {message}\n\nError code: `{code}`"));
+        return;
+    }
     let message = match error {
-        TuiError::PluginService { code, message } => Some(
-            TuiDaemonIssue::ServerRejected {
-                code: code.clone(),
-                message: message.clone(),
-            }
-            .message(label),
-        ),
         TuiError::SessionUnavailable { reason, .. } => Some(
             TuiDaemonIssue::SessionUnavailable {
                 message: reason.clone(),
@@ -338,9 +338,39 @@ mod tests {
 
     use super::{
         TuiDaemonIssue, classify_client_error, client_issue_status, error_diagnostic,
-        report_client_issue,
+        report_client_issue, report_tui_issue,
     };
     use crate::app::BmuxApp;
+
+    #[test]
+    fn plugin_command_failure_states_the_owner_message_once() {
+        let mut app = BmuxApp::new_with_history(None, &[], &[]);
+        let message = "this session's working directory /gone/lane no longer exists; switch to a session whose directory exists, or restore the directory";
+        let error = crate::TuiError::PluginService {
+            code: "command_working_directory_missing".to_owned(),
+            message: message.to_owned(),
+        };
+
+        report_tui_issue(&mut app, "Plugin command outcome", &error);
+
+        assert_eq!(
+            app.status(),
+            format!("Plugin command outcome: {message} (command_working_directory_missing)")
+        );
+        let notices = app
+            .ephemeral_notices()
+            .map(|notice| notice.text().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].matches(message).count(), 1);
+        assert_eq!(
+            notices[0]
+                .matches("command_working_directory_missing")
+                .count(),
+            1
+        );
+        drop(app);
+    }
 
     #[test]
     fn timeout_report_is_ephemeral_and_absent_from_canonical_session_view() {

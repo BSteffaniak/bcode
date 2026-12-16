@@ -72,6 +72,7 @@ pub fn commands() -> Vec<CommandContribution> {
                     command_id: id,
                 },
                 caller_execution: false,
+                workspace: bcode_command::CommandWorkspaceRequirement::Required,
             }
         })
         .collect()

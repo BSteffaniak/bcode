@@ -756,6 +756,7 @@ mod tests {
                 command_id: id.to_owned(),
             },
             caller_execution: false,
+            workspace: bcode_command::CommandWorkspaceRequirement::Required,
         }
     }
 

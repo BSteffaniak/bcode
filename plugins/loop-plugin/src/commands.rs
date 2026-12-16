@@ -109,6 +109,7 @@ fn command(id: &str, title: &str, description: &str) -> CommandContribution {
         },
         // Runs started here act with the invoking session's model selection.
         caller_execution: true,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

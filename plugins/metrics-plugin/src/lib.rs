@@ -70,6 +70,7 @@ fn open_dashboard_command() -> CommandContribution {
             command_id: COMMAND_OPEN_DASHBOARD.to_owned(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

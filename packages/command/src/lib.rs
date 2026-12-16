@@ -257,6 +257,32 @@ pub enum CommandSessionRequirement {
     Absent,
 }
 
+/// Whether a command needs the canonical workspace of the context it is invoked from.
+///
+/// The workspace is the invoking session's working directory, or the client's launch
+/// directory when no session is active. Hosts refuse to invoke a command that requires it
+/// while that directory is missing or cannot be resolved, with an error naming the directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandWorkspaceRequirement {
+    /// The command acts on the workspace, which must resolve to an existing directory.
+    #[default]
+    Required,
+    /// The command never touches the workspace, such as one that only opens a surface or
+    /// reports status. It is invoked even when the workspace cannot be resolved; the host then
+    /// supplies a substitute [`CommandInvocationContext::working_directory`] and grants the
+    /// invocation no workspace access.
+    None,
+}
+
+impl CommandWorkspaceRequirement {
+    /// Whether the command requires its canonical workspace.
+    #[must_use]
+    pub const fn is_required(&self) -> bool {
+        matches!(self, Self::Required)
+    }
+}
+
 /// Why a command may not be dispatched against the current session context.
 ///
 /// Hosts evaluate this before performing any command side effect so declared applicability is
@@ -379,6 +405,14 @@ pub struct CommandContribution {
     /// for capturing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub caller_execution: bool,
+    /// Whether the command needs the canonical workspace. Absent means
+    /// [`CommandWorkspaceRequirement::Required`], so contributions from builds that predate the
+    /// field keep their behavior.
+    #[serde(
+        default,
+        skip_serializing_if = "CommandWorkspaceRequirement::is_required"
+    )]
+    pub workspace: CommandWorkspaceRequirement,
     /// Command owner.
     pub owner: CommandOwner,
     /// Command action.
@@ -404,6 +438,7 @@ impl CommandContribution {
                 route: id.to_owned(),
             },
             caller_execution: false,
+            workspace: CommandWorkspaceRequirement::Required,
         }
     }
 
@@ -798,12 +833,38 @@ mod tests {
                 route: "example".to_owned(),
             },
             caller_execution: false,
+            workspace: CommandWorkspaceRequirement::Required,
         };
 
         assert_eq!(contribution.slash_name(), Some("example"));
         assert!(contribution.matches_slash_name("example"));
         assert!(contribution.matches_slash_name("ex"));
         assert!(!contribution.matches_slash_name("bcode.example.open"));
+    }
+
+    #[test]
+    fn workspace_requirement_defaults_to_required_across_builds() {
+        let declared = CommandContribution::host_palette("example", "Example", "Example", "test");
+        let wire = serde_json::to_value(&declared).unwrap();
+        // Contributions that need the workspace serialize exactly as before the field existed,
+        // and such a contribution reads back as requiring it.
+        assert!(wire.get("workspace").is_none());
+        assert_eq!(
+            serde_json::from_value::<CommandContribution>(wire)
+                .unwrap()
+                .workspace,
+            CommandWorkspaceRequirement::Required
+        );
+        let free = CommandContribution {
+            workspace: CommandWorkspaceRequirement::None,
+            ..declared
+        };
+        let wire = serde_json::to_value(&free).unwrap();
+        assert_eq!(wire["workspace"], "none");
+        assert_eq!(
+            serde_json::from_value::<CommandContribution>(wire).unwrap(),
+            free
+        );
     }
 
     #[test]
@@ -869,6 +930,7 @@ mod tests {
                 route: "example.palette".to_owned(),
             },
             caller_execution: false,
+            workspace: CommandWorkspaceRequirement::Required,
         });
         registry.register(CommandContribution {
             id: "example.slash".to_owned(),
@@ -888,6 +950,7 @@ mod tests {
                 route: "example.slash".to_owned(),
             },
             caller_execution: false,
+            workspace: CommandWorkspaceRequirement::Required,
         });
 
         let palette = registry.commands_for_surface(&CommandSurface::Palette);

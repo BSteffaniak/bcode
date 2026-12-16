@@ -213,6 +213,7 @@ mod tests {
                 command_id: "example.dynamic".to_string(),
             },
             caller_execution: false,
+            workspace: bcode_command::CommandWorkspaceRequirement::Required,
         });
         let palette = BmuxCommandPalette::with_command_contributions(
             registry.commands_for_surface(&CommandSurface::Palette),
@@ -267,6 +268,7 @@ mod tests {
                 command_id: "example.hidden".to_string(),
             },
             caller_execution: false,
+            workspace: bcode_command::CommandWorkspaceRequirement::Required,
         }]);
 
         assert!(

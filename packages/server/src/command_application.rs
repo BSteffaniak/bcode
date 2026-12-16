@@ -54,35 +54,22 @@ impl<'a> CommandApplicationHandle<'a> {
         // Never trust the command payload's claim that its directory is canonical.
         // The contextual plugin owner subsequently verifies attachment/ownership, hint
         // agreement, agent, policy, lifetime and invocation identity before dispatch.
-        let directory = if let Some(session_id) = session_id {
-            self.state
-                .sessions
-                .session_working_directory(session_id)
-                .await
-                .map_err(|_| {
-                    invalid(
-                        "command_context_unavailable",
-                        "canonical command context is unavailable",
-                    )
-                })?
-        } else {
-            self.state
-                .client_runtime_context(self.client_id)
-                .await
-                .and_then(|context| context.working_directory)
-                .ok_or_else(|| {
-                    invalid(
-                        "command_context_unavailable",
-                        "canonical command context is unavailable",
-                    )
-                })?
-        };
-        let directory = tokio::fs::canonicalize(directory).await.map_err(|_| {
-            invalid(
-                "command_context_unavailable",
-                "canonical command context is unavailable",
-            )
-        })?;
+        // A command that declared it needs no workspace still runs when the workspace is gone,
+        // with a substitute directory and no workspace access; see `resolve_invocation_root`.
+        let client_directory = self
+            .state
+            .client_runtime_context(self.client_id)
+            .await
+            .and_then(|context| context.working_directory);
+        let directory = crate::plugin_context::resolve_invocation_root(
+            self.state,
+            client_directory.as_deref(),
+            session_id,
+            workspace_requirement(self.state, &request.plugin_id, &request.command.command_id),
+        )
+        .await
+        .map_err(|unavailable| root_unavailable(&unavailable))?
+        .path;
         let canonical_launch_root = session_id.is_none().then(|| directory.clone());
         // The plugin-context gate attaches the caller's model selection from the
         // authenticated client; the payload never carries one.
@@ -164,21 +151,110 @@ fn decode<E: bmux_plugin_sdk::TypedServiceEndpoint>(
     })
 }
 
-/// Whether the command declared that it acts with its caller's model selection; capturing
-/// that selection reads configuration and credential metadata, so only such commands pay.
-pub fn wants_caller_execution(state: &ServerState, plugin: &str, command_id: &str) -> bool {
+/// A specific, actionable failure for an invocation without a directory to act in. The
+/// paths named are the caller's own session and launch directories.
+fn root_unavailable(
+    unavailable: &crate::plugin_context::InvocationRootUnavailable,
+) -> CommandApplicationFailure {
+    use crate::plugin_context::{DirectoryProblem, InvocationRootUnavailable};
+    let problem = |problem: &DirectoryProblem| match problem {
+        DirectoryProblem::NotAbsolute => "is not an absolute path",
+        DirectoryProblem::Missing => "no longer exists",
+        DirectoryProblem::NotDirectory => "is not a directory",
+        DirectoryProblem::Unresolvable => "cannot be resolved",
+    };
+    let (code, message) = match unavailable {
+        InvocationRootUnavailable::SessionNotFound(session) => (
+            "command_session_not_found",
+            format!("session {session} no longer exists; open another session and retry"),
+        ),
+        InvocationRootUnavailable::SessionUnreadable(session) => (
+            "command_session_unavailable",
+            format!(
+                "the working directory of session {session} could not be read; retry, or run `bcode session diagnose {session}`"
+            ),
+        ),
+        InvocationRootUnavailable::SessionDirectory { path, problem: kind } => (
+            if *kind == DirectoryProblem::Missing {
+                "command_working_directory_missing"
+            } else {
+                "command_working_directory_unavailable"
+            },
+            format!(
+                "this session's working directory {} {}; switch to a session whose directory exists, or restore the directory",
+                path.display(),
+                problem(kind),
+            ),
+        ),
+        InvocationRootUnavailable::NoClientDirectory => (
+            "command_client_directory_unavailable",
+            "this client reported no working directory; open a session, or restart bcode from a directory".to_owned(),
+        ),
+        InvocationRootUnavailable::ClientDirectory { path, problem: kind } => (
+            if *kind == DirectoryProblem::Missing {
+                "command_launch_directory_missing"
+            } else {
+                "command_launch_directory_unavailable"
+            },
+            format!(
+                "the directory bcode was started from, {}, {}; open a session, or restart bcode from an existing directory",
+                path.display(),
+                problem(kind),
+            ),
+        ),
+    };
+    CommandApplicationFailure {
+        code: code.to_owned(),
+        message,
+    }
+}
+
+/// The registered contributions that run `command_id` of `plugin`.
+fn plugin_command_contributions(
+    state: &ServerState,
+    plugin: &str,
+    command_id: &str,
+) -> Vec<bcode_command::CommandContribution> {
     [
         bcode_command::CommandSurface::Palette,
         bcode_command::CommandSurface::Slash,
     ]
     .iter()
     .flat_map(|surface| state.plugins.registered_command_contributions(surface))
-    .any(|contribution| {
-        contribution.caller_execution
-            && matches!(&contribution.action,
-                bcode_command::CommandAction::Plugin { plugin_id, command_id: id }
-                if plugin_id == plugin && id == command_id)
+    .filter(|contribution| {
+        matches!(&contribution.action,
+            bcode_command::CommandAction::Plugin { plugin_id, command_id: id }
+            if plugin_id == plugin && id == command_id)
     })
+    .collect()
+}
+
+/// Whether the command declared that it acts with its caller's model selection; capturing
+/// that selection reads configuration and credential metadata, so only such commands pay.
+pub fn wants_caller_execution(state: &ServerState, plugin: &str, command_id: &str) -> bool {
+    plugin_command_contributions(state, plugin, command_id)
+        .iter()
+        .any(|contribution| contribution.caller_execution)
+}
+
+/// Whether the command needs its canonical workspace. Only a registered command whose every
+/// contribution declared [`bcode_command::CommandWorkspaceRequirement::None`] runs without
+/// one; manifest-only and undeclared commands require it.
+pub fn workspace_requirement(
+    state: &ServerState,
+    plugin: &str,
+    command_id: &str,
+) -> bcode_command::CommandWorkspaceRequirement {
+    let contributions = plugin_command_contributions(state, plugin, command_id);
+    if !contributions.is_empty()
+        && contributions
+            .iter()
+            .all(|contribution| !contribution.workspace.is_required())
+    {
+        bcode_command::CommandWorkspaceRequirement::None
+    } else {
+        bcode_command::CommandWorkspaceRequirement::Required
+    }
 }
 
 impl CommandApplication for CommandApplicationHandle<'_> {

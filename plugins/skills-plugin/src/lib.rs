@@ -132,6 +132,7 @@ fn skills_command(id: &str, title: &str, description: &str) -> CommandContributi
             command_id: id.to_string(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

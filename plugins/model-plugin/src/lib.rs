@@ -134,6 +134,8 @@ fn model_command(id: &str, title: &str, description: &str, category: &str) -> Co
             command_id: id.to_string(),
         },
         caller_execution: false,
+        // Only opens a surface; never reads or writes the workspace.
+        workspace: bcode_command::CommandWorkspaceRequirement::None,
     }
 }
 

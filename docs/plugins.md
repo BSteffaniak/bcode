@@ -191,6 +191,21 @@ clients, never an unrelated identity or an explicit alternate route. A runtime
 `plugin_context_denied` remains a privacy-safe context or authorization rejection. Neither
 error should be worked around by broadening filesystem permissions.
 
+A command runs in the invoking session's working directory, or without a session in the
+client's launch directory. By default a contribution requires that directory to resolve: when
+it is missing the host refuses the invocation before dispatch with an error that names the
+directory (`command_working_directory_missing`, `command_working_directory_unavailable`,
+`command_launch_directory_missing`, `command_launch_directory_unavailable`), and reports
+`command_session_not_found`, `command_session_unavailable`, or
+`command_client_directory_unavailable` when there is no directory to check. A contribution
+that never touches the workspace, such as one that only opens a surface, declares
+`workspace = "none"` (`CommandWorkspaceRequirement::None`) and still runs, for the same
+session, when the directory is gone. Its context then carries the client's launch directory
+when that resolves, otherwise the recorded directory unresolved, so filesystem use fails
+instead of acting somewhere unrelated. Either way the substitute is not a workspace: the host
+grants that invocation no workspace, resource, or external resource access. Contributions
+from builds that predate the declaration require the workspace.
+
 The bundled `bcode.session-derivation` plugin exclusively contributes `/copy-session-id`,
 `/fork`, `/clone`, and their
 palette entries. It owns prompt selection, default names, cutoffs, user-facing status, and

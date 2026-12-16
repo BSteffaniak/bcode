@@ -163,9 +163,154 @@ async fn canonical_directory(path: &Path) -> Result<PathBuf, PublicPluginError> 
     Ok(path)
 }
 
+/// Why a directory cannot serve as an invocation's canonical workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryProblem {
+    /// The recorded path is not absolute.
+    NotAbsolute,
+    /// Nothing exists at the path.
+    Missing,
+    /// The path exists but is not a directory.
+    NotDirectory,
+    /// The path could not be resolved, for example for lack of permission.
+    Unresolvable,
+}
+
+async fn resolve_directory(path: &Path) -> Result<PathBuf, DirectoryProblem> {
+    if !path.is_absolute() {
+        return Err(DirectoryProblem::NotAbsolute);
+    }
+    let path = tokio::fs::canonicalize(path)
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => DirectoryProblem::Missing,
+            std::io::ErrorKind::NotADirectory => DirectoryProblem::NotDirectory,
+            _ => DirectoryProblem::Unresolvable,
+        })?;
+    match tokio::fs::metadata(&path).await {
+        Ok(metadata) if metadata.is_dir() => Ok(path),
+        Ok(_) => Err(DirectoryProblem::NotDirectory),
+        Err(_) => Err(DirectoryProblem::Unresolvable),
+    }
+}
+
+/// The directory an invocation acts in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvocationRoot {
+    /// The canonical workspace, or the substitute for a command that declared it needs none.
+    pub path: PathBuf,
+    /// Whether `path` is the canonical workspace. A substitute grants no workspace access.
+    pub workspace: bool,
+}
+
+/// Why an invocation has no directory to act in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvocationRootUnavailable {
+    /// The invoking session does not exist.
+    SessionNotFound(SessionId),
+    /// The invoking session's working directory could not be read.
+    SessionUnreadable(SessionId),
+    /// The invoking session's working directory cannot be used.
+    SessionDirectory {
+        /// The directory the session records.
+        path: PathBuf,
+        /// Why it cannot be used.
+        problem: DirectoryProblem,
+    },
+    /// The client reported no working directory and no session is active.
+    NoClientDirectory,
+    /// The client's working directory cannot be used and no session is active.
+    ClientDirectory {
+        /// The directory the client reported.
+        path: PathBuf,
+        /// Why it cannot be used.
+        problem: DirectoryProblem,
+    },
+}
+
+/// Resolve the directory a command, or any other contextual invocation, acts in.
+///
+/// The workspace is the session's recorded working directory, or without a session the
+/// client's verified launch directory; both are host records, never payload claims. A
+/// command that declared it needs no workspace still runs when that directory cannot be
+/// resolved: it receives the client's launch directory when that resolves, otherwise the
+/// recorded path itself, unresolved, so that any filesystem use fails rather than acting in
+/// an unrelated directory. Either way the substitute is marked as not the workspace, and the
+/// invocation is granted no workspace access.
+///
+/// # Errors
+///
+/// * [`InvocationRootUnavailable::SessionNotFound`] or `SessionUnreadable` when the session's
+///   recorded working directory cannot be read, whatever the requirement.
+/// * [`InvocationRootUnavailable::NoClientDirectory`] without a session when the client
+///   reported no working directory.
+/// * `SessionDirectory` or `ClientDirectory` when the workspace is required but does not
+///   resolve to a directory, or when no substitute exists.
+pub async fn resolve_invocation_root(
+    state: &ServerState,
+    client_directory: Option<&Path>,
+    session: Option<SessionId>,
+    requirement: bcode_command::CommandWorkspaceRequirement,
+) -> Result<InvocationRoot, InvocationRootUnavailable> {
+    let recorded = if let Some(session) = session {
+        state
+            .sessions
+            .session_working_directory(session)
+            .await
+            .map_err(|error| match error {
+                bcode_session::SessionError::NotFound(_) => {
+                    InvocationRootUnavailable::SessionNotFound(session)
+                }
+                _ => InvocationRootUnavailable::SessionUnreadable(session),
+            })?
+    } else {
+        client_directory
+            .ok_or(InvocationRootUnavailable::NoClientDirectory)?
+            .to_path_buf()
+    };
+    let problem = match resolve_directory(&recorded).await {
+        Ok(path) => {
+            return Ok(InvocationRoot {
+                path,
+                workspace: true,
+            });
+        }
+        Err(problem) => problem,
+    };
+    let unavailable = |path: PathBuf| {
+        if session.is_some() {
+            InvocationRootUnavailable::SessionDirectory { path, problem }
+        } else {
+            InvocationRootUnavailable::ClientDirectory { path, problem }
+        }
+    };
+    if requirement.is_required() {
+        return Err(unavailable(recorded));
+    }
+    if session.is_some()
+        && let Some(directory) = client_directory
+        && let Ok(path) = resolve_directory(directory).await
+    {
+        return Ok(InvocationRoot {
+            path,
+            workspace: false,
+        });
+    }
+    if recorded.is_absolute() {
+        return Ok(InvocationRoot {
+            path: recorded,
+            workspace: false,
+        });
+    }
+    Err(unavailable(recorded))
+}
+
 struct BoundContext {
     id: String,
     root: PathBuf,
+    /// Whether `root` is the canonical workspace rather than a workspace-free command's
+    /// substitute; only the workspace may be granted.
+    workspace: bool,
     session: Option<SessionId>,
     config: bcode_config::BcodeConfig,
     agent: String,
@@ -213,6 +358,7 @@ async fn bind(
     state: &ServerState,
     client: ClientId,
     context: &bcode_ipc::PluginServiceContext,
+    requirement: bcode_command::CommandWorkspaceRequirement,
 ) -> Result<BoundContext, PublicPluginError> {
     let runtime = state
         .client_runtime_context(client)
@@ -231,14 +377,17 @@ async fn bind(
         {
             return Err(rejected_stage("canonical_workspace_mismatch"));
         }
-        let cwd = state
-            .sessions
-            .session_working_directory(session)
-            .await
-            .map_err(|_| rejected_stage("effective_config_decode"))?;
-        let root = canonical_directory(&cwd).await?;
+        let root = resolve_invocation_root(
+            state,
+            runtime.working_directory.as_deref(),
+            Some(session),
+            requirement,
+        )
+        .await
+        .map_err(|_| rejected_stage("canonical_workspace_unavailable"))?;
+        // A hint can agree only with a canonical workspace.
         if let Some(hint) = &context.workspace.launch_root
-            && canonical_directory(hint).await? != root
+            && (!root.workspace || canonical_directory(hint).await? != root.path)
         {
             return Err(rejected_stage("canonical_workspace_mismatch"));
         }
@@ -265,12 +414,22 @@ async fn bind(
             .launch_root
             .as_ref()
             .ok_or_else(|| rejected_stage("caller_runtime_or_workspace_missing"))?;
-        let root = canonical_directory(launch).await?;
-        let client_root = runtime
-            .working_directory
-            .as_ref()
-            .ok_or_else(|| rejected_stage("caller_runtime_or_workspace_missing"))?;
-        if canonical_directory(client_root).await? != root {
+        let root = resolve_invocation_root(
+            state,
+            runtime.working_directory.as_deref(),
+            None,
+            requirement,
+        )
+        .await
+        .map_err(|_| rejected_stage("caller_runtime_or_workspace_missing"))?;
+        // The hint names the client's own directory: canonically when it resolves, otherwise
+        // exactly as the client recorded it.
+        let agrees = if root.workspace {
+            canonical_directory(launch).await? == root.path
+        } else {
+            launch == &root.path
+        };
+        if !agrees {
             return Err(rejected_stage("canonical_workspace_mismatch"));
         }
         let config = runtime
@@ -290,7 +449,8 @@ async fn bind(
     };
     Ok(BoundContext {
         id: context.invocation_id.clone(),
-        root,
+        root: root.path,
+        workspace: root.workspace,
         session,
         config,
         agent,
@@ -456,15 +616,28 @@ pub async fn invoke(
         cancellation,
     };
     let work = async {
-        let bound = bind(state, client, &context).await.inspect_err(|_| {
-            tracing::warn!(
-                plugin_id = plugin,
-                interface_id = interface,
-                operation,
-                stage = "caller_context",
-                "plugin invocation rejected"
-            );
-        })?;
+        // Only a command that declared it needs no workspace may run without one.
+        let requirement = command.as_ref().map_or_else(
+            bcode_command::CommandWorkspaceRequirement::default,
+            |command| {
+                crate::command_application::workspace_requirement(
+                    state,
+                    &plugin,
+                    &command.command_id,
+                )
+            },
+        );
+        let bound = bind(state, client, &context, requirement)
+            .await
+            .inspect_err(|_| {
+                tracing::warn!(
+                    plugin_id = plugin,
+                    interface_id = interface,
+                    operation,
+                    stage = "caller_context",
+                    "plugin invocation rejected"
+                );
+            })?;
         if !route_policy_allows(&bound, &plugin, &interface, &operation) {
             tracing::warn!(
                 plugin_id = plugin,
@@ -792,6 +965,11 @@ async fn authorize_resource_path(
     authorized_root: std::path::PathBuf,
     relative_path: String,
 ) -> ToolInvocationServiceResolution {
+    // A workspace-free command's substitute directory is not a workspace, and its policy
+    // context is not one either, so nothing in or around it is granted.
+    if !bound.workspace {
+        return denied();
+    }
     let Ok(path) = tokio::fs::canonicalize(&requested).await else {
         return denied();
     };
@@ -901,6 +1079,10 @@ async fn authorize_workspace(
     bound: &BoundContext,
     payload: serde_json::Value,
 ) -> ToolInvocationServiceResolution {
+    // A workspace-free command's substitute directory is not a workspace.
+    if !bound.workspace {
+        return denied();
+    }
     let Ok(request) = serde_json::from_value::<WorkspaceAccessRequest>(payload) else {
         return denied();
     };
@@ -1211,7 +1393,55 @@ library = "libtest_command_context.dylib"
     #[derive(Default)]
     struct CommandPlugin;
 
+    /// A registered fixture command, `workspace` as declared.
+    fn fixture_command(
+        id: &str,
+        workspace: bcode_command::CommandWorkspaceRequirement,
+    ) -> bcode_command::CommandContribution {
+        bcode_command::CommandContribution {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            description: None,
+            category: None,
+            surfaces: std::collections::BTreeSet::from([bcode_command::CommandSurface::Palette]),
+            slash: None,
+            arguments: Vec::new(),
+            session: bcode_command::CommandSessionRequirement::Optional,
+            execution: bcode_command::CommandExecution::Normal,
+            caller_execution: false,
+            workspace,
+            owner: bcode_command::CommandOwner::Plugin {
+                plugin_id: "test.command-context".to_owned(),
+            },
+            action: bcode_command::CommandAction::Plugin {
+                plugin_id: "test.command-context".to_owned(),
+                command_id: id.to_owned(),
+            },
+        }
+    }
+
     impl bcode_plugin_sdk::RustPlugin for CommandPlugin {
+        fn register_commands(
+            &mut self,
+            registrar: bcode_plugin_sdk::CommandRegistrar,
+        ) -> Result<(), bcode_plugin_sdk::PluginError> {
+            for command in [
+                fixture_command(
+                    "workspace-free",
+                    bcode_command::CommandWorkspaceRequirement::None,
+                ),
+                fixture_command(
+                    "workspace-bound",
+                    bcode_command::CommandWorkspaceRequirement::Required,
+                ),
+            ] {
+                registrar
+                    .register(&command)
+                    .map_err(|error| bcode_plugin_sdk::PluginError::failed(error.to_string()))?;
+            }
+            Ok(())
+        }
+
         fn invoke_service(
             &mut self,
             context: bcode_plugin_sdk::NativeServiceContext,
@@ -1245,9 +1475,13 @@ library = "libtest_command_context.dylib"
     }
 
     fn command_state() -> ServerState {
+        command_state_with(bcode_session::SessionManager::default())
+    }
+
+    fn command_state_with(sessions: bcode_session::SessionManager) -> ServerState {
         let plugins = command_plugins();
         super::super::tests::test_server_state_with_plugins(
-            bcode_session::SessionManager::default(),
+            sessions,
             crate::tests::load_test_plugins(
                 &bcode_plugin::PluginSelection {
                     mode: bcode_plugin::PluginSelectionMode::Explicit,
@@ -1578,6 +1812,209 @@ library = "libtest_command_context.dylib"
         );
         stop.send(()).unwrap();
         server.await.unwrap();
+        drop(state);
+    }
+
+    /// A client launched from `launch`, attached to an owned session working in `lane` when
+    /// given, with session storage under `store`.
+    async fn workspace_fixture(
+        store: &Path,
+        launch: Option<PathBuf>,
+        lane: Option<&Path>,
+    ) -> (std::sync::Arc<ServerState>, ClientId, Option<SessionId>) {
+        let state = std::sync::Arc::new(command_state_with(
+            bcode_session::SessionManager::persistent(store.join("sessions")).unwrap(),
+        ));
+        let client = ClientId::new();
+        state
+            .set_client_runtime_context(
+                client,
+                Some(bcode_ipc::ClientRuntimeContext {
+                    working_directory: launch,
+                    ..Default::default()
+                }),
+            )
+            .await;
+        let session = if let Some(lane) = lane {
+            let id = state
+                .sessions
+                .create_session(None, lane.to_path_buf())
+                .await
+                .unwrap()
+                .id;
+            state
+                .sessions
+                .attach_session_recent(id, client, 8)
+                .await
+                .unwrap();
+            state.attach_client_session(client, id).await;
+            Some(id)
+        } else {
+            None
+        };
+        (state, client, session)
+    }
+
+    /// Run fixture `command_id` from `session` through the command application.
+    async fn run_fixture(
+        state: &std::sync::Arc<ServerState>,
+        client: ClientId,
+        session: Option<SessionId>,
+        command_id: &str,
+    ) -> Result<String, bcode_command::application::CommandApplicationFailure> {
+        use bcode_command::application::{
+            CommandApplication as _, CommandInvocationOutcome, CommandInvocationRequest,
+        };
+        let outcome = crate::CommandApplicationHandle::new(state, client)
+            .invoke_command(CommandInvocationRequest {
+                plugin_id: "test.command-context".to_owned(),
+                invocation_id: uuid::Uuid::new_v4().to_string(),
+                agent_id: None,
+                launch_root: None,
+                deadline_ms: 5000,
+                command: bcode_command::InvokeCommandRequest {
+                    command_id: command_id.to_owned(),
+                    args: BTreeMap::new(),
+                    // The payload's directory is never believed.
+                    context: Some(bcode_command::CommandInvocationContext::new(
+                        session,
+                        Path::new("/untrusted"),
+                    )),
+                },
+            })
+            .await
+            .outcome;
+        match outcome {
+            CommandInvocationOutcome::Completed(response) => {
+                assert!(response.success, "{response:?}");
+                match response.effects.as_slice() {
+                    [bcode_command::CommandEffect::AppendText { text, .. }] => Ok(text.clone()),
+                    effects => panic!("unexpected effects {effects:?}"),
+                }
+            }
+            CommandInvocationOutcome::Failed(failure) => Err(failure),
+            CommandInvocationOutcome::Unknown(failure) => panic!("unknown outcome {failure:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_free_command_runs_when_the_session_directory_was_deleted() {
+        let temp = crate::tests::test_socket_dir().unwrap();
+        let launch = temp.path().canonicalize().unwrap();
+        let lane = launch.join("finished-lane");
+        std::fs::create_dir(&lane).unwrap();
+        let (state, client, session) =
+            workspace_fixture(temp.path(), Some(launch.clone()), Some(&lane)).await;
+        std::fs::remove_dir(&lane).unwrap();
+
+        // It runs for the invoking session, in the client's launch directory.
+        assert_eq!(
+            run_fixture(&state, client, session, "workspace-free").await,
+            Ok(launch.display().to_string())
+        );
+
+        // A command that needs the workspace, declared or by default, names the directory.
+        for command in ["workspace-bound", "literal"] {
+            let failure = run_fixture(&state, client, session, command)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code, "command_working_directory_missing");
+            assert_eq!(
+                failure.message,
+                format!(
+                    "this session's working directory {} no longer exists; switch to a session whose directory exists, or restore the directory",
+                    lane.display()
+                )
+            );
+        }
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn workspace_free_command_gets_the_recorded_directory_when_nothing_resolves() {
+        let temp = crate::tests::test_socket_dir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let lane = root.join("finished-lane");
+        std::fs::create_dir(&lane).unwrap();
+        let (state, client, session) =
+            workspace_fixture(temp.path(), Some(root.join("deleted-launch")), Some(&lane)).await;
+        std::fs::remove_dir(&lane).unwrap();
+
+        // Not a substitute directory that exists: any filesystem use fails instead of acting
+        // somewhere unrelated.
+        assert_eq!(
+            run_fixture(&state, client, session, "workspace-free").await,
+            Ok(lane.display().to_string())
+        );
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn commands_run_in_the_session_directory_while_it_exists() {
+        let temp = crate::tests::test_socket_dir().unwrap();
+        let launch = temp.path().canonicalize().unwrap();
+        let lane = launch.join("lane");
+        std::fs::create_dir(&lane).unwrap();
+        let (state, client, session) =
+            workspace_fixture(temp.path(), Some(launch), Some(&lane)).await;
+
+        for command in ["workspace-free", "workspace-bound", "literal"] {
+            assert_eq!(
+                run_fixture(&state, client, session, command).await,
+                Ok(lane.display().to_string()),
+                "{command}"
+            );
+        }
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn sessionless_commands_follow_the_launch_directory_requirement() {
+        let temp = crate::tests::test_socket_dir().unwrap();
+        let launch = temp.path().canonicalize().unwrap().join("deleted-launch");
+        let (state, client, _) = workspace_fixture(temp.path(), Some(launch.clone()), None).await;
+
+        assert_eq!(
+            run_fixture(&state, client, None, "workspace-free").await,
+            Ok(launch.display().to_string())
+        );
+        let failure = run_fixture(&state, client, None, "workspace-bound")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.code, "command_launch_directory_missing");
+        assert!(
+            failure.message.contains(&launch.display().to_string()),
+            "{failure:?}"
+        );
+
+        drop(state);
+        let (state, client, _) = workspace_fixture(temp.path(), None, None).await;
+        for command in ["workspace-free", "workspace-bound"] {
+            let failure = run_fixture(&state, client, None, command)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code, "command_client_directory_unavailable");
+        }
+        drop(state);
+    }
+
+    #[tokio::test]
+    async fn commands_from_a_missing_session_name_the_session() {
+        let temp = crate::tests::test_socket_dir().unwrap();
+        let (state, client, _) =
+            workspace_fixture(temp.path(), Some(temp.path().canonicalize().unwrap()), None).await;
+        let missing = SessionId::new();
+
+        for command in ["workspace-free", "workspace-bound"] {
+            let failure = run_fixture(&state, client, Some(missing), command)
+                .await
+                .unwrap_err();
+            assert_eq!(failure.code, "command_session_not_found");
+            assert!(
+                failure.message.contains(&missing.to_string()),
+                "{failure:?}"
+            );
+        }
         drop(state);
     }
 
@@ -2291,6 +2728,7 @@ library = "libtest_wait_second.dylib"
         BoundContext {
             id: "outer".into(),
             root,
+            workspace: true,
             session: None,
             config: bcode_config::BcodeConfig::default(),
             agent: "build".into(),
@@ -2898,6 +3336,41 @@ library = "libtest_wait_second.dylib"
     }
 
     #[tokio::test]
+    async fn substitute_directories_grant_no_workspace_access() {
+        use bcode_plugin_sdk::workspace_access::ExternalResourceRequest;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), "contents").unwrap();
+        let root = root.canonicalize().unwrap();
+        let state = bridge_state(&temp.path().join("sessions"));
+        let mut bound = bound_fixture(root.clone());
+        let listing =
+            serde_json::json!({"directory":"", "recursive":false, "include_hidden":false});
+        assert!(matches!(
+            authorize_workspace(&state, &bound, listing.clone()).await,
+            ToolInvocationServiceResolution::Responded { .. }
+        ));
+        bound.workspace = false;
+        assert!(matches!(
+            authorize_workspace(&state, &bound, listing).await,
+            ToolInvocationServiceResolution::Failed { .. }
+        ));
+        assert!(matches!(
+            authorize_resource(&state, &bound, serde_json::json!({"path":"file"})).await,
+            ToolInvocationServiceResolution::Failed { .. }
+        ));
+        let external = serde_json::to_value(ExternalResourceRequest {
+            path: root.join("file"),
+        })
+        .unwrap();
+        assert!(matches!(
+            authorize_external_resource(&state, &bound, external).await,
+            ToolInvocationServiceResolution::Failed { .. }
+        ));
+    }
+
+    #[tokio::test]
     async fn external_resource_grants_are_exact_and_do_not_change_workspace_authority() {
         use bcode_plugin_sdk::workspace_access::ExternalResourceRequest;
         let temp = tempfile::tempdir().unwrap();
@@ -3002,12 +3475,39 @@ library = "libtest_wait_second.dylib"
             },
             deadline_ms: 1000,
         };
-        assert!(bind(&state, client, &context).await.is_err());
+        assert!(
+            bind(
+                &state,
+                client,
+                &context,
+                bcode_command::CommandWorkspaceRequirement::Required,
+            )
+            .await
+            .is_err()
+        );
         context.workspace.session_id = None;
         context.workspace.launch_root = Some(PathBuf::from("/"));
-        assert!(bind(&state, client, &context).await.is_err());
+        assert!(
+            bind(
+                &state,
+                client,
+                &context,
+                bcode_command::CommandWorkspaceRequirement::Required,
+            )
+            .await
+            .is_err()
+        );
         context.workspace.launch_root = Some(temp.path().canonicalize().unwrap());
-        assert!(bind(&state, client, &context).await.is_ok());
+        assert!(
+            bind(
+                &state,
+                client,
+                &context,
+                bcode_command::CommandWorkspaceRequirement::Required,
+            )
+            .await
+            .is_ok()
+        );
         drop(state);
     }
 
@@ -3039,6 +3539,7 @@ library = "libtest_wait_second.dylib"
         let mut bound = BoundContext {
             id: "outer".into(),
             root: PathBuf::from("/workspace"),
+            workspace: true,
             session: None,
             config: bcode_config::BcodeConfig::default(),
             agent: "build".into(),

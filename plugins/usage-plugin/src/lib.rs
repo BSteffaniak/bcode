@@ -49,6 +49,8 @@ impl RustPlugin for UsagePlugin {
                     command_id: "usage.open".into(),
                 },
                 caller_execution: false,
+                // Only opens a surface; never reads or writes the workspace.
+                workspace: bcode_command::CommandWorkspaceRequirement::None,
             })
             .map_err(|error| PluginError::failed(error.to_string()))
     }

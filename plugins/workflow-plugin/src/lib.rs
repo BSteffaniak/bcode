@@ -315,6 +315,7 @@ pub fn open_command() -> bcode_command::CommandContribution {
             command_id: OPEN_COMMAND.into(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

@@ -108,6 +108,7 @@ fn worktree_command(id: &str, title: &str, description: &str) -> CommandContribu
             command_id: id.to_string(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

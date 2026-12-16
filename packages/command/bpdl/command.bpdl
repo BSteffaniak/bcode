@@ -31,7 +31,9 @@ interface commands {
     record command-invocation-context {
         /// Active canonical session, when invoked from one.
         @default session_id: uuid?,
-        /// Canonical session or launch working directory selected by the host.
+        /// Canonical session or launch working directory selected by the host. For a
+        /// command contributed with `workspace = none` whose workspace cannot be resolved,
+        /// a host-chosen substitute that is not a workspace and grants no access.
         working_directory: string,
         /// The invoking client's model selection (a `CallerExecution`), for work that
         /// outlives the invocation, such as a workflow run. Supplied by the host only;

@@ -56,6 +56,8 @@ fn open_command() -> CommandContribution {
         session: bcode_command::CommandSessionRequirement::Required,
         execution: bcode_command::CommandExecution::Normal,
         caller_execution: false,
+        // Only opens an X-ray view of the session; never reads or writes the workspace.
+        workspace: bcode_command::CommandWorkspaceRequirement::None,
     }
 }
 

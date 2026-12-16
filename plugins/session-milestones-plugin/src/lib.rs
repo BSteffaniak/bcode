@@ -76,6 +76,7 @@ fn command() -> CommandContribution {
             command_id: COMMAND_ID.into(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 

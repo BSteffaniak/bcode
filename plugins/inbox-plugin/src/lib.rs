@@ -101,6 +101,8 @@ pub fn open_command() -> CommandContribution {
             command_id: OPEN_COMMAND.to_owned(),
         },
         caller_execution: false,
+        // Only opens a surface; never reads or writes the workspace.
+        workspace: bcode_command::CommandWorkspaceRequirement::None,
     }
 }
 
@@ -166,7 +168,15 @@ mod tests {
     fn definition_and_command_are_the_inbox() {
         assert_eq!(plugin_definition().metadata.plugin_id, INBOX_PLUGIN_ID);
         let command = open_command();
-        assert_eq!(command.slash.unwrap().name, "inbox");
+        assert_eq!(command.slash.as_ref().unwrap().name, "inbox");
+        // The host runs `/inbox` even from a session whose working directory is gone, as it
+        // reads the declaration the registrar delivers.
+        let delivered: CommandContribution =
+            serde_json::from_value(serde_json::to_value(&command).unwrap()).unwrap();
+        assert_eq!(
+            delivered.workspace,
+            bcode_command::CommandWorkspaceRequirement::None
+        );
     }
 
     #[test]

@@ -85,6 +85,7 @@ fn open_picker_command() -> CommandContribution {
             command_id: COMMAND_OPEN_PICKER.to_string(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 
@@ -107,6 +108,7 @@ fn open_latest_command() -> CommandContribution {
             command_id: COMMAND_OPEN_LATEST.to_string(),
         },
         caller_execution: false,
+        workspace: bcode_command::CommandWorkspaceRequirement::Required,
     }
 }
 
