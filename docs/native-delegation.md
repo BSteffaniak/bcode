@@ -19,6 +19,10 @@ default; external coding agents remain available as configured targets of the sa
 | `harness.continue` | Submit the next turn to a child. |
 | `harness.interrupt` | Interrupt a child's active turn and clear its queue. |
 | `harness.context` | This session's ID, parent, depth, workspace, model, agent profiles, children, limits, and whether and how much it can still delegate. |
+| `harness.enqueue` | Queue one or more Bcode child tasks the host starts as lanes free up (see [work queue](#work-queue)). |
+| `harness.queue` | This session's queue: each task's state and the target concurrency. |
+| `harness.dequeue` | Cancel or reprioritize queued or blocked tasks. |
+| `harness.dispatch` | Set the target concurrency, or pause and resume dispatch. |
 
 `harness.delegate` targets a Bcode child when `instance_id` is `"bcode"`, or when it is omitted
 and no default external instance is configured. Bcode-child-only options:
@@ -41,9 +45,10 @@ so its children never fall back to the daemon's default auth profile. A `model` 
 provider keeps the parent's credential context.
 
 `harness.continue`, `harness.result` and `harness.interrupt` try the native interface first and
-fall back to the external managed-session path for external children. `harness.wait` and
-`harness.context` apply to Bcode children only. The build agent receives all of these tools;
-the plan agent keeps `harness.result`, `harness.wait` and `harness.context` only.
+fall back to the external managed-session path for external children. `harness.wait`,
+`harness.context` and the queue tools apply to Bcode children only. The build agent receives all
+of these tools; the plan agent keeps `harness.result`, `harness.wait`, `harness.context` and
+`harness.queue` only.
 
 ## Worktree-backed children
 
@@ -133,6 +138,7 @@ children and verified against their retained intent.
 enabled = true            # offer Bcode children (default true)
 max_depth = 4             # optional; unlimited when omitted
 max_active_children = 32  # default 32
+queue_concurrency = 4     # target concurrency of a new work queue (default 4)
 ```
 
 * `max_depth` bounds how deep a delegated child may sit below its root session; a root session's
@@ -205,6 +211,65 @@ by a notification.
 The settled-turn observer contract does not carry these: an interrupted turn's observers are
 cancelled before they may request application work, and waiting on the user is not a settlement.
 
+## Work queue
+
+A coordinator may queue tasks instead of, or in addition to, delegating them directly. Each
+`harness.enqueue` task takes the Bcode child options of `harness.delegate` (except
+`cancel_with_turn`, since queued work outlives the enqueuing turn) plus:
+
+* `key`: a name unique in the session's queue, named by `depends_on` and accepted by
+  `harness.dequeue`;
+* `priority` (default 0, between -1000 and 1000): higher starts first; equal priorities start in
+  enqueue order;
+* `depends_on`: keys of tasks already queued or earlier in the same call whose children must
+  settle first (so dependencies cannot form cycles);
+* `ledger_refs`: opaque references to outcome ledger items, stored with the task.
+
+A task's identity (`task_id`) is the child session it starts, derived from the enqueuing
+invocation, the task's position and its prompt, so an identical retry finds its tasks already
+queued. States are `queued`, `blocked` (with a host-authored `reason`), `started` (its
+`child_session_id` is the `task_id`) and `cancelled`.
+
+**Dispatch.** The host dispatcher starts the highest-priority queued task whose dependencies
+settled whenever the session has fewer active children than its target concurrency (default
+`queue_concurrency`, at most `max_active_children`) and dispatch is not paused. It starts the task
+through the same path as `harness.delegate`: the same limits and reservations, credentials, worktree
+creation, spawn, permission policy and interaction routing. A task whose start finds no free
+delegation slot stays queued. A task that cannot start for another reason, such as the parent's
+account being unavailable to children (`native_delegation_account_unavailable`) or a worktree
+failure, becomes blocked with that reason instead of being retried. The dispatcher runs after
+enqueue and dispatch changes, after a delegated child of the session settles (once the child's
+runtime is idle, so the freed lane is visible), and when a daemon recovers a session a stopped
+daemon left behind. One pass runs per session at a time.
+
+**Dependencies.** A dependency is satisfied when its child settled. A dependency whose child
+failed or was interrupted, or a dependency task that was cancelled or is blocked, blocks its
+dependents (transitively) instead of starting them. `harness.dequeue` with `reprioritize` returns
+a blocked task to the queue; it is evaluated again on the next pass.
+
+**Authority.** Dispatched children are delegated children of the session with an intent naming
+the enqueuing plugin, the invocation `queue:<task_id>`, no delegating turn and the task's
+permission policy. They run with the context the parent supplies to delegated turns, as for a
+detached parent (see above), so dispatch works without a connected client. An `inherit` task
+bypasses permission policy only when the enqueuing turn could pass bypass to children, has not
+been revoked since, and the session is still in bypass; that link is daemon memory only, so after
+a daemon restart queued `inherit` tasks start enforcing.
+
+**Notifications.** Each start, and each task found blocked, is reported to the session through a
+[session notification](orchestration-runtime.md#1-session-notifications) worded by the enqueuing
+plugin (`bcode.dispatch-notifier/v1` in `bcode_plugin_sdk::dispatch_notification`). The
+idempotency key `queue:<task_id>:<attempt>:<started|blocked>` delivers each at most once; the
+attempt grows each time a blocked task is returned to the queue. The children's own outcomes are
+reported as usual.
+
+**Bounds.** At most 32 tasks per call and 1 MiB of prompt text per call, 64 queued or blocked
+tasks, 128 retained tasks (the oldest finished tasks no open task depends on are dropped), 16
+dependencies and 8 ledger references per task. Queued tasks of a session whose dispatch is not
+paused keep the daemon from stopping for idleness; blocked tasks and paused queues do not.
+
+Coordinators that never queue are unaffected: no queue state is written, and a child settlement
+only checks, once per parent, that the parent has no queue.
+
 ## Results
 
 Summaries are bounded and non-mutating. They read observed activity, the child's first canonical
@@ -235,5 +300,7 @@ Event schema 60 and writer epoch 29 retain the delegation intent in
 `child_session_created.spawning.delegation` and admit the `always_ask` turn permission mode. An
 intent's `notify_parent: false` uses the `delegation_notify_opt_out` storage feature; intents
 without the field mean `true` and need no feature.
+The work queue is stored as `delegation_queue_changed` events in the queueing session, under
+the compatible storage feature `delegation_queue`.
 Historical classification and upgrades are owned by session migration; see
 [session persistence](session-persistence-architecture.md).

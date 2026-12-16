@@ -22,8 +22,9 @@ After every settled turn the host notifies `bcode.settled-turn-observer/v1` obse
    `harness.result`) or resolved a coordinator skill (`orchestrate-lanes`). Ordinary chat and
    single-agent turns are skipped, as are child sessions that do not coordinate themselves, and
    turns started by another producer. Turns started by a session notification from a producer
-   in `notification_producers` (by default the harness plugin's delegated-child updates, see
-   [native delegation](native-delegation.md#outcome-notifications), and the shell plugin's
+   in `notification_producers` (by default the harness plugin's delegated-child updates and
+   work-queue updates, see [native delegation](native-delegation.md#outcome-notifications) and
+   [work queue](native-delegation.md#work-queue), and the shell plugin's
    background-command exits, see [background commands](background-commands.md)) are reviewed
    like user turns, since they continue the user's objective.
 4. **Checks the chain.** The gate's own turns carry the origin producer `bcode.loop` and a

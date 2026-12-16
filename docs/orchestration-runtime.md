@@ -64,7 +64,10 @@ Producers:
   application work, and waiting on the user is not a settlement. See
   [native delegation](native-delegation.md#outcome-notifications).
 * **Background commands** (section 2).
-* **Dispatcher events** (section 3).
+* **Dispatcher events** (section 3): a queued task started, or was found
+  blocked. Worded by the enqueuing plugin (`bcode.dispatch-notifier/v1`) and
+  delivered to the session that owns the queue, keyed by task, attempt and
+  event.
 
 `harness.wait` keeps its contract. Because notifications arrive at round
 boundaries, a coordinator can work between waits and still see outcomes
@@ -114,24 +117,41 @@ A coordinator may enqueue delegation tasks instead of, or in addition to,
 delegating directly:
 
 * `harness.enqueue`: one or more tasks, each with the `harness.delegate`
-  arguments plus an optional key, priority, `depends_on` keys, and ledger item
-  references.
+  arguments (except `cancel_with_turn`) plus an optional key, priority,
+  `depends_on` keys, and ledger item references.
 * `harness.queue`: the queue with each task's state (`queued`, `blocked`,
   `started` with child session, `cancelled`) and the session's target
   concurrency.
-* `harness.dequeue`: cancel or reprioritize queued tasks.
+* `harness.dequeue`: cancel or reprioritize queued tasks; reprioritizing a
+  blocked task returns it to the queue.
 * `harness.dispatch`: set the target concurrency (bounded by
-  `max_active_children`) or pause dispatch.
+  `max_active_children`) or pause and resume dispatch.
 
-The queue is durable parent-session state. The host dispatcher starts the
-highest-priority ready task whenever the parent has fewer running children
-than its target and a delegation slot is free, using the same admission,
-limits, worktree creation, and spawn path as `harness.delegate`. It re-checks
-at daemon startup. Each start sends a dispatcher notification so the
-coordinator knows which lane began. A task whose dependency failed or was
-cancelled becomes `blocked` and is reported, not started.
+The queue is durable parent-session state: canonical `delegation_queue_changed`
+events, each holding the whole bounded queue, read as the latest such event
+without replaying history (storage feature `delegation_queue`, `compat`). The
+host dispatcher starts the highest-priority ready task whenever the parent has
+fewer active children than its target and a delegation slot is free, using the
+same admission, limits, worktree creation, and spawn path as `harness.delegate`
+(`native_delegation::start_child`). It runs after enqueue and dispatch changes,
+after a delegated child of the parent settles, and when a daemon recovers a
+session a stopped daemon left behind (the startup recheck covers the sessions
+orphan recovery reschedules; a queue of a session released cleanly is
+dispatched again on its next queue change or child settlement). Each start sends
+a dispatcher notification, worded by the enqueuing plugin
+(`bcode.dispatch-notifier/v1`), so the coordinator knows which lane began. A
+task whose dependency failed, was interrupted, or was cancelled becomes
+`blocked` and is reported, not started. A task that cannot start because the
+parent's execution context is unavailable, or for another reason than a full
+delegation slot, also becomes `blocked` with the reason instead of being
+retried. Dispatcher notifications come from the harness plugin, which
+`notification_producers` already lists, so the continuation gate reviews the
+turns they start without a configuration change.
 
-Coordinators that do not use the queue delegate exactly as before.
+Queued tasks whose dispatch is not paused count as daemon work for idle
+shutdown; blocked tasks and paused queues do not. Coordinators that do not use
+the queue delegate exactly as before. See
+[native delegation](native-delegation.md#work-queue).
 
 ## 4. Outcome ledger
 

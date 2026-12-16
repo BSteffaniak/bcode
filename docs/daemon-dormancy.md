@@ -46,6 +46,8 @@ A daemon is idle when it has no work. Work is:
 * running plugin tasks;
 * background jobs the daemon follows for their exit notification (a `shell.run` background
   command), since stopping would kill them;
+* delegation work queues with queued tasks whose dispatch is not paused, in sessions this daemon
+  evaluated; blocked tasks and paused queues wait for someone to act and are not work;
 * active X-ray observation.
 
 Pending input whose queue reports a blocker (missing or incompatible execution context, workflow
