@@ -273,7 +273,10 @@ pub fn paint(
 ) -> Vec<MonitorHit> {
     paint_with_context(
         presentation,
-        &MonitorContext::default(),
+        &MonitorContext {
+            tree: true,
+            ..MonitorContext::default()
+        },
         area,
         focused,
         theme,
@@ -295,7 +298,7 @@ pub fn paint_with_context(
     use bmux_tui::composition::{Surface, TextBlock};
     use bmux_tui::geometry::Rect;
     use bmux_tui::paint::LocalRect;
-    use bmux_tui::prelude::{Border, Component, Constraints, LayoutCx, Line};
+    use bmux_tui::prelude::{Border, Component, Constraints, LayoutCx, Modifier};
     use bmux_tui_components::selectable_list::{
         SelectableList, SelectableListState, SelectableListStyles,
     };
@@ -304,7 +307,16 @@ pub fn paint_with_context(
     }
     let border = if focused { theme.focused } else { theme.border };
     let shell = Surface::new(TextBlock::new(""))
-        .border(Border::rounded().style(border.patch(theme.raised)))
+        .border(Border::rounded().style(bmux_tui::style::Style {
+            bg: theme.raised.bg,
+            ..border
+        }))
+        .padding(bmux_tui::component::LogicalInsets::new(
+            0,
+            u64::from(area.width >= 42),
+            0,
+            u64::from(area.width >= 42),
+        ))
         .background(theme.raised)
         .content_style(theme.text);
     let shell_layout = shell.layout(Constraints::tight(area.size()), &mut LayoutCx::new());
@@ -330,13 +342,17 @@ pub fn paint_with_context(
     }
     let (tree_area, detail_area) = split_areas(inner, presentation.details.is_some());
     let wide = detail_area.is_some();
-    let (items, selected) = prepare_items(presentation, context, tree_area, wide, theme);
+    let (mut items, selected) = prepare_items(presentation, context, tree_area, wide, theme);
+    items.insert(
+        0,
+        monitor_header(presentation, context, tree_area.width, focused, theme),
+    );
     if let Some(detail_area) = detail_area
         && let Some(row) = &presentation.details
     {
         paint_details(row, context, detail_area, theme, frame);
     }
-    let mut state = SelectableListState::new(selected);
+    let mut state = SelectableListState::new(selected.map(|index| index + 1));
     if !focused {
         state.set_focused(None);
     }
@@ -354,7 +370,7 @@ pub fn paint_with_context(
         .policy(policy)
         .styles(SelectableListStyles {
             normal: theme.text,
-            focused: selection,
+            focused: selection.add_modifier(Modifier::BOLD),
             selected: selection,
             hovered: theme.focused,
             pressed: theme.selection,
@@ -363,35 +379,111 @@ pub fn paint_with_context(
             scrollbar: bmux_tui_components::scrollbar::ScrollbarStyles::default(),
         });
     list.paint(tree_area, &state, theme.text.patch(theme.raised), frame);
+    let regions = list.visible_semantic_regions(tree_area, &state);
+    monitor_hits(
+        presentation,
+        context.tree,
+        tree_area.width,
+        regions.into_iter().map(|region| (region.key, region.rect)),
+    )
+}
+
+fn monitor_hits<'a>(
+    presentation: &MonitorPresentation,
+    tree: bool,
+    width: u16,
+    regions: impl Iterator<Item = (&'a str, bmux_tui::geometry::Rect)>,
+) -> Vec<MonitorHit> {
+    use bmux_tui::geometry::Rect;
+    use bmux_tui::prelude::Line;
+    let rows: std::collections::BTreeMap<_, _> = presentation
+        .rows
+        .iter()
+        .map(|row| (row.session_id, row))
+        .collect();
     let mut hits = Vec::new();
-    for region in list.visible_semantic_regions(tree_area, &state) {
-        if let Some(id) = region.key.strip_prefix("child-monitor:") {
-            if let Some(row) = presentation
-                .rows
-                .iter()
-                .find(|row| row.session_id.to_string() == id)
-            {
+    for (key, rect) in regions {
+        if rect.is_empty() {
+            continue;
+        }
+        if let Some(row) = key
+            .strip_prefix("child-monitor:")
+            .and_then(|id| id.parse::<SessionId>().ok())
+            .and_then(|id| rows.get(&id))
+        {
+            hits.push(MonitorHit {
+                action: MonitorAction::Select(row.session_id),
+                rect,
+            });
+            let offset =
+                u16::try_from(Line::from(row_prefix(row, width)).width()).unwrap_or(u16::MAX);
+            if tree && offset < rect.width {
                 hits.push(MonitorHit {
-                    action: MonitorAction::Select(row.session_id),
-                    rect: region.rect,
+                    action: MonitorAction::ToggleExpansion(row.session_id),
+                    rect: Rect::new(rect.x.saturating_add(offset), rect.y, 1, 1),
                 });
-                let offset = u16::try_from(Line::from(row_prefix(row, tree_area.width)).width())
-                    .unwrap_or(u16::MAX);
-                if offset < region.rect.width {
-                    hits.push(MonitorHit {
-                        action: MonitorAction::ToggleExpansion(row.session_id),
-                        rect: Rect::new(region.rect.x.saturating_add(offset), region.rect.y, 1, 1),
-                    });
-                }
             }
-        } else if region.key == "child-monitor-more" {
+        } else if let Some(ordinal) = key
+            .strip_prefix("monitor-group:")
+            .and_then(|id| id.parse().ok())
+        {
+            hits.push(MonitorHit {
+                action: MonitorAction::Group(ordinal),
+                rect,
+            });
+        } else if key == "child-monitor-more" {
             hits.push(MonitorHit {
                 action: MonitorAction::LoadMore,
-                rect: region.rect,
+                rect,
             });
         }
     }
     hits
+}
+
+fn monitor_header(
+    presentation: &MonitorPresentation,
+    context: &MonitorContext,
+    width: u16,
+    focused: bool,
+    theme: MonitorStyles,
+) -> bmux_tui_components::selectable_list::SelectableListItem {
+    use bmux_tui::prelude::{Line, Modifier, Span, TrailingAlign, TrailingPlacement};
+    use bmux_tui_components::selectable_list::SelectableListItem;
+    let accent = if focused { theme.focused } else { theme.muted };
+    let mode = if focused { "FOCUSED" } else { "PREVIEW" };
+    let mut spans = vec![
+        Span::styled(if focused { "● " } else { "○ " }, accent),
+        Span::styled("SESSIONS", theme.text.add_modifier(Modifier::BOLD)),
+    ];
+    if width >= 18 {
+        spans.push(Span::styled(
+            format!(" {mode}"),
+            accent.add_modifier(Modifier::BOLD),
+        ));
+    }
+    if context.pinned && width >= 24 {
+        spans.push(Span::styled("  PIN", theme.info));
+    }
+    if width >= 34 {
+        spans.push(Span::styled(
+            if context.tree {
+                "  · Tree"
+            } else {
+                "  · List"
+            },
+            theme.muted,
+        ));
+    }
+    let mut header = SelectableListItem::rich("monitor-header", Line::from_spans(spans));
+    let age = Line::from_spans(vec![Span::styled(
+        presentation.freshness.clone(),
+        theme.muted,
+    )]);
+    if header.lines[0].width() + 2 + age.width() <= usize::from(width) {
+        header = header.trailing(age, TrailingPlacement::new(TrailingAlign::Right));
+    }
+    header
 }
 
 fn prepare_items(
@@ -406,85 +498,175 @@ fn prepare_items(
 ) {
     use bmux_tui::prelude::{Line, Span};
     use bmux_tui_components::selectable_list::SelectableListItem;
-    let chrome = |text: String, style| {
-        SelectableListItem::rich(
-            "monitor-chrome",
-            Line::from_spans(vec![Span::styled(text, style)]),
-        )
-    };
-    let height = area.height;
-    let mut items = vec![chrome(
-        format!(
-            "Session monitor · {} · {}",
-            presentation.freshness, presentation.parent_title
-        ),
-        theme.focused,
-    )];
-    if height == 1 {
-        return (items, None);
+    // The caller inserts the focus-aware header. Reserve the rest of the chrome
+    // before choosing the window so neither badges nor sections displace it.
+    let height = usize::from(area.height.saturating_sub(1));
+    if height == 0 {
+        return (Vec::new(), None);
     }
-    let show_root = height >= 6;
-    let show_overview = height >= 5;
-    items.extend(context_items(
-        presentation,
-        context,
-        show_root,
-        show_overview,
-        theme,
-    ));
+    let filter = context.searching || !context.filter.is_empty();
     let show_more = presentation.load_more && height >= 4;
-    let detail_rows = usize::from(!wide && height >= 10 && presentation.details.is_some()) * 4;
-    let budget = usize::from(height).saturating_sub(
-        2 + usize::from(show_root)
-            + usize::from(show_overview)
-            + detail_rows
-            + usize::from(show_more),
-    );
-    let badge_rows = presentation
-        .rows
-        .iter()
-        .any(|row| !row.expanded && context.descendant_badges.contains_key(&row.session_id));
-    let budget = if badge_rows { budget / 2 } else { budget };
-    let start = presentation
-        .selected
-        .unwrap_or(0)
-        .saturating_sub(budget / 2)
-        .min(presentation.rows.len().saturating_sub(budget));
-    let mut selected = None;
-    for (index, row) in presentation
-        .rows
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(budget)
-    {
-        if Some(index) == presentation.selected {
-            selected = Some(items.len());
-        }
-        items.push(SelectableListItem::multiline(
-            format!("child-monitor:{}", row.session_id),
-            row_lines(row, context, area.width, theme),
+    let footer = height >= 3 && !presentation.footer.is_empty();
+    let mut budget = height - usize::from(show_more) - usize::from(footer);
+    let mut items = Vec::new();
+    if filter && (budget > 1 || context.searching) {
+        items.push(SelectableListItem::rich(
+            "monitor-filter",
+            Line::from_spans(vec![
+                Span::styled(
+                    if context.searching {
+                        "Search  "
+                    } else {
+                        "Filter  "
+                    },
+                    theme.info,
+                ),
+                Span::styled(context.filter.clone(), theme.text),
+                Span::styled(if context.searching { "▏" } else { "" }, theme.focused),
+            ]),
         ));
+        budget -= 1;
     }
-    if budget > 0 && presentation.rows.is_empty() {
-        items.push(chrome(
-            "No loaded children · discovery may be partial".to_owned(),
-            theme.muted,
-        ));
-    }
-    if detail_rows > 0
+    let overview = budget >= 5 || (presentation.error.is_some() && budget >= 3);
+    let root = budget >= 7;
+    items.extend(context_items(presentation, context, root, overview, theme));
+    budget -= usize::from(root) + usize::from(overview);
+    let mut details = Vec::new();
+    if !wide
+        && budget >= 8
         && let Some(row) = &presentation.details
     {
-        items.extend(detail_items(row, context, theme));
+        let mut available = (budget / 2).min(5);
+        for mut item in detail_items(row, context, theme) {
+            if available == 0 {
+                break;
+            }
+            item.lines.truncate(available);
+            available -= item.lines.len();
+            budget -= item.lines.len();
+            details.push(item);
+        }
     }
+    let (body, selected) = session_window(presentation, context, area.width, budget, theme);
+    let selected = selected.map(|index| items.len() + index);
+    let used = body.iter().map(|item| item.lines.len()).sum::<usize>();
+    items.extend(body);
     if show_more {
         items.push(SelectableListItem::rich(
             "child-monitor-more",
-            Line::from_spans(vec![Span::styled("[ Load more children ]", theme.info)]),
+            Line::from_spans(vec![Span::styled("+ Load more", theme.info)]),
         ));
     }
-    items.push(chrome(presentation.footer.clone(), theme.muted));
+    if used < budget && (footer || !details.is_empty()) {
+        items.push(SelectableListItem::multiline(
+            "monitor-space",
+            vec![Line::from(""); budget - used],
+        ));
+    }
+    items.extend(details);
+    if footer {
+        items.push(SelectableListItem::rich(
+            "monitor-footer",
+            Line::from_spans(vec![Span::styled(presentation.footer.clone(), theme.muted)]),
+        ));
+    }
     (items, selected)
+}
+
+fn session_window(
+    presentation: &MonitorPresentation,
+    context: &MonitorContext,
+    width: u16,
+    budget: usize,
+    theme: MonitorStyles,
+) -> (
+    Vec<bmux_tui_components::selectable_list::SelectableListItem>,
+    Option<usize>,
+) {
+    use bmux_tui::prelude::{Line, Modifier, Span};
+    use bmux_tui_components::selectable_list::SelectableListItem;
+    if budget == 0 {
+        return (Vec::new(), None);
+    }
+    let mut groups = context.groups.iter().enumerate().peekable();
+    let mut entries = Vec::new();
+    let mut selected = None;
+    // A run of collapsed groups shares one insertion index, possibly after
+    // the last session. Use the original ordinal, never the painted position.
+    for index in 0..=presentation.rows.len() {
+        while let Some(&(ordinal, (before, label))) = groups.peek()
+            && *before == index
+        {
+            entries.push(SelectableListItem::rich(
+                format!("monitor-group:{ordinal}"),
+                Line::from_spans(vec![Span::styled(
+                    label.clone(),
+                    theme.info.add_modifier(Modifier::BOLD),
+                )]),
+            ));
+            groups.next();
+        }
+        if let Some(row) = presentation.rows.get(index) {
+            if Some(index) == presentation.selected {
+                selected = Some(entries.len());
+            }
+            entries.push(SelectableListItem::multiline(
+                format!("child-monitor:{}", row.session_id),
+                row_lines(row, context, width, theme),
+            ));
+        }
+    }
+    if entries.is_empty() {
+        let message = if context.filter.is_empty() {
+            "No loaded sessions · discovery may be partial"
+        } else {
+            "No matching sessions"
+        };
+        entries.push(SelectableListItem::rich(
+            "monitor-empty",
+            Line::from_spans(vec![Span::styled(message, theme.muted)]),
+        ));
+    }
+    // Keep the selected first line in view. Grow by whole items on both
+    // sides, clipping only a final continuation, never a disclosure target.
+    let anchor = selected.unwrap_or(0);
+    let mut start = anchor;
+    let mut spare = budget.saturating_sub(entries[anchor].lines.len());
+    let mut end = anchor + 1;
+    while spare > 0 && (start > 0 || end < entries.len()) {
+        if start > 0
+            && (end == entries.len() || anchor - start < end - anchor)
+            && entries[start - 1].lines.len() <= spare
+        {
+            start -= 1;
+            spare -= entries[start].lines.len();
+        } else if end < entries.len() {
+            spare = spare.saturating_sub(entries[end].lines.len());
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    // Keep the active section reachable when the window starts mid-group.
+    let mut visible = Vec::new();
+    if start < anchor
+        && !entries[start].id.starts_with("monitor-group:")
+        && let Some(group) = entries[..start]
+            .iter()
+            .rposition(|item| item.id.starts_with("monitor-group:"))
+        && !entries[start..anchor]
+            .iter()
+            .any(|item| item.id.starts_with("monitor-group:"))
+    {
+        entries.swap(start, group);
+    }
+    let mut remaining = budget;
+    for mut entry in entries.drain(start..end) {
+        entry.lines.truncate(remaining);
+        remaining -= entry.lines.len();
+        visible.push(entry);
+    }
+    (visible, selected.map(|index| index - start))
 }
 
 /// A row's line, followed by its descendant badge while its branch is collapsed.
@@ -792,13 +974,13 @@ fn split_areas(
     use bmux_tui::component::{Component, Constraints, LayoutCx};
     use bmux_tui::composition::{Row, TextBlock, VerticalAlignment};
     use bmux_tui::geometry::Rect;
-    let wide = inner.width >= 100 && inner.height >= 8 && has_details;
+    let wide = inner.width >= 96 && inner.height >= 9 && has_details;
     let (tree_area, detail_area) = if wide {
         let columns = Row::new()
             .alignment(VerticalAlignment::Stretch)
             .gap(1)
-            .flex_child(1, TextBlock::new(""))
-            .flex_child(1, TextBlock::new(""));
+            .flex_child(6, TextBlock::new(""))
+            .flex_child(5, TextBlock::new(""));
         let columns_layout = columns.layout(Constraints::tight(inner.size()), &mut LayoutCx::new());
         let rect = |index: usize| {
             let child = &columns_layout.children[index];
@@ -841,14 +1023,21 @@ fn context_items(
             || presentation.parent_title.clone(),
             |id| format!("{} · {id}", presentation.parent_title),
         );
-        items.push(chrome(format!("You are here · {parent}"), theme.focused));
+        items.push(chrome(format!("Current  · {parent}"), theme.text));
     }
     if show_overview {
         let overview = presentation.error.as_ref().map_or_else(
             || presentation.overview.clone(),
             |error| format!("stale/degraded · {error} · {}", presentation.overview),
         );
-        items.push(chrome(overview, theme.muted));
+        items.push(chrome(
+            overview,
+            if presentation.error.is_some() {
+                theme.warning
+            } else {
+                theme.muted
+            },
+        ));
     }
     items
 }
