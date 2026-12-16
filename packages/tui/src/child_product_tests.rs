@@ -1,7 +1,7 @@
 //! Product-boundary child monitor tests: canonical event, projection, render and input routing.
 use super::tests::root_test_model_with_history;
 use bcode_session_models::SessionId;
-use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
+use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::Event;
 
 fn child_summary(
@@ -579,6 +579,8 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
     assert!(!chevron.contains(point));
     model.committed_hits = frame.hits().clone();
     model.focused_visual = Some("previous visual".into());
+    model.chat.app.monitor_toggle_pin();
+    model.chat.app.release_child_panel_focus();
     model.route_terminal_event(Event::Mouse(bmux_tui::event::MouseEvent::new(
         bmux_tui::event::MouseEventKind::Down(bmux_tui::event::MouseButton::Left),
         point,
@@ -602,60 +604,126 @@ async fn monitor_mouse_row_selects_and_chevron_expands_without_opening_session()
     drop(model);
 }
 
-#[tokio::test]
-async fn monitor_toggle_refocuses_from_composer_and_closes_from_monitor() {
-    let mut model = root_test_model_with_history(SessionId::new(), &[]);
-    let toggle = KeyStroke::with_modifiers(
-        KeyCode::Char('g'),
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        },
+fn terminal_input(model: &mut super::BcodeRuntimeModel, event: Event) {
+    bmux_tui_runtime::Program::update(model, bmux_tui_runtime::RuntimeEvent::Terminal(event))
+        .expect("root terminal input");
+}
+
+fn key(model: &mut super::BcodeRuntimeModel, stroke: &str) {
+    terminal_input(
+        model,
+        Event::Key(bmux_keyboard::parse_key_stroke(stroke).unwrap()),
     );
-    model.route_terminal_event(Event::Key(toggle));
-    assert!(model.chat.app.child_panel_open());
-    assert!(model.chat.app.child_panel_focused());
-
-    model.route_terminal_event(Event::Key(KeyStroke::simple(KeyCode::Escape)));
-    assert!(model.chat.app.child_panel_open());
-    assert!(!model.chat.app.child_panel_focused());
-    model.route_terminal_event(Event::Key(KeyStroke::simple(KeyCode::Char('子'))));
-    assert_eq!(model.chat.app.composer().text(), "子");
-
-    model.route_terminal_event(Event::Key(toggle));
-    assert!(model.chat.app.child_panel_open());
-    assert!(model.chat.app.child_panel_focused());
-    assert_eq!(model.chat.app.composer().text(), "子");
-    model.route_terminal_event(Event::Key(toggle));
-    assert!(!model.chat.app.child_panel_open());
-    assert!(!model.chat.app.child_panel_focused());
-    model.route_terminal_event(Event::Key(toggle));
-    assert!(model.chat.app.child_panel_open());
-    assert!(model.chat.app.child_panel_focused());
-    assert_eq!(model.chat.app.composer().text(), "子");
-    model.route_terminal_event(Event::Key(toggle));
-    assert!(!model.chat.app.child_panel_open());
-    assert!(!model.chat.app.child_panel_focused());
-    assert_eq!(model.chat.app.composer().text(), "子");
-    drop(model);
 }
 
 #[tokio::test]
-async fn monitor_explicit_focus_escape_returns_composer_and_typing_is_not_swallowed() {
+async fn monitor_journey_unpinned_escape_hides_and_returns_input_to_draft() {
     let mut model = root_test_model_with_history(SessionId::new(), &[]);
-    let ctrl_g = KeyStroke::with_modifiers(
-        KeyCode::Char('g'),
-        Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        },
-    );
-    model.route_terminal_event(Event::Key(ctrl_g));
+    terminal_input(&mut model, Event::Paste("draft".into()));
+    key(&mut model, "ctrl+g");
     assert!(model.chat.app.child_panel_focused());
-    model.route_terminal_event(Event::Key(KeyStroke::simple(KeyCode::Escape)));
+    key(&mut model, "x");
+    assert_eq!(model.chat.app.composer().text(), "draft");
+    key(&mut model, "backspace");
+    terminal_input(&mut model, Event::Paste("not for chat".into()));
+    assert_eq!(model.chat.app.composer().text(), "draft");
+    key(&mut model, "escape");
+    assert!(!model.chat.app.child_panel_open());
     assert!(!model.chat.app.child_panel_focused());
+    key(&mut model, "n");
+    assert_eq!(model.chat.app.composer().text(), "draftn");
+}
+
+#[tokio::test]
+async fn monitor_journey_pin_refocus_title_search_tree_and_reopen() {
+    use bcode_session_models::{SessionActivity, SessionActivityState};
+    use bmux_tui_runtime::{Presenter, Program};
+
+    let root = SessionId::new();
+    let mut model = root_test_model_with_history(root, &[]);
+    let scope = model.desired_child_watch_scope().unwrap();
+    let pine = SessionId::new();
+    let peach = SessionId::new();
+    let mut snapshot = watch_snapshot(&scope, pine, SessionActivityState::Running);
+    snapshot.activity[0]
+        .as_mut()
+        .unwrap()
+        .descendants
+        .push(SessionActivity {
+            session_id: peach,
+            parent_id: Some(root),
+            states: vec![SessionActivityState::Running],
+            evidence: None,
+        });
+    for (id, title) in [(peach, "Peach audit"), (pine, "Pine build")] {
+        let mut summary = child_summary(id, Some(root));
+        summary.name = Some(title.into());
+        summary.explicit_name = Some(title.into());
+        snapshot.children[0]
+            .as_mut()
+            .unwrap()
+            .children
+            .push(summary);
+    }
+    model.chat.app.apply_child_watch_snapshot(&scope, snapshot);
+
+    let mut bytes = Vec::new();
+    let mut terminal =
+        bmux_tui::terminal::Terminal::new(&mut bytes, bmux_tui::geometry::Rect::new(0, 0, 120, 36));
+    let mut screen = |model: &mut super::BcodeRuntimeModel| {
+        let report = super::bcode_runtime_presenter(&mut terminal)
+            .present(model)
+            .unwrap();
+        let _ = model.presentation_committed(report);
+        let buffer = terminal.retained_buffer().unwrap();
+        (0..buffer.area().height)
+            .map(|y| buffer.row_symbols(y).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    terminal_input(&mut model, Event::Paste("draft 子".into()));
+    key(&mut model, "ctrl+g");
+    assert!(model.chat.app.child_panel_focused());
+    assert!(!model.chat.app.monitor_context().tree);
+    key(&mut model, "p");
+    assert!(model.chat.app.monitor_pinned());
+    key(&mut model, "escape");
     assert!(model.chat.app.child_panel_open());
-    model.route_terminal_event(Event::Key(KeyStroke::simple(KeyCode::Char('n'))));
-    assert_eq!(model.chat.app.composer().text(), "n");
-    drop(model);
+    assert!(!model.chat.app.child_panel_focused());
+    let pinned = screen(&mut model);
+    assert!(
+        pinned.contains("Peach audit") && pinned.contains("Pine build"),
+        "{pinned}"
+    );
+    key(&mut model, "t");
+    terminal_input(&mut model, Event::Paste("ext".into()));
+    assert_eq!(model.chat.app.composer().text(), "draft 子text");
+
+    key(&mut model, "ctrl+g");
+    assert!(model.chat.app.child_panel_focused());
+    assert!(!model.chat.app.monitor_context().tree);
+    key(&mut model, "/");
+    key(&mut model, "p");
+    terminal_input(&mut model, Event::Paste("ine".into()));
+    assert_eq!(model.chat.app.monitor_filter(), "pine");
+    assert!(model.chat.app.monitor_pinned());
+    key(&mut model, "enter");
+    assert_eq!(model.chat.opening_session_id(), None);
+    assert_eq!(model.chat.app.selected_monitor_session(), Some(pine));
+    let filtered = screen(&mut model);
+    assert!(
+        filtered.contains("Pine build") && !filtered.contains("Peach audit"),
+        "{filtered}"
+    );
+    key(&mut model, "t");
+    assert!(model.chat.app.monitor_context().tree);
+    key(&mut model, "ctrl+g");
+    assert!(!model.chat.app.child_panel_open());
+    assert!(!model.chat.app.child_panel_focused());
+    assert!(!screen(&mut model).contains("Pine build"));
+    key(&mut model, "ctrl+g");
+    assert!(model.chat.app.child_panel_open());
+    assert!(model.chat.app.child_panel_focused());
+    assert!(screen(&mut model).contains("Pine build"));
+    assert_eq!(model.chat.app.composer().text(), "draft 子text");
 }
