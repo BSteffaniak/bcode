@@ -136,6 +136,7 @@ fn status(job_id: &str) -> StatusResponse {
             operation: bcode_plugin_sdk::background_job::OP_STATUS.to_owned(),
             payload: serde_json::to_vec(&JobRequest {
                 job_id: job_id.to_owned(),
+                artifact_root: None,
             })
             .unwrap(),
         }))

@@ -2506,7 +2506,7 @@ impl ServerState {
                 "daemon has {active_runtime_work} active runtime work item(s); refusing idle-only stop"
             ));
         }
-        // A followed background job reports its exit to its session; stopping would kill it.
+        // A followed background job reports its exit to its session when it ends.
         let background_jobs = self.background_jobs.active_count();
         if background_jobs > 0 {
             return Some(format!(
@@ -4476,6 +4476,11 @@ async fn run_constructed_server_inner(
     state.start_session_search_ingestion().await;
     start_catalog_refresh(&state).await;
     orphan_recovery::start(&state).await;
+    // Background jobs outlive daemons; resume following the ones no live daemon follows.
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move { background_jobs::recover(&state).await }
+    });
     background_phase.finish();
     if daemon.idle_shutdown {
         state

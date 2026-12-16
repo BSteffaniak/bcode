@@ -536,6 +536,7 @@ drops every preview while durable request/result history remains authoritative.
     manifest.json          # derived discovery/display cache
   session-artifacts/
     <session-id>/          # session-owned tool artifacts, sibling of canonical storage
+  background-jobs/         # durable background-job registrations (plugin, job, owning session)
   catalog.db               # global summary cache and draft-session state
   catalogs/
     <build-namespace>/
@@ -568,6 +569,11 @@ Classification:
   database therefore cannot be deleted as a wholly disposable cache until maintenance has
   preserved any authoritative draft rows it contains.
 * Lock and lease files are coordination metadata, not session history.
+* `background-jobs/` registrations are coordination metadata, not session history: they let the
+  next daemon resume following plugin-owned background jobs (see
+  [background commands](background-commands.md#host-contract)). A daemon reads them at startup
+  (bounded), holds each one's file lock while it follows the job, and removes it once the job's
+  exit was delivered.
 
 ## Explicit model account selection
 

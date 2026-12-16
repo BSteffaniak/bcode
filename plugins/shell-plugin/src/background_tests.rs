@@ -300,7 +300,8 @@ fn unknown_and_foreign_handles_report_unknown() {
     );
     assert_eq!(
         fixture.jobs.status(&JobRequest {
-            job_id: "job-gone-1".into()
+            job_id: "job-gone-1".into(),
+            artifact_root: None,
         }),
         StatusResponse::Unknown
     );
@@ -311,7 +312,10 @@ fn unknown_and_foreign_handles_report_unknown() {
 fn the_host_collects_one_notification_per_unseen_exit() {
     let fixture = Fixture::new();
     let id = job_id(&fixture.start("sleep 1.2; echo built; exit 2"));
-    let request = JobRequest { job_id: id.clone() };
+    let request = JobRequest {
+        job_id: id.clone(),
+        artifact_root: None,
+    };
     assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
     let deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
@@ -348,7 +352,8 @@ fn exits_the_session_already_saw_are_not_notified() {
     assert!(quick["first_output"].as_str().unwrap().contains("done"));
     assert_eq!(
         fixture.jobs.status(&JobRequest {
-            job_id: job_id(&quick)
+            job_id: job_id(&quick),
+            artifact_root: None,
         }),
         StatusResponse::Exited { notification: None }
     );
@@ -356,7 +361,10 @@ fn exits_the_session_already_saw_are_not_notified() {
     let waited = job_id(&fixture.start("sleep 1.2"));
     fixture.wait(&waited);
     assert_eq!(
-        fixture.jobs.status(&JobRequest { job_id: waited }),
+        fixture.jobs.status(&JobRequest {
+            job_id: waited,
+            artifact_root: None,
+        }),
         StatusResponse::Exited { notification: None }
     );
 }
@@ -365,7 +373,10 @@ fn exits_the_session_already_saw_are_not_notified() {
 fn ending_the_session_kills_and_forgets_its_jobs() {
     let fixture = Fixture::new();
     let id = job_id(&fixture.start("sleep 30"));
-    let request = JobRequest { job_id: id.clone() };
+    let request = JobRequest {
+        job_id: id.clone(),
+        artifact_root: None,
+    };
     assert!(fixture.jobs.terminate(&request).known);
     assert_eq!(fixture.jobs.status(&request), StatusResponse::Unknown);
     assert_eq!(

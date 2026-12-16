@@ -8,8 +8,11 @@
 //! notification to the bound session at most once per job. When that session is deleted, the
 //! host asks the plugin to terminate its jobs.
 //!
-//! Jobs and registrations live in the daemon process. After a daemon restart the plugin reports
-//! a handle as unknown and nothing is delivered.
+//! Jobs may outlive the daemon. The host keeps registrations across daemon restarts and, after
+//! one, resumes asking about each job, passing the owning session's artifact directory
+//! ([`JobRequest::artifact_root`]) so a plugin that keeps its job state there can find it. A
+//! plugin that no longer knows a job answers [`StatusResponse::Unknown`] and nothing is
+//! delivered.
 use serde::{Deserialize, Serialize};
 
 /// Nested host service an invocation calls to register a job it started.
@@ -43,7 +46,8 @@ pub fn is_valid_job_id(job_id: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterRequest {
-    /// Plugin-scoped job identifier, unique across daemon restarts.
+    /// Plugin-scoped job identifier, unique across daemon restarts (the host keeps
+    /// registrations across them).
     pub job_id: String,
 }
 
@@ -58,6 +62,10 @@ pub struct RegisterResponse {}
 pub struct JobRequest {
     /// Registered job identifier.
     pub job_id: String,
+    /// Artifact directory of the session that owns the job, when it has one. A plugin that
+    /// keeps durable job state under it reads the job from there after a daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_root: Option<std::path::PathBuf>,
 }
 
 /// One notification for the session that owns a job.
@@ -83,7 +91,8 @@ pub enum StatusResponse {
         #[serde(default)]
         notification: Option<Notification>,
     },
-    /// The plugin does not know the job, as after a restart. The host stops following it.
+    /// The plugin does not know the job (for example its state was removed). The host stops
+    /// following it.
     Unknown,
 }
 
@@ -144,6 +153,25 @@ mod tests {
                 }),
             }
             .is_bounded()
+        );
+    }
+
+    #[test]
+    fn job_requests_name_the_artifact_directory_only_when_known() {
+        let bare: JobRequest =
+            serde_json::from_value(serde_json::json!({"job_id": "job-1"})).unwrap();
+        assert_eq!(bare.artifact_root, None);
+        assert_eq!(
+            serde_json::to_value(&bare).unwrap(),
+            serde_json::json!({"job_id": "job-1"})
+        );
+        let located = JobRequest {
+            job_id: "job-1".into(),
+            artifact_root: Some("/sessions/session-artifacts/s".into()),
+        };
+        assert_eq!(
+            serde_json::from_value::<JobRequest>(serde_json::to_value(&located).unwrap()).unwrap(),
+            located
         );
     }
 

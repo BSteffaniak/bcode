@@ -20,6 +20,9 @@ const MANIFEST: &str = "id='bcode.fake-jobs'\nname='Jobs'\nversion='0.0.1'\n[[se
 static JOBS: Mutex<BTreeMap<String, StatusResponse>> = Mutex::new(BTreeMap::new());
 /// Jobs the host asked the fake plugin to terminate.
 static TERMINATED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The artifact directory the host named in its latest request about each job.
+static ARTIFACT_ROOTS: Mutex<BTreeMap<String, Option<std::path::PathBuf>>> =
+    Mutex::new(BTreeMap::new());
 
 fn set_job(job_id: &str, status: StatusResponse) {
     JOBS.lock().unwrap().insert(job_id.to_owned(), status);
@@ -43,6 +46,10 @@ impl bcode_plugin_sdk::RustPlugin for FakeJobs {
         context: bcode_plugin_sdk::NativeServiceContext,
     ) -> bcode_plugin_sdk::ServiceResponse {
         let request: JobRequest = context.request.payload_json().unwrap();
+        ARTIFACT_ROOTS
+            .lock()
+            .unwrap()
+            .insert(request.job_id.clone(), request.artifact_root.clone());
         if context.request.operation == OP_TERMINATE {
             TERMINATED.lock().unwrap().push(request.job_id.clone());
             let known = JOBS.lock().unwrap().remove(&request.job_id).is_some();
@@ -59,7 +66,7 @@ impl bcode_plugin_sdk::RustPlugin for FakeJobs {
 }
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     state: Arc<ServerState>,
     session: SessionId,
 }
@@ -158,7 +165,7 @@ impl Fixture {
             "{waited:?}"
         );
         Self {
-            _root: root,
+            root,
             state,
             session,
         }
@@ -178,6 +185,33 @@ impl Fixture {
                 payload: serde_json::json!({ "job_id": job_id }),
             },
         )
+    }
+
+    fn registry(&self) -> std::path::PathBuf {
+        self.root.path().join(REGISTRY_DIR)
+    }
+
+    fn registration_path(&self, job_id: &str) -> std::path::PathBuf {
+        self.registry().join(Claim::file_name(PLUGIN, job_id))
+    }
+
+    /// Write the registration of `job_id` for `session`, as an earlier daemon left it.
+    fn left_registration(&self, job_id: &str, session: SessionId) {
+        Claim::create(
+            &self.registry(),
+            &Registration {
+                version: REGISTRATION_VERSION,
+                plugin_id: PLUGIN.into(),
+                job_id: job_id.into(),
+                session_id: session,
+            },
+        )
+        .unwrap();
+    }
+
+    /// Forget the followed jobs as a stopping daemon does, keeping their registrations.
+    fn stop_daemon(&self, job_id: &str) {
+        self.state.background_jobs.release(PLUGIN, job_id, false);
     }
 
     async fn until_unfollowed(&self, job_id: &str) {
@@ -286,7 +320,7 @@ async fn ending_the_session_terminates_its_jobs() {
     fixture
         .state
         .background_jobs
-        .bind(PLUGIN, "job-other", other)
+        .bind(PLUGIN, "job-other", other, None)
         .unwrap();
 
     end_session(&fixture.state, fixture.session).await;
@@ -300,7 +334,10 @@ async fn ending_the_session_terminates_its_jobs() {
         fixture.state.background_jobs.owner(PLUGIN, "job-other"),
         Some(other)
     );
-    fixture.state.background_jobs.release(PLUGIN, "job-other");
+    fixture
+        .state
+        .background_jobs
+        .release(PLUGIN, "job-other", true);
     drop(fixture);
 }
 
@@ -308,15 +345,146 @@ async fn ending_the_session_terminates_its_jobs() {
 fn registrations_are_unique_and_bounded() {
     let jobs = BackgroundJobs::default();
     let session = SessionId::new();
-    jobs.bind(PLUGIN, "job", session).unwrap();
-    assert!(jobs.bind(PLUGIN, "job", SessionId::new()).is_err());
+    jobs.bind(PLUGIN, "job", session, None).unwrap();
+    assert!(jobs.bind(PLUGIN, "job", SessionId::new(), None).is_err());
     // The same identifier from another plugin is a different job.
-    jobs.bind("bcode.other", "job", session).unwrap();
+    jobs.bind("bcode.other", "job", session, None).unwrap();
     for index in 2..MAX_FOLLOWED_JOBS {
-        jobs.bind(PLUGIN, &format!("job-{index}"), session).unwrap();
+        jobs.bind(PLUGIN, &format!("job-{index}"), session, None)
+            .unwrap();
     }
     assert_eq!(jobs.active_count(), MAX_FOLLOWED_JOBS);
-    assert!(jobs.bind(PLUGIN, "one-too-many", session).is_err());
+    assert!(jobs.bind(PLUGIN, "one-too-many", session, None).is_err());
     assert_eq!(jobs.take_session(session).len(), MAX_FOLLOWED_JOBS);
     assert_eq!(jobs.active_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registrations_survive_a_restart_and_an_exit_is_delivered_once() {
+    let fixture = Box::pin(Fixture::new()).await;
+    set_job("job-durable", StatusResponse::Running);
+    assert!(responded(&fixture.register("job-durable")));
+    let registration = fixture.registration_path("job-durable");
+    assert!(registration.exists());
+    // Requests name the session's artifact directory, where the plugin keeps the job.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !ARTIFACT_ROOTS.lock().unwrap().contains_key("job-durable") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ARTIFACT_ROOTS.lock().unwrap()["job-durable"],
+        Some(
+            fixture
+                .root
+                .path()
+                .join("session-artifacts")
+                .join(fixture.session.to_string())
+        )
+    );
+
+    // The daemon stops while the job runs; the job exits before the next one starts.
+    fixture.stop_daemon("job-durable");
+    assert_eq!(fixture.state.background_jobs.active_count(), 0);
+    assert!(registration.exists());
+    set_job("job-durable", exited("job-durable exited with status 0"));
+    recover(&fixture.state).await;
+    fixture.until_unfollowed("job-durable").await;
+    assert_eq!(
+        notifications(&fixture.state, fixture.session).await.len(),
+        1
+    );
+    assert!(!registration.exists());
+
+    // A daemon that delivered the exit but died before removing the registration: the next one
+    // finds the delivery recorded and delivers nothing new.
+    fixture.left_registration("job-durable", fixture.session);
+    recover(&fixture.state).await;
+    fixture.until_unfollowed("job-durable").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let records = notifications(&fixture.state, fixture.session).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(!registration.exists());
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_registration_another_daemon_holds_is_left_to_it() {
+    let fixture = Box::pin(Fixture::new()).await;
+    set_job("job-held", StatusResponse::Running);
+    // Another live daemon follows this job: it holds the registration's lock.
+    let held = Claim::create(
+        &fixture.registry(),
+        &Registration {
+            version: REGISTRATION_VERSION,
+            plugin_id: PLUGIN.into(),
+            job_id: "job-held".into(),
+            session_id: fixture.session,
+        },
+    )
+    .unwrap();
+    recover(&fixture.state).await;
+    assert_eq!(
+        fixture.state.background_jobs.owner(PLUGIN, "job-held"),
+        None
+    );
+    // Once that daemon is gone, the next startup takes the job over.
+    drop(held);
+    recover(&fixture.state).await;
+    assert_eq!(
+        fixture.state.background_jobs.owner(PLUGIN, "job-held"),
+        Some(fixture.session)
+    );
+    fixture
+        .state
+        .background_jobs
+        .release(PLUGIN, "job-held", true);
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jobs_of_sessions_deleted_while_down_are_terminated_at_startup() {
+    let fixture = Box::pin(Fixture::new()).await;
+    let deleted = SessionId::new();
+    let artifacts = fixture
+        .root
+        .path()
+        .join("session-artifacts")
+        .join(deleted.to_string());
+    std::fs::create_dir_all(artifacts.join("shell-jobs")).unwrap();
+    std::fs::write(artifacts.join("shell-jobs").join("job-orphan.log"), b"x").unwrap();
+    set_job("job-orphan", StatusResponse::Running);
+    fixture.left_registration("job-orphan", deleted);
+
+    recover(&fixture.state).await;
+    assert!(
+        TERMINATED
+            .lock()
+            .unwrap()
+            .contains(&"job-orphan".to_owned())
+    );
+    assert_eq!(
+        ARTIFACT_ROOTS.lock().unwrap()["job-orphan"],
+        Some(artifacts.clone())
+    );
+    assert!(!artifacts.exists());
+    assert!(!fixture.registration_path("job-orphan").exists());
+    assert_eq!(
+        fixture.state.background_jobs.owner(PLUGIN, "job-orphan"),
+        None
+    );
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ending_the_session_removes_the_registrations_of_its_jobs() {
+    let fixture = Box::pin(Fixture::new()).await;
+    set_job("job-registered", StatusResponse::Running);
+    assert!(responded(&fixture.register("job-registered")));
+    assert!(fixture.registration_path("job-registered").exists());
+    end_session(&fixture.state, fixture.session).await;
+    assert!(!fixture.registration_path("job-registered").exists());
+    drop(fixture);
 }
