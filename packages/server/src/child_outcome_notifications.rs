@@ -4,7 +4,9 @@
 //! the host verifies the child's canonical delegation link and asks the plugin that delegated
 //! the child (the producer retained in its delegation intent) to word a notification through
 //! [`bcode_plugin_sdk::child_outcome`]. The notification goes to the verified parent only,
-//! never to a session named by a plugin, and at most once per child turn and outcome.
+//! never to a session named by a plugin, and at most once per child turn and outcome. An outcome
+//! the parent already saw in a `harness.wait` or `harness.result` answer is not delivered, and
+//! is withdrawn when it is still pending ([`observed`]).
 //!
 //! Detection is host-owned because neither trigger fits the settled-turn observer contract: an
 //! interrupted turn's observers are cancelled before they may request application work, and
@@ -21,10 +23,91 @@ use bcode_plugin_sdk::child_outcome::{
 };
 use bcode_session_models::delegation::bounded_single_line;
 use bcode_session_models::{ModelTurnOutcome, SessionId};
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
 /// Deadline for the delegating plugin to word a notification.
 const COMPOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Most observed outcomes remembered; the oldest are forgotten first.
+const MAX_OBSERVED: usize = 4096;
+
+/// Child outcomes parents already saw in a `harness.wait` or `harness.result` answer, so their
+/// notifications are not delivered as well.
+///
+/// Daemon memory is enough. A notification is produced only by the daemon that persisted the
+/// child's settlement (or registered its prompt), right after doing so; a restarted daemon does
+/// not produce it again. A notification delivered before the parent observed the outcome is a
+/// durable submission, and withdrawing it cancels it durably. So a restart can at most lose a
+/// suppression whose notification would never have been produced, except for a prompt a restarted
+/// daemon registers again, which may then be reported once more.
+#[derive(Debug, Default)]
+pub struct ObservedOutcomes {
+    inner: StdMutex<Observed>,
+}
+
+/// Observed `(parent, key)` pairs and their insertion order, for forgetting the oldest.
+#[derive(Debug, Default)]
+struct Observed {
+    keys: BTreeSet<(SessionId, String)>,
+    order: VecDeque<(SessionId, String)>,
+}
+
+impl ObservedOutcomes {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Observed> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn insert(&self, parent: SessionId, key: String) {
+        let mut observed = self.lock();
+        if observed.keys.insert((parent, key.clone())) {
+            observed.order.push_back((parent, key));
+            while observed.order.len() > MAX_OBSERVED {
+                if let Some(oldest) = observed.order.pop_front() {
+                    observed.keys.remove(&oldest);
+                }
+            }
+        }
+        drop(observed);
+    }
+
+    fn contains(&self, parent: SessionId, key: &str) -> bool {
+        self.lock().keys.contains(&(parent, key.to_owned()))
+    }
+}
+
+/// Idempotency key of the notification reporting `child`'s `outcome` of turn `turn_id`.
+fn outcome_key(child: SessionId, turn_id: &str, outcome: ChildOutcome) -> String {
+    format!("child:{child}:{turn_id}:{}", outcome.as_str())
+}
+
+/// The verified `parent` saw `child`'s `outcome` of turn `turn_id` in a wait or result answer:
+/// its notification, from the delegating `producer`, is not delivered, and is withdrawn when it
+/// is already pending.
+pub async fn observed(
+    state: &ServerState,
+    parent: SessionId,
+    child: SessionId,
+    producer: &str,
+    turn_id: &str,
+    outcome: ChildOutcome,
+) {
+    let key = outcome_key(child, turn_id, outcome);
+    // Recorded before withdrawing: a delivery racing with this either sees the record
+    // afterwards and withdraws itself, or completed before and is withdrawn here.
+    state.observed_child_outcomes.insert(parent, key.clone());
+    match session_notifications::withdraw(state, parent, producer, &key).await {
+        Ok(true) => {
+            tracing::debug!(%parent, %child, turn_id, ?outcome, "observed child outcome notification withdrawn");
+        }
+        Ok(false) => {}
+        Err(reason) => {
+            tracing::warn!(%parent, %child, turn_id, ?outcome, reason, "observed child outcome notification not withdrawn");
+        }
+    }
+}
 
 /// The child outcome a settled turn reports.
 #[must_use]
@@ -107,9 +190,13 @@ pub async fn notify(
         return Ok(None);
     }
     let producer = intent.producer_plugin_id;
-    let key = format!("child:{child}:{turn_id}:{}", outcome.as_str());
+    let key = outcome_key(child, turn_id, outcome);
     if session_notifications::already_delivered(state, parent, &producer, &key).await? {
         return Ok(Some(Delivery::AlreadyDelivered));
+    }
+    // The parent already saw this outcome in a wait or result answer.
+    if state.observed_child_outcomes.contains(parent, &key) {
+        return Ok(Some(Delivery::Observed));
     }
     // "Settled" means idle: when the child already has more input, its next turn reports.
     if outcome != ChildOutcome::WaitingOnUser
@@ -153,16 +240,23 @@ pub async fn notify(
     let Some(notification) = response.notification else {
         return Ok(None);
     };
-    session_notifications::deliver(
+    let delivery = session_notifications::deliver(
         state,
         parent,
         SessionNotification {
-            producer,
-            idempotency_key: key,
+            producer: producer.clone(),
+            idempotency_key: key.clone(),
             text: notification.text,
             display_label: notification.display_label,
         },
     )
-    .await
-    .map(Some)
+    .await?;
+    // Observed while it was composed or delivered: withdraw it before a turn sees it.
+    if delivery != Delivery::AlreadyDelivered
+        && state.observed_child_outcomes.contains(parent, &key)
+        && session_notifications::withdraw(state, parent, &producer, &key).await?
+    {
+        return Ok(Some(Delivery::Observed));
+    }
+    Ok(Some(delivery))
 }

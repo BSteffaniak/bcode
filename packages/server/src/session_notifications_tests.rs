@@ -47,7 +47,7 @@ impl bcode_plugin_sdk::RustPlugin for FakeNotifier {
 }
 
 struct Fixture {
-    _root: tempfile::TempDir,
+    root: tempfile::TempDir,
     state: Arc<ServerState>,
     root_session: SessionId,
     cancel_state: TurnCancelState,
@@ -55,7 +55,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let root = tempfile::tempdir().expect("session root");
+        Self::at(tempfile::tempdir().expect("session root")).await
+    }
+
+    /// A daemon over the session store at `root`, as after a restart.
+    async fn at(root: tempfile::TempDir) -> Self {
         let sessions = SessionManager::persistent(root.path()).expect("persistent sessions");
         let mut state = crate::tests::test_server_state(sessions);
         state.plugins = crate::tests::load_test_plugins(
@@ -90,7 +94,7 @@ impl Fixture {
             .unwrap()
             .id;
         Self {
-            _root: root,
+            root,
             state,
             root_session,
             cancel_state: TurnCancelState::default(),
@@ -130,8 +134,66 @@ impl Fixture {
         }
     }
 
-    /// Delegate `prompt` from `parent` and wait until the child settles.
+    /// Delegate `prompt` from `parent` and wait with `harness.wait` until the child settles,
+    /// so the parent observes the outcome.
     async fn delegate_and_wait(
+        &self,
+        parent: SessionId,
+        invocation_id: &str,
+        prompt: &str,
+        notify_parent: bool,
+    ) -> SessionId {
+        let child_id = self
+            .delegate(parent, invocation_id, prompt, notify_parent)
+            .await;
+        let waited: NativeSummariesResponse = self
+            .call(
+                parent,
+                invocation_id,
+                NATIVE_DELEGATION_WAIT_OPERATION,
+                serde_json::json!({
+                    "session_ids": [child_id],
+                    "until": NativeWaitUntil::All,
+                    "timeout_ms": 30_000,
+                }),
+            )
+            .await;
+        assert!(!waited.timed_out, "{waited:?}");
+        child_id
+    }
+
+    /// Delegate `prompt` from `parent` and wait until the child settles without the parent
+    /// observing it through wait or result.
+    async fn delegate_and_settle_unobserved(
+        &self,
+        parent: SessionId,
+        invocation_id: &str,
+        prompt: &str,
+    ) -> SessionId {
+        let child_id = self.delegate(parent, invocation_id, prompt, true).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(summary) = self
+                    .state
+                    .sessions
+                    .session_summary_non_owning(child_id)
+                    .await
+                    && native_delegation::summarize(&self.state, &summary)
+                        .await
+                        .status
+                        .is_terminal_for_wait()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("child settled");
+        child_id
+    }
+
+    async fn delegate(
         &self,
         parent: SessionId,
         invocation_id: &str,
@@ -161,19 +223,6 @@ impl Fixture {
                 serde_json::to_value(request).unwrap(),
             )
             .await;
-        let waited: NativeSummariesResponse = self
-            .call(
-                parent,
-                invocation_id,
-                NATIVE_DELEGATION_WAIT_OPERATION,
-                serde_json::json!({
-                    "session_ids": [child_id],
-                    "until": NativeWaitUntil::All,
-                    "timeout_ms": 30_000,
-                }),
-            )
-            .await;
-        assert!(!waited.timed_out, "{waited:?}");
         child_id
     }
 
@@ -238,8 +287,9 @@ fn latest_turn_key(record: &SubmissionRecord) -> String {
 async fn idle_parents_receive_each_child_outcome_once_as_a_follow_up() {
     let fixture = Fixture::new().await;
     let parent = fixture.coordinator().await;
+    // Settled without the parent observing it through wait or result, so it is notified.
     let child = fixture
-        .delegate_and_wait(parent, "lane-1", "echo-all lane work", true)
+        .delegate_and_settle_unobserved(parent, "lane-1", "echo-all lane work")
         .await;
 
     let records = wait_for_notifications(&fixture.state, parent, 1).await;
@@ -533,4 +583,190 @@ async fn oversized_notifications_are_refused() {
         0
     );
     drop(fixture);
+}
+
+/// The identity of `child`'s latest finished turn.
+async fn finished_turn(state: &ServerState, child: SessionId) -> String {
+    state
+        .sessions
+        .session_history(child)
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find_map(|event| match event.kind {
+            SessionEventKind::ModelTurnFinished { turn_id, .. } => Some(turn_id),
+            _ => None,
+        })
+        .expect("finished turn")
+}
+
+/// Notification records of `child`'s outcomes accepted by `parent`.
+async fn child_notifications(
+    state: &ServerState,
+    parent: SessionId,
+    child: SessionId,
+) -> Vec<SubmissionRecord> {
+    notifications(state, parent)
+        .await
+        .into_iter()
+        .filter(|record| latest_turn_key(record).starts_with(&format!("child:{child}:")))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn child_outcomes_returned_by_a_wait_are_not_notified_again() {
+    let fixture = Fixture::new().await;
+    let parent = fixture.coordinator().await;
+    // The wait returns the child's outcome; its notification either was never delivered or was
+    // withdrawn before any turn activated it.
+    let child = fixture
+        .delegate_and_wait(parent, "lane-1", "echo-all lane work", true)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let records = child_notifications(&fixture.state, parent, child).await;
+    assert!(
+        records
+            .iter()
+            .all(|record| matches!(record.status, SubmissionStatus::Cancelled { .. })),
+        "{records:?}"
+    );
+    // Reporting the same outcome again delivers nothing.
+    let turn_id = finished_turn(&fixture.state, child).await;
+    let again =
+        child_outcome_notifications::notify(&fixture.state, child, &turn_id, ChildOutcome::Settled)
+            .await;
+    assert!(
+        matches!(
+            again,
+            Ok(Some(Delivery::Observed | Delivery::AlreadyDelivered))
+        ),
+        "{again:?}"
+    );
+    let records = child_notifications(&fixture.state, parent, child).await;
+    assert!(
+        records
+            .iter()
+            .all(|record| matches!(record.status, SubmissionStatus::Cancelled { .. })),
+        "{records:?}"
+    );
+    // A later outcome of another child the parent did not observe is still delivered.
+    let other = fixture
+        .delegate_and_settle_unobserved(parent, "lane-2", "echo-all other work")
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while child_notifications(&fixture.state, parent, other)
+            .await
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unobserved outcome notified");
+    assert!(
+        !child_notifications(&fixture.state, parent, other)
+            .await
+            .iter()
+            .any(|record| matches!(record.status, SubmissionStatus::Cancelled { .. }))
+    );
+    drop(fixture);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_child_outcome_notifications_are_withdrawn_by_a_result_and_stay_withdrawn() {
+    let (root, parent, key) = withdraw_a_pending_notification_by_a_result().await;
+    // The withdrawal is durable: after a restart the notification counts as delivered.
+    let restarted = Fixture::at(root).await;
+    assert!(
+        session_notifications::already_delivered(&restarted.state, parent, PLUGIN, &key)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        session_notifications::deliver(
+            &restarted.state,
+            parent,
+            SessionNotification {
+                producer: PLUGIN.into(),
+                idempotency_key: key,
+                text: "automatic message from Bcode: lane finished".into(),
+                display_label: "Delegated child update".into(),
+            },
+        )
+        .await,
+        Ok(Delivery::AlreadyDelivered)
+    );
+    drop(restarted);
+}
+
+/// Place a pending notification of a child outcome, withdraw it by asking for the child's
+/// result, and release the sessions as a stopping daemon does. Returns the session store, the
+/// parent and the notification's key.
+async fn withdraw_a_pending_notification_by_a_result() -> (tempfile::TempDir, SessionId, String) {
+    let fixture = Fixture::new().await;
+    let parent = fixture.coordinator().await;
+    // A child delegated without notifications, so the only notification is the one placed here.
+    let child = fixture
+        .delegate_and_wait(parent, "quiet", "echo-all quiet work", false)
+        .await;
+    let turn_id = finished_turn(&fixture.state, child).await;
+    let key = format!("child:{child}:{turn_id}:settled");
+    let id = session_notifications::submission_id(PLUGIN, &key);
+    // Delivered before the parent looked: pending steering of a turn that has not reached its
+    // next round boundary.
+    fixture
+        .state
+        .sessions
+        .accept_submission(
+            parent,
+            bcode_session_models::PromptSubmission {
+                id: id.clone(),
+                client_id: ClientId::new(),
+                text: "automatic message from Bcode: lane finished".into(),
+                admission: bcode_session_models::TurnAdmissionMetadata {
+                    origin: Some(bcode_session_models::TurnOrigin {
+                        producer: PLUGIN.into(),
+                        correlation_id: Some(key.clone()),
+                        display_label: Some("Delegated child update".into()),
+                    }),
+                    ..Default::default()
+                },
+                requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+                target: SubmissionTarget::Steering {
+                    turn_id: bcode_session_models::TurnId("waiting-turn".into()),
+                },
+                execution_descriptor: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _: NativeSummariesResponse = fixture
+        .call(
+            parent,
+            "result",
+            bcode_session_models::delegation::NATIVE_DELEGATION_RESULT_OPERATION,
+            serde_json::json!({"session_ids": [child]}),
+        )
+        .await;
+    let record = fixture
+        .state
+        .sessions
+        .submission(parent, id.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(record.status, SubmissionStatus::Cancelled { .. }),
+        "{record:?}"
+    );
+
+    for session in [parent, fixture.root_session] {
+        let _ = fixture
+            .state
+            .sessions
+            .release_session_ownership(session)
+            .await;
+    }
+    (fixture.root, parent, key)
 }

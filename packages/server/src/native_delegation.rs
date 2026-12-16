@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
+use bcode_plugin_sdk::child_outcome::ChildOutcome;
 use bcode_session_models::delegation::{
     MAX_DELEGATION_DETAIL_BYTES, MAX_DELEGATION_FAILURE_BYTES,
     MAX_DELEGATION_INTERACTION_PREVIEW_BYTES, MAX_DELEGATION_INTERACTION_RESOURCES,
@@ -1339,7 +1340,8 @@ async fn result(
     bcode_session_models::delegation::validate_batch(&input.session_ids)
         .map_err(|message| Failure::new("native_delegation_invalid_request", message))?;
     let mut targets = resolve_targets(state, caller.session_id, &input.session_ids).await?;
-    let summaries = observe_targets(state, caller.session_id, &mut targets).await;
+    let (summaries, observations) = observe_targets(state, caller.session_id, &mut targets).await;
+    record_observations(state, caller.session_id, observations).await;
     Ok(NativeSummariesResponse {
         children: summaries,
         timed_out: false,
@@ -1350,8 +1352,38 @@ async fn result(
 /// caller's own work queue that has not started its child yet (the task ID is that child's ID).
 #[derive(Debug)]
 enum Target {
-    Child(SessionSummary),
+    /// A delegated child and the plugin that delegated it.
+    Child(Box<SessionSummary>, String),
     Task(SessionId),
+}
+
+/// A child outcome a summary reports, keyed as its notification is: the child, the delegating
+/// plugin, the child's turn and the outcome.
+struct Observation {
+    child: SessionId,
+    producer: String,
+    turn_id: String,
+    outcome: ChildOutcome,
+}
+
+/// The caller is about to see these outcomes in a wait or result answer, so their
+/// notifications are not delivered as well.
+async fn record_observations(
+    state: &ServerState,
+    parent: SessionId,
+    observations: Vec<Observation>,
+) {
+    for observation in observations {
+        crate::child_outcome_notifications::observed(
+            state,
+            parent,
+            observation.child,
+            &observation.producer,
+            &observation.turn_id,
+            observation.outcome,
+        )
+        .await;
+    }
 }
 
 /// Resolve each named session against the caller's delegated children, then against the
@@ -1366,7 +1398,9 @@ async fn resolve_targets(
     let mut queue = None;
     for session_id in session_ids {
         match require_delegated_child(state, caller, *session_id).await {
-            Ok((summary, _)) => targets.push(Target::Child(summary)),
+            Ok((summary, intent)) => {
+                targets.push(Target::Child(Box::new(summary), intent.producer_plugin_id));
+            }
             Err(failure) if failure.code == NOT_FOUND => {
                 if queue.is_none() {
                     queue = Some(crate::delegation_queue::load(state, caller).await?);
@@ -1427,12 +1461,13 @@ fn unknown_summary(session_id: SessionId, issue: &str) -> NativeChildSummary {
     }
 }
 
-/// Summarize every target in order. A task whose child started becomes a child target.
+/// Summarize every target in order, with the child outcomes the summaries report. A task whose
+/// child started becomes a child target.
 async fn observe_targets(
     state: &ServerState,
     caller: SessionId,
     targets: &mut [Target],
-) -> Vec<NativeChildSummary> {
+) -> (Vec<NativeChildSummary>, Vec<Observation>) {
     let queue = if targets
         .iter()
         .any(|target| matches!(target, Target::Task(_)))
@@ -1442,38 +1477,45 @@ async fn observe_targets(
         None
     };
     let mut summaries = Vec::with_capacity(targets.len());
+    let mut observations = Vec::new();
     for target in targets.iter_mut() {
         if let Target::Task(task_id) = *target {
-            let task = match &queue {
-                Some(Ok(queue)) => queue
-                    .as_ref()
-                    .and_then(|queue| queue.tasks.iter().find(|task| task.task_id == task_id)),
-                _ => {
-                    summaries.push(unknown_summary(task_id, "the work queue could not be read"));
-                    continue;
-                }
+            let Some(Ok(queue)) = &queue else {
+                summaries.push(unknown_summary(task_id, "the work queue could not be read"));
+                continue;
             };
+            let task = queue
+                .as_ref()
+                .and_then(|queue| queue.tasks.iter().find(|task| task.task_id == task_id));
             if let Some(task) = task.filter(|task| task.state != DelegationTaskState::Started) {
                 summaries.push(task_summary(task));
                 continue;
             }
             // Started (or no longer retained): follow the child it started.
-            match require_delegated_child(state, caller, task_id).await {
-                Ok((summary, _)) => *target = Target::Child(summary),
-                Err(_) => {
-                    summaries.push(unknown_summary(
-                        task_id,
-                        "the task started but its child could not be read",
-                    ));
-                    continue;
-                }
-            }
+            let Ok((summary, intent)) = require_delegated_child(state, caller, task_id).await
+            else {
+                summaries.push(unknown_summary(
+                    task_id,
+                    "the task started but its child could not be read",
+                ));
+                continue;
+            };
+            *target = Target::Child(Box::new(summary), intent.producer_plugin_id);
         }
-        if let Target::Child(child) = target {
-            summaries.push(summarize(state, child).await);
+        if let Target::Child(child, producer) = target {
+            let (summary, outcome) = summarize_with_outcome(state, child).await;
+            if let Some((turn_id, outcome)) = outcome {
+                observations.push(Observation {
+                    child: child.id,
+                    producer: producer.clone(),
+                    turn_id,
+                    outcome,
+                });
+            }
+            summaries.push(summary);
         }
     }
-    summaries
+    (summaries, observations)
 }
 
 fn wait_satisfied(until: NativeWaitUntil, summaries: &[NativeChildSummary]) -> bool {
@@ -1499,8 +1541,10 @@ async fn wait(
     let deadline = Instant::now() + Duration::from_millis(input.timeout_ms);
     let mut changes = state.activity_changes.subscribe();
     loop {
-        let summaries = observe_targets(state, caller.session_id, &mut targets).await;
+        let (summaries, observations) =
+            observe_targets(state, caller.session_id, &mut targets).await;
         if wait_satisfied(input.until, &summaries) {
+            record_observations(state, caller.session_id, observations).await;
             return Ok(NativeSummariesResponse {
                 children: summaries,
                 timed_out: false,
@@ -1508,6 +1552,7 @@ async fn wait(
         }
         let now = Instant::now();
         if now >= deadline {
+            record_observations(state, caller.session_id, observations).await;
             return Ok(NativeSummariesResponse {
                 children: summaries,
                 timed_out: true,
@@ -1751,6 +1796,8 @@ struct LatestTurn {
     failure: Option<String>,
     /// Whether work was admitted after the latest finished turn.
     pending_work: bool,
+    /// The latest finished turn's identity.
+    finished_turn: Option<String>,
 }
 
 impl LatestTurn {
@@ -1767,6 +1814,7 @@ impl LatestTurn {
                 outcome,
                 message,
             } if turn.is_none() => {
+                self.finished_turn = Some(turn_id.clone());
                 *turn = Some(turn_id);
                 if outcome != ModelTurnOutcome::Completed {
                     self.failure = message.filter(|message| !message.trim().is_empty());
@@ -2087,9 +2135,17 @@ async fn pending_interactions(
     pending
 }
 
-/// Bounded, non-mutating summary of one child.
 /// Bounded, non-mutating summary of one delegated child.
 pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChildSummary {
+    summarize_with_outcome(state, child).await.0
+}
+
+/// [`summarize`], with the child outcome the summary reports as its notification keys it (the
+/// child's turn and the outcome), when it reports one.
+async fn summarize_with_outcome(
+    state: &ServerState,
+    child: &SessionSummary,
+) -> (NativeChildSummary, Option<(String, ChildOutcome)>) {
     let activity = crate::session_operations::activity(
         state,
         child.id,
@@ -2122,12 +2178,36 @@ pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChi
         status = recorded;
     }
     status = refine_failure(status, &latest);
+    let outcome = match status {
+        NativeChildStatus::NeedsAttention => state
+            .session_current_turn(child.id)
+            .await
+            .map(|turn| (turn.turn_id, ChildOutcome::WaitingOnUser)),
+        NativeChildStatus::Settled
+        | NativeChildStatus::Failed
+        | NativeChildStatus::FailedTransient
+        | NativeChildStatus::Interrupted
+            if !latest.pending_work =>
+        {
+            latest
+                .finished_turn
+                .clone()
+                .zip(latest.outcome)
+                .map(|(turn, outcome)| {
+                    (
+                        turn,
+                        crate::child_outcome_notifications::settled_outcome(outcome),
+                    )
+                })
+        }
+        _ => None,
+    };
     let failure = failure_reason(status, &latest);
     let (latest_result, latest_result_truncated) = latest.text.map_or((None, false), |text| {
         let (text, truncated) = bounded(&text, MAX_DELEGATION_RESULT_PREVIEW_BYTES);
         (Some(text), truncated)
     });
-    NativeChildSummary {
+    let summary = NativeChildSummary {
         session_id: child.id,
         title: child.title().map(|title| bounded(title, 256).0),
         status,
@@ -2136,7 +2216,8 @@ pub async fn summarize(state: &ServerState, child: &SessionSummary) -> NativeChi
         failure,
         pending,
         issue,
-    }
+    };
+    (summary, outcome)
 }
 
 /// Interrupt children delegated with `cancel_with_turn` by `turn_id` of `parent`.

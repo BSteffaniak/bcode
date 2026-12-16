@@ -77,7 +77,13 @@ Producers:
 
 `harness.wait` keeps its contract. Because notifications arrive at round
 boundaries, a coordinator can work between waits and still see outcomes
-promptly.
+promptly. A child outcome that a `harness.wait` or `harness.result` answer
+returns to the parent is not reported again: its notification is not
+delivered, or, when it is already pending, it is cancelled before any turn
+activates it. Outcomes the parent has not seen are delivered as before. The
+host keeps which outcomes a parent observed in daemon memory; see
+[native delegation](native-delegation.md#outcome-notifications) for why that is
+enough across restarts.
 
 This replaces the earlier position that no inter-session report protocol or
 automatic wakeup is required. Worker progress reports are still not

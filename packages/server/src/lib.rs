@@ -390,6 +390,9 @@ pub struct ServerState {
     disk_space: disk_space::DiskSpace,
     /// Per-session serialization of outcome ledger changes (see [`outcome_ledger`]).
     outcome_ledgers: outcome_ledger::Ledgers,
+    /// Child outcomes parents already saw through wait or result (see
+    /// [`child_outcome_notifications`]).
+    observed_child_outcomes: child_outcome_notifications::ObservedOutcomes,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
     // never durable execution/session state and are never cleared by frontend disconnect.
     managed_auth_handoffs: Mutex<BTreeMap<u64, String>>,
@@ -1717,6 +1720,7 @@ impl ServerState {
             delegation_queues: delegation_queue::Queues::default(),
             disk_space: disk_space::DiskSpace::default(),
             outcome_ledgers: outcome_ledger::Ledgers::default(),
+            observed_child_outcomes: child_outcome_notifications::ObservedOutcomes::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
             storage_worker: storage_maintenance_worker::StorageMaintenanceWorker::default(),

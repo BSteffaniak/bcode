@@ -76,6 +76,9 @@ pub enum Delivery {
     FollowUp,
     /// A notification with the same producer and key was already accepted.
     AlreadyDelivered,
+    /// Not delivered, or withdrawn before activation, because the target already saw what it
+    /// reports (a child outcome returned by `harness.wait` or `harness.result`).
+    Observed,
 }
 
 /// The submission identity of a notification from `producer` with `key`.
@@ -140,6 +143,59 @@ async fn recorded(
         }
     }
     Ok(false)
+}
+
+/// Withdraw a pending notification from `producer` with `key`, including the follow-up that
+/// replaced stranded steering, because `target` already saw what it reports. Cancellation is
+/// durable, and a cancelled notification still counts as delivered, so neither recovery nor a
+/// later daemon delivers it again. An activated notification is left alone.
+///
+/// Returns whether a pending notification was cancelled.
+///
+/// # Errors
+/// Returns a bounded reason when the submission store cannot be read or cancellation fails.
+pub async fn withdraw(
+    state: &ServerState,
+    target: SessionId,
+    producer: &str,
+    key: &str,
+) -> Result<bool, String> {
+    let id = submission_id(producer, key);
+    let mut withdrawn = false;
+    for candidate in [id.clone(), follow_up_id(&id)] {
+        let pending = |record: Option<&SubmissionRecord>| {
+            record.is_some_and(|record| {
+                matches!(
+                    record.status,
+                    bcode_session_models::SubmissionStatus::Pending
+                )
+            })
+        };
+        let read = |candidate: SubmissionId| async move {
+            state
+                .sessions
+                .submission(target, candidate)
+                .await
+                .map_err(|_| "notification submissions could not be read")
+        };
+        if !pending(read(candidate.clone()).await?.as_ref()) {
+            continue;
+        }
+        // Activation holds the admission lock, so a notification still pending under it is
+        // cancelled before any turn sees it.
+        let lock = super::turn_admission_lock(state, target).await;
+        let guard = lock.lock().await;
+        if pending(read(candidate.clone()).await?.as_ref()) {
+            state
+                .sessions
+                .cancel_submission(target, candidate)
+                .await
+                .map_err(|_| "the notification could not be withdrawn")?;
+            withdrawn = true;
+        }
+        drop(guard);
+    }
+    Ok(withdrawn)
 }
 
 /// Deliver `notification` to `target`: steer its active turn when it accepts steering,

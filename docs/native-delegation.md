@@ -205,8 +205,7 @@ reconcilable creation and admission failures with the identical request.
 When a delegated child's turn settles, fails, is interrupted, or starts waiting on the user, the
 parent receives a [session notification](orchestration-runtime.md#1-session-notifications), so a
 coordinator learns about finished lanes while it integrates or reviews instead of only inside
-`harness.wait`. `harness.wait` keeps its contract; a child that a wait returns is also reported
-by a notification.
+`harness.wait`. `harness.wait` keeps its contract.
 
 * **Detection and authority are host-owned.** After a child's settlement is persisted, and when
   a child's turn registers a permission request or question routed to the parent, the host reads
@@ -225,6 +224,19 @@ by a notification.
   recovered or handed-off settlement is not reported twice. Waiting on the user is reported once
   per child turn, at its first routed request. A settled child that already has more input
   pending is not reported; its next turn is.
+* **Not after a wait or result.** An outcome the parent already saw in a `harness.wait` or
+  `harness.result` answer is not reported again. When either answer reports a settled, failed or
+  interrupted turn, or a turn waiting on the user, the host records that child, turn and outcome
+  (the notification's key) as observed by the parent, then cancels the matching notification if
+  it is still pending, including the follow-up that replaced stranded steering. A notification
+  produced afterwards for an observed outcome is not delivered, and one whose delivery raced with
+  the observation is cancelled right after it is accepted. Activation and cancellation both hold
+  the session's turn admission lock, so a notification is cancelled before a turn sees it or not
+  at all. Observations are daemon memory (bounded to the most recent 4096): a notification is
+  produced only by the daemon that persisted the settlement, right after persisting it, and a
+  restarted daemon does not produce it again; a notification delivered before the observation is
+  a durable submission whose cancellation is durable, and a cancelled notification still counts as
+  delivered. A prompt that a restarted daemon routes again may be reported once more.
 * **Opt-out.** `notify_parent: false` is retained in the delegation intent. Only the opt-out is
   stored, and a child that records one requires the read-incompatible storage feature
   `delegation_notify_opt_out`, because earlier builds reject the field.
