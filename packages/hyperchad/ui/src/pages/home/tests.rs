@@ -701,6 +701,7 @@ fn markdown_messages_use_hyperchad_markdown_with_highlighting_and_xss_protection
         text: "# Heading\n\n```rust\nfn main() {}\n```\n\n<script>alert('unsafe')</script>\n\n[unsafe link](javascript:alert(2))\n\n[safe link](https://example.com)"
             .to_owned(),
         display_label: None,
+        attributed_producer: None,
         activity: None,
             submission_status: None,
             submission_context: None,
@@ -858,6 +859,7 @@ fn plain_text_messages_do_not_parse_markdown() {
     let message = ChatMessageView {
         text: "**literal**".to_owned(),
         display_label: None,
+        attributed_producer: None,
         activity: None,
         submission_status: None,
         submission_context: None,

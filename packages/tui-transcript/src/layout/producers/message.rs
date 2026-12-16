@@ -4,7 +4,7 @@
 //!
 //! | Item kind | Producer | Heading | Body |
 //! |---|---|---|---|
-//! | `UserMessage` | [`UserMessageProducer`] | `You` (speaker chrome) | Markdown or text |
+//! | `UserMessage` | [`UserMessageProducer`] | `You`, `Bcode · <label>` when a producer submitted it (speaker chrome) | Markdown or text |
 //! | `AssistantMessage` | [`AssistantMessageProducer`] | author, `…` while streaming (speaker chrome) | streaming Markdown |
 //! | `ReasoningMessage`, `ReasoningActivity` | [`ReasoningProducer`] | `Reasoning`, status title | Markdown, availability note |
 //! | `SystemMessage` | [`SystemMessageProducer`] | `System`, `Plugin · <label>` | Markdown or muted text |
@@ -97,6 +97,12 @@ pub const MIN_MARKER_BODY_CELLS: u64 = 4;
 
 /// Marker glyphs when the theme sets none.
 pub const DEFAULT_USER_MARKER: &str = "›";
+
+/// Speaker of the user's own messages.
+const USER_SPEAKER: &str = "You";
+
+/// Speaker of user-role messages a host or plugin producer submitted.
+const PRODUCER_SPEAKER: &str = "Bcode";
 /// See [`DEFAULT_USER_MARKER`].
 pub const DEFAULT_ASSISTANT_MARKER: &str = "•";
 
@@ -465,6 +471,20 @@ fn labeled(role: &str, label: Option<&str>) -> String {
     label.map_or_else(|| role.to_owned(), |label| format!("{role} · {label}"))
 }
 
+/// The speaker heading of a user-role message: `You` for the user's own messages, `Bcode` for
+/// messages a host or plugin producer submitted on the user's role (a label that already names
+/// Bcode, such as `Bcode CLI`, stands alone).
+fn user_message_title(message: &ChatMessageView) -> String {
+    let label = message.display_label.as_deref();
+    if message.attributed_producer.is_none() {
+        return labeled(USER_SPEAKER, label);
+    }
+    match label {
+        Some(label) if label.starts_with(PRODUCER_SPEAKER) => label.to_owned(),
+        label => labeled(PRODUCER_SPEAKER, label),
+    }
+}
+
 const fn reasoning_title(
     status: bcode_session_models::ReasoningActivityStatus,
     streaming: bool,
@@ -523,9 +543,13 @@ fn describe<'a>(
     let detail_body = state(theme, "transcript.detail.body", styles.muted);
     let message = match &item.kind {
         TranscriptViewItemKind::UserMessage { message } => Message {
-            title: labeled("You", message.display_label.as_deref()),
-            title_style: state(theme, "transcript.user.label", focused)
-                .add_modifier(Modifier::BOLD),
+            title: user_message_title(message),
+            title_style: if message.attributed_producer.is_some() {
+                state(theme, "transcript.system.label", styles.muted)
+            } else {
+                state(theme, "transcript.user.label", focused)
+            }
+            .add_modifier(Modifier::BOLD),
             body: chat_body(message, Cow::Borrowed(message.text.as_str())),
             body_style: Style::new(),
             speaker: true,

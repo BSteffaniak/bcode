@@ -1448,6 +1448,10 @@ pub struct ChatMessageView {
     pub text: String,
     /// Optional renderer-neutral role/display label suffix.
     pub display_label: Option<String>,
+    /// Producer a user-role message is attributed to when a host or plugin producer, not the
+    /// user, submitted it; absent for the user's own messages and other roles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributed_producer: Option<String>,
     /// Message format hint.
     pub format: TextFormat,
 }
@@ -1459,6 +1463,7 @@ impl ChatMessageView {
         Self {
             text: text.into(),
             display_label: None,
+            attributed_producer: None,
             activity: None,
             submission_status: None,
             submission_context: None,
@@ -1472,6 +1477,7 @@ impl ChatMessageView {
         Self {
             text: text.into(),
             display_label: None,
+            attributed_producer: None,
             activity: None,
             submission_status: None,
             submission_context: None,

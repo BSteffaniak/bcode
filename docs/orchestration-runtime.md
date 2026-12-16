@@ -45,6 +45,12 @@ Delivery:
 * Notifications are user-role messages framed as automatic messages from
   Bcode, attributed by `TurnOrigin` to the producer. They never use the system
   role, which providers hoist into the cached system prefix.
+* Frontends present any submission that carries a `TurnOrigin` as the
+  producer's, not the user's: the shared session view marks it with
+  `attributed_producer`, and the TUI titles it `Bcode · <display label>`
+  (for example `Bcode · Work queue update · Steering pending`, then
+  `Bcode · Work queue update` once activated). Such submissions do not enter the
+  composer's live input history or replace the user's status line.
 * Each notification has an idempotency key derived from the producer and the
   outcome it reports (for example child session and turn), so recovery and
   daemon handoff never deliver one outcome twice.

@@ -839,11 +839,16 @@ pub fn inspect_chat(
         activity,
         text,
         display_label,
+        attributed_producer,
         format: _,
     } = value;
     let mut walker = Walker::new(limits, 4)?;
     walker.text(text, 2)?;
     walker.optional_text(display_label.as_ref(), 2)?;
+    // Absent attribution adds no node, so unattributed messages keep their accounting.
+    if let Some(producer) = attributed_producer {
+        walker.text(producer, 3)?;
+    }
     if let Some(context) = submission_context {
         let bcode_session_models::SubmissionContextObservation {
             issue: _,

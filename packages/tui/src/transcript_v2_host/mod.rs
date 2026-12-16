@@ -67,6 +67,9 @@ pub mod test_fixtures;
 #[cfg(test)]
 mod scrollbar_tests;
 
+#[cfg(test)]
+mod submission_tests;
+
 use bcode_session_models::SessionId;
 use bcode_tui_transcript::engine::{HostRequest, TranscriptEngine};
 use bcode_tui_transcript::focus::ChatFocus;

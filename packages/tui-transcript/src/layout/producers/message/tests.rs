@@ -678,3 +678,42 @@ fn l8_mermaid_placeholders_reserve_rows_as_rendered_fragments() {
         "Mermaid stays highlighted source without the option"
     );
 }
+
+fn attributed(text: &str, label: Option<&str>) -> TranscriptViewItem {
+    let mut message = ChatMessageView::markdown(text);
+    message.display_label = label.map(str::to_owned);
+    message.attributed_producer = Some("bcode.harness".to_owned());
+    view_item(TranscriptViewItemKind::UserMessage { message }, false)
+}
+
+#[test]
+fn producer_submitted_user_messages_are_titled_as_bcode_not_you() {
+    let rendered = render(
+        &attributed("queued task started", Some("Work queue update")),
+        40,
+    );
+    assert_eq!(
+        trimmed(&rendered.rows),
+        vec!["Bcode · Work queue update", "  queued task started", ""]
+    );
+    assert_eq!(
+        trimmed(&render(&attributed("body", None), 40).rows)[0],
+        "Bcode"
+    );
+    // A label that already names Bcode is not prefixed twice.
+    assert_eq!(
+        trimmed(&render(&attributed("body", Some("Bcode CLI")), 40).rows)[0],
+        "Bcode CLI"
+    );
+    // The heading stays inside a narrow width rather than overflowing it.
+    let narrow = render(&attributed("body", Some("Work queue update · 界面")), 8);
+    assert_geometry_inside(&narrow);
+    assert!(
+        narrow
+            .rows
+            .iter()
+            .all(|row| bmux_tui::text_width::display_width(row) <= 8),
+        "{:?}",
+        narrow.rows
+    );
+}

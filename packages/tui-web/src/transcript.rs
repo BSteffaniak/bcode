@@ -701,6 +701,7 @@ fn pending_row(identity: &str, text: &str) -> LocalRow {
                     activity: None,
                     text: text.to_owned(),
                     display_label: Some(PENDING_LABEL.to_owned()),
+                    attributed_producer: None,
                     format: TextFormat::Markdown,
                 },
             },

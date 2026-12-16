@@ -49,6 +49,7 @@ fn event(session: SessionId, sequence: u64, text: &str) -> SessionEvent {
 fn message(text: &str, label: Option<&str>) -> ChatMessageView {
     ChatMessageView {
         display_label: label.map(str::to_owned),
+        attributed_producer: None,
         format: TextFormat::PlainText,
         ..ChatMessageView::markdown(text)
     }

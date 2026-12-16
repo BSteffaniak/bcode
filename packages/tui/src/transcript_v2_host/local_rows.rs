@@ -74,6 +74,7 @@ fn message(text: &str, format: TextFormat, display_label: Option<String>) -> Cha
         activity: None,
         text: text.to_owned(),
         display_label,
+        attributed_producer: None,
         format,
     }
 }

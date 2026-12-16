@@ -1024,7 +1024,53 @@ type StagedToolItem = (
     Option<usize>,
 );
 
-type SubmissionViewFields<'a> = (&'a str, &'a str, Option<&'a str>, Option<&'a str>);
+type SubmissionViewFields<'a> = (
+    &'a str,
+    &'a str,
+    Option<String>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+/// Lifecycle label of a submission waiting for activation with `placement`.
+const fn pending_submission_label(
+    placement: bcode_session_models::SubmissionPlacement,
+) -> &'static str {
+    match placement {
+        bcode_session_models::SubmissionPlacement::Steer => "Steering pending",
+        bcode_session_models::SubmissionPlacement::FollowUp => "Follow-up pending",
+    }
+}
+
+/// Display label of a submission item: its origin's label, followed by any lifecycle `state`.
+fn submission_label(
+    admission: &bcode_session_models::TurnAdmissionMetadata,
+    state: Option<&str>,
+) -> Option<String> {
+    let origin = admission
+        .origin
+        .as_ref()
+        .and_then(|origin| origin.display_label.as_deref());
+    match (origin, state) {
+        (Some(origin), Some(state)) => Some(format!("{origin} · {state}")),
+        (origin, state) => origin.or(state).map(str::to_owned),
+    }
+}
+
+/// Producer a user-role submission is attributed to instead of the user.
+///
+/// A submission whose admission names a turn origin was made by that producer (a host
+/// notification, an observer follow-up, a workflow or delegated turn, a CLI producer) rather than
+/// typed by the user into an interactive composer; one without an origin is the user's own.
+#[must_use]
+pub fn attributed_producer(
+    admission: &bcode_session_models::TurnAdmissionMetadata,
+) -> Option<&str> {
+    admission
+        .origin
+        .as_ref()
+        .map(|origin| origin.producer.as_str())
+}
 
 fn submission_view_fields(
     event: &SessionEvent,
@@ -1037,11 +1083,12 @@ fn submission_view_fields(
         SessionEventKind::SubmissionAccepted { submission } => Ok((
             &submission.id.0,
             submission.text.as_str(),
-            Some(match submission.requested_placement {
-                bcode_session_models::SubmissionPlacement::Steer => "Steering pending",
-                bcode_session_models::SubmissionPlacement::FollowUp => "Follow-up pending",
-            }),
+            submission_label(
+                &submission.admission,
+                Some(pending_submission_label(submission.requested_placement)),
+            ),
             None,
+            attributed_producer(&submission.admission),
         )),
         SessionEventKind::SubmissionActivated {
             submission_id,
@@ -1052,11 +1099,9 @@ fn submission_view_fields(
         } => Ok((
             &submission_id.0,
             text.as_str(),
-            admission
-                .origin
-                .as_ref()
-                .and_then(|origin| origin.display_label.as_deref()),
+            submission_label(admission, None),
             Some(turn_id.0.as_str()),
+            attributed_producer(admission),
         )),
         _ => Err(ObservationRetentionExceeded),
     }
@@ -7283,7 +7328,7 @@ impl SessionView {
             ObservationRetentionExceeded, ObservationRetentionUsage,
         };
         let mut next = *retained;
-        let (submission_id, text, label, turn_id) = submission_view_fields(event)?;
+        let (submission_id, text, label, turn_id, producer) = submission_view_fields(event)?;
         let id = format_observation_text(
             format_args!("submission:{submission_id}"),
             &mut next,
@@ -7314,7 +7359,10 @@ impl SessionView {
         }
         let text = next.try_clone_string(text, 7, limits)?;
         let display_label = label
-            .map(|label| next.try_clone_string(label, 7, limits))
+            .map(|label| next.try_clone_string(&label, 7, limits))
+            .transpose()?;
+        let attributed_producer = producer
+            .map(|producer| next.try_clone_string(producer, 7, limits))
             .transpose()?;
         let status = stage_submission_status(turn_id, event.sequence, &mut next, limits)?;
         next.try_add(
@@ -7349,6 +7397,7 @@ impl SessionView {
         }
         let mut message = ChatMessageView::markdown(text);
         message.display_label = display_label;
+        message.attributed_producer = attributed_producer;
         message.submission_status = Some(status);
         let id = TranscriptViewItemId::new(id);
         let item = TranscriptViewItem {
@@ -8364,6 +8413,9 @@ impl SessionView {
             .as_ref()
             .and_then(|origin| origin.display_label.as_ref())
             .map(|text| next.try_clone_string(text, 7, limits))
+            .transpose()?;
+        message.attributed_producer = attributed_producer(admission)
+            .map(|producer| next.try_clone_string(producer, 7, limits))
             .transpose()?;
         item.kind = TranscriptViewItemKind::UserMessage { message };
         let agent = admission
@@ -10938,15 +10990,12 @@ impl SessionView {
                     let mut message = ChatMessageView::markdown(submission.text.clone());
                     message.submission_status =
                         Some(bcode_session_models::SubmissionStatus::Pending);
-                    message.display_label = Some(
-                        match submission.requested_placement {
-                            bcode_session_models::SubmissionPlacement::Steer => "Steering pending",
-                            bcode_session_models::SubmissionPlacement::FollowUp => {
-                                "Follow-up pending"
-                            }
-                        }
-                        .to_owned(),
+                    message.display_label = submission_label(
+                        &submission.admission,
+                        Some(pending_submission_label(submission.requested_placement)),
                     );
+                    message.attributed_producer =
+                        attributed_producer(&submission.admission).map(str::to_owned);
                     self.push_item(
                         id,
                         event.sequence,
@@ -10981,10 +11030,8 @@ impl SessionView {
                         turn_id: turn_id.clone(),
                         conversation_sequence: event.sequence,
                     });
-                message.display_label = admission
-                    .origin
-                    .as_ref()
-                    .and_then(|origin| origin.display_label.clone());
+                message.display_label = submission_label(admission, None);
+                message.attributed_producer = attributed_producer(admission).map(str::to_owned);
                 self.push_item(
                     id,
                     event.sequence,
@@ -11070,6 +11117,9 @@ impl SessionView {
                     |activity| ChatMessageView::plain(activity.fallback.clone()),
                 );
                 message.display_label = display_label;
+                if activity.is_none() {
+                    message.attributed_producer = attributed_producer(admission).map(str::to_owned);
+                }
                 message.activity = activity.zip(admission.execution.correlation.as_ref()).map(
                     |(presentation, execution)| {
                         Box::new(bcode_session_view_models::ActivityMessageView {
@@ -11847,6 +11897,7 @@ impl SessionView {
                     Some("json") => ChatMessageView {
                         text: text.clone(),
                         display_label: None,
+                        attributed_producer: None,
                         activity: None,
                         submission_status: None,
                         submission_context: None,
@@ -16910,24 +16961,22 @@ impl SessionView {
             .into_iter()
             .chain(record.context_observation.clone())
             .max_by_key(|observation| observation.event_sequence);
+        let admission = &record.submission.admission;
         message.display_label = match record.status {
-            bcode_session_models::SubmissionStatus::Pending => Some(
-                match record.submission.requested_placement {
-                    bcode_session_models::SubmissionPlacement::Steer => "Steering pending",
-                    bcode_session_models::SubmissionPlacement::FollowUp => "Follow-up pending",
-                }
-                .to_owned(),
+            bcode_session_models::SubmissionStatus::Pending => submission_label(
+                admission,
+                Some(pending_submission_label(
+                    record.submission.requested_placement,
+                )),
             ),
-            bcode_session_models::SubmissionStatus::Activated { .. } => record
-                .submission
-                .admission
-                .origin
-                .as_ref()
-                .and_then(|origin| origin.display_label.clone()),
+            bcode_session_models::SubmissionStatus::Activated { .. } => {
+                submission_label(admission, None)
+            }
             bcode_session_models::SubmissionStatus::Cancelled { .. } => {
                 Some("Cancelled before activation".to_owned())
             }
         };
+        message.attributed_producer = attributed_producer(admission).map(str::to_owned);
         if matches!(
             record.status,
             bcode_session_models::SubmissionStatus::Pending
@@ -18294,6 +18343,7 @@ impl StreamingMessageKind {
         let message = ChatMessageView {
             text,
             display_label: None,
+            attributed_producer: None,
             activity: None,
             submission_status: None,
             submission_context: None,
@@ -20164,6 +20214,180 @@ mod tests {
                 .as_ref()
                 .and_then(|usage| usage.total_tokens),
             Some(15)
+        );
+    }
+
+    fn submission_message(view: &SessionView, id: &str) -> ChatMessageView {
+        let id = TranscriptViewItemId::new(format!("submission:{id}"));
+        view.snapshot()
+            .transcript
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                TranscriptViewItemKind::UserMessage { message } if item.id == id => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+            .expect("submission item")
+    }
+
+    fn steering_submission(
+        id: &str,
+        origin: Option<bcode_session_models::TurnOrigin>,
+    ) -> bcode_session_models::PromptSubmission {
+        bcode_session_models::PromptSubmission {
+            execution_descriptor: None,
+            id: bcode_session_models::SubmissionId(id.to_owned()),
+            client_id: bcode_session_models::ClientId::new(),
+            text: format!("{id} text"),
+            admission: bcode_session_models::TurnAdmissionMetadata {
+                origin,
+                ..bcode_session_models::TurnAdmissionMetadata::default()
+            },
+            requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+            target: bcode_session_models::SubmissionTarget::Steering {
+                turn_id: bcode_session_models::TurnId("turn".to_owned()),
+            },
+        }
+    }
+
+    fn queue_notification() -> bcode_session_models::PromptSubmission {
+        steering_submission(
+            "notification:1",
+            Some(bcode_session_models::TurnOrigin {
+                producer: "bcode.harness".to_owned(),
+                correlation_id: Some("queue:1".to_owned()),
+                display_label: Some("Work queue update".to_owned()),
+            }),
+        )
+    }
+
+    fn accepted_submission(
+        session_id: SessionId,
+        sequence: u64,
+        submission: &bcode_session_models::PromptSubmission,
+    ) -> SessionEvent {
+        event(
+            session_id,
+            sequence,
+            SessionEventKind::SubmissionAccepted {
+                submission: submission.clone(),
+            },
+        )
+    }
+
+    fn activated_submission(
+        session_id: SessionId,
+        sequence: u64,
+        submission: &bcode_session_models::PromptSubmission,
+    ) -> SessionEvent {
+        event(
+            session_id,
+            sequence,
+            SessionEventKind::SubmissionActivated {
+                submission_id: submission.id.clone(),
+                turn_id: bcode_session_models::TurnId("turn".to_owned()),
+                client_id: submission.client_id,
+                text: submission.text.clone(),
+                admission: submission.admission.clone(),
+            },
+        )
+    }
+
+    /// A host notification steered into the active turn is attributed to its producer while
+    /// pending and after activation, on the ordinary and bounded projection paths; the user's
+    /// own steering stays unattributed.
+    #[test]
+    fn producer_submissions_stay_attributed_from_acceptance_through_activation() {
+        use bcode_session_view_models::retention::{
+            ObservationRetentionLimits, ObservationRetentionUsage,
+        };
+        let session_id = SessionId::new();
+        let notification = queue_notification();
+        let user = steering_submission("user", None);
+        let limits = ObservationRetentionLimits {
+            scalar_capacity_bytes: 1 << 20,
+            collection_entries: 1 << 12,
+            value_nodes: 1 << 12,
+            depth: 64,
+            copies: 4,
+        };
+        let mut ordinary = SessionView::new();
+        let mut bounded = SessionView::new();
+        let mut retained = ObservationRetentionUsage::default();
+        let mut apply = |events: [SessionEvent; 2]| {
+            for event in &events {
+                ordinary.apply_event(event);
+                bounded
+                    .apply_event_bounded(event, &mut retained, limits)
+                    .expect("bounded projection admits the submission");
+            }
+            [ordinary.clone(), bounded.clone()]
+        };
+        for view in apply([
+            accepted_submission(session_id, 1, &notification),
+            accepted_submission(session_id, 2, &user),
+        ]) {
+            let pending = submission_message(&view, "notification:1");
+            assert_eq!(
+                pending.attributed_producer.as_deref(),
+                Some("bcode.harness")
+            );
+            assert_eq!(
+                pending.display_label.as_deref(),
+                Some("Work queue update · Steering pending")
+            );
+            let own = submission_message(&view, "user");
+            assert_eq!(own.attributed_producer, None);
+            assert_eq!(own.display_label.as_deref(), Some("Steering pending"));
+        }
+        for view in apply([
+            activated_submission(session_id, 3, &notification),
+            activated_submission(session_id, 4, &user),
+        ]) {
+            let active = submission_message(&view, "notification:1");
+            assert_eq!(active.attributed_producer.as_deref(), Some("bcode.harness"));
+            assert_eq!(active.display_label.as_deref(), Some("Work queue update"));
+            let own = submission_message(&view, "user");
+            assert_eq!(own.attributed_producer, None);
+            assert_eq!(own.display_label, None);
+        }
+    }
+
+    /// Bounded submission-record hydration attributes a producer submission like the event
+    /// projection does, pending and activated.
+    #[test]
+    fn hydrated_producer_submissions_match_the_event_projection() {
+        use bcode_session_models::{SubmissionReceipt, SubmissionRecord, SubmissionStatus};
+        let session_id = SessionId::new();
+        let notification = queue_notification();
+        let record = |status| SubmissionRecord {
+            recovery_authorization: None,
+            context_observation: None,
+            receipt: SubmissionReceipt {
+                submission_id: notification.id.clone(),
+                accepted_event_sequence: 1,
+            },
+            submission: notification.clone(),
+            status,
+        };
+        let mut projected = SessionView::new();
+        let mut hydrated = SessionView::new();
+        projected.apply_event(&accepted_submission(session_id, 1, &notification));
+        hydrated.apply_submission_record(&record(SubmissionStatus::Pending));
+        assert_eq!(
+            submission_message(&hydrated, "notification:1"),
+            submission_message(&projected, "notification:1")
+        );
+        projected.apply_event(&activated_submission(session_id, 3, &notification));
+        hydrated.apply_submission_record(&record(SubmissionStatus::Activated {
+            turn_id: bcode_session_models::TurnId("turn".to_owned()),
+            conversation_sequence: 3,
+        }));
+        assert_eq!(
+            submission_message(&hydrated, "notification:1"),
+            submission_message(&projected, "notification:1")
         );
     }
 
