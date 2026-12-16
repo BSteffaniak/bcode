@@ -88,6 +88,16 @@ impl ExtensionProjection for EventLog {
             Ok(())
         })
     }
+
+    fn reset<'a>(
+        &'a self,
+        db: &'a dyn Database,
+    ) -> std::pin::Pin<Box<dyn Future<Output = SessionDbResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            db.delete(TABLE).execute(db).await?;
+            Ok(())
+        })
+    }
 }
 
 async fn session_with_messages(root: &std::path::Path, count: usize) -> SessionId {
@@ -174,6 +184,7 @@ async fn a_non_additive_schema_step_is_refused_and_nothing_is_applied() {
     let applied = db
         .database()
         .select("__bcode_session_schema_steps")
+        .where_eq("feature_id", "test.extension")
         .execute(db.database())
         .await
         .unwrap();

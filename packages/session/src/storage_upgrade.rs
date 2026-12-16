@@ -81,7 +81,7 @@ pub struct SchemaStep {
 }
 
 /// Every schema step this build maintains, in application order.
-pub const SCHEMA_STEPS: &[SchemaStep] = &[];
+pub const SCHEMA_STEPS: &[SchemaStep] = &[crate::db_user_input_history::SCHEMA_STEP];
 
 /// A projection added after writer epoch 31, maintained by the builds that know it.
 ///
@@ -101,10 +101,19 @@ pub trait ExtensionProjection: Send + Sync {
         db: &'a dyn Database,
         event: &'a SessionEvent,
     ) -> std::pin::Pin<Box<dyn Future<Output = SessionDbResult<()>> + Send + 'a>>;
+    /// Remove every row it projected, in the transaction that rebuilds it.
+    ///
+    /// # Errors
+    /// Database failures.
+    fn reset<'a>(
+        &'a self,
+        db: &'a dyn Database,
+    ) -> std::pin::Pin<Box<dyn Future<Output = SessionDbResult<()>> + Send + 'a>>;
 }
 
 /// Every extension projection this build maintains.
-pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] = &[];
+pub static EXTENSION_PROJECTIONS: &[&dyn ExtensionProjection] =
+    &[&crate::db_user_input_history::UserInputHistory];
 
 /// Apply the schema steps the session lacks, in one transaction.
 ///
@@ -116,41 +125,12 @@ pub async fn apply_schema_steps(db: &dyn Database, steps: &[SchemaStep]) -> Sess
     if steps.is_empty() {
         return Ok(0);
     }
-    let applied = db
-        .select(SCHEMA_STEP_TABLE)
-        .columns(&["step_id"])
-        .execute(db)
-        .await?
-        .iter()
-        .map(|row| required_string(row, "step_id"))
-        .collect::<SessionDbResult<BTreeSet<_>>>()?;
-    let missing = steps
-        .iter()
-        .filter(|step| !applied.contains(step.id))
-        .collect::<Vec<_>>();
+    let missing = missing_steps(db, steps).await?;
     if missing.is_empty() {
         return Ok(0);
     }
     let tx = db.begin_transaction().await?;
-    let result = async {
-        for step in &missing {
-            let operation = (step.operation)();
-            operation.validate(step.id)?;
-            operation.execute(&*tx).await?;
-            tx.insert(SCHEMA_STEP_TABLE)
-                .value("step_id", step.id)
-                .value("feature_id", step.feature)
-                .value(
-                    "applied_at_ms",
-                    seq_to_value(bcode_session_models::current_unix_timestamp_ms()),
-                )
-                .execute(&*tx)
-                .await?;
-        }
-        Ok::<_, SessionDbError>(())
-    }
-    .await;
-    match result {
+    match apply_steps(&*tx, &missing).await {
         Ok(()) => {
             tx.commit().await?;
             Ok(missing.len())
@@ -162,9 +142,66 @@ pub async fn apply_schema_steps(db: &dyn Database, steps: &[SchemaStep]) -> Sess
     }
 }
 
+async fn apply_steps(db: &dyn Database, steps: &[&SchemaStep]) -> SessionDbResult<()> {
+    for step in steps {
+        let operation = (step.operation)();
+        operation.validate(step.id)?;
+        operation.execute(db).await?;
+        db.insert(SCHEMA_STEP_TABLE)
+            .value("step_id", step.id)
+            .value("feature_id", step.feature)
+            .value(
+                "applied_at_ms",
+                seq_to_value(bcode_session_models::current_unix_timestamp_ms()),
+            )
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn missing_steps<'a>(
+    db: &dyn Database,
+    steps: &'a [SchemaStep],
+) -> SessionDbResult<Vec<&'a SchemaStep>> {
+    let applied = db
+        .select(SCHEMA_STEP_TABLE)
+        .columns(&["step_id"])
+        .execute(db)
+        .await?
+        .iter()
+        .map(|row| required_string(row, "step_id"))
+        .collect::<SessionDbResult<BTreeSet<_>>>()?;
+    Ok(steps
+        .iter()
+        .filter(|step| !applied.contains(step.id))
+        .collect())
+}
+
+/// Rebuild every extension projection from empty inside a caller's rebuild transaction.
+///
+/// Applies the missing schema steps, removes projected rows and checkpoints each projection
+/// before the first event, so the rebuild's replay projects every event through
+/// [`project_extension_projections`].
+///
+/// # Errors
+/// A non-additive schema step or database failures; the caller's transaction then rolls back.
+pub(crate) async fn reset_extension_projections_within(
+    db: &dyn Database,
+    steps: &[SchemaStep],
+    projections: &[&dyn ExtensionProjection],
+) -> SessionDbResult<()> {
+    apply_steps(db, &missing_steps(db, steps).await?).await?;
+    for projection in projections {
+        projection.reset(db).await?;
+        set_checkpoint(db, *projection, None).await?;
+    }
+    Ok(())
+}
+
 /// A projection's checkpoint: the last event it reflects, `None` before the first event.
-struct Checkpoint {
-    last_event_seq: Option<u64>,
+pub(crate) struct Checkpoint {
+    pub(crate) last_event_seq: Option<u64>,
     version: u32,
 }
 
@@ -194,6 +231,22 @@ async fn checkpoint(db: &dyn Database, id: &str) -> SessionDbResult<Option<Check
             }
         })?,
     }))
+}
+
+/// The projection's checkpoint, when this session maintains this version of it.
+///
+/// `None` when the session has no checkpoint for it, or one of another version: the projection
+/// was never caught up here, so readers fall back to what every build maintains.
+///
+/// # Errors
+/// A malformed checkpoint row or database failures.
+pub(crate) async fn maintained_through(
+    db: &dyn Database,
+    projection: &dyn ExtensionProjection,
+) -> SessionDbResult<Option<Checkpoint>> {
+    Ok(checkpoint(db, projection.id())
+        .await?
+        .filter(|checkpoint| checkpoint.version == projection.version()))
 }
 
 async fn set_checkpoint(

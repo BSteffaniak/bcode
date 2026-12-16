@@ -69,6 +69,7 @@ pub(crate) mod db_projection_row;
 pub(crate) mod db_row;
 pub(crate) mod db_runtime_work;
 pub(crate) mod db_storage_features;
+pub(crate) mod db_user_input_history;
 pub(crate) mod db_validation;
 mod derivation;
 mod turn_continuation;
@@ -3708,19 +3709,16 @@ fn input_history_from_events(history: &[SessionEvent]) -> Vec<SessionInputHistor
     history
         .iter()
         .filter_map(|event| {
-            if let SessionEventKind::UserMessage { text, .. }
-            | SessionEventKind::SubmissionAccepted {
-                submission: bcode_session_models::PromptSubmission { text, .. },
-            } = &event.kind
-            {
-                Some(SessionInputHistoryEntry {
-                    sequence: event.sequence,
-                    timestamp_ms: event.timestamp_ms,
-                    text: text.clone(),
-                })
-            } else {
-                None
-            }
+            let text = match &event.kind {
+                // Managed deliveries join only the durable history, not this storage-free view.
+                SessionEventKind::ExternalHarnessOperation { .. } => None,
+                kind => user_input_text(kind),
+            }?;
+            Some(SessionInputHistoryEntry {
+                sequence: event.sequence,
+                timestamp_ms: event.timestamp_ms,
+                text: text.to_owned(),
+            })
         })
         .collect()
 }
@@ -3776,6 +3774,26 @@ fn managed_submission_text(kind: &SessionEventKind) -> Option<&str> {
     match &request.kind {
         ExternalHarnessRequestKind::Submit { submission, .. } => Some(&submission.text),
         _ => None,
+    }
+}
+
+/// The text of an input the user wrote themselves, for input history and `has_user_message`.
+///
+/// A submission whose admission carries a turn origin was produced for the session (a host
+/// notification, an observer follow-up, a workflow turn, a CLI producer) and is attributed to
+/// that producer, as the shared session view's `attributed_producer` does; it is not the user's
+/// input. Managed harness deliveries carry no origin and count as the user's input.
+fn user_input_text(kind: &SessionEventKind) -> Option<&str> {
+    match kind {
+        SessionEventKind::UserMessage {
+            text, admission, ..
+        } => admission.origin.is_none().then_some(text.as_str()),
+        SessionEventKind::SubmissionAccepted { submission } => submission
+            .admission
+            .origin
+            .is_none()
+            .then_some(submission.text.as_str()),
+        kind => managed_submission_text(kind),
     }
 }
 

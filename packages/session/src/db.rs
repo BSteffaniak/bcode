@@ -44,8 +44,8 @@ use crate::db_projection::{
     BASE_MATERIALIZED_PROJECTIONS, projection_checkpoint_snapshot, update_projection_checkpoint,
 };
 use crate::db_projection_row::{
-    input_history_entry_from_row, runtime_work_from_row, session_summary_from_catalog_row,
-    tool_run_from_row, transcript_item_from_row,
+    runtime_work_from_row, session_summary_from_catalog_row, tool_run_from_row,
+    transcript_item_from_row,
 };
 use crate::db_row::{
     i64_to_u64, optional_i64, optional_string, required_i64, required_non_negative_u64,
@@ -458,7 +458,7 @@ pub struct SessionDbState {
     pub reasoning_by_model_order: Vec<bcode_session_models::ModelScopeKey>,
     /// Projection-updated timestamp, when known.
     pub updated_at_ms: Option<u64>,
-    /// Whether the input-history projection has at least one user message.
+    /// Whether the user has written at least one input; producer submissions do not count.
     pub has_user_message: bool,
     /// Latest compacted-through canonical sequence, if any.
     pub latest_compaction_sequence: Option<u64>,
@@ -1361,6 +1361,8 @@ impl SessionDb {
         metrics: MetricsRegistry,
     ) -> SessionDbResult<Self> {
         let db = Self::open_existing_turso_in_root_observed(session_id, root, metrics).await?;
+        // A write open catches up the extension projections an older build left behind.
+        db.upgrade_storage_on_load().await?;
         db.validate_write_readiness().await?;
         Ok(db)
     }
@@ -1651,6 +1653,16 @@ impl SessionDb {
             crate::child_creation_observation::ChildCreationStage::StorageContract,
         );
         initialize_current_storage_contract(&**db.db).await?;
+        // A new session starts with every schema step and extension projection this build
+        // maintains, checkpointed before its first event.
+        crate::storage_upgrade::apply_schema_steps(&**db.db, crate::storage_upgrade::SCHEMA_STEPS)
+            .await?;
+        crate::storage_upgrade::catch_up_extension_projections(
+            &**db.db,
+            crate::storage_upgrade::EXTENSION_PROJECTIONS,
+            crate::storage_upgrade::CATCH_UP_PAGE_EVENTS,
+        )
+        .await?;
         drop(stage_timer);
         Ok(db)
     }
@@ -2155,7 +2167,7 @@ impl SessionDb {
                 column: "session_id".to_string(),
             }
         })?;
-        let has_user_message = self.input_message_count().await? > 0;
+        let has_user_message = crate::db_user_input_history::has_user_input(&**self.db).await?;
         let latest_compaction_sequence = self.latest_context_compaction_sequence().await?;
         let current_agent = self.latest_agent_selection().await?;
         let execution = optional_string(&row, "execution_provenance")
@@ -2306,16 +2318,6 @@ impl SessionDb {
             SessionEventKind::AgentChanged { agent_id } => Some(agent_id),
             _ => None,
         })
-    }
-
-    async fn input_message_count(&self) -> SessionDbResult<usize> {
-        Ok(self
-            .db
-            .select("input_messages")
-            .columns(&["event_seq"])
-            .execute(&**self.db)
-            .await?
-            .len())
     }
 
     async fn latest_context_compaction_sequence(&self) -> SessionDbResult<Option<u64>> {
@@ -4393,24 +4395,19 @@ impl SessionDb {
         Ok((count, summary))
     }
 
-    /// Return input history from the indexed projection table.
+    /// Return the user's own inputs, oldest first, from the input-history projections.
+    ///
+    /// Producer submissions (those whose admission carries a turn origin) are left out wherever
+    /// the user-input projection has classified them.
     ///
     /// # Errors
     ///
     /// Returns an error if the projection query fails.
     pub async fn input_history(&self) -> SessionDbResult<Vec<SessionInputHistoryEntry>> {
-        let rows = self
-            .db
-            .select("input_messages")
-            .columns(&["event_seq", "created_at_ms", "text"])
-            .sort("input_seq", SortDirection::Asc)
-            .execute(&**self.db)
-            .await?;
-
-        rows.iter().map(input_history_entry_from_row).collect()
+        crate::db_user_input_history::input_history(&**self.db).await
     }
 
-    /// Return one bounded newest-first page from the input-history projection.
+    /// Return one bounded newest-first page of the user's own inputs.
     ///
     /// # Errors
     ///
@@ -4420,17 +4417,7 @@ impl SessionDb {
         before_sequence: Option<u64>,
         limit: usize,
     ) -> SessionDbResult<Vec<SessionInputHistoryEntry>> {
-        let mut select = self
-            .db
-            .select("input_messages")
-            .columns(&["event_seq", "created_at_ms", "text"])
-            .sort("input_seq", SortDirection::Desc)
-            .limit(limit);
-        if let Some(before_sequence) = before_sequence {
-            select = select.where_lt("event_seq", seq_to_value(before_sequence));
-        }
-        let rows = select.execute(&**self.db).await?;
-        rows.iter().map(input_history_entry_from_row).collect()
+        crate::db_user_input_history::input_history_page(&**self.db, before_sequence, limit).await
     }
 
     /// Return `(created_at_ms, updated_at_ms)` from stored event activity timestamps.
@@ -6285,6 +6272,12 @@ async fn project_migration_event(
         "session.migration.projector.materialized_duration_ms",
         timer.elapsed_ms(),
     );
+    crate::storage_upgrade::project_extension_projections(
+        db,
+        crate::storage_upgrade::EXTENSION_PROJECTIONS,
+        event,
+    )
+    .await?;
     let timer = metrics.timer();
     project_migration_model_context_event(db, event, state).await?;
     metrics.record_histogram(
@@ -6398,6 +6391,13 @@ impl bcode_session_migration_target::MigrationTarget for SessionMigrationTarget<
                 .execute(self.db)
                 .await?;
         }
+        // The replay below projects every event into the extension projections too.
+        crate::storage_upgrade::reset_extension_projections_within(
+            self.db,
+            crate::storage_upgrade::SCHEMA_STEPS,
+            crate::storage_upgrade::EXTENSION_PROJECTIONS,
+        )
+        .await?;
         // Exclusive migration target only. Old materialized roots cannot be used
         // while preparing the new chronological prefix. Canonical commitments
         // are handled by migration-owned normalization, never by current reindex.
@@ -11713,6 +11713,114 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
+    async fn explicit_migration_rebuilds_user_input_history_without_producer_submissions() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let session_id = SessionId::new();
+        let db = SessionDb::open_turso_in_root(session_id, temp_dir.path())
+            .await
+            .expect("initialize session db");
+        let produced = bcode_session_models::TurnAdmissionMetadata {
+            origin: Some(bcode_session_models::TurnOrigin {
+                producer: "bcode.session_notification".to_string(),
+                correlation_id: None,
+                display_label: None,
+            }),
+            ..bcode_session_models::TurnAdmissionMetadata::default()
+        };
+        db.append_event(&event(
+            session_id,
+            0,
+            SessionEventKind::SessionCreated {
+                origin: None,
+                name: None,
+                working_directory: temp_dir.path().to_path_buf(),
+            },
+        ))
+        .await
+        .expect("append session creation");
+        for (sequence, text, admission) in [
+            (
+                1,
+                "typed",
+                bcode_session_models::TurnAdmissionMetadata::default(),
+            ),
+            (2, "Work queue update", produced),
+        ] {
+            db.append_event(&event(
+                session_id,
+                sequence,
+                SessionEventKind::UserMessage {
+                    client_id: ClientId::new(),
+                    text: text.to_string(),
+                    admission,
+                },
+            ))
+            .await
+            .expect("append input");
+        }
+        db.database()
+            .update("session_storage_contract")
+            .value(
+                "writer_epoch",
+                DatabaseValue::Int64(i64::from(LEGACY_SESSION_STORAGE_WRITER_EPOCH)),
+            )
+            .where_eq("contract_id", SESSION_STORAGE_CONTRACT_ID)
+            .execute(db.database())
+            .await
+            .expect("set legacy writer epoch");
+        drop(db);
+
+        let maintenance =
+            crate::lease::acquire_session_maintenance_guard(temp_dir.path(), session_id)
+                .expect("maintenance guard");
+        let write = crate::lease::acquire_maintenance_session_write_lock(
+            &maintenance,
+            temp_dir.path(),
+            session_id,
+        )
+        .expect("write guard");
+        let migrated =
+            SessionDb::migrate_turso_in_root(session_id, temp_dir.path(), &maintenance, &write)
+                .await
+                .expect("exclusive storage migration");
+        let texts = |entries: Vec<SessionInputHistoryEntry>| {
+            entries
+                .into_iter()
+                .map(|entry| entry.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts(migrated.input_history().await.expect("input history")),
+            ["typed"]
+        );
+        migrated
+            .append_event(&event(
+                session_id,
+                3,
+                SessionEventKind::UserMessage {
+                    client_id: ClientId::new(),
+                    text: "after migration".to_string(),
+                    admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                },
+            ))
+            .await
+            .expect("append after migration");
+        assert_eq!(
+            texts(migrated.input_history().await.expect("input history")),
+            ["typed", "after migration"]
+        );
+        assert!(
+            migrated
+                .session_state()
+                .await
+                .expect("session state")
+                .expect("session state row")
+                .has_user_message
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn mixed_version_incident_is_blocked_before_canonical_divergence() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let session_id = SessionId::new();
@@ -13812,7 +13920,14 @@ mod tests {
             db.last_event_sequence().await.expect("canonical tail"),
             Some(0)
         );
-        assert_eq!(db.input_history().await.expect("input history").len(), 1);
+        let input_rows = db
+            .database()
+            .select("input_messages")
+            .columns(&["event_seq"])
+            .execute(db.database())
+            .await
+            .expect("input rows");
+        assert_eq!(input_rows.len(), 1);
         for projection in MaterializedProjection::all() {
             assert_eq!(
                 db.materialized_projection_checkpoint(*projection)

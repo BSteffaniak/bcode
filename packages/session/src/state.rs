@@ -381,7 +381,8 @@ impl SessionState {
                 if let Some(agent_id) = &admission.execution.agent_profile {
                     self.current_agent = Some(agent_id.clone());
                 }
-                self.has_user_message = true;
+                // A producer's submission still names an untitled session; it is not the user's.
+                self.has_user_message |= admission.origin.is_none();
                 if self.summary.derived_title.is_none() {
                     self.summary.derived_title = Some(title_from_first_prompt(text));
                     if self.summary.explicit_name.is_none() {
@@ -391,7 +392,7 @@ impl SessionState {
                 }
             }
             SessionEventKind::SubmissionAccepted { submission } => {
-                self.has_user_message = true;
+                self.has_user_message |= submission.admission.origin.is_none();
                 if self.summary.derived_title.is_none() {
                     self.summary.derived_title = Some(title_from_first_prompt(&submission.text));
                     if self.summary.explicit_name.is_none() {
