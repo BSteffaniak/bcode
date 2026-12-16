@@ -911,3 +911,110 @@ fn drains_rescan_the_window_only_for_membership_changes() {
         "revisions and empty drains never rescan the window"
     );
 }
+
+fn steer(
+    history: &mut History,
+    id: &str,
+    origin: Option<&str>,
+) -> bcode_session_models::PromptSubmission {
+    let submission = bcode_session_models::PromptSubmission {
+        execution_descriptor: None,
+        id: bcode_session_models::SubmissionId(id.to_owned()),
+        client_id: ClientId::new(),
+        text: format!("{id} text"),
+        admission: TurnAdmissionMetadata {
+            origin: origin.map(|label| bcode_session_models::TurnOrigin {
+                producer: "test.producer".to_owned(),
+                correlation_id: None,
+                display_label: Some(label.to_owned()),
+            }),
+            ..TurnAdmissionMetadata::default()
+        },
+        requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+        target: bcode_session_models::SubmissionTarget::Steering {
+            turn_id: bcode_session_models::TurnId("turn".to_owned()),
+        },
+    };
+    history.push(SessionEventKind::SubmissionAccepted {
+        submission: submission.clone(),
+    });
+    submission
+}
+
+fn activate(history: &mut History, submission: &bcode_session_models::PromptSubmission) {
+    history.push(SessionEventKind::SubmissionActivated {
+        submission_id: submission.id.clone(),
+        turn_id: bcode_session_models::TurnId("turn".to_owned()),
+        client_id: submission.client_id,
+        text: submission.text.clone(),
+        admission: submission.admission.clone(),
+    });
+}
+
+fn submission_labels(view: &SessionView) -> Vec<Option<String>> {
+    items(view)
+        .iter()
+        .filter_map(|item| match &item.kind {
+            bcode_session_view_models::TranscriptViewItemKind::UserMessage { message } => {
+                Some(message.display_label.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Activating pending steering relocates its item; renderers that key layouts by item revision
+/// must learn about the new label whether the change set reports the item as moved or kept,
+/// including when several steers activate between two drains.
+#[test]
+fn steering_activation_is_reported_to_revision_keyed_renderers() {
+    let mut history = History::new(1, 5);
+    let first = steer(&mut history, "notification:a", Some("Work queue update"));
+    history.tool("between");
+    let second = steer(&mut history, "notification:b", Some("Work queue update"));
+    history.tool("after");
+    let tail = steer(&mut history, "user-steer", None);
+    let mut view = SessionView::new();
+    for event in history.range(1, history.last()) {
+        view.apply_window_event(&event);
+    }
+    let _ = view.drain_transcript_changes();
+    let previous = view.snapshot().transcript.clone();
+    let start = history.last() + 1;
+    activate(&mut history, &first);
+    activate(&mut history, &second);
+    activate(&mut history, &tail);
+    for event in history.range(start, history.last()) {
+        view.apply_window_event(&event);
+    }
+    let changes = view.drain_transcript_changes();
+    assert_patch_round_trip(&view, &previous, &changes);
+    // A renderer reuses rows of an item reported neither inserted nor revised at an unchanged
+    // revision; every activated item must therefore be reported or carry a new revision.
+    for id in ["notification:a", "notification:b", "user-steer"] {
+        let id = TranscriptViewItemId::new(format!("submission:{id}"));
+        let reported = changes.changes.iter().any(|change| match change {
+            TranscriptChange::Inserted { ids, .. } => ids.contains(&id),
+            TranscriptChange::Revised { id: revised, .. } => *revised == id,
+            _ => false,
+        });
+        let before = previous
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.revision);
+        let after = items(&view)
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.revision);
+        assert!(reported, "{id:?} activation unreported: {changes:?}");
+        assert_ne!(before, after, "{id:?} keeps its pending revision");
+    }
+    assert!(
+        submission_labels(&view)
+            .iter()
+            .all(|label| label.as_deref() != Some("Steering pending")),
+        "{:?}",
+        submission_labels(&view)
+    );
+}

@@ -7350,9 +7350,10 @@ impl SessionView {
         let mut message = ChatMessageView::markdown(text);
         message.display_label = display_label;
         message.submission_status = Some(status);
+        let id = TranscriptViewItemId::new(id);
         let item = TranscriptViewItem {
-            id: TranscriptViewItemId::new(id),
-            revision: 0,
+            revision: self.relocated_item_revision(&id),
+            id,
             sequence: (event.sequence != 0).then_some(event.sequence),
             timestamp_ms: Some(event.timestamp_ms),
             output_location: None,
@@ -10969,7 +10970,10 @@ impl SessionView {
                     || item.sequence.is_some_and(|sequence| sequence >= event.sequence))) {
                     return;
                 }
-                // Activation relocates the same logical item after preceding output.
+                // Activation relocates the same logical item after preceding output. The item
+                // keeps advancing its revision: change sets may report a relocated item as kept
+                // in place, and renderers reuse the layout of an unchanged revision.
+                let revision = self.relocated_item_revision(&id);
                 self.snapshot.transcript.items.retain(|item| item.id != id);
                 let mut message = ChatMessageView::markdown(text.clone());
                 message.submission_status =
@@ -10988,6 +10992,9 @@ impl SessionView {
                     false,
                     TranscriptViewItemKind::UserMessage { message },
                 );
+                if let Some(item) = self.snapshot.transcript.items.last_mut() {
+                    item.revision = revision;
+                }
             }
             SessionEventKind::SubmissionContextObserved {
                 submission_id,
@@ -16948,6 +16955,21 @@ impl SessionView {
                 .unwrap_or(self.snapshot.transcript.items.len());
             self.snapshot.transcript.items.insert(position, item);
         }
+    }
+
+    /// Revision for an item about to be removed and pushed again under the same identity: one
+    /// past its current revision, so the relocated item never repeats a revision renderers have
+    /// already laid out.
+    fn relocated_item_revision(
+        &self,
+        id: &TranscriptViewItemId,
+    ) -> bcode_session_view_models::ViewRevision {
+        self.snapshot
+            .transcript
+            .items
+            .iter()
+            .find(|item| item.id == *id)
+            .map_or(0, |item| item.revision.saturating_add(1))
     }
 
     fn push_item(
