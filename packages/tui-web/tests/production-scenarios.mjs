@@ -79,6 +79,19 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
         bubbles:true, cancelable:true, ...options}));
     };
     const guard = () => ({session_id:scenario.session, epoch:observed.epoch, revision:observed.revision});
+    // Artifact reads are fenced to the surface's own observation, which this
+    // verifier's independent snapshots advance whenever the session changed since
+    // the surface last refreshed (a turn keeps committing after its terminal state
+    // appears). Read from a refreshed surface, refreshing again if it was overtaken.
+    const readArtifact = async (...request) => {
+      for (let attempt = 0; ; attempt++) {
+        await mounted.refresh();
+        try { return await mounted.readArtifact(...request); }
+        catch (error) {
+          if (attempt >= 4 || !String(error).includes('stale_observation')) throw error;
+        }
+      }
+    };
     const reject = async (operation, expected = 'stale_control') => {
       const response = await (await api('/api/session-view/control', operation)).json();
       assert(response.error === expected, `${scenario.kind}: expected ${expected}, got ${JSON.stringify(response)}`);
@@ -296,13 +309,19 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       }
       if (scenario.kind === 'rich') {
         const canonicalSequence = observed.snapshot.latest_sequence;
-        const disclosure = regions.find(region => !region.disabled && region.id.startsWith('bcode-web/transcript-item:') && region.label === 'Activate transcript content'
-          && (region.text?.includes('Expand detail') || region.label?.includes('Expand detail') || region.description?.includes('details')));
+        // Transcript activations carry one generic label and no text, so tell the two
+        // apart by the fixture's order (the link line precedes the <details> block),
+        // then by behaviour: the disclosure repaints without navigating, the link
+        // navigates.
+        const activations = regions.filter(region => !region.disabled && region.id.startsWith('bcode-web/transcript-item:') && region.label === 'Activate transcript content');
+        assert(activations.length === 2, `rich output needs its link and disclosure actions: ${JSON.stringify(activations)}`);
+        const disclosure = activations.reduce((lower, region) => region.area.y > lower.area.y ? region : lower);
         assert(disclosure, 'rich disclosure missing committed action region');
         const closed = await checkpoint('disclosure-before');
         await checkpoint('disclosure-activate', {id:disclosure.id});
         const opened = await checkpoint('disclosure-after');
         assert(closed.pixel_sha256 !== opened.pixel_sha256, 'local disclosure did not change committed pixels');
+        assert(navigated.length === 0, `disclosure activation navigated: ${JSON.stringify(navigated)}`);
         assert((await snapshot()).latest_sequence === canonicalSequence, 'local disclosure mutated canonical session');
         // Code copy is the logical source of a transcript selection (V2, C34); the Rust
         // surface tests drive that gesture. Producer copy actions are covered above.
@@ -314,7 +333,7 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
       if (scenario.kind === 'artifact') {
         const item = observed.snapshot.transcript.items.find(item => item.kind?.tool?.result?.artifact?.artifact?.refs?.some(ref => ref.key === 'inline-image'));
         assert(item, 'real multi-range artifact missing');
-        const first = await mounted.readArtifact(item.id, 'inline-image', 0n, 131072);
+        const first = await readArtifact(item.id, 'inline-image', 0n, 131072);
         const metadata = JSON.parse(first.json);
         assert(metadata.total_bytes > 131072 && first.bytes.length === 131072 && metadata.finalized, 'artifact does not cross canonical range boundary');
         await snapshot();
@@ -324,18 +343,21 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
         const bytes = new Uint8Array(await response.arrayBuffer());
         assert(bytes.length === metadata.total_bytes && JSON.stringify([...bytes.slice(0,131072)]) === JSON.stringify([...first.bytes]), 'multi-range download incomplete or differs');
         downloadHash = [...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))].map(byte => byte.toString(16).padStart(2,'0')).join('');
-        const second = await mounted.readArtifact(item.id, 'inline-image', 131072n, 131072);
+        const second = await readArtifact(item.id, 'inline-image', 131072n, 131072);
         assert(JSON.stringify([...bytes.slice(131072)]) === JSON.stringify([...second.bytes]), 'complete download tail differs from canonical second range');
         const negative = await (await api(`/api/session-view/artifact/download?request=${encodeURIComponent(JSON.stringify({...request,length:64*1024*1024+1}))}`)).json();
         assert(negative.error === 'invalid_artifact_range', 'unbounded download request accepted');
         const oversized = observed.snapshot.transcript.items.find(item => item.kind?.tool?.result?.artifact?.artifact?.refs?.some(ref => ref.key === 'clean_output' && ref.byte_len > 64*1024*1024));
         assert(oversized, 'real shell producer did not retain oversized canonical clean_output');
         const oversizedRef = oversized.kind.tool.result.artifact.artifact.refs.find(ref => ref.key === 'clean_output');
+        // Guard the direct requests with a current observation: the surface reads
+        // above may have observed a newer session than this verifier last did.
+        await snapshot();
         const oversizedRequest = {...guard(),item_id:oversized.id,reference_key:'clean_output',offset:0,length:131072};
         const probe = await (await api('/api/session-view/artifact', oversizedRequest)).json();
         assert(probe.finalized && probe.total_bytes > 64*1024*1024 && probe.bytes?.length === 131072
           && probe.reference_key === 'clean_output' && probe.artifact_id === oversized.kind.tool.result.artifact.artifact.artifact_id,
-          'oversized artifact metadata/first canonical range not established');
+          `oversized artifact metadata/first canonical range not established: ${JSON.stringify({...probe, bytes:probe.bytes?.length})}`);
         overbudgetBytes = probe.total_bytes;
         assert(overbudgetBytes === oversizedRef.byte_len, 'canonical oversized reference/retained length mismatch');
         const rejectedDownload = await api(`/api/session-view/artifact/download?request=${encodeURIComponent(JSON.stringify(oversizedRequest))}`);
@@ -353,7 +375,7 @@ export async function runProductionScenarios({configuration, wasm, mountInteract
         assert(await mounted.showArtifactImage(itemId, 'inline-image'), 'canonical image rejected by retained compositor');
         const after = await committedCheckpoint('image-committed', canvas, regions);
         assert(before.pixel_sha256 !== after.pixel_sha256, 'decoded artifact image never changed destination pixels');
-        const beforeRange = await mounted.readArtifact(itemId, 'inline-image', 0n, 131072);
+        const beforeRange = await readArtifact(itemId, 'inline-image', 0n, 131072);
         assert(beforeRange.bytes.length > 0, 'production range client returned no bytes');
         await snapshot();
         const request = {...guard(), item_id:itemId, reference_key:'inline-image', offset:0, length:131072};
