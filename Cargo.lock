@@ -1533,7 +1533,7 @@ dependencies = [
 
 [[package]]
 name = "bcode"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_permissions",
  "bcode_agent_policy",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_agent_permissions"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy",
  "bcode_agent_profile",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_agent_policy"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy_models",
  "bcode_agent_profile",
@@ -1621,7 +1621,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_agent_policy_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "hyperchad_docs_config",
  "hyperchad_docs_config_derive",
@@ -1631,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_agent_profile"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "bcode_shell_command_analysis_models",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_agent_runtime"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_model",
@@ -1663,7 +1663,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_antigravity_harness_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
  "bcode_plugin_sdk",
@@ -1678,7 +1678,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_auth_broker_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "bcode_model",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_auth_broker_provider_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_confined_fs",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_bedrock_provider_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_blims_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_build_info"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "hex",
  "sha2 0.11.1",
@@ -1776,7 +1776,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_bundled_plugins"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy",
  "bcode_antigravity_harness_plugin",
@@ -1843,7 +1843,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_claude_code"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_claude_code_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_claude_code",
  "bcode_harness_models",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_agent_profile",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_client"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_command",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_code_review_models",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_github"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
@@ -2024,7 +2024,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_graphite"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_models",
  "bcode_code_review_provider",
@@ -2036,7 +2036,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_page_models",
  "serde",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy",
  "bcode_code_review",
@@ -2066,7 +2066,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_provider"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_models",
  "serde",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_standalone"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bundled_plugins",
  "bcode_client",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy",
  "bcode_agent_profile",
@@ -2135,7 +2135,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_code_review_ui_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_ui",
  "bcode_daemon_lifecycle",
@@ -2144,7 +2144,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_codex_harness_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
  "bcode_plugin_sdk",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_command"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_session_models",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_compressed_session_search_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
  "bcode_plugin_sdk",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_config"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_policy_models",
  "bcode_config_layers",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_config_layers"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bmux_config_composition",
  "serde",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_confined_fs"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "libc",
  "tempfile",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_daemon_lifecycle"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_ipc",
@@ -2264,7 +2264,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_database_observability"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_metrics",
@@ -2276,7 +2276,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_default_agents_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_permissions",
  "bcode_agent_policy",
@@ -2295,7 +2295,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_docs_site"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_docs_site_ui",
  "hyperchad",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_docs_site_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_cli",
  "bcode_config",
@@ -2321,7 +2321,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_document_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_eval"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_config",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_eval_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_eval_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_fake_provider_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_confined_fs",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_feedback"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_feedback_models",
  "futures 0.3.34",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_feedback_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_feedback_client",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_feedback_client"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -2467,7 +2467,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_feedback_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2476,7 +2476,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_feedback_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_config",
@@ -2498,7 +2498,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_file_references_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_filesystem_models",
  "bcode_plugin_sdk",
@@ -2513,7 +2513,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_filesystem_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_filesystem_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
  "bcode_filesystem_models",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_forge"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_forge_models",
  "reqwest 0.12.28",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_forge_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_git"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_git_models",
  "bmux_pty",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_git_daemon"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_git",
  "bcode_git_live",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_git_live"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_git",
  "ignore",
@@ -2605,14 +2605,14 @@ dependencies = [
 
 [[package]]
 name = "bcode_git_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bcode_git_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_config",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_git_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config_layers",
  "bcode_forge_models",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_git_ui_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_forge",
  "bcode_git",
@@ -2681,7 +2681,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_github_review_publisher_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_github",
  "bcode_code_review_models",
@@ -2694,7 +2694,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_graphite_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_code_review_graphite",
  "bcode_code_review_models",
@@ -2705,7 +2705,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_harness_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_provider_auth_models",
  "serde",
@@ -2715,7 +2715,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_harness_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_confined_fs",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_hello_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_provider_auth_models",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_hyperchad"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_runtime",
  "bcode_bundled_plugins",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_hyperchad_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
@@ -2799,7 +2799,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_inbox_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_client",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_inbox_plugin_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "serde",
@@ -2830,7 +2830,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_ipc"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_command",
@@ -2865,7 +2865,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_jev_provider_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_plugin_sdk",
@@ -2879,7 +2879,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_keymap"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_keymap_models",
  "bmux_keyboard",
@@ -2887,14 +2887,14 @@ dependencies = [
 
 [[package]]
 name = "bcode_keymap_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "bcode_loop_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_client",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_markdown_render"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_syntax_render",
  "bmux_markdown",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_metrics"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "libc",
  "serde",
@@ -2935,7 +2935,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_metrics_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_import",
  "bcode_session_models",
@@ -2964,7 +2964,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_catalog"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
  "bcode_model",
@@ -2982,7 +2982,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_catalog_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_discovery"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "aws-config",
  "aws-sdk-bedrock",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_config",
@@ -3018,7 +3018,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_provider_runtime"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_fake_provider_plugin",
@@ -3038,7 +3038,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_model_schema"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "jsonschema",
  "serde",
@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_models_site"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model_catalog",
  "bcode_model_catalog_models",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_models_site_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model_catalog_models",
  "hyperchad",
@@ -3066,7 +3066,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_ocr_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model_provider_runtime",
  "bcode_plugin_sdk",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_open_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_page",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_openai_compatible_provider_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_config",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_openai_responses"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_model_schema",
@@ -3148,7 +3148,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_opencode_session_import_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_plugin_sdk",
@@ -3162,7 +3162,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_page"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_page_models",
@@ -3181,7 +3181,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_page_engine"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_config",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_page_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_page_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_page",
@@ -3229,11 +3229,11 @@ dependencies = [
 
 [[package]]
 name = "bcode_path_display"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 
 [[package]]
 name = "bcode_pi_session_import_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_plugin_sdk",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_harness_models",
@@ -3273,7 +3273,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_plugin_config"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_hello_plugin",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_plugin_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
  "bcode_keymap_models",
@@ -3304,7 +3304,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_plugin_sdk"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_command",
@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_presentation_policy"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_presentation_policy_models",
  "toml 1.2.2+spec-1.1.0",
@@ -3351,7 +3351,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_presentation_policy_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3360,7 +3360,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_project_instructions"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "sha2 0.11.1",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_prompt_cache"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_fake_provider_plugin",
  "bcode_model",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_prompt_cache_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_session_models",
@@ -3395,7 +3395,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_prompt_profile"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_session_models",
@@ -3406,7 +3406,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_prompt_profile_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_plugin_sdk",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_provider_auth"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_config",
@@ -3443,7 +3443,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_provider_auth_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_question_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_models",
  "bcode_plugin_sdk",
@@ -3469,7 +3469,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_read_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_markdown_render",
@@ -3486,7 +3486,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_recap"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_confined_fs",
@@ -3503,7 +3503,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_recap_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode",
@@ -3533,7 +3533,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_recap_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bcode_command",
@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_sdk_session_import_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_plugin_sdk",
@@ -3561,7 +3561,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_server"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3661,7 +3661,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3692,7 +3692,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_bridge"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_bridge_models",
  "serde_json",
@@ -3702,7 +3702,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_bridge_embedded"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_bundled_plugins",
  "bcode_client",
@@ -3717,7 +3717,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_bridge_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_feedback_models",
  "serde",
@@ -3726,7 +3726,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_bridge_runtime"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_bridge",
  "serde",
@@ -3737,7 +3737,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_bridge_server"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_agent_runtime",
@@ -3768,7 +3768,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_derivation_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_model",
@@ -3783,7 +3783,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_feed"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "hex",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_import"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "bmux_ipc",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_migration"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_session_migration_target",
@@ -3825,7 +3825,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_migration_target"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_harness_models",
@@ -3843,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_milestones_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_config",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
  "bcode_model_catalog_models",
@@ -3875,7 +3875,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_search"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_harness_models",
  "bcode_session_models",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_view"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_daemon_lifecycle",
@@ -3910,7 +3910,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_session_view_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_page_models",
  "bcode_session_models",
@@ -3922,7 +3922,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_settings"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_skill_models",
@@ -3936,7 +3936,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_shell_command_analysis"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_shell_command_analysis_models",
  "brush-parser",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_shell_command_analysis_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3959,7 +3959,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_shell_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_agent_profile",
  "bcode_config",
@@ -3998,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_skill"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_skill_models",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_skill_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_tool",
  "serde",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_skills_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -4043,7 +4043,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_syntax_render"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bmux_syntax_render",
  "bmux_tui",
@@ -4051,7 +4051,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tantivy_session_search_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_session_models",
@@ -4066,7 +4066,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tesseract_ocr"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_tesseract_sys",
@@ -4079,7 +4079,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tesseract_sys"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "cmake",
  "hex",
@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tool"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_tool_models",
  "bmux_ipc",
@@ -4104,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tool_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4112,7 +4112,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tool_runtime"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_xray",
  "dunce",
@@ -4126,7 +4126,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "arboard",
  "bcode_agent_profile",
@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui_components"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_markdown_render",
  "bcode_plugin_models",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui_theme"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_markdown_render",
  "bcode_presentation_policy_models",
@@ -4244,7 +4244,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui_theme_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "toml 1.2.2+spec-1.1.0",
@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui_transcript"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_markdown_render",
  "bcode_page_models",
@@ -4276,7 +4276,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_tui_web"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_filesystem_plugin",
  "bcode_markdown_render",
@@ -4305,7 +4305,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_usage"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "bcode_usage_models",
@@ -4317,7 +4317,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_usage_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "serde",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_usage_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_vim_edit"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_tui_components",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_vim_edit_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_plugin_sdk",
  "bcode_tool",
@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_vox"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "audioadapter-buffers",
  "clap",
@@ -4397,7 +4397,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_vox_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_plugin_sdk",
@@ -4411,7 +4411,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_web_search_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_model",
  "bcode_model_provider_runtime",
@@ -4429,7 +4429,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4459,7 +4459,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_js_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_plugin_sdk",
@@ -4478,7 +4478,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_lua_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_plugin_sdk",
@@ -4492,7 +4492,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_agent_profile",
@@ -4538,7 +4538,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_plugin_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_inbox_plugin_models",
  "bcode_session_models",
@@ -4550,7 +4550,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_ui"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_keymap",
  "bcode_workflow",
@@ -4569,7 +4569,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_ui_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_workflow_ui",
  "clap",
@@ -4580,7 +4580,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_ui_client"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "async-trait",
  "bcode_client",
@@ -4600,7 +4600,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_ui_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_workflow_models",
  "serde",
@@ -4609,7 +4609,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_workflow_ui_standalone"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_config",
@@ -4621,7 +4621,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_worktree"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "bcode_plugin_sdk",
@@ -4636,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_worktree_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_session_models",
  "serde",
@@ -4644,7 +4644,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_worktree_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_client",
  "bcode_command",
@@ -4667,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_xray"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_confined_fs",
  "bcode_xray_models",
@@ -4683,7 +4683,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_xray_inspector"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "bcode_client",
@@ -4703,7 +4703,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_xray_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4711,7 +4711,7 @@ dependencies = [
 
 [[package]]
 name = "bcode_xray_plugin"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_command",
  "bcode_plugin_sdk",
@@ -5561,7 +5561,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_api_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_catalog"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_catalog_models",
  "brouter_config_models",
@@ -5579,14 +5579,14 @@ dependencies = [
 
 [[package]]
 name = "brouter_catalog_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "brouter_cli"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5618,7 +5618,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_config"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_config",
  "brouter_catalog",
@@ -5634,7 +5634,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_config_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -5642,7 +5642,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_introspection"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_catalog_models",
  "brouter_introspection_models",
@@ -5654,7 +5654,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_introspection_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_catalog_models",
  "brouter_provider_models",
@@ -5664,7 +5664,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_provider"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5686,7 +5686,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_provider_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_catalog_models",
  "serde",
@@ -5694,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_proxy"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -5709,7 +5709,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_router"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_api_models",
  "brouter_catalog_models",
@@ -5723,7 +5723,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_router_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_catalog_models",
  "brouter_introspection_models",
@@ -5733,7 +5733,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_server"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "axum",
  "brouter_api_models",
@@ -5760,7 +5760,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_telemetry"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_provider_models",
  "brouter_telemetry_models",
@@ -5773,7 +5773,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_telemetry_models"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "brouter_provider_models",
  "serde",
@@ -5782,7 +5782,7 @@ dependencies = [
 
 [[package]]
 name = "brouter_telemetry_util"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "serde",
 ]
@@ -19293,7 +19293,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.0.1-alpha.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "bcode_daemon_lifecycle",
  "bcode_provider_auth",
