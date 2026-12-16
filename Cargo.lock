@@ -3992,6 +3992,7 @@ dependencies = [
  "tree-sitter-javascript",
  "tree-sitter-python",
  "url 2.5.9",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -1,6 +1,15 @@
 use super::*;
 use bcode_plugin_sdk::{ProductHostBridge, ServiceBridgeError, ServiceCancellation};
 use bcode_tool::ToolInvocationServiceResolution;
+use std::sync::Arc;
+
+/// Runs the job supervisor when this test binary is started as one (see [`Fixture::new`]).
+#[test]
+fn supervisor_process() {
+    if let Some(record) = std::env::var_os(supervisor::RECORD_ENV) {
+        std::process::exit(supervisor::supervise(Path::new(&record)));
+    }
+}
 
 /// Host side of the registration bridge: accepts (or refuses) and records job identifiers.
 #[derive(Debug, Default)]
@@ -39,7 +48,9 @@ struct Fixture {
     dir: tempfile::TempDir,
     host: Arc<FakeHost>,
     bridge: ServiceBridge,
+    /// The job table of the current "daemon"; [`Fixture::restart`] replaces it.
     jobs: BackgroundJobs,
+    supervisor: PathBuf,
 }
 
 const LIMITS: Limits = Limits {
@@ -52,6 +63,37 @@ const fn never() -> bool {
     false
 }
 
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting until {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Write an executable script that runs this test binary's `supervisor_process` test, standing
+/// in for the Bcode executable.
+fn supervisor_script(dir: &Path) -> PathBuf {
+    let script = dir.join("supervisor.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' --exact background::tests::supervisor_process --nocapture --test-threads=1 -q\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    script
+}
+
 impl Fixture {
     fn new() -> Self {
         Self::with_host(FakeHost::default())
@@ -59,21 +101,51 @@ impl Fixture {
 
     fn with_host(host: FakeHost) -> Self {
         let host = Arc::new(host);
+        let dir = tempfile::tempdir().unwrap();
+        let supervisor = supervisor_script(dir.path());
         Self {
-            dir: tempfile::tempdir().unwrap(),
             bridge: ServiceBridge::from_owned(
                 Arc::clone(&host) as Arc<dyn ProductHostBridge>,
                 ServiceCancellation::default(),
             ),
+            dir,
             host,
             jobs: BackgroundJobs::default(),
+            supervisor,
         }
     }
 
-    fn start_in(
+    fn artifacts(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Forget everything in memory, as a daemon restart does; jobs keep running.
+    fn restart(&mut self) {
+        self.jobs = BackgroundJobs::default();
+    }
+
+    fn spawn(&self, command: &str, timeout_ms: Option<u64>) -> Spawn {
+        Spawn {
+            command: command.to_owned(),
+            program: "bash".to_owned(),
+            args: vec![
+                "-o".into(),
+                "pipefail".into(),
+                "-c".into(),
+                command.to_owned(),
+            ],
+            cwd: Some(self.dir.path().to_path_buf()),
+            remove_env: Vec::new(),
+            set_env: Vec::new(),
+            timeout_ms,
+            supervisor: self.supervisor.clone(),
+        }
+    }
+
+    fn start_spawn(
         &self,
         session: &str,
-        command: &str,
+        spawn: &Spawn,
         limits: Limits,
         cancelled: &dyn Fn() -> bool,
     ) -> (serde_json::Value, bool) {
@@ -84,19 +156,7 @@ impl Fixture {
                 bridge: &self.bridge,
                 artifact_dir: self.dir.path(),
             },
-            &Spawn {
-                command: command.to_owned(),
-                program: "bash".to_owned(),
-                args: vec![
-                    "-o".into(),
-                    "pipefail".into(),
-                    "-c".into(),
-                    command.to_owned(),
-                ],
-                cwd: Some(self.dir.path().to_path_buf()),
-                remove_env: Vec::new(),
-                set_env: Vec::new(),
-            },
+            spawn,
             limits,
             cancelled,
         );
@@ -105,15 +165,38 @@ impl Fixture {
         (value, response.is_error)
     }
 
+    fn start_in(
+        &self,
+        session: &str,
+        command: &str,
+        limits: Limits,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (serde_json::Value, bool) {
+        self.start_spawn(session, &self.spawn(command, None), limits, cancelled)
+    }
+
     fn start(&self, command: &str) -> serde_json::Value {
         let (value, is_error) = self.start_in("session-a", command, LIMITS, &never);
         assert!(!is_error, "{value}");
         value
     }
 
+    fn start_with_timeout(&self, command: &str, timeout_ms: u64) -> serde_json::Value {
+        let (value, is_error) = self.start_spawn(
+            "session-a",
+            &self.spawn(command, Some(timeout_ms)),
+            LIMITS,
+            &never,
+        );
+        assert!(!is_error, "{value}");
+        value
+    }
+
     fn job(&self, session: &str, arguments: serde_json::Value) -> serde_json::Value {
         let arguments: JobArguments = serde_json::from_value(arguments).unwrap();
-        let response = self.jobs.job_tool(session, &arguments, &never);
+        let response = self
+            .jobs
+            .job_tool(session, Some(self.artifacts()), &arguments, &never);
         serde_json::from_str(&response.output).unwrap()
     }
 
@@ -123,15 +206,70 @@ impl Fixture {
             json!({"job_id": job_id, "action": "wait", "timeout_ms": 20_000}),
         )
     }
+
+    /// The host's status request, which names the session's artifacts.
+    fn request(&self, job_id: &str) -> JobRequest {
+        JobRequest {
+            job_id: job_id.to_owned(),
+            artifact_root: Some(self.artifacts().to_path_buf()),
+        }
+    }
+
+    /// Ask for the job's status until it is no longer running.
+    fn until_finished(&self, job_id: &str) -> StatusResponse {
+        let request = self.request(job_id);
+        let mut status = StatusResponse::Running;
+        until("the job finishes", || {
+            status = self.jobs.status(&request);
+            status != StatusResponse::Running
+        });
+        status
+    }
+
+    fn files(&self, job_id: &str) -> JobFiles {
+        JobFiles::new(&jobs_dir(self.artifacts()), job_id).unwrap()
+    }
+
+    /// Wait for a pid the command writes to `name` in its working directory.
+    fn pid_from(&self, name: &str) -> i32 {
+        let path = self.dir.path().join(name);
+        until("the command writes its descendant's pid", || {
+            std::fs::read_to_string(&path).is_ok_and(|text| text.ends_with('\n'))
+        });
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // Jobs of earlier "daemons" too: they are read again from their files.
+        let dir = jobs_dir(self.artifacts());
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if let Some(files) = JobFiles::from_record(&entry.path())
+                && let Some(process) = read_versioned::<ProcessRecord>(&files.process())
+            {
+                let _ = supervisor::stop_recorded(&process, Stop::Kill);
+            }
+        }
+        self.jobs.terminate_all();
+    }
 }
 
 fn job_id(value: &serde_json::Value) -> String {
     value["job_id"].as_str().unwrap().to_owned()
 }
 
-fn alive(pid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the process exists.
-    unsafe { libc::kill(pid, 0) == 0 }
+fn notification_text(status: &StatusResponse) -> &str {
+    match status {
+        StatusResponse::Exited {
+            notification: Some(notification),
+        } => &notification.text,
+        other => panic!("expected a notification, got {other:?}"),
+    }
 }
 
 #[test]
@@ -147,8 +285,11 @@ fn starting_returns_a_handle_log_and_first_output_at_once() {
     let log = PathBuf::from(value["log_path"].as_str().unwrap());
     assert!(log.starts_with(fixture.dir.path().join("shell-jobs")));
     assert!(log.exists());
-    assert_eq!(*fixture.host.registered.lock().unwrap(), vec![id]);
-    fixture.jobs.terminate_all();
+    assert_eq!(*fixture.host.registered.lock().unwrap(), vec![id.clone()]);
+    // The job's record names its session and has no deadline.
+    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    assert_eq!(record.session_id, "session-a");
+    assert_eq!(record.deadline_at_ms, None);
 }
 
 #[test]
@@ -207,12 +348,13 @@ fn waits_are_bounded_and_cancellable_without_killing_the_job() {
     assert_eq!(waited["state"], "running");
     let arguments: JobArguments =
         serde_json::from_value(json!({"job_id": id, "action": "wait"})).unwrap();
-    let cancelled = fixture.jobs.job_tool("session-a", &arguments, &|| true);
+    let cancelled = fixture
+        .jobs
+        .job_tool("session-a", None, &arguments, &|| true);
     assert!(started.elapsed() < Duration::from_secs(5));
     let cancelled: serde_json::Value = serde_json::from_str(&cancelled.output).unwrap();
     assert_eq!(cancelled["state"], "running");
     assert_eq!(cancelled["timed_out"], false);
-    fixture.jobs.terminate_all();
 }
 
 #[test]
@@ -223,38 +365,20 @@ fn turn_cancellation_while_starting_leaves_the_job_running() {
     std::thread::sleep(Duration::from_millis(300));
     let status = fixture.job("session-a", json!({"job_id": job_id(&value)}));
     assert_eq!(status["state"], "running");
-    fixture.jobs.terminate_all();
 }
 
 #[test]
 fn terminate_kills_the_whole_process_group() {
     let fixture = Fixture::new();
-    let pid_file = fixture.dir.path().join("descendant.pid");
-    let id = job_id(&fixture.start(&format!(
-        "sleep 60 & echo $! > {}; sleep 60",
-        pid_file.display()
-    )));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while std::fs::read_to_string(&pid_file).map_or(true, |text| text.trim().is_empty())
-        && Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let descendant: i32 = std::fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let id = job_id(&fixture.start("sleep 60 & echo $! > descendant.pid; sleep 60"));
+    let descendant = fixture.pid_from("descendant.pid");
     assert!(alive(descendant));
 
     let terminated = fixture.job("session-a", json!({"job_id": id, "action": "terminate"}));
     assert_eq!(terminated["terminated"], true);
     assert_eq!(terminated["state"], "exited");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while alive(descendant) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(descendant), "the descendant outlived terminate");
+    assert_eq!(terminated["signal"], libc::SIGTERM);
+    until("the descendant is gone", || !alive(descendant));
 }
 
 #[test]
@@ -282,7 +406,6 @@ fn concurrent_jobs_are_bounded_per_session_and_in_total() {
     );
     let (third, is_error) = fixture.start_in("session-a", "true", limits, &never);
     assert!(!is_error, "{third}");
-    fixture.jobs.terminate_all();
 }
 
 #[test]
@@ -290,6 +413,8 @@ fn unknown_and_foreign_handles_report_unknown() {
     let fixture = Fixture::new();
     let unknown = fixture.job("session-a", json!({"job_id": "job-gone-1"}));
     assert_eq!(unknown["state"], "unknown");
+    let invalid = fixture.job("session-a", json!({"job_id": "../../etc/passwd"}));
+    assert_eq!(invalid["state"], "unknown");
     let id = job_id(&fixture.start("sleep 30"));
     // Another session cannot see or terminate this session's job.
     let foreign = fixture.job("session-b", json!({"job_id": id, "action": "terminate"}));
@@ -299,48 +424,28 @@ fn unknown_and_foreign_handles_report_unknown() {
         "running"
     );
     assert_eq!(
-        fixture.jobs.status(&JobRequest {
-            job_id: "job-gone-1".into(),
-            artifact_root: None,
-        }),
+        fixture.jobs.status(&fixture.request("job-gone-1")),
         StatusResponse::Unknown
     );
-    fixture.jobs.terminate_all();
 }
 
 #[test]
-fn the_host_collects_one_notification_per_unseen_exit() {
+fn the_host_collects_the_notification_of_an_unseen_exit() {
     let fixture = Fixture::new();
     let id = job_id(&fixture.start("sleep 1.2; echo built; exit 2"));
-    let request = JobRequest {
-        job_id: id.clone(),
-        artifact_root: None,
-    };
-    assert_eq!(fixture.jobs.status(&request), StatusResponse::Running);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        let status = fixture.jobs.status(&request);
-        if status != StatusResponse::Running || Instant::now() > deadline {
-            break status;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    };
-    let StatusResponse::Exited {
-        notification: Some(notification),
-    } = status
-    else {
-        panic!("expected a notification, got {status:?}");
-    };
-    assert!(notification.text.contains(&id));
-    assert!(notification.text.contains("exited with status 2"));
-    assert!(notification.text.contains("built"));
-    assert!(notification.text.contains("shell-jobs"));
-    assert!(notification.text.len() <= MAX_NOTIFICATION_TEXT_BYTES);
-    // Collected once.
     assert_eq!(
-        fixture.jobs.status(&request),
-        StatusResponse::Exited { notification: None }
+        fixture.jobs.status(&fixture.request(&id)),
+        StatusResponse::Running
     );
+    let status = fixture.until_finished(&id);
+    let text = notification_text(&status);
+    assert!(text.contains(&id));
+    assert!(text.contains("exited with status 2"));
+    assert!(text.contains("built"));
+    assert!(text.contains("shell-jobs"));
+    assert!(text.len() <= MAX_NOTIFICATION_TEXT_BYTES);
+    // Worded again if the host asks again (it delivers once, keyed by job).
+    assert_eq!(fixture.jobs.status(&fixture.request(&id)), status);
 }
 
 #[test]
@@ -351,20 +456,14 @@ fn exits_the_session_already_saw_are_not_notified() {
     assert_eq!(quick["state"], "exited");
     assert!(quick["first_output"].as_str().unwrap().contains("done"));
     assert_eq!(
-        fixture.jobs.status(&JobRequest {
-            job_id: job_id(&quick),
-            artifact_root: None,
-        }),
+        fixture.jobs.status(&fixture.request(&job_id(&quick))),
         StatusResponse::Exited { notification: None }
     );
     // Seen through shell.job wait.
     let waited = job_id(&fixture.start("sleep 1.2"));
     fixture.wait(&waited);
     assert_eq!(
-        fixture.jobs.status(&JobRequest {
-            job_id: waited,
-            artifact_root: None,
-        }),
+        fixture.jobs.status(&fixture.request(&waited)),
         StatusResponse::Exited { notification: None }
     );
 }
@@ -372,18 +471,21 @@ fn exits_the_session_already_saw_are_not_notified() {
 #[test]
 fn ending_the_session_kills_and_forgets_its_jobs() {
     let fixture = Fixture::new();
-    let id = job_id(&fixture.start("sleep 30"));
-    let request = JobRequest {
-        job_id: id.clone(),
-        artifact_root: None,
-    };
+    let id = job_id(&fixture.start("sleep 60 & echo $! > descendant.pid; sleep 60"));
+    let descendant = fixture.pid_from("descendant.pid");
+    let request = fixture.request(&id);
     assert!(fixture.jobs.terminate(&request).known);
+    until("the descendant is gone", || !alive(descendant));
     assert_eq!(fixture.jobs.status(&request), StatusResponse::Unknown);
     assert_eq!(
         fixture.job("session-a", json!({"job_id": id}))["state"],
         "unknown"
     );
     assert!(!fixture.jobs.terminate(&request).known);
+    let files = fixture.files(&id);
+    until("the supervisor is gone and the files are removed", || {
+        !files.record().exists() && !files.log().exists() && !files.exit().exists()
+    });
 }
 
 #[test]
@@ -418,8 +520,227 @@ fn a_refused_registration_starts_nothing() {
     assert!(value.as_str().unwrap().contains("refused"));
     std::thread::sleep(Duration::from_millis(300));
     assert!(!marker.exists());
-    // The reserved slot is released.
+    // The reserved slot is released and nothing was written.
     assert!(fixture.jobs.lock().jobs.is_empty());
+    assert!(
+        std::fs::read_dir(jobs_dir(fixture.artifacts()))
+            .map_or(true, |mut entries| entries.next().is_none())
+    );
+}
+
+#[test]
+fn an_executable_that_cannot_supervise_is_reported() {
+    let mut fixture = Fixture::new();
+    fixture.supervisor = PathBuf::from("/usr/bin/true");
+    let (value, is_error) = fixture.start_in("session-a", "echo hi", LIMITS, &never);
+    assert!(is_error);
+    assert!(
+        value
+            .as_str()
+            .unwrap()
+            .contains("did not start the background command"),
+        "{value}"
+    );
+    assert!(fixture.jobs.lock().jobs.is_empty());
+}
+
+#[test]
+fn a_command_that_cannot_start_is_an_error() {
+    let fixture = Fixture::new();
+    let mut spawn = fixture.spawn("missing", None);
+    spawn.program = "/nonexistent/program".to_owned();
+    let (value, is_error) = fixture.start_spawn("session-a", &spawn, LIMITS, &never);
+    assert!(is_error);
+    assert!(
+        value.as_str().unwrap().contains("could not start"),
+        "{value}"
+    );
+}
+
+#[test]
+fn a_restart_resumes_running_jobs() {
+    let mut fixture = Fixture::new();
+    let id = job_id(&fixture.start("echo first; sleep 2; echo second; exit 5"));
+    fixture.restart();
+    // A new daemon knows nothing until the host names the job with the session's artifacts.
+    assert_eq!(
+        fixture.jobs.status(&JobRequest {
+            job_id: id.clone(),
+            artifact_root: None,
+        }),
+        StatusResponse::Unknown
+    );
+    assert_eq!(
+        fixture.jobs.status(&fixture.request(&id)),
+        StatusResponse::Running
+    );
+    // shell.job works on the resumed job, and resumed jobs count toward the limits.
+    fixture.restart();
+    assert_eq!(
+        fixture.job("session-a", json!({"job_id": id}))["state"],
+        "running"
+    );
+    let (refused, is_error) = fixture.start_in(
+        "session-a",
+        "true",
+        Limits {
+            per_session: 1,
+            ..LIMITS
+        },
+        &never,
+    );
+    assert!(is_error, "{refused}");
+    let status = fixture.until_finished(&id);
+    let text = notification_text(&status);
+    assert!(text.contains("exited with status 5"), "{text}");
+    assert!(text.contains("second"), "{text}");
+    let output = fixture.job("session-a", json!({"job_id": id, "action": "output"}));
+    assert_eq!(output["output"], "first\nsecond\n");
+}
+
+#[test]
+fn a_restart_reports_an_exit_that_happened_while_down_and_remembers_seen_exits() {
+    let mut fixture = Fixture::new();
+    let unseen = job_id(&fixture.start("sleep 1.2; exit 4"));
+    let seen = job_id(&fixture.start("sleep 1.2; exit 0"));
+    fixture.wait(&seen);
+    fixture.restart();
+    let files = fixture.files(&unseen);
+    until("the supervisor records the exit", || files.exit().exists());
+    let status = fixture.jobs.status(&fixture.request(&unseen));
+    assert!(notification_text(&status).contains("exited with status 4"));
+    // The session saw this exit before the restart: nothing to report after it.
+    assert_eq!(
+        fixture.jobs.status(&fixture.request(&seen)),
+        StatusResponse::Exited { notification: None }
+    );
+    let waited = fixture.wait(&unseen);
+    assert_eq!(waited["exit_code"], 4);
+}
+
+/// Write the files of a job whose supervisor recorded `process` and then vanished.
+fn orphan_job(fixture: &Fixture, job_id: &str, process: &ProcessRecord) {
+    let files = fixture.files(job_id);
+    std::fs::create_dir_all(files.dir()).unwrap();
+    write_atomic(
+        &files.record(),
+        &JobRecord {
+            version: FORMAT_VERSION,
+            job_id: job_id.to_owned(),
+            session_id: "session-a".to_owned(),
+            command: "make".to_owned(),
+            program: "bash".to_owned(),
+            args: Vec::new(),
+            started_at_ms: now_ms() - 60_000,
+            timeout_ms: None,
+            deadline_at_ms: None,
+            max_log_bytes: 1024,
+        },
+    )
+    .unwrap();
+    std::fs::write(files.log(), b"partial output\n").unwrap();
+    write_atomic(&files.process(), process).unwrap();
+}
+
+#[test]
+fn a_job_whose_processes_vanished_without_an_exit_is_lost() {
+    let fixture = Fixture::new();
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let gone = supervisor::ProcessIdentity::of(child.id());
+    child.wait().unwrap();
+    orphan_job(
+        &fixture,
+        "job-lost",
+        &ProcessRecord {
+            version: FORMAT_VERSION,
+            supervisor: gone,
+            command: gone,
+            job_object: None,
+        },
+    );
+    let status = fixture.jobs.status(&fixture.request("job-lost"));
+    let text = notification_text(&status);
+    assert!(text.contains("job-lost was lost"), "{text}");
+    assert!(text.contains("partial output"), "{text}");
+    let job = fixture.job("session-a", json!({"job_id": "job-lost"}));
+    assert_eq!(job["state"], "lost");
+    // Seen through shell.job, so it is not reported again.
+    assert_eq!(
+        fixture.jobs.status(&fixture.request("job-lost")),
+        StatusResponse::Exited { notification: None }
+    );
+}
+
+#[test]
+fn a_reused_process_id_is_neither_followed_nor_signalled() {
+    let fixture = Fixture::new();
+    // This test process stands in for an unrelated process that reused the job's pids.
+    let me = supervisor::ProcessIdentity::of(std::process::id());
+    assert!(me.started.is_some(), "this platform reports start times");
+    let reused = supervisor::ProcessIdentity {
+        pid: me.pid,
+        started: me.started.map(|started| started + 1),
+    };
+    let process = ProcessRecord {
+        version: FORMAT_VERSION,
+        supervisor: reused,
+        command: reused,
+        job_object: None,
+    };
+    orphan_job(&fixture, "job-reused", &process);
+    assert!(!supervisor::stop_recorded(&process, Stop::Kill));
+    let status = fixture.jobs.status(&fixture.request("job-reused"));
+    assert!(notification_text(&status).contains("was lost"));
+}
+
+#[test]
+fn a_timeout_terminates_the_group_and_is_reported() {
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start_with_timeout(
+        "sleep 60 & echo $! > descendant.pid; echo started; sleep 60",
+        1_500,
+    ));
+    let descendant = fixture.pid_from("descendant.pid");
+    let record: JobRecord = read_versioned(&fixture.files(&id).record()).unwrap();
+    assert_eq!(record.timeout_ms, Some(1_500));
+    assert_eq!(record.deadline_at_ms, Some(record.started_at_ms + 1_500));
+    let status = fixture.until_finished(&id);
+    let text = notification_text(&status);
+    assert!(text.contains("timed out (timeout_ms 1500)"), "{text}");
+    assert!(text.contains("started"), "{text}");
+    until("the descendant is gone", || !alive(descendant));
+    let job = fixture.job("session-a", json!({"job_id": id}));
+    assert_eq!(job["state"], "exited");
+    assert_eq!(job["timed_out"], true);
+    assert_eq!(job["signal"], libc::SIGTERM);
+}
+
+#[test]
+fn a_timeout_survives_a_restart() {
+    let mut fixture = Fixture::new();
+    let id = job_id(&fixture.start_with_timeout("sleep 60", 2_000));
+    fixture.restart();
+    assert_eq!(
+        fixture.jobs.status(&fixture.request(&id)),
+        StatusResponse::Running
+    );
+    let status = fixture.until_finished(&id);
+    assert!(notification_text(&status).contains("timed out"));
+}
+
+#[test]
+fn a_job_whose_record_disappears_stops_itself() {
+    // A session deleted by a daemon that does not know the job removes its artifacts; the
+    // supervisor then stops the job and removes what is left.
+    let fixture = Fixture::new();
+    let id = job_id(&fixture.start("sleep 60 & echo $! > descendant.pid; sleep 60"));
+    let descendant = fixture.pid_from("descendant.pid");
+    let files = fixture.files(&id);
+    std::fs::remove_file(files.record()).unwrap();
+    until("the descendant is gone", || !alive(descendant));
+    until("the job's files are removed", || {
+        !files.log().exists() && !files.process().exists() && !files.exit().exists()
+    });
 }
 
 #[test]
@@ -430,4 +751,13 @@ fn readable_text_drops_escape_sequences_and_controls() {
         ),
         "error: x\nprogress 10%\nprogress 100%\ndone"
     );
+}
+
+#[test]
+fn job_ids_are_unique_file_names() {
+    let ids = (0..1000)
+        .map(|_| new_job_id())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 1000);
+    assert!(ids.iter().all(|id| supervisor::is_valid_job_id(id)));
 }

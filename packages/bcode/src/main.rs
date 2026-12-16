@@ -59,6 +59,11 @@ fn build_info() -> bcode_build_info::BuildInfo {
 const RUNTIME_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() {
+    // A background shell job's supervisor runs before anything else: no runtime, no logging,
+    // no configuration (see `bcode_shell_plugin::job_supervisor`).
+    if let Some(code) = bcode_shell_plugin::job_supervisor::process_entry() {
+        std::process::exit(code);
+    }
     if let Some(code) = bcode_cli::xray_export_process_entry(&build_info()) {
         std::process::exit(code);
     }

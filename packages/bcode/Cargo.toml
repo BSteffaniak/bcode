@@ -60,6 +60,9 @@ bcode_provider_auth = { workspace = true, optional = true }
 bcode_provider_auth_models = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_session_search = { workspace = true, optional = true }
+bcode_shell_plugin = { workspace = true, optional = true, features = [
+    "job-supervisor",
+] }
 bcode_tool = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
@@ -154,7 +157,8 @@ bundled-ocr-tesseract-v5-5-2 = [
     "bcode_bundled_plugins/bundled-ocr-tesseract-v5-5-2",
 ]
 bundled-plugins = ["dep:bcode_bundled_plugins"]
-cli = ["dep:bcode_cli"]
+# The CLI binary also runs background shell jobs' supervisors (a hidden subcommand).
+cli = ["dep:bcode_cli", "dep:bcode_shell_plugin"]
 config = [
     "dep:bcode_config",
     "dep:bcode_plugin_config",

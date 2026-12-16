@@ -1,29 +1,34 @@
 //! Background shell commands: `shell.run` with `background: true`, the `shell.job` tool, and
 //! the `bcode.background-job/v1` service the host follows jobs through.
 //!
-//! A background command is a job this plugin owns. It runs in its own process group with stdin
-//! closed and stdout and stderr written to a log file under the session's artifact directory,
-//! `shell-jobs/<job>.log`, kept up to `[tools.shell.background] max_log_bytes`; later output is
-//! discarded after a truncation note. Like a foreground command's terminal hanging up, the
-//! command's process group receives `SIGHUP` when the command exits.
+//! A background command is a durable job this plugin owns. Its files live under the session's
+//! artifact directory, `shell-jobs/<job>.*` (see [`crate::job_supervisor`]): the job record is
+//! written first, then a supervisor process detached from the daemon runs the command in its own
+//! process group (a Job Object on Windows) with stdin closed and output written to
+//! `shell-jobs/<job>.log`, kept up to `[tools.shell.background] max_log_bytes`. The supervisor
+//! enforces the job's `timeout_ms`, when it has one, and records the exit.
 //!
 //! Before the command starts, the job is registered with the host through
 //! [`bcode_plugin_sdk::background_job::HOST_INTERFACE_ID`]; the host binds it to the session
-//! that owns the invocation and asks [`BackgroundJobs::status`] about it until it exits. The
-//! exit notification is worded here and sent only when the session has not already seen the
-//! exit in a tool result. Turn cancellation does not touch jobs; `shell.job` terminate, the
-//! session's deletion (through [`BackgroundJobs::terminate`]) and plugin deactivation kill the
-//! process group.
+//! that owns the invocation, keeps the registration across daemon restarts and asks
+//! [`BackgroundJobs::status`] about it until it exits. The exit notification is worded here and
+//! sent only when the session has not already seen the exit in a tool result.
 //!
-//! Jobs live in the daemon process: after a restart a handle is unknown. Finished jobs are
-//! remembered for a while ([`MAX_FINISHED_JOBS`]) so their status and output stay readable.
+//! Jobs survive daemon restarts: everything the plugin knows about a job is read from its files,
+//! so a job started by an earlier daemon is resumed the first time the host or `shell.job` names
+//! it with the session's artifact directory. A job whose processes are gone without an exit
+//! record (the computer restarted, or the supervisor was killed) is reported `lost`. Turn
+//! cancellation and daemon restarts do not touch jobs; `shell.job` terminate and the session's
+//! deletion (through [`BackgroundJobs::terminate`]) kill the process group.
+//!
+//! The process table is a bounded cache: finished jobs beyond [`MAX_FINISHED_JOBS`] are dropped
+//! from memory and read again from their files when named.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bcode_plugin_sdk::background_job::{
@@ -35,10 +40,23 @@ use bcode_tool::{ToolInvocationResponse, ToolInvocationServiceRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::job_supervisor::{
+    self as supervisor, ExitRecord, FORMAT_VERSION, JobFiles, JobRecord, ProcessRecord, Stop,
+    TERMINATE_GRACE, now_ms, read_range, read_versioned, write_atomic,
+};
+
 /// Model-callable tool that inspects, waits for and terminates background commands.
 pub const SHELL_JOB_TOOL_NAME: &str = "shell.job";
+/// Directory of job files under the session's artifact directory.
+pub const JOBS_DIR: &str = "shell-jobs";
 /// How long starting a background command waits for its first output or exit.
 const INITIAL_WAIT: Duration = Duration::from_secs(1);
+/// How long a supervisor may take to start the command and record its processes. Generous: a
+/// freshly built or first-launched Bcode executable can take many seconds to start.
+const SUPERVISOR_START_WAIT: Duration = Duration::from_secs(60);
+/// A resumed job whose supervisor has not recorded its processes yet counts as starting for
+/// this long after it started; afterwards it is lost.
+const STARTING_GRACE_MS: u64 = 120_000;
 /// Bytes of first output returned when a background command starts.
 const FIRST_OUTPUT_BYTES: u64 = 4 * 1024;
 /// Bytes of output `shell.job` returns by default.
@@ -49,83 +67,33 @@ pub const MAX_READ_BYTES: u64 = 64 * 1024;
 const DEFAULT_WAIT_MS: u64 = 30_000;
 /// Largest `shell.job` wait.
 pub const MAX_WAIT_MS: u64 = 600_000;
-/// Finished jobs remembered for status and output.
+/// Finished jobs kept in memory; older ones are read again from their files when named.
 pub const MAX_FINISHED_JOBS: usize = 64;
 /// Bytes of the log's end quoted in an exit notification.
 const NOTIFICATION_TAIL_BYTES: u64 = 1024;
 /// Characters of the command quoted in results and notifications.
 const COMMAND_PREVIEW_CHARS: usize = 200;
-/// How long terminate waits after `SIGTERM` before `SIGKILL`.
-const TERMINATE_GRACE: Duration = Duration::from_secs(2);
-/// How long a finished command's output may take to reach the log.
-const DRAIN_WAIT: Duration = Duration::from_millis(250);
-/// How often waits check for turn cancellation.
+/// How often waits check for the exit and for turn cancellation.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
 /// Display label of exit notifications.
 const NOTIFICATION_LABEL: &str = "Background command";
 
-/// How a job's command ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Exit {
-    code: Option<i32>,
-    signal: Option<i32>,
-    finished: Instant,
+/// How a finished job ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Outcome {
+    /// Its supervisor recorded the exit.
+    Exited(ExitRecord),
+    /// Its processes are gone without an exit record.
+    Lost,
 }
 
-/// State a job shares with its threads.
-#[derive(Debug, Default)]
-struct Shared {
-    exit: Mutex<Option<Exit>>,
-    exited: Condvar,
-    log_bytes: AtomicU64,
-    log_truncated: AtomicBool,
-    output_done: AtomicBool,
-}
-
-impl Shared {
-    fn exit(&self) -> Option<Exit> {
-        *self.exit.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Wait up to `budget` for the command to exit, giving up early when `cancelled` says so.
-    fn wait(&self, budget: Duration, cancelled: &dyn Fn() -> bool) -> Option<Exit> {
-        let deadline = Instant::now() + budget;
-        let mut exit = self.exit.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(exit) = *exit {
-                return Some(exit);
-            }
-            let now = Instant::now();
-            if now >= deadline || cancelled() {
-                return None;
-            }
-            exit = self
-                .exited
-                .wait_timeout(exit, WAIT_SLICE.min(deadline - now))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-    }
-
-    /// Give the log reader a moment to write what the exited command printed.
-    fn drain(&self) {
-        let deadline = Instant::now() + DRAIN_WAIT;
-        while !self.output_done.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-/// One background command.
+/// One background command, as read from its files.
 #[derive(Debug)]
 struct Job {
-    session_id: String,
-    command: String,
-    log_path: PathBuf,
-    started: Instant,
-    /// Process group leader, once spawned.
-    pid: Option<u32>,
-    shared: Arc<Shared>,
+    files: JobFiles,
+    record: JobRecord,
+    process: Option<ProcessRecord>,
+    outcome: Option<Outcome>,
     /// The session saw the exit in a tool result, so no notification is sent.
     exit_seen: bool,
     /// The host collected the exit.
@@ -133,8 +101,56 @@ struct Job {
 }
 
 impl Job {
-    fn running(&self) -> bool {
-        self.shared.exit().is_none()
+    /// Read the job whose files are `files`, when its record is readable and names it.
+    fn load(files: JobFiles) -> Option<Self> {
+        let record = read_versioned::<JobRecord>(&files.record())
+            .filter(|record| record.job_id == files.job_id())?;
+        let exit_seen = files.seen().exists();
+        Some(Self {
+            files,
+            record,
+            process: None,
+            outcome: None,
+            exit_seen,
+            exit_collected: false,
+        })
+    }
+
+    /// How the job ended, or `None` while it runs.
+    fn observe(&mut self) -> Option<Outcome> {
+        if let Some(outcome) = &self.outcome {
+            return Some(outcome.clone());
+        }
+        let exited = || read_versioned::<ExitRecord>(&self.files.exit());
+        if let Some(exit) = exited() {
+            self.outcome = Some(Outcome::Exited(exit));
+            return self.outcome.clone();
+        }
+        if self.process.is_none() {
+            self.process = read_versioned::<ProcessRecord>(&self.files.process());
+        }
+        let running = self.process.as_ref().map_or_else(
+            || now_ms().saturating_sub(self.record.started_at_ms) < STARTING_GRACE_MS,
+            ProcessRecord::alive,
+        );
+        if running {
+            return None;
+        }
+        // The supervisor may have recorded the exit just before it ended.
+        self.outcome = Some(exited().map_or(Outcome::Lost, Outcome::Exited));
+        self.outcome.clone()
+    }
+
+    fn view(&self) -> View {
+        View {
+            job_id: self.record.job_id.clone(),
+            command: self.record.command.clone(),
+            log_path: self.files.log(),
+            started_at_ms: self.record.started_at_ms,
+            timeout_ms: self.record.timeout_ms,
+            max_log_bytes: self.record.max_log_bytes,
+            outcome: self.outcome.clone(),
+        }
     }
 }
 
@@ -174,6 +190,11 @@ pub struct Spawn {
     pub remove_env: Vec<String>,
     /// Variables set for the command.
     pub set_env: Vec<(&'static str, std::ffi::OsString)>,
+    /// Terminate the job after this long; `None` lets it run until it exits.
+    pub timeout_ms: Option<u64>,
+    /// Executable that supervises the job: the Bcode executable serving the session, run as
+    /// `<supervisor> __bcode-shell-job-supervisor`.
+    pub supervisor: PathBuf,
 }
 
 /// Where and for whom a background command starts.
@@ -184,11 +205,11 @@ pub struct Owner<'a> {
     pub invocation_id: &'a str,
     /// The invocation's host bridge, used to register the job.
     pub bridge: &'a ServiceBridge,
-    /// The session's artifact directory, where logs are written.
+    /// The session's artifact directory, where job files are written.
     pub artifact_dir: &'a Path,
 }
 
-/// The background jobs of this process.
+/// The background jobs this process knows.
 #[derive(Debug, Default)]
 pub struct BackgroundJobs {
     state: Mutex<State>,
@@ -198,7 +219,6 @@ pub struct BackgroundJobs {
 struct State {
     jobs: BTreeMap<String, Job>,
     finished: VecDeque<String>,
-    next: u64,
 }
 
 static JOBS: LazyLock<BackgroundJobs> = LazyLock::new(BackgroundJobs::default);
@@ -209,19 +229,27 @@ pub fn jobs() -> &'static BackgroundJobs {
     &JOBS
 }
 
-/// A per-process prefix that keeps job identifiers unique across daemon restarts.
-fn process_nonce() -> &'static str {
-    static NONCE: LazyLock<String> = LazyLock::new(|| {
-        use sha2::Digest as _;
-        let mut digest = sha2::Sha256::new();
-        digest.update(std::process::id().to_le_bytes());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        digest.update(now.as_nanos().to_le_bytes());
-        hex::encode(&digest.finalize()[..4])
-    });
-    &NONCE
+/// A new job identifier, unique across processes and daemon restarts: random-looking bits from
+/// the process, the time and a per-process counter. A collision with an existing job of the
+/// session is also refused when its record is created.
+fn new_job_id() -> String {
+    use sha2::Digest as _;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut digest = sha2::Sha256::new();
+    digest.update(std::process::id().to_le_bytes());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    digest.update(now.as_nanos().to_le_bytes());
+    digest.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    digest.update(format!("{:?}", std::thread::current().id()).as_bytes());
+    format!("job-{}", hex::encode(&digest.finalize()[..8]))
+}
+
+/// The job directory of a session's artifact directory.
+#[must_use]
+pub fn jobs_dir(artifact_dir: &Path) -> PathBuf {
+    artifact_dir.join(JOBS_DIR)
 }
 
 fn error_response(message: impl Into<String>) -> ToolInvocationResponse {
@@ -242,10 +270,6 @@ fn json_output(value: &serde_json::Value, is_error: bool) -> ToolInvocationRespo
         full_output: None,
         result: None,
     }
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn command_preview(command: &str) -> String {
@@ -299,132 +323,6 @@ pub fn readable(bytes: &[u8]) -> String {
     out
 }
 
-/// Read up to `length` bytes of `path` from `offset`.
-fn read_range(path: &Path, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = Vec::new();
-    file.take(length).read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-/// Copy the command's output to its log, keeping at most `limit` bytes.
-fn copy_output(
-    mut output: impl std::io::Read,
-    mut log: std::fs::File,
-    limit: u64,
-    shared: &Shared,
-) {
-    let mut buffer = [0_u8; 16 * 1024];
-    let mut kept = 0_u64;
-    loop {
-        let read = match output.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        if shared.log_truncated.load(Ordering::Relaxed) {
-            continue;
-        }
-        let room = usize::try_from(limit.saturating_sub(kept)).unwrap_or(usize::MAX);
-        let take = read.min(room);
-        if take > 0 && log.write_all(&buffer[..take]).is_ok() {
-            kept += take as u64;
-            shared.log_bytes.store(kept, Ordering::Release);
-        }
-        if take < read {
-            let note =
-                format!("\n[bcode: log truncated at {limit} bytes; later output was discarded]\n");
-            if log.write_all(note.as_bytes()).is_ok() {
-                kept += note.len() as u64;
-                shared.log_bytes.store(kept, Ordering::Release);
-            }
-            shared.log_truncated.store(true, Ordering::Release);
-        }
-    }
-    let _ = log.flush();
-    shared.output_done.store(true, Ordering::Release);
-}
-
-#[cfg(unix)]
-fn signal_group(pid: u32, signal: i32) {
-    if let Ok(group) = i32::try_from(pid) {
-        // SAFETY: `kill` takes plain integers and only signals the process group the job's
-        // command leads.
-        unsafe {
-            libc::kill(-group, signal);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn spawn_process(
-    spawn: &Spawn,
-    log: std::fs::File,
-    limit: u64,
-    shared: &Arc<Shared>,
-) -> Result<u32, String> {
-    use std::os::unix::process::{CommandExt as _, ExitStatusExt};
-    let (reader, writer) = std::io::pipe().map_err(|error| error.to_string())?;
-    let error_writer = writer.try_clone().map_err(|error| error.to_string())?;
-    let mut command = std::process::Command::new(&spawn.program);
-    command
-        .args(&spawn.args)
-        .stdin(std::process::Stdio::null())
-        .stdout(writer)
-        .stderr(error_writer)
-        // Its own process group, so terminate reaches everything the command started.
-        .process_group(0);
-    if let Some(cwd) = &spawn.cwd {
-        command.current_dir(cwd);
-    }
-    for name in &spawn.remove_env {
-        command.env_remove(name);
-    }
-    for (name, value) in &spawn.set_env {
-        command.env(name, value);
-    }
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("cannot start `{}`: {error}", spawn.program))?;
-    // Only the command holds the pipe's write ends now.
-    drop(command);
-    let pid = child.id();
-    let output_shared = Arc::clone(shared);
-    std::thread::spawn(move || copy_output(reader, log, limit, &output_shared));
-    let wait_shared = Arc::clone(shared);
-    std::thread::spawn(move || {
-        let status = child.wait();
-        // The command is gone; hang up on what it left behind, as a closing terminal does.
-        signal_group(pid, libc::SIGHUP);
-        let exit = Exit {
-            code: status
-                .as_ref()
-                .ok()
-                .and_then(std::process::ExitStatus::code),
-            signal: status.as_ref().ok().and_then(ExitStatusExt::signal),
-            finished: Instant::now(),
-        };
-        *wait_shared
-            .exit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(exit);
-        wait_shared.exited.notify_all();
-    });
-    Ok(pid)
-}
-
-#[cfg(not(unix))]
-fn spawn_process(
-    _spawn: &Spawn,
-    _log: std::fs::File,
-    _limit: u64,
-    _shared: &Arc<Shared>,
-) -> Result<u32, String> {
-    Err("background commands are supported on Unix only".into())
-}
-
 /// Register `job_id` with the host for the invocation; `Err` explains a refusal.
 fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
     let response = owner
@@ -453,6 +351,63 @@ fn register(owner: &Owner<'_>, job_id: &str) -> Result<(), String> {
         }) => Err(format!("the host refused the background job: {message}")),
         _ => Err("the host does not run background jobs for this invocation".into()),
     }
+}
+
+/// Start the supervisor of the job whose record is written, and wait until it has started the
+/// command (or recorded why it could not).
+fn start_supervisor(spawn: &Spawn, files: &JobFiles) -> Result<(), String> {
+    let mut command = std::process::Command::new(&spawn.supervisor);
+    command
+        .arg(supervisor::PROCESS_MARKER)
+        .env(supervisor::RECORD_ENV, files.record())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(cwd) = &spawn.cwd {
+        command.current_dir(cwd);
+    }
+    // The supervisor passes its environment on to the command.
+    for name in &spawn.remove_env {
+        command.env_remove(name);
+    }
+    for (name, value) in &spawn.set_env {
+        command.env(name, value);
+    }
+    let mut child = supervisor::spawn_detached(&mut command).map_err(|error| {
+        format!(
+            "cannot start the background command's supervisor `{}`: {error}",
+            spawn.supervisor.display()
+        )
+    })?;
+    drop(command);
+    let deadline = Instant::now() + SUPERVISOR_START_WAIT;
+    let recorded = || files.process().exists() || files.exit().exists();
+    let outcome = loop {
+        if recorded() {
+            break Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break if recorded() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`{}` did not start the background command ({status}); it may be a Bcode build without background command support",
+                    spawn.supervisor.display()
+                ))
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err("the background command's supervisor did not start it in time".to_owned());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // Reap the supervisor when it ends, so it does not linger as a zombie of this daemon.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    outcome
 }
 
 /// Arguments of `shell.job`.
@@ -525,76 +480,123 @@ pub fn job_input_schema() -> serde_json::Value {
 
 /// A point-in-time view of a job, read under the table lock.
 struct View {
+    job_id: String,
     command: String,
     log_path: PathBuf,
-    started: Instant,
-    shared: Arc<Shared>,
+    started_at_ms: u64,
+    timeout_ms: Option<u64>,
+    max_log_bytes: u64,
+    outcome: Option<Outcome>,
 }
 
 impl View {
-    fn of(job: &Job) -> Self {
-        Self {
-            command: job.command.clone(),
-            log_path: job.log_path.clone(),
-            started: job.started,
-            shared: Arc::clone(&job.shared),
+    fn log_bytes(&self) -> u64 {
+        std::fs::metadata(&self.log_path).map_or(0, |metadata| metadata.len())
+    }
+
+    fn log_truncated(&self) -> bool {
+        match &self.outcome {
+            Some(Outcome::Exited(exit)) => exit.log_truncated,
+            // The truncation note takes the log past the limit.
+            _ => self.log_bytes() > self.max_log_bytes,
         }
     }
 
-    fn log_bytes(&self) -> u64 {
-        self.shared.log_bytes.load(Ordering::Acquire)
+    const fn state(&self) -> &'static str {
+        match self.outcome {
+            None => "running",
+            Some(Outcome::Exited(_)) => "exited",
+            Some(Outcome::Lost) => "lost",
+        }
     }
 
-    fn status_json(&self, job_id: &str) -> serde_json::Value {
-        let exit = self.shared.exit();
-        let runtime = exit.map_or_else(
-            || self.started.elapsed(),
-            |exit| exit.finished.duration_since(self.started),
-        );
-        json!({
-            "job_id": job_id,
-            "state": if exit.is_some() { "exited" } else { "running" },
+    const fn exit(&self) -> Option<&ExitRecord> {
+        match &self.outcome {
+            Some(Outcome::Exited(exit)) => Some(exit),
+            _ => None,
+        }
+    }
+
+    fn status_json(&self) -> serde_json::Value {
+        let exit = self.exit();
+        let runtime_ms = match &self.outcome {
+            None => Some(now_ms().saturating_sub(self.started_at_ms)),
+            Some(Outcome::Exited(exit)) => {
+                Some(exit.ended_at_ms.saturating_sub(self.started_at_ms))
+            }
+            Some(Outcome::Lost) => None,
+        };
+        let mut status = json!({
+            "job_id": self.job_id,
+            "state": self.state(),
             "exit_code": exit.and_then(|exit| exit.code),
             "signal": exit.and_then(|exit| exit.signal),
-            "runtime_ms": millis(runtime),
+            "runtime_ms": runtime_ms,
             "command": command_preview(&self.command),
             "log_path": self.log_path,
             "log_bytes": self.log_bytes(),
-            "log_truncated": self.shared.log_truncated.load(Ordering::Acquire),
-        })
+            "log_truncated": self.log_truncated(),
+        });
+        if let Some(timeout_ms) = self.timeout_ms {
+            status["timeout_ms"] = json!(timeout_ms);
+            status["timed_out"] = json!(exit.is_some_and(|exit| exit.timed_out));
+        }
+        if let Some(error) = exit.and_then(|exit| exit.error.as_deref()) {
+            status["error"] = json!(error);
+        }
+        status
     }
 
     /// Readable text of the last `bytes` of the log, and whether earlier output was left out.
-    fn tail(&self, bytes: u64) -> (String, u64, bool) {
+    fn tail(&self, bytes: u64) -> (String, bool) {
         let size = self.log_bytes();
         let start = size.saturating_sub(bytes);
         let text = read_range(&self.log_path, start, size - start)
             .map(|bytes| readable(&bytes))
             .unwrap_or_default();
-        (text, start, start > 0)
+        (text, start > 0)
+    }
+
+    /// What ended the job, in words.
+    fn outcome_words(&self) -> String {
+        match &self.outcome {
+            None => "is running".to_owned(),
+            Some(Outcome::Lost) => "was lost: it stopped without recording an exit status (for example the computer restarted or its supervisor was killed), so its log may be incomplete".to_owned(),
+            Some(Outcome::Exited(exit)) => {
+                let runtime = exit.ended_at_ms.saturating_sub(self.started_at_ms) / 1000;
+                if let Some(error) = &exit.error {
+                    return format!("could not start: {error}");
+                }
+                let ended = match (exit.code, exit.signal) {
+                    (Some(code), _) => format!("exited with status {code}"),
+                    (None, Some(signal)) => format!("was killed by signal {signal}"),
+                    (None, None) => "exited".to_owned(),
+                };
+                if exit.timed_out {
+                    format!(
+                        "timed out (timeout_ms {}) and was terminated after {runtime} s; it {ended}",
+                        self.timeout_ms.unwrap_or_default()
+                    )
+                } else {
+                    format!("{ended} after {runtime} s")
+                }
+            }
+        }
     }
 }
 
-fn outcome(exit: Exit) -> String {
-    match (exit.code, exit.signal) {
-        (Some(code), _) => format!("exited with status {code}"),
-        (None, Some(signal)) => format!("was killed by signal {signal}"),
-        (None, None) => "exited".to_owned(),
-    }
-}
-
-/// The exit notification for a job the session has not seen exit.
-fn notification(job_id: &str, view: &View, exit: Exit) -> Notification {
-    let (tail, _, earlier) = view.tail(NOTIFICATION_TAIL_BYTES);
+/// The exit notification for a job the session has not seen end.
+fn notification(view: &View) -> Notification {
+    let (tail, earlier) = view.tail(NOTIFICATION_TAIL_BYTES);
     let tail = tail.trim_end();
     let mut text = format!(
-        "Background command update (automatic message from Bcode, not from the user): job {job_id} {} after {} s.\nCommand: {}\nLog: {} ({} bytes{})",
-        outcome(exit),
-        exit.finished.duration_since(view.started).as_secs(),
+        "Background command update (automatic message from Bcode, not from the user): job {} {}.\nCommand: {}\nLog: {} ({} bytes{})",
+        view.job_id,
+        view.outcome_words(),
         command_preview(&view.command),
         view.log_path.display(),
         view.log_bytes(),
-        if view.shared.log_truncated.load(Ordering::Acquire) {
+        if view.log_truncated() {
             ", truncated"
         } else {
             ""
@@ -629,21 +631,42 @@ impl BackgroundJobs {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reserve a job for `session_id` within `limits`, returning its identifier.
+    /// The job `job_id`, from memory or, when `artifact_dir` is given, from its files.
+    fn find<'a>(
+        state: &'a mut State,
+        job_id: &str,
+        artifact_dir: Option<&Path>,
+    ) -> Option<&'a mut Job> {
+        if !state.jobs.contains_key(job_id) {
+            let files = JobFiles::new(&jobs_dir(artifact_dir?), job_id)?;
+            let job = Job::load(files)?;
+            state.jobs.insert(job_id.to_owned(), job);
+        }
+        let finished = state.jobs.get_mut(job_id)?.observe().is_some();
+        if finished {
+            Self::retire(state, job_id);
+        }
+        state.jobs.get_mut(job_id)
+    }
+
+    /// Reserve a job of `owner` within `limits`, returning its files and record.
     fn reserve(
         &self,
         owner: &Owner<'_>,
-        command: &str,
+        spawn: &Spawn,
         limits: Limits,
-        shared: &Arc<Shared>,
-    ) -> Result<(String, PathBuf), String> {
+    ) -> Result<(JobFiles, JobRecord), String> {
         let mut state = self.lock();
-        let running = state.jobs.values().filter(|job| job.running()).count();
-        let session_running = state
-            .jobs
-            .values()
-            .filter(|job| job.running() && job.session_id == owner.session_id)
-            .count();
+        let mut running = 0;
+        let mut session_running = 0;
+        for job in state.jobs.values_mut() {
+            if job.observe().is_none() {
+                running += 1;
+                if job.record.session_id == owner.session_id {
+                    session_running += 1;
+                }
+            }
+        }
         if session_running >= limits.per_session {
             return Err(format!(
                 "this session already runs {session_running} background commands (limit {}, `[tools.shell.background] max_jobs_per_session`); wait for one with shell.job or terminate one first",
@@ -656,34 +679,55 @@ impl BackgroundJobs {
                 limits.total
             ));
         }
-        state.next += 1;
-        let job_id = format!("job-{}-{}", process_nonce(), state.next);
-        let log_path = owner
-            .artifact_dir
-            .join("shell-jobs")
-            .join(format!("{job_id}.log"));
+        let dir = jobs_dir(owner.artifact_dir);
+        let files = loop {
+            let job_id = new_job_id();
+            if state.jobs.contains_key(&job_id) {
+                continue;
+            }
+            let files = JobFiles::new(&dir, &job_id).ok_or("invalid job identifier")?;
+            if !files.record().exists() {
+                break files;
+            }
+        };
+        let started_at_ms = now_ms();
+        let record = JobRecord {
+            version: FORMAT_VERSION,
+            job_id: files.job_id().to_owned(),
+            session_id: owner.session_id.to_owned(),
+            command: spawn.command.clone(),
+            program: spawn.program.clone(),
+            args: spawn.args.clone(),
+            started_at_ms,
+            timeout_ms: spawn.timeout_ms,
+            deadline_at_ms: spawn
+                .timeout_ms
+                .map(|timeout| started_at_ms.saturating_add(timeout)),
+            max_log_bytes: limits.max_log_bytes,
+        };
         state.jobs.insert(
-            job_id.clone(),
+            files.job_id().to_owned(),
             Job {
-                session_id: owner.session_id.to_owned(),
-                command: command.to_owned(),
-                log_path: log_path.clone(),
-                started: Instant::now(),
-                pid: None,
-                shared: Arc::clone(shared),
+                files: files.clone(),
+                record: record.clone(),
+                process: None,
+                outcome: None,
                 exit_seen: false,
                 exit_collected: false,
             },
         );
         drop(state);
-        Ok((job_id, log_path))
+        Ok((files, record))
     }
 
-    fn forget(&self, job_id: &str) {
-        self.lock().jobs.remove(job_id);
+    /// Forget a job that did not start and remove its files.
+    fn discard(&self, files: &JobFiles) {
+        self.lock().jobs.remove(files.job_id());
+        files.remove_all();
     }
 
-    /// Remember the job as finished, forgetting the oldest finished jobs beyond the bound.
+    /// Remember the job as finished, dropping the oldest finished jobs beyond the bound from
+    /// memory (their files stay).
     fn retire(state: &mut State, job_id: &str) {
         if state.finished.iter().any(|id| id == job_id) {
             return;
@@ -710,6 +754,23 @@ impl BackgroundJobs {
         }
     }
 
+    /// Wait up to `budget` for `job_id` to finish, giving up early when `cancelled` says so.
+    fn wait(&self, job_id: &str, budget: Duration, cancelled: &dyn Fn() -> bool) -> Option<View> {
+        let deadline = Instant::now() + budget;
+        loop {
+            let view = {
+                let mut state = self.lock();
+                let view = Self::find(&mut state, job_id, None).map(|job| job.view());
+                drop(state);
+                view?
+            };
+            if view.outcome.is_some() || Instant::now() >= deadline || cancelled() {
+                return Some(view);
+            }
+            std::thread::sleep(WAIT_SLICE.min(deadline.saturating_duration_since(Instant::now())));
+        }
+    }
+
     /// Start `spawn` as a background job of `owner` and answer `shell.run`.
     pub fn start(
         &self,
@@ -718,46 +779,31 @@ impl BackgroundJobs {
         limits: Limits,
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
-        let shared = Arc::new(Shared::default());
-        let (job_id, log_path) = match self.reserve(owner, &spawn.command, limits, &shared) {
+        let (files, record) = match self.reserve(owner, spawn, limits) {
             Ok(reserved) => reserved,
             Err(message) => return error_response(message),
         };
+        let job_id = files.job_id().to_owned();
         let started = (|| {
             register(owner, &job_id)?;
-            let directory = log_path
-                .parent()
-                .ok_or_else(|| "the job log has no directory".to_owned())?;
-            std::fs::create_dir_all(directory)
-                .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-            let log = std::fs::File::create(&log_path)
-                .map_err(|error| format!("cannot create {}: {error}", log_path.display()))?;
-            spawn_process(spawn, log, limits.max_log_bytes, &shared)
+            std::fs::create_dir_all(files.dir())
+                .map_err(|error| format!("cannot create {}: {error}", files.dir().display()))?;
+            write_atomic(&files.record(), &record)
+                .map_err(|error| format!("cannot write {}: {error}", files.record().display()))?;
+            start_supervisor(spawn, &files)
         })();
-        let pid = match started {
-            Ok(pid) => pid,
-            Err(message) => {
-                self.forget(&job_id);
-                return error_response(message);
-            }
+        if let Err(message) = started {
+            self.discard(&files);
+            return error_response(message);
+        }
+        if !self.lock().jobs.contains_key(&job_id) {
+            // Terminated (its session was deleted) while starting.
+            return error_response("the background job was terminated while starting");
+        }
+        let Some(view) = self.wait(&job_id, INITIAL_WAIT, cancelled) else {
+            return error_response("the background job was terminated while starting");
         };
-        let view = {
-            let mut state = self.lock();
-            let view = state.jobs.get_mut(&job_id).map(|job| {
-                job.pid = Some(pid);
-                View::of(job)
-            });
-            drop(state);
-            let Some(view) = view else {
-                // Terminated (its session was deleted) while starting.
-                signal_group_kill(pid);
-                return error_response("the background job was terminated while starting");
-            };
-            view
-        };
-        let exit = shared.wait(INITIAL_WAIT, cancelled);
-        if exit.is_some() {
-            shared.drain();
+        if view.outcome.is_some() {
             self.saw_exit(&job_id);
         } else {
             // Give a quick command's first output a moment to appear.
@@ -766,58 +812,72 @@ impl BackgroundJobs {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        if let Some(error) = view.exit().and_then(|exit| exit.error.clone()) {
+            return error_response(format!("the background command could not start: {error}"));
+        }
         let first = read_range(&view.log_path, 0, FIRST_OUTPUT_BYTES).unwrap_or_default();
-        let mut result = view.status_json(&job_id);
+        let mut result = view.status_json();
         result["mode"] = json!("background");
         result["first_output"] = json!(readable(&first));
         result["first_output_truncated"] = json!(view.log_bytes() > first.len() as u64);
-        result["note"] = json!(if exit.is_some() {
+        result["note"] = json!(if view.outcome.is_some() {
             "The command already exited; its full output is in the log (read it with shell.job action output)."
+        } else if record.timeout_ms.is_some() {
+            "The command keeps running after this turn ends, and across Bcode restarts, until it exits or its timeout_ms passes (then it is terminated). This session receives an automatic message when it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
         } else {
-            "The command keeps running after this turn ends. This session receives an automatic message when it exits. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted. Jobs do not survive a Bcode restart."
+            "The command keeps running after this turn ends, and across Bcode restarts, until it exits. This session receives an automatic message when it ends. Use shell.job to check status, read output, wait, or terminate it; it is also terminated when the session is deleted."
         });
-        let failed = exit.is_some_and(|exit| exit.code != Some(0));
+        let failed = view
+            .exit()
+            .is_some_and(|exit| exit.code != Some(0) || exit.timed_out);
         json_output(&result, failed)
     }
 
-    /// Mark that the session saw the job's exit, so no notification is sent for it.
+    /// Mark that the session saw the job's exit, so no notification is sent for it, even after
+    /// a restart.
     fn saw_exit(&self, job_id: &str) {
         let mut state = self.lock();
         if let Some(job) = state.jobs.get_mut(job_id) {
-            job.exit_seen = true;
+            if !job.exit_seen {
+                job.exit_seen = true;
+                let _ = std::fs::write(job.files.seen(), b"");
+            }
             Self::retire(&mut state, job_id);
         }
     }
 
     /// The caller's view of a job, when it belongs to `session_id`.
-    fn view(&self, session_id: &str, job_id: &str) -> Option<View> {
-        self.lock()
-            .jobs
-            .get(job_id)
-            .filter(|job| job.session_id == session_id)
-            .map(View::of)
+    fn view(&self, session_id: &str, job_id: &str, artifact_dir: Option<&Path>) -> Option<View> {
+        let mut state = self.lock();
+        Self::find(&mut state, job_id, artifact_dir)
+            .filter(|job| job.record.session_id == session_id)
+            .map(|job| job.view())
     }
 
-    /// Answer `shell.job` for `session_id`.
+    /// Answer `shell.job` for `session_id`, whose artifact directory is `artifact_dir`.
     pub fn job_tool(
         &self,
         session_id: &str,
+        artifact_dir: Option<&Path>,
         arguments: &JobArguments,
         cancelled: &dyn Fn() -> bool,
     ) -> ToolInvocationResponse {
         let job_id = arguments.job_id.as_str();
-        let Some(view) = self.view(session_id, job_id) else {
+        let Some(view) = self.view(session_id, job_id, artifact_dir) else {
             return json_output(
                 &json!({
                     "job_id": job_id,
                     "state": "unknown",
-                    "note": "No background job with this handle in this session. Jobs do not survive a Bcode restart, and finished jobs are forgotten after a while.",
+                    "note": "No background job with this handle in this session.",
                 }),
                 true,
             );
         };
-        let mut result = match arguments.action {
-            JobAction::Status => view.status_json(job_id),
+        let (view, mut result) = match arguments.action {
+            JobAction::Status => {
+                let status = view.status_json();
+                (view, status)
+            }
             JobAction::Output => {
                 let size = view.log_bytes();
                 let (start, length) = arguments.offset.map_or_else(
@@ -840,11 +900,11 @@ impl BackgroundJobs {
                 );
                 let bytes =
                     read_range(&view.log_path, start, length.min(size - start)).unwrap_or_default();
-                let mut result = view.status_json(job_id);
+                let mut result = view.status_json();
                 result["output_offset"] = json!(start);
                 result["output_end"] = json!(start + bytes.len() as u64);
                 result["output"] = json!(readable(&bytes));
-                result
+                (view, result)
             }
             JobAction::Wait => {
                 let budget = Duration::from_millis(
@@ -853,104 +913,128 @@ impl BackgroundJobs {
                         .unwrap_or(DEFAULT_WAIT_MS)
                         .min(MAX_WAIT_MS),
                 );
-                let exit = view.shared.wait(budget, cancelled);
-                if exit.is_some() {
-                    view.shared.drain();
-                }
-                let mut result = view.status_json(job_id);
-                let (tail, _, earlier) = view.tail(DEFAULT_TAIL_BYTES);
-                result["timed_out"] = json!(exit.is_none() && !cancelled());
+                let view = self.wait(job_id, budget, cancelled).unwrap_or(view);
+                let mut result = view.status_json();
+                let (tail, earlier) = view.tail(DEFAULT_TAIL_BYTES);
+                result["timed_out"] = json!(view.outcome.is_none() && !cancelled());
                 result["output_tail"] = json!(tail);
                 result["output_tail_shortened"] = json!(earlier);
-                result
+                if view.exit().is_some_and(|exit| exit.timed_out) {
+                    result["job_timed_out"] = json!(true);
+                }
+                (view, result)
             }
             JobAction::Terminate => {
-                self.kill(job_id, cancelled);
-                let mut result = view.status_json(job_id);
+                let view = self.kill(job_id, cancelled).unwrap_or(view);
+                let mut result = view.status_json();
                 result["terminated"] = json!(true);
-                result
+                (view, result)
             }
         };
-        if view.shared.exit().is_some() {
+        if view.outcome.is_some() {
             self.saw_exit(job_id);
-            result["note"] = json!("The job is finished; its log stays readable for a while.");
+            result["note"] =
+                json!("The job is finished; its log stays readable until the session is deleted.");
         }
         json_output(&result, false)
     }
 
-    /// Terminate a job's process group: `SIGTERM`, then `SIGKILL` after a grace period.
-    fn kill(&self, job_id: &str, cancelled: &dyn Fn() -> bool) {
-        let Some((pid, shared)) = self
-            .lock()
-            .jobs
-            .get(job_id)
-            .map(|job| (job.pid, Arc::clone(&job.shared)))
-        else {
-            return;
-        };
-        let Some(pid) = pid else {
-            return;
-        };
-        #[cfg(unix)]
-        {
-            signal_group(pid, libc::SIGTERM);
-            if shared.wait(TERMINATE_GRACE, cancelled).is_none() {
-                signal_group(pid, libc::SIGKILL);
-                shared.wait(TERMINATE_GRACE, &|| false);
+    /// The job's process record, while it runs.
+    fn running_process(&self, job_id: &str) -> Option<ProcessRecord> {
+        let mut state = self.lock();
+        let process = Self::find(&mut state, job_id, None)
+            .and_then(|job| job.observe().is_none().then(|| job.process.clone()))
+            .flatten();
+        drop(state);
+        process
+    }
+
+    /// Terminate a job's process group: `SIGTERM`, then `SIGKILL` after a grace period
+    /// (`TerminateJobObject` on Windows). Returns the job's view afterwards.
+    fn kill(&self, job_id: &str, cancelled: &dyn Fn() -> bool) -> Option<View> {
+        if let Some(process) = self.running_process(job_id) {
+            let _ = supervisor::stop_recorded(&process, Stop::Terminate);
+            let ended = self
+                .wait(job_id, TERMINATE_GRACE, cancelled)
+                .is_some_and(|view| view.outcome.is_some());
+            if !ended {
+                let _ = supervisor::stop_recorded(&process, Stop::Kill);
+                self.wait(job_id, TERMINATE_GRACE, &|| false);
             }
-            // Descendants that outlived the command are part of the job too.
-            signal_group(pid, libc::SIGKILL);
         }
-        #[cfg(not(unix))]
-        let _ = (pid, shared, cancelled);
+        let mut state = self.lock();
+        Self::find(&mut state, job_id, None).map(|job| job.view())
     }
 
     /// Answer the host's `bcode.background-job/v1` status request.
     #[must_use]
     pub fn status(&self, request: &JobRequest) -> StatusResponse {
         let mut state = self.lock();
-        let Some(job) = state.jobs.get_mut(&request.job_id) else {
+        let Some(job) = Self::find(
+            &mut state,
+            &request.job_id,
+            request.artifact_root.as_deref(),
+        ) else {
             return StatusResponse::Unknown;
         };
-        let Some(exit) = job.shared.exit() else {
+        if job.observe().is_none() {
             return StatusResponse::Running;
-        };
-        let first_collection = !job.exit_collected;
-        job.exit_collected = true;
-        let send = first_collection && !job.exit_seen;
-        let view = View::of(job);
-        Self::retire(&mut state, &request.job_id);
-        drop(state);
-        if send {
-            view.shared.drain();
         }
+        job.exit_collected = true;
+        let send = !job.exit_seen;
+        let view = job.view();
+        drop(state);
+        // Worded every time the host asks: the host delivers it at most once (keyed by job) and
+        // stops asking once it has.
         StatusResponse::Exited {
-            notification: send.then(|| notification(&request.job_id, &view, exit)),
+            notification: send.then(|| notification(&view)),
         }
     }
 
-    /// Answer the host's terminate request for a job whose session ended: kill it and forget it.
+    /// Answer the host's terminate request for a job whose session ended: kill it, then forget
+    /// it and remove its files.
     #[must_use]
     pub fn terminate(&self, request: &JobRequest) -> TerminateResponse {
-        let known = self.lock().jobs.contains_key(&request.job_id);
-        if known {
-            self.kill(&request.job_id, &|| false);
-            self.lock().finished.retain(|id| id != &request.job_id);
-            self.forget(&request.job_id);
+        let files = {
+            let mut state = self.lock();
+            Self::find(
+                &mut state,
+                &request.job_id,
+                request.artifact_root.as_deref(),
+            )
+            .map(|job| job.files.clone())
+        };
+        let Some(files) = files else {
+            return TerminateResponse { known: false };
+        };
+        self.kill(&request.job_id, &|| false);
+        {
+            let mut state = self.lock();
+            state.finished.retain(|id| id != &request.job_id);
+            state.jobs.remove(&request.job_id);
         }
-        TerminateResponse { known }
+        files.remove_all();
+        TerminateResponse { known: true }
     }
 
-    /// Kill every job's process group, as when the plugin is deactivated.
+    /// Kill every job's process group, so tests leave nothing running.
+    #[cfg(test)]
     pub fn terminate_all(&self) {
-        let pids = self
-            .lock()
-            .jobs
-            .values()
-            .filter_map(|job| job.pid)
-            .collect::<Vec<_>>();
-        for pid in pids {
-            signal_group_kill(pid);
+        let processes = {
+            let mut state = self.lock();
+            state
+                .jobs
+                .values_mut()
+                .filter_map(|job| {
+                    job.observe();
+                    job.process
+                        .clone()
+                        .or_else(|| read_versioned(&job.files.process()))
+                })
+                .collect::<Vec<_>>()
+        };
+        for process in processes {
+            let _ = supervisor::stop_recorded(&process, Stop::Kill);
         }
     }
 
@@ -977,13 +1061,6 @@ impl BackgroundJobs {
         };
         encoded.map_err(|error| ("encode_failed".to_owned(), error.to_string()))
     }
-}
-
-fn signal_group_kill(pid: u32) {
-    #[cfg(unix)]
-    signal_group(pid, libc::SIGKILL);
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 #[cfg(all(test, unix))]

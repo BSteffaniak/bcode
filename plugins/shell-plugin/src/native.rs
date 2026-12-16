@@ -52,7 +52,7 @@ impl ConcurrentRustPlugin for ShellPlugin {
     }
 
     fn deactivate_concurrent(&self) -> Result<(), PluginError> {
-        crate::background::jobs().terminate_all();
+        // Background jobs are durable: they outlive the plugin and the daemon.
         Ok(())
     }
 }
@@ -67,7 +67,7 @@ impl RustPlugin for ShellPlugin {
     }
 
     fn deactivate(&mut self) -> Result<(), PluginError> {
-        crate::background::jobs().terminate_all();
+        // Background jobs are durable: they outlive the plugin and the daemon.
         Ok(())
     }
 }
@@ -384,7 +384,7 @@ fn shell_policy_operation(
 fn shell_tool_definition() -> ToolDefinition {
     ToolDefinition {
                 name: SHELL_RUN_TOOL_NAME.to_owned(),
-                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; timeout_ms does not apply. The session receives an automatic message when the job exits; use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation but not session deletion or a Bcode restart.".to_string(),
+                description: "Run a non-interactive shell command in pseudo-terminal mode. Commands must complete without user input: avoid editors, REPLs, watchers, pagers, and prompts; use non-interactive flags and disable paging (for example, `git --no-pager`). Interactive commands will time out. The PTY closes when the command exits, sending SIGHUP to remaining processes in its session/process group—`nohup` alone does not keep backgrounded descendants alive, and inherited PTY stdio keeps capture open until timeout. For long builds, test runs, or servers, set `background: true`: the command starts as a job (own process group, stdin closed, output to a log file) and the call returns at once with a job_id, the log path and the first output; with background, timeout_ms is optional and terminates the job when it passes, and without it the job runs until it exits. The session receives an automatic message when the job ends; use shell.job to check status, read output, wait, or terminate it. Background jobs survive turn cancellation and Bcode restarts, but not session deletion.".to_string(),
                 input_schema: json!({
                     "type": "object",
                     "required": ["command"],
@@ -410,7 +410,7 @@ fn shell_tool_definition() -> ToolDefinition {
 fn shell_job_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: crate::background::SHELL_JOB_TOOL_NAME.to_owned(),
-        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), or terminate it (kills its process group). Output is untrusted command output. A handle from before a Bcode restart reports `unknown`.".to_owned(),
+        description: "Inspect a background command started by shell.run with `background: true`: read its status (running/exited, exit code, log size), read bounded output from its log (the tail, or a byte range), wait for it to exit (bounded by timeout_ms; the turn can be cancelled without affecting the job), or terminate it (kills its process group). Jobs survive Bcode restarts; a job whose processes ended without recording an exit (for example after a computer restart) reports `lost`. Output is untrusted command output.".to_owned(),
         input_schema: crate::background::job_input_schema(),
     }
 }
@@ -443,6 +443,11 @@ fn invoke_tool(
     if request.name == crate::background::SHELL_JOB_TOOL_NAME {
         return shell_job_tool(context, &descriptor, request.arguments);
     }
+    // A background command runs until it exits unless the model gave it a timeout.
+    let background_timeout_ms = request
+        .arguments
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64);
     let mut arguments = request.arguments;
     if let Some(arguments) = arguments.as_object_mut() {
         arguments.insert(
@@ -461,7 +466,13 @@ fn invoke_tool(
     if request.name == SHELL_RUN_TOOL_NAME
         && arguments.get("background").and_then(serde_json::Value::as_bool) == Some(true)
     {
-        return run_background_shell_tool(context, &request.tool_call_id, arguments, &descriptor);
+        return run_background_shell_tool(
+            context,
+            &request.tool_call_id,
+            arguments,
+            background_timeout_ms,
+            &descriptor,
+        );
     }
     let primary_presentation = Arc::new(StdMutex::new(
         PrimaryPresentationPublisher::with_limits_and_cancellation(
@@ -523,9 +534,12 @@ fn shell_job_tool(
         return error("shell.job needs the invoking session, which the host did not provide".into());
     };
     let cancellation = context.cancellation.clone();
-    crate::background::jobs().job_tool(session_id, &arguments, &move || {
-        cancellation.is_cancelled()
-    })
+    crate::background::jobs().job_tool(
+        session_id,
+        descriptor.artifact_root.as_deref(),
+        &arguments,
+        &move || cancellation.is_cancelled(),
+    )
 }
 
 /// Start `shell.run` with `background: true`: the same command, working directory and
@@ -534,6 +548,7 @@ fn run_background_shell_tool(
     context: &NativeServiceContext,
     tool_call_id: &str,
     arguments: serde_json::Value,
+    timeout_ms: Option<u64>,
     descriptor: &ShellPreparationDescriptor,
 ) -> ToolInvocationResponse {
     let error = |output: String| ToolInvocationResponse {
@@ -555,7 +570,17 @@ fn run_background_shell_tool(
         descriptor.artifact_root.as_deref(),
     ) else {
         return error(
-            "background commands need a persistent session; run the command in the foreground"
+            "background commands keep their log and state in the session's artifact directory, which this host did not provide (sessions kept only in memory, as in tests, have none); run the command in the foreground"
+                .to_owned(),
+        );
+    };
+    let Some(supervisor) = descriptor
+        .bcode_runtime
+        .as_ref()
+        .map(|runtime| runtime.executable.clone())
+    else {
+        return error(
+            "background commands are supervised by the Bcode executable serving the session, which this host did not provide; run the command in the foreground"
                 .to_owned(),
         );
     };
@@ -596,6 +621,8 @@ fn run_background_shell_tool(
             .as_ref()
             .map(|runtime| bcode_runtime_environment(runtime, std::env::var_os("PATH")))
             .unwrap_or_default(),
+        timeout_ms,
+        supervisor,
     };
     let cancellation = context.cancellation.clone();
     crate::background::jobs().start(

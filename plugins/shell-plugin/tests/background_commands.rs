@@ -6,6 +6,17 @@
 //! `shell.run` with `background: true` and `shell.job` through the plugin's service entry, with
 //! the host context a daemon supplies and a fake host that accepts job registrations.
 
+/// Runs the job supervisor when this test binary is started as one: the host context names a
+/// script that runs only this test as the "Bcode executable".
+#[test]
+fn supervisor_process() {
+    if let Some(record) = std::env::var_os(bcode_shell_plugin::job_supervisor::RECORD_ENV) {
+        std::process::exit(bcode_shell_plugin::job_supervisor::supervise(
+            std::path::Path::new(&record),
+        ));
+    }
+}
+
 use bcode_plugin_sdk::background_job::{JobRequest, StatusResponse};
 use bcode_plugin_sdk::tool_service::{invoke_tool_request, prepare_tool_request};
 use bcode_plugin_sdk::{
@@ -70,6 +81,25 @@ struct Session {
 }
 
 impl Session {
+    /// A script standing in for the Bcode executable: it runs this binary's supervisor test.
+    fn supervisor(&self) -> std::path::PathBuf {
+        let script = self.dir.path().join("supervisor.sh");
+        if !script.exists() {
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\nexec '{}' --exact supervisor_process --nocapture --test-threads=1 -q\n",
+                    std::env::current_exe().unwrap().display()
+                ),
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+            std::fs::set_permissions(&script, permissions).unwrap();
+        }
+        script
+    }
+
     fn host_context(&self) -> Vec<ToolHostContextEntry> {
         vec![
             ToolHostContextEntry {
@@ -87,6 +117,18 @@ impl Session {
                 ..bcode_tool::ToolSessionRuntimeContext::default()
             }
             .host_context_entry(),
+            ToolHostContextEntry {
+                schema: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA.to_owned(),
+                schema_version: bcode_tool::TOOL_BCODE_RUNTIME_CONTEXT_SCHEMA_VERSION,
+                payload: serde_json::to_value(bcode_tool::ToolBcodeRuntimeContext {
+                    executable: self.supervisor(),
+                    cli_directory: None,
+                    state_root: self.dir.path().join("state"),
+                    config_file: None,
+                    session_id: self.id.to_owned(),
+                })
+                .unwrap(),
+            },
         ]
     }
 

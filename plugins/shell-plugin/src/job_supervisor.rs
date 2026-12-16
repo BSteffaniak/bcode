@@ -1,0 +1,646 @@
+//! Supervisor of one durable background job, and the files it shares with the plugin.
+//!
+//! A background command does not run as a child of the daemon. The plugin writes the job's
+//! record and starts a supervisor process, detached from the daemon (its own session on Unix;
+//! a detached, new process group on Windows), through the Bcode executable serving the session
+//! (`bcode __bcode-shell-job-supervisor`, with the record's path in [`RECORD_ENV`]). The
+//! supervisor:
+//!
+//! * starts the command in its own process group (Unix) or Job Object (Windows), with stdin
+//!   closed and output copied to the job's log, kept up to the record's `max_log_bytes`;
+//! * records the supervisor's and the command's process identity (process id and start time,
+//!   which defeats process-id reuse) in the process file;
+//! * terminates the group when the record's deadline passes (`SIGTERM`, then `SIGKILL` after
+//!   [`TERMINATE_GRACE`]; `TerminateJobObject` on Windows), or when the record disappears
+//!   because the session was deleted;
+//! * hangs up what the command left behind when it exits, as a closing terminal does
+//!   (`SIGHUP` to the group; on Windows the Job Object's remaining processes are terminated);
+//! * atomically writes the exit file: exit code or signal, whether the deadline killed it, the
+//!   end time and the log size.
+//!
+//! The daemon stopping does not touch the supervisor, so a job outlives daemon restarts; the
+//! next daemon reads the files to resume following it.
+//!
+//! Files of job `<id>` in its directory (`<session artifacts>/shell-jobs/`):
+//!
+//! * `<id>.json`: the [`JobRecord`], written by the plugin before the supervisor starts;
+//! * `<id>.pid.json`: the [`ProcessRecord`], written by the supervisor once the command runs;
+//! * `<id>.exit.json`: the [`ExitRecord`], written by the supervisor when the command ended;
+//! * `<id>.seen`: written by the plugin when the session saw the exit in a tool result;
+//! * `<id>.log`: the command's output.
+//!
+//! Every file is versioned; a reader treats an unreadable or unknown file as absent.
+
+use std::ffi::OsStr;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+#[path = "job_supervisor/unix.rs"]
+mod platform;
+#[cfg(not(any(unix, windows)))]
+#[path = "job_supervisor/unsupported.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "job_supervisor/windows.rs"]
+mod platform;
+
+/// First argument that makes the Bcode executable run a job supervisor.
+pub const PROCESS_MARKER: &str = "__bcode-shell-job-supervisor";
+/// Environment variable naming the supervised job's record.
+pub const RECORD_ENV: &str = "BCODE_SHELL_JOB_RECORD";
+/// Version of every job file this build writes and reads.
+pub const FORMAT_VERSION: u32 = 1;
+/// How long a terminated group has before it is killed.
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// How often the supervisor checks the deadline while the command runs.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the supervisor checks that its record still exists.
+const RECORD_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// How long an exited command's output may take to reach the log.
+const DRAIN_WAIT: Duration = Duration::from_millis(250);
+/// Longest job identifier accepted as a file name.
+const MAX_JOB_ID_BYTES: usize = 64;
+
+/// Milliseconds since the Unix epoch.
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+/// Whether `job_id` is usable as a job file name: ASCII letters, digits and `-`, bounded.
+#[must_use]
+pub fn is_valid_job_id(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id.len() <= MAX_JOB_ID_BYTES
+        && job_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Paths of one job's files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobFiles {
+    dir: PathBuf,
+    job_id: String,
+}
+
+impl JobFiles {
+    /// Files of `job_id` in `dir`, when the identifier is a valid file name.
+    #[must_use]
+    pub fn new(dir: &Path, job_id: &str) -> Option<Self> {
+        is_valid_job_id(job_id).then(|| Self {
+            dir: dir.to_path_buf(),
+            job_id: job_id.to_owned(),
+        })
+    }
+
+    /// Files of the job whose record is at `record`.
+    #[must_use]
+    pub fn from_record(record: &Path) -> Option<Self> {
+        let job_id = record.file_name()?.to_str()?.strip_suffix(".json")?;
+        Self::new(record.parent()?, job_id)
+    }
+
+    /// The job's identifier.
+    #[must_use]
+    pub fn job_id(&self) -> &str {
+        &self.job_id
+    }
+
+    /// Directory holding the job's files.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn file(&self, suffix: &str) -> PathBuf {
+        self.dir.join(format!("{}{suffix}", self.job_id))
+    }
+
+    /// The [`JobRecord`].
+    #[must_use]
+    pub fn record(&self) -> PathBuf {
+        self.file(".json")
+    }
+
+    /// The [`ProcessRecord`].
+    #[must_use]
+    pub fn process(&self) -> PathBuf {
+        self.file(".pid.json")
+    }
+
+    /// The [`ExitRecord`].
+    #[must_use]
+    pub fn exit(&self) -> PathBuf {
+        self.file(".exit.json")
+    }
+
+    /// Marker that the session saw the exit.
+    #[must_use]
+    pub fn seen(&self) -> PathBuf {
+        self.file(".seen")
+    }
+
+    /// The command's output.
+    #[must_use]
+    pub fn log(&self) -> PathBuf {
+        self.file(".log")
+    }
+
+    /// Remove every file of the job, ignoring files that do not exist.
+    pub fn remove_all(&self) {
+        // The record goes first: a supervisor that still runs sees it gone and stops the job.
+        for path in [
+            self.record(),
+            self.process(),
+            self.exit(),
+            self.seen(),
+            self.log(),
+        ] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// What the plugin asks a supervisor to run, written before the supervisor starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRecord {
+    /// [`FORMAT_VERSION`].
+    pub version: u32,
+    /// The job's identifier.
+    pub job_id: String,
+    /// Session that owns the job.
+    pub session_id: String,
+    /// The command as the model wrote it.
+    pub command: String,
+    /// Program to execute.
+    pub program: String,
+    /// Its arguments.
+    pub args: Vec<String>,
+    /// When the job started, in milliseconds since the Unix epoch.
+    pub started_at_ms: u64,
+    /// The job's `timeout_ms`, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// When the supervisor terminates the job, in milliseconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<u64>,
+    /// Bytes of output kept in the log.
+    pub max_log_bytes: u64,
+}
+
+/// One process, identified across process-id reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIdentity {
+    /// Process id.
+    pub pid: u32,
+    /// Platform start time of the process, when the platform reports one.
+    #[serde(default)]
+    pub started: Option<u64>,
+}
+
+impl ProcessIdentity {
+    /// The identity of the running process `pid`.
+    #[must_use]
+    pub fn of(pid: u32) -> Self {
+        Self {
+            pid,
+            started: platform::start_time(pid),
+        }
+    }
+
+    /// Whether this process still runs: its id is live and, where the platform reports start
+    /// times, it started when recorded (so a reused id does not count).
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        platform::alive(self)
+    }
+}
+
+/// The supervisor's and the command's identities, written once the command runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessRecord {
+    /// [`FORMAT_VERSION`].
+    pub version: u32,
+    /// The supervisor.
+    pub supervisor: ProcessIdentity,
+    /// The command; on Unix it leads the job's process group.
+    pub command: ProcessIdentity,
+    /// Name of the job's Job Object (Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_object: Option<String>,
+}
+
+impl ProcessRecord {
+    /// Whether the supervisor or the command still runs.
+    #[must_use]
+    pub fn alive(&self) -> bool {
+        self.supervisor.alive() || self.command.alive()
+    }
+}
+
+/// How the command ended, written once by its supervisor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExitRecord {
+    /// [`FORMAT_VERSION`].
+    pub version: u32,
+    /// Exit code, when the command exited normally.
+    #[serde(default)]
+    pub code: Option<i32>,
+    /// Signal that ended the command (Unix).
+    #[serde(default)]
+    pub signal: Option<i32>,
+    /// The job's deadline passed and the supervisor terminated it.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// When the command ended, in milliseconds since the Unix epoch.
+    pub ended_at_ms: u64,
+    /// Bytes in the log.
+    #[serde(default)]
+    pub log_bytes: u64,
+    /// Output beyond `max_log_bytes` was discarded.
+    #[serde(default)]
+    pub log_truncated: bool,
+    /// Why the command could not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ExitRecord {
+    fn failed(message: String) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            code: None,
+            signal: None,
+            timed_out: false,
+            ended_at_ms: now_ms(),
+            log_bytes: 0,
+            log_truncated: false,
+            error: Some(message),
+        }
+    }
+}
+
+/// Write `value` as JSON to `path` atomically: readers see the old file or the whole new one.
+///
+/// # Errors
+/// Returns the I/O error of writing, syncing or renaming the file.
+pub fn write_atomic(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(format!(".{}.tmp", std::process::id()));
+    let temporary = PathBuf::from(temporary);
+    let written = (|| {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+/// Read a versioned job file; `None` when it is missing, unreadable or of another version.
+#[must_use]
+pub fn read_versioned<T: serde::de::DeserializeOwned + Versioned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice::<T>(&bytes)
+        .ok()
+        .filter(|value| value.version() == FORMAT_VERSION)
+}
+
+/// A job file carrying [`FORMAT_VERSION`].
+pub trait Versioned {
+    /// The file's version.
+    fn version(&self) -> u32;
+}
+
+impl Versioned for JobRecord {
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl Versioned for ProcessRecord {
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+impl Versioned for ExitRecord {
+    fn version(&self) -> u32 {
+        self.version
+    }
+}
+
+/// How a job's group is stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Ask it to end (`SIGTERM`; Windows has no gentler stop than terminating the Job Object).
+    Terminate,
+    /// End it (`SIGKILL`; `TerminateJobObject`).
+    Kill,
+}
+
+/// Stop the group of the job `process` describes, from a process other than its supervisor.
+///
+/// On Unix the group is signalled only while its leader, the command, is the process recorded
+/// (same id and start time), so a reused process id is never signalled. On Windows the job's
+/// named Job Object is terminated, which exists only while its supervisor runs. Returns whether
+/// anything was signalled.
+#[must_use = "whether anything was signalled"]
+pub fn stop_recorded(process: &ProcessRecord, stop: Stop) -> bool {
+    platform::stop_recorded(process, stop)
+}
+
+/// Start a supervisor from `command`, detached from the starting process.
+///
+/// On Unix it gets its own session; on Windows a detached new process group outside the caller's
+/// Job Object, where allowed.
+///
+/// # Errors
+/// Returns the error of starting the supervisor.
+pub fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    platform::spawn_detached(command)
+}
+
+/// Run the job supervisor when this process was started as one, returning its exit code.
+///
+/// The Bcode executable calls this before anything else; `None` means the process is not a
+/// supervisor.
+#[must_use]
+pub fn process_entry() -> Option<i32> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(PROCESS_MARKER)) {
+        return None;
+    }
+    let Some(record) = std::env::var_os(RECORD_ENV) else {
+        return Some(2);
+    };
+    Some(supervise(Path::new(&record)))
+}
+
+/// Output copied to the log so far.
+#[derive(Debug, Default)]
+struct Output {
+    bytes: AtomicU64,
+    truncated: AtomicBool,
+    done: AtomicBool,
+}
+
+/// Copy the command's output to its log, keeping at most `limit` bytes.
+fn copy_output(mut output: impl std::io::Read, mut log: std::fs::File, limit: u64, state: &Output) {
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut kept = 0_u64;
+    loop {
+        let read = match output.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if state.truncated.load(Ordering::Relaxed) {
+            continue;
+        }
+        let room = usize::try_from(limit.saturating_sub(kept)).unwrap_or(usize::MAX);
+        let take = read.min(room);
+        if take > 0 && log.write_all(&buffer[..take]).is_ok() {
+            kept += take as u64;
+            state.bytes.store(kept, Ordering::Release);
+        }
+        if take < read {
+            let note =
+                format!("\n[bcode: log truncated at {limit} bytes; later output was discarded]\n");
+            if log.write_all(note.as_bytes()).is_ok() {
+                kept += note.len() as u64;
+                state.bytes.store(kept, Ordering::Release);
+            }
+            state.truncated.store(true, Ordering::Release);
+        }
+    }
+    let _ = log.flush();
+    state.done.store(true, Ordering::Release);
+}
+
+/// How the supervised command ended.
+struct Watched {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    orphaned: bool,
+}
+
+/// Wait for the command's exit, stopping its group when the deadline passes or the job's record
+/// disappears.
+fn watch(
+    receiver: &std::sync::mpsc::Receiver<std::io::Result<std::process::ExitStatus>>,
+    group: &platform::Group,
+    files: &JobFiles,
+    deadline_at_ms: Option<u64>,
+) -> Watched {
+    let mut timed_out = false;
+    let mut orphaned = false;
+    let mut kill_at: Option<Instant> = None;
+    let mut killed = false;
+    let mut next_record_check = Instant::now() + RECORD_CHECK_INTERVAL;
+    let status = loop {
+        match receiver.recv_timeout(WATCH_INTERVAL) {
+            Ok(status) => break status.ok(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        let now = Instant::now();
+        match kill_at {
+            None => {
+                if deadline_at_ms.is_some_and(|deadline| now_ms() >= deadline) {
+                    timed_out = true;
+                } else if now >= next_record_check {
+                    next_record_check = now + RECORD_CHECK_INTERVAL;
+                    // The record goes when the session is deleted; nobody follows the job then.
+                    orphaned = matches!(files.record().try_exists(), Ok(false));
+                }
+                if timed_out || orphaned {
+                    group.stop(Stop::Terminate);
+                    kill_at = Some(now + TERMINATE_GRACE);
+                }
+            }
+            Some(at) if !killed && now >= at => {
+                group.stop(Stop::Kill);
+                killed = true;
+            }
+            Some(_) => {}
+        }
+    };
+    Watched {
+        status,
+        timed_out,
+        orphaned,
+    }
+}
+
+/// Supervise the job whose record is at `record_path` until its command ends, returning the
+/// supervisor's exit code.
+#[must_use]
+pub fn supervise(record_path: &Path) -> i32 {
+    let Some(files) = JobFiles::from_record(record_path) else {
+        return 2;
+    };
+    let fail = |message: String| {
+        let _ = write_atomic(&files.exit(), &ExitRecord::failed(message));
+        1
+    };
+    let Some(record) = read_versioned::<JobRecord>(&files.record())
+        .filter(|record| record.job_id == files.job_id())
+    else {
+        return fail("the job record is missing or unreadable".to_owned());
+    };
+    let log = match std::fs::File::create(files.log()) {
+        Ok(log) => log,
+        Err(error) => return fail(format!("cannot create {}: {error}", files.log().display())),
+    };
+    let pipe = std::io::pipe().and_then(|(reader, writer)| {
+        let error_writer = writer.try_clone()?;
+        Ok((reader, writer, error_writer))
+    });
+    let (reader, writer, error_writer) = match pipe {
+        Ok(pipe) => pipe,
+        Err(error) => return fail(format!("cannot create the output pipe: {error}")),
+    };
+    let mut command = std::process::Command::new(&record.program);
+    command
+        .args(&record.args)
+        .stdin(std::process::Stdio::null())
+        .stdout(writer)
+        .stderr(error_writer)
+        .env_remove(RECORD_ENV);
+    // `spawn_in_group` consumes the command, so only the command holds the pipe's write ends.
+    let (mut child, group) = match platform::spawn_in_group(command, files.job_id()) {
+        Ok(spawned) => spawned,
+        Err(error) => return fail(format!("cannot start `{}`: {error}", record.program)),
+    };
+    let process = ProcessRecord {
+        version: FORMAT_VERSION,
+        supervisor: ProcessIdentity::of(std::process::id()),
+        command: ProcessIdentity::of(child.id()),
+        job_object: group.job_object_name(),
+    };
+    if let Err(error) = write_atomic(&files.process(), &process) {
+        group.stop(Stop::Kill);
+        let _ = child.wait();
+        return fail(format!("cannot record the job's processes: {error}"));
+    }
+    let output = Arc::new(Output::default());
+    {
+        let output = Arc::clone(&output);
+        let limit = record.max_log_bytes;
+        std::thread::spawn(move || copy_output(reader, log, limit, &output));
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(child.wait());
+    });
+
+    let Watched {
+        status,
+        timed_out,
+        orphaned,
+    } = watch(&receiver, &group, &files, record.deadline_at_ms);
+    // The command is gone; hang up on what it left behind, as a closing terminal does.
+    group.hang_up();
+    let drain_deadline = Instant::now() + DRAIN_WAIT;
+    while !output.done.load(Ordering::Acquire) && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if orphaned {
+        files.remove_all();
+        return 0;
+    }
+    let exit = ExitRecord {
+        version: FORMAT_VERSION,
+        code: status.and_then(|status| status.code()),
+        signal: status.and_then(platform::exit_signal),
+        timed_out,
+        ended_at_ms: now_ms(),
+        log_bytes: output.bytes.load(Ordering::Acquire),
+        log_truncated: output.truncated.load(Ordering::Acquire),
+        error: None,
+    };
+    i32::from(write_atomic(&files.exit(), &exit).is_err())
+}
+
+/// Read up to `length` bytes of `path` from `offset`.
+///
+/// # Errors
+/// Returns the I/O error of opening or reading the file.
+pub fn read_range(path: &Path, offset: u64, length: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Seek as _;
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let mut bytes = Vec::new();
+    file.take(length).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_files_derive_from_a_valid_identifier() {
+        let files = JobFiles::new(Path::new("/jobs"), "job-0a1b").unwrap();
+        assert_eq!(files.record(), Path::new("/jobs/job-0a1b.json"));
+        assert_eq!(files.exit(), Path::new("/jobs/job-0a1b.exit.json"));
+        assert_eq!(
+            JobFiles::from_record(&files.record()).as_ref(),
+            Some(&files)
+        );
+        for invalid in ["", "../x", "job 1", "job/1", &"j".repeat(65)] {
+            assert!(
+                JobFiles::new(Path::new("/jobs"), invalid).is_none(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_of_another_version_read_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("exit.json");
+        let mut exit = ExitRecord::failed("x".into());
+        write_atomic(&path, &exit).unwrap();
+        assert_eq!(read_versioned::<ExitRecord>(&path), Some(exit.clone()));
+        exit.version = FORMAT_VERSION + 1;
+        write_atomic(&path, &exit).unwrap();
+        assert_eq!(read_versioned::<ExitRecord>(&path), None);
+        std::fs::write(&path, b"{\"version\":1").unwrap();
+        assert_eq!(read_versioned::<ExitRecord>(&path), None);
+    }
+
+    #[test]
+    fn this_process_is_alive_and_a_stale_start_time_is_not() {
+        let me = ProcessIdentity::of(std::process::id());
+        assert!(me.alive());
+        if let Some(started) = me.started {
+            let reused = ProcessIdentity {
+                started: Some(started + 1),
+                ..me
+            };
+            assert!(!reused.alive(), "a reused process id counts as alive");
+        }
+    }
+}

@@ -13,9 +13,9 @@ returns after at most about a second:
 ```json
 {
   "mode": "background",
-  "job_id": "job-3f9c01aa-1",
+  "job_id": "job-3f9c01aa5e7d42b1",
   "state": "running",
-  "log_path": "<state>/session-artifacts/<session>/shell-jobs/job-3f9c01aa-1.log",
+  "log_path": "<sessions>/session-artifacts/<session>/shell-jobs/job-3f9c01aa5e7d42b1.log",
   "log_bytes": 412,
   "first_output": "   Compiling bcode_config v0.0.1 ...",
   "first_output_truncated": false
@@ -25,45 +25,68 @@ returns after at most about a second:
 The command, working directory and environment are resolved exactly as for a foreground run
 (direnv selection, removed variables, the `bcode` runtime variables), and permission policy
 evaluates the same command facts: `background` does not change what is authorized, only how
-the process runs. `timeout_ms` does not apply to a background command.
+the process runs.
+
+`timeout_ms` is optional for a background command. When given, the job is terminated once it
+has run that long (`SIGTERM` to its process group, then `SIGKILL` after 2 s; the Job Object is
+terminated on Windows), and its status and exit notification say it timed out. Without it the
+job runs until it exits. The deadline is recorded with the job, so it holds across daemon
+restarts.
 
 A job:
 
-* runs in its own process group, with stdin closed and stdout and stderr written to its log;
+* runs under a small supervisor process (the Bcode executable serving the session, as a hidden
+  subcommand) that is detached from the daemon, in its own process group (a Job Object on
+  Windows), with stdin closed and stdout and stderr written to its log;
 * keeps at most `max_log_bytes` of output; later output is discarded after a truncation note;
-* keeps running when the turn is cancelled or ends;
-* is killed (its whole process group) by `shell.job` terminate, by deleting its session, and
-  when the daemon stops;
+* keeps running when the turn is cancelled or ends, and when the daemon stops or restarts;
+* is killed (its whole process group) by `shell.job` terminate, by its `timeout_ms`, and by
+  deleting its session;
 * hangs up its process group when the command exits, as a closing terminal does, so `nohup`
-  is needed for anything meant to outlive it.
+  is needed for anything meant to outlive it (on Windows, what the command leaves in its Job
+  Object is terminated).
 
 A command that exits before `shell.run` returns reports `state: "exited"` and its exit code
 directly.
 
 ## Exit notifications
 
-When a job exits, its session receives an automatic message (a session notification, see the
+When a job ends, its session receives an automatic message (a session notification, see the
 [orchestration runtime](orchestration-runtime.md#1-session-notifications)) with the job, exit
-status, run time, log path and the last kilobyte of output. It steers the session's active turn
-at the next round boundary, or starts a follow-up turn when the session is idle. Each job is
-reported at most once, and not at all when the session already saw the exit in a tool result:
-the job exited while `shell.run` waited, or a `shell.job` call reported it.
+status (or that it timed out), run time, log path and the last kilobyte of output. It steers the
+session's active turn at the next round boundary, or starts a follow-up turn when the session is
+idle. Each job is reported at most once, also across daemon restarts, and not at all when the
+session already saw the end in a tool result: the job exited while `shell.run` waited, or a
+`shell.job` call reported it.
+
+## Restarts
+
+Jobs survive daemon restarts. The next daemon resumes following each job:
+
+* a job still running (its supervisor or command is alive, matched by process id and start time
+  so a reused process id does not count) is followed as before;
+* a job that exited while no daemon ran is reported once, from the exit status its supervisor
+  recorded;
+* a job whose processes are gone without a recorded exit (the computer restarted, or the
+  supervisor was killed) reports `state: "lost"`, once.
+
+`shell.job` works on resumed jobs (status, output, wait and terminate), and running resumed jobs
+count toward the limits below.
 
 ## `shell.job`
 
 | `action` | Result |
 |---|---|
-| `status` (default) | `state` (`running` or `exited`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated` |
+| `status` (default) | `state` (`running`, `exited` or `lost`), `exit_code`, `signal`, `runtime_ms`, `log_path`, `log_bytes`, `log_truncated`; for a job with a timeout, `timeout_ms` and `timed_out` |
 | `output` | Status plus `output`: the last `tail_bytes` of the log (default 4 KiB), or `length` bytes from `offset`; at most 64 KiB |
-| `wait` | Waits up to `timeout_ms` (default 30 s, at most 10 min) for the exit, then reports status, `timed_out` and the last 4 KiB of output. Cancelling the turn ends the wait, not the job |
-| `terminate` | Sends `SIGTERM` to the process group, then `SIGKILL` after 2 s |
+| `wait` | Waits up to `timeout_ms` (default 30 s, at most 10 min) for the exit, then reports status, `timed_out` (the wait) and the last 4 KiB of output; `job_timed_out` when the job's own timeout ended it. Cancelling the turn ends the wait, not the job |
+| `terminate` | Sends `SIGTERM` to the process group, then `SIGKILL` after 2 s (terminates the Job Object on Windows) |
 
 Output is read from the log with escape sequences and control characters removed; it is
 untrusted command output. Reads need no permission; terminate is a mutating operation.
 
-A handle reports `unknown` when it belongs to another session, after a daemon restart (jobs do
-not survive one, and no exit notification is sent for them), or once a finished job is
-forgotten: the plugin remembers the latest 64 finished jobs.
+A handle reports `unknown` when it belongs to another session or its files are gone. A job's
+files stay until its session is deleted.
 
 ## Limits
 
@@ -75,8 +98,31 @@ max_log_bytes = 67108864        # bytes kept per job log (64 MiB)
 ```
 
 Starting a job beyond a limit fails with an error naming the limit. The host also follows at
-most 256 jobs per daemon. Background commands need a persistent session (for the log) and are
-supported on Unix.
+most 256 jobs per daemon. Background commands need the session's artifact directory (for the
+job's log and files) and the Bcode executable serving the session (to supervise the job); every
+daemon-backed session has both, only sessions kept in memory (as in tests) lack an artifact
+directory. They are supported on Unix and Windows.
+
+## Durable state
+
+A job's files live in `shell-jobs/` under the session's artifact directory, so they are removed
+with the session:
+
+* `<job>.json`: the job record, written before the supervisor starts (session, command, start
+  time, `timeout_ms` and its deadline, log limit);
+* `<job>.pid.json`: the supervisor's and the command's process id and start time (and the Job
+  Object's name on Windows), written by the supervisor once the command runs;
+* `<job>.exit.json`: exit code or signal, whether it timed out, end time and log size, written
+  atomically by the supervisor when the command ends;
+* `<job>.seen`: the session saw the end in a tool result;
+* `<job>.log`: the output.
+
+Every file is versioned; an unreadable file or one of an unknown version is treated as absent.
+The supervisor checks that the job record still exists; when the record is gone (the session was
+deleted, possibly by a daemon that did not know the job), it stops the job and removes the rest.
+
+Job identifiers are random (`job-` and 16 hexadecimal digits) and checked against existing jobs
+of the session, so they stay unique across restarts.
 
 ## Host contract
 
@@ -86,10 +132,20 @@ The host side is generic; the shell plugin is its only producer today.
   job during the invocation that starts it, before the process starts. The host binds the job
   to the invoking plugin and the invocation's session. A plugin never names a session.
 * `bcode.background-job/v1` (plugin service): `status` answers `running`, `exited` with an
-  optional notification, or `unknown`; `terminate` kills and forgets a job.
+  optional notification, or `unknown`; `terminate` kills and forgets a job. Requests carry the
+  owning session's artifact directory (`artifact_root`), where the plugin finds a job started by
+  an earlier daemon.
 
 The host polls `status` every second while a job runs, delivers the notification with the
 idempotency key `job:<job>:exit` under the plugin's producer identity, and stops following on
-`exited` or `unknown`. Deleting a session terminates its followed jobs. Followed jobs keep the
-daemon from stopping for idleness ([daemon dormancy](daemon-dormancy.md)). Registrations live
-in the daemon only.
+`exited` or `unknown`. A delivery that fails is retried with backoff, then left for the next
+daemon. Deleting a session terminates its followed jobs. Followed jobs keep the daemon from
+stopping for idleness ([daemon dormancy](daemon-dormancy.md)), so exits are delivered promptly.
+
+Registrations are durable: one small file per job in `<sessions>/background-jobs/`, naming the
+plugin, the job and the session. A daemon follows a job only while it holds the registration's
+file lock, so one live daemon of a state location follows each job. At startup a daemon claims
+the registrations no live daemon holds and resumes following them. A registration whose session
+no longer exists (deleted while no daemon ran) has its job terminated and its artifacts removed.
+A registration is removed once the exit was delivered (or the plugin declined to report it, or no
+longer knows the job).

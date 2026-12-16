@@ -53,6 +53,16 @@ tree-sitter-javascript              = { workspace = true, optional = true }
 tree-sitter-python                  = { workspace = true, optional = true }
 url                                 = { workspace = true, optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 bcode_session        = { workspace = true }
 bcode_session_models = { workspace = true }
@@ -74,7 +84,11 @@ embedded-python = [
     "dep:ruff_python_formatter",
 ]
 fail-on-warnings = []
+# The supervisor of durable background jobs ([`job_supervisor`]), which the Bcode executable
+# runs as a hidden subcommand. Light: no plugin runtime or terminal dependencies.
+job-supervisor = ["dep:libc", "dep:windows-sys"]
 native = [
+    "job-supervisor",
     "workflow-step",
     "dep:bcode_agent_profile",
     "dep:bcode_config",
