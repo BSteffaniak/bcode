@@ -343,6 +343,9 @@ impl CodexSession {
             if let Some(model) = model {
                 params["model"] = json!(model);
             }
+            if let Some(instructions) = &launch.developer_instructions {
+                params["developerInstructions"] = json!(instructions);
+            }
             return server.call("thread/resume", params);
         }
         if ephemeral {
@@ -361,6 +364,9 @@ impl CodexSession {
         });
         if let Some(model) = model {
             params["model"] = json!(model);
+        }
+        if let Some(instructions) = &launch.developer_instructions {
+            params["developerInstructions"] = json!(instructions);
         }
         server.call("thread/start", params)
     }

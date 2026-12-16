@@ -625,7 +625,9 @@ impl PluginState {
                 return Err(CodexError::Bounds);
             }
         }
-        let launch = launch(instance, &open.working_directory)?;
+        let mut launch = launch(instance, &open.working_directory)?;
+        // Bcode's instructions, given on every start and resume: native keeps them per process.
+        launch.developer_instructions = open.context.as_ref().map(|context| context.text.clone());
         let binding = open
             .resume
             .clone()
@@ -1040,6 +1042,7 @@ pub(crate) fn launch(instance: &HarnessInstance, cwd: &str) -> Result<Launch, Co
         working_directory: PathBuf::from(cwd),
         ephemeral_credentials: instance.auth.custody == AuthCustodyMode::VaultManaged,
         timeout: Duration::from_secs(30),
+        developer_instructions: None,
     })
 }
 

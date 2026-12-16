@@ -137,6 +137,7 @@ fn installed_native_subscription_exact_first_turn() {
         working_directory: std::env::current_dir().expect("isolated workspace"),
         ephemeral_credentials: false,
         timeout: Duration::from_secs(15),
+        developer_instructions: None,
     };
     let retained_binding = HarnessSessionBinding {
         schema_version: HARNESS_SCHEMA_VERSION,

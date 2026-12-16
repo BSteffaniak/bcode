@@ -37,6 +37,7 @@ fn fixture() -> (TempDir, Launch) {
         working_directory: temp.path().to_owned(),
         ephemeral_credentials: false,
         timeout: Duration::from_secs(2),
+        developer_instructions: None,
     };
     (temp, launch)
 }
@@ -108,6 +109,41 @@ fn start_resume_and_metadata_only_read_preserve_namespace() {
     drop(session);
     let resumed = CodexSession::open(&launch, retained, true).unwrap();
     assert_eq!(resumed.binding().native_session_id, "native-thread");
+}
+
+#[test]
+fn bcode_instructions_reach_thread_start_and_resume() {
+    let (temp, mut launch) = fixture();
+    let session = CodexSession::open(&launch, binding(), false).unwrap();
+    let retained = session.binding().clone();
+    drop(session);
+    launch.developer_instructions = Some("Use pages for diagrams.".into());
+    let session = CodexSession::open(&launch, binding(), false).unwrap();
+    drop(session);
+    drop(CodexSession::open(&launch, retained, true).unwrap());
+    let opens: Vec<_> = calls(&temp)
+        .into_iter()
+        .filter(|call| call["method"] == "thread/start" || call["method"] == "thread/resume")
+        .map(|call| {
+            (
+                call["method"].clone(),
+                call["developerInstructions"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        opens,
+        [
+            ("thread/start".into(), serde_json::Value::Null),
+            ("thread/start".into(), "Use pages for diagrams.".into()),
+            ("thread/resume".into(), "Use pages for diagrams.".into()),
+        ]
+    );
+    launch.developer_instructions = Some("   ".into());
+    assert!(matches!(
+        CodexSession::open(&launch, binding(), false),
+        Err(CodexError::Configuration)
+    ));
 }
 
 #[test]

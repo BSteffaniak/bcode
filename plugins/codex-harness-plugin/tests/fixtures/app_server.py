@@ -46,7 +46,8 @@ for line in sys.stdin:
                               "result": request.get("result"),
                               "success": request.get("result", {}).get("success"),
                               "hasDynamicTools": "dynamicTools" in params,
-                              "dynamicTools": params.get("dynamicTools")}) + "\n")
+                              "dynamicTools": params.get("dynamicTools"),
+                              "developerInstructions": params.get("developerInstructions")}) + "\n")
     if method == "initialize":
         result(request, {"codexHome": "/wrong-home" if os.path.exists("wrong-home") else os.environ["CODEX_HOME"],
                          "userAgent": "bcode/0.0.0 (Linux; fixture) mutable-user-agent", "platformFamily": "unix", "platformOs": "linux"})

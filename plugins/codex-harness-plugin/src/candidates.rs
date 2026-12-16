@@ -194,6 +194,7 @@ fn discover(input: &SearchEnvironment) -> HarnessCandidatesResponseKind {
             working_directory: input.home.clone(),
             ephemeral_credentials: false,
             timeout: PROBE_TIMEOUT,
+            developer_instructions: None,
         };
         let Ok(version) = crate::transport::probe_version(&launch) else {
             complete = false;

@@ -49,6 +49,9 @@ pub struct Launch {
     pub ephemeral_credentials: bool,
     /// Acknowledgment deadline in 1..=120 seconds.
     pub timeout: Duration,
+    /// Bcode's instructions for this process, sent as `developerInstructions` when its
+    /// thread is started or resumed. Per process: a resumed thread must be given them again.
+    pub developer_instructions: Option<String>,
 }
 impl Launch {
     fn validate(&self) -> Result<(), CodexError> {
@@ -57,6 +60,9 @@ impl Launch {
             || !self.working_directory.is_absolute()
             || self.timeout.is_zero()
             || self.timeout > Duration::from_secs(120)
+            || self.developer_instructions.as_ref().is_some_and(|text| {
+                text.trim().is_empty() || text.len() > bcode_harness_models::MAX_HARNESS_TEXT_BYTES
+            })
         {
             return Err(CodexError::Configuration);
         }

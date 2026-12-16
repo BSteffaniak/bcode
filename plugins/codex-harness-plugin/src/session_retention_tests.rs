@@ -17,6 +17,7 @@ fn canonical_ack_pages_forty_native_processes_without_lifetime_gap() {
         working_directory: directory.path().to_owned(),
         ephemeral_credentials: false,
         timeout: std::time::Duration::from_secs(2),
+        developer_instructions: None,
     };
     let binding = HarnessSessionBinding {
         schema_version: HARNESS_SCHEMA_VERSION,
