@@ -643,9 +643,10 @@ pub enum ConfigRecoveryError {
 /// Fingerprint normalized execution policy, excluding presentation and transport.
 ///
 /// Only values that differ from [`BcodeConfig::default`] are hashed, so the digest of an
-/// unchanged configuration survives schema evolution: adding a defaulted field, or
-/// removing one the configuration never set, does not invalidate persisted bindings.
-/// Two configurations of the same build still hash equal only if they are equal.
+/// unchanged configuration survives schema evolution: adding a defaulted field, removing one
+/// the configuration never set, or changing the default of a field it never set does not
+/// invalidate persisted bindings. Two configurations of the same build still hash equal only
+/// if they are equal.
 ///
 /// Provider/plugin settings may
 /// themselves contain sensitive values: only this opaque verification digest is
@@ -655,17 +656,58 @@ pub enum ConfigRecoveryError {
 /// # Errors
 /// Returns `InvalidSource` if the configuration cannot be serialized.
 pub fn execution_fingerprint(config: &BcodeConfig) -> Result<String, ConfigRecoveryError> {
+    let (mut value, mut defaults) = execution_values(config)?;
+    // The defaults lose the same sections as the value, or the top level would never hold
+    // every default key and nothing below it would be pruned.
+    strip_execution_neutral(&mut defaults)?;
+    prune_defaults(&mut value, &defaults);
+    digest(&value)
+}
+
+/// Whether `expected`, a digest persisted by this or an earlier build, verifies `config`.
+///
+/// Builds before the digest pruned defaults correctly hashed every serialized field. Such a
+/// digest still verifies a configuration this build serializes identically, so bindings and
+/// recovery references written by the immediately preceding build keep working; a newer
+/// digest is always the [`execution_fingerprint`] form.
+///
+/// # Errors
+/// Returns `InvalidSource` if the configuration cannot be serialized.
+pub fn execution_fingerprint_matches(
+    config: &BcodeConfig,
+    expected: &str,
+) -> Result<bool, ConfigRecoveryError> {
+    if execution_fingerprint(config)? == expected {
+        return Ok(true);
+    }
+    let (mut value, defaults) = execution_values(config)?;
+    prune_defaults(&mut value, &defaults);
+    Ok(digest(&value)? == expected)
+}
+
+/// The configuration's execution value, without neutral sections, and the default value.
+fn execution_values(
+    config: &BcodeConfig,
+) -> Result<(serde_json::Value, serde_json::Value), ConfigRecoveryError> {
     let mut value = serde_json::to_value(config).map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    strip_execution_neutral(&mut value)?;
+    let defaults = serde_json::to_value(BcodeConfig::default())
+        .map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    Ok((value, defaults))
+}
+
+fn strip_execution_neutral(value: &mut serde_json::Value) -> Result<(), ConfigRecoveryError> {
     let table = value
         .as_object_mut()
         .ok_or(ConfigRecoveryError::InvalidSource)?;
     for field in EXECUTION_NEUTRAL_TABLES {
         table.remove(field);
     }
-    let defaults = serde_json::to_value(BcodeConfig::default())
-        .map_err(|_| ConfigRecoveryError::InvalidSource)?;
-    prune_defaults(&mut value, &defaults);
-    let bytes = serde_json::to_vec(&value).map_err(|_| ConfigRecoveryError::InvalidSource)?;
+    Ok(())
+}
+
+fn digest(value: &serde_json::Value) -> Result<String, ConfigRecoveryError> {
+    let bytes = serde_json::to_vec(value).map_err(|_| ConfigRecoveryError::InvalidSource)?;
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
@@ -756,7 +798,7 @@ pub fn resolve_within(
     }
     let (config, presence) = replay(&reference.sources, roots)?;
     if presence != reference.source_presence
-        || execution_fingerprint(&config)? != reference.execution_digest
+        || !execution_fingerprint_matches(&config, &reference.execution_digest)?
     {
         return Err(ConfigRecoveryError::Changed);
     }
@@ -2247,6 +2289,71 @@ mod tests {
             execution_fingerprint(&BcodeConfig::default()).unwrap(),
             digest
         );
+    }
+
+    /// The digest another build computes for `config`, given how that build's serialization
+    /// and defaults differ from this one's.
+    fn other_build_digest(
+        config: &BcodeConfig,
+        evolve: impl Fn(&mut serde_json::Value, &mut serde_json::Value),
+    ) -> String {
+        let (mut value, mut defaults) = execution_values(config).unwrap();
+        strip_execution_neutral(&mut defaults).unwrap();
+        evolve(&mut value, &mut defaults);
+        prune_defaults(&mut value, &defaults);
+        digest(&value).unwrap()
+    }
+
+    fn configured() -> BcodeConfig {
+        let mut config = BcodeConfig::default();
+        config.model.profile = Some("astra".to_owned());
+        config.tools.shell.background.max_jobs = 3;
+        config
+    }
+
+    #[test]
+    fn digest_of_an_unchanged_config_survives_build_schema_changes() {
+        let config = configured();
+        let digest = execution_fingerprint(&config).unwrap();
+        // A build without a defaulted top-level section the configuration never set.
+        let without_section = other_build_digest(&config, |value, defaults| {
+            value.as_object_mut().unwrap().remove("config_recovery");
+            defaults.as_object_mut().unwrap().remove("config_recovery");
+        });
+        assert_eq!(without_section, digest);
+        // A build with a different default for a field the configuration never set.
+        let changed_default = other_build_digest(&config, |value, defaults| {
+            for side in [value, defaults] {
+                side["tools"]["shell"]["background"]["max_log_bytes"] = serde_json::json!(1);
+            }
+        });
+        assert_eq!(changed_default, digest);
+        // Presentation and transport sections never take part.
+        let mut presentation = config.clone();
+        presentation.tui.theme.name = "changed".to_owned();
+        assert_eq!(execution_fingerprint(&presentation).unwrap(), digest);
+        // A value the configuration set still does.
+        let mut changed = config;
+        changed.tools.shell.background.max_jobs = 4;
+        assert_ne!(execution_fingerprint(&changed).unwrap(), digest);
+    }
+
+    #[test]
+    fn digests_written_before_defaults_were_pruned_still_verify_the_same_config() {
+        let config = configured();
+        // Earlier builds hashed every serialized field.
+        let (mut value, defaults) = execution_values(&config).unwrap();
+        prune_defaults(&mut value, &defaults);
+        let legacy = digest(&value).unwrap();
+        assert_ne!(legacy, execution_fingerprint(&config).unwrap());
+        assert!(execution_fingerprint_matches(&config, &legacy).unwrap());
+        assert!(
+            execution_fingerprint_matches(&config, &execution_fingerprint(&config).unwrap())
+                .unwrap()
+        );
+        let mut changed = config;
+        changed.model.profile = Some("other".to_owned());
+        assert!(!execution_fingerprint_matches(&changed, &legacy).unwrap());
     }
 
     #[test]
