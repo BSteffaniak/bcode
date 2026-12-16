@@ -1151,6 +1151,26 @@ fn merge_toml_value(base: &mut toml::Value, overlay: toml::Value) {
     merge_config_values(base, overlay);
 }
 
+/// Write `[presentation.streaming] enabled` as `smooth`, the field it is an alias of.
+///
+/// Composition lays configuration over the serialized typed defaults, which name the field
+/// `smooth`; the alias alongside it would then be a duplicate field. Both written explicitly
+/// are left as written, so deserialization still rejects them as duplicates.
+fn rename_legacy_streaming_smooth(raw: &mut toml::Value) {
+    let Some(streaming) = raw
+        .get_mut("presentation")
+        .and_then(|presentation| presentation.get_mut("streaming"))
+        .and_then(toml::Value::as_table_mut)
+    else {
+        return;
+    };
+    if !streaming.contains_key("smooth")
+        && let Some(enabled) = streaming.remove("enabled")
+    {
+        streaming.insert("smooth".to_owned(), enabled);
+    }
+}
+
 /// Apply `[composition]` over typed defaults, then resolve contexts.
 fn resolve_composed_config_value(
     raw: &toml::Value,
@@ -1168,7 +1188,9 @@ fn resolve_composed_config_value(
             });
         }
     };
-    let (resolved, resolution) = bcode_config_layers::resolve_composition(raw, defaults)?;
+    let mut raw = raw.clone();
+    rename_legacy_streaming_smooth(&mut raw);
+    let (resolved, resolution) = bcode_config_layers::resolve_composition(&raw, defaults)?;
     let mut resolved = toml::Value::Table(resolved);
     contexts::resolve(&mut resolved)?;
     Ok((resolved, resolution))
@@ -11778,6 +11800,21 @@ max_lag_ms = 5000
         ] {
             assert!(toml::from_str::<BcodeConfig>(input).is_err());
         }
+    }
+
+    #[test]
+    fn composed_configuration_accepts_the_streaming_enabled_alias() {
+        let directory = tempfile::tempdir().expect("temporary configuration directory");
+        let path = directory.path().join("bcode.toml");
+        std::fs::write(&path, "[presentation.streaming]\nenabled = false\n").expect("config");
+        let config = super::read_config(&path).expect("alias composes over typed defaults");
+        assert!(!config.presentation.streaming.smooth);
+        std::fs::write(
+            &path,
+            "[presentation.streaming]\nenabled = false\nsmooth = true\n",
+        )
+        .expect("config");
+        assert!(super::read_config(&path).is_err());
     }
 
     #[test]
