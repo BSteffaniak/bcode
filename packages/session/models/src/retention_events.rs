@@ -2040,6 +2040,7 @@ mod tests {
                 turn_id: crate::TurnId(String::new()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         assert_eq!(
             inspect_prompt_submission(&submission, &policy),

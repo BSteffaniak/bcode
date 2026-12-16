@@ -5512,6 +5512,8 @@ fn resend_retained_native(
             managed_only: true,
             expected_native_turn_id: None,
             steering_refusal_hint: None,
+            steering_fallback: false,
+            steering_fallback_reason: None,
             placement: bcode_ipc::PromptPlacement::FollowUp,
             launch_working_directory: launch_working_directory.to_path_buf(),
             provider_plugin_id: None,
@@ -5691,7 +5693,12 @@ fn dispatch_prepared_native(
         chat.app.commit_submitted_agent(&agent_id);
         super::managed_flow::note_native_agent_switch(chat, &agent_id);
     }
+    let fallback = request.steering_fallback_reason.clone();
     dispatch_prepared_managed_composer(chat, request);
+    if let Some(reason) = fallback {
+        chat.app
+            .set_status(format!("Queued as a follow-up: {reason}"));
+    }
 }
 
 fn ensure_session_stream_after_foreground_wake(chat: &mut ActiveChat) {
@@ -7701,6 +7708,8 @@ mod scheduler_tests {
             managed_only: true,
             expected_native_turn_id: None,
             steering_refusal_hint: None,
+            steering_fallback: false,
+            steering_fallback_reason: None,
             session_id: Some(session_id),
             launch_working_directory: std::path::PathBuf::from("."),
             message: "native input".into(),

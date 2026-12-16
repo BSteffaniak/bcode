@@ -18,18 +18,16 @@ use bcode_tui_transcript::units::local::{LocalKey, LocalPlacement, LocalRow};
 use super::TranscriptV2Host;
 use crate::app::BmuxApp;
 use crate::ephemeral_notices::EphemeralNotice;
-use crate::pending_submission::{PendingSubmission, PendingSubmissionState};
+use crate::pending_submission::PendingSubmission;
 
 /// Notices the transcript shows: every process-local notice of the shell.
 fn shown_notices(app: &BmuxApp) -> impl Iterator<Item = &EphemeralNotice> + '_ {
     app.ephemeral_notices()
 }
 
-/// Pending submissions the transcript shows: nothing is drawn for a sent submission.
+/// Pending submissions the transcript shows: every one the shell holds.
 fn shown_pending(app: &BmuxApp) -> impl Iterator<Item = &PendingSubmission> + '_ {
-    app.pending_submissions()
-        .iter()
-        .filter(|pending| !matches!(pending.state(), PendingSubmissionState::Sent))
+    app.pending_submissions().iter()
 }
 
 /// Fingerprint of everything the local rows are built from, so an unchanged shell state costs
@@ -79,20 +77,21 @@ fn message(text: &str, format: TextFormat, display_label: Option<String>) -> Cha
     }
 }
 
-/// The local row of a pending submission: a user message titled `You · <state>` at the tail.
+/// The local row of a pending submission: an undelivered user message titled
+/// `You · <state>` at the tail.
 #[must_use]
 pub fn pending_row(pending: &PendingSubmission) -> LocalRow {
+    // Pending text renders as Markdown, styled like any input not delivered yet.
+    let mut message = message(
+        pending.text(),
+        TextFormat::Markdown,
+        Some(crate::pending_submission::pending_label(pending.state())),
+    );
+    message.submission_status = Some(bcode_session_models::SubmissionStatus::Pending);
     LocalRow::new(
         LocalKey::Submission(pending.id().0.clone()),
         LocalPlacement::Tail,
-        local_item(TranscriptViewItemKind::UserMessage {
-            // Pending text renders as Markdown.
-            message: message(
-                pending.text(),
-                TextFormat::Markdown,
-                Some(crate::pending_submission::pending_label(pending.state())),
-            ),
-        }),
+        local_item(TranscriptViewItemKind::UserMessage { message }),
     )
 }
 

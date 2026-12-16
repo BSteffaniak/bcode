@@ -575,6 +575,18 @@ pub const ROLES: &[RoleSpec] = &[
         Some(DerivedStyle::fg(MUTED)),
     ),
     role(
+        "transcript.user.pending.label",
+        RoleCategory::Transcript,
+        "speaker label of input not delivered yet",
+        Some(DerivedStyle::fg(MUTED).with(&["bold"])),
+    ),
+    role(
+        "transcript.user.pending.body",
+        RoleCategory::Transcript,
+        "body of input not delivered yet",
+        Some(DerivedStyle::fg(MUTED)),
+    ),
+    role(
         "transcript.skill.label",
         RoleCategory::Transcript,
         "skill label",

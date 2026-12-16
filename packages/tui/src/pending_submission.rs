@@ -44,11 +44,6 @@ impl PendingSubmission {
         self.state = PendingSubmissionState::Queued { queue_position };
     }
 
-    /// Mark the submission as sent.
-    pub const fn mark_sent(&mut self) {
-        self.state = PendingSubmissionState::Sent;
-    }
-
     /// Return pending text.
     #[must_use]
     pub fn text(&self) -> &str {
@@ -67,24 +62,21 @@ impl PendingSubmission {
 pub enum PendingSubmissionState {
     /// Client request is in flight.
     Sending,
-    /// Server accepted the request immediately.
-    Sent,
-    /// Server queued the request.
+    /// Native harness input the daemon holds until the running native turn ends.
     Queued {
         /// Server-reported queue position.
         queue_position: Option<u32>,
     },
 }
 
-/// Status label of a pending submission (`sending`, `sent`, `queued #N`).
+/// Status label of a pending submission (`sending`, `Follow-up · queued #N`).
 #[must_use]
 pub fn pending_label(state: PendingSubmissionState) -> String {
     match state {
         PendingSubmissionState::Sending => "sending".to_owned(),
-        PendingSubmissionState::Sent => "sent".to_owned(),
         PendingSubmissionState::Queued { queue_position } => queue_position.map_or_else(
-            || "queued".to_owned(),
-            |position| format!("queued #{position}"),
+            || "Follow-up · queued".to_owned(),
+            |position| format!("Follow-up · queued #{position}"),
         ),
     }
 }

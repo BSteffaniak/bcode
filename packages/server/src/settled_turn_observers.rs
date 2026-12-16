@@ -878,7 +878,54 @@ pub async fn accept_follow_up(
     source: &TriggerInput,
     admission_locked: bool,
 ) -> Result<(), String> {
-    let mut admission = follow_up_admission(origin, &source.execution);
+    Box::pin(accept_follow_up_submission(
+        state,
+        session_id,
+        FollowUpSubmission {
+            submission_id,
+            text,
+            admission: follow_up_admission(origin, &source.execution),
+            redirected_from: None,
+        },
+        source,
+        admission_locked,
+    ))
+    .await
+}
+
+/// A follow-up turn's identity, input and admission, before acceptance.
+pub struct FollowUpSubmission {
+    /// Idempotent submission identity.
+    pub submission_id: bcode_session_models::SubmissionId,
+    /// Model-visible input.
+    pub text: String,
+    /// Admission before preparation; permission mode is stamped afresh.
+    pub admission: bcode_session_models::TurnAdmissionMetadata,
+    /// Stranded steering this follow-up carries forward.
+    pub redirected_from: Option<bcode_session_models::SubmissionId>,
+}
+
+/// Accept `follow_up` as a turn of its own in `session_id`, inheriting the execution recipe of
+/// the `source` turn when it has one.
+///
+/// Idempotent by submission identity. `admission_locked` says the caller already holds the
+/// session's turn admission lock.
+///
+/// # Errors
+/// Returns a bounded reason when admission, ownership, acceptance or publication fails.
+pub async fn accept_follow_up_submission(
+    state: &ServerState,
+    session_id: SessionId,
+    follow_up: FollowUpSubmission,
+    source: &TriggerInput,
+    admission_locked: bool,
+) -> Result<(), String> {
+    let FollowUpSubmission {
+        submission_id,
+        text,
+        mut admission,
+        redirected_from,
+    } = follow_up;
     super::prepare_submission_admission(state, session_id, &mut admission)
         .await
         .map_err(|_| "follow-up admission rejected")?;
@@ -931,6 +978,7 @@ pub async fn accept_follow_up(
                     )),
                 },
                 execution_descriptor: execution_descriptor.map(Box::new),
+                redirected_from,
             },
         )
         .await
@@ -1400,6 +1448,7 @@ mod tests {
                         turn_id: turn_id.clone(),
                     },
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
             )
             .await

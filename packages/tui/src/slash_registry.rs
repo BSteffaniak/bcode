@@ -43,6 +43,8 @@ pub enum BuiltinCommandId {
     Yolo,
     /// Leave Bcode, like the exit key.
     Exit,
+    /// Decide about a queued message that needs attention.
+    Queue,
 }
 
 /// Resolved host-owned slash command.
@@ -146,6 +148,29 @@ const BUILTIN_COMMANDS: &[BuiltinCommandSpec] = &[
             "/permissions",
             "Refresh and review pending permissions"
         )],
+    },
+    BuiltinCommandSpec {
+        id: BuiltinCommandId::Queue,
+        names: &["queue"],
+        completions: &[
+            completion!(
+                "/queue resume",
+                "Review the settings a blocked queued message would resume with"
+            ),
+            completion!(
+                "/queue confirm",
+                "Resume the blocked queued message with the reviewed settings"
+            ),
+            completion!("/queue dismiss", "Close the resume review without resuming"),
+            completion!(
+                "/queue cancel",
+                "Cancel the blocked queued message so later messages run"
+            ),
+            completion!(
+                "/queue end-interrupted",
+                "End an interrupted turn without replaying its tools"
+            ),
+        ],
     },
     BuiltinCommandSpec {
         id: BuiltinCommandId::Yolo,

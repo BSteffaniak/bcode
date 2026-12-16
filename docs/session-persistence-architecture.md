@@ -348,7 +348,7 @@ or reopen an authoritative terminal turn.
 
 An activated submission with no matching live turn remains a FIFO blocker. It cannot be
 resumed as new input or removed with `cancel-pending`: either would conceal possible effects.
-After inspecting its history, use `/queue-end-interrupted` in the TUI, or
+After inspecting its history, use `/queue end-interrupted` in the TUI (or the command palette), or
 `bcode cancel SESSION_ID --turn-id TURN_ID` with the exact turn ID from the oldest activated
 record reported by `session queue-status`. This explicitly ends that turn without replaying
 tools or clearing later input. The normal pending-input recovery controls apply to any later

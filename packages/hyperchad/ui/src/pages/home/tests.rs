@@ -37,6 +37,7 @@ fn queued_blocker_outside_transcript_exposes_only_shared_available_controls() {
                     turn_id: TurnId("target".to_owned()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

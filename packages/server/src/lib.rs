@@ -83,6 +83,7 @@ mod server_operations;
 mod services_application;
 mod session_activity;
 mod session_feed_publisher;
+mod steering_redirect;
 mod tool_argument_repetition;
 use activity_changes::{ActivityChanges, ActivityCounter, ActivityMutex};
 #[cfg(test)]
@@ -12493,6 +12494,7 @@ async fn enqueue_prompt_submission_inner(
                 requested_placement: placement,
                 target,
                 execution_descriptor: execution_descriptor.map(Box::new),
+                redirected_from: None,
             },
         )
         .await?;
@@ -12548,25 +12550,36 @@ async fn activate_pending_steering_inner(
     if turn.cancel_state.is_cancelled() {
         return Ok(false);
     }
-    let pending = state
-        .sessions
-        .pending_submissions_for_turn(
-            session_id,
-            bcode_session_models::TurnId(turn.turn_id.clone()),
-            None,
-            32,
-        )
-        .await?;
+    const PAGE: usize = 32;
     let mut activated = false;
-    for record in pending {
-        if matches!(
-            record.submission.target,
-            bcode_session_models::SubmissionTarget::Steering { .. }
-        ) {
-            activated |=
-                activated_submission_event(state, session_id, record.receipt.submission_id)
-                    .await?
-                    .is_some();
+    let mut after = None;
+    loop {
+        let pending = state
+            .sessions
+            .pending_submissions_for_turn(
+                session_id,
+                bcode_session_models::TurnId(turn.turn_id.clone()),
+                after,
+                PAGE,
+            )
+            .await?;
+        let complete = pending.len() < PAGE;
+        after = pending
+            .last()
+            .map(|record| record.receipt.accepted_event_sequence);
+        for record in pending {
+            if matches!(
+                record.submission.target,
+                bcode_session_models::SubmissionTarget::Steering { .. }
+            ) {
+                activated |=
+                    activated_submission_event(state, session_id, record.receipt.submission_id)
+                        .await?
+                        .is_some();
+            }
+        }
+        if complete || after.is_none() {
+            break;
         }
     }
     if close_if_empty && !activated {
@@ -13625,8 +13638,8 @@ async fn next_pending_submission_command(
             .map(|index| hints.remove(index)));
     }
     for record in records {
-        // Discovery runs between turns, so notification steering still pending here targets a
-        // turn that ended without activating it (for example before a daemon restart).
+        // Discovery runs between turns, so steering still pending here targets a turn that
+        // ended without activating it (for example before a daemon restart).
         if let bcode_session_models::SubmissionTarget::Steering { turn_id } =
             &record.submission.target
             && state
@@ -13634,7 +13647,7 @@ async fn next_pending_submission_command(
                 .await
                 .is_none_or(|turn| turn.turn_id != turn_id.0)
         {
-            match Box::pin(session_notifications::reaccept_stranded(
+            match Box::pin(steering_redirect::redirect_stranded(
                 state, session_id, &record, false,
             ))
             .await
@@ -13643,9 +13656,19 @@ async fn next_pending_submission_command(
                     *after = None;
                     return Ok(None);
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    // Its request-only context lived in a previous daemon's memory, so it
+                    // cannot be carried forward faithfully.
+                    tracing::warn!(%session_id, "stranded steering lost its request-only context; cancelling it");
+                    state
+                        .sessions
+                        .cancel_submission(session_id, record.receipt.submission_id.clone())
+                        .await?;
+                    *after = None;
+                    return Ok(None);
+                }
                 Err(reason) => {
-                    tracing::warn!(%session_id, reason, "stranded notification steering deferred");
+                    tracing::warn!(%session_id, reason, "stranded steering redirect deferred");
                 }
             }
         }
@@ -14128,13 +14151,13 @@ async fn service_cancel_commands(
     }
 }
 
-/// Cancel steering still pending for `turn_id`. With `reaccept_notifications`, notification
-/// steering is re-accepted as a follow-up instead; the caller holds the admission lock.
+/// Cancel steering still pending for `turn_id`. With `redirect`, the steering is re-accepted
+/// as a follow-up instead; the caller holds the admission lock.
 async fn cancel_pending_turn_submissions(
     state: &ServerState,
     session_id: SessionId,
     turn_id: &str,
-    reaccept_notifications: bool,
+    redirect: bool,
 ) -> Result<(), bcode_session::SessionError> {
     loop {
         let pending = state
@@ -14150,8 +14173,8 @@ async fn cancel_pending_turn_submissions(
             return Ok(());
         }
         for record in pending {
-            if reaccept_notifications {
-                match Box::pin(session_notifications::reaccept_stranded(
+            if redirect {
+                match Box::pin(steering_redirect::redirect_stranded(
                     state, session_id, &record, true,
                 ))
                 .await
@@ -14159,7 +14182,7 @@ async fn cancel_pending_turn_submissions(
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(reason) => {
-                        tracing::warn!(%session_id, reason, "notification steering could not become a follow-up");
+                        tracing::warn!(%session_id, reason, "stranded steering could not become a follow-up");
                     }
                 }
             }
@@ -17680,8 +17703,8 @@ async fn settle_turn_lifecycle(
     if let Some(turn) = command_context.current_turn.lock().await.as_mut() {
         turn.execution = None;
     }
-    // Notification steering this turn never activated becomes a follow-up, unless the turn was
-    // cancelled: whoever cancelled it decides what runs next.
+    // Steering this turn never activated becomes a follow-up, unless the turn was cancelled:
+    // whoever cancelled it decides what runs next.
     if let Err(error) = Box::pin(cancel_pending_turn_submissions(
         state,
         session_id,
@@ -40831,6 +40854,7 @@ abi_version = 5
                         turn_id: bcode_session_models::TurnId(format!("{session_id}-follow-up")),
                     },
                     execution_descriptor: execution_descriptor.map(Box::new),
+                    redirected_from: None,
                 },
             )
             .await
@@ -43955,6 +43979,7 @@ library = "test"
                         requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
                         target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id },
                         execution_descriptor: None,
+                        redirected_from: None,
                     },
                 )
                 .await
@@ -56371,16 +56396,13 @@ library = "libbcode_shell_plugin.dylib"
                         target: bcode_session_models::SubmissionTarget::Steering {
                             turn_id: bcode_session_models::TurnId("durable-target".into()),
                         },
+                        redirected_from: None,
                     },
                 )
                 .await
                 .unwrap();
         }
-        assert!(
-            activate_pending_steering(&state, session.id, &context, true)
-                .await
-                .unwrap()
-        );
+        // One safe boundary activates every pending steering input, however many there are.
         assert!(
             activate_pending_steering(&state, session.id, &context, true)
                 .await
@@ -56447,6 +56469,7 @@ library = "libbcode_shell_plugin.dylib"
                         turn_id: bcode_session_models::TurnId("recoverable-turn".into()),
                     },
                     execution_descriptor: Some(Box::new(descriptor.clone())),
+                    redirected_from: None,
                 },
             )
             .await

@@ -2055,6 +2055,7 @@ mod tests {
                 turn_id: bcode_session_models::TurnId(format!("turn-{id}")),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         let activated = |id: &str| bcode_session_models::SessionEventKind::SubmissionActivated {
             submission_id: bcode_session_models::SubmissionId(id.to_owned()),

@@ -2423,6 +2423,7 @@ mod tests {
                     target: bcode_session_models::SubmissionTarget::OwnTurn {
                         turn_id: bcode_session_models::TurnId("turn-1".to_owned()),
                     },
+                    redirected_from: None,
                 },
             },
         );

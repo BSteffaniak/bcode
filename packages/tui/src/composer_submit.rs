@@ -192,7 +192,7 @@ impl ComposerSubmit {
 
 fn menu_items(enabled: bool) -> [MenuItem; 2] {
     [
-        MenuItem::new("send", "Send now").disabled(!enabled),
+        MenuItem::new("send", "Send (steers a running turn)").disabled(!enabled),
         MenuItem::new("queue", "Queue as follow-up").disabled(!enabled),
     ]
 }

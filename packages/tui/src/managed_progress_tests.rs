@@ -474,8 +474,8 @@ fn managed_steering_requires_evidence_and_never_overrides_follow_up() {
     assert_eq!(send(&mut chat, Steering), Some((FollowUp, None)));
     chat.app
         .absorb_session_event(&session.claimed("first", "first input"));
-    // Without an observed turn the steer is still a steer: the client refuses it before
-    // delivery with the harness's own reason. It never silently becomes a follow-up.
+    // Without an observed turn the steer is still requested as a steer; the client queues it
+    // for the next native turn, saying why, when the harness cannot take it.
     assert_eq!(send(&mut chat, Steering), Some((Steering, None)));
     chat.app.absorb_session_event(&session.page(vec![
         HarnessObservationKind::SubmissionAccepted {
@@ -501,7 +501,7 @@ fn managed_steering_requires_evidence_and_never_overrides_follow_up() {
 }
 
 #[test]
-fn a_refused_managed_steer_offers_follow_up_and_interrupt_with_effective_keys() {
+fn ordinary_steering_falls_back_to_a_follow_up_and_explicit_steering_offers_alternatives() {
     use bcode_ipc::PromptPlacement::{FollowUp, Steering};
     let mut session = Session {
         id: SessionId::new(),
@@ -513,7 +513,7 @@ fn a_refused_managed_steer_offers_follow_up_and_interrupt_with_effective_keys() 
         .set_effective_keymap(std::sync::Arc::new(keymap.registry().clone()));
     chat.app
         .absorb_session_event(&session.claimed("first", "first input"));
-    let hint = |chat: &mut crate::session_flow::ActiveChat, placement| {
+    let staged = |chat: &mut crate::session_flow::ActiveChat, placement| {
         chat.app.replace_composer_with("adjust this");
         chat.app.stage_submission();
         crate::composer_flow::stage_session_message(
@@ -528,20 +528,29 @@ fn a_refused_managed_steer_offers_follow_up_and_interrupt_with_effective_keys() 
             .into_iter()
             .find_map(|entry| match entry.effect {
                 crate::effects::TuiEffect::SubmitMessage { request } => {
-                    Some(request.steering_refusal_hint)
+                    Some((request.steering_fallback, request.steering_refusal_hint))
                 }
                 _ => None,
             })
             .expect("staged request")
     };
-    let steer = hint(&mut chat, Steering).expect("steer carries refusal alternatives");
+    // Ordinary input is queued for the next native turn when it cannot steer; nothing to refuse.
+    assert_eq!(staged(&mut chat, Steering), (true, None));
+    assert_eq!(staged(&mut chat, FollowUp), (true, None));
+
+    // Explicit steering of a named native turn stays exact and offers the alternatives.
+    chat.app.managed_composer.placement = Some(HarnessPlacement::Steer {
+        expected_native_turn_id: "native-7".into(),
+    });
+    let (fallback, hint) = staged(&mut chat, Steering);
+    assert!(!fallback);
+    let steer = hint.expect("explicit steer carries refusal alternatives");
     assert!(
         steer.contains("Queue as follow-up (ctrl+shift+enter)"),
         "{steer}"
     );
     assert!(steer.contains("interrupt the turn (escape"), "{steer}");
     assert!(!steer.contains("/native composer steer"), "{steer}");
-    assert_eq!(hint(&mut chat, FollowUp), None);
     drop(chat);
 }
 

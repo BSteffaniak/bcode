@@ -88,6 +88,7 @@ pub const fn builtin_support(id: BuiltinCommandId) -> ManagedCommandSupport {
         | BuiltinCommandId::Skills
         | BuiltinCommandId::Skill
         | BuiltinCommandId::CancelRuntime
+        | BuiltinCommandId::Queue
         | BuiltinCommandId::Runtime => ManagedCommandSupport::Unavailable,
     }
 }

@@ -4857,6 +4857,7 @@ mod generic_result_tests {
             target: SubmissionTarget::OwnTurn {
                 turn_id: TurnId("future-turn".into()),
             },
+            redirected_from: None,
         };
         sessions
             .accept_submission(session.id, submission.clone())

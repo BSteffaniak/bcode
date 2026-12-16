@@ -463,7 +463,7 @@ impl Units {
                 return None;
             };
             let item = self.item(items, id)?;
-            let placement = structure.placement(item);
+            let placement = presented_placement(structure, item);
             if self.placements.get(id) != Some(&placement) {
                 return None;
             }
@@ -713,6 +713,7 @@ fn derive(
 ) -> Plan {
     let mut plan = Plan::default();
     let mut slots = LocalSlots::of(items, mode, locals, positions);
+    let mut tail = Vec::new();
     plan.units.push(boundary_unit(BoundaryEdge::Older));
     let mut run: Option<Run> = None;
     for (index, item) in items.iter().enumerate() {
@@ -725,10 +726,15 @@ fn derive(
                 push_local(&mut plan, row);
             }
         }
-        let placement = structure.placement(item);
+        let placement = presented_placement(structure, item);
         plan.placements.insert(item.id.clone(), placement);
         if placement == ItemPlacement::Suppressed {
             // No unit and no marker; the run around it continues.
+            continue;
+        }
+        if placement == ItemPlacement::Tail {
+            // Its unit stands after every canonical item; the run around it continues.
+            tail.push(item);
             continue;
         }
         let continues = match (&run, placement) {
@@ -749,7 +755,7 @@ fn derive(
         }
         match placement {
             ItemPlacement::Visible => push_item(&mut plan, item, structure),
-            ItemPlacement::Suppressed => {}
+            ItemPlacement::Suppressed | ItemPlacement::Tail => {}
             ItemPlacement::Hidden => run = Some(Run::Hidden(vec![index])),
             ItemPlacement::Grouped {
                 group, expanded, ..
@@ -771,10 +777,49 @@ fn derive(
     if mode == WindowMode::Detached {
         plan.units.push(boundary_unit(BoundaryEdge::Newer));
     }
-    for row in slots.beyond_window.into_iter().chain(slots.tail) {
+    for row in slots.beyond_window {
+        push_local(&mut plan, row);
+    }
+    // Undelivered input follows everything, in acceptance order, before the shell's own rows
+    // for input the session has not accepted yet.
+    for item in tail {
+        push_tail_item(&mut plan, item, structure);
+    }
+    for row in slots.tail {
         push_local(&mut plan, row);
     }
     plan
+}
+
+/// How `item` takes part in the unit list: the structure's placement, except that submitted
+/// input waits at the tail until it is delivered and withdrawn input renders nothing.
+fn presented_placement(structure: &dyn UnitStructure, item: &TranscriptViewItem) -> ItemPlacement {
+    use bcode_session_models::SubmissionStatus;
+    use bcode_session_view_models::TranscriptViewItemKind;
+    match &item.kind {
+        TranscriptViewItemKind::UserMessage { message } => match &message.submission_status {
+            Some(SubmissionStatus::Pending) => ItemPlacement::Tail,
+            Some(SubmissionStatus::Cancelled { .. }) => ItemPlacement::Suppressed,
+            Some(SubmissionStatus::Activated { .. }) | None => structure.placement(item),
+        },
+        _ => structure.placement(item),
+    }
+}
+
+/// A unit for undelivered input. It has no conversation position yet, so it carries no
+/// sequence and never anchors sequence navigation.
+fn push_tail_item(plan: &mut Plan, item: &TranscriptViewItem, structure: &dyn UnitStructure) {
+    let key = UnitKey::Item(item.id.clone());
+    plan.owners.insert(item.id.clone(), key.clone());
+    plan.units.push(PlannedUnit {
+        key,
+        kind: UnitKind::Item,
+        sequence: None,
+        streaming: false,
+        role: facts::item_role(item),
+        signature: item_signature(item, structure),
+        members: vec![item.id.clone()],
+    });
 }
 
 /// Layout signature of an item unit: its revision and its structural signature.
@@ -829,7 +874,7 @@ fn flush_run(
                 .iter()
                 .filter(|&&member| {
                     matches!(
-                        structure.placement(&items[member]),
+                        presented_placement(structure, &items[member]),
                         ItemPlacement::Grouped { member: true, .. }
                     )
                 })
@@ -858,7 +903,7 @@ fn flush_run(
             });
             for &member in &members {
                 let item = &items[member];
-                let renders = match structure.placement(item) {
+                let renders = match presented_placement(structure, item) {
                     ItemPlacement::Grouped { rendering, .. } => rendering.has_unit(),
                     _ => expanded,
                 };
@@ -980,6 +1025,95 @@ mod tests {
         assert_eq!(
             units.revision(&UnitKey::Boundary(BoundaryEdge::Older)),
             Some(0)
+        );
+    }
+
+    fn submission(
+        id: &str,
+        sequence: u64,
+        status: bcode_session_models::SubmissionStatus,
+    ) -> TranscriptViewItem {
+        let mut item = item(id, sequence, 1, true);
+        if let TranscriptViewItemKind::UserMessage { message } = &mut item.kind {
+            message.submission_status = Some(status);
+        }
+        item
+    }
+
+    #[test]
+    fn undelivered_input_waits_at_the_tail_and_joins_the_conversation_when_delivered() {
+        use bcode_session_models::SubmissionStatus;
+        let mut units = Units::new();
+        let pending = vec![
+            item("q", 1, 1, true),
+            submission("steer", 2, SubmissionStatus::Pending),
+            item("a", 3, 1, false),
+        ];
+        let first = apply_all(&mut units, &pending);
+        assert_eq!(
+            units.keys(),
+            &[
+                UnitKey::Boundary(BoundaryEdge::Older),
+                key("q"),
+                key("a"),
+                key("steer")
+            ],
+            "accepted input stays below output streamed after it"
+        );
+        assert_eq!(replay(Vec::new(), &first), units.keys());
+
+        // Activation in place is reported as a revision only; the unit still has to move.
+        let before = units.keys().to_vec();
+        let mut delivered = pending.clone();
+        delivered[1] = submission(
+            "steer",
+            2,
+            SubmissionStatus::Activated {
+                turn_id: bcode_session_models::TurnId("turn".into()),
+                conversation_sequence: 4,
+            },
+        );
+        delivered[1].revision = 2;
+        let changes = units.apply(
+            &TranscriptChanges {
+                changes: vec![TranscriptChange::Revised {
+                    id: TranscriptViewItemId::new("steer"),
+                    revision: 2,
+                }],
+                ..TranscriptChanges::default()
+            },
+            &delivered,
+            WindowMode::Live,
+            &FlatStructure,
+        );
+        assert_eq!(
+            units.keys(),
+            &[
+                UnitKey::Boundary(BoundaryEdge::Older),
+                key("q"),
+                key("steer"),
+                key("a")
+            ]
+        );
+        assert_eq!(replay(before, &changes), units.keys());
+    }
+
+    #[test]
+    fn withdrawn_input_renders_nothing() {
+        use bcode_session_models::SubmissionStatus;
+        let mut units = Units::new();
+        let items = vec![
+            item("q", 1, 1, true),
+            submission(
+                "withdrawn",
+                2,
+                SubmissionStatus::Cancelled { event_sequence: 3 },
+            ),
+        ];
+        let _ = apply_all(&mut units, &items);
+        assert_eq!(
+            units.keys(),
+            &[UnitKey::Boundary(BoundaryEdge::Older), key("q")]
         );
     }
 

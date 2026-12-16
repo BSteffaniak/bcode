@@ -533,6 +533,30 @@ impl ManagedSessionCommandHandle {
             .ok_or_else(invalid)
     }
 
+    /// Capture ordinary composer input: steer the running native turn when the harness can,
+    /// otherwise queue it for the next native turn, returning why steering was unavailable.
+    /// # Errors
+    /// Rejects unavailable targets, failed capability inspection and invalid identities.
+    pub async fn prepare_managed_composer_send(
+        &self,
+        identities: (String, String),
+        text: String,
+        prefer_steering: bool,
+        expected_native_turn_id: Option<String>,
+    ) -> Result<(ExternalHarnessRequest, Option<String>), ClientError> {
+        self.client
+            .inner
+            .prepare_managed_composer_send(
+                self.session_id,
+                identities,
+                text,
+                prefer_steering,
+                expected_native_turn_id,
+            )
+            .await?
+            .ok_or_else(invalid)
+    }
+
     /// Deliver only an exact retained submission for this session. Never automatically retries.
     /// # Errors
     /// Rejects foreign input before effects, then uses existing native delivery admission.

@@ -119,14 +119,9 @@ pub async fn status(
         return Ok(observed);
     }
     if matches!(record.submission.target, SubmissionTarget::Steering { .. }) {
-        observed.blocker = if current
-            .as_ref()
-            .is_some_and(|turn| turn.turn_id == record.submission.target.turn_id().0)
-        {
-            None
-        } else {
-            Some(SubmissionQueueBlocker::SteeringTargetUnavailable)
-        };
+        // Steering whose target ended is carried forward as a follow-up by the runtime
+        // (`steering_redirect`), so it never needs an explicit decision.
+        observed.blocker = None;
         return Ok(observed);
     }
     // Status reads use canonical bounded observations, never config files or credential materialization.

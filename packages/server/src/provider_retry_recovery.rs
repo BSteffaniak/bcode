@@ -537,6 +537,7 @@ mod tests {
                         turn_id: TurnId("retry-turn".into()),
                     },
                     execution_descriptor: Some(Box::new(descriptor)),
+                    redirected_from: None,
                 },
             )
             .await

@@ -1728,6 +1728,85 @@ fn input_history_updates_status_and_restores_draft() {
 }
 
 #[test]
+fn interrupted_own_steering_returns_to_the_composer_unless_a_follow_up_carries_it() {
+    use bcode_session_models::{
+        PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget,
+        TurnAdmissionMetadata, TurnId,
+    };
+    let session_id = SessionId::new();
+    let mut app = BmuxApp::new_with_history(Some(session_id), &[], &[]);
+    let accept_own = |app: &mut BmuxApp, text: &str, sequence: u64| {
+        app.replace_composer_with(text);
+        app.stage_submission();
+        let id = app.pending_submissions().last().unwrap().id().clone();
+        let _ = app.take_pending_submission();
+        let submission = PromptSubmission {
+            execution_descriptor: None,
+            id: id.clone(),
+            client_id: bcode_session_models::ClientId::new(),
+            text: text.to_owned(),
+            admission: TurnAdmissionMetadata::default(),
+            requested_placement: SubmissionPlacement::Steer,
+            target: SubmissionTarget::Steering {
+                turn_id: TurnId("turn".to_owned()),
+            },
+            redirected_from: None,
+        };
+        app.absorb_session_event(&event(
+            session_id,
+            sequence,
+            SessionEventKind::SubmissionAccepted { submission },
+        ));
+        id
+    };
+
+    let interrupted = accept_own(&mut app, "use the other approach", 1);
+    app.replace_composer_with("half-typed draft");
+    app.absorb_session_event(&event(
+        session_id,
+        2,
+        SessionEventKind::SubmissionCancelled {
+            submission_id: interrupted,
+        },
+    ));
+    assert_eq!(
+        app.composer().text(),
+        "use the other approach\n\nhalf-typed draft"
+    );
+
+    let carried = accept_own(&mut app, "carried forward", 3);
+    app.replace_composer_with("");
+    let follow_up = PromptSubmission {
+        execution_descriptor: None,
+        id: SubmissionId(format!("{}:follow-up", carried.0)),
+        client_id: bcode_session_models::ClientId::new(),
+        text: "carried forward".to_owned(),
+        admission: TurnAdmissionMetadata::default(),
+        requested_placement: SubmissionPlacement::FollowUp,
+        target: SubmissionTarget::OwnTurn {
+            turn_id: TurnId("own".to_owned()),
+        },
+        redirected_from: Some(carried.clone()),
+    };
+    app.absorb_session_event(&event(
+        session_id,
+        4,
+        SessionEventKind::SubmissionAccepted {
+            submission: follow_up,
+        },
+    ));
+    app.absorb_session_event(&event(
+        session_id,
+        5,
+        SessionEventKind::SubmissionCancelled {
+            submission_id: carried,
+        },
+    ));
+    assert_eq!(app.composer().text(), "", "the follow-up still delivers it");
+    assert_eq!(app.status(), "Follow-up · turn ended first");
+}
+
+#[test]
 fn producer_submissions_stay_out_of_input_history_and_status() {
     use bcode_session_models::{
         PromptSubmission, SubmissionId, SubmissionPlacement, SubmissionTarget,
@@ -1747,6 +1826,7 @@ fn producer_submissions_stay_out_of_input_history_and_status() {
         target: SubmissionTarget::Steering {
             turn_id: TurnId("turn".to_owned()),
         },
+        redirected_from: None,
     };
     let lifecycle = |sequence: u64, submission: &PromptSubmission| {
         [
@@ -1782,19 +1862,19 @@ fn producer_submissions_stay_out_of_input_history_and_status() {
     let mut app = BmuxApp::new_with_history(Some(session_id), &[], &[]);
     let [accepted, activated] = lifecycle(1, &own);
     app.absorb_session_event(&accepted);
-    assert_eq!(app.status(), "Steering pending");
+    assert_eq!(app.status(), "Steer · waiting for next step");
     app.absorb_session_event(&activated);
-    assert_eq!(app.status(), "Submission activated");
+    assert_eq!(app.status(), "Delivered to the model");
 
     let [accepted, activated] = lifecycle(3, &notification);
     app.absorb_session_event(&accepted);
     assert_eq!(
         app.status(),
-        "Submission activated",
+        "Delivered to the model",
         "status stays the user's"
     );
     app.absorb_session_event(&activated);
-    assert_eq!(app.status(), "Submission activated");
+    assert_eq!(app.status(), "Delivered to the model");
 
     assert!(app.previous_input_history());
     assert_eq!(app.composer().text(), "own text");
@@ -3709,7 +3789,9 @@ fn accepted_markdown_submission_preserves_submitted_user_message_transition() {
     render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));
     assert_ne!(output_line_y(&buffer, "You · sending"), Some(1));
 
-    app.mark_pending_submission_sent();
+    // The daemon accepted it: the shell's pending row leaves.
+    let accepted = app.pending_submissions()[0].id().clone();
+    app.acknowledge_managed_composer(&accepted);
     let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 12));
     let mut frame = Frame::new(&mut buffer);
     render::render(&mut app, &mut bmux_tui::paint::PaintCx::new(&mut frame));

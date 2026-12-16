@@ -25002,6 +25002,7 @@ mod send_cli_tests {
                     requested_placement: SubmissionPlacement::FollowUp,
                     target,
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
                 status,
                 context_observation,

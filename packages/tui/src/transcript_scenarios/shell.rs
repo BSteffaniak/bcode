@@ -150,6 +150,7 @@ fn accept(session: &mut ScenarioSession, id: &SubmissionId, text: &str) -> Submi
             turn_id: turn_id.clone(),
         },
         execution_descriptor: None,
+        redirected_from: None,
     };
     session.push_kind(SessionEventKind::SubmissionAccepted {
         submission: submission.clone(),

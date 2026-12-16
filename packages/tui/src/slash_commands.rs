@@ -910,6 +910,10 @@ async fn execute_builtin(
         )),
         BuiltinCommandId::Sessions => Ok(SlashCommandOutcome::PickSession),
         BuiltinCommandId::Exit => Ok(SlashCommandOutcome::Exit),
+        // The root applies queue decisions directly; reaching here means no decision was named.
+        BuiltinCommandId::Queue => Ok(SlashCommandOutcome::Handled(
+            super::queue_recovery_command::QueueRecoveryCommand::usage(),
+        )),
         BuiltinCommandId::Monitor => Ok(SlashCommandOutcome::OpenChildMonitor),
         BuiltinCommandId::Search => Ok(SlashCommandOutcome::SearchSessions),
         BuiltinCommandId::Permissions => Ok(SlashCommandOutcome::ReviewPermissions),

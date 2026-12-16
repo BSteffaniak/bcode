@@ -347,6 +347,11 @@ pub struct BmuxApp {
     transcript_selection_pinned: bool,
     latest_history_sequence: Option<u64>,
     pending_submissions: PendingSubmissions,
+    /// Text of this client's accepted steering still waiting for its turn, returned to the
+    /// composer if the turn is interrupted before delivering it.
+    own_pending_steering: std::collections::BTreeMap<bcode_session_models::SubmissionId, String>,
+    /// Steering a follow-up carries forward, whose cancellation is not a withdrawal.
+    carried_steering: std::collections::BTreeSet<bcode_session_models::SubmissionId>,
     activity_frame: usize,
     activity_elapsed: Duration,
     last_native_update: Option<Instant>,
@@ -541,6 +546,8 @@ impl BmuxApp {
             transcript_selection_pinned: false,
             latest_history_sequence: None,
             pending_submissions: PendingSubmissions::default(),
+            own_pending_steering: std::collections::BTreeMap::new(),
+            carried_steering: std::collections::BTreeSet::new(),
             activity_frame: 0,
             activity_elapsed: Duration::ZERO,
             last_native_update: None,
@@ -3427,14 +3434,18 @@ impl BmuxApp {
         self.remove_pending_submission(text);
     }
 
-    /// Mark the oldest pending submission as queued by the server.
-    pub fn mark_pending_submission_queued(&mut self, queue_position: Option<u32>) {
-        self.pending_submissions.mark_first_queued(queue_position);
-    }
-
-    /// Mark the oldest pending submission as sent to the server.
-    pub fn mark_pending_submission_sent(&mut self) {
-        self.pending_submissions.mark_first_sent();
+    /// Put withdrawn input back into the composer ahead of any draft, separated by a blank
+    /// line, so the user can edit and resend it.
+    fn return_to_composer(&mut self, text: &str) {
+        let draft = self.composer_input.buffer().text().to_owned();
+        let buffer = self.composer_input.buffer_mut();
+        buffer.clear();
+        if draft.trim().is_empty() {
+            buffer.insert_str(text);
+        } else {
+            buffer.insert_str(&format!("{text}\n\n{draft}"));
+        }
+        self.wake_cursor();
     }
 
     /// Remove a pending submission and restore it into the composer.
@@ -3695,22 +3706,46 @@ impl BmuxApp {
                 self.update_native_background_status();
             }
             SessionEventKind::SubmissionAccepted { submission } => {
+                let own = self
+                    .pending_submissions
+                    .items()
+                    .iter()
+                    .any(|pending| pending.id() == &submission.id);
                 self.pending_submissions.remove_id(&submission.id);
+                if let Some(carried) = &submission.redirected_from {
+                    // A follow-up now carries this steering; its cancellation loses nothing.
+                    self.own_pending_steering.remove(carried);
+                    self.carried_steering.insert(carried.clone());
+                }
+                if own
+                    && matches!(
+                        submission.target,
+                        bcode_session_models::SubmissionTarget::Steering { .. }
+                    )
+                {
+                    self.own_pending_steering
+                        .insert(submission.id.clone(), submission.text.clone());
+                }
                 // A producer's submission (a host notification, an observer follow-up) is not
                 // the user's prompt; the transcript attributes it, the status line stays theirs.
                 if bcode_session_view::attributed_producer(&submission.admission).is_none() {
-                    self.set_status(match submission.requested_placement {
-                        bcode_session_models::SubmissionPlacement::Steer => {
-                            "Steering pending".to_owned()
-                        }
-                        bcode_session_models::SubmissionPlacement::FollowUp => {
-                            "Follow-up pending".to_owned()
-                        }
-                    });
+                    self.set_status(
+                        bcode_session_view::pending_submission_label(submission).to_owned(),
+                    );
                 }
             }
-            SessionEventKind::SubmissionCancelled { .. } if application.live_activity() => {
-                self.set_status("Submission cancelled before activation".to_owned());
+            SessionEventKind::SubmissionCancelled { submission_id }
+                if application.live_activity() =>
+            {
+                if self.carried_steering.remove(submission_id) {
+                    // Its follow-up's status already stands.
+                } else if let Some(text) = self.own_pending_steering.remove(submission_id) {
+                    // Interrupting the turn withdrew undelivered steering; nothing is lost.
+                    self.return_to_composer(&text);
+                    self.set_status("Steer not delivered; returned to the composer".to_owned());
+                } else {
+                    self.set_status("Submission cancelled before activation".to_owned());
+                }
             }
             SessionEventKind::SubmissionActivated {
                 submission_id,
@@ -3719,12 +3754,13 @@ impl BmuxApp {
                 ..
             } => {
                 self.pending_submissions.remove_id(submission_id);
+                self.own_pending_steering.remove(submission_id);
                 // Only the user's own prompts enter the composer's input history and status.
                 if bcode_session_view::attributed_producer(admission).is_none() {
                     self.input_history
                         .push_committed(event.sequence, event.timestamp_ms, text);
                     if application.live_activity() {
-                        self.set_status("Submission activated".to_owned());
+                        self.set_status("Delivered to the model".to_owned());
                     }
                 }
             }
@@ -5679,6 +5715,7 @@ mod tests {
                     turn_id: TurnId("target".to_owned()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

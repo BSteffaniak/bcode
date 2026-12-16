@@ -1487,6 +1487,7 @@ mod tests {
                 turn_id: bcode_session_models::TurnId("turn".into()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         value.submission_queue = Some(bcode_session_models::SubmissionQueueStatus {
             oldest: Some(bcode_session_models::SubmissionRecord {

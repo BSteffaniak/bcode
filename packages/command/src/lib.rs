@@ -549,6 +549,36 @@ pub fn bundled_host_palette_commands() -> Vec<CommandContribution> {
             "turn",
         ),
         CommandContribution::host_palette(
+            "queue.resume",
+            "Queue: Review Resume Settings",
+            "Review the settings a blocked queued message would resume with",
+            "queue",
+        ),
+        CommandContribution::host_palette(
+            "queue.confirm",
+            "Queue: Confirm Resume",
+            "Resume the blocked queued message with the reviewed settings",
+            "queue",
+        ),
+        CommandContribution::host_palette(
+            "queue.dismiss",
+            "Queue: Dismiss Resume Review",
+            "Close the resume review without resuming",
+            "queue",
+        ),
+        CommandContribution::host_palette(
+            "queue.cancel",
+            "Queue: Cancel Blocked Message",
+            "Cancel the blocked queued message so later messages run",
+            "queue",
+        ),
+        CommandContribution::host_palette(
+            "queue.end_interrupted",
+            "Queue: End Interrupted Turn",
+            "End an interrupted turn without replaying its tools",
+            "queue",
+        ),
+        CommandContribution::host_palette(
             "context.compact",
             "Context: Compact",
             "Compact the current conversation context",

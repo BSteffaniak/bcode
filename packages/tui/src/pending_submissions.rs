@@ -59,20 +59,6 @@ impl PendingSubmissions {
         }
     }
 
-    /// Mark the oldest pending submission as queued.
-    pub fn mark_first_queued(&mut self, queue_position: Option<u32>) {
-        if let Some(pending) = self.items.first_mut() {
-            pending.mark_queued(queue_position);
-        }
-    }
-
-    /// Mark the oldest pending submission as sent.
-    pub fn mark_first_sent(&mut self) {
-        if let Some(pending) = self.items.first_mut() {
-            pending.mark_sent();
-        }
-    }
-
     /// Reconcile an authoritative acceptance by identity.
     pub fn remove_id(&mut self, id: &bcode_session_models::SubmissionId) {
         self.items.retain(|item| item.id() != id);

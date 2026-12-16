@@ -65,6 +65,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     DELEGATION_NOTIFY_OPT_OUT,
     DELEGATION_QUEUE,
     OUTCOME_LEDGER,
+    SUBMISSION_STEERING_REDIRECT,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -119,6 +120,16 @@ pub const OUTCOME_LEDGER: StorageFeature = StorageFeature {
     class: StorageFeatureClass::Compat,
 };
 
+/// Follow-up submissions that carry forward stranded steering
+/// ([`crate::PromptSubmission::redirected_from`]).
+///
+/// Presentation only: builds that do not know the field show the cancelled steering and its
+/// follow-up as two items; nothing they append or derive depends on the link.
+pub const SUBMISSION_STEERING_REDIRECT: StorageFeature = StorageFeature {
+    id: "submission_steering_redirect",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -148,13 +159,19 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
         {
             vec![DELEGATION_NOTIFY_OPT_OUT]
         }
-        crate::SessionEventKind::SubmissionAccepted { submission }
+        crate::SessionEventKind::SubmissionAccepted { submission } => {
+            let mut features = Vec::new();
             if submission
                 .execution_descriptor
                 .as_ref()
-                .is_some_and(|descriptor| descriptor.account_reference.is_some()) =>
-        {
-            vec![SUBMISSION_ACCOUNT_RECIPE]
+                .is_some_and(|descriptor| descriptor.account_reference.is_some())
+            {
+                features.push(SUBMISSION_ACCOUNT_RECIPE);
+            }
+            if submission.redirected_from.is_some() {
+                features.push(SUBMISSION_STEERING_REDIRECT);
+            }
+            features
         }
         crate::SessionEventKind::SubmissionRecoveryAuthorized { descriptor, .. }
             if descriptor.account_reference.is_some() =>

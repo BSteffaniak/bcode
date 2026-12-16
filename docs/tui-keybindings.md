@@ -67,8 +67,8 @@ Key names use `modifier+key`, with `ctrl`, `alt`, and `shift` modifiers. Example
 ## Composer submission button
 
 The native chat composer includes a unified Send control at its bottom-right.
-Clicking the Send portion submits through the existing steering submission flow;
-only the arrow opens a menu with **Send now** and **Queue as follow-up**.
+Clicking the Send portion sends like Enter; only the arrow opens a menu with
+**Send (steers a running turn)** and **Queue as follow-up**.
 Choosing a menu item submits immediately and does not change the main button's mode.
 The two pointer targets have independent hover/pressed feedback.
 
@@ -85,7 +85,7 @@ Common defaults:
 
 | Key | Action |
 | --- | --- |
-| `Enter` | Submit steering input |
+| `Enter` | Send: start a turn when idle, steer the running turn when it can take steering, otherwise queue a follow-up |
 | `Ctrl+Shift+Enter` | Queue a follow-up |
 | `Shift+Enter` | Insert a newline |
 | `Esc` | Interrupt active work |

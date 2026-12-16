@@ -23,6 +23,7 @@ fn record() -> SubmissionRecord {
                 turn_id: TurnId("original-target".to_owned()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         },
         status: SubmissionStatus::Pending,
         context_observation: None,
@@ -315,7 +316,10 @@ async fn assert_untargeted_steering(client: &BcodeClient, session_id: SessionId)
     )
     .await
     .expect_err("untargeted steering must not prepare managed input");
-    assert!(untargeted.to_string().contains("native turn ID"));
+    assert!(
+        untargeted.to_string().contains("nothing was sent"),
+        "{untargeted}"
+    );
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@
 #![allow(clippy::multiple_crate_versions)]
 
 pub mod harness_sessions;
+mod queue_recovery_command;
 mod terminal_shell;
 pub use terminal_shell::{TerminalRecoveryAction, TerminalShell};
 

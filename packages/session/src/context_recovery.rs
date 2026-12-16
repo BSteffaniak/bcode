@@ -359,6 +359,7 @@ mod tests {
                 turn_id: activation.clone(),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         sessions
             .append_event(
@@ -559,6 +560,7 @@ mod tests {
                     requested_placement: bcode_session_models::SubmissionPlacement::FollowUp,
                     target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id: turn },
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
             },
         };

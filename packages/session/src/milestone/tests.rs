@@ -124,6 +124,7 @@ async fn append_excluded_turn(
                         turn_id: turn_id.clone(),
                     },
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
             },
         )

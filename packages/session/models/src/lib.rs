@@ -532,10 +532,12 @@ pub enum ComposerDraftScope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptPlacement {
-    /// Insert the prompt at the next safe conversation boundary.
+    /// Steer the active turn: the prompt is delivered at the turn's next safe boundary (before
+    /// its next model request, or when the model would otherwise end the turn).
     ///
-    /// When a model request is already streaming, the next safe boundary is a queued follow-up
-    /// turn after the active response finishes.
+    /// When no compatible turn is running the prompt is accepted as a follow-up instead, and
+    /// the accepted submission's target says so. Steering whose turn ends before delivering it
+    /// is carried forward as a follow-up.
     #[default]
     Steering,
     /// Queue the prompt to run as a follow-up turn after the active turn finishes.
@@ -557,7 +559,7 @@ pub enum MessageAcceptanceDisposition {
     /// Accepted as a new turn that can start immediately.
     #[default]
     StartedTurn,
-    /// Accepted as steering for the active turn.
+    /// Accepted as steering for the active turn; delivered at its next safe boundary, not yet.
     AppliedSteering,
     /// Accepted as a follow-up requested for after the active turn.
     QueuedFollowUp,

@@ -5442,6 +5442,7 @@ impl SessionActor {
             target: SubmissionTarget::OwnTurn {
                 turn_id: receipt.turn_id.clone(),
             },
+            redirected_from: None,
         };
         let event = self
             .append_event(

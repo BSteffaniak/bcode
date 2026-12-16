@@ -509,6 +509,7 @@ async fn stranded_notification_steering_is_re_accepted_as_a_follow_up() {
                     turn_id: bcode_session_models::TurnId("ended-turn".into()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         )
         .await
@@ -558,6 +559,87 @@ async fn stranded_notification_steering_is_re_accepted_as_a_follow_up() {
             .await
             .unwrap()
     );
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn stranded_user_steering_is_carried_forward_as_a_linked_follow_up() {
+    let fixture = Fixture::new().await;
+    let parent = fixture.coordinator().await;
+    let id = bcode_session_models::SubmissionId("user-steer".into());
+    let client = ClientId::new();
+    // User steering accepted for a turn that ended before activating it.
+    fixture
+        .state
+        .sessions
+        .accept_submission(
+            parent,
+            bcode_session_models::PromptSubmission {
+                id: id.clone(),
+                client_id: client,
+                text: "actually, use the other approach".into(),
+                admission: bcode_session_models::TurnAdmissionMetadata::default(),
+                requested_placement: bcode_session_models::SubmissionPlacement::Steer,
+                target: SubmissionTarget::Steering {
+                    turn_id: bcode_session_models::TurnId("ended-turn".into()),
+                },
+                execution_descriptor: None,
+                redirected_from: None,
+            },
+        )
+        .await
+        .unwrap();
+    let _runtime = live_submission_runtime(&fixture.state, parent).await;
+    let follow_up = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(record) = fixture
+                .state
+                .sessions
+                .submission(
+                    parent,
+                    bcode_session_models::SubmissionId("user-steer:follow-up".into()),
+                )
+                .await
+                .unwrap()
+            {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stranded user steering carried forward");
+    assert_eq!(follow_up.submission.redirected_from.as_ref(), Some(&id));
+    assert_eq!(
+        follow_up.submission.text,
+        "actually, use the other approach"
+    );
+    assert_eq!(follow_up.submission.client_id, client);
+    assert!(
+        follow_up.submission.admission.origin.is_none(),
+        "still the user's own input"
+    );
+    assert!(matches!(
+        follow_up.submission.target,
+        SubmissionTarget::OwnTurn { .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let stranded = fixture
+                .state
+                .sessions
+                .submission(parent, id.clone())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(stranded.status, SubmissionStatus::Cancelled { .. }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stranded user steering cancelled once carried forward");
     drop(fixture);
 }
 
@@ -737,6 +819,7 @@ async fn withdraw_a_pending_notification_by_a_result() -> (tempfile::TempDir, Se
                     turn_id: bcode_session_models::TurnId("waiting-turn".into()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         )
         .await

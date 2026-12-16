@@ -334,6 +334,7 @@ mod tests {
                     turn_id: TurnId("turn".into()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         }
     }

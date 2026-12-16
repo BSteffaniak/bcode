@@ -638,7 +638,7 @@ pub fn render_prepared_damage_with(
     }
     if let Some(confirmation) = &app.queue_recovery.confirmation {
         let text = format!(
-            "{}\n\nType /queue-confirm to explicitly confirm these settings.\nType /queue-dismiss to return without resuming.",
+            "{}\n\nType /queue confirm to explicitly confirm these settings.\nType /queue dismiss to return without resuming.",
             bcode_session_view_models::submission_resume_settings(confirmation)
         );
         let component = bcode_tui_components::composer::composer_panel(
@@ -1075,11 +1075,11 @@ fn queue_status_text(app: &BmuxApp) -> Option<String> {
     }
     let recovery = app.session_view_snapshot().runtime.queue_recovery()?;
     let controls = if recovery.interrupted_turn_id.is_some() {
-        "\n/queue-end-interrupted: end this turn without replaying tools (prior effects remain)"
+        "\n/queue end-interrupted: end this turn without replaying tools (prior effects remain)"
     } else if recovery.can_resume {
-        "\n/queue-resume: review settings · /queue-cancel: cancel this item"
+        "\n/queue resume: review settings · /queue cancel: cancel this item"
     } else if recovery.can_cancel {
-        "\n/queue-cancel: cancel this item"
+        "\n/queue cancel: cancel this item"
     } else {
         ""
     };
@@ -1101,11 +1101,11 @@ fn statusline_spans(
     let separator = app.presented_theme().effects.status_separator();
     if let Some(recovery) = app.session_view_snapshot().runtime.queue_recovery() {
         let controls = if recovery.interrupted_turn_id.is_some() {
-            " /queue-end-interrupted"
+            " /queue end-interrupted"
         } else if recovery.can_resume {
-            " /queue-resume · /queue-cancel"
+            " /queue resume · /queue cancel"
         } else if recovery.can_cancel {
-            " /queue-cancel"
+            " /queue cancel"
         } else {
             ""
         };

@@ -2017,15 +2017,49 @@ impl HyperChadAppState {
                 .await;
         }
         if let Some(session_id) = session_id {
-            match self.client.prepare_managed_composer_submission(
-                session_id, (form.submission_id.clone(), form.submission_id.clone()), form.text.clone(),
-                form.placement == PromptPlacementView::Steering, form.expected_native_turn_id.clone(),
-            ).await {
-                Ok(Some(retained)) => return self.managed_composer_confirmation(&retained,
-                    "Confirm native input. The exact target and attempt are retained; Send does not imply settlement."),
-                Ok(None) if form.native_only => return error_page("Native target unavailable; no model fallback"),
+            let identities = (form.submission_id.clone(), form.submission_id.clone());
+            let steering = form.placement == PromptPlacementView::Steering;
+            // Ordinary input steers when the harness can and is otherwise queued for the next
+            // native turn; steering an explicitly named native turn stays exact or refused.
+            let prepared = if form.expected_native_turn_id.is_some() {
+                self.client
+                    .prepare_managed_composer_submission(
+                        session_id,
+                        identities,
+                        form.text.clone(),
+                        steering,
+                        form.expected_native_turn_id.clone(),
+                    )
+                    .await
+                    .map(|prepared| prepared.map(|retained| (retained, None)))
+            } else {
+                self.client
+                    .prepare_managed_composer_send(
+                        session_id,
+                        identities,
+                        form.text.clone(),
+                        steering,
+                        None,
+                    )
+                    .await
+            };
+            match prepared {
+                Ok(Some((retained, fallback))) => {
+                    let notice = fallback.map_or_else(
+                        || "Confirm native input. The exact target and attempt are retained; Send does not imply settlement.".to_owned(),
+                        |reason| format!("Confirm native input, queued as a follow-up: {reason}. The exact target and attempt are retained; Send does not imply settlement."),
+                    );
+                    return self.managed_composer_confirmation(&retained, &notice);
+                }
+                Ok(None) if form.native_only => {
+                    return error_page("Native target unavailable; no model fallback");
+                }
                 Ok(None) => {}
-                Err(error) => return self.render_session_or_initial(Some(session_id), &client_error_message(&error)).await,
+                Err(error) => {
+                    return self
+                        .render_session_or_initial(Some(session_id), &client_error_message(&error))
+                        .await;
+                }
             }
         }
         self.submit_model_html_composer(form, session_id).await

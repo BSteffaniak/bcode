@@ -48,7 +48,7 @@ Delivery:
 * Frontends present any submission that carries a `TurnOrigin` as the
   producer's, not the user's: the shared session view marks it with
   `attributed_producer`, and the TUI titles it `Bcode · <display label>`
-  (for example `Bcode · Work queue update · Steering pending`, then
+  (for example `Bcode · Work queue update · Steer · waiting for next step`, then
   `Bcode · Work queue update` once activated). Such submissions do not enter the
   composer's live input history or replace the user's status line.
 * Each notification has an idempotency key derived from the producer and the

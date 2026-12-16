@@ -662,11 +662,19 @@ async fn managed_submit_message(
                 &std::mem::take(&mut request.native_denials),
                 &text,
             );
-            let retained = commands.prepare_managed_composer_submission(
-                (request.submission_id.0.clone(), request.attempt_id.clone()),
-                text, request.placement == PromptPlacement::Steering,
-                request.expected_native_turn_id.clone(),
-            ).await.map_err(|error| with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref()))?;
+            let identities = (request.submission_id.0.clone(), request.attempt_id.clone());
+            let steering = request.placement == PromptPlacement::Steering;
+            let retained = if request.steering_fallback {
+                let (retained, fallback) = commands
+                    .prepare_managed_composer_send(identities, text, steering, request.expected_native_turn_id.clone())
+                    .await?;
+                request.steering_fallback_reason = fallback;
+                retained
+            } else {
+                commands.prepare_managed_composer_submission(
+                    identities, text, steering, request.expected_native_turn_id.clone(),
+                ).await.map_err(|error| with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref()))?
+            };
             if Some(retained.target().1) != generation {
                 return Err(ClientError::Protocol("Managed generation changed during preparation; no input sent".into()));
             }
@@ -1146,6 +1154,11 @@ pub struct SubmitMessageRequest {
     pub expected_native_turn_id: Option<String>,
     /// Alternatives appended when a native steer is refused before delivery.
     pub steering_refusal_hint: Option<String>,
+    /// Ordinary composer input: queue it for the next native turn when the running turn
+    /// cannot be steered, instead of refusing it. Explicit native steering stays exact.
+    pub steering_fallback: bool,
+    /// Why preferred steering was queued for the next native turn instead.
+    pub steering_fallback_reason: Option<String>,
     /// Existing session, if already attached.
     pub session_id: Option<SessionId>,
     /// Working directory to use when creating a draft session.
@@ -4661,18 +4674,36 @@ async fn submit_message(
         result.receipt = Some(ComposerReceipt::Managed(Box::new(response)));
         return Ok(result);
     }
-    let prepared = client
-        .prepare_managed_composer_submission(
-            result.session_id,
-            (request.submission_id.0.clone(), request.attempt_id.clone()),
-            request.message.clone(),
-            request.placement == PromptPlacement::Steering,
-            request.expected_native_turn_id.clone(),
-        )
-        .await
-        .map_err(|error| {
-            with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref())
-        })?;
+    let identities = (request.submission_id.0.clone(), request.attempt_id.clone());
+    let steering = request.placement == PromptPlacement::Steering;
+    let prepared = if request.steering_fallback {
+        client
+            .prepare_managed_composer_send(
+                result.session_id,
+                identities,
+                request.message.clone(),
+                steering,
+                request.expected_native_turn_id.clone(),
+            )
+            .await?
+            .map(|(prepared, fallback)| {
+                request.steering_fallback_reason = fallback;
+                prepared
+            })
+    } else {
+        client
+            .prepare_managed_composer_submission(
+                result.session_id,
+                identities,
+                request.message.clone(),
+                steering,
+                request.expected_native_turn_id.clone(),
+            )
+            .await
+            .map_err(|error| {
+                with_steering_refusal_hint(error, request.steering_refusal_hint.as_deref())
+            })?
+    };
     if let Some(managed) = prepared {
         request.managed = Some(managed);
         request.managed_only = true;

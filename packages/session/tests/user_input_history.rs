@@ -69,6 +69,7 @@ async fn accept(
                 requested_placement: SubmissionPlacement::FollowUp,
                 target: SubmissionTarget::OwnTurn { turn_id },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         },
     )

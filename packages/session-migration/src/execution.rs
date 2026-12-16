@@ -1198,6 +1198,7 @@ mod tests {
                         turn_id: turn_id.clone(),
                     },
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
             },
             SessionEventKind::SubmissionContextObserved {
@@ -2717,6 +2718,7 @@ mod tests {
                             turn_id: TurnId("retained-turn".into()),
                         },
                         execution_descriptor,
+                        redirected_from: None,
                     },
                 },
             };

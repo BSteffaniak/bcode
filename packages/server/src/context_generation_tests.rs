@@ -27,6 +27,7 @@ async fn source_capture_excludes_pending_submission_and_pins_activation_order() 
         target: SubmissionTarget::OwnTurn {
             turn_id: TurnId("capture-turn".into()),
         },
+        redirected_from: None,
     };
     sessions
         .accept_submission(source.id, prompt.clone())

@@ -39,6 +39,7 @@ async fn pending(
                     turn_id: bcode_session_models::TurnId(format!("turn-{id}")),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         )
         .await
@@ -329,6 +330,7 @@ async fn restarted_fifo_fixture() -> (
                     turn_id: bcode_session_models::TurnId("turn-two".into()),
                 },
                 execution_descriptor: Some(Box::new(descriptor.clone())),
+                redirected_from: None,
             },
         )
         .await
@@ -559,6 +561,7 @@ async fn blocked_head_fixture() -> (
                     turn_id: bcode_session_models::TurnId("after-head-turn".into()),
                 },
                 execution_descriptor: Some(Box::new(descriptor)),
+                redirected_from: None,
             },
         )
         .await

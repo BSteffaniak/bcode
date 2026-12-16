@@ -1032,13 +1032,28 @@ type SubmissionViewFields<'a> = (
     Option<&'a str>,
 );
 
-/// Lifecycle label of a submission waiting for activation with `placement`.
-const fn pending_submission_label(
-    placement: bcode_session_models::SubmissionPlacement,
+/// Lifecycle label of a submission waiting for activation.
+///
+/// Derived from the target the daemon resolved at acceptance, not from the placement the
+/// client asked for, so steering that could not reach the running turn says so.
+#[must_use]
+pub const fn pending_submission_label(
+    submission: &bcode_session_models::PromptSubmission,
 ) -> &'static str {
-    match placement {
-        bcode_session_models::SubmissionPlacement::Steer => "Steering pending",
-        bcode_session_models::SubmissionPlacement::FollowUp => "Follow-up pending",
+    use bcode_session_models::{SubmissionPlacement, SubmissionTarget};
+    match (
+        &submission.target,
+        submission.requested_placement,
+        submission.redirected_from.is_some(),
+    ) {
+        (SubmissionTarget::Steering { .. }, ..) => "Steer · waiting for next step",
+        (SubmissionTarget::OwnTurn { .. }, _, true) => "Follow-up · turn ended first",
+        (SubmissionTarget::OwnTurn { .. }, SubmissionPlacement::Steer, false) => {
+            "Follow-up · couldn't steer"
+        }
+        (SubmissionTarget::OwnTurn { .. }, SubmissionPlacement::FollowUp, false) => {
+            "Follow-up · after this turn"
+        }
     }
 }
 
@@ -1085,7 +1100,7 @@ fn submission_view_fields(
             submission.text.as_str(),
             submission_label(
                 &submission.admission,
-                Some(pending_submission_label(submission.requested_placement)),
+                Some(pending_submission_label(submission)),
             ),
             None,
             attributed_producer(&submission.admission),
@@ -3956,6 +3971,7 @@ mod text_update_retention_tests {
                                 turn_id: TurnId("turn".into()),
                             },
                             execution_descriptor: None,
+                            redirected_from: None,
                         },
                     },
                 });
@@ -4314,6 +4330,7 @@ mod text_update_retention_tests {
                         turn_id: TurnId("turn".into()),
                     },
                     execution_descriptor: None,
+                    redirected_from: None,
                 },
             },
             SessionEventKind::SubmissionContextObserved {
@@ -10992,7 +11009,7 @@ impl SessionView {
                         Some(bcode_session_models::SubmissionStatus::Pending);
                     message.display_label = submission_label(
                         &submission.admission,
-                        Some(pending_submission_label(submission.requested_placement)),
+                        Some(pending_submission_label(submission)),
                     );
                     message.attributed_producer =
                         attributed_producer(&submission.admission).map(str::to_owned);
@@ -16965,9 +16982,7 @@ impl SessionView {
         message.display_label = match record.status {
             bcode_session_models::SubmissionStatus::Pending => submission_label(
                 admission,
-                Some(pending_submission_label(
-                    record.submission.requested_placement,
-                )),
+                Some(pending_submission_label(&record.submission)),
             ),
             bcode_session_models::SubmissionStatus::Activated { .. } => {
                 submission_label(admission, None)
@@ -20249,6 +20264,7 @@ mod tests {
             target: bcode_session_models::SubmissionTarget::Steering {
                 turn_id: bcode_session_models::TurnId("turn".to_owned()),
             },
+            redirected_from: None,
         }
     }
 
@@ -20336,11 +20352,14 @@ mod tests {
             );
             assert_eq!(
                 pending.display_label.as_deref(),
-                Some("Work queue update · Steering pending")
+                Some("Work queue update · Steer · waiting for next step")
             );
             let own = submission_message(&view, "user");
             assert_eq!(own.attributed_producer, None);
-            assert_eq!(own.display_label.as_deref(), Some("Steering pending"));
+            assert_eq!(
+                own.display_label.as_deref(),
+                Some("Steer · waiting for next step")
+            );
         }
         for view in apply([
             activated_submission(session_id, 3, &notification),
@@ -20410,6 +20429,7 @@ mod tests {
             target: SubmissionTarget::Steering {
                 turn_id: turn_id.clone(),
             },
+            redirected_from: None,
         };
         let mut view = SessionView::new();
         view.apply_event(&event(
@@ -20511,6 +20531,7 @@ mod tests {
                     turn_id: TurnId("target".to_owned()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,
@@ -20611,6 +20632,7 @@ mod tests {
                     turn_id: TurnId("turn".to_owned()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: Some(SubmissionContextObservation {

@@ -45,25 +45,47 @@ fn composer_placement(
 /// Plugin-declared steering support decides whether mid-turn input may be routed. Supported
 /// and constrained steering reach the plugin, which enforces its own native constraints;
 /// anything else is refused before delivery with the plugin's stated limitation.
-fn steering_admission(
-    capability: &bcode_harness_models::HarnessCapability,
-) -> Result<(), ClientError> {
+fn steering_refusal(capability: &bcode_harness_models::HarnessCapability) -> Option<String> {
     match capability.support {
-        HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained => Ok(()),
+        HarnessSupportLevel::Supported | HarnessSupportLevel::Constrained => None,
         HarnessSupportLevel::Unsupported | HarnessSupportLevel::Unknown => {
             let mut message = String::from("This harness cannot steer a running turn");
             if !capability.constraints.is_empty() {
                 let _ = write!(message, " ({})", capability.constraints.join("; "));
             }
-            message.push_str("; nothing was sent");
-            Err(ClientError::Protocol(message))
+            Some(message)
         }
     }
 }
 
+/// The retained envelope submitting `text` to the bound native target with `placement`.
+fn managed_composer_request(
+    session_id: SessionId,
+    snapshot: bcode_ipc::ManagedSessionTargetSnapshot,
+    identities: (String, String),
+    text: String,
+    placement: bcode_harness_models::HarnessPlacement,
+) -> Result<bcode_session_models::ExternalHarnessRequest, ClientError> {
+    let (submission_id, attempt_id) = identities;
+    let call = submission_call(
+        snapshot.instance,
+        snapshot.target.clone(),
+        bcode_harness_models::HarnessSubmission {
+            submission_id,
+            attempt_id,
+            session_id: session_id.to_string(),
+            generation: snapshot.target.generation(),
+            text,
+            placement,
+        },
+    )?;
+    bcode_session_models::ExternalHarnessRequest::from_request(&call.harness)
+        .map_err(|_| ClientError::Protocol("Invalid managed composer preparation".into()))
+}
+
 #[cfg(test)]
 mod steering_tests {
-    use super::{composer_placement, steering_admission};
+    use super::{composer_placement, steering_refusal};
     use bcode_harness_models::{HarnessCapability, HarnessPlacement, HarnessSupportLevel};
 
     fn capability(support: HarnessSupportLevel, constraint: Option<&str>) -> HarnessCapability {
@@ -75,13 +97,13 @@ mod steering_tests {
 
     #[test]
     fn supported_and_constrained_steering_are_routed_to_the_plugin() {
-        assert!(steering_admission(&capability(HarnessSupportLevel::Supported, None)).is_ok());
+        assert!(steering_refusal(&capability(HarnessSupportLevel::Supported, None)).is_none());
         assert!(
-            steering_admission(&capability(
+            steering_refusal(&capability(
                 HarnessSupportLevel::Constrained,
                 Some("Expected native turn ID required"),
             ))
-            .is_ok()
+            .is_none()
         );
     }
 
@@ -92,16 +114,14 @@ mod steering_tests {
             HarnessSupportLevel::Unknown,
         ] {
             let refusal =
-                steering_admission(&capability(support, Some("mid-turn steer unsupported")))
-                    .unwrap_err()
-                    .to_string();
+                steering_refusal(&capability(support, Some("mid-turn steer unsupported")))
+                    .expect("refused");
             assert!(refusal.contains("cannot steer a running turn"), "{refusal}");
             assert!(refusal.contains("mid-turn steer unsupported"), "{refusal}");
             assert!(!refusal.contains("turn ID"), "{refusal}");
         }
-        let bare = steering_admission(&capability(HarnessSupportLevel::Unsupported, None))
-            .unwrap_err()
-            .to_string();
+        let bare =
+            steering_refusal(&capability(HarnessSupportLevel::Unsupported, None)).expect("refused");
         assert!(bare.contains("cannot steer a running turn"), "{bare}");
     }
 
@@ -612,6 +632,9 @@ impl BcodeClient {
     /// Capture a managed composer envelope without sending input. A missing/unavailable target
     /// never permits fallback after managed dispatch; binding discovery must distinguish absent
     /// managed state from managed state whose transport has not been prepared.
+    ///
+    /// Steering is exact or rejected; [`Self::prepare_managed_composer_send`] instead queues
+    /// input whose steering is unavailable for the next native turn.
     /// # Errors
     /// Rejects unavailable targets, unsupported steering, missing expected turns and invalid IDs.
     pub async fn prepare_managed_composer_submission(
@@ -622,60 +645,113 @@ impl BcodeClient {
         steering: bool,
         expected_native_turn_id: Option<String>,
     ) -> Result<Option<bcode_session_models::ExternalHarnessRequest>, ClientError> {
-        let (submission_id, attempt_id) = identities;
         let Some(snapshot) = self.managed_session_binding(session_id).await? else {
             return Ok(None);
         };
-        if steering {
-            if matches!(
-                snapshot.target,
-                bcode_harness_models::HarnessSessionTarget::Prepared(_)
-            ) {
-                return Err(ClientError::Protocol(
-                    "Steering requires a confirmed native session; nothing was sent".into(),
-                ));
-            }
-            let inspected = self
-                .managed_session_call(
-                    ManagedSessionOperation::Inspect,
-                    ManagedSessionCall {
-                        session_id: Some(session_id),
-                        harness: HarnessRequest {
-                            schema_version: HARNESS_SCHEMA_VERSION,
-                            request_id: submission_id.clone(),
-                            instance: snapshot.instance.clone(),
-                            kind: HarnessRequestKind::Inspect,
-                        },
-                        parent_session_id: None,
-                        assistance_destination_session_id: None,
-                    },
+        if steering
+            && let Some(reason) = self
+                .managed_steering_refusal(
+                    session_id,
+                    &snapshot,
+                    &identities.0,
+                    expected_native_turn_id.as_deref(),
                 )
-                .await?;
-            let HarnessServiceResponseKind::Inspection(inspection) = &inspected.kind else {
-                return Err(ClientError::Protocol(
-                    "Could not confirm this harness can steer a running turn; nothing was sent"
-                        .into(),
-                ));
-            };
-            steering_admission(&inspection.capabilities.steering)?;
+                .await?
+        {
+            return Err(ClientError::Protocol(format!("{reason}; nothing was sent")));
         }
-        // Capability first, so a harness that can never steer is not told to find a turn ID.
-        let placement = composer_placement(steering, expected_native_turn_id)?;
-        let call = submission_call(
-            snapshot.instance,
-            snapshot.target.clone(),
-            bcode_harness_models::HarnessSubmission {
-                submission_id,
-                attempt_id,
-                session_id: session_id.to_string(),
-                generation: snapshot.target.generation(),
-                text,
-                placement,
-            },
-        )?;
-        bcode_session_models::ExternalHarnessRequest::from_request(&call.harness)
-            .map(Some)
-            .map_err(|_| ClientError::Protocol("Invalid managed composer preparation".into()))
+        managed_composer_request(
+            session_id,
+            snapshot,
+            identities,
+            text,
+            composer_placement(steering, expected_native_turn_id)?,
+        )
+        .map(Some)
+    }
+
+    /// Capture the envelope for ordinary composer input: steer the running native turn when the
+    /// harness can, otherwise queue the input for the next native turn.
+    ///
+    /// Returns the envelope and, when steering was preferred but unavailable, why it was queued
+    /// instead, so the caller can say so. `None` means the session is not managed.
+    /// # Errors
+    /// Rejects unavailable targets, failed capability inspection and invalid IDs.
+    pub async fn prepare_managed_composer_send(
+        &self,
+        session_id: SessionId,
+        identities: (String, String),
+        text: String,
+        prefer_steering: bool,
+        expected_native_turn_id: Option<String>,
+    ) -> Result<Option<(bcode_session_models::ExternalHarnessRequest, Option<String>)>, ClientError>
+    {
+        let Some(snapshot) = self.managed_session_binding(session_id).await? else {
+            return Ok(None);
+        };
+        let refusal = if prefer_steering {
+            self.managed_steering_refusal(
+                session_id,
+                &snapshot,
+                &identities.0,
+                expected_native_turn_id.as_deref(),
+            )
+            .await?
+        } else {
+            None
+        };
+        let steering = prefer_steering && refusal.is_none();
+        let placement = composer_placement(steering, expected_native_turn_id.filter(|_| steering))?;
+        managed_composer_request(session_id, snapshot, identities, text, placement)
+            .map(|request| Some((request, refusal)))
+    }
+
+    /// Why steering the running native turn is unavailable, or `None` when it can be routed.
+    ///
+    /// Capability is checked first, so a harness that can never steer is not asked for a turn.
+    async fn managed_steering_refusal(
+        &self,
+        session_id: SessionId,
+        snapshot: &bcode_ipc::ManagedSessionTargetSnapshot,
+        request_id: &str,
+        expected_native_turn_id: Option<&str>,
+    ) -> Result<Option<String>, ClientError> {
+        if matches!(
+            snapshot.target,
+            bcode_harness_models::HarnessSessionTarget::Prepared(_)
+        ) {
+            return Ok(Some("Steering requires a confirmed native session".into()));
+        }
+        let inspected = self
+            .managed_session_call(
+                ManagedSessionOperation::Inspect,
+                ManagedSessionCall {
+                    session_id: Some(session_id),
+                    harness: HarnessRequest {
+                        schema_version: HARNESS_SCHEMA_VERSION,
+                        request_id: request_id.to_owned(),
+                        instance: snapshot.instance.clone(),
+                        kind: HarnessRequestKind::Inspect,
+                    },
+                    parent_session_id: None,
+                    assistance_destination_session_id: None,
+                },
+            )
+            .await?;
+        let HarnessServiceResponseKind::Inspection(inspection) = &inspected.kind else {
+            return Ok(Some(
+                "Could not confirm this harness can steer a running turn".into(),
+            ));
+        };
+        if let Some(reason) = steering_refusal(&inspection.capabilities.steering) {
+            return Ok(Some(reason));
+        }
+        if expected_native_turn_id.is_none_or(|turn| turn.trim().is_empty()) {
+            return Ok(Some(
+                "Cannot steer yet: the running native turn has no observed turn ID".into(),
+            ));
+        }
+        Ok(None)
     }
 
     /// Dispatch only a retained composer submission. Never resolves a replacement target or

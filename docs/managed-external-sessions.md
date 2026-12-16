@@ -121,11 +121,13 @@ even with a steering target selected.
 Whether a running turn can be steered is the harness plugin's declaration. Supported and
 constrained steering are routed to the plugin, which enforces its own native constraint (for
 example, Codex steers only the exact expected native turn ID, and the native app-server
-rejects input for any other turn). A harness that declares steering unsupported (Claude Code, and Antigravity, whose
-ACP transport has no mid-turn input) is refused before delivery with the plugin's stated
-reason. Steering without an observed native turn ID is likewise refused. Every refusal keeps
-the draft in the composer and offers **Queue as follow-up** or interrupting the turn (default
-Esc). Steering is never silently turned into a follow-up.
+rejects input for any other turn). When ordinary input (Enter or Send) cannot steer — the harness declares steering unsupported
+(Claude Code, and Antigravity, whose ACP transport has no mid-turn input), or the running
+native turn has no observed turn ID yet — it is queued as next-turn input instead, and the
+status line and its pending row say so (`Follow-up · queued`) with the plugin's stated reason.
+Explicit steering of a named native turn (`/native composer steer <native-turn>`) stays exact:
+it is refused before delivery with that reason, keeping the draft in the composer and offering
+**Queue as follow-up** or interrupting the turn (default Esc).
 
 Next-turn input that arrives while a native foreground turn is running, or while earlier input
 still waits, is held with the session (`native_input_queue` in the session database) instead

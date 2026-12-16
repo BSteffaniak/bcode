@@ -175,6 +175,38 @@ fn recover(
     Ok(record)
 }
 
+/// Reject a redirect whose stored steering it does not faithfully carry forward.
+async fn validate_stored_redirect(
+    db: &dyn Database,
+    submission: &bcode_session_models::PromptSubmission,
+) -> SessionDbResult<()> {
+    if let Some(source) = &submission.redirected_from
+        && !redirect_is_valid(submission, lookup(db, source).await?.as_ref())
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// A redirect carries forward exactly the text of still-pending steering as a follow-up.
+fn redirect_is_valid(
+    submission: &bcode_session_models::PromptSubmission,
+    source: Option<&SubmissionRecord>,
+) -> bool {
+    matches!(
+        submission.target,
+        bcode_session_models::SubmissionTarget::OwnTurn { .. }
+    ) && submission.requested_placement == bcode_session_models::SubmissionPlacement::FollowUp
+        && source.is_some_and(|source| {
+            source.status == SubmissionStatus::Pending
+                && matches!(
+                    source.submission.target,
+                    bcode_session_models::SubmissionTarget::Steering { .. }
+                )
+                && source.submission.text == submission.text
+        })
+}
+
 pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult<()> {
     if let SessionEventKind::ModelTurnFinished { turn_id, .. } = &event.kind {
         db.update("submissions")
@@ -207,6 +239,7 @@ pub async fn project(db: &dyn Database, event: &SessionEvent) -> SessionDbResult
             {
                 return Err(invalid());
             }
+            validate_stored_redirect(db, submission).await?;
             SubmissionRecord {
                 receipt: SubmissionReceipt {
                     submission_id: submission.id.clone(),
@@ -353,6 +386,11 @@ pub fn memory_transition(
                     )
                 )
                 || records.contains_key(&submission.id)
+            {
+                return Err(invalid());
+            }
+            if let Some(source) = &submission.redirected_from
+                && !redirect_is_valid(submission, records.get(source))
             {
                 return Err(invalid());
             }
@@ -980,6 +1018,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redirects_carry_forward_only_pending_steering_text_in_both_stores() {
+        let root = tempfile::tempdir().unwrap();
+        for manager in [
+            crate::SessionManager::default(),
+            crate::SessionManager::persistent(root.path()).unwrap(),
+        ] {
+            let session = manager
+                .create_session(None, root.path().to_path_buf())
+                .await
+                .unwrap();
+            let mut steering = pending_recovery_prompt("steer", "ended", "change course");
+            steering.requested_placement = SubmissionPlacement::Steer;
+            steering.target = SubmissionTarget::Steering {
+                turn_id: TurnId("ended".into()),
+            };
+            manager
+                .accept_submission(session.id, steering.clone())
+                .await
+                .unwrap();
+            let redirect = |id: &str, text: &str, source: &str| {
+                let mut follow_up = pending_recovery_prompt(id, &format!("{id}-turn"), text);
+                follow_up.redirected_from = Some(SubmissionId(source.into()));
+                follow_up
+            };
+            for invalid in [
+                redirect("missing", "change course", "absent"),
+                redirect("rewritten", "something else", "steer"),
+            ] {
+                assert!(
+                    manager
+                        .accept_submission(session.id, invalid)
+                        .await
+                        .is_err(),
+                    "a redirect must name pending steering and keep its text"
+                );
+            }
+            let mut steered = redirect("as-steering", "change course", "steer");
+            steered.requested_placement = SubmissionPlacement::Steer;
+            steered.target = SubmissionTarget::Steering {
+                turn_id: TurnId("other".into()),
+            };
+            assert!(
+                manager
+                    .accept_submission(session.id, steered)
+                    .await
+                    .is_err()
+            );
+            let accepted = manager
+                .accept_submission(session.id, redirect("carried", "change course", "steer"))
+                .await
+                .unwrap();
+            assert_eq!(
+                accepted.submission.redirected_from,
+                Some(SubmissionId("steer".into()))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn recovery_is_append_only_pending_only_and_retry_safe_in_both_stores() {
         let root = tempfile::tempdir().unwrap();
         for manager in [
@@ -1088,6 +1185,7 @@ mod tests {
                 turn_id: TurnId(turn.into()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         }
     }
 
@@ -1313,6 +1411,7 @@ mod tests {
                             turn_id: TurnId(format!("legacy-turn-{index}")),
                         },
                         execution_descriptor: descriptor.map(Box::new),
+                        redirected_from: None,
                     },
                 },
             });
@@ -1358,6 +1457,7 @@ mod tests {
                 turn_id: TurnId("interrupted".into()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         let kinds = [
             SessionEventKind::SessionCreated {
@@ -1455,6 +1555,7 @@ mod tests {
                 turn_id: TurnId("protected".into()),
             },
             execution_descriptor: None,
+            redirected_from: None,
         };
         let seq = manager
             .accept_submission(session.id, prompt.clone())
@@ -1570,6 +1671,7 @@ mod tests {
                         turn_id: bcode_session_models::TurnId("turn".into()),
                     },
                     execution_descriptor,
+                    redirected_from: None,
                 },
             };
         assert_eq!(
@@ -1615,6 +1717,7 @@ mod tests {
                     },
                 },
                 execution_descriptor: Some(Box::new(descriptor())),
+                redirected_from: None,
             };
             accepted.push(
                 manager
@@ -1905,6 +2008,7 @@ mod tests {
                 target: SubmissionTarget::Steering {
                     turn_id: TurnId("active".into()),
                 },
+                redirected_from: None,
             };
             manager
                 .accept_submission(session.id, prompt.clone())
@@ -1992,6 +2096,7 @@ mod tests {
             target: SubmissionTarget::OwnTurn {
                 turn_id: TurnId("own-turn".into()),
             },
+            redirected_from: None,
         };
         let accepted = manager
             .accept_submission(session.id, prompt.clone())

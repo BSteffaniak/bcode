@@ -310,7 +310,12 @@ pub fn stage_session_message(
             (None, None, None)
         };
     let (placement, expected_native_turn_id) = managed_placement(chat, placement);
+    // Ordinary input to a managed conversation steers when the harness can and is otherwise
+    // queued for the next native turn; only explicit native steering is exact or refused.
+    let steering_fallback = chat.app.managed_execution_session().is_some()
+        && chat.app.managed_composer.placement.is_none();
     let steering_refusal_hint = (placement == bcode_ipc::PromptPlacement::Steering
+        && !steering_fallback
         && (chat.app.managed_execution_session().is_some()
             || chat.app.managed_composer.placement.is_some()))
     .then(|| steering_refusal_hint(chat));
@@ -348,6 +353,8 @@ pub fn stage_session_message(
             attempt_id: bcode_session_models::SessionId::new().to_string(),
             expected_native_turn_id,
             steering_refusal_hint,
+            steering_fallback,
+            steering_fallback_reason: None,
             submission_id,
             session_id,
             launch_working_directory: launch_working_directory.to_path_buf(),

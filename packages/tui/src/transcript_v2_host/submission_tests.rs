@@ -26,6 +26,7 @@ fn steer(id: &str, origin: Option<TurnOrigin>) -> PromptSubmission {
         target: SubmissionTarget::Steering {
             turn_id: TurnId("turn".to_owned()),
         },
+        redirected_from: None,
     }
 }
 
@@ -109,7 +110,7 @@ fn steered_notifications_are_attributed_and_clear_their_pending_label() {
     assert_eq!(
         pending
             .iter()
-            .filter(|row| row.contains("Bcode · Work queue update · Steering pending"))
+            .filter(|row| row.contains("Bcode · Work queue update · Steer"))
             .count(),
         2,
         "{pending:#?}"
@@ -171,7 +172,7 @@ fn own_steering_at_the_tail_clears_its_pending_label() {
     assert!(
         pending
             .iter()
-            .any(|row| row.contains("You · Steering pending")),
+            .any(|row| row.contains("You · Steer · waiting for next step")),
         "{pending:#?}"
     );
     deliver(&mut host, session, 3, activation(&own), at);

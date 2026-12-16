@@ -505,6 +505,7 @@ async fn fixture(db: &dyn Database, session: SessionId) -> TurnContinuationOpera
             turn_id: TurnId("turn".into()),
         },
         execution_descriptor: Some(Box::new(descriptor())),
+        redirected_from: None,
     };
     let accepted = event(
         session,

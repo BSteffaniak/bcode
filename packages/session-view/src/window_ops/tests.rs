@@ -934,6 +934,7 @@ fn steer(
         target: bcode_session_models::SubmissionTarget::Steering {
             turn_id: bcode_session_models::TurnId("turn".to_owned()),
         },
+        redirected_from: None,
     };
     history.push(SessionEventKind::SubmissionAccepted {
         submission: submission.clone(),
@@ -1013,7 +1014,7 @@ fn steering_activation_is_reported_to_revision_keyed_renderers() {
     assert!(
         submission_labels(&view)
             .iter()
-            .all(|label| label.as_deref() != Some("Steering pending")),
+            .all(|label| label.as_deref() != Some("Steer · waiting for next step")),
         "{:?}",
         submission_labels(&view)
     );

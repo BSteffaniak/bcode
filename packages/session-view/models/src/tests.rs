@@ -22,6 +22,7 @@ fn blocked_queue(
                     turn_id: TurnId("target".to_owned()),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
             status: SubmissionStatus::Pending,
             context_observation: None,

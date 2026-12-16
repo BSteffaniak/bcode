@@ -10,9 +10,9 @@
 //!   pending steering at `EndTurn` keeps the turn running.
 //! * **Follow-up.** Otherwise it is accepted as a follow-up turn of its own, using the agent,
 //!   tools, model and execution recipe of the session's latest turn.
-//! * **Stranded steering.** A notification accepted as steering whose target turn ended
-//!   without activating it (the turn failed, or the daemon stopped) is re-accepted as a
-//!   follow-up ([`reaccept_stranded`]). Steering from users keeps its existing behavior.
+//! * **Stranded steering.** Steering whose target turn ended without activating it is
+//!   re-accepted as a follow-up, like any other stranded steering
+//!   ([`super::steering_redirect`]).
 //! * **Framing.** The text is a user-role message whose turn origin names the producer; it is
 //!   never a system message, which providers hoist into the cached system prefix.
 //! * **Idempotency.** The submission identity derives from the producer and its idempotency
@@ -22,14 +22,12 @@ use super::ServerState;
 use super::settled_turn_observers::{TriggerInput, accept_follow_up};
 use bcode_session_models::{
     SessionEventKind, SessionHistoryDirection, SessionHistoryQuery, SessionId, SubmissionId,
-    SubmissionRecord, SubmissionTarget, TurnAdmissionMetadata, TurnId, TurnOrigin,
+    SubmissionTarget, TurnAdmissionMetadata, TurnId, TurnOrigin,
 };
 use sha2::Digest;
 
 /// Prefix of every notification submission identity.
 pub const SUBMISSION_PREFIX: &str = "notification:";
-/// Suffix of the follow-up that replaces stranded notification steering.
-const FOLLOW_UP_SUFFIX: &str = ":follow-up";
 /// Largest notification text, in bytes.
 pub const MAX_TEXT_BYTES: usize = 8192;
 /// Largest idempotency key, in bytes.
@@ -97,22 +95,6 @@ pub fn submission_id(producer: &str, key: &str) -> SubmissionId {
     SubmissionId(format!("{SUBMISSION_PREFIX}{hex}"))
 }
 
-fn follow_up_id(id: &SubmissionId) -> SubmissionId {
-    SubmissionId(format!("{}{FOLLOW_UP_SUFFIX}", id.0))
-}
-
-/// Whether `record` is notification steering (never user input).
-fn is_notification_steering(record: &SubmissionRecord) -> bool {
-    record.submission.id.0.starts_with(SUBMISSION_PREFIX)
-        && !record.submission.id.0.ends_with(FOLLOW_UP_SUFFIX)
-        && record.submission.admission.origin.is_some()
-        && matches!(record.submission.target, SubmissionTarget::Steering { .. })
-        && matches!(
-            record.status,
-            bcode_session_models::SubmissionStatus::Pending
-        )
-}
-
 /// Whether a notification from `producer` with `key` was already accepted by `target`.
 ///
 /// # Errors
@@ -131,7 +113,7 @@ async fn recorded(
     target: SessionId,
     id: &SubmissionId,
 ) -> Result<bool, String> {
-    for candidate in [id.clone(), follow_up_id(id)] {
+    for candidate in [id.clone(), super::steering_redirect::redirect_id(id)] {
         if state
             .sessions
             .submission(target, candidate)
@@ -162,8 +144,8 @@ pub async fn withdraw(
 ) -> Result<bool, String> {
     let id = submission_id(producer, key);
     let mut withdrawn = false;
-    for candidate in [id.clone(), follow_up_id(&id)] {
-        let pending = |record: Option<&SubmissionRecord>| {
+    for candidate in [id.clone(), super::steering_redirect::redirect_id(&id)] {
+        let pending = |record: Option<&bcode_session_models::SubmissionRecord>| {
             record.is_some_and(|record| {
                 matches!(
                     record.status,
@@ -317,6 +299,7 @@ async fn steer(
                     turn_id: TurnId(turn_id),
                 },
                 execution_descriptor: None,
+                redirected_from: None,
             },
         )
         .await
@@ -328,54 +311,8 @@ async fn steer(
     Ok(Some(Delivery::Steered))
 }
 
-/// Re-accept notification steering whose target turn ended before activating it as a
-/// follow-up, then cancel the stranded steering. Other submissions are left alone.
-///
-/// Returns whether `record` was re-accepted. Safe to repeat: the follow-up identity derives
-/// from the steering identity. `admission_locked` says the caller holds the session's turn
-/// admission lock.
-///
-/// # Errors
-/// Returns a bounded reason when acceptance or cancellation fails.
-pub async fn reaccept_stranded(
-    state: &ServerState,
-    session_id: SessionId,
-    record: &SubmissionRecord,
-    admission_locked: bool,
-) -> Result<bool, String> {
-    if !is_notification_steering(record) {
-        return Ok(false);
-    }
-    let Some(origin) = record.submission.admission.origin.clone() else {
-        return Ok(false);
-    };
-    let source = latest_turn_source(state, session_id)
-        .await?
-        .unwrap_or_else(|| TriggerInput {
-            client_id: record.submission.client_id,
-            execution: record.submission.admission.execution.clone(),
-            submission_id: None,
-        });
-    Box::pin(accept_follow_up(
-        state,
-        session_id,
-        follow_up_id(&record.submission.id),
-        record.submission.text.clone(),
-        origin,
-        &source,
-        admission_locked,
-    ))
-    .await?;
-    state
-        .sessions
-        .cancel_submission(session_id, record.receipt.submission_id.clone())
-        .await
-        .map_err(|_| "stranded notification steering was not cancelled")?;
-    Ok(true)
-}
-
 /// The latest conversational input of `session_id`, read from a bounded history tail.
-async fn latest_turn_source(
+pub(crate) async fn latest_turn_source(
     state: &ServerState,
     session_id: SessionId,
 ) -> Result<Option<TriggerInput>, String> {
@@ -442,7 +379,6 @@ mod tests {
         assert_eq!(id, submission_id("bcode.harness", "child:a:turn:settled"));
         assert_ne!(id, submission_id("bcode.harness", "child:a:turn:failed"));
         assert_ne!(id, submission_id("bcode.other", "child:a:turn:settled"));
-        assert!(follow_up_id(&id).0.ends_with(FOLLOW_UP_SUFFIX));
     }
 
     #[test]

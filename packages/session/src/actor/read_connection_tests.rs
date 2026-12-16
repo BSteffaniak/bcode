@@ -248,6 +248,7 @@ async fn seed_session_with_submission(
                 target: bcode_session_models::SubmissionTarget::OwnTurn { turn_id },
                 admission: bcode_session_models::TurnAdmissionMetadata::default(),
                 execution_descriptor: None,
+                redirected_from: None,
             },
         )
         .await

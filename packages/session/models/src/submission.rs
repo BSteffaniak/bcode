@@ -29,6 +29,11 @@ pub struct PromptSubmission {
     /// every session event.
     #[serde(default)]
     pub execution_descriptor: Option<Box<SubmissionExecutionDescriptor>>,
+    /// Steering this follow-up carries forward because its target turn ended before
+    /// activating it. The steering is cancelled once this follow-up is accepted, so the input
+    /// is delivered exactly once. Uses [`crate::storage_features::SUBMISSION_STEERING_REDIRECT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_from: Option<SubmissionId>,
 }
 
 /// Requested scheduling policy, retained independently of its resolved target.
@@ -270,6 +275,8 @@ pub enum SubmissionQueueBlocker {
     InterruptedTurn,
     /// Neither targeted resume nor targeted cancel is authorized by this session API.
     WorkflowAuthorityRequired,
+    /// Retained for wire compatibility; current builds carry stranded steering forward as a
+    /// follow-up instead of reporting it.
     SteeringTargetUnavailable,
 }
 

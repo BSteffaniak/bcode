@@ -471,6 +471,14 @@ fn labeled(role: &str, label: Option<&str>) -> String {
     label.map_or_else(|| role.to_owned(), |label| format!("{role} · {label}"))
 }
 
+/// Whether a user-role message is input the model has not received yet.
+const fn undelivered(message: &ChatMessageView) -> bool {
+    matches!(
+        message.submission_status,
+        Some(bcode_session_models::SubmissionStatus::Pending)
+    )
+}
+
 /// The speaker heading of a user-role message: `You` for the user's own messages, `Bcode` for
 /// messages a host or plugin producer submitted on the user's role (a label that already names
 /// Bcode, such as `Bcode CLI`, stands alone).
@@ -544,14 +552,21 @@ fn describe<'a>(
     let message = match &item.kind {
         TranscriptViewItemKind::UserMessage { message } => Message {
             title: user_message_title(message),
-            title_style: if message.attributed_producer.is_some() {
+            title_style: if undelivered(message) {
+                state(theme, "transcript.user.pending.label", styles.muted)
+            } else if message.attributed_producer.is_some() {
                 state(theme, "transcript.system.label", styles.muted)
             } else {
                 state(theme, "transcript.user.label", focused)
             }
             .add_modifier(Modifier::BOLD),
             body: chat_body(message, Cow::Borrowed(message.text.as_str())),
-            body_style: Style::new(),
+            // Input the model has not received yet reads as provisional until delivered.
+            body_style: if undelivered(message) {
+                state(theme, "transcript.user.pending.body", styles.muted)
+            } else {
+                Style::new()
+            },
             speaker: true,
             container: Some("transcript.user"),
             meta: false,

@@ -54,6 +54,9 @@ pub enum ItemPlacement {
     /// The item renders nothing, not even a count marker (an explicit user choice applied
     /// before the visibility floor, such as reasoning visibility switched off).
     Suppressed,
+    /// The item is its own unit after every canonical item: input the session accepted but
+    /// has not delivered yet, which has no place in the conversation until it is delivered.
+    Tail,
     /// The item belongs to a group; consecutive items of the same group (within one turn)
     /// share one `GroupHeader` unit, followed by the units of the items that render.
     Grouped {

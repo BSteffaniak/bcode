@@ -2896,15 +2896,21 @@ impl BcodeRuntimeModel {
                     self.exit_requested = true;
                     return;
                 }
-                if matches!(
-                    message.trim(),
-                    "/queue-resume"
-                        | "/queue-cancel"
-                        | "/queue-confirm"
-                        | "/queue-dismiss"
-                        | "/queue-end-interrupted"
-                ) {
-                    self.stage_queue_recovery(message.trim());
+                if super::slash_registry::slash_command_name(&message)
+                    .and_then(super::slash_registry::builtin_command)
+                    .is_some_and(|builtin| {
+                        builtin.id() == super::slash_registry::BuiltinCommandId::Queue
+                    })
+                {
+                    let arguments = message.trim().strip_prefix("/queue").unwrap_or_default();
+                    match super::queue_recovery_command::QueueRecoveryCommand::from_arguments(
+                        arguments,
+                    ) {
+                        Some(command) => self.stage_queue_recovery(command),
+                        None => self.chat.app.set_status(
+                            super::queue_recovery_command::QueueRecoveryCommand::usage(),
+                        ),
+                    }
                     return;
                 }
                 let working_directory = self
@@ -2930,9 +2936,13 @@ impl BcodeRuntimeModel {
         }
     }
 
-    fn stage_queue_recovery(&mut self, command: &str) {
+    fn stage_queue_recovery(
+        &mut self,
+        command: super::queue_recovery_command::QueueRecoveryCommand,
+    ) {
+        use super::queue_recovery_command::QueueRecoveryCommand;
         use bcode_session_view_models::SessionViewAction;
-        if command == "/queue-dismiss" {
+        if command == QueueRecoveryCommand::Dismiss {
             self.chat.app.dismiss_queue_confirmation();
             return;
         }
@@ -2953,7 +2963,7 @@ impl BcodeRuntimeModel {
             return;
         };
         let action = match command {
-            "/queue-end-interrupted" if recovery.interrupted_turn_id.is_some() => {
+            QueueRecoveryCommand::EndInterrupted if recovery.interrupted_turn_id.is_some() => {
                 SessionViewAction::EndInterruptedTurn {
                     session_id,
                     turn_id: recovery
@@ -2961,21 +2971,25 @@ impl BcodeRuntimeModel {
                         .expect("guarded interrupted identity"),
                 }
             }
-            "/queue-resume" if recovery.can_resume => SessionViewAction::PrepareSubmissionResume {
-                session_id,
-                submission_id: recovery.submission_id,
-                expected_accepted_sequence: recovery.expected_accepted_sequence,
-            },
-            "/queue-cancel" if recovery.can_cancel => SessionViewAction::CancelPendingSubmission {
-                session_id,
-                operation_id: format!(
-                    "cancel:{}:{}",
-                    recovery.submission_id.0, recovery.expected_accepted_sequence
-                ),
-                submission_id: recovery.submission_id,
-                expected_accepted_sequence: recovery.expected_accepted_sequence,
-            },
-            "/queue-confirm" if recovery.can_resume => {
+            QueueRecoveryCommand::Resume if recovery.can_resume => {
+                SessionViewAction::PrepareSubmissionResume {
+                    session_id,
+                    submission_id: recovery.submission_id,
+                    expected_accepted_sequence: recovery.expected_accepted_sequence,
+                }
+            }
+            QueueRecoveryCommand::Cancel if recovery.can_cancel => {
+                SessionViewAction::CancelPendingSubmission {
+                    session_id,
+                    operation_id: format!(
+                        "cancel:{}:{}",
+                        recovery.submission_id.0, recovery.expected_accepted_sequence
+                    ),
+                    submission_id: recovery.submission_id,
+                    expected_accepted_sequence: recovery.expected_accepted_sequence,
+                }
+            }
+            QueueRecoveryCommand::Confirm if recovery.can_resume => {
                 if !self.chat.app.queue_recovery.settings_visible {
                     self.chat.app.set_status(
                         "Enlarge the terminal to review all resume settings before confirming"
@@ -3041,6 +3055,16 @@ impl BcodeRuntimeModel {
         }
         let super::chat_loop::CommandDispatchRequest { action, session } = request;
         match action {
+            bcode_command::CommandAction::Host { route }
+                if super::queue_recovery_command::QueueRecoveryCommand::from_route(&route)
+                    .is_some() =>
+            {
+                if let Some(command) =
+                    super::queue_recovery_command::QueueRecoveryCommand::from_route(&route)
+                {
+                    self.stage_queue_recovery(command);
+                }
+            }
             bcode_command::CommandAction::Host { route } => match route.as_str() {
                 "session.new" => {
                     super::session_flow::switch_to_draft_session(&mut self.chat);
