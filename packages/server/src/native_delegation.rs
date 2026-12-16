@@ -918,6 +918,41 @@ async fn spawn_reconciling(
 
 /// Failure code for a worktree that could not be created for a delegated child.
 const WORKTREE_FAILED: &str = "native_delegation_worktree_failed";
+/// Failure code for a child worktree refused because its filesystem is below the free-space
+/// floor. Transient: freeing space lets the same request succeed.
+pub const DISK_SPACE_LOW: &str = "native_delegation_disk_space_low";
+
+/// Refuse a new worktree under `root` when its filesystem has less than `floor` bytes free.
+/// A zero floor disables the check; an unreadable filesystem is logged and not refused, so a
+/// measurement failure never blocks delegation by itself.
+fn check_worktree_space(
+    disk: &crate::disk_space::DiskSpace,
+    root: &std::path::Path,
+    floor: u64,
+) -> Result<(), Failure> {
+    if floor == 0 {
+        return Ok(());
+    }
+    let available = match disk.read(root) {
+        Ok(reading) => reading.available_bytes,
+        Err(error) => {
+            tracing::warn!(root = %root.display(), %error, "free space for a delegated child worktree could not be read; creating it anyway");
+            return Ok(());
+        }
+    };
+    if available >= floor {
+        return Ok(());
+    }
+    Err(Failure::new(
+        DISK_SPACE_LOW,
+        format!(
+            "the worktree was not created: the filesystem holding {} has {} free, below the configured floor of {}. Free space there (for example remove integrated worktrees or build outputs) and retry, or delegate without a new worktree",
+            root.display(),
+            crate::disk_space::gib(available),
+            crate::disk_space::gib(floor),
+        ),
+    ))
+}
 
 /// Base for a delegated child's new worktree: the parent's current `HEAD` unless the repository
 /// configures an explicit base, so a child starts from the work its parent is building on.
@@ -945,6 +980,14 @@ fn worktree_failure(error: &bcode_worktree::WorktreeError) -> Failure {
     Failure::new(WORKTREE_FAILED, detail)
 }
 
+/// Why a child worktree was not created.
+enum Creation {
+    /// Refused before creation, for lack of free space.
+    Refused(Failure),
+    /// Creation failed.
+    Failed(bcode_worktree::WorktreeError),
+}
+
 /// Create a fresh worktree of the parent's repository for a new delegated child.
 ///
 /// Uses the repository's `[worktree]` configuration (root, branch prefix, setup) like
@@ -954,6 +997,7 @@ async fn create_child_worktree(
     state: &ServerState,
     parent: &SessionSummary,
     name: &str,
+    min_free_bytes: u64,
 ) -> Result<NativeDelegationWorktree, Failure> {
     let cwd = parent.working_directory.clone();
     let config =
@@ -982,11 +1026,17 @@ async fn create_child_worktree(
         .acquire_owned()
         .await
         .map_err(|_| Failure::new(WORKTREE_FAILED, "worktree creation is unavailable"))?;
+    let disk = state.disk_space.clone();
+    // Checked under the creation gate, so each creation sees the space earlier ones used.
     let created = tokio::task::spawn_blocking(move || {
-        bcode_worktree::create_worktree(&config, &request, &cwd)
+        if let Ok(root) = bcode_worktree::configured_root(&config, &cwd) {
+            check_worktree_space(&disk, &root, min_free_bytes).map_err(Creation::Refused)?;
+        }
+        bcode_worktree::create_worktree(&config, &request, &cwd).map_err(Creation::Failed)
     })
     .await;
     match created {
+        Ok(Err(Creation::Refused(refused))) => Err(refused),
         Ok(Ok(response)) => Ok(NativeDelegationWorktree {
             path: response
                 .path
@@ -996,7 +1046,7 @@ async fn create_child_worktree(
             base_commit: response.provenance.map(|provenance| provenance.base_commit),
             created: true,
         }),
-        Ok(Err(error)) => {
+        Ok(Err(Creation::Failed(error))) => {
             tracing::warn!(parent = %parent.id, %error, "delegated child worktree was not created");
             Err(worktree_failure(&error))
         }
@@ -1031,7 +1081,13 @@ async fn prepare_child_worktree(
             created: false,
         }
     } else {
-        create_child_worktree(state, parent, &creation.name).await?
+        create_child_worktree(
+            state,
+            parent,
+            &creation.name,
+            input.limits.min_free_disk_bytes,
+        )
+        .await?
     };
     input.working_directory = Some(worktree.path.clone());
     input.worktree = true;
@@ -1450,7 +1506,9 @@ async fn context(
         ),
         None => None,
     };
+    let disk = disk_context(state, &summary.working_directory, input.limits).await;
     Ok(NativeContextResponse {
+        disk,
         session_id: summary.id,
         parent_id: summary.parent_id,
         depth,
@@ -1468,6 +1526,49 @@ async fn context(
             .max_active_children
             .saturating_sub(active_children),
     })
+}
+
+/// Free space on the workspace's filesystem and, when different, on the filesystem that
+/// receives new child worktrees. Two volume queries plus a configuration load and repository
+/// discovery, off the async runtime; `None` only when the blocking task fails.
+async fn disk_context(
+    state: &ServerState,
+    workspace: &std::path::Path,
+    limits: NativeDelegationLimits,
+) -> Option<bcode_session_models::delegation::NativeDiskSpace> {
+    let disk = state.disk_space.clone();
+    let workspace = workspace.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let floor = limits.min_free_disk_bytes;
+        let here = disk.read(&workspace).ok();
+        let root = bcode_config::load_config_from_paths(&bcode_config::default_config_paths_from(
+            &workspace,
+        ))
+        .ok()
+        .and_then(|config| bcode_worktree::configured_root(&config, &workspace).ok());
+        let elsewhere = root.and_then(|root| {
+            let reading = disk.read(&root).ok();
+            match (reading, here) {
+                (Some(reading), Some(here)) if reading.volume == here.volume => None,
+                (reading, _) => Some((root, reading)),
+            }
+        });
+        let target = elsewhere
+            .as_ref()
+            .map_or(here, |(_, reading)| *reading)
+            .map(|reading| reading.available_bytes);
+        bcode_session_models::delegation::NativeDiskSpace {
+            workspace_available_bytes: here.map(|reading| reading.available_bytes),
+            worktree_available_bytes: elsewhere
+                .as_ref()
+                .and_then(|(_, reading)| reading.map(|reading| reading.available_bytes)),
+            worktree_root: elsewhere.map(|(root, _)| root),
+            min_free_bytes: floor,
+            worktree_creation_refused: floor > 0 && target.is_some_and(|free| free < floor),
+        }
+    })
+    .await
+    .ok()
 }
 
 /// Whether the calling turn's agent is offered `tool`, under the turn's own tool policy.

@@ -85,6 +85,8 @@ struct NativeSettingsDefinition {
     max_active_children: Option<u32>,
     #[serde(default)]
     queue_concurrency: Option<u32>,
+    #[serde(default)]
+    min_free_disk_bytes: Option<u64>,
 }
 
 const fn enabled_by_default() -> bool {
@@ -93,8 +95,8 @@ const fn enabled_by_default() -> bool {
 
 /// Read native settings from the plugin configuration.
 ///
-/// Absent configuration enables native delegation with unlimited depth and the default
-/// active-children limit.
+/// Absent configuration enables native delegation with unlimited depth, the default
+/// active-children limit and the default worktree free-space floor (zero disables the floor).
 ///
 /// # Errors
 ///
@@ -118,6 +120,9 @@ pub fn settings(config: &Value) -> Result<NativeSettings, String> {
             max_active_children: definition
                 .max_active_children
                 .unwrap_or(bcode_session_models::delegation::DEFAULT_MAX_ACTIVE_DELEGATED_CHILDREN),
+            min_free_disk_bytes: definition
+                .min_free_disk_bytes
+                .unwrap_or(bcode_session_models::delegation::DEFAULT_MIN_FREE_DISK_BYTES),
         },
         queue_concurrency: definition
             .queue_concurrency
@@ -261,6 +266,9 @@ pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailu
                 }
                 "native_delegation_account_unavailable" => {
                     "Children use this session's provider account, which cannot be passed to a child right now; detail says why. Tell the user what detail says; until the account is available, do the work in this session."
+                }
+                "native_delegation_disk_space_low" => {
+                    "No worktree was created and no child was started because the filesystem for new worktrees is low on space; detail says how much is free. Free space there (remove worktrees whose work is integrated, or build outputs you no longer need) and retry, or delegate without worktree_name. Tell the user if you cannot free space safely."
                 }
                 "native_delegation_worktree_failed" => {
                     "No worktree was created for the child, so no child was started; detail says why. Retry without worktree_name to run the child in this workspace, or fix the repository state."
@@ -673,8 +681,14 @@ pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcom
     };
     match call::<NativeContextResponse>(app, NATIVE_DELEGATION_CONTEXT_OPERATION, &request) {
         Ok(response) => {
+            let disk_note = response.disk.as_ref().map(disk_note);
             let mut output =
                 serde_json::to_value(response).unwrap_or_else(|_| json!({"status":"unavailable"}));
+            if let Some(note) = disk_note
+                && let Some(disk) = output.get_mut("disk").and_then(Value::as_object_mut)
+            {
+                disk.insert("note".into(), Value::String(note));
+            }
             // The outcome ledger's counts and open items, when the session records outcomes.
             if let Some(ledger) = crate::ledger::context_summary(app)
                 && let Some(object) = output.as_object_mut()
@@ -685,6 +699,57 @@ pub fn context(app: &dyn ManagedApplication, settings: NativeSettings) -> Outcom
         }
         Err(failure) => native_failure(None, "context", &failure),
     }
+}
+
+/// One decimal of GiB, for model-facing notes.
+fn gib(bytes: u64) -> String {
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a one-decimal display value tolerates rounding"
+    )]
+    let value = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    format!("{value:.1} GiB")
+}
+
+/// A sentence about free disk space for sizing fan-out.
+fn disk_note(disk: &bcode_session_models::delegation::NativeDiskSpace) -> String {
+    // Free space where new worktrees go: their own filesystem when it differs.
+    let target = if disk.worktree_root.is_some() {
+        disk.worktree_available_bytes
+    } else {
+        disk.workspace_available_bytes
+    };
+    let reading = match (disk.workspace_available_bytes, &disk.worktree_root) {
+        (Some(free), None) => format!(
+            "{} free where this session works and where new worktrees go.",
+            gib(free)
+        ),
+        (Some(free), Some(root)) => format!(
+            "{} free where this session works; {} on the filesystem for new worktrees ({}).",
+            gib(free),
+            disk.worktree_available_bytes
+                .map_or_else(|| "unknown".to_owned(), gib),
+            root.display()
+        ),
+        (None, _) => "Free disk space could not be read.".to_owned(),
+    };
+    let floor = if disk.min_free_bytes == 0 {
+        String::new()
+    } else if disk.worktree_creation_refused {
+        format!(
+            " New worktrees (worktree_name) are refused below {} free, so they would be refused now: free space first, or delegate without worktree_name.",
+            gib(disk.min_free_bytes)
+        )
+    } else if let Some(free) = target {
+        format!(
+            " New worktrees are refused below {} free; each worktree, and any build in it, uses space, so size worktree fan-out to the {} of headroom.",
+            gib(disk.min_free_bytes),
+            gib(free.saturating_sub(disk.min_free_bytes))
+        )
+    } else {
+        String::new()
+    };
+    format!("{reading}{floor}")
 }
 
 /// Model-facing schema properties for native-only delegate options.
@@ -752,6 +817,62 @@ mod tests {
         );
         assert!(settings(&json!({"native": {"max_depth": 0}})).is_err());
         assert!(settings(&json!({"native": {"unknown": 1}})).is_err());
+    }
+
+    #[test]
+    fn worktree_space_floor_defaults_to_four_gib_and_zero_disables_it() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            settings(&Value::Null).unwrap().limits.min_free_disk_bytes,
+            4 * gib
+        );
+        let configured = settings(&json!({"native": {"min_free_disk_bytes": 0}})).unwrap();
+        assert_eq!(configured.limits.min_free_disk_bytes, 0);
+        let configured = settings(&json!({"native": {"min_free_disk_bytes": gib}})).unwrap();
+        assert_eq!(configured.limits.min_free_disk_bytes, gib);
+    }
+
+    #[test]
+    fn context_explains_free_disk_space_and_the_worktree_floor() {
+        let gib = 1024 * 1024 * 1024;
+        let reply = move |_: &str| {
+            Ok(json!({
+                "session_id": SessionId::new(),
+                "depth": 0,
+                "working_directory": "/repo",
+                "agents": [],
+                "children": [],
+                "limits": {"max_active_children": 4, "min_free_disk_bytes": 4 * gib},
+                "disk": {"workspace_available_bytes": 10 * gib, "min_free_bytes": 4 * gib},
+            }))
+        };
+        let recorder = Recorder {
+            calls: RefCell::default(),
+            reply: Box::new(reply),
+        };
+        let outcome = context(&recorder, NativeSettings::default());
+        let note = outcome.output["disk"]["note"].as_str().unwrap();
+        assert!(note.contains("10.0 GiB free"), "{note}");
+        assert!(note.contains("refused below 4.0 GiB"), "{note}");
+        assert!(note.contains("6.0 GiB of headroom"), "{note}");
+        assert_eq!(
+            recorder.calls.borrow()[0].1["limits"]["min_free_disk_bytes"],
+            4 * gib
+        );
+
+        let low = bcode_session_models::delegation::NativeDiskSpace {
+            workspace_available_bytes: Some(20 * gib),
+            worktree_root: Some("/scratch/worktrees".into()),
+            worktree_available_bytes: Some(gib),
+            min_free_bytes: 4 * gib,
+            worktree_creation_refused: true,
+        };
+        let note = disk_note(&low);
+        assert!(
+            note.contains("1.0 GiB on the filesystem for new worktrees (/scratch/worktrees)"),
+            "{note}"
+        );
+        assert!(note.contains("would be refused now"), "{note}");
     }
 
     #[test]

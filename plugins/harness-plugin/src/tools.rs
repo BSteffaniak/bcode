@@ -135,7 +135,7 @@ fn simple_definitions(
         });
         definitions.push(ToolDefinition {
             name: crate::native::CONTEXT_TOOL.into(),
-            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom); when this session records outcomes with harness.ledger, also the ledger's counts per state and its open items (ledger).".into(),
+            description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom), free disk space for the workspace and for new worktrees with the floor below which worktree creation is refused (disk); when this session records outcomes with harness.ledger, also the ledger's counts per state and its open items (ledger).".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "properties": {}}),
         });
         definitions.extend(crate::queue::definitions(queue_settings));

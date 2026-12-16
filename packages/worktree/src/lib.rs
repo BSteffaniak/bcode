@@ -146,10 +146,7 @@ pub fn create_worktree(
     validate_create_request(request)?;
     let repo = discover_repo(cwd)?;
     let current_repo_root = get_repo_root(&repo)?;
-    let repo_root = get_worktrees(&repo)?
-        .into_iter()
-        .find(|worktree| worktree.is_main)
-        .map_or_else(|| current_repo_root.clone(), |worktree| worktree.path);
+    let repo_root = main_repo_root(&repo, &current_repo_root)?;
     let mut slug = slugify(&request.name);
     if request.unique_name
         && request.path.is_none()
@@ -211,6 +208,32 @@ pub fn create_worktree(
         provenance: Some(provenance),
         session: None,
     })
+}
+
+/// Directory under which [`create_worktree`] places a new worktree without an explicit path.
+///
+/// For the repository discovered from `cwd`, this is the configured `worktree.root` resolved
+/// against the repository's main worktree. The directory may not exist yet.
+///
+/// # Errors
+///
+/// Returns an error when repository discovery or worktree listing fails.
+pub fn configured_root(config: &BcodeConfig, cwd: &Path) -> Result<PathBuf, WorktreeError> {
+    let repo = discover_repo(cwd)?;
+    let current_repo_root = get_repo_root(&repo)?;
+    let repo_root = main_repo_root(&repo, &current_repo_root)?;
+    Ok(configured_worktree_root(config, &repo_root))
+}
+
+/// The repository's main worktree, or `current_repo_root` when none is listed as main.
+fn main_repo_root(
+    repo: &worktree_setup_git::Repository,
+    current_repo_root: &Path,
+) -> Result<PathBuf, WorktreeError> {
+    Ok(get_worktrees(repo)?
+        .into_iter()
+        .find(|worktree| worktree.is_main)
+        .map_or_else(|| current_repo_root.to_path_buf(), |worktree| worktree.path))
 }
 
 /// Remove a registered worktree without deleting its branch.

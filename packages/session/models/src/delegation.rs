@@ -77,6 +77,13 @@ pub const MAX_DELEGATION_INTERACTION_RESOURCES: usize = 4;
 pub const MAX_DELEGATION_DETAIL_BYTES: usize = 512;
 /// Default bound on a parent's simultaneously active delegated children.
 pub const DEFAULT_MAX_ACTIVE_DELEGATED_CHILDREN: u32 = 32;
+/// Default free-space floor, in bytes, below which creating a delegated child's worktree is
+/// refused: 4 GiB on the filesystem that receives the worktree.
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+const fn default_min_free_disk_bytes() -> u64 {
+    DEFAULT_MIN_FREE_DISK_BYTES
+}
 
 /// How a delegated child's turns are authorized.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -212,6 +219,10 @@ pub struct NativeDelegationLimits {
     pub max_depth: Option<u32>,
     /// Most simultaneously active children of one parent.
     pub max_active_children: u32,
+    /// Free bytes the worktree's filesystem must keep for a new child worktree to be created;
+    /// zero disables the check. [`DEFAULT_MIN_FREE_DISK_BYTES`] when absent.
+    #[serde(default = "default_min_free_disk_bytes")]
+    pub min_free_disk_bytes: u64,
 }
 
 impl Default for NativeDelegationLimits {
@@ -219,6 +230,7 @@ impl Default for NativeDelegationLimits {
         Self {
             max_depth: None,
             max_active_children: DEFAULT_MAX_ACTIVE_DELEGATED_CHILDREN,
+            min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_BYTES,
         }
     }
 }
@@ -642,6 +654,30 @@ pub struct NativeContextResponse {
     /// Children that can still be started before `max_active_children` is reached.
     #[serde(default)]
     pub active_children_headroom: u32,
+    /// Free disk space where this session works and where its children's worktrees go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk: Option<NativeDiskSpace>,
+}
+
+/// Free disk space reported with a delegation context. Readings are observations, not
+/// reservations; an unreadable filesystem is reported as absent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeDiskSpace {
+    /// Bytes available to this daemon on the workspace's filesystem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_available_bytes: Option<u64>,
+    /// Directory new child worktrees are created under, when it is on a different filesystem
+    /// than the workspace; absent when it is the same filesystem or cannot be determined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_root: Option<PathBuf>,
+    /// Bytes available on `worktree_root`'s filesystem, when that is reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_available_bytes: Option<u64>,
+    /// Floor below which a new child worktree is refused; zero when the check is disabled.
+    pub min_free_bytes: u64,
+    /// Whether a new child worktree would be refused now for lack of space.
+    #[serde(default)]
+    pub worktree_creation_refused: bool,
 }
 
 #[cfg(test)]
@@ -745,6 +781,7 @@ mod tests {
                 limits: NativeDelegationLimits {
                     max_depth: Some(0),
                     max_active_children: 1,
+                    ..NativeDelegationLimits::default()
                 },
                 ..delegate()
             }

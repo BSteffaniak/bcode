@@ -1144,6 +1144,129 @@ async fn delegations_can_run_children_in_a_new_worktree() {
     drop(fixture);
 }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[tokio::test]
+async fn new_worktrees_are_refused_below_the_free_space_floor() {
+    let fixture = Fixture::new().await;
+    let repository = repository();
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(
+            Some("repo parent".into()),
+            repository.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap();
+    let worktrees = repository.path().join(".bcode").join("worktrees");
+    let lane = |name: &str| {
+        let mut request = delegate_request(SessionId::new());
+        request.create_worktree =
+            Some(bcode_session_models::delegation::NativeWorktreeCreation { name: name.into() });
+        request
+    };
+
+    // Below the default floor: refused before anything is created, saying what to do.
+    fixture.state.disk_space.set_fixed(Some(GIB));
+    let refused = lane("lane a");
+    let (code, message) = fixture
+        .failure(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(&refused).unwrap(),
+        )
+        .await;
+    assert_eq!(code, crate::native_delegation::DISK_SPACE_LOW);
+    assert!(message.contains("1.0 GiB free"), "{message}");
+    assert!(message.contains("floor of 4.0 GiB"), "{message}");
+    assert!(message.contains("Free space"), "{message}");
+    assert!(!worktrees.exists(), "no worktree is created");
+    assert!(
+        fixture
+            .state
+            .sessions
+            .session_summary_non_owning(refused.child_id)
+            .await
+            .is_err(),
+        "no child is created"
+    );
+    // A lower configured floor, or none, admits the same reading.
+    let mut lowered = lane("lane b");
+    lowered.limits.min_free_disk_bytes = GIB / 2;
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(&lowered).unwrap(),
+        )
+        .await;
+    assert!(admitted.worktree.expect("worktree").created);
+    let mut disabled = lane("lane c");
+    disabled.limits.min_free_disk_bytes = 0;
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(&disabled).unwrap(),
+        )
+        .await;
+
+    // Above the floor, the refused request now succeeds unchanged.
+    fixture.state.disk_space.set_fixed(Some(5 * GIB));
+    let admitted: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(&refused).unwrap(),
+        )
+        .await;
+    assert!(admitted.worktree.expect("worktree").created);
+    // Delegations without a new worktree never check space.
+    fixture.state.disk_space.set_fixed(Some(0));
+    let _: NativeAdmissionResponse = fixture
+        .ok(
+            parent.id,
+            NATIVE_DELEGATION_DELEGATE_OPERATION,
+            serde_json::to_value(delegate_request(SessionId::new())).unwrap(),
+        )
+        .await;
+    drop(fixture);
+}
+
+#[tokio::test]
+async fn context_reports_free_disk_space_against_the_worktree_floor() {
+    let fixture = Fixture::new().await;
+    let repository = repository();
+    let parent = fixture
+        .state
+        .sessions
+        .create_session(
+            Some("repo parent".into()),
+            repository.path().canonicalize().unwrap(),
+        )
+        .await
+        .unwrap();
+    let context_with = |free: u64| {
+        fixture.state.disk_space.set_fixed(Some(free));
+        fixture.ok::<NativeContextResponse>(
+            parent.id,
+            NATIVE_DELEGATION_CONTEXT_OPERATION,
+            serde_json::json!({"limits": {"max_active_children": 4}}),
+        )
+    };
+    let disk = context_with(10 * GIB).await.disk.expect("disk space");
+    assert_eq!(disk.workspace_available_bytes, Some(10 * GIB));
+    assert_eq!(disk.min_free_bytes, 4 * GIB);
+    // The worktree root (not created yet) is on the workspace's filesystem.
+    assert_eq!(disk.worktree_root, None);
+    assert!(!disk.worktree_creation_refused);
+    let disk = context_with(GIB).await.disk.expect("disk space");
+    assert_eq!(disk.workspace_available_bytes, Some(GIB));
+    assert!(disk.worktree_creation_refused);
+    drop(fixture);
+}
+
 #[tokio::test]
 async fn refused_delegations_explain_why() {
     let fixture = Fixture::new().await;

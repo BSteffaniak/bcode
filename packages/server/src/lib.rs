@@ -19,6 +19,7 @@ mod child_outcome_notifications;
 mod delegation_queue;
 #[cfg(test)]
 mod delegation_queue_tests;
+mod disk_space;
 mod external_auth;
 mod native_delegation;
 mod outcome_ledger;
@@ -384,6 +385,8 @@ pub struct ServerState {
     background_jobs: background_jobs::BackgroundJobs,
     /// Daemon memory of the delegation work queue dispatcher (see [`delegation_queue`]).
     delegation_queues: delegation_queue::Queues,
+    /// Free-space readings for delegation resource budgets (see [`disk_space`]).
+    disk_space: disk_space::DiskSpace,
     /// Per-session serialization of outcome ledger changes (see [`outcome_ledger`]).
     outcome_ledgers: outcome_ledger::Ledgers,
     // Ephemeral native-login handoff claims, boot-scoped like the auth registry. They are
@@ -1711,6 +1714,7 @@ impl ServerState {
             ),
             background_jobs: background_jobs::BackgroundJobs::default(),
             delegation_queues: delegation_queue::Queues::default(),
+            disk_space: disk_space::DiskSpace::default(),
             outcome_ledgers: outcome_ledger::Ledgers::default(),
             managed_auth_handoffs: Mutex::new(BTreeMap::new()),
             sessions,
