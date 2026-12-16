@@ -86,7 +86,7 @@ impl ToolList {
     ) -> Self {
         let mut list = Self::with_discovery(tools, policy);
         list.cache_policy = Some(ToolListCachePolicy {
-            schema_version: 1,
+            version: 1,
             runtime_stable: true,
         });
         list
@@ -97,7 +97,7 @@ impl ToolList {
     pub fn is_runtime_stable(&self) -> bool {
         self.cache_policy
             .as_ref()
-            .is_some_and(|policy| policy.schema_version == 1 && policy.runtime_stable)
+            .is_some_and(|policy| policy.version == 1 && policy.runtime_stable)
     }
 }
 
@@ -106,7 +106,7 @@ impl ToolDiscoveryPolicy {
     #[must_use]
     pub const fn new(read_only: bool) -> Self {
         Self {
-            schema_version: 1,
+            version: 1,
             read_only,
             capabilities: Vec::new(),
         }
@@ -115,7 +115,7 @@ impl ToolDiscoveryPolicy {
     /// Whether these known discovery facts permit exposure under the supplied restrictions.
     #[must_use]
     pub fn allows(&self, read_only: bool, allow_user_questions: bool) -> bool {
-        self.schema_version == 1
+        self.version == 1
             && (!read_only || self.read_only)
             && (allow_user_questions
                 || !self
@@ -137,7 +137,7 @@ mod discovery_tests {
         policy.capabilities.push("ask_user".into());
         assert!(!policy.allows(false, false));
         assert!(policy.allows(false, true));
-        policy.schema_version = 2;
+        policy.version = 2;
         assert!(!policy.allows(false, true));
         let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools":[]})).unwrap();
         assert!(legacy.discovery.is_empty());

@@ -143,7 +143,7 @@ fn serve_tools(context: &NativeServiceContext) -> ServiceResponse {
             Ok(ToolList::with_runtime_stable_discovery(
                 definitions(),
                 |definition| ToolDiscoveryPolicy {
-                    schema_version: 1,
+                    version: 1,
                     read_only: definition.name == "recap.inspect",
                     capabilities: Vec::new(),
                 },

@@ -627,7 +627,7 @@ mod tests {
         let legacy: ToolList = serde_json::from_value(serde_json::json!({"tools": []})).unwrap();
         assert!(!legacy.is_runtime_stable());
         let future: ToolList = serde_json::from_value(serde_json::json!({
-            "tools": [], "cache_policy": {"schema_version": 2, "runtime_stable": true}
+            "tools": [], "cache_policy": {"version": 2, "runtime_stable": true}
         }))
         .unwrap();
         assert!(!future.is_runtime_stable());

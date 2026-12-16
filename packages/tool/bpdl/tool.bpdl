@@ -25,7 +25,7 @@ interface tool {
     @strict
     record tool-discovery-policy {
         /// Compatibility boundary for argument-independent discovery.
-        schema_version: u32,
+        version: u32,
         /// True only when every invocation is read-only.
         read_only: bool,
         /// Declared capabilities, including `ask_user` for user-question tools.
@@ -36,7 +36,7 @@ interface tool {
     @strict
     record tool-list-cache-policy {
         /// Only version 1 is understood by current hosts.
-        schema_version: u32,
+        version: u32,
         /// Definitions and discovery facts are immutable for the loaded runtime.
         runtime_stable: bool,
     }

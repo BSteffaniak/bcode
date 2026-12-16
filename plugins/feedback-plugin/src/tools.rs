@@ -49,7 +49,7 @@ pub fn invoke(plugin: &mut FeedbackPlugin, context: &NativeServiceContext) -> Se
             Ok(ToolList::with_runtime_stable_discovery(
                 definitions_for(context),
                 |definition| ToolDiscoveryPolicy {
-                    schema_version: 1,
+                    version: 1,
                     read_only: READ_ONLY.contains(&definition.name.as_str()),
                     capabilities: Vec::new(),
                 },
