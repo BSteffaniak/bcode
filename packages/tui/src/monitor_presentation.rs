@@ -522,61 +522,145 @@ fn detail_items(
     context: &MonitorContext,
     theme: MonitorStyles,
 ) -> Vec<bmux_tui_components::selectable_list::SelectableListItem> {
-    use bmux_tui::prelude::{Line, Span};
     use bmux_tui_components::selectable_list::SelectableListItem;
-    let chrome = |text: String, style| {
-        SelectableListItem::rich(
-            "monitor-detail",
-            Line::from_spans(vec![Span::styled(text, style)]),
-        )
+    inspector_lines(row, context, theme)
+        .into_iter()
+        .map(|line| SelectableListItem::rich("monitor-detail", line))
+        .collect()
+}
+
+// Keep the four rows reserved by prepare_items. The side panel can wrap these same facts.
+fn inspector_lines(
+    row: &MonitorRow,
+    context: &MonitorContext,
+    theme: MonitorStyles,
+) -> [bmux_tui::text::Line; 4] {
+    use bmux_tui::prelude::{Line, Span};
+
+    let age = match row.age.as_str() {
+        "unobserved" => "Not yet observed",
+        "" | "unknown" | "observation time unknown" => "Time unavailable",
+        age => age,
     };
-    let mut items = Vec::new();
-    let operation = row
-        .evidence
-        .as_ref()
-        .and_then(|e| e.current_operation.as_deref())
-        .unwrap_or("operation unknown");
-    items.push(chrome(
-        format!("Selected · {} · {}", row.session_id, row.age),
-        theme.muted,
-    ));
-    let parent = row.parent_id.map_or_else(
-        || "unknown".to_owned(),
-        |id| {
-            if Some(id) == context.current_session {
-                format!("{id} (You are here)")
+    let mut snapshot = vec![
+        Span::styled("Selected  ", theme.focused),
+        Span::styled(
+            age,
+            if age.starts_with("stale") {
+                theme.warning
             } else {
-                id.to_string()
-            }
-        },
-    );
-    items.push(chrome(
-        format!(
-            "Parent · {parent}{}",
-            if row.detached {
-                " · not loaded/unverified ancestry"
-            } else {
-                ""
-            }
+                theme.muted
+            },
         ),
+    ];
+    if row.evidence.as_ref().is_some_and(|e| !e.counts_complete) {
+        snapshot.push(Span::styled(" · partial counts", theme.warning));
+    }
+    if let Some(count) = context.waiting.get(&row.session_id).filter(|&&n| n > 0) {
+        snapshot.push(Span::styled(format!(" · Inbox: {count}"), theme.warning));
+    }
+    let parent = match row.parent_id {
+        Some(id) if row.detached => format!("Ancestry unverified · {id}"),
+        Some(id) if Some(id) == context.current_session => format!("You are here · {id}"),
+        Some(id) => id.to_string(),
+        None => "Not verified".to_owned(),
+    };
+    [
+        Line::from_spans(snapshot),
+        inspector_activity(row, theme),
+        Line::from_spans(vec![
+            Span::styled("Session   ", theme.muted),
+            Span::styled(row.session_id.to_string(), theme.text),
+        ]),
+        Line::from_spans(vec![
+            Span::styled("Parent    ", theme.muted),
+            Span::styled(
+                parent,
+                if row.detached {
+                    theme.warning
+                } else {
+                    theme.text
+                },
+            ),
+        ]),
+    ]
+}
+
+fn inspector_activity(row: &MonitorRow, theme: MonitorStyles) -> bmux_tui::text::Line {
+    use SessionActivityState as State;
+    use bmux_tui::prelude::{Line, Span};
+
+    let styles = status_styles(
+        theme.text,
+        theme.info,
+        theme.warning,
+        theme.error,
         theme.muted,
-    ));
-    items.push(chrome(format!("Operation · {operation}"), theme.text));
-    let counts = row.evidence.as_ref().map_or_else(
-        || "Own counts unknown".to_owned(),
-        |e| {
-            format!(
-                "Own counts{} · {} running · {} queued · {} permission · {} input",
-                if e.counts_complete { "" } else { " (partial)" },
-                e.running,
-                e.queued,
-                e.permission_waits,
-                e.input_waits
-            )
-        },
     );
-    items.push(chrome(counts, theme.muted));
-    items
+    let evidence = row.evidence.as_ref();
+    let mut spans = Vec::new();
+    let mut fact = |text: String, style| {
+        if !spans.is_empty() {
+            spans.push(Span::styled(" · ", theme.muted));
+        }
+        spans.push(Span::styled(text, style));
+    };
+    // A state can be known without a count. Conversely, retain positive counts
+    // even when observation gaps prevent reporting a definitive state.
+    for (state, count, description, counted) in [
+        (
+            State::PermissionWait,
+            evidence.map_or(0, |e| e.permission_waits),
+            "Awaiting permission",
+            "awaiting permission",
+        ),
+        (
+            State::InputWait,
+            evidence.map_or(0, |e| e.input_waits),
+            "Awaiting input",
+            "awaiting input",
+        ),
+        (
+            State::Running,
+            evidence.map_or(0, |e| e.running),
+            "Work in progress",
+            "running",
+        ),
+        (
+            State::Queued,
+            evidence.map_or(0, |e| e.queued),
+            "Waiting to start",
+            "queued",
+        ),
+    ] {
+        if count > 0 {
+            fact(format!("{count} {counted}"), styles.for_state(state));
+        } else if row.states.contains(&state) {
+            fact(description.to_owned(), styles.for_state(state));
+        }
+    }
+    for (state, description) in [
+        (State::Failed, "Work failed"),
+        (State::Interrupted, "Work interrupted"),
+        (State::Idle, "Idle · no active work observed"),
+    ] {
+        if row.states.contains(&state) {
+            fact(description.to_owned(), styles.for_state(state));
+        }
+    }
+    if let Some(operation) = evidence
+        .and_then(|e| e.current_operation.as_deref())
+        .map(str::trim)
+        .filter(|op| !op.is_empty() && !op.eq_ignore_ascii_case("unknown"))
+    {
+        fact(operation.to_owned(), theme.text);
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled("No activity details reported", theme.muted));
+    } else if row.states.contains(&State::Unknown) {
+        spans.push(Span::styled(" · status unverified", theme.muted));
+    }
+    Line::from_spans(spans)
 }
 
 // Responsive presentation policy, not a text measurement/clipping engine. On narrow
@@ -600,35 +684,16 @@ fn paint_details(
     use bmux_tui::composition::{Surface, TextBlock};
     use bmux_tui::paint::LocalRect;
     use bmux_tui::prelude::{Border, Line, Span, Text, TextWrap};
-    let mut lines = vec![Line::from_spans(vec![Span::styled(
-        format!("Selected · {}", row.title),
-        theme.focused,
-    )])];
-    let mut states = Vec::new();
-    for state in &row.states {
-        let (icon, label) = status_label(*state);
-        states.push(Span::styled(
-            format!("{icon} {label} "),
-            status_styles(
-                theme.text,
-                theme.info,
-                theme.warning,
-                theme.error,
-                theme.muted,
-            )
-            .for_state(*state),
-        ));
-    }
-    lines.push(Line::from_spans(states));
-    lines.extend(
-        detail_items(row, context, theme)
-            .into_iter()
-            .flat_map(|item| item.lines),
+    let title = bmux_tui::text_width::truncate_to_display_width(
+        &row.title,
+        usize::from(area.width.saturating_sub(2)),
     );
+    let mut lines = vec![Line::from_spans(vec![Span::styled(title, theme.focused)])];
+    lines.extend(inspector_lines(row, context, theme));
     if let Some(badge) = context.descendant_badges.get(&row.session_id) {
         lines.push(Line::from_spans(vec![Span::styled(
             format!(
-                "Descendants · {} active / {} attention (known, partial)",
+                "Descendants (partial) · {} active · attention: {}",
                 badge.active, badge.attention
             ),
             theme.muted,
