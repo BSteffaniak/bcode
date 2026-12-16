@@ -97,17 +97,24 @@ pub struct Launch {
     pub gemini_dir: PathBuf,
     pub working_directory: PathBuf,
     pub timeout: Duration,
+    /// Bcode's instructions for this process. ACP has no system-prompt field, so they are
+    /// sent once, as a separate text block before the first prompt after the session is
+    /// created or resumed.
+    pub instructions: Option<String>,
 }
 
 impl Launch {
     /// Validate absolute paths before spawning.
     ///
     /// # Errors
-    /// * Rejects relative paths or missing directories.
+    /// * Rejects relative paths, missing directories, or blank or oversized instructions.
     pub fn validate(&self) -> Result<(), AcpError> {
         if !self.executable.is_absolute()
             || !self.gemini_dir.is_absolute()
             || !self.working_directory.is_absolute()
+            || self.instructions.as_ref().is_some_and(|text| {
+                text.trim().is_empty() || text.len() > bcode_harness_models::MAX_HARNESS_TEXT_BYTES
+            })
         {
             return Err(AcpError::Configuration);
         }

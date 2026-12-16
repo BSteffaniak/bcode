@@ -174,6 +174,7 @@ fn discover(input: &SearchEnvironment) -> HarnessCandidatesResponseKind {
             gemini_dir: input.namespace.clone(),
             working_directory: input.home.clone(),
             timeout: PROBE_TIMEOUT,
+            instructions: None,
         };
         let Ok(version) = crate::transport::probe_version(&launch) else {
             complete = false;

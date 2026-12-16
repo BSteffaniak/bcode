@@ -841,7 +841,9 @@ impl PluginState {
                 return Err(AcpError::Bounds);
             }
         }
-        let launch = launch(instance, &open.working_directory)?;
+        let mut launch = launch(instance, &open.working_directory)?;
+        // Bcode's instructions, given to every new or resumed process before its first prompt.
+        launch.instructions = open.context.as_ref().map(|context| context.text.clone());
         let binding = open
             .resume
             .clone()
@@ -1193,6 +1195,7 @@ pub(crate) fn launch(instance: &HarnessInstance, cwd: &str) -> Result<Launch, Ac
         gemini_dir: PathBuf::from(&instance.config_namespace),
         working_directory: PathBuf::from(cwd),
         timeout: Duration::from_secs(30),
+        instructions: None,
     })
 }
 

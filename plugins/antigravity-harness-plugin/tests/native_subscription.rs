@@ -30,6 +30,7 @@ fn live_first_turn_against_installed_agy() {
         gemini_dir,
         working_directory: tmp.path().to_path_buf(),
         timeout: Duration::from_secs(30),
+        instructions: None,
     };
     let version = probe_version(&launch).expect("probe agy --version");
     assert!(!version.is_empty());

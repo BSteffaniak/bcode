@@ -60,6 +60,8 @@ struct PendingPermission {
 
 /// Live Antigravity ACP session bound to one canonical Bcode session and generation.
 pub struct AcpSession {
+    /// Bcode's instructions not yet delivered to this process; sent before the next prompt.
+    pending_instructions: Option<String>,
     server: AcpServer,
     binding: HarnessSessionBinding,
     display: Display,
@@ -129,6 +131,11 @@ impl PendingConfigure {
         Ok(self.model)
     }
 }
+
+/// Opening of the block carrying Bcode's instructions before the first prompt.
+pub const INSTRUCTIONS_OPEN: &str = "<bcode-instructions>";
+/// Closing of the instructions block.
+pub const INSTRUCTIONS_CLOSE: &str = "</bcode-instructions>";
 
 impl AcpSession {
     /// Spawn `agy acp`, initialize, and either create (`session/new`) or resume (`session/resume`)
@@ -248,14 +255,18 @@ impl AcpSession {
             binding.native_session_id.clone(),
             server.wake(),
         );
-        Ok(Self::from_parts(
+        let mut session = Self::from_parts(
             server,
             binding,
             display,
             available_modes,
             subagents,
             mcp_bridge,
-        ))
+        );
+        session
+            .pending_instructions
+            .clone_from(&launch.instructions);
+        Ok(session)
     }
 
     fn from_parts(
@@ -288,6 +299,7 @@ impl AcpSession {
             subagent_status: BTreeMap::new(),
             bridge_version: None,
             mcp_bridge,
+            pending_instructions: None,
         }
     }
 
@@ -423,18 +435,24 @@ impl AcpSession {
         }
 
         self.display.begin_turn();
+        let mut prompt = Vec::with_capacity(2);
+        if let Some(instructions) = &self.pending_instructions {
+            prompt.push(json!({
+                "type": "text",
+                "text": format!(
+                    "{INSTRUCTIONS_OPEN}\n{instructions}\n{INSTRUCTIONS_CLOSE}"
+                ),
+            }));
+        }
+        prompt.push(json!({"type": "text", "text": submission.text}));
         let rpc_id = self.server.send_async_request(
             "session/prompt",
             &json!({
                 "sessionId": self.binding.native_session_id,
-                "prompt": [
-                    {
-                        "type": "text",
-                        "text": submission.text,
-                    }
-                ],
+                "prompt": prompt,
             }),
         )?;
+        self.pending_instructions = None;
 
         let receipt = HarnessReceipt {
             submission_id: submission.submission_id.clone(),

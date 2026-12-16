@@ -46,6 +46,7 @@ fn test_launch(dir: &Path) -> Launch {
         gemini_dir,
         working_directory: dir.to_path_buf(),
         timeout: Duration::from_secs(10),
+        instructions: None,
     }
 }
 

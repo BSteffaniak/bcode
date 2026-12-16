@@ -456,7 +456,10 @@ def main():
             current_mode = params.get("modeId", "default")
             send({"jsonrpc": "2.0", "id": req_id, "result": {}})
         elif method == "session/prompt":
-            prompt_text = params.get("prompt", [{}])[0].get("text", "")
+            prompt = params.get("prompt", [{}])
+            with open(os.path.join(os.getcwd(), "prompts.jsonl"), "a") as log:
+                log.write(json.dumps([block.get("text", "") for block in prompt]) + "\n")
+            prompt_text = prompt[-1].get("text", "")
             if prompt_text == "TRIGGER_PERMISSION":
                 send({
                     "jsonrpc": "2.0",

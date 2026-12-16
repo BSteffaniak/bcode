@@ -63,6 +63,7 @@ fn test_launch(dir: &Path) -> Launch {
         gemini_dir,
         working_directory: dir.to_path_buf(),
         timeout: Duration::from_secs(10),
+        instructions: None,
     }
 }
 
@@ -1147,4 +1148,47 @@ fn session_close_shuts_down_mcp_bridge_listener_cleanly() {
     session.send_close();
     drop(session);
     assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err());
+}
+
+#[test]
+fn bcode_instructions_precede_only_the_first_prompt_of_each_process() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut launch = test_launch(tmp.path());
+    launch.instructions = Some("Use pages for diagrams.".into());
+    let mut first =
+        AcpSession::open_with_model(&launch, initial_binding(), false, None).expect("open");
+    completed_turn(&mut first, &submission("sub-1", "hello"));
+    completed_turn(&mut first, &submission("sub-2", "again"));
+    let mut resume_binding = first.binding().clone();
+    let reaped = first.reap_flag();
+    first.send_close();
+    drop(first);
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while !reaped.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < reap_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    resume_binding.generation = 2;
+    let mut resumed =
+        AcpSession::open_with_model(&launch, resume_binding, true, None).expect("resume");
+    completed_turn(
+        &mut resumed,
+        &HarnessSubmission {
+            generation: 2,
+            ..submission("sub-3", "resumed")
+        },
+    );
+    let prompts: Vec<Vec<String>> = std::fs::read_to_string(tmp.path().join("prompts.jsonl"))
+        .expect("prompt log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("prompt"))
+        .collect();
+    let block = "<bcode-instructions>\nUse pages for diagrams.\n</bcode-instructions>";
+    assert_eq!(
+        prompts,
+        [
+            vec![block.to_owned(), "hello".to_owned()],
+            vec!["again".to_owned()],
+            vec![block.to_owned(), "resumed".to_owned()],
+        ]
+    );
 }
