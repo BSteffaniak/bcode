@@ -982,6 +982,33 @@ from its checkpoint in bounded pages before the session is used. A checkpoint ah
 an unknown version of a known projection id, or a missing checkpoint for a projection whose
 schema steps were applied remains `ProjectionStale` or repair-required.
 
+New sessions are initialized with every schema step and extension projection this build
+maintains, checkpointed before their first event. Opening an existing session for writing, at
+first load or when an owned actor reopens its database, catches the projections up before the
+first append.
+
+### User input history
+
+The base `input_history` projection (`input_messages`) indexes every accepted submission,
+including those a producer submitted for the session: any submission whose admission carries a
+turn origin, such as host notifications, observer follow-ups, workflow turns and CLI producers.
+Composer input history and `has_user_message` describe only what the user wrote, so they read the
+`user_input_history` extension projection (version 1, schema step `user_input_history.table`,
+table `user_input_messages`), which indexes user messages and accepted submissions without a turn
+origin, plus managed harness deliveries, which carry no origin.
+
+Every build keeps maintaining `input_messages`, so builds that know only the base projection are
+unaffected. Reads stay bounded and non-mutating:
+
+* With a current checkpoint, rows come from `user_input_messages`.
+* With a checkpoint behind the canonical tail (an older build appended), rows through the
+  checkpoint come from `user_input_messages` and later rows from `input_messages`, which cannot
+  tell producer submissions apart, until the next write open catches the projection up.
+* Without a checkpoint of this version (a session this build has not yet opened for writing),
+  rows come from `input_messages`.
+
+Session titles still derive from the first accepted submission, whoever produced it.
+
 ### Automatic upgrade on open
 
 First load keeps its exclusive upgrade path and runs, in order, under maintenance ownership:
