@@ -51,6 +51,12 @@ build_tools = [
     "harness.interrupt",
     "harness.wait",
     "harness.context",
+    # The delegation work queue: enqueue tasks the host starts as lanes free up, read it,
+    # cancel or reprioritize tasks, and set the target concurrency or pause dispatch.
+    "harness.enqueue",
+    "harness.queue",
+    "harness.dequeue",
+    "harness.dispatch",
     # Offered by the workflow plugin: start and steer workflow runs, and read their state.
     "workflow.run",
     "workflow.spawn",
@@ -138,6 +144,9 @@ plan_disabled_tools = [
     "harness.continue",
     "harness.respond",
     "harness.interrupt",
+    "harness.enqueue",
+    "harness.dequeue",
+    "harness.dispatch",
     "workflow.run",
     "workflow.spawn",
     "workflow.edit_plan",

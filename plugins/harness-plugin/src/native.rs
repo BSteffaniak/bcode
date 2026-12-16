@@ -21,6 +21,7 @@ use bcode_session_models::delegation::{
     NativePendingInteraction, NativeResultRequest, NativeSummariesResponse, NativeWaitRequest,
     NativeWaitUntil, NativeWorktreeCreation, SessionDelegationPermissions,
 };
+use bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -59,6 +60,8 @@ pub struct NativeSettings {
     pub enabled: bool,
     /// Limits enforced when delegating.
     pub limits: NativeDelegationLimits,
+    /// Target concurrency of a new work queue.
+    pub queue_concurrency: u32,
 }
 
 impl Default for NativeSettings {
@@ -66,6 +69,7 @@ impl Default for NativeSettings {
         Self {
             enabled: true,
             limits: NativeDelegationLimits::default(),
+            queue_concurrency: DEFAULT_QUEUE_CONCURRENCY,
         }
     }
 }
@@ -79,6 +83,8 @@ struct NativeSettingsDefinition {
     max_depth: Option<u32>,
     #[serde(default)]
     max_active_children: Option<u32>,
+    #[serde(default)]
+    queue_concurrency: Option<u32>,
 }
 
 const fn enabled_by_default() -> bool {
@@ -99,7 +105,10 @@ pub fn settings(config: &Value) -> Result<NativeSettings, String> {
     };
     let definition: NativeSettingsDefinition = serde_json::from_value(native.clone())
         .map_err(|error| format!("invalid native delegation settings: {error}"))?;
-    if definition.max_depth == Some(0) || definition.max_active_children == Some(0) {
+    if definition.max_depth == Some(0)
+        || definition.max_active_children == Some(0)
+        || definition.queue_concurrency == Some(0)
+    {
         return Err("native delegation limits must be positive".into());
     }
     Ok(NativeSettings {
@@ -110,6 +119,9 @@ pub fn settings(config: &Value) -> Result<NativeSettings, String> {
                 .max_active_children
                 .unwrap_or(bcode_session_models::delegation::DEFAULT_MAX_ACTIVE_DELEGATED_CHILDREN),
         },
+        queue_concurrency: definition
+            .queue_concurrency
+            .unwrap_or(DEFAULT_QUEUE_CONCURRENCY),
     })
 }
 
@@ -222,7 +234,7 @@ pub struct ContextInput {}
 
 /// Host failure codes are fixed strings and the reason; a host-authored detail, already bounded
 /// to one line, says why. Child or external-agent text is never presented as a reason.
-fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) -> Outcome {
+pub fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) -> Outcome {
     let detail = match failure {
         CallFailure::HostDetail { detail, .. } => Some(detail.as_str()),
         _ => None,
@@ -253,6 +265,13 @@ fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
                 "native_delegation_worktree_failed" => {
                     "No worktree was created for the child, so no child was started; detail says why. Retry without worktree_name to run the child in this workspace, or fix the repository state."
                 }
+                "native_delegation_queue_full" => {
+                    "The work queue is full; wait for queued tasks to start, or cancel some with harness.dequeue."
+                }
+                "native_delegation_queue_empty" => "This session has no work queue; use harness.enqueue.",
+                "native_delegation_queue_unavailable" => {
+                    "The work queue could not be read; detail says why."
+                }
                 "native_delegation_admission_rejected" | "native_delegation_admission_failed" => {
                     "The turn was not admitted; detail says why. Check the child with harness.result before retrying."
                 }
@@ -279,7 +298,7 @@ fn native_failure(session_id: Option<&str>, stage: &str, failure: &CallFailure) 
     Outcome::error(output)
 }
 
-fn call<T: serde::de::DeserializeOwned>(
+pub fn call<T: serde::de::DeserializeOwned>(
     app: &dyn ManagedApplication,
     operation: &str,
     payload: &impl Serialize,

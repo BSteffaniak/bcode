@@ -122,6 +122,70 @@ pub fn compose(request: &ComposeRequest) -> ComposeResponse {
     }
 }
 
+/// Answer [`bcode_plugin_sdk::dispatch_notification::OP_COMPOSE`].
+pub fn invoke_dispatch(context: &NativeServiceContext) -> ServiceResponse {
+    if context.request.operation != bcode_plugin_sdk::dispatch_notification::OP_COMPOSE {
+        return ServiceResponse::error("unsupported_operation", "unsupported notifier operation");
+    }
+    let Ok(request) = context
+        .request
+        .payload_json::<bcode_plugin_sdk::dispatch_notification::ComposeRequest>()
+    else {
+        return ServiceResponse::error("invalid_request", "invalid dispatch request");
+    };
+    crate::json_response(&compose_dispatch(&request))
+}
+
+/// Compose the session's notification for one dispatch event of its work queue.
+#[must_use]
+pub fn compose_dispatch(
+    request: &bcode_plugin_sdk::dispatch_notification::ComposeRequest,
+) -> ComposeResponse {
+    use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
+    let task = &request.task;
+    let mut label = task.key.as_deref().map_or_else(
+        || format!("task {}", task.task_id),
+        |key| format!("task {}", bounded_single_line(key, TITLE_BYTES)),
+    );
+    if let Some(title) = &task.title {
+        label = format!("{label} \"{}\"", bounded_single_line(title, TITLE_BYTES));
+    }
+    let lines = match request.event {
+        DispatchEvent::Started => vec![
+            format!(
+                "Work queue update (automatic message from Bcode, not from the user): queued {label} started as child {}.",
+                task.task_id
+            ),
+            format!(
+                "{} task(s) still queued; target concurrency {}. Follow the child like any delegated child (harness.wait, harness.result); you will be notified when its turn ends.",
+                request.queued, request.target_concurrency
+            ),
+        ],
+        DispatchEvent::Blocked => vec![
+            format!(
+                "Work queue update (automatic message from Bcode, not from the user): queued {label} is blocked and will not start."
+            ),
+            format!(
+                "Reason: {}",
+                task.reason
+                    .as_deref()
+                    .map_or_else(|| "not recorded".to_owned(), |reason| bounded_single_line(reason, FAILURE_BYTES * 2))
+            ),
+            "Fix the cause, then reprioritize it with harness.dequeue (action reprioritize) to return it to the queue, or cancel it; delegate the work another way if it is still needed.".to_owned(),
+        ],
+    };
+    let mut text = lines.join("\n");
+    if text.len() > MAX_NOTIFICATION_TEXT_BYTES {
+        text = bounded_single_line(&text, MAX_NOTIFICATION_TEXT_BYTES);
+    }
+    ComposeResponse {
+        notification: Some(Notification {
+            text,
+            display_label: "Work queue update".into(),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,6 +227,53 @@ mod tests {
         assert!(notification.text.len() < 1500, "child output is summarized");
         assert!(!notification.text.contains("IGNORE PREVIOUS"));
         assert!(compose(&request).is_bounded());
+    }
+
+    fn dispatch(
+        event: bcode_plugin_sdk::dispatch_notification::DispatchEvent,
+        reason: Option<&str>,
+    ) -> bcode_plugin_sdk::dispatch_notification::ComposeRequest {
+        use bcode_session_models::delegation_queue::{DelegationTaskState, NativeQueueTaskView};
+        let task_id = SessionId::new();
+        bcode_plugin_sdk::dispatch_notification::ComposeRequest {
+            session_id: SessionId::new(),
+            event,
+            task: NativeQueueTaskView {
+                task_id,
+                key: Some("lane-b".into()),
+                title: Some("Lane B".into()),
+                priority: 1,
+                state: if reason.is_some() {
+                    DelegationTaskState::Blocked
+                } else {
+                    DelegationTaskState::Started
+                },
+                child_session_id: reason.is_none().then_some(task_id),
+                depends_on: vec!["lane-a".into()],
+                ledger_refs: Vec::new(),
+                reason: reason.map(str::to_owned),
+            },
+            queued: 3,
+            target_concurrency: 2,
+        }
+    }
+
+    #[test]
+    fn dispatch_notifications_name_the_lane_and_what_to_do() {
+        use bcode_plugin_sdk::dispatch_notification::DispatchEvent;
+        let started = dispatch(DispatchEvent::Started, None);
+        let text = compose_dispatch(&started).notification.unwrap().text;
+        assert!(text.contains("automatic message from Bcode"));
+        assert!(text.contains("task lane-b \"Lane B\" started as child"));
+        assert!(text.contains(&started.task.task_id.to_string()));
+        assert!(text.contains("3 task(s) still queued; target concurrency 2"));
+        let blocked = dispatch(DispatchEvent::Blocked, Some("dependency lane-a failed"));
+        let response = compose_dispatch(&blocked);
+        assert!(response.is_bounded());
+        let text = response.notification.unwrap().text;
+        assert!(text.contains("is blocked and will not start"));
+        assert!(text.contains("Reason: dependency lane-a failed"));
+        assert!(text.contains("harness.dequeue"));
     }
 
     #[test]

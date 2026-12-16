@@ -34,6 +34,12 @@ description  = "Word the notifications a parent receives when its delegated chil
 interface_id = "bcode.child-outcome-notifier/v1"
 name         = "Delegated Child Notifications"
 
+[[services]]
+class        = "control"
+description  = "Word the notifications a session receives when its work queue starts a task or finds one that cannot start"
+interface_id = "bcode.dispatch-notifier/v1"
+name         = "Work Queue Notifications"
+
 [concurrency]
 max  = 64
 type = "limited"

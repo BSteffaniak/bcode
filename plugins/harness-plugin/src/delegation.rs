@@ -66,6 +66,14 @@ pub enum SimpleInvocation {
     Wait(crate::native::WaitInput),
     /// `harness.context`.
     Context(crate::native::ContextInput),
+    /// `harness.enqueue` (Bcode children only).
+    Enqueue(crate::queue::EnqueueInput),
+    /// `harness.queue`.
+    Queue(crate::queue::QueueInput),
+    /// `harness.dequeue`.
+    Dequeue(crate::queue::DequeueInput),
+    /// `harness.dispatch`.
+    Dispatch(crate::queue::DispatchInput),
 }
 
 /// Delegate a self-contained task to a Bcode child or a configured external coding agent.
@@ -209,6 +217,18 @@ impl SimpleInvocation {
             crate::native::CONTEXT_TOOL => {
                 Self::Context(serde_json::from_value(arguments.clone()).map_err(invalid)?)
             }
+            crate::queue::ENQUEUE_TOOL => {
+                Self::Enqueue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+            }
+            crate::queue::QUEUE_TOOL => {
+                Self::Queue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+            }
+            crate::queue::DEQUEUE_TOOL => {
+                Self::Dequeue(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+            }
+            crate::queue::DISPATCH_TOOL => {
+                Self::Dispatch(serde_json::from_value(arguments.clone()).map_err(invalid)?)
+            }
             _ => return Err("unknown harness tool".into()),
         };
         invocation.validate()?;
@@ -252,7 +272,10 @@ impl SimpleInvocation {
             }
             Self::Interrupt(input) => session(&input.session_id),
             Self::Wait(input) => input.validate(),
-            Self::Context(_) => Ok(()),
+            Self::Context(_) | Self::Queue(_) => Ok(()),
+            Self::Enqueue(input) => input.validate(),
+            Self::Dequeue(input) => input.validate(),
+            Self::Dispatch(input) => input.validate(),
         }
     }
 
@@ -270,14 +293,22 @@ impl SimpleInvocation {
             Self::Respond(_) => &[MANAGED_DELEGATION_BINDING_OPERATION, "respond"],
             Self::Interrupt(_) => &[MANAGED_DELEGATION_BINDING_OPERATION, "interrupt"],
             // Native-only invocations need no external managed-session route.
-            Self::Wait(_) | Self::Context(_) => &[],
+            Self::Wait(_)
+            | Self::Context(_)
+            | Self::Enqueue(_)
+            | Self::Queue(_)
+            | Self::Dequeue(_)
+            | Self::Dispatch(_) => &[],
         }
     }
 
     /// Whether this invocation only reads (and drains observations); all others mutate.
     #[must_use]
     pub const fn read_only(&self) -> bool {
-        matches!(self, Self::Result(_) | Self::Wait(_) | Self::Context(_))
+        matches!(
+            self,
+            Self::Result(_) | Self::Wait(_) | Self::Context(_) | Self::Queue(_)
+        )
     }
 }
 
@@ -686,7 +717,12 @@ pub fn execute(
         SimpleInvocation::Result(input) => result(app, input),
         SimpleInvocation::Respond(input) => respond(app, scope, invocation_id, input),
         SimpleInvocation::Interrupt(input) => interrupt(app, scope, invocation_id, input),
-        SimpleInvocation::Wait(_) | SimpleInvocation::Context(_) => Outcome::error(
+        SimpleInvocation::Wait(_)
+        | SimpleInvocation::Context(_)
+        | SimpleInvocation::Enqueue(_)
+        | SimpleInvocation::Queue(_)
+        | SimpleInvocation::Dequeue(_)
+        | SimpleInvocation::Dispatch(_) => Outcome::error(
             json!({"status":"failed","reason":"native_delegation_unavailable","hint":"Bcode child delegation is disabled."}),
         ),
     }

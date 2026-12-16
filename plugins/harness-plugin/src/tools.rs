@@ -78,7 +78,11 @@ fn delegate_description(native: bool, instances: Option<&str>) -> String {
     )
 }
 
-fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefinition> {
+fn simple_definitions(
+    native: bool,
+    instances: Option<&str>,
+    queue_settings: crate::native::NativeSettings,
+) -> Vec<ToolDefinition> {
     let mut delegate_properties = json!({
         "instance_id": {"type":"string", "description": match (native, instances) {
             (true, Some(_)) => "\"bcode\" for a Bcode child, or a configured external agent instance; omit for the default.",
@@ -134,6 +138,7 @@ fn simple_definitions(native: bool, instances: Option<&str>) -> Vec<ToolDefiniti
             description: "Describe this Bcode session for delegation: session_id, parent, nesting depth, workspace, current model, available agent profiles, existing children with their status, the delegation limits, whether this session can delegate (can_delegate), the nesting levels still available (remaining_depth, unlimited when absent) and how many more children may run now (active_children_headroom).".into(),
             input_schema: json!({"type":"object", "additionalProperties":false, "properties": {}}),
         });
+        definitions.extend(crate::queue::definitions(queue_settings));
     }
     definitions
 }
@@ -143,11 +148,12 @@ fn definitions(config: &Value) -> Vec<ToolDefinition> {
         .into_iter()
         .map(advanced_definition)
         .collect::<Vec<_>>();
+    let settings = crate::native::settings(config).unwrap_or_default();
     let native = crate::native::settings(config).is_ok_and(|settings| settings.enabled);
     let instances = crate::delegation::configured_instances_summary(config);
     // Simple delegation is offered when Bcode children or an external agent are available.
     if native || instances.is_some() {
-        definitions.extend(simple_definitions(native, instances.as_deref()));
+        definitions.extend(simple_definitions(native, instances.as_deref(), settings));
     }
     definitions
 }
@@ -226,6 +232,7 @@ fn native_route(request: &bcode_tool::ToolPreparationRequest, operation: &str) -
 const fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> &'static str {
     use crate::delegation::SimpleInvocation as S;
     use bcode_session_models::delegation as d;
+    use bcode_session_models::delegation_queue as q;
     match invocation {
         S::Delegate(_) => d::NATIVE_DELEGATION_DELEGATE_OPERATION,
         S::Continue(_) => d::NATIVE_DELEGATION_CONTINUE_OPERATION,
@@ -233,6 +240,10 @@ const fn native_operation(invocation: &crate::delegation::SimpleInvocation) -> &
         S::Interrupt(_) => d::NATIVE_DELEGATION_INTERRUPT_OPERATION,
         S::Wait(_) => d::NATIVE_DELEGATION_WAIT_OPERATION,
         S::Context(_) => d::NATIVE_DELEGATION_CONTEXT_OPERATION,
+        S::Enqueue(_) => q::NATIVE_DELEGATION_ENQUEUE_OPERATION,
+        S::Queue(_) => q::NATIVE_DELEGATION_QUEUE_OPERATION,
+        S::Dequeue(_) => q::NATIVE_DELEGATION_DEQUEUE_OPERATION,
+        S::Dispatch(_) => q::NATIVE_DELEGATION_DISPATCH_OPERATION,
     }
 }
 
@@ -289,7 +300,12 @@ fn prepare_simple(
     let scope = crate::delegation::InvocationScope::from_host_context(&request.host_context)?;
     let native_target = match invocation {
         S::Delegate(input) => delegates_natively(config, native, input)?,
-        S::Wait(_) | S::Context(_) => {
+        S::Wait(_)
+        | S::Context(_)
+        | S::Enqueue(_)
+        | S::Queue(_)
+        | S::Dequeue(_)
+        | S::Dispatch(_) => {
             if !native.enabled {
                 return Err("Bcode child delegation is disabled".into());
             }
@@ -335,6 +351,7 @@ fn prepare_simple(
         "native_route_id": native_route_id,
         "native_target": native_target,
         "native_limits": native.limits,
+        "native_queue_concurrency": native.queue_concurrency,
         "scope": scope,
         "instance": instance,
     })))
@@ -488,6 +505,11 @@ fn invoke_simple(
         let settings = crate::native::NativeSettings {
             enabled: true,
             limits,
+            queue_concurrency: descriptor["native_queue_concurrency"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(bcode_session_models::delegation_queue::DEFAULT_QUEUE_CONCURRENCY),
         };
         invoke_native(
             &application,
@@ -561,6 +583,16 @@ fn invoke_native(
         S::Interrupt(input) => crate::native::interrupt(app, &input.session_id),
         S::Wait(input) => Some(crate::native::wait(app, input)),
         S::Context(_) => Some(crate::native::context(app, settings)),
+        S::Enqueue(input) => Some(crate::queue::enqueue(
+            app,
+            scope,
+            invocation_id,
+            input,
+            settings,
+        )),
+        S::Queue(_) => Some(crate::queue::queue(app, settings)),
+        S::Dequeue(input) => Some(crate::queue::dequeue(app, input)),
+        S::Dispatch(input) => Some(crate::queue::dispatch(app, input, settings)),
     }
 }
 
@@ -700,10 +732,14 @@ mod tests {
             .into_iter()
             .map(|definition| definition.name)
             .collect::<Vec<_>>();
-        for tool in crate::delegation::SIMPLE_TOOLS
-            .into_iter()
-            .chain([crate::native::WAIT_TOOL, crate::native::CONTEXT_TOOL])
-        {
+        for tool in crate::delegation::SIMPLE_TOOLS.into_iter().chain([
+            crate::native::WAIT_TOOL,
+            crate::native::CONTEXT_TOOL,
+            crate::queue::ENQUEUE_TOOL,
+            crate::queue::QUEUE_TOOL,
+            crate::queue::DEQUEUE_TOOL,
+            crate::queue::DISPATCH_TOOL,
+        ]) {
             assert!(names.iter().any(|name| name == tool), "{tool} missing");
         }
         let delegate = definitions(&Value::Null)
