@@ -18170,10 +18170,14 @@ async fn run_model_turn_inner(
             }) => {
                 last_proactive_attempt_boundary = Some(compacted_through_sequence);
             }
-            Err(CompactionError::OperationBlocked) => {
+            Err(
+                error @ (CompactionError::OperationBlocked
+                | CompactionError::OperationBlockedAwaitingRecovery),
+            ) => {
                 if !proactive_blocker_reported {
                     proactive_blocker_reported = true;
-                    append_system_event(state, session_id, "auto compaction blocked; accepted work retained; prepare explicit bounded recovery".into()).await;
+                    let notice = context_compaction::blocked_compaction_notice(session_id, &error);
+                    append_system_event(state, session_id, notice).await;
                 }
             }
             Err(error) => {
@@ -26578,15 +26582,24 @@ fn format_execution_environment() -> String {
     // Windows command execution uses the system interpreter even when launched from a
     // POSIX-like shell whose inherited SHELL would misdescribe it.
     let shell_variable = if cfg!(windows) { "COMSPEC" } else { "SHELL" };
-    let shell = std::env::var(shell_variable)
+    let login_shell = std::env::var(shell_variable)
         .ok()
-        .and_then(|path| Path::new(&path).file_name()?.to_str().map(str::to_owned))
-        .map_or_else(
-            || "unknown".to_string(),
-            |value| bounded_dynamic_value(&value),
-        );
+        .and_then(|path| Path::new(&path).file_name()?.to_str().map(str::to_owned));
+    format_execution_environment_with_login_shell(login_shell.as_deref())
+}
+
+/// Interpreter the bundled `shell.run` tool executes commands with, independent of the
+/// user's login shell.
+const SHELL_RUN_COMMAND_SHELL: &str = if cfg!(windows) {
+    "cmd (`cmd /C <command>`)"
+} else {
+    "bash (`bash -o pipefail -c <command>`)"
+};
+
+fn format_execution_environment_with_login_shell(login_shell: Option<&str>) -> String {
+    let login_shell = login_shell.map_or_else(|| "unknown".to_string(), bounded_dynamic_value);
     format!(
-        "Execution environment:\n* Operating system: {}\n* Architecture: {}\n* Default shell: {shell}\n* Environment: local",
+        "Execution environment:\n* Operating system: {}\n* Architecture: {}\n* shell.run command shell: {SHELL_RUN_COMMAND_SHELL}\n* User login shell: {login_shell} (not used by shell.run; write commands for the shell.run command shell)\n* Environment: local",
         std::env::consts::OS,
         std::env::consts::ARCH
     )
@@ -26981,9 +26994,15 @@ fn truncate_text(text: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// Project one tool result into model context within `max_context_chars`.
+///
+/// Long results keep their beginning and end. The omission notice names how the omitted
+/// middle can be recovered: a retained complete copy advertised by the result itself
+/// (`full_output_path`), an exact narrower re-read derived from the originating call for
+/// range-addressable reads, or a narrower call of the same tool otherwise.
 fn project_tool_result_for_model_context(
     result: &str,
-    full_output_path: Option<PathBuf>,
+    call: Option<&bcode_model::ToolCall>,
     max_context_chars: usize,
 ) -> String {
     let char_count = result.chars().count();
@@ -26991,28 +27010,26 @@ fn project_tool_result_for_model_context(
         return result.to_string();
     }
 
-    let recovery = full_output_path.map_or_else(
-        || {
-            "No readable artifact locator is available in this model context. Retained trace data, if captured, requires an explicitly authorized trace-read API; do not treat the trace store as a filesystem path or assume omitted content was inspected.".to_string()
-        },
-        |path| format!(
-            "Full retained output saved at: {}. Prefer artifact.metadata, artifact.grep, or artifact.read with max_bytes/from_end for saved tool-output artifacts; filesystem.grep or filesystem.read with offset/limit also work for regular files. Avoid reading the whole file unless necessary.",
-            display_from_current_dir(path)
-        ),
-    );
-    let footer = format!(
-        "\n\n[tool output truncated for model context: original {char_count} chars / {} bytes. Bcode already includes the beginning and end of long tool output when possible; do not rerun the same shell command with sed/head/tail just to inspect omitted output. {recovery}]\n\n",
-        result.len()
-    );
+    let locator = retained_tool_output_locator(result);
+    let footer_for = |omitted: std::ops::Range<usize>| {
+        let recovery =
+            tool_result_recovery(result, call, locator.as_deref(), omitted, max_context_chars);
+        format!(
+            "\n\n[tool output truncated for model context: original {char_count} chars / {} bytes. Bcode already includes the beginning and end of long tool output when possible; do not rerun the same command just to inspect omitted output. {recovery}]\n\n",
+            result.len()
+        )
+    };
+    let marker_for =
+        |omitted: usize| format!("\n\n[... omitted {omitted} chars from tool output ...]\n\n");
     if max_context_chars == 0 {
-        return footer.trim().to_string();
+        return footer_for(0..char_count).trim().to_string();
     }
 
-    let omitted_chars = char_count.saturating_sub(max_context_chars);
-    let omission_marker =
-        format!("\n\n[... omitted {omitted_chars} chars from tool output ...]\n\n");
-    let fixed_chars = omission_marker.chars().count() + footer.chars().count();
-    if fixed_chars >= max_context_chars {
+    let fixed_chars = |omitted: &std::ops::Range<usize>| {
+        marker_for(omitted.len()).chars().count() + footer_for(omitted.clone()).chars().count()
+    };
+    let mut reserved = fixed_chars(&(0..char_count));
+    if reserved >= max_context_chars {
         // Recovery instructions must not displace all source evidence at small limits.
         let notice = "\n[truncated; recovery instructions exceed context limit]\n";
         let compact_footer = if notice.chars().count() <= max_context_chars / 2 {
@@ -27022,31 +27039,197 @@ fn project_tool_result_for_model_context(
         };
         let budget = max_context_chars.saturating_sub(compact_footer.chars().count());
         let head_chars = budget / 2;
-        let head = result.chars().take(head_chars).collect::<String>();
-        let tail = result
-            .chars()
-            .rev()
-            .take(budget.saturating_sub(head_chars))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<String>();
+        let (head, tail) = head_and_tail_chars(result, head_chars, budget - head_chars);
         return format!("{head}{compact_footer}{tail}");
     }
 
-    let budget = max_context_chars.saturating_sub(fixed_chars);
-    let head_chars = budget / 2;
-    let tail_chars = budget.saturating_sub(head_chars);
-    let head = result.chars().take(head_chars).collect::<String>();
-    let tail = result
-        .chars()
-        .rev()
-        .take(tail_chars)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<String>();
-    format!("{head}{omission_marker}{tail}{footer}")
+    // Recovery text depends on where the cut falls; re-measure until the reservation holds.
+    let mut omitted = 0..char_count;
+    for _ in 0..4 {
+        let budget = max_context_chars.saturating_sub(reserved);
+        let head_chars = budget / 2;
+        let tail_chars = budget - head_chars;
+        omitted = head_chars..char_count - tail_chars;
+        let needed = fixed_chars(&omitted);
+        if needed <= reserved {
+            break;
+        }
+        reserved = needed.saturating_add(8).min(max_context_chars);
+        omitted = 0..char_count;
+    }
+    let (head, tail) = head_and_tail_chars(result, omitted.start, char_count - omitted.end);
+    format!(
+        "{head}{}{tail}{}",
+        marker_for(omitted.len()),
+        footer_for(omitted)
+    )
+}
+
+fn head_and_tail_chars(text: &str, head_chars: usize, tail_chars: usize) -> (&str, &str) {
+    let head_end = text
+        .char_indices()
+        .nth(head_chars)
+        .map_or(text.len(), |(index, _)| index);
+    let tail_start = if tail_chars == 0 {
+        text.len()
+    } else {
+        text.char_indices()
+            .rev()
+            .nth(tail_chars - 1)
+            .map_or(0, |(index, _)| index)
+    };
+    (&text[..head_end], &text[tail_start.max(head_end)..])
+}
+
+/// Readable complete copy a tool advertises in its own structured result.
+fn retained_tool_output_locator(result: &str) -> Option<String> {
+    let value = serde_json::from_str::<serde_json::Value>(result).ok()?;
+    value
+        .get("full_output_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+}
+
+fn tool_result_recovery(
+    result: &str,
+    call: Option<&bcode_model::ToolCall>,
+    locator: Option<&str>,
+    omitted: std::ops::Range<usize>,
+    max_context_chars: usize,
+) -> String {
+    if let Some(path) = locator {
+        return format!(
+            "Full retained output saved at: {}. Prefer artifact.metadata, artifact.grep, or artifact.read with offset_bytes/max_bytes or from_end for saved tool-output artifacts; filesystem.grep or filesystem.read with offset/limit also work for regular files. Avoid reading the whole file unless necessary.",
+            display_from_current_dir(PathBuf::from(path))
+        );
+    }
+    let split =
+        format!("split the range into smaller calls if it exceeds about {max_context_chars} chars");
+    if let Some(call) = call {
+        let path = call
+            .arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str);
+        match (call.name.as_str(), path) {
+            ("filesystem.read", Some(path)) => {
+                if let Some([head, tail]) =
+                    json_string_field_positions(result, "contents", [omitted.start, omitted.end])
+                {
+                    let first_line = call
+                        .arguments
+                        .get("offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1)
+                        .max(1);
+                    let first = first_line.saturating_add(usize_to_u64(head.newlines));
+                    let last = first_line.saturating_add(usize_to_u64(tail.newlines));
+                    let limit = last.saturating_sub(first).saturating_add(1);
+                    return format!(
+                        "The omitted text spans lines {first}-{last} of {path:?}. Read exactly that range with filesystem.read {{\"path\": {path:?}, \"offset\": {first}, \"limit\": {limit}}}; {split}."
+                    );
+                }
+            }
+            ("artifact.read", Some(path)) => {
+                let start = serde_json::from_str::<serde_json::Value>(result)
+                    .ok()
+                    .and_then(|value| value.get("offset_bytes")?.as_u64());
+                if let (Some(start), Some([head, tail])) = (
+                    start,
+                    json_string_field_positions(result, "contents", [omitted.start, omitted.end]),
+                ) {
+                    let from = start.saturating_add(usize_to_u64(head.bytes));
+                    let to = start.saturating_add(usize_to_u64(tail.bytes));
+                    return format!(
+                        "The omitted text is bytes {from}-{to} of {path:?}. Read exactly that range with artifact.read {{\"path\": {path:?}, \"offset_bytes\": {from}, \"max_bytes\": {}}}; {split}.",
+                        to.saturating_sub(from).max(1)
+                    );
+                }
+            }
+            _ => {}
+        }
+        return format!(
+            "No complete copy of this result was retained. To inspect the omitted middle (chars {}-{} of the result), call {} again for a narrower range or a more specific query; {split}.",
+            omitted.start, omitted.end, call.name
+        );
+    }
+    format!(
+        "No complete copy of this result was retained. To inspect the omitted middle (chars {}-{} of the result), repeat the originating call for a narrower range or a more specific query; {split}.",
+        omitted.start, omitted.end
+    )
+}
+
+/// Decoded position inside one JSON string value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct JsonStringPosition {
+    /// Decoded line feeds before the position.
+    newlines: usize,
+    /// Decoded UTF-8 bytes before the position.
+    bytes: usize,
+}
+
+/// Decoded positions within the top-level string field `field` of compact JSON `raw` at
+/// each raw character index in `char_positions`. Positions before the value map to its
+/// start and positions after it to its end.
+fn json_string_field_positions<const N: usize>(
+    raw: &str,
+    field: &str,
+    char_positions: [usize; N],
+) -> Option<[JsonStringPosition; N]> {
+    let key = format!("\"{field}\":\"");
+    let value_start = raw.find(&key)? + key.len();
+    let mut positions = [None; N];
+    let mut current = JsonStringPosition::default();
+    let mut chars = raw.char_indices().enumerate().peekable();
+    let record = |positions: &mut [Option<JsonStringPosition>; N],
+                  char_index: usize,
+                  current: JsonStringPosition| {
+        for (slot, target) in positions.iter_mut().zip(char_positions) {
+            if slot.is_none() && target <= char_index {
+                *slot = Some(current);
+            }
+        }
+    };
+    while let Some((char_index, (byte_index, character))) = chars.next() {
+        record(&mut positions, char_index, current);
+        if byte_index < value_start {
+            continue;
+        }
+        match character {
+            '"' => break,
+            '\\' => {
+                let Some((_, (_, escaped))) = chars.next() else {
+                    break;
+                };
+                match escaped {
+                    'n' => {
+                        current.newlines += 1;
+                        current.bytes += 1;
+                    }
+                    'u' => {
+                        let hex = (0..4)
+                            .filter_map(|_| chars.next().map(|(_, (_, digit))| digit))
+                            .collect::<String>();
+                        current.bytes += match u32::from_str_radix(&hex, 16) {
+                            Ok(0xd800..=0xdbff) => 4,
+                            Ok(0xdc00..=0xdfff) => 0,
+                            Ok(code) => char::from_u32(code).map_or(3, char::len_utf8),
+                            Err(_) => 0,
+                        };
+                    }
+                    _ => current.bytes += 1,
+                }
+            }
+            character => current.bytes += character.len_utf8(),
+        }
+    }
+    let mut resolved = [current; N];
+    for (slot, position) in resolved.iter_mut().zip(positions) {
+        if let Some(position) = position {
+            *slot = position;
+        }
+    }
+    Some(resolved)
 }
 
 fn format_block_or_placeholder(value: &str, placeholder: &str) -> String {
@@ -33286,6 +33469,13 @@ impl PendingModelToolExchange {
         self.calls.iter().any(|pending| pending.call.id == call_id)
     }
 
+    fn call(&self, call_id: &str) -> Option<&bcode_model::ToolCall> {
+        self.calls
+            .iter()
+            .find(|pending| pending.call.id == call_id)
+            .map(|pending| &pending.call)
+    }
+
     fn record_result(&mut self, call_id: String, result: ContentBlock) {
         self.results.insert(call_id, result);
     }
@@ -33389,16 +33579,17 @@ fn session_events_to_sanitized_model_messages(
                     if pending_tool_exchange.has_result(tool_call_id) {
                         continue;
                     }
+                    let output = project_tool_result_for_model_context(
+                        result,
+                        pending_tool_exchange.call(tool_call_id),
+                        tool_output_context_chars,
+                    );
                     pending_tool_exchange.record_result(
                         tool_call_id.clone(),
                         ContentBlock::ToolResult {
                             result: bcode_model::ToolResult {
                                 call_id: tool_call_id.clone(),
-                                output: project_tool_result_for_model_context(
-                                    result,
-                                    None,
-                                    tool_output_context_chars,
-                                ),
+                                output,
                                 is_error,
                                 content: if record.content.is_empty() {
                                     tool_result_content_from_output(result)
@@ -50180,6 +50371,27 @@ library = "test"
     }
 
     #[test]
+    fn execution_environment_reports_shell_run_interpreter_separately_from_login_shell() {
+        let environment = format_execution_environment_with_login_shell(Some("fish"));
+        let command_line = environment
+            .lines()
+            .find(|line| line.contains("shell.run command shell"))
+            .expect("command shell line");
+        let login_line = environment
+            .lines()
+            .find(|line| line.contains("User login shell"))
+            .expect("login shell line");
+        if cfg!(windows) {
+            assert!(command_line.contains("cmd"));
+        } else {
+            assert!(command_line.contains("bash"));
+        }
+        assert!(!command_line.contains("fish"));
+        assert!(login_line.contains("fish"));
+        assert!(login_line.contains("not used by shell.run"));
+    }
+
+    #[test]
     fn dynamic_context_formatters_are_bounded_and_non_identifying() {
         let environment = format_execution_environment();
         let locale = format_locale_context();
@@ -50659,21 +50871,113 @@ library = "test"
 
     #[test]
     fn project_tool_result_for_model_context_truncates_large_output_with_artifact_path() {
-        let output = format!("{}middle{}", "a".repeat(4_000), "z".repeat(4_000));
+        let output = serde_json::json!({
+            "mode": "terminal",
+            "full_output_path": "/tmp/full-output.txt",
+            "output": format!("{}middle{}", "a".repeat(4_000), "z".repeat(4_000)),
+        })
+        .to_string();
 
-        let truncated = project_tool_result_for_model_context(
-            &output,
-            Some(PathBuf::from("/tmp/full-output.txt")),
-            1_000,
-        );
+        let truncated = project_tool_result_for_model_context(&output, None, 1_000);
 
         assert!(truncated.chars().count() <= 1_000);
-        assert!(truncated.starts_with('a'));
         assert!(truncated.contains("tool output truncated"));
         assert!(truncated.contains("artifact.read"));
         assert!(truncated.contains("/tmp/full-output.txt"));
-        assert!(truncated.ends_with("necessary.]\n\n") || truncated.contains('z'));
+        assert!(truncated.contains('a'));
         assert!(truncated.contains('z'));
+    }
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> bcode_model::ToolCall {
+        bcode_model::ToolCall {
+            id: "call-1".to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }
+    }
+
+    fn recovery_number(projected: &str, key: &str) -> usize {
+        let marker = format!("\"{key}\": ");
+        let start = projected.find(&marker).expect("recovery argument") + marker.len();
+        projected[start..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("numeric recovery argument")
+    }
+
+    #[test]
+    fn truncated_filesystem_read_names_the_exact_omitted_line_range() {
+        let contents = (1..=240)
+            .map(|line| format!("line {line:03}: \"quoted\" body text for the reader\n"))
+            .collect::<String>();
+        let output = serde_json::json!({ "contents": contents }).to_string();
+        for first_line in [1_usize, 40] {
+            let call = tool_call(
+                "filesystem.read",
+                serde_json::json!({"path": "src/big.rs", "offset": first_line}),
+            );
+            let projected = project_tool_result_for_model_context(&output, Some(&call), 4_000);
+            assert!(projected.chars().count() <= 4_000);
+            assert!(projected.contains("filesystem.read"));
+            assert!(!projected.contains("No readable artifact locator"));
+            let offset = recovery_number(&projected, "offset");
+            let limit = recovery_number(&projected, "limit");
+            let reread = offset..offset + limit;
+            for index in 1..=240 {
+                // The tool returned file line `first_line + index - 1` as its `index`th line.
+                let file_line = first_line + index - 1;
+                let encoded =
+                    format!("line {index:03}: \\\"quoted\\\" body text for the reader\\n");
+                let visible = projected.contains(&encoded);
+                assert!(
+                    visible || reread.contains(&file_line),
+                    "line {file_line} neither visible nor in re-read range {reread:?}"
+                );
+            }
+            assert!(projected.contains(&format!("line {:03}:", offset - first_line)));
+            assert!(projected.contains(&format!("line {:03}:", offset + limit - first_line + 1)));
+        }
+    }
+
+    #[test]
+    fn truncated_artifact_read_names_the_exact_omitted_byte_range() {
+        let contents = (0..400)
+            .map(|index| format!("<{index:04}> é\t\n"))
+            .collect::<String>();
+        let base = 1_000_usize;
+        let output = serde_json::json!({
+            "path": "/artifacts/out.txt",
+            "offset_bytes": base,
+            "returned_bytes": contents.len(),
+            "total_bytes": 50_000,
+            "from_end": false,
+            "truncated": true,
+            "contents": contents,
+        })
+        .to_string();
+        let call = tool_call(
+            "artifact.read",
+            serde_json::json!({"path": "/artifacts/out.txt", "offset_bytes": base}),
+        );
+        let projected = project_tool_result_for_model_context(&output, Some(&call), 2_000);
+        assert!(projected.chars().count() <= 2_000);
+        let from = recovery_number(&projected, "offset_bytes");
+        let len = recovery_number(&projected, "max_bytes");
+        let omitted = from - base..from - base + len;
+        for index in 0..400 {
+            let token = format!("<{index:04}>");
+            let start = contents.find(&token).expect("token");
+            if !projected.contains(&token) {
+                // Tokens cut at a boundary are partly visible; their missing part is re-read.
+                assert!(
+                    start < omitted.end && start + token.len() > omitted.start,
+                    "token {token} at {start} outside re-read range {omitted:?}"
+                );
+            }
+        }
+        assert!(omitted.start > 0 && omitted.end < contents.len());
     }
 
     #[test]
@@ -50698,8 +51002,7 @@ library = "test"
         let output = "unavailable middle evidence".repeat(400);
         let truncated = project_tool_result_for_model_context(&output, None, 1_000);
         assert!(truncated.chars().count() <= 1_000);
-        assert!(truncated.contains("No readable artifact locator"));
-        assert!(truncated.contains("explicitly authorized trace-read API"));
+        assert!(truncated.contains("narrower range"));
         assert!(!truncated.contains("artifact.read"));
         assert!(!truncated.contains("Full retained output saved at:"));
     }

@@ -29,7 +29,7 @@ This inventory classifies Bcode operational limits so hardcoded defaults do not 
 | `skills.prompt.max_description_chars` | Skills | Unlimited | Optional prompt limit | Truncates catalog descriptions only when configured. |
 | `skills.max_skill_file_bytes` | Skills | 256 KiB | Configurable bounded default | Rejects oversized skill definition files before reading them. |
 | `skills.preview_max_chars` | Skills | 2,000 chars | Configurable bounded default | Truncates persisted transcript previews, not model context. |
-| `model.tool_output.context_chars` | Model context | 4,000 chars | Configurable bounded default | Bounds normal tool-result projection. |
+| `model.tool_output.context_chars` | Model context | 16,000 chars | Configurable bounded default | Bounds each tool result in model context, keeping its beginning and end. The omission notice names a retained complete copy when the tool saved one (shell `full_output_path`), the exact `filesystem.read` line range or `artifact.read` byte range to re-read, or otherwise asks for a narrower call. The shell plugin fits its own result to this budget, keeping head and tail of command output. Fixed rather than model-derived so historical projections stay stable across model switches. Also bounds optional-context selection. |
 | `model.tool_output.fallback_argument_chars` | Model context | 6,000 chars | Configurable bounded default | Bounds plain-text fallback for malformed or duplicate historical tool calls. |
 
 ## Native delegation limits

@@ -5080,8 +5080,15 @@ pub enum CompactionBackend {
     Local,
 }
 
+/// Default per-result tool output budget, in characters.
+///
+/// Roughly 4,000 tokens: whole source files of a few hundred lines, `artifact.read` slices of
+/// 15 KB, and the shell tool's 16 KiB inline output fit, while one result still uses only
+/// about 2% of a 200,000-token context window. The budget is deliberately fixed rather than
+/// derived from the active model, so historical projections stay byte-stable across model
+/// switches (prompt-cache prefixes) and plugins that pre-fit results agree with the host.
 const fn default_tool_output_context_chars() -> usize {
-    4_000
+    16_000
 }
 
 const fn default_fallback_tool_argument_chars() -> std::num::NonZeroUsize {
@@ -14575,7 +14582,7 @@ max_tool_rounds = 3
         let config = BcodeConfig::default();
 
         assert_eq!(config.model.effective_max_tool_rounds(), None);
-        assert_eq!(config.model.tool_output.context_chars, 4_000);
+        assert_eq!(config.model.tool_output.context_chars, 16_000);
         assert_eq!(config.model.compaction.mode, CompactionMode::Auto);
         assert_eq!(config.model.compaction.backend, CompactionBackend::Auto);
         assert_eq!(config.model.compaction.proactive_threshold_percent, 90);
