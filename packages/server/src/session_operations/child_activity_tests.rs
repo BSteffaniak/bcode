@@ -354,3 +354,70 @@ async fn invalid_budget_does_not_install_runtime() {
     }
     assert!(state.session_runtimes.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn staged_child_prefix_supports_owned_running_then_idle_without_a_scheduler() {
+    use bcode_session_models::{
+        ModelTurnOutcome, SessionChildCreateRequest, SessionEventKind, SessionId,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let sessions = bcode_session::SessionManager::persistent(root.path()).unwrap();
+    let state = crate::tests::test_server_state(sessions);
+    let parent = state
+        .sessions
+        .create_session(None, root.path().to_path_buf())
+        .await
+        .unwrap();
+    let id = SessionId::new();
+    let child = Box::pin(
+        state
+            .sessions
+            .create_child_session(SessionChildCreateRequest {
+                child_id: id,
+                parent_id: parent.id,
+                name: None,
+                working_directory: root.path().to_path_buf(),
+            }),
+    )
+    .await
+    .unwrap();
+    let ownership = state
+        .sessions
+        .acquire_session_ownership(id, bcode_session::SessionOwnershipKind::RuntimeWork)
+        .await
+        .unwrap();
+    state
+        .sessions
+        .append_event(
+            id,
+            SessionEventKind::ModelTurnStarted {
+                turn_id: "active".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let mut issues = Vec::new();
+    let running = observe_activity(&state, &child, &mut issues).await;
+    assert_eq!(running.states, vec![SessionActivityState::Running]);
+    let evidence = running.evidence.unwrap();
+    assert_eq!(evidence.running, 1);
+    assert!(evidence.counts_complete);
+    state
+        .sessions
+        .append_event(
+            id,
+            SessionEventKind::ModelTurnFinished {
+                turn_id: "active".into(),
+                outcome: ModelTurnOutcome::Completed,
+                message: None,
+            },
+        )
+        .await
+        .unwrap();
+    let idle = observe_activity(&state, &child, &mut issues).await;
+    assert_eq!(idle.states, vec![SessionActivityState::Idle]);
+    assert!(issues.is_empty());
+    assert!(state.session_runtimes.lock().await.is_empty());
+    drop(ownership);
+    drop(state);
+}

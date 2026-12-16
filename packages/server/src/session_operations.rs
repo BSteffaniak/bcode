@@ -2413,32 +2413,29 @@ async fn observe_activity(
         {
             states.push(Status::Running);
         }
-        if runtime
-            .queued_followups
-            .load(std::sync::atomic::Ordering::Acquire)
-            > 0
-            || runtime
-                .queued_steering
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
-        {
-            states.push(Status::Queued);
-        }
     }
     let (running_work, work_complete) = state
         .runtime_work
         .activity_count_for_session(session_id, 128)
         .await;
-    if running_work > 0 && !states.contains(&Status::Running) {
-        states.push(Status::Running);
-    }
     let (observed, complete, mut evidence) = {
         let mut observations = state.activity_observations.lock().await;
         observations.drain_with(1024, |event| super::observe_substantive_stage(state, event));
         let (observed, complete) = observations.states(session_id);
         (observed, complete, observations.evidence(session_id))
     };
-    evidence.running = running_work.max(u32::from(states.contains(&Status::Running)));
+    let owned = runtime.is_some() || state.sessions.session_is_owned(session_id).await;
+    // A lifecycle start alone is not live evidence after ownership has gone away.
+    if !owned {
+        evidence.running = 0;
+    }
+    evidence.running = evidence
+        .running
+        .max(running_work)
+        .max(u32::from(states.contains(&Status::Running)));
+    if evidence.running > 0 && !states.contains(&Status::Running) {
+        states.push(Status::Running);
+    }
     if let Some(runtime) = &runtime {
         let queued = runtime
             .queued_followups
@@ -2448,21 +2445,16 @@ async fn observe_activity(
                     .queued_steering
                     .load(std::sync::atomic::Ordering::Acquire),
             );
+        if queued > 0 {
+            states.push(Status::Queued);
+        }
         evidence.queued = evidence
             .queued
             .max(u32::try_from(queued).unwrap_or(u32::MAX));
     }
     // Scheduler hints and work rows overlap; counts remain lower-bound observations,
     // never a claim of complete canonical runtime inventory.
-    let verified_quiescent = complete
-        && work_complete
-        && running_work == 0
-        && evidence.queued == 0
-        && evidence.permission_waits == 0
-        && evidence.input_waits == 0
-        && state.sessions.session_is_owned(session_id).await;
-    evidence.counts_complete =
-        complete && work_complete && (runtime.is_some() || verified_quiescent);
+    evidence.counts_complete = complete && work_complete && owned;
     for status in observed {
         if !states.contains(&status)
             && (!matches!(status, Status::Failed | Status::Interrupted) || states.is_empty())
@@ -2470,11 +2462,16 @@ async fn observe_activity(
             states.push(status);
         }
     }
-    if (runtime.is_none() && !verified_quiescent) || !complete {
+    if !evidence.counts_complete {
         states.push(Status::Unknown);
-        issues.push(format!(
-            "{session_id}: nonresident scheduler or incomplete lifecycle observation"
-        ));
+        let reason = if !complete {
+            "missing or incomplete lifecycle observation"
+        } else if !work_complete {
+            "runtime work observation budget exceeded"
+        } else {
+            "no resident scheduler or local ownership"
+        };
+        issues.push(format!("{session_id}: {reason}"));
     } else if states.is_empty() {
         states.push(Status::Idle);
     }

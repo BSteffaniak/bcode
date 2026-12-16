@@ -13,6 +13,8 @@ struct ActivityEvidence {
     permissions: BTreeSet<String>,
     exchanges: BTreeSet<String>,
     submissions: BTreeSet<String>,
+    turns: BTreeSet<String>,
+    work: BTreeSet<String>,
     outcome: Option<RuntimeWorkStatus>,
     latest_work: Option<bcode_session_models::WorkId>,
 }
@@ -52,23 +54,30 @@ impl ActivityEvidence {
             | SessionEventKind::SubmissionCancelled { submission_id } => {
                 self.submissions.remove(&submission_id.0);
             }
-            SessionEventKind::ModelTurnStarted { .. } => {
+            SessionEventKind::ModelTurnStarted { turn_id } => {
+                self.turns.insert(turn_id.clone());
                 self.outcome = None;
                 self.latest_work = None;
             }
+            SessionEventKind::ModelTurnFinished { turn_id, .. } => {
+                self.turns.remove(turn_id);
+            }
             SessionEventKind::RuntimeWorkStarted { work_id, .. } => {
+                self.work.insert(work_id.0.clone());
                 self.outcome = None;
                 self.latest_work = Some(work_id.clone());
             }
             SessionEventKind::RuntimeWorkFinished {
                 work_id, status, ..
-            } if status.is_terminal()
-                && self
+            } if status.is_inactive() => {
+                self.work.remove(&work_id.0);
+                if self
                     .latest_work
                     .as_ref()
-                    .is_none_or(|latest| latest == work_id) =>
-            {
-                self.outcome = Some(*status);
+                    .is_none_or(|latest| latest == work_id)
+                {
+                    self.outcome = Some(*status);
+                }
             }
             _ => {}
         }
@@ -77,6 +86,8 @@ impl ActivityEvidence {
             &mut self.permissions,
             &mut self.exchanges,
             &mut self.submissions,
+            &mut self.turns,
+            &mut self.work,
         ] {
             if ids.len() > 128 || ids.iter().any(|id| id.len() > 1024) {
                 ids.clear();
@@ -174,8 +185,19 @@ impl ActivityObservations {
             let result = self.receiver.as_mut().expect("receiver exists").try_recv();
             match result {
                 Ok(mutation) => {
-                    if mutation.session_id == mutation.event.session_id {
-                        self.observe_canonical(&mutation.event);
+                    if mutation.session_id == mutation.event.session_id
+                        && mutation.summary.id == mutation.session_id
+                    {
+                        // Fresh children commit SessionCreated and ChildSessionCreated in
+                        // staging, outside this feed. The immutable parent on the committed
+                        // summary proves that fixed, activity-free prefix. Never skip a
+                        // subsequent event: even sequence 3 might follow a queued prompt.
+                        let child_prefix = mutation
+                            .summary
+                            .parent_id
+                            .is_some_and(|parent| parent != mutation.session_id)
+                            && mutation.event.sequence == 2;
+                        self.observe_canonical(&mutation.event, child_prefix);
                         observe(&mutation.event);
                     } else {
                         self.degrade_all();
@@ -219,11 +241,11 @@ impl ActivityObservations {
     /// Legacy synthetic observer; manual frontend publication is ignored when subscribed.
     pub fn observe(&mut self, event: &SessionEvent) {
         if self.receiver.is_none() {
-            self.observe_canonical(event);
+            self.observe_canonical(event, false);
         }
     }
 
-    fn observe_canonical(&mut self, event: &SessionEvent) {
+    fn observe_canonical(&mut self, event: &SessionEvent, child_prefix: bool) {
         if !self.sessions.contains_key(&event.session_id)
             && self.sessions.len() >= 128
             && let Some((id, _)) = self.sessions.pop_first()
@@ -241,6 +263,14 @@ impl ActivityObservations {
             return;
         }
         let buffer = self.buffered.entry(event.session_id).or_default();
+        if child_prefix
+            && facts.sequence.is_none()
+            && !facts.poisoned
+            && buffer.range(..2).next().is_none()
+        {
+            facts.sequence = Some(1);
+            facts.complete = true;
+        }
         if let Some(previous) = buffer.get(&event.sequence) {
             if previous != event {
                 facts.complete = false;
@@ -277,7 +307,13 @@ impl ActivityObservations {
     pub fn evidence(&self, id: SessionId) -> bcode_session_models::SessionActivityEvidence {
         let observed = self.sessions.get(&id);
         bcode_session_models::SessionActivityEvidence {
-            running: 0,
+            // A model turn and its runtime work can describe the same operation.
+            // An incomplete stream may have missed the matching terminal event.
+            running: observed
+                .filter(|facts| facts.complete && self.covered(id))
+                .map_or(0, |facts| {
+                    u32::try_from(facts.turns.len().max(facts.work.len())).unwrap_or(u32::MAX)
+                }),
             queued: observed.map_or(0, |facts| {
                 u32::try_from(facts.submissions.len()).unwrap_or(u32::MAX)
             }),
@@ -372,7 +408,12 @@ mod tests {
 
     #[tokio::test]
     async fn receiver_lag_never_recovers_completeness() {
-        let id = SessionId::new();
+        let manager = bcode_session::SessionManager::default();
+        let summary = manager
+            .create_session(None, std::path::PathBuf::from("/"))
+            .await
+            .unwrap();
+        let id = summary.id;
         let seed = event(
             id,
             0,
@@ -382,11 +423,6 @@ mod tests {
                 working_directory: std::path::PathBuf::from("/"),
             },
         );
-        let manager = bcode_session::SessionManager::default();
-        let summary = manager
-            .create_session(None, std::path::PathBuf::from("/"))
-            .await
-            .unwrap();
         let mutation = |event: SessionEvent| bcode_session::SessionMutationCommitted {
             session_id: id,
             event,
@@ -402,6 +438,35 @@ mod tests {
         observations.drain(32);
         assert!(!observations.evidence(id).counts_complete);
         assert!(!observations.states(id).1);
+    }
+
+    #[tokio::test]
+    async fn child_prefix_never_bridges_a_missing_post_creation_mutation() {
+        let manager = bcode_session::SessionManager::default();
+        let mut summary = manager
+            .create_session(None, std::path::PathBuf::from("/"))
+            .await
+            .unwrap();
+        summary.parent_id = Some(SessionId::new());
+        let id = summary.id;
+        let (sender, receiver) = tokio::sync::broadcast::channel(4);
+        let mut observations = ActivityObservations::new(receiver);
+        for sequence in [3, 2] {
+            sender
+                .send(bcode_session::SessionMutationCommitted {
+                    session_id: id,
+                    event: event(id, sequence, accepted()),
+                    summary: summary.clone(),
+                })
+                .unwrap();
+            observations.drain(4);
+            assert_eq!(observations.evidence(id).counts_complete, sequence == 2);
+        }
+        assert_eq!(
+            observations.states(id),
+            (vec![SessionActivityState::Queued], true)
+        );
+        assert_eq!(observations.evidence(id).observed_event_sequence, Some(3));
     }
 
     #[tokio::test]
@@ -616,6 +681,18 @@ mod tests {
             },
         ));
         assert_eq!(observations.states(id), (Vec::new(), true));
+        assert_eq!(observations.evidence(id).running, 1);
+        observations.observe(&event(
+            id,
+            3,
+            SessionEventKind::RuntimeWorkFinished {
+                work_id: bcode_session_models::WorkId::new("new"),
+                status: RuntimeWorkStatus::Suspended,
+                finished_at_ms: None,
+                message: None,
+            },
+        ));
+        assert_eq!(observations.evidence(id).running, 0);
     }
 
     #[test]

@@ -36119,7 +36119,13 @@ fn observe_substantive_stage(state: &ServerState, event: &bcode_session_models::
 async fn publish_session_event(state: &ServerState, event: &bcode_session_models::SessionEvent) {
     page_resources::observe(state, event);
     xray_projection::canonical_event(state, event);
-    state.activity_observations.lock().await.observe(event);
+    {
+        // Keep the canonical reducer current even when no monitor is open. Streaming
+        // deltas alone can otherwise exhaust the mutation ring between observations.
+        let mut observations = state.activity_observations.lock().await;
+        observations.drain_with(32, |committed| observe_substantive_stage(state, committed));
+        observations.observe(event);
+    }
     observe_substantive_stage(state, event);
     state
         .metrics
