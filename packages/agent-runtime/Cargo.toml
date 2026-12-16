@@ -16,7 +16,6 @@ bcode_model_schema = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_tool = { workspace = true }
 bcode_xray = { workspace = true }
-bcode_xray_models = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

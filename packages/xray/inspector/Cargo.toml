@@ -13,7 +13,6 @@ version     = { workspace = true }
 [dependencies]
 axum                 = { workspace = true, features = ["http1", "json", "tokio"] }
 bcode_client         = { workspace = true }
-bcode_ipc            = { workspace = true }
 bcode_session_models = { workspace = true }
 bcode_xray           = { workspace = true }
 bcode_xray_models    = { workspace = true }
