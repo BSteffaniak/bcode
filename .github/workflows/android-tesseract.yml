@@ -40,10 +40,12 @@ jobs:
           components: clippy
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+      # The runner image exports ANDROID_NDK_LATEST_HOME to the job's shell; the
+      # `env` expression context holds only variables the workflow itself sets,
+      # so the NDK path is read in the shell rather than in `env:`.
       - name: Clippy (bundled static Tesseract for Android)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: >-
+          ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           cargo ndk -t ${{ matrix.abi }} -P 29
           clippy -p bcode_tesseract_ocr --features bundled-tesseract,fail-on-warnings --lib
           -- -D warnings
