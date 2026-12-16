@@ -802,6 +802,11 @@ enum PersistedSessionEventKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_fetched: Vec<bcode_session_models::PageResourceIssue>,
     },
+    DelegationQueueChanged {
+        queue: Box<bcode_session_models::delegation_queue::DelegationQueue>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requests: Vec<bcode_session_models::delegation_queue::DelegationQueuedRequest>,
+    },
     ModelChanged {
         provider: String,
         model: String,
@@ -1359,6 +1364,12 @@ impl From<&SessionEventKind> for PersistedSessionEventKind {
                 pending: pending.clone(),
                 not_fetched: not_fetched.clone(),
             },
+            SessionEventKind::DelegationQueueChanged { queue, requests } => {
+                Self::DelegationQueueChanged {
+                    queue: queue.clone(),
+                    requests: requests.clone(),
+                }
+            }
             SessionEventKind::PermissionResolved {
                 permission_id,
                 approved,
@@ -1907,6 +1918,9 @@ impl PersistedSessionEventKind {
                 pending,
                 not_fetched,
             },
+            Self::DelegationQueueChanged { queue, requests } => {
+                SessionEventKind::DelegationQueueChanged { queue, requests }
+            }
             Self::PermissionResolved {
                 permission_id,
                 approved,
@@ -2377,6 +2391,65 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&encode_session_event(&tool).unwrap()).unwrap();
         assert!(value.get("storage_features").is_none());
+    }
+
+    #[test]
+    fn delegation_queue_changes_persist_with_the_compatible_queue_feature() {
+        use bcode_session_models::delegation::{
+            NativeDelegateRequest, NativeDelegationLimits, SessionDelegationPermissions,
+        };
+        use bcode_session_models::delegation_queue::{
+            DelegationQueue, DelegationQueueTask, DelegationQueuedRequest, DelegationTaskState,
+        };
+        let session_id = SessionId::new();
+        let task_id = SessionId::new();
+        let mut queue = DelegationQueue::new(3);
+        queue.tasks.push(DelegationQueueTask {
+            task_id,
+            key: Some("lane-a".into()),
+            title: Some("Lane A".into()),
+            priority: 2,
+            order: 0,
+            depends_on: Vec::new(),
+            ledger_refs: vec!["outcome-1".into()],
+            producer_plugin_id: "bcode.harness".into(),
+            state: DelegationTaskState::Queued,
+            reason: None,
+            attempt: 0,
+            request_sequence: None,
+        });
+        let event = SessionEvent {
+            schema_version: CURRENT_SESSION_EVENT_SCHEMA_VERSION,
+            sequence: 4,
+            timestamp_ms: 1,
+            session_id,
+            provenance: None,
+            kind: SessionEventKind::DelegationQueueChanged {
+                queue: Box::new(queue),
+                requests: vec![DelegationQueuedRequest {
+                    task_id,
+                    request: NativeDelegateRequest {
+                        child_id: task_id,
+                        title: Some("Lane A".into()),
+                        prompt: "do lane a".into(),
+                        agent: None,
+                        model: None,
+                        working_directory: None,
+                        worktree: false,
+                        create_worktree: None,
+                        permissions: SessionDelegationPermissions::Inherit,
+                        cancel_with_turn: false,
+                        notify_parent: true,
+                        limits: NativeDelegationLimits::default(),
+                    },
+                }],
+            },
+        };
+        let encoded = encode_session_event(&event).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(value["storage_features"][0]["id"], "delegation_queue");
+        assert_eq!(value["storage_features"][0]["class"], "compat");
+        assert_eq!(decode_session_event(&encoded).unwrap(), event);
     }
 
     fn child_creation_event(spawned: bool) -> SessionEvent {

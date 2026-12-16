@@ -2266,6 +2266,21 @@ impl SessionDb {
         Ok(Some(row))
     }
 
+    /// The latest canonical event of `event_type`, located through the event-type index.
+    ///
+    /// # Errors
+    ///
+    /// Returns query or strict decoding errors.
+    pub(crate) async fn latest_event_of_type(
+        &self,
+        event_type: &str,
+    ) -> SessionDbResult<Option<SessionEvent>> {
+        self.latest_summary_event_row(event_type)
+            .await?
+            .map(|row| strict_event_from_row(&row, self.session_id))
+            .transpose()
+    }
+
     async fn latest_agent_selection(&self) -> SessionDbResult<Option<String>> {
         let row = self.latest_summary_event_row("agent_changed").await?;
         let message_row = self.latest_summary_event_row("user_message").await?;

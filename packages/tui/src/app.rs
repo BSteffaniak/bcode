@@ -5552,6 +5552,7 @@ const fn event_affects_transcript_rows(event: &SessionEvent) -> bool {
         | SessionEventKind::SkillActivated { .. }
         | SessionEventKind::SkillDeactivated { .. }
         | SessionEventKind::SkillContextLoaded { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
         | SessionEventKind::TraceEvent { .. } => false,
     }
 }

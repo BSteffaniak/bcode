@@ -1628,6 +1628,15 @@ fn durable_child_and_results(
         | SessionEventKind::ExternalObservationRecorded { .. }
         | SessionEventKind::ExternalInteractionResponded { .. } => external::inspect(i, kind)?,
         SessionEventKind::TraceEvent { trace: value } => trace(i, value, 3)?,
+        SessionEventKind::DelegationQueueChanged { queue, requests } => {
+            let queue = serde_json::to_value(queue).unwrap_or(serde_json::Value::Null);
+            i.json(&queue, 3)?;
+            i.collection(requests.len(), 3)?;
+            for request in requests {
+                let value = serde_json::to_value(request).unwrap_or(serde_json::Value::Null);
+                i.json(&value, 4)?;
+            }
+        }
         _ => return Err(ObservationRetentionExceeded),
     }
     Ok(())

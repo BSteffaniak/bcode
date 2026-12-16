@@ -3292,6 +3292,24 @@ impl SessionManager {
         })
     }
 
+    /// Return the latest canonical event of `event_type` (a persisted event kind name), found
+    /// through the event-type index without replaying history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::NotFound`] when the session does not exist, or read and strict
+    /// decoding errors.
+    pub async fn latest_event_of_type(
+        &self,
+        session_id: SessionId,
+        event_type: &'static str,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        self.session_handle(session_id)
+            .await?
+            .latest_event_of_type(event_type)
+            .await
+    }
+
     /// Return source events in an inclusive sequence range.
     ///
     /// # Errors

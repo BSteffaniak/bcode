@@ -34,13 +34,17 @@ pub const NATIVE_DELEGATION_INTERRUPT_OPERATION: &str = "interrupt";
 /// Describe the calling session's delegation context.
 pub const NATIVE_DELEGATION_CONTEXT_OPERATION: &str = "context";
 /// Every operation offered on [`NATIVE_DELEGATION_INTERFACE_ID`].
-pub const NATIVE_DELEGATION_OPERATIONS: [&str; 6] = [
+pub const NATIVE_DELEGATION_OPERATIONS: [&str; 10] = [
     NATIVE_DELEGATION_DELEGATE_OPERATION,
     NATIVE_DELEGATION_CONTINUE_OPERATION,
     NATIVE_DELEGATION_RESULT_OPERATION,
     NATIVE_DELEGATION_WAIT_OPERATION,
     NATIVE_DELEGATION_INTERRUPT_OPERATION,
     NATIVE_DELEGATION_CONTEXT_OPERATION,
+    crate::delegation_queue::NATIVE_DELEGATION_ENQUEUE_OPERATION,
+    crate::delegation_queue::NATIVE_DELEGATION_QUEUE_OPERATION,
+    crate::delegation_queue::NATIVE_DELEGATION_DEQUEUE_OPERATION,
+    crate::delegation_queue::NATIVE_DELEGATION_DISPATCH_OPERATION,
 ];
 
 /// Current [`SessionDelegationIntent`] version.

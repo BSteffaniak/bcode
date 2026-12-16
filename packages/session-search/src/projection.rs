@@ -143,7 +143,8 @@ pub enum PersistedEventClassification {
 /// This exhaustive match intentionally has no wildcard so adding a persisted event variant requires
 /// an explicit search projection decision.
 #[must_use]
-#[allow(clippy::unnested_or_patterns)]
+// One arm per persisted event variant, so the match grows with the event set.
+#[allow(clippy::unnested_or_patterns, clippy::too_many_lines)]
 pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEventClassification {
     match kind {
         SessionEventKind::ExternalObservationRecorded { observation, .. } => {
@@ -167,6 +168,7 @@ pub const fn classify_persisted_event(kind: &SessionEventKind) -> PersistedEvent
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
         | SessionEventKind::PageResourcesResolved { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }
@@ -469,6 +471,8 @@ pub fn project_event(
     Ok(project_non_transcript_event(event, policy))
 }
 
+// Lists every non-transcript event variant explicitly, so the match grows with the event set.
+#[allow(clippy::too_many_lines)]
 fn project_non_transcript_event(
     event: &SessionEvent,
     policy: &SearchProjectionPolicy,
@@ -559,6 +563,7 @@ fn project_non_transcript_event(
         | SessionEventKind::PermissionRequested { .. }
         | SessionEventKind::PermissionResolved { .. }
         | SessionEventKind::PageResourcesResolved { .. }
+        | SessionEventKind::DelegationQueueChanged { .. }
         | SessionEventKind::RuntimeWorkStarted { .. }
         | SessionEventKind::RuntimeWorkFinished { .. }
         | SessionEventKind::RuntimeWorkProgress { .. }

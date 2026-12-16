@@ -183,6 +183,7 @@ pub mod spawning;
 pub use spawning::*;
 
 pub mod delegation;
+pub mod delegation_queue;
 
 pub mod observation;
 
@@ -1838,6 +1839,7 @@ pub const fn persisted_session_event_kind_name(kind: &SessionEventKind) -> &'sta
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
+        SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -5796,6 +5798,17 @@ pub enum SessionEventKind {
         /// URLs not fetched (denied by policy or the user, or failed), with the reason.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         not_fetched: Vec<PageResourceIssue>,
+    },
+    /// The session's delegation work queue changed (storage feature
+    /// [`storage_features::DELEGATION_QUEUE`]). Holds the whole bounded queue; the latest such
+    /// event is the current queue. Not model context and not shown in transcripts.
+    DelegationQueueChanged {
+        /// The queue after the change.
+        queue: Box<delegation_queue::DelegationQueue>,
+        /// Requests of tasks this change enqueued or re-recorded; snapshot tasks without a
+        /// `request_sequence` find theirs here.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        requests: Vec<delegation_queue::DelegationQueuedRequest>,
     },
 }
 

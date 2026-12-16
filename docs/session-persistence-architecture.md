@@ -610,6 +610,18 @@ or misread the mode. No projection column is added: delegation checks read only 
 canonical event. Historical inputs at schema 59 or earlier carrying either are rejected rather
 than guessed. See [native delegation](native-delegation.md).
 
+## Delegation work queue
+
+A session's delegation work queue ([native delegation](native-delegation.md#work-queue)) is
+canonical session state stored as `delegation_queue_changed` events. Each change appends one event
+holding the whole bounded queue; the latest such event is the current queue, located through the
+existing `idx_events_event_type` index, so reading it never replays history and needs no
+projection. The event that enqueues tasks also carries their delegation requests, and later
+snapshots refer to that event by sequence instead of repeating prompts; started and cancelled tasks
+drop the reference. The events use the `compat` storage feature `delegation_queue`: a build that
+does not know it keeps them as inert history and simply does not dispatch queued work, and nothing
+it appends or derives depends on the queue.
+
 ## Host approval decisions
 
 Event schema 61 adds `host_decisions` to managed observation-page records (native approvals the
@@ -916,6 +928,8 @@ older decoder cannot even preserve (for example a changed payload encoding).
 | `permission_request_owner` | `write_incompat` | `permission_requested` events owned by something other than a tool call (`owner`, with an empty `tool_call_id`): the external resources of a `page` fence. |
 | `page_resources_resolved` | `compat` | `page_resources_resolved` events: the resource state of a `page` fence and its fetched rendering (presentation only). |
 | `submission_account_recipe` | `write_incompat` | `submission_accepted` and `submission_recovery_authorized` events whose execution descriptor names an exact account (`account_reference`). |
+| `delegation_notify_opt_out` | `read_incompat` | `child_session_created` events whose delegation intent records `notify_parent: false`. |
+| `delegation_queue` | `compat` | `delegation_queue_changed` events: a coordinator's delegation work queue (see "Delegation work queue"). |
 
 ### Schema steps
 

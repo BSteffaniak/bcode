@@ -1366,6 +1366,14 @@ impl SessionHandle {
         .await?
     }
 
+    pub async fn latest_event_of_type(
+        &self,
+        event_type: &'static str,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        self.send(|reply| SessionCommand::LatestEventOfType { event_type, reply })
+            .await?
+    }
+
     pub async fn input_history(&self) -> Result<Vec<SessionInputHistoryEntry>, SessionError> {
         self.send(SessionCommand::InputHistory).await?
     }
@@ -2021,6 +2029,10 @@ enum SessionCommand {
         end_sequence: u64,
         max_events: usize,
         reply: oneshot::Sender<Result<Vec<SessionEvent>, SessionError>>,
+    },
+    LatestEventOfType {
+        event_type: &'static str,
+        reply: oneshot::Sender<Result<Option<SessionEvent>, SessionError>>,
     },
     InputHistory(oneshot::Sender<Result<Vec<SessionInputHistoryEntry>, SessionError>>),
     InputHistoryPage {
@@ -3240,6 +3252,10 @@ impl SessionActor {
                     self.events_range(start_sequence, end_sequence, max_events)
                         .await,
                 );
+                false
+            }),
+            SessionCommand::LatestEventOfType { event_type, reply } => Box::pin(async move {
+                let _ = reply.send(self.latest_event_of_type(event_type).await);
                 false
             }),
             SessionCommand::InputHistory(reply) => Box::pin(async move {
@@ -5764,6 +5780,26 @@ impl SessionActor {
         }
         if self.store.is_some() {
             return Err(SessionError::NotFound(self.state.summary.id));
+        }
+        Err(SessionError::NotFound(self.state.summary.id))
+    }
+
+    async fn latest_event_of_type(
+        &mut self,
+        event_type: &str,
+    ) -> Result<Option<SessionEvent>, SessionError> {
+        if let Some(db) = self.existing_session_db().await? {
+            return Ok(db.latest_event_of_type(event_type).await?);
+        }
+        if let Some(events) = &self.state.events {
+            return Ok(events
+                .iter()
+                .rev()
+                .find(|event| {
+                    bcode_session_models::persisted_session_event_kind_name(&event.kind)
+                        == event_type
+                })
+                .cloned());
         }
         Err(SessionError::NotFound(self.state.summary.id))
     }

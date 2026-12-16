@@ -18412,6 +18412,7 @@ const fn session_event_kind_name(kind: &SessionEventKind) -> &'static str {
         SessionEventKind::PermissionRequested { .. } => "permission_requested",
         SessionEventKind::PermissionResolved { .. } => "permission_resolved",
         SessionEventKind::PageResourcesResolved { .. } => "page_resources_resolved",
+        SessionEventKind::DelegationQueueChanged { .. } => "delegation_queue_changed",
         SessionEventKind::ModelChanged { .. } => "model_changed",
         SessionEventKind::ReasoningChanged { .. } => "reasoning_changed",
         SessionEventKind::SystemMessage { .. } => "system_message",
@@ -20310,6 +20311,26 @@ fn print_non_trace_session_event(event: &SessionEvent) {
                 page.is_some(),
                 pending.len(),
                 not_fetched.len()
+            );
+        }
+        SessionEventKind::DelegationQueueChanged { queue, requests } => {
+            let count = |state| {
+                queue
+                    .tasks
+                    .iter()
+                    .filter(|task| task.state == state)
+                    .count()
+            };
+            println!(
+                "#{} delegation queue: queued={} blocked={} started={} cancelled={} target={} paused={} enqueued={}",
+                event.sequence,
+                count(bcode_session_models::delegation_queue::DelegationTaskState::Queued),
+                count(bcode_session_models::delegation_queue::DelegationTaskState::Blocked),
+                count(bcode_session_models::delegation_queue::DelegationTaskState::Started),
+                count(bcode_session_models::delegation_queue::DelegationTaskState::Cancelled),
+                queue.target_concurrency,
+                queue.paused,
+                requests.len()
             );
         }
         SessionEventKind::ModelChanged {

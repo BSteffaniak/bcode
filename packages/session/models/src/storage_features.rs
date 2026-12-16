@@ -63,6 +63,7 @@ pub const KNOWN_STORAGE_FEATURES: &[StorageFeature] = &[
     PAGE_RESOURCES_RESOLVED,
     SUBMISSION_ACCOUNT_RECIPE,
     DELEGATION_NOTIFY_OPT_OUT,
+    DELEGATION_QUEUE,
 ];
 
 /// Permission requests owned by something other than a tool call
@@ -99,6 +100,15 @@ pub const DELEGATION_NOTIFY_OPT_OUT: StorageFeature = StorageFeature {
     class: StorageFeatureClass::ReadIncompat,
 };
 
+/// `delegation_queue_changed` events: a coordinator's durable delegation work queue.
+///
+/// Builds that do not know them keep them as inert history and do not dispatch queued work;
+/// nothing they append or derive depends on the queue.
+pub const DELEGATION_QUEUE: StorageFeature = StorageFeature {
+    id: "delegation_queue",
+    class: StorageFeatureClass::Compat,
+};
+
 /// Whether this build implements the feature with this identifier.
 #[must_use]
 pub fn is_known_storage_feature(id: &str) -> bool {
@@ -116,6 +126,7 @@ pub fn event_storage_features(kind: &crate::SessionEventKind) -> Vec<StorageFeat
             vec![PERMISSION_REQUEST_OWNER]
         }
         crate::SessionEventKind::PageResourcesResolved { .. } => vec![PAGE_RESOURCES_RESOLVED],
+        crate::SessionEventKind::DelegationQueueChanged { .. } => vec![DELEGATION_QUEUE],
         crate::SessionEventKind::ChildSessionCreated {
             spawning: Some(spawning),
             ..
@@ -309,6 +320,17 @@ mod tests {
                 missing: vec![strange]
             }
         );
+    }
+
+    #[test]
+    fn delegation_queue_changes_require_the_compatible_queue_feature() {
+        let kind = crate::SessionEventKind::DelegationQueueChanged {
+            queue: Box::new(crate::delegation_queue::DelegationQueue::new(2)),
+            requests: Vec::new(),
+        };
+        assert_eq!(event_storage_features(&kind), vec![DELEGATION_QUEUE]);
+        assert_eq!(DELEGATION_QUEUE.class, StorageFeatureClass::Compat);
+        assert!(is_known_storage_feature(DELEGATION_QUEUE.id));
     }
 
     #[test]
